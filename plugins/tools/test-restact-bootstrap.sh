@@ -944,6 +944,8 @@ UPDATER="$REPO_ROOT/plugins/tools/update-restact-pins.sh"
 RA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 RB="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 U="https://github.com/stackumi/restactd"
+# shellcheck disable=SC2016 # the literal text of a shell expansion, as the docs write it
+XR='"${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install'
 mkdir -p "$CONS"
 # The pins file the updater itself renders for rev RA, so --check judges only the docs.
 PINS_RA="$CONS/pins-RA.env"
@@ -979,7 +981,7 @@ mk_docs() { # <name> <rev-in-docs or ""> [root-key] -> a doc tree under $CONS/<n
     echo "> Or with \`cargo install --locked$r --git $U restactd\`, the same release."
     echo "Source: $U for the code."
   } >"$d/a/skills/x/SKILL.md"
-  printf '%s\n' '```sh' "cargo install --locked$r --git $U --root /c/cargo-install/$key restact" '```' >"$d/README.md"
+  printf '%s\n' '```sh' "cargo install --locked$r --git $U --root $XR/$key restact" '```' >"$d/README.md"
 }
 doc_case() { # <name> <pins-rev> <docs-rev> <expect> [root-key]
   mk_docs "$1" "$3" "${5:-}"
@@ -1012,10 +1014,10 @@ line_case r-tag-only "$RA" fail "cargo install --locked --tag v1.2.3 --git $U re
 line_case r-two-revs "$RA" fail "cargo install --locked --rev $RA --rev $RA --git $U restact"
 line_case r-rev-after-git "$RA" fail "cargo install --locked --git $U --rev $RA restact"
 line_case r-rev-empty-pins "" fail "cargo install --locked --rev $RA --git $U restact"
-line_case r-root-other "$RA" fail "cargo install --locked --rev $RA --git $U --root /c/cargo-install/zzz restact"
-line_case r-root-head-pinned "$RA" fail "cargo install --locked --rev $RA --git $U --root /c/cargo-install/head restact"
-line_case r-root-rev-empty "" fail "cargo install --locked --git $U --root /c/cargo-install/$RA restact"
-line_case r-root-ok "$RA" pass "cargo install --locked --rev $RA --git $U --root /c/cargo-install/$RA restact"
+line_case r-root-other "$RA" fail "cargo install --locked --rev $RA --git $U --root $XR/zzz restact"
+line_case r-root-head-pinned "$RA" fail "cargo install --locked --rev $RA --git $U --root $XR/head restact"
+line_case r-root-rev-empty "" fail "cargo install --locked --git $U --root $XR/$RA restact"
+line_case r-root-ok "$RA" pass "cargo install --locked --rev $RA --git $U --root $XR/$RA restact"
 # An odd spelling of our install command is refused, never skipped: a reader that does not
 # recognise it would leave an unpinned command green.
 n=0
@@ -1048,12 +1050,12 @@ for pr in "" "$RA"; do
   line_case "post-rev-$lab" "$pr" fail "$head_ --rev $RC restact"
   line_case "post-features-$lab" "$pr" fail "$head_ --features x restact"
   line_case "post-branch-eq-$lab" "$pr" fail "$head_ --branch=main restact"
-  line_case "post-control-$lab" "$pr" pass "$head_ --root /c/cargo-install/${pr:-head} restact"
+  line_case "post-control-$lab" "$pr" pass "$head_ --root $XR/${pr:-head} restact"
   # --force is not part of the canonical command, in either order, nor is -f.
   line_case "force-$lab" "$pr" fail "$head_ --force restactd"
-  line_case "root-force-$lab" "$pr" fail "$head_ --root /c/cargo-install/${pr:-head} --force restact"
+  line_case "root-force-$lab" "$pr" fail "$head_ --root $XR/${pr:-head} --force restact"
   line_case "short-force-$lab" "$pr" fail "$head_ -f restact"
-  line_case "force-root-order-$lab" "$pr" fail "$head_ --force --root /c/cargo-install/${pr:-head} restact"
+  line_case "force-root-order-$lab" "$pr" fail "$head_ --force --root $XR/${pr:-head} restact"
   # Other spellings of the program word are refused too, never skipped.
   line_case "exe-$lab" "$pr" fail "cargo.exe install --locked${pr:+ --rev $pr} --git $U restact"
   # shellcheck disable=SC2016 # the literal text of a shell variable in a doc
@@ -1101,33 +1103,33 @@ for pr in "" "$RA"; do
   # Prose fragments around a span join into a command.
   # shellcheck disable=SC2016 # literal backticks throughout: Markdown, not substitution
   {
-    raw_case "i1-mid-$lab" "$pr" fail "text, a span, then the crate: $lab" "$head_ \`--branch main\` restact"
-    raw_case "i1-end-$lab" "$pr" fail "the command, then a span: $lab" "$c_ \`--branch main\`"
-    raw_case "i1-two-$lab" "$pr" fail "two spans on one line: $lab" "\`$c_\` \`--branch main\`"
-    raw_case "i1-tail-$lab" "$pr" fail "a canonical span with --branch outside it: $lab" "\`$c_\` --branch main"
-    raw_case "i1-three-$lab" "$pr" fail "a command across three adjacent spans: $lab" "\`cargo install --locked --git\` \`$U\` \`restact\`"
+    raw_case "span-mid-$lab" "$pr" fail "text, a span, then the crate: $lab" "$head_ \`--branch main\` restact"
+    raw_case "cmd-then-span-$lab" "$pr" fail "the command, then a span: $lab" "$c_ \`--branch main\`"
+    raw_case "span-two-$lab" "$pr" fail "two spans on one line: $lab" "\`$c_\` \`--branch main\`"
+    raw_case "span-flag-outside-$lab" "$pr" fail "a canonical span with --branch outside it: $lab" "\`$c_\` --branch main"
+    raw_case "span-three-$lab" "$pr" fail "a command across three adjacent spans: $lab" "\`cargo install --locked --git\` \`$U\` \`restact\`"
   }
   # A free-text --root carries flags past a parser.
   # shellcheck disable=SC2016
-  raw_case "i2-ifs-$lab" "$pr" fail "--root with \${IFS}: $lab" "$head_ --root /c/cargo-install/head"'${IFS}--branch${IFS}main restact'
-  raw_case "i2-brace-$lab" "$pr" fail "--root with brace expansion: $lab" "$head_ --root /c/{a,b}/cargo-install/head restact"
-  raw_case "i2-quote-$lab" "$pr" fail "--root with a quoted ;, bare line: $lab" "$head_ --root \"x restact;\" restact --branch=main"
+  raw_case "root-ifs-$lab" "$pr" fail "--root with \${IFS}: $lab" "$head_ --root $XR/head"'${IFS}--branch${IFS}main restact'
+  raw_case "root-brace-$lab" "$pr" fail "--root with brace expansion: $lab" "$head_ --root /c/{a,b}/cargo-install/head restact"
+  raw_case "root-quote-semi-$lab" "$pr" fail "--root with a quoted ;, bare line: $lab" "$head_ --root \"x restact;\" restact --branch=main"
   # shellcheck disable=SC2016
-  raw_case "i2-quote-span-$lab" "$pr" fail "--root with a quoted ;, in a span: $lab" "\`$head_ --root \"x restact;\" restact --branch=main\`"
-  raw_case "i2-quote1-$lab" "$pr" fail "--root in single quotes: $lab" "$head_ --root '/c/cargo-install/head' restact"
-  raw_case "i2-dq-$lab" "$pr" fail "--root in double quotes: $lab" "$head_ --root \"/c/cargo-install/head\" restact"
-  raw_case "i2-home-$lab" "$pr" fail "--root with \$HOME: $lab" "$head_ --root \$HOME/cargo-install/head restact"
-  raw_case "i2-bslash-$lab" "$pr" fail "--root with a backslash: $lab" "$head_ --root /c\\ d/cargo-install/head restact"
-  raw_case "i2-tilde-$lab" "$pr" pass "--root under ~: $lab" "$head_ --root ~/x/cargo-install/${pr:-head} restact"
-  raw_case "i2-xdg-$lab" "$pr" pass "the XDG --root literal: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/${pr:-head} restact"
-  raw_case "i2-xdg-key-$lab" "$pr" fail "the XDG --root literal with another key: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/zzz restact"
-  raw_case "i2-xdg-other-$lab" "$pr" fail "the XDG --root with another variable: $lab" "$head_ --root \"\${XDG_DATA_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/${pr:-head} restact"
+  raw_case "root-quote-span-$lab" "$pr" fail "--root with a quoted ;, in a span: $lab" "\`$head_ --root \"x restact;\" restact --branch=main\`"
+  raw_case "root-squote-$lab" "$pr" fail "--root in single quotes: $lab" "$head_ --root '/c/cargo-install/head' restact"
+  raw_case "root-dquote-$lab" "$pr" fail "--root in double quotes: $lab" "$head_ --root \"/c/cargo-install/head\" restact"
+  raw_case "root-home-$lab" "$pr" fail "--root with \$HOME: $lab" "$head_ --root \$HOME/cargo-install/head restact"
+  raw_case "root-bslash-$lab" "$pr" fail "--root with a backslash: $lab" "$head_ --root /c\\ d/cargo-install/head restact"
+  raw_case "root-tilde-$lab" "$pr" fail "--root under ~: $lab" "$head_ --root ~/x/cargo-install/${pr:-head} restact"
+  raw_case "root-xdg-$lab" "$pr" pass "the XDG --root literal: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/${pr:-head} restact"
+  raw_case "root-xdg-key-$lab" "$pr" fail "the XDG --root literal with another key: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/zzz restact"
+  raw_case "root-xdg-other-$lab" "$pr" fail "the XDG --root with another variable: $lab" "$head_ --root \"\${XDG_DATA_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/${pr:-head} restact"
   # Fence parsing differs between Markdown readers; a line is judged alone.
-  raw_case "i3-triple-$lab" "$pr" fail "a single-line triple-backtick span: $lab" "\`\`\`$c_\`\`\`"
-  raw_case "i3-closer-$lab" "$pr" fail "an info-string closer holding a command: $lab" '```' "\`\`\` $c_ --branch main" '```'
+  raw_case "fence-oneline-$lab" "$pr" fail "a single-line triple-backtick span: $lab" "\`\`\`$c_\`\`\`"
+  raw_case "fence-closer-$lab" "$pr" fail "an info-string closer holding a command: $lab" '```' "\`\`\` $c_ --branch main" '```'
   # shellcheck disable=SC2016
-  raw_case "m1-var-$lab" "$pr" fail "--git \"\$R\": $lab" 'cargo install --locked --git "$R" restact'
-  raw_case "m1-splitquote-$lab" "$pr" fail "the URL split by quotes: $lab" "cargo install --locked --git https://github.com/stack\"\"umi/restactd restact"
+  raw_case "url-var-$lab" "$pr" fail "--git \"\$R\": $lab" 'cargo install --locked --git "$R" restact'
+  raw_case "url-splitquote-$lab" "$pr" fail "the URL split by quotes: $lab" "cargo install --locked --git https://github.com/stack\"\"umi/restactd restact"
   raw_case "crates-io-$lab" "$pr" fail "a crates.io install: $lab" "cargo install restact"
   raw_case "crates-io-span-$lab" "$pr" fail "a crates.io install in a span: $lab" "Use \`cargo install --locked restactd\`."
   raw_case "bslash-$lab" "$pr" fail "a backslash continuation: $lab" '```sh' "$head_ \\" 'restact' '```'
@@ -1164,6 +1166,36 @@ for pr in "" "$RA"; do
   raw_case "prose-noinstall-$lab" "$pr" pass "cargo and restact with no install: $lab" "Run cargo build to compile restact."
   raw_case "prose-nocargo-$lab" "$pr" pass "install restact with no cargo: $lab" "Install restact from the release page."
   raw_case "prose-git-$lab" "$pr" fail "--git alone: $lab" "pass --git to cargo"
+  # No --root: the rev check is the only thing between a wrong pin and a green run.
+  line_case "norev-other-$lab" "$pr" fail "cargo install --locked --rev $RB --git $U restact"
+  line_case "norev-none-$lab" "$pr" "$([ -n "$pr" ] && echo fail || echo pass)" "cargo install --locked --git $U restact"
+  # A backslash at the end of the previous line carries flags into the next one.
+  # shellcheck disable=SC1003 # the trailing backslash is the text under test
+  raw_case "cont-branch-$lab" "$pr" fail "a --branch line continued into the command: $lab" 'cargo install --branch main \' "$c_"
+  # shellcheck disable=SC1003
+  raw_case "cont-env-$lab" "$pr" fail "an env assignment continued into the command: $lab" 'CARGO_NET_GIT_FETCH_WITH_CLI=true \' "$c_"
+  # The trigger also looks at the line with quotes, backslashes and entities removed.
+  obf="c\"\"argo i\"\"nstall --locked --g\"\"it $U --branch main restact"
+  raw_case "obf-quote-$lab" "$pr" fail "quotes spliced into the words: $lab" "$obf"
+  raw_case "obf-quote-span-$lab" "$pr" fail "quotes spliced into the words, in a span: $lab" "\`$obf\`"
+  raw_case "obf-bslash-$lab" "$pr" fail "backslashes spliced into the words: $lab" "c\\argo i\\nstall --locked --g\\it $U --branch main restact"
+  raw_case "obf-entity-$lab" "$pr" fail "entities spliced into the words: $lab" "c&#97;rgo &#105;nstall --locked --g&#105;t $U --branch main restact"
+  raw_case "obf-entity-hex-$lab" "$pr" fail "hex entities spliced into the words: $lab" "c&#x61;rgo &#x69;nstall --locked --g&#x69;t $U --branch main restact"
+  # Only the XDG literal is a --root.
+  line_case "root-plain-$lab" "$pr" fail "$head_ --root /c/cargo-install/${pr:-head} restact"
+  # Trigger arms.
+  raw_case "trig-repo-cargo-$lab" "$pr" fail "the repo and cargo with no install: $lab" "Build with cargo from $U."
+  raw_case "trig-upper-$lab" "$pr" fail "an upper-case repo name beside install: $lab" "Install from https://github.com/Stackumi/RestactD now."
+  raw_case "trig-xrestact-$lab" "$pr" pass "xrestact is not the word restact: $lab" "Run cargo install xrestact to try it."
+  raw_case "trig-lookalike-$lab" "$pr" fail "a lookalike host: $lab" "cargo install --locked${pr:+ --rev $pr} --git https://githubxcom/stackumi/restactd restact"
+  raw_case "ws-tab-$lab" "$pr" pass "a tab inside a bare command: $lab" "cargo install"$'\t'"--locked${pr:+ --rev $pr} --git $U restact"
+  raw_case "ws-dbl-$lab" "$pr" pass "a double space inside a bare command: $lab" "cargo install --locked${pr:+  --rev $pr} --git $U  restact"
+  raw_case "ws-tab-span-$lab" "$pr" pass "a tab inside a span: $lab" "\`cargo install"$'\t'"--locked${pr:+ --rev $pr} --git $U restact\`"
+  raw_case "ws-dbl-span-$lab" "$pr" pass "a double space inside a span: $lab" "\`cargo  install --locked${pr:+ --rev $pr} --git $U  restact\`"
+  # Byte-level handling: ASCII word rules, only space and tab stripped, a lone CR kept.
+  raw_case "nonascii-$lab" "$pr" fail "a non-ASCII letter after restact: $lab" "cargo install restact"$'\xc3\xa9'
+  raw_case "nbsp-$lab" "$pr" fail "a leading no-break space: $lab" $'\xc2\xa0'"$c_"
+  raw_case "cr-mid-$lab" "$pr" fail "a lone CR inside the command: $lab" "cargo install --locked"$'\r'"${pr:+ --rev $pr} --git $U restact"
 done
 # No install commands at all is a failure of its own, not a pass.
 mkdir -p "$CONS/zero/plugins"

@@ -221,6 +221,8 @@ fi
 # --- 12. the install lines in the plugin docs follow the rev ----------------------
 # The updater finds its tree from its own location, so it runs from a scratch copy of the
 # plugin docs: the real files are never touched. A command is pinned by commit, never tag.
+# shellcheck disable=SC2016 # the literal text of a shell expansion, as the docs write it
+XR='"${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install'
 OLD_REV="9999999999999999999999999999999999999999"
 REV_B="fedcba9876543210fedcba9876543210fedcba98"
 # norm: the docs with every pin removed, so a tree that already carries one compares equal
@@ -247,7 +249,7 @@ mk_tree() { # <name> [real] -> $TMP/<name>/: the updater, docs and the pins file
   printf '%s\n' "Source: $u for the code." "The release notes live at $u/releases." >"$t/plugins/zz-fixture/FIXTURE.md"
   # Already pinned to an older rev, with a --root under it: both move to the new rev.
   printf '%s\n' '```sh' \
-    "cargo install --locked --rev $OLD_REV --git $u --root /c/cargo-install/$OLD_REV restact" '```' >"$t/plugins/zz-fixture/ROOT.md"
+    "cargo install --locked --rev $OLD_REV --git $u --root $XR/$OLD_REV restact" '```' >"$t/plugins/zz-fixture/ROOT.md"
 }
 tree_problems() { ti_problems "$TMP/$1/plugins" "$TMP/$1/plugins/restact-client/mcp/restact-pins.env"; }
 rev_count() { find "$TMP/$1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--rev $2"; }
@@ -366,7 +368,7 @@ leave_alone() { # <label> <line>...
   leave_alone "a command wrapped after cargo install (quoted)" '> Quoted: `cargo install' "> --locked --git $UR restactd\`."
   leave_alone "a span in the middle of the command" "cargo install --locked --git $UR \`--branch main\` restact"
   leave_alone "two spans on a line" "\`cargo install --locked --git $UR restact\` \`--branch main\`"
-  leave_alone "--root with \${IFS}" "cargo install --locked --git $UR --root /c/cargo-install/head"'${IFS}--branch${IFS}main restact'
+  leave_alone "--root with \${IFS}" "cargo install --locked --git $UR --root $XR/head"'${IFS}--branch${IFS}main restact'
   leave_alone "--root with a quoted ;" "cargo install --locked --git $UR --root \"x restact;\" restact --branch=main"
   leave_alone "--force after the URL" "cargo install --locked --git $UR --force restact"
   leave_alone "another repository's command beside ours" "cargo install --git https://github.com/other/x thing && cargo install --locked --git $UR restact"
@@ -374,16 +376,27 @@ leave_alone() { # <label> <line>...
   leave_alone "a crates.io install" "cargo install restact"
   leave_alone "a backslash continuation" '```sh' "cargo install --locked --git $UR \\" 'restact' '```'
 }
+# Prose that names cargo-install/head outside the span is never rewritten.
+mk_tree up9
+PR9="$TMP/up9/plugins/zz-fixture/PROSE.md"
+printf '%s\n' "Cached under cargo-install/head by default: \`cargo install --locked --git $UR --root $XR/head restact\`." >"$PR9"
+run_up up9 "$REV" >/dev/null 2>&1 || true
+WANT9="Cached under cargo-install/head by default: \`cargo install --locked --rev $REV --git $UR --root $XR/$REV restact\`."
+if [ "$(cat "$PR9")" = "$WANT9" ]; then
+  pass "write mode: prose naming cargo-install/head outside the span is untouched; the span's rev and root key move"
+else
+  fail "write mode: expected '$WANT9', got '$(cat "$PR9")'"
+fi
 # The rewrite touches only the --rev and the --root key: every other byte of the line stays.
 mk_tree up8
 EX="$TMP/up8/plugins/zz-fixture/EXACT.md"
 # shellcheck disable=SC2016 # literal backticks in the fixture
 printf '%s\r\n' "> - Install: \`cargo install --locked --git $UR restact\`, then run it." \
-  "  cargo install --locked --rev $OLD_REV --git $UR --root ~/x/cargo-install/$OLD_REV restactd" >"$EX"
+  "  cargo install --locked --rev $OLD_REV --git $UR --root $XR/$OLD_REV restactd" >"$EX"
 run_up up8 "$REV" >/dev/null 2>&1 || true
 # shellcheck disable=SC2016
 WANT="$(printf '%s\r\n' "> - Install: \`cargo install --locked --rev $REV --git $UR restact\`, then run it." \
-  "  cargo install --locked --rev $REV --git $UR --root ~/x/cargo-install/$REV restactd")"
+  "  cargo install --locked --rev $REV --git $UR --root $XR/$REV restactd")"
 if [ "$(cat "$EX")" = "$WANT" ]; then
   pass "write mode: only the --rev and the --root key change; quote, list marker, indentation, text and CRLF stay"
 else
