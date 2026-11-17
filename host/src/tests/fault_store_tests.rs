@@ -134,7 +134,7 @@ impl FaultStore {
     pub(crate) fn corrupt_get_blob(&self, sha: &str) {
         self.corrupt_blob.lock().unwrap().insert(sha.to_string());
     }
-    /// Arm: `Store::list_objects` now returns `Err` (a failed key listing; counted by `injected()`).
+    /// Arm: `list_objects` and `object_children` now return `Err` (a failed key listing; counted by `injected()`).
     pub(crate) fn fail_list_objects(&self) {
         self.fail_list.store(true, Ordering::SeqCst);
     }

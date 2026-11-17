@@ -1134,9 +1134,9 @@ fn probe_over_index(
     Ok(if visited >= bound { Probe::BoundReached } else { Probe::None })
 }
 
-/// Index steps one children page may take before it hands back a resume cursor, so a path with many
-/// childless-looking segments cannot hold the index lock for an unbounded stretch.
-#[cfg_attr(not(test), allow(dead_code))] // the shape executor is its only production caller
+/// Index steps one children page may take before it hands back a resume cursor, so a parent with many
+/// segments that hold only descendants cannot keep Mem's index lock, or one store call, busy for long.
+#[cfg_attr(not(test), expect(dead_code))]
 const CHILDREN_PAGE_STEPS: usize = 1024;
 
 #[cfg(test)]
@@ -1156,7 +1156,7 @@ pub(crate) fn children_steps_take() -> usize {
 /// `MAX_OBJECT_PATH_BYTES`. A child's subtree is skipped with one seek to `parent/seg0` (`0` is the byte
 /// after `/`), so the cost is the children plus the child segments that have descendants, never the
 /// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 fn children_over_index(
     index: &BTreeSet<String>,
     parent: &str,
@@ -1183,18 +1183,14 @@ fn children_over_index(
     let mut cursor: Option<String> = None;
     for steps in 0.. {
         if steps >= CHILDREN_PAGE_STEPS {
-            let resume = cursor.or_else(|| after.map(String::from)).unwrap_or(pre);
-            return (out, Some(resume));
+            // Every step before this one set a cursor, so this is always `Some`.
+            return (out, cursor);
         }
         #[cfg(test)]
         CHILDREN_STEPS.with(|c| c.set(c.get() + 1));
         let from = if lo.1 { Bound::Included(lo.0.as_str()) } else { Bound::Excluded(lo.0.as_str()) };
         let Some(k) = index.range::<str, _>((from, Bound::Unbounded)).next() else { break };
         let Some(rest) = k.strip_prefix(pre.as_str()) else { break };
-        if rest.is_empty() {
-            lo = (k.clone(), false);
-            continue;
-        }
         match rest.find('/') {
             None => {
                 if k.len() <= crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
@@ -1942,7 +1938,7 @@ pub trait Store: Send + Sync {
     ///
     /// Every store must override this: a default built on `list_objects` would silently cost the whole
     /// store, so the default fails closed.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), expect(dead_code))]
     fn object_children(
         &self,
         _parent: &str,
@@ -2932,7 +2928,8 @@ impl Store for MemStore {
         after: Option<&str>,
         limit: usize,
     ) -> io::Result<(Vec<String>, Option<String>)> {
-        // No attrs read here: delete_attrs takes the attrs lock before this one.
+        // Borrows the index under its lock, never clones it, and reads no attrs: delete_attrs takes
+        // the attrs lock before this one.
         Ok(children_over_index(&self.index.lock_safe(), parent, after, limit))
     }
     fn probe_foreign_descendant(
@@ -4664,9 +4661,8 @@ impl Store for FsStore {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
-    /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
-    /// process on the same directory is seen, and refuses on an unreadable or unparsable index
-    /// instead of reading it as empty.
+    /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
+    /// lock held, and an unreadable index is an error, not an empty listing.
     fn object_children(
         &self,
         parent: &str,
@@ -4676,6 +4672,9 @@ impl Store for FsStore {
         let index = self.index_for_read()?;
         Ok(children_over_index(&index, parent, after, limit))
     }
+    /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
+    /// process on the same directory is seen, and refuses on an unreadable or unparsable index
+    /// instead of reading it as empty.
     fn probe_foreign_descendant(
         &self,
         prefix: &str,
