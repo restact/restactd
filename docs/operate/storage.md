@@ -338,7 +338,7 @@ To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#reco
 
 ## The identity key
 
-Verbs see a pairwise caller identifier derived from a per-store key ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md); [Identity key](../configuration.md#identity-key)). A host over an empty store creates the key at first boot. For a store that already holds data from a build before the feature, create it with the server stopped:
+Verbs see a pairwise caller identifier derived from a per-store key ([Identity key](../configuration.md#identity-key)). A host over an empty store creates the key at first boot. For a store that already holds data from a build before the feature, create it with the server stopped:
 
 ```sh
 restactd identity-key create             # filesystem: RESTACT_DATA_DIR; PostgreSQL: RESTACT_DATABASE_URL
@@ -385,7 +385,7 @@ The server skips a verb's secret slot when the slot lies under its secrets mount
 
 **PostgreSQL.** The command connects as one more node beside live servers, checks that the database schema matches this build (exit 2 if it does not), and tells the other nodes about each moved verb. It takes no data-directory lock. Under a coupled object binding the command locks each anchor object, so it serializes with a delete of that object on a running node; it cannot know a server's binding, so every node must share `RESTACT_OBJECT_BINDING`. A reown on another node can leave a window the command does not cover. Run `--dry-run` again afterwards: it selects nothing when the move held. A stopped cluster has no such windows.
 
-Pairwise caller identifiers are per owner ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)), so after a move the verbs under it see each caller under the new owner's identifier, not the old one. Anything those verbs stored under the old identifiers no longer matches those callers, unless the host runs with `RESTACT_IDENTITY_DISCLOSE_REAL`.
+Pairwise caller identifiers are per owner, so after a move the verbs under it see each caller under the new owner's identifier, not the old one. Anything those verbs stored under the old identifiers no longer matches those callers, unless the host runs with `RESTACT_IDENTITY_DISCLOSE_REAL`.
 
 A moved object's event replay starts after the move, as with the HTTP route. On PostgreSQL the command records the cluster's event sequence; on a filesystem store it records the position of the durable event log in the directory, if there is one, and nothing otherwise, since a boot that finds no log keeps no earlier event. A log that is present but unreadable stops the move. A durable boot that follows a boot without `RESTACT_DURABLE_EVENTS` keeps the log's earlier events away from any object whose authority changed in between.
 

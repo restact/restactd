@@ -10,13 +10,17 @@ summary: >-
 # ADR-0173 — Pairwise caller identity by default (restactd#1495)
 
 **Status.** Proposed 2026-11-15; accepted 2026-11-16 (approved by Nathan Byrd with the plan, including D3's key id). **Amends:** ADR-0027 (Sub-decision 1 is superseded in its disclosure stance;
-the interface stays ambient), ADR-0084 (the value form of `invoker()`), ADR-0109 D11 (the value form of `actor()`,
+the interface stays ambient), ADR-0084 (the value form of `invoker()`), ADR-0109 D11 (the value form of `actor()`, the fixed string `delegated`,
 and its native-verb parity sentence), ADR-0125 D3 (one more store artifact, one more entry a data directory may hold).
 **Feature tokens:** `identity-subject-kind` (always advertised with `caller-identity`), `identity-real` (advertised
 only when the operator discloses), `object-set-subject` (always advertised). **Driven by:** restactd#1495, which
 implements stackumi/restact#150 (merged as stackumi/restact#152) and stackumi/restact#155 (merged as
 stackumi/restact#156). **Relates to:** [restact#151](https://github.com/stackumi/restact/issues/151), decided by
 [restact#162](https://github.com/stackumi/restact/pull/162) (hook input and event payloads carry real subjects, D11), stackumi/restact-js#100 (the JavaScript host re-pins the runner that bridges `subject-kind`).
+
+**Amended** on 2026-11-17: `actor()` reads the fixed string `delegated` when the host does not disclose, never a pairwise form,
+and needs no key (so it no longer traps); the Delegation draft's value-form rule is the source (approved by Christopher Byrd,
+2026-11-17). D4's table and its trappable sentence, the Context list, D8 and D9 say so below.
 
 **Amendments, approved by Nathan Byrd on 2026-11-16:** D3 (`--replace` and the reset), D7, D11 and Consequences were
 edited in place after the whole-branch reviews.
@@ -44,7 +48,7 @@ The merged draft (§"Caller Identity" of draft-byrd-restact-protocol-00) now req
   holds, the same on every request, node and restart, different between owners, and the same for every verb of one
   owner;
 - `claim()` returns none except names the operator lists, and the list never holds `sub`;
-- `invoker()` and `actor()` return the pairwise form too;
+- `invoker()` returns the pairwise form too, and `actor()` returns the fixed string `delegated`;
 - `subject-kind()` tells the verb which form it has; `identity-real` advertises the disclosing setting;
 - a server that advertises `prop-matchers` and gives pairwise subjects and the `object` capability offers
   `set-subject`/`set-subject-at`, because a verb can no longer name its caller for a `prop:` matcher by writing
@@ -186,20 +190,21 @@ hook, schedule and subscription trees), and the **owner of the verb that runs in
 
 | Frame | runs-as principal | owner | `subject()` | `invoker()` (granted) | `actor()` |
 |---|---|---|---|---|---|
-| Root, runs as caller | caller | verb's owner | pw(owner, caller) | pw(owner, caller) | pw(owner, actor) |
-| Composed child, other owner | caller | child's owner | pw(child owner, caller) | pw(child owner, originator) | pw(child owner, actor) |
-| `runs_as=owner` | owner O | O | pw(O, O) | pw(O, originator) | pw(O, actor or stamp actor) |
-| Lifecycle hook | hook owner H (registrant) | H | pw(H, H) | pw(H, H) | pw(H, actor) |
-| Schedule / subscription | registrant R | verb owner V | pw(V, R) | pw(V, R) | pw(V, actor) |
+| Root, runs as caller | caller | verb's owner | pw(owner, caller) | pw(owner, caller) | `delegated` |
+| Composed child, other owner | caller | child's owner | pw(child owner, caller) | pw(child owner, originator) | `delegated` |
+| `runs_as=owner` | owner O | O | pw(O, O) | pw(O, originator) | `delegated` |
+| Lifecycle hook | hook owner H (registrant) | H | pw(H, H) | pw(H, H) | `delegated` |
+| Schedule / subscription | registrant R | verb owner V | pw(V, R) | pw(V, R) | `delegated` |
 | Accessor dispatch | caller | accessor's owner | as a root | as a root | as a root |
 | Anonymous principal | — | — | none | none (anonymous originator) | none |
 
 `is-anonymous()` is unchanged. `subject-kind()` depends only on D1's setting, never on the caller. `invoker() !=
 subject()` still detects a switched frame (ADR-0084 rule 2): both are computed over the same owner.
 
-`identity.subject`, `identity.invoker` and `identity.actor` become `trappable` in the host's `bindgen!` import list
+`identity.subject` and `identity.invoker` become `trappable` in the host's `bindgen!` import list
 (`host/src/wasm_exec.rs:126`): with no key and no disclosure (reachable only through a fault, after D3) they trap with
-an `internal` host error rather than return a real value or a misleading none.
+an `internal` host error rather than return a real value or a misleading none. `identity.actor` is not trappable: it
+returns `delegated` without a key, and the actor's real id only on a disclosing host.
 
 ### D5. Claims, roles, scopes, groups
 
@@ -278,7 +283,8 @@ itself, with the same `identity::Host` code as the in-process backend:
   each of them for authorization and records: the `owner`, `sub:` and `prop:` matchers compare the real subject;
   `role:`, `scope:`, `group:` and `claim:` read the rest; a create stamps `$owner` with it; provenance records it; the
   quota tenant and the page-token cursor binding use it; `set-subject` writes it; the auto-published event's `subject`
-  member carries it; delegation checks read the actor.
+  member carries it; delegation checks read the actor. The guest-facing
+  `actor()` is still `delegated`, computed from the real actor.
 
 This departs from the issue's comment that the worker should receive only pairwise values "so a guest that escapes into
 the worker finds no real subject". That is not achievable while the worker authorizes as the caller and opens the

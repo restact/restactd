@@ -253,7 +253,7 @@ and the sandbox has no network to leak it through. Use it to audit, personalize 
 data, for example `object::set("lastEditor", &object::PropertyValue::Text(who.clone()))`. Anonymous callers have no subject and empty
 roles, scopes and claims.
 
-`subject()`, `invoker()` and `actor()` return a **pairwise** identifier by default: opaque, stable for one user towards one verb owner, different between owners. Each frame computes its own from the frame's verb owner and runs-as principal (a `runs_as=owner` frame sees the owner's), and `claim()` returns `none` except for names the operator lists. `subject-kind()` says which form the host gives (`identity-subject-kind`, always advertised; `identity-real` is advertised only when the operator discloses real identities). To store the caller's real subject, for a `prop:` matcher to name, call `object::set-subject` / `set-subject-at` (`object-set-subject`; `object` capability). It returns nothing, an anonymous caller is refused, and a `get` of the property then reads the real subject. Native verbs see real subjects. See [ADR-0173](../spec/decisions/0173-pairwise-caller-identity.md).
+`subject()` and `invoker()` return a **pairwise** identifier by default: opaque, stable for one user towards one verb owner, different between owners. Each frame computes its own from the frame's verb owner and runs-as principal (a `runs_as=owner` frame sees the owner's), and `claim()` returns `none` except for names the operator lists. `actor()` needs no key: on a host that does not disclose real identities it returns the fixed string `delegated` (it names no actor), and the real actor id on one that does. `subject-kind()` says which form the host gives (`identity-subject-kind`, always advertised; `identity-real` is advertised only when the operator discloses real identities). To store the caller's real subject, for a `prop:` matcher to name, call `object::set-subject` / `set-subject-at` (`object-set-subject`; `object` capability). It returns nothing, an anonymous caller is refused, and a `get` of the property then reads the real subject. Native verbs see real subjects.
 
 ## Composition
 
@@ -328,7 +328,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
-| `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id when a delegation bounds this frame, else `undefined` |
+| `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
 Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
@@ -501,7 +501,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
-| `caller.actor()` | `identity.actor` | the delegation actor's id when a delegation bounds this frame (not necessarily a subject), else `None` |
+| `caller.actor()` | `identity.actor` | the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `None` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `None` unless the verb was deployed with `?invoker=1` |
 
 The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments

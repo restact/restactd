@@ -84,7 +84,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `path-scoped-tokens` | `POST /v1/tokens/sub` mints a short-lived read-only token limited to a path prefix. | opt-in: `RESTACT_JWT_SECRET`, with `RESTACT_SUB_TOKENS` not set to `off` | [Add authentication](../guides/authentication.md) |
 | `delegated-tokens` | A subject can grant another party bounded authority to act for it, with both identities visible. | opt-in: `RESTACT_JWT_SECRET`; `RESTACT_DELEGATION=off` turns it off | [Add authentication](../guides/authentication.md) |
 | `delegated-client-actors` | A grant's actor can be a client program redeemed through a loopback code-and-PKCE flow. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
-| `identity-actor` | `identity.actor()` returns the delegation actor that bounds the call. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
+| `identity-actor` | `identity.actor()` returns `delegated` when a delegation bounds the call (the actor's id on a host that discloses real identities). | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
 | `identity-subject-kind` | `identity.subject-kind()` says whether the subjects a verb reads are `real` or `pairwise` (the default). | **default** | [Add authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller) |
 | `identity-real` | The operator set `RESTACT_IDENTITY_DISCLOSE_REAL`: verbs read real subjects and every claim. | with `RESTACT_IDENTITY_DISCLOSE_REAL` | [Configuration](../configuration.md) |
 

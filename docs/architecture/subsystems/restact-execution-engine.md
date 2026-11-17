@@ -58,5 +58,5 @@ graph) interprets the stored source under the same limits (ADR-0024/0025). Nativ
 `NativeCtx` (`get`/`set`/`get_at`/`set_at` read a non-string as canonical text; the `*_value` siblings carry typed `serde_json::Value`s, ADR-0136), and an uploaded verb at the same key shadows them (`registry.rs` `most_specific`).
 
 Each frame's `identity` answers are derived from the frame's verb owner and runs-as subject (`host/src/identity.rs`,
-ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` and `actor()` follow the same rule.
+ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
 Native verbs read the real `Principal` through `NativeCtx` and are unaffected.

@@ -159,9 +159,10 @@ impl NativeCtx {
         }
         self.inner.invoker.subject.clone()
     }
-    /// The delegation actor (ADR-0109 D11), ambient: the same frame record a
-    /// guest's `identity.actor()` reads (`None` when no delegation bounds this
-    /// frame). The actor id only, never the delegating subject.
+    /// The delegation actor (ADR-0109 D11), ambient: the real actor id from the
+    /// frame record (`None` when no delegation bounds this frame); a guest's
+    /// `identity.actor()` reads `delegated` unless the host discloses. The actor
+    /// id only, never the delegating subject.
     pub fn actor(&self) -> Option<String> {
         self.inner.actor.clone()
     }

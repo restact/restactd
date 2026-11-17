@@ -115,7 +115,7 @@ invoker's rights.
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
 | `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None`; `null` unless the operator lists the name (`RESTACT_IDENTITY_CLAIMS`) or discloses |
 | `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `null`/`None` unless the verb was deployed with `?invoker=1` |
-| `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the delegation actor's id under a delegated token's bounds, else `null` |
+| `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the string `delegated` under a delegated token's bounds (the real actor id on a disclosing host), else `null` |
 
 ## No module system → concatenate
 

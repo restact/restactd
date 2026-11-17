@@ -58,7 +58,7 @@ property ACLs and `$policy`. The black-box proof is shell: `scripts/spike-smoke.
 **Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the
 frame's runs-as subject and the verb OWNER: `identity::Host` (in `host/src/wasm_exec.rs`; `host/src/identity.rs` holds the derivation, key id and settings) returns an HMAC-SHA-256 name, the
 same for every verb of one owner, unless the operator discloses (`RESTACT_IDENTITY_DISCLOSE_REAL`, feature
-`identity-real`). `claim()` is withheld except operator-listed names; roles, scopes and groups stay real. The
+`identity-real`). `actor()` needs no key and reads the fixed string `delegated`. `claim()` is withheld except operator-listed names; roles, scopes and groups stay real. The
 authorization matchers above still compare the real subject, and `set-subject`/`set-subject-at` (feature
 `object-set-subject`, `object` capability) are how a verb stores the real subject for `prop:` matchers. No refusal text
 built in the engine names a principal.
