@@ -147,6 +147,8 @@ async fn handle_v1_inner(
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     body: Bytes,
 ) -> Response {
+    // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
+    let path = crate::registry::join_verb_alias(&path).into_owned();
     // An object path with a `.` or `..` segment is not addressable: refused before any other
     // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
     // the path. A `:verb` request is judged on the object part only.
@@ -393,9 +395,9 @@ async fn handle_v1_inner(
                                 let pre = Preconditions::from_headers_deferred(&headers);
                                 // An HTTP accessor sees the request's own method and answers with its own response (ADR-0161 D15).
                                 if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_function(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                    invoke::invoke_http_function(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                                 } else {
-                                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
+                                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0))
                                         .await
                                 }
                             }
@@ -408,9 +410,9 @@ async fn handle_v1_inner(
                                     }
                                 };
                                 if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_action(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                    invoke::invoke_http_action(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                                 } else {
-                                    invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                    invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                                 }
                             }
                         };
@@ -475,8 +477,10 @@ async fn handle_v1_inner(
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 let _slot = slot;
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
-                delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
+                crate::wasm_exec::with_request_deadline(deadline.map(|d| d.0), || {
+                    delegation::with_request_actor(actor, || {
+                        data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
+                    })
                 })
             })
             .await
@@ -676,9 +680,9 @@ async fn handle_v1_inner(
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
                 let resp = if invoke::is_http_route(&state, &route) {
-                    invoke::invoke_http_function(&state, &route, invoke::route_entry(&state, "GET", &headers), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                    invoke::invoke_http_function(&state, &route, invoke::route_entry(&state, "GET", &headers), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                 } else {
-                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                 };
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
@@ -706,7 +710,7 @@ async fn handle_v1_inner(
                 // An HTTP verb answers with its own response, so `Prefer: respond-async` is ignored (ADR-0161 D14).
                 if invoke::is_http_route(&state, &route) {
                     let who = principal.label().to_string();
-                    let resp = invoke::invoke_http_action(&state, &route, invoke::route_entry(&state, "POST", &headers), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                    let resp = invoke::invoke_http_action(&state, &route, invoke::route_entry(&state, "POST", &headers), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await;
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
@@ -733,7 +737,7 @@ async fn handle_v1_inner(
                     return resp;
                 }
                 let who = principal.label().to_string();
-                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await;
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
             }

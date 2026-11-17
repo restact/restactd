@@ -16,7 +16,7 @@ fn runner_json() -> Value {
 
 /// The sentence restactd's compile child gives a memory breach, with its ceiling filled in.
 fn restactd_memory_sentence(mem_mb: u64) -> String {
-    failure(Class::Memory, None, String::new(), mem_mb, 0, 0).detail
+    failure(Class::Memory, None, String::new(), mem_mb, 0, 0, None).detail
 }
 
 /// The ceiling restactd serves by default: what `serve.rs` feeds to `ChildConfig::memory_mb`.
@@ -61,7 +61,7 @@ fn the_runners_markers_include_the_one_restactds_panic_hook_matches() {
 fn the_runners_crash_text_is_restactds_crash_text_byte_for_byte() {
     let j = runner_json();
     let t = &j["validate_trap"];
-    let crash = failure(Class::Crash, None, String::new(), 1024, 0, 0).detail;
+    let crash = failure(Class::Crash, None, String::new(), 1024, 0, 0, None).detail;
     assert_eq!(t["other"]["message"].as_str(), Some(crash.as_str()));
     assert_eq!(t["recompile"]["message"].as_str(), Some(crash.as_str()));
 }

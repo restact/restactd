@@ -6,6 +6,9 @@ sources:
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
+  - path: host/src/compile_cache/instance.rs
+  - path: host/src/compile_cache/slots.rs
+  - path: host/src/compile_cache/markers.rs
   - path: host/src/boot.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
@@ -54,6 +57,19 @@ execution. Two implementations exist, and **every observable behavior must hold 
   On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
+
+  **A worker's cache-miss compile** runs in the memory-capped compile child, never in the worker. The parent hands
+  the worker its resolved compile limits, the pool size, its instance id and the request's deadline in `WireRequest`
+  (`compile`), and `worker_command` removes every `RESTACT_COMPILE_*` variable, so the worker's own environment
+  decides none of it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
+  isolation host: at boot the parent makes a random instance id and the directories `slots/<id>/` and `refused/<id>/`
+  under the compile-cache root, and holds an exclusive lock on `slots/<id>/alive` for its life. The parent's
+  scheduler and every worker take one of the `compile-<i>.lock` files in that directory before a compile (a
+  non-blocking `flock` polled every 10 ms, freed by the kernel if the holder dies), and a worker re-checks the cache
+  after it has a slot. A refusal of a stored component is a small marker file under `refused/<id>/`, named by the
+  tuple's hex, with the in-process cache's lifetimes. A boot removes another instance's directories only when its
+  `alive` lock is free and the file is more than a minute old. Hosts that share a root therefore never share a pool
+  (ADR-0164 D4; `compile_cache/{instance,slots,markers}.rs`).
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the

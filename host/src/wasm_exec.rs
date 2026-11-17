@@ -215,6 +215,12 @@ pub(crate) struct ExecCtx {
     compile_sched: Option<Arc<crate::compile_cache::sched::Scheduler>>,
     /// Bytes the host refused to compile, answered again without a child.
     compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
+    /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
+    lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
+    /// An isolation worker remembers refusals as files its siblings share (ADR-0164 D4).
+    lazy_markers: Option<crate::compile_cache::markers::Markers>,
+    /// First-use compiles in flight, by sha, so concurrent callers share one compile.
+    lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
     /// Boot's compiles may use the child's compile threads; a request's never do.
     compile_parallel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -572,6 +578,15 @@ impl ExecCtx {
 
     /// [`pre_for_sha`](Self::pre_for_sha) that tells a link failure apart from a load failure.
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        match self.lazy_compiler() {
+            Some(lazy) => self.pre_for_sha_lazy(&lazy, sha),
+            None => self.pre_for_sha_in_process(sha),
+        }
+    }
+
+    /// The first-use compile in this process, under the cache lock. Only executors built without a compile
+    /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
+    fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
             let p = p.clone();
@@ -582,18 +597,109 @@ impl ExecCtx {
         let bytes = self.load_blob(sha)?;
         let (component, pending) = crate::compile_cache::load_component_deferred(self.compile_cache.as_deref(), &self.engine, &bytes)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let built = match self.linker.instantiate_pre(&component) {
-            Ok(ip) => PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
-                .map(Arc::new)
-                .map_err(|e| PreError::Other(InvokeError::Trap(e.to_string()))),
-            Err(e) => Err(PreError::Link(e.into())),
-        };
+        let built = self.pre_of(&component);
         if let Ok(pre) = &built {
             cache.insert(sha.to_string(), pre.clone());
         }
         // The entry's write can wait on the bound lock, so it runs after the guard drops: a warm call
         // never queues behind a cold load (ADR-0172 D9).
         drop(cache);
+        if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+            pending.store(disk);
+        }
+        built
+    }
+
+    fn pre_of(&self, component: &Component) -> std::result::Result<VerbPre, PreError> {
+        match self.linker.instantiate_pre(component) {
+            Ok(ip) => PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
+                .map(Arc::new)
+                .map_err(|e| PreError::Other(InvokeError::Trap(e.to_string()))),
+            Err(e) => Err(PreError::Link(e.into())),
+        }
+    }
+
+    /// How a first use compiles in a child; `None` when this executor compiles in process.
+    fn lazy_compiler(&self) -> Option<crate::compile_cache::lazy::LazyCompiler> {
+        let crate::compile_child::CompileMode::Child(cfg) = &self.compile_mode else { return None };
+        Some(crate::compile_cache::lazy::LazyCompiler {
+            cfg: cfg.clone(),
+            engine: self.engine.clone(),
+            cache: self.compile_cache.clone(),
+            sched: self.compile_sched.clone()?,
+            negative: match &self.lazy_markers {
+                Some(m) => crate::compile_cache::lazy::Negative::Files(m.clone()),
+                None => crate::compile_cache::lazy::Negative::Memory(self.lazy_negative.clone()),
+            },
+            #[cfg(test)]
+            seams: Some(self.seams.clone()),
+        })
+    }
+
+    /// A first use outside the cache lock, one compile per sha (ADR-0164 D3). A cached sha never waits on another's.
+    fn pre_for_sha_lazy(&self, lazy: &crate::compile_cache::lazy::LazyCompiler, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
+        let deadline = lazy_deadline();
+        loop {
+            let hit = self.pre_cache.lock_safe().get(sha).cloned();
+            if let Some(p) = hit {
+                self.note_cache_use(sha);
+                return Ok(p);
+            }
+            match self.lazy_flights.join(sha, deadline) {
+                Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
+                Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
+                // Built: the leader cached it, so the next pass hits. Nothing shared: this caller takes the lead.
+                Role::Follower(_) => continue,
+                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline),
+            }
+        }
+    }
+
+    fn lead_lazy(
+        &self,
+        lazy: &crate::compile_cache::lazy::LazyCompiler,
+        lead: crate::compile_cache::lazy::Lead,
+        sha: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::Shared;
+        // A flight that ended between this caller's miss and its election has already cached the sha.
+        let hit = self.pre_cache.lock_safe().get(sha).cloned();
+        if let Some(p) = hit {
+            lead.finish(Some(Shared::Built));
+            return Ok(p);
+        }
+        // A remembered refusal answers before the blob is read.
+        if let Some(f) = digest_of_hex(sha).and_then(|d| lazy.remembered(&d)) {
+            lead.finish(Shared::of_failure(&f));
+            return Err(lazy_invoke_error(&f).into());
+        }
+        let bytes = match self.load_blob(sha) {
+            Ok(b) => b,
+            Err(e) => {
+                lead.finish(None);
+                return Err(e.into());
+            }
+        };
+        let (component, pending) = match lazy.compile(&bytes, deadline) {
+            Ok(x) => x,
+            Err(f) => {
+                lead.finish(Shared::of_failure(&f));
+                return Err(lazy_invoke_error(&f).into());
+            }
+        };
+        let built = self.pre_of(&component);
+        if let Ok(pre) = &built {
+            self.pre_cache.lock_safe().insert(sha.to_string(), pre.clone());
+        }
+        lead.finish(match &built {
+            Ok(_) => Some(Shared::Built),
+            Err(PreError::Link(e)) => Some(Shared::Link(format!("{e:#}"))),
+            Err(_) => None,
+        });
+        // Written after the cache lock is free and the followers are released (ADR-0172 D9).
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
             pending.store(disk);
         }
@@ -622,6 +728,56 @@ impl ExecCtx {
     /// The registered runtime for a source media type (ADR-0024), if any.
     fn script_runtime(&self, media_type: &str) -> Option<ScriptRuntime> {
         self.script_runners.lock_safe().get(media_type).cloned()
+    }
+}
+
+thread_local! {
+    /// When the request on this thread ends; a first-use compile stops by it (ADR-0164 D4).
+    static REQUEST_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct RequestDeadlineScope(Option<std::time::Instant>);
+
+impl Drop for RequestDeadlineScope {
+    fn drop(&mut self) {
+        REQUEST_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+
+/// Run `f` with the request's deadline known to any first-use compile it causes.
+pub(crate) fn with_request_deadline<R>(deadline: Option<std::time::Instant>, f: impl FnOnce() -> R) -> R {
+    let _restore = RequestDeadlineScope(REQUEST_DEADLINE.with(|c| c.replace(deadline)));
+    f()
+}
+
+/// When the request on this thread ends, if the timeout layer set one.
+pub(crate) fn request_deadline() -> Option<std::time::Instant> {
+    REQUEST_DEADLINE.with(std::cell::Cell::get)
+}
+
+/// The earlier of the request's deadline and the running tree's, if either is known. A composed call's
+/// compile ends at the root's; a hook or schedule firing has only its tree's.
+fn lazy_deadline() -> Option<std::time::Instant> {
+    let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
+    let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    // A worker's own deadline ends the compile too, so it is cut as a deadline and not killed with the worker.
+    let tree = match (tree, WORKER_DEADLINE.get().copied()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match (request, tree) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// What a failed first-use compile answers (ADR-0164 D6).
+fn lazy_invoke_error(f: &crate::compile_cache::lazy::LazyFailure) -> InvokeError {
+    use crate::compile_child::Class;
+    match f.class {
+        Class::Deadline => InvokeError::Timeout,
+        Class::Cpu | Class::Busy | Class::OomKilled => InvokeError::Busy { detail: f.detail.clone(), retry_after_secs: f.retry_after.max(1) },
+        _ => InvokeError::Internal(f.detail.clone()),
     }
 }
 
@@ -2333,6 +2489,7 @@ impl HostState {
                 format!("verb '{}' is not granted the compose capability", self.verb),
             ));
         }
+        let verb = crate::registry::join_verb_alias(&verb).into_owned();
         // Declared call graph (deny-by-default): an exact route, or a declared
         // `*:<verbName>` pattern admitting any object path (ADR-0043).
         if !call_allowed(&self.allowed_calls, &verb) {
@@ -4090,6 +4247,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // guest through the synchronous `set-at` and `require_resolved` in
         // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
         InvokeError::Unavailable(m) | InvokeError::Superseded(m) => ie("unavailable", m),
+        InvokeError::Busy { detail, .. } => ie("unavailable", detail),
         InvokeError::Internal(m) => ie("internal", m),
         // A host rule's own reserved code, honored verbatim (ADR-0094's
         // creating-write rule) — the same shape a guest's structured error takes.
@@ -5499,10 +5657,24 @@ impl WasmtimeExecutor {
         self.ctx.compile_mode = mode;
     }
 
+    /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
+    pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
+        self.ctx.lazy_markers = Some(markers);
+    }
+
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
+    /// The limits, pool and compile-child binary an isolation parent hands its workers: memory MiB, CPU seconds,
+    /// artifact cap, slots and executable.
+    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize, std::path::PathBuf)> {
+        let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
+        let slots = self.ctx.compile_sched.as_ref()?.slots();
+        let (mem, cpu, cap) = cfg.limits();
+        Some((mem, cpu, cap, slots, cfg.exe().to_path_buf()))
+    }
+
     /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
     pub(crate) fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };

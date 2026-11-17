@@ -87,10 +87,32 @@ pub struct WireRequest {
     /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_epoch: Option<String>,
+    /// ADR-0164 D5: the parent's resolved compile limits and pool, so a worker's cache-miss compile runs under
+    /// them and never under its own environment. Absent when the parent compiles in process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<WireCompile>,
     /// Present for an HTTP entry (ADR-0161 D10): what the worker's root frame sees and the pin of the
     /// record the parent resolved. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_entry: Option<WireHttpEntry>,
+}
+
+/// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WireCompile {
+    /// The compile child the parent resolved (`HostBuilder::compile_child_exe` or its own binary); a worker spawns it.
+    pub exe: std::path::PathBuf,
+    pub memory_mb: u64,
+    pub cpu_seconds: u32,
+    pub artifact_cap: u64,
+    /// The pool's slot count.
+    pub slots: usize,
+    /// The parent's instance id (128 random bits, lowercase hex): the worker's slot and marker directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Unix-epoch milliseconds at which the request that caused this run ends, so a lazy compile stops by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_deadline_unix_ms: Option<u64>,
 }
 
 /// The only value of `WireHttpEntry.mark` the worker honours.
@@ -418,6 +440,12 @@ fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
     now.saturating_add(timeout_ms - wasm_deadline_margin_ms(timeout_ms))
 }
 
+/// The unix-epoch milliseconds at which the monotonic `at` falls.
+fn unix_ms_of(at: std::time::Instant) -> u64 {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    now_ms.saturating_add(at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64)
+}
+
 pub fn b64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
@@ -494,6 +522,8 @@ pub struct ProcessExecutor {
     /// needs no filesystem store.
     data_dir: Option<String>,
     exe: PathBuf,
+    /// This host's slice of the compile-cache root; `None` when it has no compile pool or no cache.
+    instance: Option<crate::compile_cache::instance::Instance>,
     worker_timeout_ms: u64,
     /// The most worker stdout the parent reads (see [`worker_stdout_limit`]).
     stdout_limit: usize,
@@ -514,7 +544,18 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -
 }
 
 impl ProcessExecutor {
-    pub fn new(inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
+    pub fn new(mut inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
+        // ADR-0164 D4: with a compile pool and a cache root, this host's workers share the pool through lock files
+        // under its own instance directory, and the parent's own compiles take the same files.
+        let instance = match (inner.compile_cache_root(), inner.compile_handoff()) {
+            (Some(root), Some((_, cpu_seconds, _, slots, _))) => {
+                let instance = crate::compile_cache::instance::Instance::create(&root)?;
+                let files = crate::compile_cache::slots::SlotFiles::new(instance.slots_dir().to_path_buf(), slots);
+                inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::with_slot_files(slots, cpu_seconds, files));
+                Some(instance)
+            }
+            _ => None,
+        };
         let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
@@ -528,6 +569,7 @@ impl ProcessExecutor {
             inner,
             data_dir,
             exe: std::env::current_exe()?,
+            instance,
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
@@ -588,7 +630,7 @@ impl ProcessExecutor {
 
     /// The fully-built worker command, before spawn: `RESTACT_WORKER=1`, the scrubbed
     /// environment, piped stdio. The cache key is never put in it (ADR-0119 D3).
-    fn worker_command(&self) -> Command {
+    pub(crate) fn worker_command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
         // Test builds only (restact#1030): the lib test binary mutates its own environment in
         // parallel, so a test-spawned worker inherits no RESTACT_* or OpenTelemetry variable it is not
@@ -649,6 +691,12 @@ impl ProcessExecutor {
             .env_remove("RESTACT_COMPILE_CACHE_DIR")
             .env_remove("RESTACT_COMPILE_CACHE_KEY_FILE")
             .env_remove("RESTACT_COMPILE_CACHE_MAX_BYTES")
+            // ADR-0164 D5: the compile limits travel in the hand-off too, so an environment the parent did not
+            // scrub cannot loosen a worker's compile.
+            .env_remove("RESTACT_COMPILE_MAX_MEMORY_MB")
+            .env_remove("RESTACT_COMPILE_CPU_SECONDS")
+            .env_remove("RESTACT_COMPILE_CONCURRENCY")
+            .env_remove("RESTACT_COMPILE_ALLOW_UNENFORCED")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -727,6 +775,15 @@ impl ProcessExecutor {
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.clone(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
+            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
+                exe,
+                memory_mb,
+                cpu_seconds,
+                artifact_cap,
+                slots,
+                instance: self.instance.as_ref().map(|i| i.id().to_string()),
+                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
+            }),
             http_entry: http.as_deref().map(|r| r.wire.clone()),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
@@ -1895,6 +1952,7 @@ mod tests {
             advertised_features: None,
             blob_scope: String::new(),
             replay_epoch: None,
+            compile: None,
             http_entry: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -5409,5 +5467,35 @@ mod tests {
             heavy.saturating_sub(light) >= globals * N4_OPS,
             "{N4_GLOBALS} multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
         );
+    }
+
+    // ---- ADR-0164 D5: the worker's environment carries no compile limit ------------
+
+    #[test]
+    fn the_worker_command_removes_every_compile_variable() {
+        // The hand-off carries the limits, so the environment must carry none (ADR-0164 D5). `env_remove` is reported
+        // whether or not the variable is set in the test's own environment.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+        let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+        let cmd = pe.worker_command();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for name in [
+            "RESTACT_COMPILE_MAX_MEMORY_MB",
+            "RESTACT_COMPILE_CPU_SECONDS",
+            "RESTACT_COMPILE_CONCURRENCY",
+            "RESTACT_COMPILE_ALLOW_UNENFORCED",
+            "RESTACT_COMPILE_CACHE_DIR",
+            "RESTACT_COMPILE_CACHE_KEY_FILE",
+            "RESTACT_COMPILE_CACHE_MAX_BYTES",
+        ] {
+            assert!(envs.iter().any(|(k, v)| *k == name && v.is_none()), "{name} is removed from the worker's environment");
+        }
+        for (k, v) in &envs {
+            if k.to_string_lossy().starts_with("RESTACT_COMPILE_") {
+                assert!(v.is_none(), "{k:?} reaches the worker with a value");
+            }
+        }
     }
 }

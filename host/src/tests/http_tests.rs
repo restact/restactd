@@ -21696,8 +21696,9 @@ const C1_HOOK_SRC: &str = r#"function invoke(i){ if (obj.path() !== "carolwitnes
 /// wildcard in the registry (it drops empty segments) but are NOT canonical.
 const C1_ROOT_SPELLINGS: [&str; 4] = ["/", "//", "/{id}", "//{id}/x"];
 
-/// Non-canonical spellings of a NON-root object path (leading, trailing, interior).
-const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a/", "a//b"];
+/// Non-canonical spellings of a NON-root object path (leading, trailing, interior). A single trailing
+/// `/` before `:verb` is the `/a/:verb` alias of `a:verb`, not a non-canonical path.
+const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a//", "a//b"];
 
 /// (a) Deploy: every non-canonical spelling x every reserved accessor and
 /// lifecycle hook name x {mem,fs} x {implicit,strict} x {non-operator, operator}

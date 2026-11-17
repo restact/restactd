@@ -650,7 +650,13 @@ impl RestactMcpServer {
         match name {
             INVOKE_VERB_TOOL => {
                 let origin = request_origin(&headers);
-                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin).await
+                // The timeout layer's deadline for this POST, so a first-use compile ends with the request.
+                let deadline = context
+                    .extensions
+                    .get::<axum::http::request::Parts>()
+                    .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
+                    .map(|d| d.0);
+                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
             }
             LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
@@ -662,6 +668,7 @@ impl RestactMcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_verb(
         &self,
         args: JsonObject,
@@ -670,6 +677,7 @@ impl RestactMcpServer {
         deleg: Option<crate::delegation::Delegation>,
         version: Option<&ProtocolVersion>,
         origin: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -681,7 +689,8 @@ impl RestactMcpServer {
                 None,
             ));
         };
-        let route = route.to_string();
+        // The `a/:x` spelling is the route `a:x`, as on `/v1`.
+        let route = crate::registry::join_verb_alias(route).into_owned();
 
         // HTTP parity (ADR-0138 D7): a dot segment is `400 invalid-input`, an unaddressable route
         // `404 not-found`, a route that resolves to no verb `404 verb-not-deployed`.
@@ -728,9 +737,9 @@ impl RestactMcpServer {
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             if kind == VerbKind::Function {
-                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor).await
+                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor, deadline).await
             } else {
-                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor).await
+                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor, deadline).await
             }
         } else if kind == VerbKind::Function {
             invoke_op(
@@ -742,10 +751,11 @@ impl RestactMcpServer {
                 crate::Preconditions::default(),
                 crate::collect_request_headers(&headers, &deleg),
                 deleg.as_ref().map(|d| d.actor.clone()),
+                deadline,
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }

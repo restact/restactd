@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+use super::slots::{SlotFiles, SlotGuard};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
 
@@ -83,12 +84,16 @@ pub struct Scheduler {
     slots: usize,
     cpu_seconds: u32,
     state: Mutex<State>,
+    /// Under isolation the instance's slot files: a lease also holds one, so the parent and its workers share a pool.
+    files: Option<SlotFiles>,
 }
 
 /// A slot. Its drop frees the slot and grants the next waiter; whoever owns the compile holds it until the
 /// child is reaped and the hand-off is done.
 pub struct Lease {
     sched: Arc<Scheduler>,
+    /// Dropped after the in-process count is released.
+    _file: Option<SlotGuard>,
 }
 
 impl Drop for Lease {
@@ -99,7 +104,26 @@ impl Drop for Lease {
 
 impl Scheduler {
     pub fn new(slots: usize, cpu_seconds: u32) -> Arc<Self> {
-        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()) })
+        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: None })
+    }
+
+    /// A scheduler whose every lease also holds one of `files`' slots (isolation).
+    pub fn with_slot_files(slots: usize, cpu_seconds: u32, files: SlotFiles) -> Arc<Self> {
+        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: Some(files) })
+    }
+
+    /// Finish a grant: take a slot file within what is left of `wait`, or give the grant back.
+    async fn with_file(self: &Arc<Self>, started: Instant, wait: Duration) -> Option<Lease> {
+        let lease = Lease { sched: self.clone(), _file: None };
+        let Some(files) = &self.files else { return Some(lease) };
+        let guard = files.acquire_async(wait.saturating_sub(started.elapsed())).await?;
+        let mut lease = lease;
+        lease._file = Some(guard);
+        Some(lease)
+    }
+
+    pub fn slots(&self) -> usize {
+        self.slots
     }
 
     #[cfg(test)]
@@ -152,40 +176,46 @@ impl Scheduler {
     pub async fn acquire(self: &Arc<Self>, key: &str, deadline: Option<Duration>) -> Result<Lease, Admission> {
         #[cfg(debug_assertions)]
         assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
-        let (rx, id) = {
-            let mut st = self.state.lock_safe();
-            if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() {
-                st.running += 1;
-                return Ok(Lease { sched: self.clone() });
-            }
-            let depth = st.queues.get(key).map_or(0, VecDeque::len);
-            if depth >= QUEUE_DEPTH {
-                let detail = if key == "anonymous" {
-                    "too many compiles are waiting from anonymous callers, who share one queue on this host"
-                } else {
-                    "too many compiles are waiting for this caller"
-                };
-                return Err(Admission { kind: AdmissionKind::QueueFull, detail: detail.to_string() });
-            }
-            if st.waiting >= HOST_WAITING {
-                return Err(Admission { kind: AdmissionKind::HostFull, detail: BUSY_DETAIL.to_string() });
-            }
-            let (tx, rx) = oneshot::channel();
-            let id = st.next_id;
-            st.next_id += 1;
-            if depth == 0 {
-                st.ring.push_back(key.to_string());
-            }
-            st.queues.entry(key.to_string()).or_default().push_back(Waiter { id, grant: tx });
-            st.waiting += 1;
-            (rx, id)
-        };
-        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, rx, armed: true, priority: false };
+        let started = Instant::now();
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
         let wait = match deadline {
             Some(d) => d.saturating_sub(cpu),
             None => cpu,
         };
+        let queued = {
+            let mut st = self.state.lock_safe();
+            if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() {
+                st.running += 1;
+                None
+            } else {
+                let depth = st.queues.get(key).map_or(0, VecDeque::len);
+                if depth >= QUEUE_DEPTH {
+                    let detail = if key == "anonymous" {
+                        "too many compiles are waiting from anonymous callers, who share one queue on this host"
+                    } else {
+                        "too many compiles are waiting for this caller"
+                    };
+                    return Err(Admission { kind: AdmissionKind::QueueFull, detail: detail.to_string() });
+                }
+                if st.waiting >= HOST_WAITING {
+                    return Err(Admission { kind: AdmissionKind::HostFull, detail: BUSY_DETAIL.to_string() });
+                }
+                let (tx, rx) = oneshot::channel();
+                let id = st.next_id;
+                st.next_id += 1;
+                if depth == 0 {
+                    st.ring.push_back(key.to_string());
+                }
+                st.queues.entry(key.to_string()).or_default().push_back(Waiter { id, grant: tx });
+                st.waiting += 1;
+                Some((rx, id))
+            }
+        };
+        let busy = || Admission { kind: AdmissionKind::NoSlot, detail: BUSY_DETAIL.to_string() };
+        let Some((rx, id)) = queued else {
+            return self.with_file(started, wait).await.ok_or_else(busy);
+        };
+        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, rx, armed: true, priority: false };
         let granted = match tokio::time::timeout(wait, &mut guard.rx).await {
             Ok(Ok(())) => true,
             // The grant can land as the timer fires.
@@ -193,10 +223,10 @@ impl Scheduler {
         };
         if granted {
             guard.armed = false;
-            return Ok(Lease { sched: self.clone() });
+            return self.with_file(started, wait).await.ok_or_else(busy);
         }
         drop(guard);
-        Err(Admission { kind: AdmissionKind::NoSlot, detail: BUSY_DETAIL.to_string() })
+        Err(busy())
     }
 }
 
@@ -209,26 +239,46 @@ impl Scheduler {
     /// A slot in the priority class: ahead of every deploy queue, behind nobody but earlier priority waiters,
     /// waiting at most one backstop and past the queue bounds. `None`: no slot in time, nothing was taken.
     pub async fn acquire_priority(self: &Arc<Self>) -> Option<Lease> {
-        let (rx, id) = {
+        self.acquire_priority_within(self.backstop()).await
+    }
+
+    /// A lazy compile's slot: the priority class, waiting at most what is left of the invocation's deadline
+    /// after the compile's own CPU limit, never past one backstop, and with no deadline for the CPU limit, as
+    /// a deploy does. A free slot starts at once.
+    pub async fn acquire_lazy(self: &Arc<Self>, deadline: Option<Duration>) -> Option<Lease> {
+        let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
+        let wait = deadline.map_or(cpu, |d| d.saturating_sub(cpu).min(self.backstop()));
+        self.acquire_priority_within(wait).await
+    }
+
+    async fn acquire_priority_within(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
+        #[cfg(debug_assertions)]
+        assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
+        let started = Instant::now();
+        let queued = {
             let mut st = self.state.lock_safe();
             if st.running < self.slots && st.priority.is_empty() {
                 st.running += 1;
-                return Some(Lease { sched: self.clone() });
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let id = st.next_id;
+                st.next_id += 1;
+                st.priority.push_back(Waiter { id, grant: tx });
+                Some((rx, id))
             }
-            let (tx, rx) = oneshot::channel();
-            let id = st.next_id;
-            st.next_id += 1;
-            st.priority.push_back(Waiter { id, grant: tx });
-            (rx, id)
+        };
+        let Some((rx, id)) = queued else {
+            return self.with_file(started, wait).await;
         };
         let mut guard = WaitGuard { sched: self.clone(), key: String::new(), id, rx, armed: true, priority: true };
-        let granted = match tokio::time::timeout(self.backstop(), &mut guard.rx).await {
+        let granted = match tokio::time::timeout(wait, &mut guard.rx).await {
             Ok(Ok(())) => true,
             _ => matches!(guard.rx.try_recv(), Ok(())),
         };
         if granted {
             guard.armed = false;
-            return Some(Lease { sched: self.clone() });
+            return self.with_file(started, wait).await;
         }
         None
     }
@@ -400,12 +450,125 @@ impl NegativeCache {
     }
 }
 
+/// How long a lazy refused or memory refusal is remembered.
+const LAZY_TTL: Duration = Duration::from_secs(600);
+/// How long a repeated CPU refusal is remembered; CPU depends on load, so it is short.
+const LAZY_CPU_TTL: Duration = Duration::from_secs(60);
+/// Entries kept per cache (ADR-0164 D4); a deploy flood cannot churn these out, they are separate.
+const LAZY_CAP: usize = 512;
+
+/// What a remembered lazy refusal answers with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Remembered {
+    pub class: Class,
+    /// Whole seconds left on the entry, at least 1.
+    pub retry_after: u64,
+}
+
+/// Stored components the host refused to compile at first use (ADR-0164 D4). Apart from the deploy cache so cheap
+/// deploy refusals cannot evict these. Refused and memory live ten minutes; a CPU refusal is stored only after
+/// two in a row for the same tuple, for a minute, because it depends on load and must not be pinned by one bad moment.
+pub(crate) struct LazyNegativeCache {
+    entries: HashMap<[u8; 32], (Class, Instant)>,
+    streaks: HashMap<[u8; 32], u32>,
+}
+
+impl Default for LazyNegativeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LazyNegativeCache {
+    pub(crate) fn new() -> Self {
+        LazyNegativeCache { entries: HashMap::new(), streaks: HashMap::new() }
+    }
+
+    /// Note a refusal. A refused or memory entry or a success ends a CPU streak, and a stored CPU entry starts the
+    /// next one from zero, so each stored minute follows two fresh refusals in a row. Busy, deadline, oom-kill and
+    /// crash say nothing about the bytes: they are neither stored nor counted, and leave the streak as it is.
+    pub(crate) fn record(&mut self, tuple: [u8; 32], class: Class, now: Instant) {
+        let ttl = match class {
+            Class::Refused | Class::Memory => {
+                self.streaks.remove(&tuple);
+                LAZY_TTL
+            }
+            Class::Cpu => {
+                let n = self.streaks.entry(tuple).or_insert(0);
+                *n += 1;
+                if *n < 2 {
+                    self.trim(now);
+                    return;
+                }
+                self.streaks.remove(&tuple);
+                LAZY_CPU_TTL
+            }
+            _ => return,
+        };
+        self.trim(now);
+        self.entries.insert(tuple, (class, now + ttl));
+    }
+
+    /// A compile of `tuple` succeeded: a CPU streak is over.
+    pub(crate) fn record_ok(&mut self, tuple: [u8; 32]) {
+        self.streaks.remove(&tuple);
+    }
+
+    /// Keep both maps under the cap: expired entries go first, then the one expiring soonest.
+    fn trim(&mut self, now: Instant) {
+        if self.entries.len() >= LAZY_CAP {
+            self.entries.retain(|_, (_, t)| *t > now);
+            if self.entries.len() >= LAZY_CAP {
+                if let Some(k) = self.entries.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k) {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        if self.streaks.len() >= LAZY_CAP {
+            if let Some(k) = self.streaks.keys().next().copied() {
+                self.streaks.remove(&k);
+            }
+        }
+    }
+
+    /// The remembered answer for `tuple`, if it is still live.
+    pub(crate) fn get(&mut self, tuple: [u8; 32], now: Instant) -> Option<Remembered> {
+        match self.entries.get(&tuple) {
+            Some((_, t)) if *t <= now => {
+                self.entries.remove(&tuple);
+                None
+            }
+            Some((class, t)) => Some(Remembered { class: *class, retry_after: t.saturating_duration_since(now).as_secs().max(1) }),
+            None => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup(&mut self, tuple: [u8; 32], now: Instant) -> bool {
+        self.get(tuple, now).is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
+
+    /// A lazy waiter with no deadline waits the compile's CPU limit for a slot, as a deploy does, not the backstop.
+    #[test]
+    fn a_lazy_waiter_with_no_deadline_gives_up_after_the_cpu_limit() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let _held = sched.acquire("k", None).await.expect("a free slot");
+            let t = std::time::Instant::now();
+            assert!(sched.acquire_lazy(None).await.is_none(), "the one slot stays held");
+            let took = t.elapsed();
+            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "gave up at the CPU limit (1 s), not the 3 s backstop: {took:?}");
+        });
+    }
 
     /// A dropped waiter whose turn comes in the gap before its guard takes the lock must not free a slot
     /// it never held (ADR-0164 D4: running never undercounts, or more children run than the slots allow).

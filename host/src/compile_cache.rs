@@ -24,8 +24,12 @@ use wasmtime::component::Component;
 use wasmtime::Engine;
 
 pub mod sched;
+pub mod slots;
+pub(crate) mod instance;
+pub mod markers;
 mod bound;
 mod charge;
+pub(crate) mod lazy;
 
 pub use bound::{Seen, StoreCtx};
 
@@ -188,7 +192,6 @@ impl CompileCacheConfig {
         self
     }
 
-    #[cfg(test)]
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -632,7 +635,7 @@ pub fn load_component_with(
     let Some(cache) = cache else {
         return match mode {
             CompileMode::InProcess => compile(engine, bytes).map_err(|e| CompileFailure::in_process(&e)),
-            CompileMode::Child(cfg) => child_compile(cfg, None, &Fingerprint::of(engine), engine, &digest, bytes, cfg.drive_options(), None),
+            CompileMode::Child(cfg) => child_compile(cfg, None, &Fingerprint::of(engine), engine, &digest, bytes, cfg.drive_options(), None, None),
         };
     };
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -656,12 +659,12 @@ pub fn load_component_with(
             return Ok(component);
         }
     };
-    child_compile(cfg, Some((cache, &path, &hex, seen)), &cache.fp, engine, &digest, bytes, cfg.drive_options(), None)
+    child_compile(cfg, Some((cache, &path, &hex, seen)), &cache.fp, engine, &digest, bytes, cfg.drive_options(), None, None)
 }
 
 /// A verified entry for `digest`, counted and its use recorded (ADR-0172 D1); otherwise what the
 /// caller saw. An unusable entry is counted, logged once and treated as absent, and is never refreshed.
-fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: &Path) -> Result<Component, Seen> {
+pub(crate) fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: &Path) -> Result<Component, Seen> {
     match read_entry(path, cache.cfg.max_entry_bytes) {
         Ok(Some(found)) => match restact_cwasm::open(engine, &cache.cfg.key, &cache.fp, digest, &found.bytes) {
             Ok(c) => {
@@ -732,7 +735,7 @@ pub fn load_component_deferred(
 /// the cache key (verify first), open it, and write the entry only if it opens. With the cache off the parent opens the
 /// artifact under the per-compile key and writes nothing.
 #[allow(clippy::too_many_arguments)]
-fn child_compile(
+pub(crate) fn child_compile(
     cfg: &ChildConfig,
     cache: Option<(&CompileCache, &Path, &str, Seen)>,
     fp: &Fingerprint,
@@ -741,16 +744,18 @@ fn child_compile(
     bytes: &[u8],
     opts: DriveOptions,
     cancel: Option<Arc<AtomicBool>>,
+    // A call path writes its entry after it has dropped its own locks (ADR-0172 B5): the entry lands here, unwritten.
+    deferred: Option<&mut Option<PendingEntry>>,
 ) -> Result<Component, CompileFailure> {
     let crash = |what: &str| {
         tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
-        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
+        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None }
     };
     // The tag verified, so an artifact this engine refuses is the upload's shape (the child's engine does not
     // run the pooling allocator's checks), not a host fault (ADR-0164 D6).
     let opened = |e: restact_cwasm::Error| match e {
         restact_cwasm::Error::Artifact(detail) => {
-            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail }
+            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail, status: None }
         }
         other => crash(&other.to_string()),
     };
@@ -774,7 +779,10 @@ fn child_compile(
                 restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| crash(&e.to_string()))?;
                 // Opened first, so an artifact this engine refuses never reaches the disk.
                 let component = restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(opened)?;
-                cache.store(path, hex, &entry, &StoreCtx::deploy(seen));
+                match deferred {
+                    Some(slot) => *slot = Some(PendingEntry { path: path.to_path_buf(), hex: hex.to_string(), sealed: entry, seen }),
+                    None => cache.store(path, hex, &entry, &StoreCtx::deploy(seen)),
+                }
                 Ok(component)
             }
             None => restact_cwasm::open(engine, &per_compile, fp, digest, &entry).map_err(opened),
@@ -1018,7 +1026,7 @@ impl DeployCompiler {
         let remembered = self.negative.lock_safe().get(tuple, std::time::Instant::now());
         if let Some(detail) = remembered {
             charge.arm();
-            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail }), Some(digest));
+            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail, status: None }), Some(digest));
         }
         // Measured here and again after the wait, so the hash and lookup hop and the queue both count against it.
         let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
@@ -1079,6 +1087,7 @@ impl DeployCompiler {
                     bytes,
                     opts,
                     Some(flag),
+                    None,
                 )
                 .map_err(Some)
             })
@@ -1102,7 +1111,7 @@ impl DeployCompiler {
 }
 
 fn crash_failure() -> CompileFailure {
-    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
+    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None }
 }
 
 /// Debug builds only: a script-driven pause in the deploy's cache-hit hop, so a black-box suite can hold
@@ -1125,7 +1134,7 @@ fn deploy_hit_pause() {}
 /// suite can hold the one slot. It parks only once `<dir>/arm` exists, so a setup deploy runs through; then it
 /// writes `<dir>/reached` and waits (20 ms polls, at most 60 s) for `<dir>/release`. Absent from a release build.
 #[cfg(debug_assertions)]
-fn deploy_handoff_pause() {
+pub(crate) fn deploy_handoff_pause() {
     let Some(dir) = std::env::var_os("RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR") else { return };
     let dir = PathBuf::from(dir);
     if !dir.join("arm").exists() {
@@ -1139,7 +1148,7 @@ fn deploy_handoff_pause() {
 }
 
 #[cfg(not(debug_assertions))]
-fn deploy_handoff_pause() {}
+pub(crate) fn deploy_handoff_pause() {}
 
 // ------------------------------------------------------------------------------- test seams
 

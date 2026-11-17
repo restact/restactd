@@ -120,13 +120,23 @@ The binary cannot be re-executed as its compile child, or the child's engine dif
 
 With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because workers load components from the cache.
 
+Under `RESTACT_ISOLATION=process` the host also makes `slots/<id>/` and `refused/<id>/` directories under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.
+
+### Refuses to start: the compile cache cannot hold this host's pool files
+
+```text
+fatal: the compile cache <dir> cannot hold this host's pool files (<error>); under RESTACT_ISOLATION=process make it writable on a filesystem where flock works, or point RESTACT_COMPILE_CACHE_DIR at one
+```
+
+Under `RESTACT_ISOLATION=process` the host keeps its compile slot and marker files under the cache directory. The directory is read-only, not writable by the server's user, or on a filesystem without working `flock`. Make it writable on a local filesystem, or point `RESTACT_COMPILE_CACHE_DIR` at one. Without process isolation the same condition only makes the cache read-only (next entry).
+
 ### Compile cache is read-only
 
 ```text
 warning: compile cache: cannot lock <dir>/bound (<error>); the cache is read-only for this process: compiled components still load from it, and none are written
 ```
 
-The host keeps the cache bounded with a lock file in the cache directory, and the directory's filesystem would not grant it. Some network and FUSE mounts do not support `flock`. The same warning appears when `bound` or `inflight` in the directory is not a private file or directory owned by the server's user. The host still starts, and entries already in the cache still load, but nothing new is written: each new verb compiles on every load from disk, which under `RESTACT_ISOLATION=process` is every request. Move `RESTACT_COMPILE_CACHE_DIR` to a local filesystem. If the lock is only busy (another process holds it past 10 seconds at boot), the host warns and the cache stays writable.
+The host keeps the cache bounded with a lock file in the cache directory, and the directory's filesystem would not grant it. Some network and FUSE mounts do not support `flock`. The same warning appears when `bound` or `inflight` in the directory is not a private file or directory owned by the server's user. The host still starts, and entries already in the cache still load, but nothing new is written: each new verb compiles on every load from disk. Under `RESTACT_ISOLATION=process` an unwritable directory or one without working `flock` refuses boot instead (previous entry); a `bound` or `inflight` entry the server's user does not own still only makes the cache read-only there. Move `RESTACT_COMPILE_CACHE_DIR` to a local filesystem. If the lock is only busy (another process holds it past 10 seconds at boot), the host warns and the cache stays writable.
 
 ### Egress boot refusals
 
@@ -272,6 +282,16 @@ A deleted root has to be re-created before its owner's descendants can be reache
 ```
 
 The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
+
+### `500 internal` or `503` on the first call to a stored verb
+
+```json
+{"detail":"the stored component could not be compiled within this host's compile limits","restact_code":"internal",…}
+```
+
+A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component.
+
+A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
 
 ### `500 invalid-verb-response` from an HTTP verb
 

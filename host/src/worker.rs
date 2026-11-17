@@ -51,6 +51,28 @@ fn build_worker_executor(
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
 }
 
+/// The monotonic instant of a unix-epoch millisecond time; a past one is now.
+fn instant_of_unix_ms(ms: u64) -> std::time::Instant {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    std::time::Instant::now() + std::time::Duration::from_millis(ms.saturating_sub(now_ms))
+}
+
+/// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
+/// handed over and never the worker's own environment, inside the parent instance's slot files, spawning the
+/// binary the parent resolved. A hand-over the worker cannot install is refused: compiling in this process
+/// would skip the memory cap.
+fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile) -> Result<(), String> {
+    let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else {
+        return Err("compile hand-over names no valid instance".into());
+    };
+    let cfg = compile_child::ChildConfig::new(c.exe.clone()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
+    exec.set_compile_mode(compile_child::CompileMode::Child(cfg));
+    let files = compile_cache::slots::SlotFiles::new(root.join("slots").join(id), c.slots);
+    exec.set_compile_scheduler(compile_cache::sched::Scheduler::with_slot_files(c.slots, c.cpu_seconds, files));
+    exec.set_lazy_markers(compile_cache::markers::Markers::open(root.join("refused").join(id)));
+    Ok(())
+}
+
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
 /// reply can tell the parent (ADR-0161 D21).
 pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
@@ -128,7 +150,12 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if !req.blob_scope.is_empty() {
             store::set_worker_blob_scope(&req.blob_scope);
         }
+        let cache_root = compile_cache.as_ref().map(|c| c.root().to_path_buf());
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
+        if let Some(c) = &req.compile {
+            let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
+            install_worker_compile(&mut exec, root, c).map_err(|m| anyhow::anyhow!(m))?;
+        }
         exec.set_ancestry_guard(ancestry_guard);
         if let Some(ms) = req.deadline_unix_ms {
             exec.set_compile_cache_deadline(ms);
@@ -166,7 +193,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let ((result, consumed_fuel, ran_produces, http, superseded), unknown_outcome) = run_in_request_context(|| delegation::with_invoke_actor(req.actor, || match &req.http_entry {
+        let request_deadline = req.compile.as_ref().and_then(|c| c.request_deadline_unix_ms).map(instant_of_unix_ms);
+        let ((result, consumed_fuel, ran_produces, http, superseded), unknown_outcome) = run_in_request_context(|| delegation::with_invoke_actor(req.actor, || wasm_exec::with_request_deadline(request_deadline, || match &req.http_entry {
             None => {
                 let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
                 (r, f, p, None, false)
@@ -192,7 +220,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     },
                 }
             }
-        }));
+        })));
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
