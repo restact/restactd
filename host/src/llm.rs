@@ -248,7 +248,7 @@ pub(crate) fn complete_for(
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
     let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, &mut out);
-    let DispatchOut { plane, provider } = out;
+    let DispatchOut { plane, provider, reserved } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
     // refusal before any `Prepared` exists).
@@ -256,6 +256,7 @@ pub(crate) fn complete_for(
         &req.connector,
         principal,
         requested_model.as_deref(),
+        reserved.as_ref().map(|(b, s)| (b.as_str(), *s)),
         &outcome,
     );
     meter(ctx, account, &outcome);
@@ -449,6 +450,9 @@ struct LlmConnectorRecord {
 struct DispatchOut {
     plane: Option<BudgetPlane>,
     provider: Option<&'static str>,
+    /// The budget root and reservation seq, set the moment the reserve succeeds, so the audit
+    /// line names them on every later exit, pre-send releases included.
+    reserved: Option<(String, u128)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -645,6 +649,14 @@ fn dispatch(
         fold_after_ms,
     )
     .map_err(budget_err)?;
+    out.reserved = Some((
+        budget_ref
+            .state_path
+            .strip_suffix("/state")
+            .unwrap_or(&budget_ref.state_path)
+            .to_string(),
+        reservation.seq,
+    ));
     // I5: `plane_out` is NOT set yet — everything from
     // here through the request build can still fail BEFORE the first byte of
     // the request leaves the socket, and a pre-send failure RELEASES the
@@ -811,12 +823,13 @@ fn audit(
     connector: &str,
     principal: &Principal,
     requested_model: Option<&str>,
+    reservation: Option<(&str, u128)>,
     outcome: &Result<MediatedResponse, LlmError>,
 ) {
     tracing::info!(
         target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM,
         "{}",
-        audit_line(connector, principal, requested_model, outcome)
+        audit_line(connector, principal, requested_model, reservation, outcome)
     );
 }
 
@@ -833,6 +846,7 @@ fn audit_line(
     connector: &str,
     principal: &Principal,
     requested_model: Option<&str>,
+    reservation: Option<(&str, u128)>,
     outcome: &Result<MediatedResponse, LlmError>,
 ) -> String {
     let (result, status) = match outcome {
@@ -841,12 +855,16 @@ fn audit_line(
     };
     format!(
         "llm-audit: connector={} principal={} provider={ANTHROPIC_MESSAGES_V1} model={} \
-         outcome={result} status={status} ts={}",
+         budget={} seq={} outcome={result} status={status} ts={}",
         egress::escape_for_audit(connector),
         principal.label(),
         requested_model
             .map(egress::escape_for_audit)
             .unwrap_or(std::borrow::Cow::Borrowed("-")),
+        reservation
+            .map(|(b, _)| egress::escape_for_audit(b))
+            .unwrap_or(std::borrow::Cow::Borrowed("-")),
+        reservation.map_or_else(|| "-".to_string(), |(_, n)| n.to_string()),
         crate::store::now_unix(),
     )
 }
@@ -1414,6 +1432,12 @@ mod tests {
 
     impl Listener {
         fn start(reply: Vec<u8>) -> Self {
+            Self::start_n(reply, 1)
+        }
+
+        /// Serves `connections` requests in turn with the same reply, for a test that makes
+        /// more than one call against one stub.
+        fn start_n(reply: Vec<u8>, connections: usize) -> Self {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
             // Bound on IPv4 loopback, and this thread's egress resolver is pinned to exactly that
@@ -1422,51 +1446,53 @@ mod tests {
             // nothing listens on. Every test here calls `complete` on its own thread, after its
             // latest `Listener::start`.
             let server = crate::tests::test_support::LoopbackServer::start("127.0.0.1:0", move |incoming| {
-                let Some(mut sock) = incoming.next() else {
-                    return;
-                };
-                // A single `read()` can return only the headers when ureq
-                // writes the headers and body as two separate syscalls — a
-                // real race under loopback, not a hypothetical: it flaked a
-                // body-content assertion here. Loop until the blank-line
-                // terminator AND `Content-Length` bytes of body have both
-                // arrived (or the peer closes), mirroring a real HTTP/1.1
-                // server rather than assuming one `read()` is the whole
-                // request.
-                let mut received: Vec<u8> = Vec::new();
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    let text = String::from_utf8_lossy(&received);
-                    let want = text.find("\r\n\r\n").map(|header_end| {
-                        let body_start = header_end + 4;
-                        let len: usize = text
-                            .lines()
-                            .find_map(|l| {
-                                l.strip_prefix("Content-Length:")
-                                    .or(l.strip_prefix("content-length:"))
-                            })
-                            .and_then(|v| v.trim().parse().ok())
-                            .unwrap_or(0);
-                        body_start + len
-                    });
-                    if let Some(want) = want {
-                        if received.len() >= want {
-                            break;
+                for _ in 0..connections {
+                    let Some(mut sock) = incoming.next() else {
+                        return;
+                    };
+                    // A single `read()` can return only the headers when ureq
+                    // writes the headers and body as two separate syscalls — a
+                    // real race under loopback, not a hypothetical: it flaked a
+                    // body-content assertion here. Loop until the blank-line
+                    // terminator AND `Content-Length` bytes of body have both
+                    // arrived (or the peer closes), mirroring a real HTTP/1.1
+                    // server rather than assuming one `read()` is the whole
+                    // request.
+                    let mut received: Vec<u8> = Vec::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let text = String::from_utf8_lossy(&received);
+                        let want = text.find("\r\n\r\n").map(|header_end| {
+                            let body_start = header_end + 4;
+                            let len: usize = text
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("Content-Length:")
+                                        .or(l.strip_prefix("content-length:"))
+                                })
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            body_start + len
+                        });
+                        if let Some(want) = want {
+                            if received.len() >= want {
+                                break;
+                            }
+                        }
+                        match sock.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => received.extend_from_slice(&buf[..n]),
+                            Err(_) => break,
                         }
                     }
-                    match sock.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => received.extend_from_slice(&buf[..n]),
-                        Err(_) => break,
+                    if !received.is_empty() {
+                        seen_w
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(String::from_utf8_lossy(&received).to_string());
+                        let _ = sock.write_all(&reply);
+                        let _ = sock.flush();
                     }
-                }
-                if !received.is_empty() {
-                    seen_w
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(String::from_utf8_lossy(&received).to_string());
-                    let _ = sock.write_all(&reply);
-                    let _ = sock.flush();
                 }
             });
             crate::egress::set_resolver_override(vec![server.addr]);
@@ -1875,13 +1901,13 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
+        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
         assert!(line.starts_with("llm-audit: "), "{line}");
         assert!(line.contains(&format!("connector={CONN}")), "{line}");
         assert!(line.contains("principal=alice"), "{line}");
         assert!(line.contains("provider=anthropic-messages/v1"), "{line}");
         assert!(line.contains("model=claude-3-5-sonnet"), "{line}");
-        assert!(line.contains("outcome=ok"), "{line}");
+        assert!(line.contains(" budget=ws/1/budget seq=7 outcome=ok"), "{line}");
         assert!(line.contains("status=200"), "{line}");
         assert!(line.contains("ts="), "{line}");
 
@@ -1889,9 +1915,9 @@ mod tests {
         // renders as `-` (the same "nothing to name" spelling the egress
         // audit line uses for its own absent fields).
         let err = Err(EgressError::new(LLM_UPSTREAM_ERROR, "detail never logged".to_string()));
-        let line = audit_line(CONN, &alice(), None, &err);
+        let line = audit_line(CONN, &alice(), None, None, &err);
         assert!(line.contains("outcome=llm-upstream-error"), "{line}");
-        assert!(line.contains("model=-"), "{line}");
+        assert!(line.contains("model=- budget=- seq=- outcome="), "{line}");
         assert!(!line.contains("detail never logged"), "{line}");
     }
 
@@ -1968,7 +1994,7 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
+        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
         assert!(
             !line.contains(CREDENTIAL),
             "the audit line must never carry the credential, even when the outcome's own body \
@@ -1979,7 +2005,7 @@ mod tests {
             LLM_UPSTREAM_ERROR,
             format!("provider said: {CREDENTIAL}"),
         ));
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), &err);
+        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), None, &err);
         assert!(
             !line.contains(CREDENTIAL),
             "the audit line must never carry the credential from an error's own detail either: \
@@ -2756,7 +2782,7 @@ mod tests {
     /// real principal. Two calls prove the seq is the call's own, not a constant.
     #[test]
     fn audit_line_names_the_budget_and_the_seq_of_the_ledger_row_the_call_wrote() {
-        let listener = Listener::start(ok_reply(OK_BODY));
+        let listener = Listener::start_n(ok_reply(OK_BODY), 2);
         let exec = executor_with(listener.port(), &[]);
         for expected_seq in 1..=2u128 {
             let (result, line) = capture_audit_line(|| {
