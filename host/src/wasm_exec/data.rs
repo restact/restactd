@@ -7087,6 +7087,59 @@ mod tests {
         );
     }
 
+    /// A mount slot under an anchor, with two inheritable declarations (`value` first) on a child
+    /// whose own `$policy` keeps the object-level gate from walking ancestors.
+    fn mount_slot_under_anchor(decls: &[&str]) -> (WasmtimeExecutor, Arc<crate::tests::fault_store_tests::FaultStore>, crate::store::Attrs) {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        for name in decls {
+            let mut pd = acl_pdef(name, PropScope::Instance, Subject::Public, Subject::Public);
+            pd.inherit = true;
+            exec.ctx.registry.insert("ws/", &format!("decl-{name}"), verb_owned_by("alice", pd));
+        }
+        seed(&exec, "ws/w1/secrets", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/w1/secrets/k", "alice", &[("p", "slot-p")]);
+        seed(&exec, "ws/w1/secrets/k/c", "alice", &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"]))]);
+        let attrs = exec.ctx.store.get_attrs("ws/w1/secrets/k/c").expect("child attrs");
+        (exec, fs, attrs)
+    }
+
+    /// The inherit walk reads every ancestor it passes, in the unmemoised order, even a mount slot
+    /// whose `value` is never inherited: a later pass in the same read judges that slot by the
+    /// anchor above it, so the anchor may not be fetched first.
+    #[test]
+    fn inherit_walk_reads_a_mount_slot_before_the_anchor_above_it() {
+        let (exec, fs, attrs) = mount_slot_under_anchor(&["value", "p"]);
+        let before = fs.get_attrs_log().len();
+        exec.ctx.read_object_from_attrs_held("ws/w1/secrets/k/c", &attrs, &bob()).expect("no fault");
+        let log = fs.get_attrs_log()[before..].to_vec();
+        let at = |p: &str| log.iter().position(|x| x == p);
+        let (slot, anchor) = (at("ws/w1/secrets/k"), at("ws/w1/secrets"));
+        assert!(slot.is_some() && anchor.is_some(), "both ancestors must be read: {log:?}");
+        assert!(slot < anchor, "the anchor was read before the mount slot: {log:?}");
+    }
+
+    /// A store fault on the mount slot fails the read closed (only `value` is declared, so nothing
+    /// else reads the slot), never as the anchor's value or a
+    /// farther holder's.
+    #[test]
+    fn store_fault_on_a_mount_slot_fails_the_inherit_walk_closed() {
+        let (exec, fs, attrs) = mount_slot_under_anchor(&["value"]);
+        seed(&exec, "ws/w1/secrets", "alice", &[
+            ("$policy", &policy_json(true, &["public"], &["owner"], &["owner"])),
+            ("value", "anchor-value"),
+            ("p", "anchor-p"),
+        ]);
+        fs.fail_get_attrs("ws/w1/secrets/k");
+        let got = exec.ctx.read_object_from_attrs_held("ws/w1/secrets/k/c", &attrs, &bob());
+        assert!(matches!(got, Err(InvokeError::Unavailable(_))), "a faulted mount slot must be Unavailable, got {got:?}");
+        assert!(fs.injected() > 0, "the injected fault on the mount slot was never exercised");
+    }
+
     /// An explicit small read bound ends the page short with a cursor; the pages together are the
     /// whole listing, in order, each (but the last) non-empty.
     #[test]
