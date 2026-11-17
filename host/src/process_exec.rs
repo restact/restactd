@@ -3073,7 +3073,8 @@ mod tests {
         pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
         assert!(Executor::verb_info(&pe, "wrk:llm").expect("deployed").granted_llm, "the verb must be granted llm");
 
-        let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
+        // The caller's subject is a marker the budget's state must never come to hold.
+        let alice = Principal { subject: Some("zzmark1549".to_string()), ..Default::default() };
         let err = pe
             .invoke("wrk:llm", Some(VerbKind::Action), &alice, Vec::new())
             .expect_err("a worker must refuse llm.complete");
@@ -3087,6 +3088,19 @@ mod tests {
         // Decoration, not the proof — see this test's own doc comment (I-3/m-4).
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(canary.hit_count(), 0, "the stub must see ZERO connections under process isolation");
+
+        // The refusal comes before any budget step: the state is as seeded and no ledger row exists.
+        let state = crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/state").expect("state readable");
+        assert_eq!(
+            state.get("totals").and_then(|v| v.as_str()),
+            Some(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#),
+            "a worker's refused llm call must leave the budget's totals untouched"
+        );
+        assert!(!format!("{state:?}").contains("zzmark1549"), "the caller's subject is nowhere in the state");
+        assert!(
+            crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/ledger/1").map_or(true, |a| a.is_empty()),
+            "no ledger row"
+        );
     }
 
     /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
