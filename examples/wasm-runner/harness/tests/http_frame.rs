@@ -302,3 +302,46 @@ fn the_pair_and_direct_mode_answer_an_http_verb_alike() {
         assert_eq!(p.trace, d.trace, "{label}");
     }
 }
+
+// 13. The fuel ledger sees an HTTP frame as it sees a plain one: one settle once the store exists,
+// whatever the outcome, and the same answer in both modes.
+
+fn settled(f: impl FnOnce(Doubles) -> Reply, d: Doubles) -> (Reply, Vec<u64>) {
+    let left = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = left.clone();
+    let r = f(d.with_settle(move |n| l.lock().expect("settle log").push(n)));
+    let seen = left.lock().expect("settle log").clone();
+    (r, seen)
+}
+
+#[test]
+fn an_http_frame_settles_once_on_every_outcome() {
+    let env = http_probe();
+    let cases: [(&str, &str, u64, u64, Option<&str>); 4] = [
+        ("ok", FULL, FUEL, MEMORY, None),
+        ("a returned error", r#"[{"op":"fail","code":"invalid-input","message":"e"}]"#, FUEL, MEMORY, Some("invalid-input")),
+        ("trap", r#"[{"op":"trap"}]"#, FUEL, MEMORY, Some("trap")),
+        ("cpu-budget", FULL, 1, MEMORY, Some("cpu-budget")),
+    ];
+    for (what, input, fuel, memory, code) in cases {
+        let (r, seen) = settled(|d| Pair::get().run_envelope_http(&env, fuel, memory, input.as_bytes(), d), request());
+        match code {
+            None => assert!(r.result.is_ok(), "{what}: {:?}", r.result),
+            Some(c) => assert_eq!(r.err().code, c, "{what}"),
+        }
+        assert_eq!(seen.len(), 1, "{what}: settled {} times", seen.len());
+        assert!(seen[0] <= fuel, "{what}: left {} of {fuel}", seen[0]);
+        assert_eq!(seen[0] > 0, code != Some("cpu-budget"), "{what}: only a frame that ran out of fuel reports 0");
+    }
+}
+
+#[test]
+fn a_plain_verb_answers_and_settles_alike_in_either_mode() {
+    let env = Pair::get().validate(&fixtures::demo()).expect("VALIDATE accepts the demo verb");
+    for input in ["echo hi", "bogus"] {
+        let (plain, p) = settled(|d| Pair::get().run_envelope(&env, FUEL, MEMORY, input.as_bytes(), d), Doubles::default());
+        let (http, h) = settled(|d| Pair::get().run_envelope_http(&env, FUEL, MEMORY, input.as_bytes(), d), Doubles::default());
+        assert_eq!(http.result, plain.result, "{input}");
+        assert_eq!((p.len(), h.len()), (1, 1), "{input}: one settle per mode");
+    }
+}
