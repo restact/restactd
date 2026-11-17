@@ -4132,7 +4132,8 @@ impl ExecCtx {
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
-    /// the object at `path` right now? Store reads are fresh per call (shared only within one listing or read), and every
+    /// the object at `path` right now? Store reads are fresh per call, shared
+    /// only within one listing batch, shape chunk or read, and every
     /// failure is a non-match with one `warn` line carrying only `path` (the
     /// verb policy's own named object, no caller identity): an unreadable object
     /// record, an unreadable record anywhere on the governing-anchor walk, and a
