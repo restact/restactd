@@ -679,7 +679,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
 anonops_block "in-process"
 anonops_block "process isolation" RESTACT_ISOLATION=process
 
-# restact#1513: an HS256 token must carry `exp`, and its remaining lifetime is capped by
+# An HS256 token must carry `exp`, and its remaining lifetime is capped by
 # RESTACT_JWT_MAX_TTL_SECS (default 7 days, `off` lifts the cap but never the `exp` requirement).
 mint_exp() { # mint_exp <sub> <exp-claim-json-or-empty> -> HS256 JWT; an empty <exp> omits the claim
   local sub="$1" exp="$2" h p sig

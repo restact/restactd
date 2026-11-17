@@ -341,7 +341,7 @@ How you cut off a signed-in user depends on the token:
 | Credential | How access ends |
 |---|---|
 | OIDC token | Revoke the session at the provider and keep token lifetimes short. restactd checks `exp` and the signature, not the provider's session, so a token already issued works until it expires. |
-| HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation, but a token never outlives `RESTACT_JWT_MAX_TTL_SECS` (seven days by default). |
+| HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation, but unless `RESTACT_JWT_MAX_TTL_SECS` is `off`, a token never outlives it (seven days by default). |
 | Delegated token | The user who made the grant ends it with `DELETE /v1/tokens/grants/{id}`, which answers `204`. restactd looks the grant up on every request, so tokens exchanged from it stop working at once. See the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). |
 | Path-scoped sub-token | There is no revoke call. It lasts at most 15 minutes, and rotating `RESTACT_JWT_SECRET` also ends it. |
 | Trusted header | The proxy's session ends the access; restactd keeps nothing. |

@@ -99,6 +99,24 @@ async fn k4_an_hs256_token_the_chain_would_refuse_is_anonymous() {
     }
 }
 
+/// The classifier applies the state's lifetime cap like the chain: a token with no `exp`, or one over
+/// the cap, is anonymous; the same over-cap token is classed by its subject with the cap off.
+#[tokio::test(flavor = "multi_thread")]
+async fn k4b_the_lifetime_cap_reaches_the_classifier() {
+    let now = crate::store::now_unix();
+    let mut st = state(Cfg::default());
+    Arc::get_mut(&mut st).expect("an unshared state").jwt_max_ttl = Some(3600);
+    let within = hs(json!({"sub": "alice", "exp": now + 300}));
+    let over = hs(json!({"sub": "alice", "exp": now + 7200}));
+    let none = hs(json!({"sub": "alice"}));
+    assert_eq!(who(&classify(&st, false, &bearer(&within)).await), subject("alice"), "control: within the cap");
+    assert!(classify(&st, false, &bearer(&over)).await.is_none(), "over the cap");
+    assert!(classify(&st, false, &bearer(&none)).await.is_none(), "no exp");
+    Arc::get_mut(&mut st).expect("an unshared state").jwt_max_ttl = None;
+    assert_eq!(who(&classify(&st, false, &bearer(&over)).await), subject("alice"), "control: the cap off");
+    assert!(classify(&st, false, &bearer(&none)).await.is_none(), "no exp is refused with the cap off too");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn k5_a_subject_the_rules_refuse_is_anonymous() {
     let st = state(Cfg::default());

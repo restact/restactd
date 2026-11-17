@@ -518,7 +518,7 @@ fn verify_hs256(
     let exp = claims.exp.ok_or_else(|| bad("token missing exp"))?;
     // Fail closed if the wall clock is unavailable (`now == 0`, e.g. a
     // pre-epoch system clock): we cannot prove the token is unexpired, so we
-    // must not honor it rather than silently accepting an expired one (SEC-M3).
+    // must not honor it rather than silently accepting an expired one.
     if now == 0 {
         return Err(bad("clock unavailable; cannot verify token freshness"));
     }
@@ -852,7 +852,7 @@ mod tests {
         assert!(verify_hs256(&t, SECRET, 0, None).is_err());
     }
 
-    // ---- exp is mandatory and the lifetime is capped (restact#1513) ----------------------------
+    // ---- exp is mandatory and the lifetime is capped (ADR-0176) ----------------------------
 
     fn refusal(r: Result<Principal, AuthError>) -> String {
         format!("{:?}", r.expect_err("token must be refused"))
@@ -893,7 +893,7 @@ mod tests {
         assert!(msg.contains("missing exp"), "{msg}");
     }
 
-    /// The clock guard now covers every token, since every token has an `exp`.
+    /// Every token has an `exp`, so the clock guard covers every token.
     #[test]
     fn clock_zero_refuses_a_token_with_a_valid_exp() {
         let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);

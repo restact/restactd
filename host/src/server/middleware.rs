@@ -269,6 +269,42 @@ mod cors_tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
+    /// The lifetime cap reaches the null-origin check through `cors_layer`: an over-cap sub-token the
+    /// real request would answer 401 gets no `Origin: null` allowance, and the same token does with the
+    /// cap off.
+    #[tokio::test]
+    async fn cors_layer_hands_the_lifetime_cap_to_the_null_origin_check() {
+        let secret = b"cors-cap-test-secret".to_vec();
+        let now = crate::store::now_unix();
+        let over_cap = crate::auth::mint_hs256(
+            &serde_json::json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "ws/1", "exp": now + 7200}),
+            &secret,
+        );
+        let allowed = |cap: Option<u64>| {
+            let layer = cors_layer(
+                &origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
+                Some(secret.clone()),
+                auth::TrustedHeaders::default(),
+                cap,
+            )
+            .expect("CORS on");
+            let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+            let req = Request::builder()
+                .method("GET")
+                .uri("/v1")
+                .header(header::ORIGIN, "null")
+                .header(header::AUTHORIZATION, format!("Bearer {over_cap}"))
+                .body(Body::empty())
+                .unwrap();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some()
+            }
+        };
+        assert!(!allowed(Some(3600)).await, "an over-cap sub-token gets no null-origin allowance");
+        assert!(allowed(None).await, "control: the same token with the cap off keeps it");
+    }
+
     // The `RESTACT_CORS_ALLOW_ORIGIN` value is a local here, so the process environment is
     // never touched and no other test can race it.
     #[test]

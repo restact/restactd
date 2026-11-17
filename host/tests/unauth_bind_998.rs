@@ -195,7 +195,7 @@ fn authentication_on_boots_a_non_loopback_bind_without_the_override() {
 }
 
 /// `RESTACT_JWT_MAX_TTL_SECS` configures no authentication, so setting it alone must not satisfy
-/// the unauthenticated-bind check (restact#1513).
+/// the unauthenticated-bind check.
 #[test]
 fn the_jwt_lifetime_cap_alone_is_not_authentication() {
     for b in BACKENDS {

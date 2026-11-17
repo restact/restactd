@@ -1,8 +1,8 @@
-//! restact#1513: `RESTACT_JWT_MAX_TTL_SECS` is parsed at boot. A malformed value or one under the
+//! `RESTACT_JWT_MAX_TTL_SECS` is parsed at boot. A malformed value or one under the
 //! one-hour floor refuses to start (exit 1, stderr naming the variable), with or without a secret;
 //! `off` boots with a warning when a secret is configured; a valid value boots silently. Black-box
 //! against the real `restactd` binary on a loopback port 0. Run with
-//! `cargo test -p restactd --test jwt_max_ttl_boot_1513`.
+//! `cargo test -p restactd --test jwt_max_ttl_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::ffi::{OsStr, OsString};
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VAR: &str = "RESTACT_JWT_MAX_TTL_SECS";
-const SECRET: &str = "jwt-max-ttl-1513-secret-0123456789abcdef";
+const SECRET: &str = "jwt-max-ttl-boot-secret-0123456789abcdef";
 
 type Log = Arc<Mutex<Vec<u8>>>;
 

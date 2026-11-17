@@ -16933,7 +16933,7 @@ async fn mint_sub_token_as(
     serde_json::from_str(&b).unwrap()
 }
 
-/// The same state with the HS256 lifetime cap set (`RESTACT_JWT_MAX_TTL_SECS`, restact#1513). Call
+/// The same state with the HS256 lifetime cap set (`RESTACT_JWT_MAX_TTL_SECS`). Call
 /// BEFORE any router/request holds a second `Arc` reference.
 pub(crate) fn with_jwt_max_ttl(state: Arc<AppState>, cap: Option<u64>) -> Arc<AppState> {
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));

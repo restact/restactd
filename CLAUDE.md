@@ -147,6 +147,10 @@ below are the ones a session can break by not knowing them:
 - **Delegated-aud posture.** A verified token whose `aud` names `restact-delegated` is never an ordinary
   bearer. HS256 refuses it `401` unless delegation is live and the host recognises it; an OIDC token naming it
   is refused `401` unconditionally (delegated tokens are HS256-only), and is not a fall-through to HS256.
+- **HS256 tokens must expire (ADR-0176).** An HS256 token with no `exp` is refused `401`, and
+  `RESTACT_JWT_MAX_TTL_SECS` (7 days by default; `off` or `0` removes the cap, the floor is 1 h) refuses one whose
+  `exp` is further ahead, so a fixture minted with `exp: 9999999999` gets `401` on a default host. Mint test
+  tokens with `exp = now + N`, N within the cap.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open (but `?meta=policy` is `404` to it, since it may set no `$policy`). With no auth configured the deployment is intentionally

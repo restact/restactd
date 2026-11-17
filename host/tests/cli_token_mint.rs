@@ -237,11 +237,10 @@ fn a_malformed_cap_refuses_without_minting() {
 #[test]
 fn ttl_over_the_cap_zero_and_garbage_are_refused() {
     control_mint_works();
-    assert_refused(
-        &["--sub", "alice", "--ttl", "2592001s"],
-        "ttl one second over 30 days",
-    );
-    assert_refused(&["--sub", "alice", "--ttl", "721h"], "ttl 721h");
+    // With the server cap off, the command's own 30-day ceiling is what refuses these.
+    for (ttl, what) in [("2592001s", "ttl one second over 30 days"), ("721h", "ttl 721h")] {
+        refused_cap(&["--sub", "alice", "--ttl", ttl], Some("off"), what);
+    }
     assert_refused(&["--sub", "alice", "--ttl", "0s"], "ttl 0s");
     assert_refused(&["--sub", "alice", "--ttl", "0"], "ttl 0");
     assert_refused(&["--sub", "alice", "--ttl", "forever"], "ttl garbage");
