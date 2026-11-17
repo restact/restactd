@@ -13,6 +13,10 @@ FIXTURE="$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt"
 TAG="v9.9.9-fixture"
 REV="0123456789abcdef0123456789abcdef01234567"
 
+# shellcheck source=lib-install-lines.sh
+# shellcheck source-path=SCRIPTDIR
+. "$REPO_ROOT/plugins/tools/lib-install-lines.sh"
+
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-update-restact-pins.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 PINS="$TMP/restact-pins.env"
@@ -212,6 +216,69 @@ elif grep -q '40-character commit' "$TMP/badrev.err" && [ ! -e "$TMP/badrev.env"
   pass "--rev that is not a 40-character commit id is refused, and nothing is written"
 else
   fail "--rev main: wrong failure: $(cat "$TMP/badrev.err")"
+fi
+
+# --- 12. the install lines in the plugin docs follow the tag ---------------------
+# The updater finds its tree from its own location, so it runs from a scratch copy of the
+# plugin docs: the real files are never touched.
+mk_tree() { # <name> -> $TMP/<name>/ holding plugins/tools/<updater>, every plugins/**/*.md and an empty pins file
+  local t="$TMP/$1"
+  mkdir -p "$t/plugins/tools" "$t/plugins/restact-client/mcp"
+  cp "$UPDATER" "$t/plugins/tools/"
+  (cd "$REPO_ROOT" && git ls-files 'plugins/*.md' | while IFS= read -r f; do mkdir -p "$t/$(dirname "$f")"; cp "$f" "$t/$f"; done)
+  cp "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env" "$t/plugins/restact-client/mcp/"
+}
+tree_problems() { install_line_problems "$TMP/$1/plugins" "$TMP/$1/plugins/restact-client/mcp/restact-pins.env"; }
+mk_tree up1
+UP1="$TMP/up1/plugins/tools/update-restact-pins.sh"
+"$UP1" "$TAG" --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>"$TMP/up1.err" || true
+if [ -z "$(tree_problems up1)" ] && [ "$(find "$TMP/up1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--tag $TAG")" -ge 5 ] \
+  && [ "$(grep -c "^RESTACT_MCP_RELEASE_TAG=\"$TAG\"" "$TMP/up1/plugins/restact-client/mcp/restact-pins.env")" = 1 ]; then
+  pass "write mode: every cargo install line in the docs is pinned to --tag $TAG"
+else
+  fail "write mode: the docs' install lines are not all pinned to --tag $TAG after the run: $(tree_problems up1 | head -3) (stderr: $(cat "$TMP/up1.err"))"
+fi
+# Only the install lines change: removing the added flag restores each doc byte for byte.
+same=1
+while IFS= read -r f; do
+  rel="${f#"$TMP/up1/"}"
+  if ! diff -q <(sed "s/ --tag $TAG//g" "$f") "$REPO_ROOT/$rel" >/dev/null; then same=0; echo "changed beyond the install lines: $rel" >&2; fi
+done < <(find "$TMP/up1/plugins" -name '*.md' | sort)
+if [ "$same" = 1 ] && [ "$(find "$TMP/up1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--tag $TAG")" -ge 1 ]; then
+  pass "write mode: the docs differ from the originals only by the added --tag"
+else
+  fail "write mode: the docs were not rewritten, or changed beyond the install lines"
+fi
+mkdir -p "$TMP/up1-snap" && cp -r "$TMP/up1/plugins" "$TMP/up1-snap/"
+"$UP1" "$TAG" --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>&1 || true
+if diff -r "$TMP/up1-snap/plugins" "$TMP/up1/plugins" >/dev/null && [ -n "$(find "$TMP/up1/plugins" -name '*.md' -exec grep -l -- "--tag $TAG" {} +)" ]; then
+  pass "write mode: a second run changes nothing"
+else
+  fail "write mode: a second run changed files, or the first never pinned them"
+fi
+if "$UP1" "$TAG" --check --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>"$TMP/up1c.err"; then
+  pass "--check passes after the rewrite"
+else
+  fail "--check failed after the rewrite: $(cat "$TMP/up1c.err")"
+fi
+# An already-tagged line is retagged, not given a second --tag.
+mk_tree up2
+find "$TMP/up2/plugins" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
+"$TMP/up2/plugins/tools/update-restact-pins.sh" "$TAG" --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>&1 || true
+if [ -z "$(tree_problems up2)" ] && ! find "$TMP/up2/plugins" -name '*.md' -exec grep -l -- 'v0.0.1' {} + >/dev/null; then
+  pass "write mode: an existing --tag is replaced, never doubled"
+else
+  fail "write mode: an existing --tag was not replaced cleanly: $(tree_problems up2 | head -3)"
+fi
+# Pins already current but a line unpinned (or stale): --check must name it and fail.
+mk_tree up3
+cp "$TMP/up1/plugins/restact-client/mcp/restact-pins.env" "$TMP/up3/plugins/restact-client/mcp/"
+if "$TMP/up3/plugins/tools/update-restact-pins.sh" "$TAG" --check --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>"$TMP/up3.err"; then
+  fail "--check passed with current pins but unpinned install lines in the docs"
+elif grep -q -- '--tag' "$TMP/up3.err"; then
+  pass "--check fails, naming --tag, when a docs install line does not match"
+else
+  fail "--check failed for the wrong reason: $(cat "$TMP/up3.err")"
 fi
 
 if [ "$FAILURES" -gt 0 ]; then
