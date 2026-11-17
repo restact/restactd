@@ -150,7 +150,8 @@ is refreshed by hand after each release, not automatically:
    `--locked`, and a `--root` under the `head` cache dir or the previous
    commit's moves to this commit's, because a tag can move and a commit cannot.
    An install command sits on ONE line, as a fenced line or one inline span.
-   The check reads each line alone and refuses any that names the git flag,
+   The check reads each line alone, refuses a command that follows a line
+   ending in a backslash, and refuses any line that names the git flag,
    names the repository beside cargo or install, or names the crate beside
    `cargo install`, unless it is exactly the canonical command. The only
    `--root` allowed is the XDG cache path ending in `cargo-install/<commit>`

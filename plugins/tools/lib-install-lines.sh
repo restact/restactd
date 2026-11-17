@@ -13,7 +13,7 @@ _install_scan() {
       root = "\"[$][{]XDG_CACHE_HOME:-[$]HOME/[.]cache[}]\"/restact/restact/cargo-install/" key
       CANON = "^cargo install --locked( --rev " hex40() ")? --git https://github[.]com/stackumi/restactd( --root " root ")? (restact|restactd)$"
       HINT = "an install command sits alone on one line: a fenced line, or one inline span; write it as cargo install --locked [--rev <commit>] --git https://github.com/stackumi/restactd [--root \"${XDG_CACHE_HOME:-$HOME/.cache}\"/restact/restact/cargo-install/<commit>] restact"
-      split("` $ { } ; | & \\ -- stackumi <code <pre", FORBID, " ")
+      split("$ { } ; | & \\ -- stackumi <code <pre", FORBID, " ")
     }
     # The line as the checker reads it: no CR, indentation, `>` markers or one list marker.
     function normalize(raw,   l) {
@@ -27,15 +27,16 @@ _install_scan() {
       if (index(low, "stackumi/restactd") && (index(low, "cargo") || index(low, "install"))) return 1
       return index(low, "cargo") && index(low, "install") && low ~ /(^|[^a-z0-9_])restactd?([^a-z0-9_]|$)/
     }
-    # &#NN; and &#xNN; as the character they spell (a non-ASCII or oversized one becomes "?").
+    # Named entities dropped; &#NN; and &#xNN; of any length as the character they spell
+    # (a non-ASCII one becomes "?").
     function decode(s,   out, body, n, i, c, ok) {
-      out = ""
+      out = ""; gsub(/&[A-Za-z][A-Za-z0-9]*;/, "", s)
       while (match(s, /&#[xX]?[0-9a-fA-F]+;/)) {
         body = substr(s, RSTART + 2, RLENGTH - 3); n = 0; ok = 1
-        if (body ~ /^[xX]/) { body = substr(body, 2); for (i = 1; i <= length(body); i++) n = n * 16 + index("0123456789abcdef", tolower(substr(body, i, 1))) - 1 }
-        else if (body ~ /^[0-9]+$/) n = body + 0
+        if (body ~ /^[xX]/) { body = substr(body, 2); for (i = 1; i <= length(body); i++) if (n < 4096) n = n * 16 + index("0123456789abcdef", tolower(substr(body, i, 1))) - 1 }
+        else if (body ~ /^[0-9]+$/) { for (i = 1; i <= length(body); i++) if (n < 4096) n = n * 10 + substr(body, i, 1) }
         else ok = 0
-        c = (ok && length(body) < 8 && n > 0 && n < 128) ? sprintf("%c", n) : (ok ? "?" : "")
+        c = (ok && n > 0 && n < 128) ? sprintf("%c", n) : (ok ? "?" : "")
         out = out substr(s, 1, RSTART - 1) c; s = substr(s, RSTART + RLENGTH)
       }
       return out s
@@ -64,7 +65,7 @@ _install_scan() {
       REV = ""; KEY = ""
       if (match(c, / --rev [0-9a-f]+/)) REV = substr(c, RSTART + 7, RLENGTH - 7)
       k = index(c, "cargo-install/")
-      if (k) { KEY = substr(c, k + 14); sub(/[ ].*$/, "", KEY); sub(/"$/, "", KEY) }
+      if (k) { KEY = substr(c, k + 14); sub(/[ ].*$/, "", KEY) }
     }
     # Pins the command part of a raw line: --rev after --locked, the --root key to the same rev.
     function pin(r,   p, l, s) {
