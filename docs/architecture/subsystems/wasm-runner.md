@@ -37,7 +37,7 @@ sources:
 
 ## RUN
 
-`run.rs` parses the run header, loads the artifact through `artifact.rs`, applies the store limits from `limits.rs`, instantiates against the forwarding linker (`forward.rs` sends the eight host interfaces to the runner's own imports; the linker adds them one interface at a time, and only mode `0x03` adds `request` and `response`); a `0x01` RUN also refuses an artifact that imports either one, before it links anything plus the inert WASI in `wasi/`, calls `invoke`, and classifies the outcome with `codes.rs`. Fuel exhaustion is `cpu-budget`, a refused growth `memory-limit`, any other trap `trap`. A verb that returns one of the runner's own codes without a forwarded import having handed it that pair gets `invalid-input`.
+`run.rs` parses the run header, loads the artifact through `artifact.rs`, refuses, in a `0x01` RUN, an artifact that imports `request` or `response`, applies the store limits from `limits.rs`, instantiates against the forwarding linker (`forward.rs` sends the eight host interfaces to the runner's own imports; the linker adds them one interface at a time, and only mode `0x03` adds `request` and `response`) plus the inert WASI in `wasi/`, calls `invoke`, and classifies the outcome with `codes.rs`. Fuel exhaustion is `cpu-budget`, a refused growth `memory-limit`, any other trap `trap`. A verb that returns one of the runner's own codes without a forwarded import having handed it that pair gets `invalid-input`.
 
 ## The unsafe boundary
 

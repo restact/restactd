@@ -37,8 +37,8 @@
 #   mcp      cli/**, examples/js-runner/** (scripts/lib/** is already in the common set).
 #   wasm_runner  the wasm-runner job (the pair's tests): examples/wasm-runner/**, wit/**, rust-toolchain.toml,
 #            scripts/build-wasm-runner.sh, scripts/build-examples.sh, Makefile and .github/workflows/ci.yml; the host files the harness parses or builds (host/src/wasm_exec/lifecycle.rs,
-#            host/src/wasm_exec/component_count.rs, host/src/wasi_limits.rs); and its four fixture verbs (examples/demo, word-count, netizen, http-probe). Unlike the four
-#            above, the rest of the common set does not trigger it. The host's Wasmtime pin is not a trigger: the
+#            host/src/wasm_exec/component_count.rs, host/src/wasi_limits.rs); and its four fixture verbs (examples/demo, word-count, netizen, http-probe). Unlike the otel,
+#            postgres, plugins_e2e and mcp jobs above, the rest of the common set does not trigger it. The host's Wasmtime pin is not a trigger: the
 #            lockstep in scripts/release/wasm-runner-test.sh (the `static` job's release-static) holds it.
 # Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
 # ~30 core host files use the facade, so that would trigger otel on nearly every host PR):

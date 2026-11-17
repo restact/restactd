@@ -1,7 +1,8 @@
 //! `ForwardHost`: the host interfaces the inner verb imports, each call handed to the runner's own
 //! import of the same name. `request` and `response` are linked only in an HTTP frame. The inner and
 //! outer bindings are generated from the same `wit/`, so the two sides are the same shapes and an
-//! additive change to `wit/` breaks this build until it is forwarded. An error an import hands back is remembered for the minted-code gate (`codes::Handed`).
+//! additive change to `wit/` breaks this build until it is forwarded. An error an import hands back is
+//! remembered for the minted-code gate (`codes::Handed`).
 use crate::codes::Handed;
 use crate::inner::rest_act::plugin::{compose, event, host, identity, llm, object, request, response, types};
 use crate::rest_act::plugin::{

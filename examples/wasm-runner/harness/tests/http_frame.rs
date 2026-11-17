@@ -183,10 +183,11 @@ fn the_same_artifact_runs_in_the_http_frame_after_the_plain_refusal() {
     assert_eq!(Pair::get().run_envelope_http(&env, FUEL, MEMORY, FULL.as_bytes(), request()).ok(), b"GETvaok");
 }
 
-/// Names Wasmtime links to the host's `0.1.0`, and an HTTP import that is not the first entry: the plain frame
-/// refuses each, naming the first HTTP entry as declared, and calls nothing. Per-mode linking is the second lock
-/// behind this refusal and cannot be seen on its own, since the refusal answers first; the HTTP frame running the
-/// same artifact shows only that it is the refusal, not the artifact, that stopped the plain one.
+/// Names Wasmtime links to the host's `0.1.0` (and a versionless one, which the version-stripping rule still
+/// matches), and an HTTP import that is not the first entry: the plain frame refuses each, naming the first HTTP
+/// entry as declared, and calls nothing. The HTTP frame running the same artifact shows that it is the refusal, not
+/// the artifact, that stopped the plain one. Per-mode linking, the second lock, is pinned by `run::tests` in the
+/// runner crate.
 #[test]
 fn a_plain_run_refuses_every_spelling_of_an_http_import_and_an_http_import_that_is_not_first() {
     let host = r#"(import "rest-act:plugin/host@0.1.0" (instance))"#;

@@ -89,7 +89,7 @@ The runner refuses a short header, an unknown version, a reserved byte that is n
 
 The frame of an HTTP verb (a verb deployed with `http=true`, ADR-0161). The header, the artifact, the limits, the codes and the `invoke` export are exactly those of RUN. The one difference is that the verb is linked to `rest-act:plugin/request` and `rest-act:plugin/response`, which the runtime build forwards to its own imports, so the verb reaches the request and sets its response through the host. The answer is the verb's payload, the response body, and its shape is the same as RUN's. The status, headers and content type reach the host through the forwarded `response` calls, as in the script runners' mode `0x03`.
 
-A pair that knows this mode records it as `frame.mode_http` in `wasm-runner.json`; a host must not send `0x03` to a pair without it.
+A pair that knows this mode records it as `frame.mode_http` in `wasm-runner.json`; a pair without it answers `0x03` with `internal` "unsupported frame mode".
 
 The JavaScript runner's option bit `0x80` is not a wasm-runner mode bit: `0x81` and `0x83` answer `internal` "unsupported frame mode", and so does `0x03` sent to the compiler build.
 
