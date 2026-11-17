@@ -6060,6 +6060,7 @@ mod tests {
         "RESTACT_WEBHOOK_MAX_REPLAY_IDS",
         "RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER",
         "RESTACT_WEBHOOK_VERIFICATION",
+        "RESTACT_WORKER_CONFINEMENT",
         "RESTACT_WORKER_TIMEOUT_MS",
     ];
 
@@ -6203,9 +6204,12 @@ mod tests {
         ("boot.rs", "std::env::var(key)", "the boot parsers take each name as a literal from `serve`"),
         ("boot.rs", "std::env::var_os(key)", "the boot parsers take each name as a literal from `serve`"),
         ("boot.rs", "std::env::var(WORKER_DUMPABLE)", "the constant holds `RESTACT_WORKER_DUMPABLE`, which the scan reads"),
+        ("confine.rs", "std::env::var(TEST_SEAM_VAR)", "the constant holds `RESTACT_TEST_CONFINEMENT_UNAVAILABLE`, which the scan reads"),
+        ("confine.rs", "std::env::var_os(TEST_SEAM_VAR)", "the constant holds `RESTACT_TEST_CONFINEMENT_UNAVAILABLE`, which the scan reads"),
         ("events.rs", "std::env::var(var)", "the caller passes the one literal name it reads"),
         ("guest_log.rs", "std::env::var(key)", "the caller passes a literal `RESTACT_GUEST_LOG_*` name"),
         ("lib.rs", "var_os(crate::compile_child::CHILD_MARKER)", "the constant holds `RESTACT_COMPILE_CHILD`, which the scan reads"),
+        ("lib.rs", "var_os(crate::confine::PROBE_MARKER)", "the constant holds `RESTACT_CONFINE_PROBE_CHILD`, which the scan reads"),
         ("pg/mod.rs", "std::env::var(key)", "the caller passes a literal `RESTACT_PG_*` name"),
         ("pg/mod.rs", "std::env::var(var)", "the caller passes a literal `RESTACT_PG_*` name"),
                 ("policy.rs", "std::env::var(env_key)", "the caller passes the literal `RESTACT_ADMIN_*` name"),
@@ -6215,6 +6219,7 @@ mod tests {
         ("telemetry.rs", "std::env::var(key)", "the caller passes a literal `OTEL_*` or `RESTACT_LOG*` name"),
         ("telemetry.rs", "std::env::var_os(var)", "it walks the literal `OTEL_*` header names"),
         ("wasi_limits.rs", "std::env::var_os(k)", "the lookup serves the literal `RESTACT_WASI_*` names the limits ask for"),
+        ("worker.rs", "std::env::var_os(TEST_PROBE_VAR)", "the constant holds `RESTACT_TEST_WORKER_PROBE`, which the scan reads"),
         ("webhook_replay.rs", "std::env::var(v).is_ok()", "the names are the literal webhook constants the boot check lists"),
         ("webhook_replay.rs", "std::env::var(k).ok()", "the names are the literal webhook constants the boot check lists"),
     ];
@@ -6273,6 +6278,7 @@ mod tests {
         ("RESTACT_CHECKPOINT_DIR", "only the serving parent checkpoints"),
         ("RESTACT_COMPILE_ALLOW_UNENFORCED", "a worker compiles in a child under the limits the parent sends on stdin"),
         ("RESTACT_COMPILE_CACHE_DIR", "the cache root travels in the request, never the environment"),
+        ("RESTACT_CONFINE_PROBE_CHILD", "the parent sets it on its boot probe child alone, whose environment is otherwise empty; a worker never holds it"),
         ("RESTACT_COMPILE_CACHE_KEY_FILE", "the cache key travels in the request; a worker never reads the key file"),
         ("RESTACT_COMPILE_CACHE_MAX_BYTES", "the cap travels in the request"),
         ("RESTACT_COMPILE_CHILD", "marks a compile child, which the parent starts with its own cleared environment; a worker must never carry it"),
@@ -6317,6 +6323,7 @@ mod tests {
         ("RESTACT_SECRETS_URL", "the parent hands over the resolved mount pattern; the location can name the credentials file"),
         ("RESTACT_SSE_MAX_SECS", "the serving parent bounds one SSE stream; a worker serves none"),
         ("RESTACT_TEST_CHECKPOINT_PAUSE_DIR", "a test hook in the checkpoint, which only the server runs"),
+        ("RESTACT_TEST_COMPILE_CHILD", "a debug-only seam the parent sets on a compile child it builds; the child's environment is otherwise empty, so no worker holds it"),
         ("RESTACT_TEST_COMPILE_PROBE_FAIL", "a debug-only hook in the parent's boot probe"),
         ("RESTACT_TEST_READ_PAUSE_DIR", "a debug-only pause inside the parent's covered reads, which hold their permit in the request path"),
         ("RESTACT_TRUSTED_GROUPS_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
@@ -6330,6 +6337,7 @@ mod tests {
         ("RESTACT_WEBHOOK_MAX_REPLAY_IDS", "the replay ledger is the parent's"),
         ("RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER", "the replay ledger is the parent's"),
         ("RESTACT_WEBHOOK_VERIFICATION", "the parent verifies a webhook before a worker runs"),
+        ("RESTACT_WORKER_CONFINEMENT", "the parent decides at boot and hands each worker the resolved plan in its request"),
     ];
 
     /// `src` without comment lines and without its `#[cfg(test)] mod x { .. }` blocks. A block ends at the
