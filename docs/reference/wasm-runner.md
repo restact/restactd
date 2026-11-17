@@ -83,7 +83,7 @@ memory                       u64 LE bytes, in [64 KiB, 512 MiB]
 artifact                     the rest of the script
 ```
 
-The fuel field is the frame's grant from the host's fuel ledger (see [Sharing fuel across a composition tree](#sharing-fuel-across-a-composition-tree)). It is never more than the verb's own fuel, and for a frame deep in a tree it is often less. The header's layout and version do not change with it.
+The fuel field is the frame's grant from the host's fuel ledger (see [Sharing fuel across a composition tree](#sharing-fuel-across-a-composition-tree)). It is never more than the verb's own fuel, and for a frame deep in a tree it is often less.
 
 The runner refuses a short header, an unknown version, a reserved byte that is not zero, and a fuel or memory value outside its range. Each refusal answers `internal` with fixed text.
 
@@ -113,7 +113,7 @@ interface fuel {
 }
 ```
 
-`compose` is the verb's `compose.invoke` with the calling frame's remaining fuel, `lent`, handed to the tree. The runner has already set the frame's own store to zero fuel, so the verb is suspended and the fuel is counted once. `reply` is what `compose.invoke` answers, and `back` is the fuel the frame continues with. `settle` is the last import call of a RUN: the fuel the frame did not use. The `reply` sits in a record with `back` so that `back` survives an error reply. A verb cannot import `fuel`, because the import allowlist refuses every interface outside `rest-act:plugin` and the permitted `wasi:` ones, both when it is deployed and again on every RUN.
+`compose` is the verb's `compose.invoke` with the calling frame's remaining fuel, `lent`, handed to the tree. The runner has already set the frame's own store to zero fuel, so the verb is suspended and the fuel is counted once. `reply` is what `compose.invoke` answers, and `back` is the fuel the frame continues with. `settle` is the last import function call of a RUN: the fuel the frame did not use. Drops of handles the verb left open can follow it. The `reply` sits in a record with `back` so that `back` survives an error reply. A verb cannot import `fuel`, because the import allowlist refuses every interface outside `rest-act:plugin` and the permitted `wasi:` ones, both when it is deployed and again on every RUN.
 
 A host must bind `fuel` to instantiate the runtime build at all, and Wasmtime or jco refuses an instance that lacks it. What the host does with the two functions is [the ledger](#sharing-fuel-across-a-composition-tree).
 
@@ -128,7 +128,7 @@ The verb inside the runner sees an inert WASI. It has no environment, no argumen
 3. The runner reads the component's top-level sections and checks every import against restactd's allowlist, before it compiles anything. A refused import answers `disallowed-import`.
 4. It compiles the component. A component Wasmtime cannot parse or validate answers `invalid-component`. An out-of-memory error Wasmtime returns from the compile answers `invalid-component` with restactd's memory text, the same text a trapped VALIDATE gets (see [VALIDATE that traps](#validate-that-traps)).
 5. It applies the limits restactd's pooling allocator would apply at compile time, which the runner has no pool to enforce. A component over them answers `invalid-component`.
-6. It links the component against the runtime build's world. A member or version the world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`. An out-of-memory error from linking answers the memory text.
+6. It links the component against the verb world the runtime build serves, `plugin-object-compose-event-llm`, the superset of the verb-facing interfaces, so a verb that imports `rest-act:plugin/compose` links. The runtime build's own world, `restactd:wasm-runner/runner`, is the runner's import contract with the host and is not what a verb links against. A member or version the verb world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`. An out-of-memory error from linking answers the memory text.
 7. It reads the functions each imported instance's type declares from Wasmtime's component type, and refuses `internal` if that type and the import list name the imports differently. It serializes the artifact, hashes it and returns the envelope. An out-of-memory error from serializing answers the memory text.
 
 The runner serves only the `invoke` verb worlds: a component that imports `rest-act:plugin/request` or `rest-act:plugin/response` (an HTTP-shaped verb) is refused `disallowed-import`.
@@ -159,8 +159,8 @@ The store limits mirror restactd's: 1000 component instances and 1000 core insta
 |---|---|
 | `internal` | The frame or a header is malformed, the mode belongs to the other build, VALIDATE has input, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. VALIDATE also answers it when an import name is so long that its function entry (`<import name>#<function>`) or the name itself exceeds 65,535 bytes, which the envelope's 16-bit length cannot carry, and when the import list and Wasmtime's component type disagree. |
 | `invalid-component` | The component is over 10 MiB, is over the compiled-unit count or the 2048-instance cap, is not a valid component, exceeds restactd's pool limits, does not implement the verb world, or needs more memory to compile than the compiler build's 1024 MiB maximum (the message is `compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)`, restactd's own). |
-| `disallowed-import` | The component imports an interface restactd refuses, or one the runtime build's world does not provide. The message is `module imports forbidden interface '<name>'`. |
-| `cpu-budget` | The inner verb ran out of fuel, which for a verb that composes includes the share of the tree's fuel it still held after its children spent theirs. |
+| `disallowed-import` | The component imports an interface restactd refuses, or one the verb world the runtime build serves does not provide. The message is `module imports forbidden interface '<name>'`. |
+| `cpu-budget` | The inner verb ran out of fuel. After a compose, a verb holds only the fuel the host gave back, so its children's use counts against it. |
 | `memory-limit` | The inner verb's memory or table growth was refused, or the wasm stack overflowed. A refused growth outranks fuel, so a verb that exceeds its memory and then loops answers `memory-limit`. |
 | `trap` | The inner verb trapped for any other reason. |
 | `invalid-input` | The inner verb returned `cpu-budget`, `memory-limit`, `trap` or `internal` that no forwarded import handed it in this frame. The message is `the verb raised '<code>', a code only the host may raise: <message>`. |
@@ -199,8 +199,8 @@ A host that runs the wasm-runner follows these rules. MUST and SHOULD carry thei
 - **H12.** The host SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the published compile times and its own deadline. The size cap does not bound VALIDATE's memory. A host whose memory budget is below the compiler's declared maximum also sets the cap from the published peaks, so that ordinary components are refused at the cap and not stopped by the platform's limit.
 - **H13.** The host SHOULD give a verb that requests no memory restactd's default of 32 MiB, so the verb behaves the same on both. The ceiling is the host's choice, up to the header's 512 MiB.
 - **H14.** The host SHOULD capture the compiler instance's `wasi:cli/stderr` for each VALIDATE, keeping at least the first 4 KiB and never failing a write. When the instance traps, it answers `invalid-component` with restactd's text at its default ceiling when the capture holds one of the out-of-memory markers that `wasm-runner.json` lists; `internal` with "the host could not compile the component" for any other trap, and for every trap when it captures nothing; and `internal` for either, when it is recompiling a stored component (H10). A deadline or a platform kill of the instance is the host's own outcome, not this rule's. Only the compiler's own code writes a marker, since VALIDATE never runs the component, and either answer refuses it.
-- **H16.** The host MUST keep one fuel ledger per composition tree, as described in [the next section](#sharing-fuel-across-a-composition-tree): the pool starts at the root verb's fuel; each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 answers `429` `cpu-budget` without a frame; `fuel.compose` returns at most the lent fuel to the pool and gives back at most that amount; `fuel.settle` returns at most what the frame holds; and a frame that does not settle stays charged. A host MAY instead run in per-frame mode.
-- **H17.** The host MAY advertise `maxComputeUnits` only where H16's ledger meters every frame of every tree, in fuel. A host in per-frame mode, or one whose trees also run frames metered in another unit, advertises none (the draft's composition rule 3).
+- **H16.** The host MUST keep one fuel ledger per composition tree, as described in [the next section](#sharing-fuel-across-a-composition-tree): the pool starts at the root verb's fuel; each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 sends no frame (the root's answers `429` `cpu-budget`, and a child's compose answers `cpu-budget` to its parent); `fuel.compose` returns to the pool at most the smaller of `lent` and what the frame holds, and gives back at most that amount; `fuel.settle` returns at most what the frame holds; and a frame that does not settle stays charged. A host MAY instead run in per-frame mode.
+- **H17.** The host MAY advertise `maxComputeUnits` only while it runs H16's ledger and every frame that can join the tree draws from that one pool in one unit. A host may charge frames that meter in another unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose frames are not all charged to the pool takes the draft's composition rule 3 exception and advertises nothing.
 
 ## Sharing fuel across a composition tree
 
@@ -209,7 +209,7 @@ A verb that composes runs its callees inside the same budget. The runner cannot 
 The ledger holds a pool, `pool`, and for each frame F the fuel it holds, `held(F)`. A frame holds fuel from its grant until it lends it or settles. The tree runs one frame at a time, because a caller makes no progress while its callee runs. A host follows these steps:
 
 1. **Tree start.** `pool` is the root verb's fuel, B.
-2. **Frame start**, for the root or a child. The grant is `min(pool, the verb's fuel)`. If it is 0, the host answers `429` `cpu-budget` and sends no frame. Otherwise `pool` drops by the grant, `held(F)` is the grant, and the header's fuel is the grant.
+2. **Frame start**, for the root or a child. The grant is `min(pool, the verb's fuel)`. If it is 0, the host sends no frame: the root's call answers `429` `cpu-budget`, and a child's compose answers `cpu-budget` to its parent. Otherwise `pool` drops by the grant, `held(F)` is the grant, and the header's fuel is the grant.
 3. **`fuel.compose(verb, input, lent)` from frame F.** This is the verb's compose, so it gets compose's checks (the grant, the call graph, depth, fan-out, the function-to-action rule and the deadline).
    1. Let `l = min(lent, held(F))`. Add `l` to `pool` and set `held(F)` to 0.
    2. Run the checks. If one refuses, skip the child and reply with the refusal.
@@ -219,7 +219,7 @@ The ledger holds a pool, `pool`, and for each frame F the fuel it holds, `held(F
 5. **A frame that ends without settling** (the runner trapped outside the verb, the worker was killed, the deadline passed) keeps its fuel charged.
 6. **Tree end.** The tree consumed `B - pool`. A root that ends in `cpu-budget` answers `429`.
 
-`pool + the sum of held + consumed` is B at every step, so the tree never consumes more than B, and no frame runs on more than its grant. The child's cap is `min(pool, its verb's fuel)`, and `pool` includes what its parent just lent, so a subtree draws on whatever is left of the tree's budget. This is the same accounting restactd applies to its own Wasm verbs.
+Here `consumed` is the fuel Wasmtime charged to frames plus whatever a frame held and never settled. `pool + the sum of held + consumed` is B at every step, so the tree never consumes more than B, and no frame runs on more than its grant. The child's cap is `min(pool, its verb's fuel)`, and `pool` includes what its parent just lent, so a subtree draws on whatever is left of the tree's budget. This is the same accounting restactd applies to its own Wasm verbs.
 
 For example, with B = 1000 and 1000 as both verbs' fuel:
 
@@ -238,11 +238,11 @@ If a verb passes a child's `cpu-budget` up as its own reply, the runner notes it
 
 ### Per-frame mode
 
-A host may answer `fuel.compose` by giving the child its verb's own fuel, returning `back` equal to `lent`, and ignoring `settle`. Each frame then runs on a fresh budget and a tree can spend more than its root's fuel. Such a host does not apply the shared-budget rule, and it MUST NOT advertise `maxComputeUnits` (H17).
+A host may answer `fuel.compose` by giving the child its verb's own fuel, returning `back` equal to `lent`, and ignoring `settle`. Each frame then runs on a fresh budget and a tree can spend more than its root's fuel. Such a host relies on the draft's per-invocation exception to composition rule 3, which still needs the frames to run one at a time and a running frame to stop when the tree's deadline passes (H6). It MUST NOT advertise `maxComputeUnits` (H17).
 
 ### Trees with frames in another unit
 
-A host whose trees also contain frames metered in something other than Wasmtime fuel, such as interrupt ticks for a script verb, has no single unit for the pool. Until it defines an exchange rate between the units, it stays in per-frame mode wherever such a frame can join a tree.
+A host whose trees also contain frames metered in something other than Wasmtime fuel, such as interrupt ticks for a script verb, has no single unit for the pool. H17 lets it advertise `maxComputeUnits` only if it charges those frames to the pool at a fixed, deterministic rate. Otherwise it advertises none for a tree such a frame can join. How it meters those frames is its own decision.
 
 ## What Tier 2 means
 
@@ -478,4 +478,4 @@ Compiling the same component with the same compiler gives the same artifact byte
 
 ## Version policy
 
-The runner's Wasmtime moves in lockstep with the host's, and a release test fails when they differ. A Wasmtime bump changes both wasm files and so invalidates every cached artifact. A consumer that re-pins recompiles from the uploaded component. The same holds when `wasm-runner.json` changes and the pin is the sha256 of `SHA256SUMS`. A change to the runtime build's imports also changes the pair's sha256s, so the calibration is measured again.
+The runner's Wasmtime moves in lockstep with the host's, and a release test fails when they differ. A Wasmtime bump changes both wasm files and so invalidates every cached artifact. A consumer that re-pins recompiles from the uploaded component. The same holds when `wasm-runner.json` changes and the pin is the sha256 of `SHA256SUMS`. A change to the runtime build's imports also changes the pair's sha256s, so a host binds the changed imports before it re-pins.

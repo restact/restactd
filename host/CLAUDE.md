@@ -63,8 +63,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
-  and **lend** the frame's unburned fuel to the shared pool at each compose call and reclaim what is left
-  afterwards (`reserve_fuel`/`refund_fuel`), bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
+  and **lend** the frame's unburned fuel to the shared pool at each compose call (`refund_fuel`) and
+  reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
+  ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane

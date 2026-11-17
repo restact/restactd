@@ -1,10 +1,10 @@
 ---
 status: accepted
 summary: >-
-  The wasm-runner ships as two wasm32-wasip2 components: a compiler that checks imports and compiles to a
-  pulley32 artifact, and a runner that deserializes only after the artifact's sha256 matches the run
-  header, on every run. Pulley (Tier 2) is accepted: the host-bounded outer component is the boundary.
-  No standard WIT, schema, registry or token change; the runtime build imports one private one.
+  The wasm-runner ships as two wasm32-wasip2 components: a compiler that checks imports and compiles
+  to a pulley32 artifact, and a runner that deserializes only after the artifact's sha256 matches
+  the run header, on every run. Pulley (Tier 2) is accepted: the host-bounded outer component is the
+  security boundary. The standard WIT is unchanged; the runner imports one private fuel interface.
 ---
 # ADR-0162 — The wasm-runner: Pulley artifacts compiled at deploy, and the host contract (restactd#1262)
 
@@ -22,10 +22,13 @@ envelope is version 2 and adds the function list, with the host contract's H15 (
 Byrd in restactd#1502).
 
 **Proposed amendment, pending a maintainer's approval (2026-11-17, requested by Nathan Byrd in
-restactd#1503).** D1, D6, D7 and the host contract's H5 and H11 change, and H16 and H17 are new, so a host
-keeps one fuel budget for a composition tree. The text below includes the proposal. It is not in force until a
-maintainer approves it, and on approval this paragraph becomes "Amended on <date> by <maintainer>". The
-header's version stays 1 and the standard WIT is untouched.
+restactd#1503).** D1, D2, D6, D7 and the host contract's H5 and H11 change, and H16 and H17 are new,
+so a host keeps one fuel budget for a composition tree. H17 is part of the proposal: a host may
+advertise `maxComputeUnits` only while it runs the H16 ledger and every frame that can join the tree
+draws from that one pool in one unit. The Alternatives, Consequences and Residual risk entries and
+the References change with them. The text below includes the proposal. It is not in force until a
+maintainer approves it, and on approval this paragraph becomes "Amended on <date> by <maintainer>".
+The header's version stays 1 and the standard WIT is untouched.
 
 ## Context
 
@@ -153,8 +156,8 @@ workerd's, can stop a runaway instance.
 **D6 — Running.**
 
 - Fuel and the memory cap come from the header. The other store limits mirror restactd's.
-- A verb's compose lends the frame's remaining fuel to the host through `fuel.compose`, and the frame
-  resumes with the fuel the host gives back, never more than it lent.
+- A verb's compose lends the frame's remaining fuel to the host through `fuel.compose`, and the
+  frame resumes with the fuel the host gives back, never more than it lent.
 - Once a RUN has built its store, the runner reports the fuel the frame did not use through
   `fuel.settle`, once, whatever the outcome.
 - The engine and store are fresh for each frame.
@@ -165,9 +168,9 @@ workerd's, can stop a runaway instance.
 
 **D7 — Imports.**
 
-- The runtime build forwards `host`, `object`, `event`, `llm` and `identity` to its own imports, and the
-  verb's `compose` through `fuel.compose`. No verb can import `fuel`: the import allowlist refuses every
-  interface outside `rest-act:plugin` and the permitted `wasi:` ones.
+- The runtime build forwards `host`, `object`, `event`, `llm` and `identity` to its own imports, and
+  the verb's `compose` through `fuel.compose`. No verb can import `fuel`: the import allowlist
+  refuses every interface outside `rest-act:plugin` and the permitted `wasi:` ones.
 - Inner WASI is inert and mirrors restactd's verb context and ADR-0154:
   - no environment, arguments or preopens; stdin at end-of-file; stdout and stderr discarded under
     the write caps
@@ -189,8 +192,9 @@ workerd's, can stop a runaway instance.
 - H4 MUST use a fresh runner instance for each RUN and a fresh compiler instance for each VALIDATE,
   never shared across invocations or principals.
 - H5 MUST bind the runner's imports by the verb's recorded grants, run every forwarded call as the
-  caller, and deny a withheld capability at its own boundary, as for an interpreted verb. That includes
-  the verb's compose through `fuel.compose`. `fuel.settle` carries no authority and is always bound.
+  caller, and deny a withheld capability at its own boundary, as for an interpreted verb. That
+  includes the verb's compose through `fuel.compose`. `fuel.settle` carries no authority and is
+  always bound.
 - H6 MUST bound the compiler and runner instances with a CPU deadline where it can preempt them (its
   own deadline or the platform's CPU limit). Where it cannot, it MUST also cap both instances' memory,
   through the builds' declared maximums (1024 MiB for the compiler, 2112 MiB for the runner, D12) or a
@@ -227,6 +231,23 @@ workerd's, can stop a runaway instance.
   A deadline or a platform kill of the instance is the host's own outcome, not this rule's. Only the
   compiler's own code writes a marker, since VALIDATE never runs the component, and either answer
   refuses it.
+
+- H16 MUST keep one fuel ledger per composition tree, as `docs/reference/wasm-runner.md` sets out:
+  - the pool starts at the root verb's fuel;
+  - each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 sends no
+    frame: the root's answers `429` `cpu-budget`, and a child's compose answers `cpu-budget` to its
+    parent;
+  - `fuel.compose` returns to the pool at most the smaller of `lent` and what the frame holds, and
+    gives back at most that amount;
+  - `fuel.settle` returns at most what the frame holds;
+  - a frame that does not settle stays charged.
+
+  A host MAY instead run in per-frame mode: each frame gets its verb's fuel, `back` equals `lent`,
+  and `settle` is ignored.
+- H17 MAY advertise `maxComputeUnits` only while it runs H16's ledger and every frame that can join
+  the tree draws from that one pool in one unit. A host may charge frames that meter in another
+  unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose frames are
+  not all charged to the pool takes the draft's composition rule 3 exception and advertises nothing.
 
 **D9 — Version policy.** The wasm-runner's Wasmtime moves in lockstep with the host's. A static
 release test fails when they differ. A Wasmtime bump re-releases both files, which invalidates every
@@ -297,20 +318,6 @@ Node 22 lie between 0.8 MiB below and 6.8 MiB above them, at 15 points. Peak iso
 Cloudflare's own platform can only be measured there; where it comes from elsewhere, the reference
 says so.
 
-- H16 MUST keep one fuel ledger per composition tree, as `docs/reference/wasm-runner.md` sets out:
-  - the pool starts at the root verb's fuel;
-  - each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 answers `429`
-    `cpu-budget` without a frame;
-  - `fuel.compose` returns at most the lent fuel to the pool, and gives back at most that amount;
-  - `fuel.settle` returns at most what the frame holds;
-  - a frame that does not settle stays charged.
-
-  A host MAY instead run in per-frame mode: each frame gets its verb's fuel, `back` equals `lent`, and
-  `settle` is ignored.
-- H17 MAY advertise `maxComputeUnits` only where H16's ledger meters every frame of every tree, in fuel.
-  A host in per-frame mode, or one whose trees also run frames metered in another unit, advertises none
-  (the draft's composition rule 3).
-
 ## Questions decided
 
 - **M1, Pulley:** accepted (D11), on the condition of H6.
@@ -349,20 +356,21 @@ says so.
 - **Artifacts from restactd's native engine (`host/cwasm`).** Impossible: its Cargo features (`gc`,
   `async`) and target make artifacts that Pulley32 runners refuse, and native code cannot run in a
   JavaScript host.
-- **A counter inside the runner.** Lost: each RUN is a fresh instance (H4), so a parent and its child never
-  share one.
-- **A child-only cap, with nothing charged back.** Lost: the parent resumes with all it lent, so every level
-  of a tree about doubles the spend, the overspend restactd's own pool closes.
-- **No settle, each frame charged its whole grant.** Lost: a child whose verb fuel is at least what its
-  parent lent takes all of it and returns none, so the parent resumes on 0 after any compose.
-- **A fuel-used trailer on the RUN result.** Lost: the result is `result<payload, invocation-error>`, so a
-  trailer fits only the success arm, where `settle` works on every outcome.
-- **A change to the standard `compose` interface.** Lost: it exposes a metering channel to every guest and
-  needs a `wit/` change (ADR-0116) and every host to follow.
-- **Keeping the standard `compose` import beside `fuel`.** Lost: a host could wire the plain import and
-  silently lose metering.
-- **A version 2 run header.** Lost: the runtime build's changed import list already makes a host without
-  `fuel` fail to instantiate it.
+- **A counter inside the runner.** Lost: each RUN is a fresh instance (H4), so a parent and its
+  child never share one.
+- **A child-only cap, with nothing charged back.** Lost: the parent resumes with all it lent, so
+  every level of a tree about doubles the spend, the overspend restactd's own pool closes.
+- **No settle, each frame charged its whole grant.** Lost: a child whose verb fuel is at least what
+  its parent lent takes all of it and returns none, so the parent resumes on 0 after any compose.
+- **A fuel-used trailer on the RUN result.** Lost: the result is
+  `result<payload, invocation-error>`, so a trailer fits only the success arm, where `settle` works
+  on every outcome.
+- **A change to the standard `compose` interface.** Lost: it exposes a metering channel to every
+  guest and needs a `wit/` change (ADR-0116) and every host to follow.
+- **Keeping the standard `compose` import beside `fuel`.** Lost: a host could wire the plain import
+  and silently lose metering.
+- **A version 2 run header.** Lost: the runtime build's changed import list already makes a host
+  without `fuel` fail to instantiate it.
 - **Compile on every invocation.** Lost: about 1.5 ms per KB of Cranelift work each call, and 5 MB
   more for every instance.
 - **A different interpreter (wasmi or similar).** Lost: no component model, different fuel semantics
@@ -387,9 +395,10 @@ says so.
 - Every Wasmtime bump re-releases the pair, and consumers re-pin and recompile.
 - A consumer that pins the sha256 of `SHA256SUMS` re-pins when `wasm-runner.json` alone changes.
 - A change to the pair's sha256s means re-measuring the calibration (D13).
-- A host that keeps the ledger can advertise `maxComputeUnits` for Wasm verbs, and a tree whose frames
-  together spend more than the root's fuel ends with `429` `cpu-budget`. A host that cannot bind `fuel`
-  cannot instantiate the runtime build, so every consumer re-pins and binds it.
+- A host that runs the ledger can advertise `maxComputeUnits` for Wasm verbs while every frame that
+  can join the tree draws from the one pool (H17), and a tree whose frames together spend more than
+  the root's fuel ends with `cpu-budget`, which the edge answers `429`. A host that cannot bind
+  `fuel` cannot instantiate the runtime build, so every consumer re-pins and binds it.
 - CI gains the wasm-runner's clippy, unit and harness tests, gated on changed paths and run nightly.
 - A new host interface in `HOST_INTERFACES` cannot land until the vector says whether the
   wasm-runner forwards it.
@@ -421,19 +430,19 @@ Host-side and channel-neutral for restactd:
   Wasmtime treats that freeze as defense in depth (`src/runtime/code_memory.rs:443-448`).
 - **An escaped inner verb can forge runner codes**, and use CPU up to the host's outer limit.
 - **An escaped frame is unmetered.** It can report any `lent` or `left`, skip `settle` or call
-  `fuel.compose`. The host clamps both numbers to what the frame holds, so it cannot mint fuel, only return
-  it early, and the rest of the tree can spend the budget while it keeps computing. `maxComputeUnits` binds
-  honest frames only, and H6's deadline bounds the rest.
-- **A host that implements H16 wrongly overspends silently.** The harness's ledger and its scenario tests
-  are the executable reference.
+  `fuel.compose`. The host clamps both numbers to what the frame holds, so it cannot mint fuel, only
+  return it early, and the rest of the tree can spend the budget while it keeps computing.
+  `maxComputeUnits` binds honest frames only, and H6's deadline bounds the rest.
+- **A host that implements H16 wrongly overspends silently.** The harness's ledger and its scenario
+  tests are the executable reference.
 - **Hashing costs time on every RUN**, outside inner fuel. The published cost per MiB lets a host size
   its deadline.
 - **The import vector catches only listed names.** A new host interface is forced into it.
 
 ## References
 
-- restactd#1262, restactd#1257, restactd#1238, restactd#1503, stackumi/restact-js#27, stackumi/restact-js#2 (its
-  ADR 0002), restact-js ADR 0003
+- restactd#1262, restactd#1257, restactd#1238, restactd#1503, stackumi/restact-js#27,
+  stackumi/restact-js#2 (its ADR 0002), restact-js ADR 0003
 - ADR-0024, ADR-0082, ADR-0119, ADR-0147, ADR-0154, ADR-0161
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)
