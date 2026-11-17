@@ -40,7 +40,7 @@ fn build_worker_executor(
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap, storage_cap)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(crate::store::fs_store_root(std::path::Path::new(&dir)), object_cap, storage_cap)?);
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),

@@ -56,9 +56,9 @@ cleanup_m11() {
 }
 trap 'cleanup_m11; mcp_stop; stop_host' EXIT
 
-ALICE=$(mint '{"sub":"alice","exp":9999999999}')
-BOB=$(mint '{"sub":"bob","exp":9999999999}')
-ROOT_JWT=$(mint '{"sub":"root","exp":9999999999}')
+ALICE=$(mint_sub alice)
+BOB=$(mint_sub bob)
+ROOT_JWT=$(mint_sub root)
 
 # Variables a developer shell may carry; every bridge launch below drops them first.
 CLEAN=(-u RESTACT_MCP_HOST_URL -u RESTACT_MCP_HOSTS -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN)

@@ -2,7 +2,7 @@
 //!
 //! The steps, in order, with the directory lock held from step 3:
 //!
-//! 1. `--from` must be a snapshot outside the data directory's store artifacts;
+//! 1. `--from` must be a snapshot outside the data directory's `store/`;
 //! 2. the data directory is created if missing, and must be a store root, hold a restore marker or
 //!    hold nothing but the entries a data directory may carry;
 //! 3. the lock;
@@ -10,8 +10,13 @@
 //!    directory no marker names is removed;
 //! 5. the snapshot's artifacts are copied into `<data-dir>/.restore-staging-<ts>/` and verified;
 //! 6. the marker is written, every current artifact is renamed into `<data-dir>/pre-restore-<ts>/`
-//!    (phase A) and every staged artifact is renamed into place, `format.json` first (phase B);
+//!    (phase A) and every staged artifact is renamed into place, `store/format.json` first (phase B);
 //!    removing the marker is the commit point.
+//!
+//! A snapshot, the staging directory and `pre-restore-<ts>/` all mirror the data directory: the store
+//! artifacts under `store/` and the parent-only `webhook-replay.log` at the root. An artifact is named
+//! by its path under the data directory (`store/blobs`, `webhook-replay.log`). `store/page-token.key`
+//! moves aside in phase A but is never staged, so the next boot makes a new one.
 //!
 //! Every step is a rename that first checks where its artifact is, so a run cut off anywhere is
 //! finished or undone by the next run from the same marker. The marker holds only `ts` and `from`:
@@ -19,28 +24,51 @@
 
 use std::path::{Path, PathBuf};
 
-use super::checkpoint::{data_dir, fail, inside_artifacts, is_store_root};
+use super::checkpoint::{data_dir, fail, is_store_root};
 use super::healthcheck::Failure;
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, RESTORE_MARKER};
 use crate::store::{
-    copy_store_root, sync_dir, sync_tree, verify_store_root, write_atomic, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS,
+    copy_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, under_store_root, verify_snapshot, verify_store_root, write_atomic, FORMAT_FILE,
+    PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
 const STAGING_PREFIX: &str = ".restore-staging-";
 const PRE_PREFIX: &str = "pre-restore-";
 
-/// Phase B installs `format.json` first, then the rest; the rollback undoes them in reverse, so
-/// `format.json` goes back to staging last.
-fn install_order() -> Vec<&'static str> {
-    std::iter::once(FORMAT_FILE).chain(STORE_ARTIFACTS.iter().copied().filter(|n| *n != FORMAT_FILE)).collect()
+/// The data-directory path of a store artifact.
+fn in_store(name: &str) -> String {
+    format!("{STORE_SUBDIR}/{name}")
+}
+
+/// Everything a restore replaces, by path under the data directory: the store's artifacts and the
+/// replay log beside it.
+fn replaced() -> Vec<String> {
+    STORE_ARTIFACTS.iter().map(|n| in_store(n)).chain([WEBHOOK_REPLAY_LOG.to_string()]).collect()
+}
+
+/// What phase A moves aside: what a restore replaces, and the page-token key.
+fn moved_aside() -> Vec<String> {
+    replaced().into_iter().chain([in_store(PAGE_TOKEN_KEY_FILE)]).collect()
+}
+
+/// Phase B installs `store/format.json` first, then the rest; the rollback undoes them in reverse, so
+/// `store/format.json` goes back to staging last.
+fn install_order() -> Vec<String> {
+    let format = in_store(FORMAT_FILE);
+    std::iter::once(format.clone()).chain(replaced().into_iter().filter(|n| *n != format)).collect()
 }
 
 /// The one place a step touches the file system's names: production passes `std::fs::rename`, the
 /// unit tests pass a recording or failing stand-in.
 type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>;
 
-/// Entries a data directory without a store may hold (D3 step 2).
-const ALLOWED_BESIDES: [&str; 5] = ["lost+found", "locks", "snapshots", PAGE_TOKEN_KEY_FILE, crate::store::IDENTITY_KEY_FILE];
+/// Entries a data directory without a store may hold (D3 step 2). `store/` itself may hold only
+/// [`ALLOWED_IN_STORE`].
+const ALLOWED_BESIDES: [&str; 3] = ["lost+found", "locks", "snapshots"];
+
+/// What a `store/` without a format stamp may hold: the lock files and the keys a server creates
+/// (or an operator places before a restore) before the store has anything to stamp.
+const ALLOWED_IN_STORE: [&str; 3] = ["locks", PAGE_TOKEN_KEY_FILE, crate::store::IDENTITY_KEY_FILE];
 
 /// The most marker text the command reads.
 const MARKER_CAP: u64 = 64 * 1024;
@@ -79,10 +107,13 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Rename `from` to `to`, which must not exist.
+/// Rename `from` to `to`, which must not exist; the directory `to` goes into is created if missing.
 fn move_to(from: &Path, to: &Path, rename: Rename) -> Result<(), String> {
     if exists(to) {
         return Err(format!("{} is in the way of {}", one_line(&to.display().to_string()), one_line(&from.display().to_string())));
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", one_line(&parent.display().to_string())))?;
     }
     rename(from, to)
         .map_err(|e| format!("cannot move {} to {}: {e}", one_line(&from.display().to_string()), one_line(&to.display().to_string())))
@@ -144,7 +175,7 @@ fn read_marker(data: &Path) -> Result<Marker, Failure> {
 fn roll_back(data: &Path, marker: &Marker, rename: Rename) -> Result<(), String> {
     let staging = marker.staging(data);
     let previous = marker.previous(data);
-    let staged_has_format = std::fs::symlink_metadata(staging.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false);
+    let staged_has_format = std::fs::symlink_metadata(staging.join(in_store(FORMAT_FILE))).map(|m| m.is_file()).unwrap_or(false);
     if !staged_has_format {
         // Every live artifact came from staging: send each back, `format.json` last.
         for name in install_order().iter().rev() {
@@ -155,11 +186,17 @@ fn roll_back(data: &Path, marker: &Marker, rename: Rename) -> Result<(), String>
         }
     }
     if is_real_dir(&previous) {
-        for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
+        for name in &moved_aside() {
             let kept = previous.join(name);
             if exists(&kept) {
                 move_to(&kept, &data.join(name), rename)?;
             }
+        }
+    }
+    // The renames moved entries in and out of `store/` and `previous/store/` too; `is_dir` follows a linked `store/`.
+    for dir in [fs_store_root(data), previous.join(STORE_SUBDIR)] {
+        if dir.is_dir() {
+            sync_dir(&dir).map_err(|e| format!("cannot flush {}: {e}", one_line(&dir.display().to_string())))?;
         }
     }
     sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
@@ -167,6 +204,7 @@ fn roll_back(data: &Path, marker: &Marker, rename: Rename) -> Result<(), String>
     sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
     remove_any(&staging).map_err(|e| format!("cannot remove the staging directory: {e}"))?;
     // Empty now; a pre-restore directory that holds anything else is left for the operator.
+    let _ = std::fs::remove_dir(previous.join(STORE_SUBDIR));
     let _ = std::fs::remove_dir(&previous);
     Ok(())
 }
@@ -208,14 +246,20 @@ fn recover(data: &Path, rename: Rename) -> Result<(), Failure> {
 /// Step 2 on an existing directory: a store root, one holding a marker, or one holding only what a
 /// data directory may carry.
 fn check_data_dir_contents(dir: &Path) -> Result<(), Failure> {
-    if is_store_root(dir) || restore_marker_present(dir) {
+    if let Some(msg) = old_layout_refusal(dir) {
+        return Err(fail(2, msg));
+    }
+    if is_store_root(&fs_store_root(dir)) || restore_marker_present(dir) {
         return Ok(());
     }
     let entries = std::fs::read_dir(dir).map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", one_line(&dir.display().to_string()))))?;
     for e in entries {
         let e = e.map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", one_line(&dir.display().to_string()))))?;
         let name = e.file_name().to_string_lossy().into_owned();
-        let ok = ALLOWED_BESIDES.contains(&name.as_str()) || name.starts_with(PRE_PREFIX) || name.starts_with(STAGING_PREFIX);
+        let ok = ALLOWED_BESIDES.contains(&name.as_str())
+            || name.starts_with(PRE_PREFIX)
+            || name.starts_with(STAGING_PREFIX)
+            || (name == STORE_SUBDIR && only_allowed_in_store(&e.path()));
         if !ok {
             return Err(fail(
                 2,
@@ -228,6 +272,14 @@ fn check_data_dir_contents(dir: &Path) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// Whether the directory `store` is a real directory holding nothing but [`ALLOWED_IN_STORE`].
+fn only_allowed_in_store(store: &Path) -> bool {
+    is_real_dir(store)
+        && std::fs::read_dir(store)
+            .map(|d| d.flatten().all(|e| ALLOWED_IN_STORE.contains(&e.file_name().to_string_lossy().as_ref())))
+            .unwrap_or(false)
 }
 
 pub(super) fn run(args: Args) -> Result<Done, Failure> {
@@ -245,13 +297,14 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
         if from == *data {
             return Err(fail(2, format!("--from {} is the data directory itself", shown(&args.from))));
         }
-        if inside_artifacts(&from, data) {
-            return Err(fail(2, format!("--from {} lies inside the store artifacts of {}", shown(&args.from), shown(data))));
+        if under_store_root(&from, data) {
+            return Err(fail(2, format!("--from {} lies inside the store directory of {}", shown(&args.from), shown(data))));
         }
     }
-    if !from.join(FORMAT_FILE).is_file() {
-        // A diagnostic in-memory dump, or not a store at all: say which, touch nothing.
-        return Err(fail(1, verify_store_root(&from).err().unwrap_or_else(|| "not a store root".into())));
+    // The snapshot's `store/` must be a real directory, as `checkpoint`'s verification demands, not a link.
+    if !is_real_dir(&from.join(STORE_SUBDIR)) || !from.join(STORE_SUBDIR).join(FORMAT_FILE).is_file() {
+        // A diagnostic in-memory dump, a snapshot of the old layout, or not a snapshot at all: say which, touch nothing.
+        return Err(fail(1, verify_snapshot(&from).err().unwrap_or_else(|| format!("{} is not a snapshot", shown(&from)))));
     }
     if data.is_some() {
         check_data_dir_contents(&dir)?;
@@ -283,26 +336,39 @@ fn pick_ts(data: &Path) -> String {
 }
 
 /// Phase A (every current artifact and the page-token key into `previous`), then phase B (every
-/// staged artifact into place, `format.json` first).
+/// staged artifact into place, `store/format.json` first).
 fn swap(data: &Path, staging: &Path, previous: &Path, rename: Rename) -> Result<(), String> {
     std::fs::create_dir(previous).map_err(|e| format!("cannot create {}: {e}", one_line(&previous.display().to_string())))?;
-    for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
+    for name in &moved_aside() {
         let live = data.join(name);
         if exists(&live) {
             move_to(&live, &previous.join(name), rename)?;
         }
     }
-    // The moves out must be durable before any move in (a crash between would otherwise be
-    // undecidable from the directory alone).
-    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
-    sync_dir(previous).map_err(|e| format!("cannot flush {}: {e}", one_line(&previous.display().to_string())))?;
-    for name in install_order() {
+    // Moves out are durable before any move in, `store/` entries included (ADR-0125 D3).
+    let (live_store, kept_store) = (fs_store_root(data), previous.join(STORE_SUBDIR));
+    // Either may be absent (a restore onto a fresh volume moves nothing aside).
+    for dir in [&live_store, &kept_store] {
+        if dir.is_dir() {
+            flush(dir)?;
+        }
+    }
+    flush(data)?;
+    flush(previous)?;
+    for name in &install_order() {
         let staged = staging.join(name);
         if exists(&staged) {
             move_to(&staged, &data.join(name), rename)?;
         }
     }
-    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))
+    flush(&live_store)?;
+    flush(&staging.join(STORE_SUBDIR))?;
+    flush(data)
+}
+
+/// Flush a directory's entries, naming it on failure.
+fn flush(dir: &Path) -> Result<(), String> {
+    sync_dir(dir).map_err(|e| format!("cannot flush {}: {e}", one_line(&dir.display().to_string())))
 }
 
 fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Failure> {
@@ -321,9 +387,10 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
         let _ = remove_any(&staging);
         fail(1, msg)
     };
-    copy_store_root(from, &staging).map_err(|e| abandon(format!("copying the snapshot failed: {e}")))?;
+    copy_snapshot(&from.join(STORE_SUBDIR), Some(&from.join(WEBHOOK_REPLAY_LOG)), &staging)
+        .map_err(|e| abandon(format!("copying the snapshot failed: {e}")))?;
     // Step 6.
-    verify_store_root(&staging).map_err(|e| abandon(format!("the snapshot failed verification: {e}")))?;
+    verify_store_root(&staging.join(STORE_SUBDIR)).map_err(|e| abandon(format!("the snapshot failed verification: {e}")))?;
     sync_tree(&staging).map_err(|e| abandon(format!("cannot flush the staged copy: {e}")))?;
 
     // Step 7: the marker, then phase A, then phase B.

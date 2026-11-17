@@ -289,7 +289,7 @@ store_fault_gate() {
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   code "[$L] alice creates and owns sf/one"        201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/sf/one"
   sha="$(printf '%s' 'sf/one' | openssl dgst -sha256 -r | cut -d' ' -f1)"
-  f="$DATA/state/$sha.json"
+  f="$DATA/store/state/$sha.json"
   if [ ! -f "$f" ]; then bad "[$L] the state file of sf/one is not at $f (the fault cannot be injected)"; stop_host; return 0; fi
   cp "$f" "$f.keep"
   # Control: before the fault a stranger is refused 403 and the owner deploys.

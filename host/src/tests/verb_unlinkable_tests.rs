@@ -122,7 +122,7 @@ fn process_over_fs(
     route: &str,
 ) -> (Arc<dyn Store>, Arc<dyn Executor>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let fs = Arc::new(FsStore::open(dir.path()).unwrap());
+    let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
     seed(fs.as_ref(), route, case);
     let store: Arc<dyn Store> = fs;
@@ -179,7 +179,7 @@ fn a_link_failure_is_remembered_so_later_calls_load_nothing_more() {
     for case in cases() {
         let data = tempfile::tempdir().unwrap();
         let cc = tempfile::tempdir().unwrap();
-        let store: Arc<dyn Store> = Arc::new(FsStore::open(data.path()).unwrap());
+        let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(data.path())).unwrap());
         let route = format!("{}:probe", tag());
         seed(store.as_ref(), &route, &case);
         let exec = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(cc.path()))).unwrap();
@@ -419,7 +419,7 @@ impl Host {
 /// Seed a store directory (the host is not running yet) and return it.
 fn seeded_dir(f: impl FnOnce(&FsStore)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let fs = FsStore::open(dir.path()).unwrap();
+    let fs = FsStore::open(crate::store::fs_store_root(dir.path())).unwrap();
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
     // A store with data boots only with its identity key (ADR-0173 D3).
     crate::identity::IdentityConfig::for_store(&fs).expect("identity key");
@@ -502,7 +502,9 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
 #[test]
 fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation() {
     const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
-    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9999999999u64}), SECRET.as_bytes());
+    // A real host with the default 7-day lifetime cap: `exp` must sit within it.
+    let exp = crate::store::now_unix() + 86_400;
+    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), SECRET.as_bytes());
     let case = &cases()[0];
     let route = format!("{}:probe", tag());
     let dir = seeded_dir(|fs| seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]})));

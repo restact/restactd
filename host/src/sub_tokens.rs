@@ -516,7 +516,7 @@ impl MintRateLimiter {
 /// verified** (H2 fix): `secret` is the SAME `RESTACT_JWT_SECRET`-derived key
 /// `authenticate_request` itself verifies against (threaded in by
 /// `cors_layer`'s caller, `serve`), reusing [`crate::auth::authenticate`]
-/// directly — the identical HS256 + `aud` + `exp` + `prefix`-required
+/// directly — the identical HS256 + `aud` + `exp` + lifetime cap + `prefix`-required
 /// verification the real request will be judged by, not a mere unverified
 /// peek at the claims. This closes the exploit primitive where a
 /// `sub-token`-SHAPED-but-garbage-signed bearer got the same CORS allowance
@@ -545,6 +545,7 @@ pub(crate) fn null_origin_allowed(
     parts: &axum::http::request::Parts,
     secret: Option<&[u8]>,
     trusted_headers: &TrustedHeaders,
+    max_ttl: Option<u64>,
 ) -> bool {
     if origin.as_bytes() != b"null" {
         return false;
@@ -587,7 +588,7 @@ pub(crate) fn null_origin_allowed(
         });
     let Some(token) = token else { return false };
     matches!(
-        crate::auth::authenticate(Some(token), Some(secret), crate::store::now_unix()),
+        crate::auth::authenticate(Some(token), Some(secret), crate::store::now_unix(), max_ttl),
         Ok(p) if p.sub_scope.is_some()
     )
 }
@@ -734,7 +735,7 @@ mod tests {
             .unwrap();
         let origin = axum::http::HeaderValue::from_static("null");
         let (parts, _) = std::mem::replace(&mut req, axum::http::Request::new(())).into_parts();
-        assert!(null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted()));
+        assert!(null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted(), None));
     }
 
     /// H2 (part of): a preflight declaring a MUTATING follow-up method must
@@ -754,7 +755,7 @@ mod tests {
             .unwrap();
         let origin = axum::http::HeaderValue::from_static("null");
         let (parts, _) = std::mem::replace(&mut req, axum::http::Request::new(())).into_parts();
-        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted(), None));
     }
 
     #[test]
@@ -765,7 +766,7 @@ mod tests {
             .unwrap();
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("https://evil.example");
-        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted(), None));
     }
 
     /// H2 core fix: the actual request is granted the allowance ONLY for a
@@ -805,16 +806,54 @@ mod tests {
         };
 
         assert!(
-            null_origin_allowed(&origin, &mk(&genuine_sub_token), Some(&real_secret), &no_trusted()),
+            null_origin_allowed(&origin, &mk(&genuine_sub_token), Some(&real_secret), &no_trusted(), None),
             "a genuinely-signed sub-token is allowed"
         );
         assert!(
-            !null_origin_allowed(&origin, &mk(&ordinary_token), Some(&real_secret), &no_trusted()),
+            !null_origin_allowed(&origin, &mk(&ordinary_token), Some(&real_secret), &no_trusted(), None),
             "an ordinary bearer is never allowed"
         );
         assert!(
-            !null_origin_allowed(&origin, &mk(&bogus_signed_sub_token), Some(&real_secret), &no_trusted()),
+            !null_origin_allowed(&origin, &mk(&bogus_signed_sub_token), Some(&real_secret), &no_trusted(), None),
             "H2: a sub-token-SHAPED bearer signed with the WRONG key must be refused, not just peeked at"
+        );
+    }
+
+    /// A sub-token the verifier refuses (no `exp`, or a lifetime over the cap) gets no null-origin
+    /// allowance either: CORS must not extend to a bearer the real request will answer 401.
+    #[test]
+    fn null_origin_allowed_refuses_an_expless_or_over_cap_sub_token() {
+        let real_secret = secret();
+        let now = crate::store::now_unix();
+        let sub = |claims: serde_json::Value| crate::auth::mint_hs256(&claims, &real_secret);
+        let within = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x", "exp": now + 300}));
+        let no_exp = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x"}));
+        let over_cap = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x", "exp": now + 7200}));
+        let origin = axum::http::HeaderValue::from_static("null");
+        let mk = |token: &str| {
+            axum::http::Request::builder()
+                .method("GET")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        assert!(
+            null_origin_allowed(&origin, &mk(&within), Some(&real_secret), &no_trusted(), Some(3600)),
+            "control: a within-cap sub-token keeps the allowance"
+        );
+        assert!(
+            !null_origin_allowed(&origin, &mk(&no_exp), Some(&real_secret), &no_trusted(), None),
+            "an exp-less sub-token never gets the allowance, cap or no cap"
+        );
+        assert!(
+            !null_origin_allowed(&origin, &mk(&over_cap), Some(&real_secret), &no_trusted(), Some(3600)),
+            "an over-cap sub-token gets none"
+        );
+        assert!(
+            null_origin_allowed(&origin, &mk(&over_cap), Some(&real_secret), &no_trusted(), None),
+            "control: the same token with the cap off keeps it"
         );
     }
 
@@ -844,7 +883,7 @@ mod tests {
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("null");
         assert!(
-            !null_origin_allowed(&origin, &parts, Some(&real_secret), &trusted),
+            !null_origin_allowed(&origin, &parts, Some(&real_secret), &trusted, None),
             "ambient trusted-header identity would win server-side; CORS must not open for the bearer"
         );
         // Sanity: with NO trusted header on the request (feature configured,
@@ -856,7 +895,7 @@ mod tests {
             .body(())
             .unwrap();
         let (parts2, _) = req2.into_parts();
-        assert!(null_origin_allowed(&origin, &parts2, Some(&real_secret), &trusted));
+        assert!(null_origin_allowed(&origin, &parts2, Some(&real_secret), &trusted, None));
     }
 
     #[test]
@@ -873,7 +912,7 @@ mod tests {
             .unwrap();
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("null");
-        assert!(!null_origin_allowed(&origin, &parts, Some(&real_secret), &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, Some(&real_secret), &no_trusted(), None));
     }
 
     #[test]
@@ -885,6 +924,6 @@ mod tests {
             .unwrap();
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("null");
-        assert!(!null_origin_allowed(&origin, &parts, None, &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, None, &no_trusted(), None));
     }
 }

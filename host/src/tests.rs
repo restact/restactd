@@ -65,6 +65,8 @@ pub(crate) mod typed_values_tests;
 #[cfg(test)]
 pub(crate) mod store_checkpoint_tests;
 #[cfg(test)]
+pub(crate) mod store_subdir_tests;
+#[cfg(test)]
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
@@ -340,3 +342,7 @@ pub(crate) mod set_subject_tests;
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;
+
+/// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
+#[cfg(test)]
+pub(crate) mod frames_tests;

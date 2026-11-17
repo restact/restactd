@@ -155,7 +155,7 @@ impl W {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn Store> =
-            Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         let mut pe = crate::process_exec::ProcessExecutor::new(
             inner,

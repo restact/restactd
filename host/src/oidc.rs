@@ -46,8 +46,9 @@ use crate::auth::Principal;
 
 /// Clock-skew tolerance (seconds) for `nbf`/`iat`. Applied only in the *lenient*
 /// direction (accepting a token whose clock is slightly off); `exp` stays strict
-/// and un-leewayed, mirroring the HS256 path's fail-closed expiry.
-const LEEWAY_SECS: u64 = 60;
+/// and un-leewayed, mirroring the HS256 path's fail-closed expiry. The HS256 verifier shares it
+/// for `nbf` and for the lifetime cap.
+pub(crate) const LEEWAY_SECS: u64 = 60;
 
 /// Cap on a fetched JWKS document, so a hostile/oversized `jwks_url` can't stream
 /// unbounded memory into the host.

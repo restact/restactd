@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
-use crate::store::{checkpoint_plan, copy_plan, sha256_hex, verify_store_root, DeploymentRecord, FsStore, Store};
+use crate::store::{checkpoint_plan, copy_snapshot, copy_snapshot_with, sha256_hex, verify_snapshot, verify_store_root, DeploymentRecord, FsStore, Store};
 
 fn deployment(route: &str, sha: &str) -> DeploymentRecord {
     serde_json::from_value(serde_json::json!({
@@ -86,7 +86,8 @@ fn checkpoint_and_wipe_all_share_one_artifact_list() {
     let snap_root = tempfile::tempdir().unwrap();
     let snap = snap_root.path().join("snap");
     store.checkpoint(&snap).unwrap();
-    assert_eq!(top(&snap), artifacts, "a snapshot holds the artifacts, and nothing else");
+    assert_eq!(top(&snap), ["store"], "a snapshot holds store/ and, with a replay log, the log beside it");
+    assert_eq!(top(&snap.join("store")), artifacts, "its store/ holds the artifacts, and nothing else");
 
     store.wipe_all().unwrap();
     let left = top(root.path());
@@ -112,7 +113,8 @@ fn verify_store_root_accepts_a_fresh_snapshot_and_writes_nothing() {
     let snap = snap_root.path().join("snap");
     store.checkpoint(&snap).unwrap();
     let before = tree(&snap);
-    assert!(verify_store_root(&snap).is_ok(), "a fresh snapshot verifies");
+    assert!(verify_snapshot(&snap).is_ok(), "a fresh snapshot verifies");
+    assert!(verify_store_root(&snap.join("store")).is_ok(), "and so does its store root");
     assert_eq!(tree(&snap), before, "verification writes nothing");
     // The live root, with its lock file, key and snapshots directory, is also a valid store root.
     let live_before = tree(root.path());
@@ -175,6 +177,7 @@ fn verify_store_root_rejects_each_corruption() {
         let snap_root = tempfile::tempdir().unwrap();
         let snap = snap_root.path().join("snap");
         store.checkpoint(&snap).unwrap();
+        let snap = snap.join("store");
         assert!(verify_store_root(&snap).is_ok(), "{what}: control, the snapshot verifies before the corruption");
         assert!(first_blob(&snap).is_file());
         corrupt(&snap);
@@ -201,18 +204,49 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
         .max()
         .unwrap();
     assert!(last_index < pos("state"), "index files come before state/: {names:?}");
-    assert!(pos("state") < pos("webhook-replay.log"), "the replay log comes after state/: {names:?}");
-    assert!(pos("webhook-replay.log") < pos("blobs"), "and before blobs/: {names:?}");
     assert!(pos("state") < pos("blobs"), "state/ comes before blobs/: {names:?}");
-    assert_eq!(names.len(), 9, "exactly the nine artifacts: {names:?}");
+    assert_eq!(names.len(), 8, "exactly the eight store artifacts: {names:?}");
 
     let snap_root = tempfile::tempdir().unwrap();
     let snap = snap_root.path().join("snap");
     let mut copied: Vec<String> = Vec::new();
-    copy_plan(&plan, &snap, |p| copied.push(p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned()))
-        .unwrap();
+    copy_snapshot_with(root.path(), None, &snap, |p| {
+        copied.push(p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned())
+    })
+    .unwrap();
     assert_eq!(copied, names, "the copy takes the artifacts in the plan's order");
-    assert!(verify_store_root(&snap).is_ok(), "and the result verifies");
+    assert!(verify_snapshot(&snap).is_ok(), "and the result verifies");
+}
+
+/// The replay log lives in the data directory, beside the store root: a snapshot carries it beside
+/// `store/`, copied right after `state/` and before `blobs/`, on the live path and the offline one.
+#[test]
+fn a_snapshot_carries_the_replay_log_beside_store_right_after_state() {
+    let data = tempfile::tempdir().unwrap();
+    let log = data.path().join("webhook-replay.log");
+    fs::write(&log, b"log-bytes").unwrap();
+    let store = populated(&data.path().join("store")).with_replay_log(log.clone());
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap = snap_root.path().join("snap");
+    store.checkpoint(&snap).unwrap();
+    assert_eq!(top(&snap), ["store", "webhook-replay.log"], "the log sits beside store/");
+    assert_eq!(fs::read(snap.join("webhook-replay.log")).unwrap(), b"log-bytes");
+    assert!(verify_snapshot(&snap).is_ok());
+
+    let snap2 = snap_root.path().join("snap2");
+    let mut seen: Vec<(String, bool)> = Vec::new();
+    copy_snapshot_with(&data.path().join("store"), Some(&log), &snap2, |p| {
+        seen.push((p.file_name().unwrap().to_string_lossy().into_owned(), snap2.join("webhook-replay.log").exists()));
+    })
+    .unwrap();
+    let at = |n: &str| seen.iter().find(|(x, _)| x == n).unwrap_or_else(|| panic!("{n} copied: {seen:?}")).1;
+    assert!(!at("state"), "the log is not copied before state/ is: {seen:?}");
+    assert!(at("blobs"), "the log is copied before blobs/: {seen:?}");
+
+    // No log (a worker, or a host that never accepted a webhook): the snapshot is the store alone.
+    let snap3 = snap_root.path().join("snap3");
+    copy_snapshot(&data.path().join("store"), Some(&data.path().join("absent.log")), &snap3).unwrap();
+    assert_eq!(top(&snap3), ["store"]);
 }
 
 /// A FIFO (or a symlink, socket, device) inside the store root is refused promptly, naming the
@@ -330,26 +364,27 @@ fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
     let store = populated(root.path());
     let snap_root = tempfile::tempdir().unwrap();
     let snap = snap_root.path().join("snap");
-    fs::create_dir(&snap).unwrap();
-    fs::write(snap.join("state"), "obstruction").unwrap();
+    fs::create_dir_all(snap.join("store")).unwrap();
+    fs::write(snap.join("store").join("state"), "obstruction").unwrap();
     assert!(store.checkpoint(&snap).is_err(), "control: the obstruction stops the copy");
     for n in index {
         if root.path().join(n).exists() {
-            assert!(snap.join(n).exists(), "{n} was copied before state/");
+            assert!(snap.join("store").join(n).exists(), "{n} was copied before state/");
         }
     }
-    assert!(!snap.join("blobs").exists(), "blobs/ is not copied before state/");
+    assert!(!snap.join("store").join("blobs").exists(), "blobs/ is not copied before state/");
 
     // Stop at blobs/: state/ is already there.
     let root = tempfile::tempdir().unwrap();
     let store = populated(root.path());
     let snap_root = tempfile::tempdir().unwrap();
     let snap = snap_root.path().join("snap");
-    fs::create_dir(&snap).unwrap();
-    fs::write(snap.join("blobs"), "obstruction").unwrap();
+    fs::create_dir_all(snap.join("store")).unwrap();
+    fs::write(snap.join("store").join("blobs"), "obstruction").unwrap();
     assert!(store.checkpoint(&snap).is_err(), "control: the obstruction stops the copy");
-    assert!(snap.join("state").is_dir() && fs::read_dir(snap.join("state")).unwrap().count() > 0, "state/ was copied before blobs/");
-    assert!(snap.join("format.json").exists(), "the index files were copied before blobs/");
+    let st = snap.join("store");
+    assert!(st.join("state").is_dir() && fs::read_dir(st.join("state")).unwrap().count() > 0, "state/ was copied before blobs/");
+    assert!(st.join("format.json").exists(), "the index files were copied before blobs/");
 }
 
 fn history_entry(sha: &str, source: Option<&str>) -> serde_json::Value {
@@ -380,6 +415,7 @@ fn verify_store_root_checks_the_blobs_a_history_entry_names() {
         let snap_root = tempfile::tempdir().unwrap();
         let snap = snap_root.path().join("snap");
         store.checkpoint(&snap).unwrap();
+        let snap = snap.join("store");
         let path = snap.join("deployments.json");
         let mut recs: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         recs[0]["history"] = serde_json::json!([entry]);
@@ -452,7 +488,7 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
             for i in 0..4000 {
                 let snap = snap_base.join(format!("snap-{i}"));
                 if store.checkpoint(&snap).is_ok() {
-                    leaked |= fs::read(snap.join("blobs").join(&name)).map(|b| b.starts_with(SECRET)).unwrap_or(false);
+                    leaked |= fs::read(snap.join("store").join("blobs").join(&name)).map(|b| b.starts_with(SECRET)).unwrap_or(false);
                 }
                 let _ = fs::remove_dir_all(&snap);
                 if leaked {

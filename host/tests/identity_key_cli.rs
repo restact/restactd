@@ -56,11 +56,11 @@ fn create(dir: &Path) -> Out {
 }
 
 fn key_of(dir: &Path) -> Vec<u8> {
-    std::fs::read(dir.join("identity.key")).expect("identity.key exists")
+    std::fs::read(dir.join("store/identity.key")).expect("identity.key exists")
 }
 
 fn id_of(dir: &Path) -> Vec<u8> {
-    std::fs::read(dir.join("identity.key-id")).expect("identity.key-id exists")
+    std::fs::read(dir.join("store/identity.key-id")).expect("identity.key-id exists")
 }
 
 fn assert_no_key(out: &Out, key: &[u8]) {
@@ -77,7 +77,7 @@ fn identity_key_create_exits_0_and_creates_a_0600_key_and_its_id_without_printin
     assert_eq!(o.code, 0, "{}", o.dump());
     let key = key_of(t.path());
     assert_eq!(key.len(), 32);
-    assert_eq!(std::fs::metadata(t.path().join("identity.key")).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(t.path().join("store/identity.key")).unwrap().mode() & 0o777, 0o600);
     assert!(!id_of(t.path()).is_empty(), "the key id is recorded beside it");
     assert_no_key(&o, &key);
 }
@@ -99,11 +99,11 @@ fn identity_key_create_exits_1_when_an_id_is_recorded_but_the_key_is_gone_and_cr
     let t = private_tempdir::private_tempdir();
     assert_eq!(create(t.path()).code, 0, "control: the first run creates");
     let id = id_of(t.path());
-    std::fs::remove_file(t.path().join("identity.key")).unwrap();
+    std::fs::remove_file(t.path().join("store/identity.key")).unwrap();
     let o = create(t.path());
     assert_eq!(o.code, 1, "{}", o.dump());
     assert!(o.stderr.contains("--replace"), "the refusal names the way out: {}", o.dump());
-    assert!(!t.path().join("identity.key").exists(), "a refusal creates no key");
+    assert!(!t.path().join("store/identity.key").exists(), "a refusal creates no key");
     assert_eq!(id_of(t.path()), id, "and leaves the id");
 }
 
@@ -116,7 +116,7 @@ fn identity_key_create_replace_exits_0_and_changes_the_key_and_its_id() {
     assert_eq!(o.code, 0, "{}", o.dump());
     assert_ne!(key_of(t.path()), key, "the key changed");
     assert_ne!(id_of(t.path()), id, "the id changed");
-    assert_eq!(std::fs::metadata(t.path().join("identity.key")).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(t.path().join("store/identity.key")).unwrap().mode() & 0o777, 0o600);
     assert!(o.stderr.to_lowercase().contains("identifier"), "it says every identifier changes: {}", o.dump());
     assert_no_key(&o, &key_of(t.path()));
 }
@@ -125,7 +125,7 @@ fn identity_key_create_replace_exits_0_and_changes_the_key_and_its_id() {
 fn identity_key_create_replace_also_recovers_a_lost_key() {
     let t = private_tempdir::private_tempdir();
     assert_eq!(create(t.path()).code, 0, "control: the first run creates");
-    std::fs::remove_file(t.path().join("identity.key")).unwrap();
+    std::fs::remove_file(t.path().join("store/identity.key")).unwrap();
     assert_eq!(create(t.path()).code, 1, "control: without --replace it refuses");
     let o = run(&["identity-key", "create", "--replace"], Some(t.path()));
     assert_eq!(o.code, 0, "{}", o.dump());
@@ -163,11 +163,11 @@ fn identity_key_create_exits_2_with_no_store_and_on_a_bad_flag() {
 fn identity_key_create_exits_1_when_the_lock_cannot_be_taken_and_creates_nothing() {
     let t = private_tempdir::private_tempdir();
     assert_eq!(create(t.path()).code, 0, "control: a normal directory works");
-    std::fs::remove_file(t.path().join("identity.key")).unwrap();
-    std::fs::remove_file(t.path().join("identity.key-id")).unwrap();
+    std::fs::remove_file(t.path().join("store/identity.key")).unwrap();
+    std::fs::remove_file(t.path().join("store/identity.key-id")).unwrap();
     std::fs::remove_dir_all(t.path().join("locks")).unwrap();
     std::fs::write(t.path().join("locks"), b"not a directory").unwrap();
     let o = create(t.path());
     assert_eq!(o.code, 1, "{}", o.dump());
-    assert!(!t.path().join("identity.key").exists(), "a refusal creates no key");
+    assert!(!t.path().join("store/identity.key").exists(), "a refusal creates no key");
 }

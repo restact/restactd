@@ -375,7 +375,7 @@ BADOP='function invoke(i){ try { if (String(i)==="rem") { obj.remove("x"); } els
 # unparseable $policy string on the second, and drop $owner and set an unparseable $policy on the third. A failed edit fails the suite loudly. FsStore keeps one file per object,
 # named by the sha256 of its path.
 corrupt_store() {
-  python3 -I - "$DATA/state" "$1" "$2" "$3" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
+  python3 -I - "$DATA/store/state" "$1" "$2" "$3" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
 import hashlib, json, sys
 state, o7, bp, ol = sys.argv[1:5]
 def edit(path, key, val):

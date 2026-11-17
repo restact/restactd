@@ -120,7 +120,7 @@ id (D2) recording which key the data was written under.
 | Store | Key | Key id |
 |---|---|---|
 | Mem | a `Mutex<Option<[u8; 32]>>` on the `MemStore` | the same shape |
-| Fs | `<RESTACT_DATA_DIR>/identity.key`, through `keyfile.rs` exactly as `page-token.key` (0600 `create_new` temp file hard-linked into place; read `O_NOFOLLOW` and checked: regular file, the server's user, no group or other bits, exactly 32 octets). A replacement renames a checked temp file over it. | `<RESTACT_DATA_DIR>/identity.key-id`, written with `write_atomic`, an optional member of `STORE_ARTIFACTS` |
+| Fs | `<RESTACT_DATA_DIR>/store/identity.key`, through `keyfile.rs` exactly as `page-token.key` (0600 `create_new` temp file hard-linked into place; read `O_NOFOLLOW` and checked: regular file, the server's user, no group or other bits, exactly 32 octets). A replacement renames a checked temp file over it. | `<RESTACT_DATA_DIR>/store/identity.key-id`, written with `write_atomic`, an optional member of `STORE_ARTIFACTS` |
 | PostgreSQL | the `host_keys` row `identity` (table and its 32-octet `CHECK` exist since migration 0007; no migration) | the `host_keys` row `identity-id` |
 
 `Store` gains four methods with no default bodies (so every store, test wrappers included, forwards them):
@@ -150,7 +150,7 @@ is `fatal:` on the boot target with `BootError::refused`, and names its case and
   before pairwise identity). Stop the server and run `restactd identity-key create`, or set
   RESTACT_IDENTITY_DISCLOSE_REAL=1 to keep giving verbs the real identity."
 - *lost:* "identity key: this store's data was written under an identity key that is missing. Put it back from a backup
-  (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new
+  (`<data-dir>/store/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new
   key instead, which changes every identifier verbs have stored."
 - *differs:* "identity key: this store's data was written under a different identity key than the one present. Put the
   matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every
@@ -169,10 +169,10 @@ key, or over none, and says that every identifier changes. It does not repair a 
 or type): the existing key is read first, so that is refused with exit `1`, and the operator fixes it (`chmod`) or
 removes it first.
 
-**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key and `identity.key-id` beside it on every
+**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key and `store/identity.key-id` beside it on every
 store, as it keeps the page-token key. A checkpoint carries the
 key id but not the key. `restactd restore` installs the snapshot's key id with the other artifacts, leaves the live key
-in place, and accepts a data directory that holds only `identity.key` (one more entry in ADR-0125 D3 step 2's list), so
+in place, and accepts a data directory whose `store/` holds only `identity.key` (one more entry in ADR-0125 D3 step 2's list), so
 an operator can place a deployment's key before restoring its snapshot elsewhere. A restore that pairs data with the
 wrong key, or with none, therefore refuses at the next boot with the case named. On PostgreSQL the key and its id both
 live in `host_keys`, which `pg_dump` carries and the reset keeps.
@@ -414,7 +414,7 @@ the setting:
   `RESTACT_IDENTITY_DISCLOSE_REAL=1` that reads both forms, or re-keys it as callers return.
 - A verb that names its caller in a property for a `prop:` matcher must switch from `set(name, subject())` to
   `set-subject(name)`; with a pairwise subject the old code locks the caller out with no error.
-- Back up the key with the data (`<data-dir>/identity.key`, or `host_keys` in `pg_dump`). A checkpoint carries only its
+- Back up the key with the data (`<data-dir>/store/identity.key`, or `host_keys` in `pg_dump`). A checkpoint carries only its
   id; restoring elsewhere needs the key put in place first.
 - Reassigning a verb to another owner (`restactd reown`) changes the identifiers its frames read (draft-byrd-restact-
   delegation-00, "Pairwise subjects").
