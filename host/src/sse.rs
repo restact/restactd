@@ -444,12 +444,12 @@ pub(crate) async fn sse_subscribe(
             let (gate, bus) = (live_gate.clone(), live_bus.clone());
             async move {
                 match r {
-                    // An event the authorization floor drops needs no read.
-                    Ok(ev) if bus.live_floor_refusal(&ev, crate::events::live_head_for(&ev, snapshot_head, pre_head)).is_some() => Gated::Skip,
-                    Ok(ev) => match gate.verdict(ev).await {
-                        Some((ev, v)) => Gated::Event(ev, v),
-                        None => Gated::Skip,
-                    },
+                    Ok(ev) => {
+                        let below_floor = move |ev: &crate::events::Event| {
+                            bus.live_floor_refusal(ev, crate::events::live_head_for(ev, snapshot_head, pre_head)).is_some()
+                        };
+                        gate.gate_live(ev, below_floor).await
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Gated::Lagged(n),
                     // `into_stream` ends at close, so this arm is not reached.
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => Gated::Skip,
@@ -474,14 +474,16 @@ pub(crate) async fn sse_subscribe(
                     Err(_) => None,
                 }
             }
-            // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
-            // `gap` signal (instead of silently dropping it) so the client knows it
-            // missed events and can reconnect with `Last-Event-ID` to replay the ring.
+            // The subscriber fell behind and the bus dropped `n` events. Emit a `gap` signal (instead of
+            // silently dropping it) so the client knows it missed events and can reconnect with
+            // `Last-Event-ID` to replay the ring.
             Gated::Lagged(n) => {
                 telemetry::facade::record_events_dropped(n);
                 let count = if snapshot_head > 0 && !past_head { u64::MAX } else { n };
                 Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(count))))
             }
+            // The gate's read task failed: the event is withheld and the client told it missed one.
+            Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX)))),
             Gated::Skip => None,
         });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
@@ -514,11 +516,10 @@ pub(crate) async fn sse_subscribe(
                         let (gate, bus) = (subtree_gate.clone(), subtree_bus.clone());
                         async move {
                             match r {
-                                Ok(ev) if bus.live_floor_refusal(&ev, subtree_head).is_some() => Gated::Skip,
-                                Ok(ev) => match gate.verdict(ev).await {
-                                    Some((ev, v)) => Gated::Event(ev, v),
-                                    None => Gated::Skip,
-                                },
+                                Ok(ev) => {
+                                    let below_floor = move |ev: &crate::events::Event| bus.live_floor_refusal(ev, subtree_head).is_some();
+                                    gate.gate_live(ev, below_floor).await
+                                }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Gated::Lagged(n),
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => Gated::Skip,
                             }
@@ -527,9 +528,8 @@ pub(crate) async fn sse_subscribe(
                     .filter_map(move |g| match g {
                         Gated::Event(ev, verdict) => {
                             subtree_past_head |= ev.seq > subtree_head;
-                            // Suppressed: the SSE surface's existing read-gate MUST NOT (spec §event-sse)
-                            // applied per delivered object, so no frame at all, not a coarsened stand-in
-                            // (that would itself be a new disclosure channel).
+                            // Suppressed: spec §event-sse's read gate applies per delivered object, so no frame
+                            // at all, not a coarsened stand-in (that would itself be a new disclosure channel).
                             verdict.ok().and_then(|()| event_to_sse_no_id(ev))
                         }
                         Gated::Lagged(n) => {
@@ -537,14 +537,15 @@ pub(crate) async fn sse_subscribe(
                             let count = if subtree_head > 0 && !subtree_past_head { u64::MAX } else { n };
                             Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(count))))
                         }
+                        Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX)))),
                         Gated::Skip => None,
                     }),
             )
         } else {
             Box::pin(futures_util::stream::empty())
         };
-    // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not
-    // shadow the in-scope `tokio_stream::StreamExt` used for `chain`/`filter_map`/`map`).
+    // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not shadow the in-scope
+    // `tokio_stream::StreamExt` used for `chain`/`then`/`filter_map`/`map`).
     let bounded = futures_util::StreamExt::take_until(
         futures_util::stream::select(replay_stream.chain(live), subtree_live),
         Box::pin(tokio::time::sleep(max)),
@@ -579,10 +580,12 @@ pub(crate) async fn sse_subscribe(
     resp
 }
 
-/// One live event after its read gate: the event with the gate's verdict, a lag count, or nothing to send.
+/// One live event after its read gate: the event with the gate's verdict, a lag count, a failed read task, or
+/// nothing to send.
 enum Gated {
     Event(crate::events::Event, Result<(), &'static str>),
     Lagged(u64),
+    Failed,
     Skip,
 }
 
@@ -592,7 +595,7 @@ struct EventGate {
     who: crate::Principal,
     host_topic: bool,
     limiter: Arc<crate::read_limiter::ReadLimiter>,
-    /// The subscribe's class, fixed when the stream opens (`AppState::is_anonymous_under_auth`).
+    /// The subscribe's class, fixed when the stream opens with `AppState::is_anonymous_under_auth`.
     anonymous: bool,
 }
 
@@ -606,28 +609,46 @@ impl EventGate {
 
     /// The verdict of an event that [`Self::needs_no_read`], on the calling thread.
     fn decide_in_memory(&self, ev: &crate::events::Event) -> Result<(), &'static str> {
+        debug_assert!(self.needs_no_read(ev), "an event that reads the store was decided on the runtime");
         if self.host_topic || (ev.name == "gap" && ev.seq == 0 && ev.late.is_none()) {
             return Ok(());
         }
         crate::registrations::event_read_gate(&*self.exec, ev, &self.who)
     }
 
-    /// The event with its verdict. A read gate waits for a permit (a stream cannot be refused mid-body,
-    /// and waiting holds no thread: a stream that falls behind gets the bus's `gap`) and then reads on the
-    /// blocking pool (ADR-0175). `None` when the hop failed: the event is withheld, never delivered.
-    async fn verdict(self: Arc<Self>, ev: crate::events::Event) -> Option<(crate::events::Event, Result<(), &'static str>)> {
+    /// One live event through the stream's gate. `below_floor` is the bus's live-delivery floor (ADR-0156 D6)
+    /// for this event: it is tested before the wait, so an event already below it costs no read, and again
+    /// after the read, because the gate judges the event against the object as it is by then, which a
+    /// re-creator may own after a delete. The deletion boundary is recorded before a delete removes anything,
+    /// so a read that saw the object gone or re-created finds the floor already raised.
+    ///
+    /// A read gate waits for a permit (a stream cannot be refused mid-body, and waiting holds no thread: a
+    /// stream that falls behind gets the bus's `gap`) and then reads on the blocking pool (ADR-0175). A
+    /// failed hop withholds the event and says so.
+    async fn gate_live(self: Arc<Self>, ev: crate::events::Event, below_floor: impl Fn(&crate::events::Event) -> bool) -> Gated {
+        if below_floor(&ev) {
+            return Gated::Skip;
+        }
         if self.needs_no_read(&ev) {
             let v = self.decide_in_memory(&ev);
-            return Some((ev, v));
+            return Gated::Event(ev, v);
         }
         let permit = self.limiter.acquire_waiting(self.anonymous).await;
         let this = self.clone();
-        crate::invoke::run_blocking_read(permit, move || {
+        let read = crate::invoke::run_blocking_read(permit, move || {
             let v = crate::registrations::event_read_gate(&*this.exec, &ev, &this.who);
             (ev, v)
         })
-        .await
-        .ok()
+        .await;
+        match read {
+            Ok((ev, _)) if below_floor(&ev) => Gated::Skip,
+            Ok((ev, v)) => Gated::Event(ev, v),
+            Err(_) => {
+                // Names no topic: the access log and the event itself carry what an operator needs.
+                tracing::warn!(target: telemetry::facade::TARGET_SSE, "sse gate read task failed; event withheld");
+                Gated::Failed
+            }
+        }
     }
 }
 

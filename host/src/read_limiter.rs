@@ -23,8 +23,8 @@ pub(crate) struct ReadLimiter {
     wait: Duration,
 }
 
-/// Both slots a covered read holds. Constructible only through [`ReadLimiter::acquire`], and moved into
-/// the blocking closure so a dropped request cannot return either early.
+/// Both slots a covered read holds. Constructible only through [`ReadLimiter::acquire`] or
+/// [`ReadLimiter::acquire_waiting`], and moved into the blocking closure so a dropped request cannot return either early.
 pub(crate) struct ReadPermit {
     _slot: Option<OwnedSemaphorePermit>,
     _permit: Option<OwnedSemaphorePermit>,

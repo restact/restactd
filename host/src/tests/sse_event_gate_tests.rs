@@ -85,6 +85,18 @@ async fn put_json(st: &Arc<AppState>, uri: &str, who: &str, body: &'static str) 
     assert!(resp.status().is_success(), "PUT {uri}: {}", resp.status());
 }
 
+async fn delete_obj(st: &Arc<AppState>, uri: &str, who: &str) {
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)))
+        .body(Body::empty())
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    assert!(resp.status().is_success(), "DELETE {uri}: {}", resp.status());
+}
+
 /// The gate's store reads for `path` since `record_reads`, with whether each ran on the test's thread.
 fn gate_reads(store: &FaultStore, path: &str) -> Vec<bool> {
     let rt = std::thread::current().id();
@@ -192,7 +204,8 @@ async fn e7_a_live_ondelete_reads_nothing_and_takes_no_permit() {
     assert!(gate_reads(&store, "doc").is_empty(), "an onDelete read the store: {:?}", store.recorded_reads());
 }
 
-/// A replay that holds an `onDelete` costs the open no more store reads than one that holds any other event.
+/// The replay is cut to the object's current incarnation, so it holds no `onDelete` for the re-gate to decide:
+/// a replay with one costs the open no more store reads than one with any other event.
 #[tokio::test(flavor = "current_thread")]
 async fn e8_a_replayed_ondelete_adds_no_store_read() {
     async fn open_reads(with_delete: bool) -> usize {
@@ -222,6 +235,68 @@ async fn e9_a_host_topic_event_reads_nothing_and_takes_no_permit() {
     st.event_bus.publish("@host/probe", "hostping", "{}");
     assert!(f.gets("hostping", ARRIVES).await, "a host-topic event waited for a permit it needs not take");
     assert!(store.recorded_reads().is_empty(), "a host-topic event read the store: {:?}", store.recorded_reads());
+}
+
+// ---- the live-delivery floor ---------------------------------------------------------------------
+
+/// An event waiting for its permit across a delete and a re-create is judged against the re-created object by
+/// the gate's read; the deletion floor, raised before the delete removed anything, still withholds it.
+/// `mk_state` gives the `AppState` a bus of its own, so the delete's boundary is published on it here, as the
+/// shared bus of a real host records it before the store delete.
+#[tokio::test(flavor = "current_thread")]
+async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() {
+    let (st, _store) = built(true, 1, None, WAIT);
+    put_json(&st, "/v1/doc/secret", "alice", r#"{"k":"v","$policy":{"read":["owner"]}}"#).await;
+    let mut f = open(&st, "/v1/doc?scope=subtree", Some("bob"), None).await;
+    until_free(&st, 1).await;
+    let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
+    st.event_bus.publish("doc/secret", "secret", "{}");
+    assert!(!f.gets("secret", ABSENT).await, "setup: the event must wait for the permit");
+    st.event_bus.publish_delete("doc/secret", "onDelete", "{}", Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])));
+    delete_obj(&st, "/v1/doc/secret", "alice").await;
+    put_json(&st, "/v1/doc/secret", "alice", r#"{"k":"public"}"#).await;
+    drop(held);
+    st.event_bus.publish("doc/secret", "later", "{}");
+    assert!(f.gets("later", ARRIVES).await, "control: a later event on the re-created object reaches bob: {:?}", f.seen);
+    assert!(!f.seen.contains("event: secret"), "the deleted incarnation's event reached bob: {:?}", f.seen);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withheld() {
+    let (st, _store) = built(true, 1, None, WAIT);
+    put_json(&st, "/v1/sec", "alice", r#"{"k":"v"}"#).await;
+    let mut f = open(&st, "/v1/sec", Some("bob"), None).await;
+    until_free(&st, 1).await;
+    put_json(&st, "/v1/sec", "alice", r#"{"k":"v2","$policy":{"read":["owner"]}}"#).await;
+    let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
+    st.event_bus.publish("sec", "secret", "{}");
+    assert!(!f.gets("secret", ABSENT).await, "setup: the event must wait for the permit");
+    st.event_bus.publish_delete("sec", "onDelete", "{}", Arc::new(PreDeleteRead::from_atoms(vec![ReadAtom::Sub("alice".into())])));
+    delete_obj(&st, "/v1/sec", "alice").await;
+    put_json(&st, "/v1/sec", "alice", r#"{"k":"public"}"#).await;
+    drop(held);
+    st.event_bus.publish("sec", "later", "{}");
+    assert!(f.gets("later", ARRIVES).await, "control: a later event on the re-created object reaches bob: {:?}", f.seen);
+    assert!(!f.seen.contains("event: secret"), "the deleted incarnation's event reached bob: {:?}", f.seen);
+}
+
+// ---- the stream's lifetime -----------------------------------------------------------------------
+
+/// The stream's lifetime bound ends it while an event waits for its permit, and the waiter leaves the queue.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn t1_the_lifetime_bound_ends_a_stream_waiting_for_a_permit() {
+    let (st, _store) = built(false, 1, None, WAIT);
+    let mut f = open(&st, "/v1/doc", None, None).await;
+    until_free(&st, 1).await;
+    let held = st.read_limiter.acquire(false, "").await.expect("the test's own permit");
+    st.event_bus.publish("doc", "ping", "{}");
+    assert!(!f.gets("ping", ABSENT).await, "setup: the event must wait for the permit");
+    // The default lifetime is an hour of the paused clock, which advances once every task is idle.
+    assert!(!f.gets("ping", Duration::from_secs(4000)).await, "the event was gated without a permit");
+    assert!(f.body.next().await.is_none(), "the stream outlived its lifetime while waiting for a permit");
+    drop(f);
+    drop(held);
+    assert_eq!(st.read_limiter.available().0, 1, "a dropped stream's waiter took the permit");
 }
 
 // ---- revocation --------------------------------------------------------------------------------
@@ -273,4 +348,21 @@ async fn w2_an_anonymous_waiting_acquire_waits_for_the_share_and_a_dropped_one_l
     let _ = waiter.await;
     drop(slot);
     assert_eq!(limiter.available(), (4, 1), "the dropped waiter held a slot or a permit");
+}
+
+/// A waiter that holds the share slot while it queues for the node permit returns the slot when dropped.
+#[tokio::test]
+async fn w3_a_dropped_waiter_holding_the_share_slot_returns_it() {
+    let limiter = Arc::new(ReadLimiter::new(Some(1), Some(1), WAIT));
+    let node = limiter.acquire(false, "").await.unwrap_or_else(|_| panic!("the node permit"));
+    let l = limiter.clone();
+    let waiter = tokio::spawn(async move { l.acquire_waiting(true).await });
+    tokio::time::sleep(WAIT * 4).await;
+    assert!(!waiter.is_finished());
+    assert_eq!(limiter.available(), (0, 0), "the waiter does not hold the share slot while it queues");
+    waiter.abort();
+    let _ = waiter.await;
+    assert_eq!(limiter.available(), (0, 1), "the dropped waiter kept the share slot");
+    drop(node);
+    assert_eq!(limiter.available(), (1, 1));
 }
