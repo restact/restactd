@@ -321,3 +321,7 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+
+/// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
+#[cfg(test)]
+pub(crate) mod frames_tests;
