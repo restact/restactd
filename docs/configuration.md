@@ -121,9 +121,10 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 >   it **fails closed and self-heals**. Keep `RESTACT_OIDC_JWKS_TTL_SECS` comfortably below your
 >   issuer's key-rotation cadence.
 > - **Request classification.** Under authentication the host also checks an OIDC token against the keys it holds before it takes a request slot, to decide whether the caller counts against the anonymous shares. That check never fetches the JWKS: an unknown `kid` starts one background refresh, and the request that triggered it counts as anonymous until the key arrives. During an issuer outage past the TTL, OIDC callers count as anonymous for the shares while their tokens still verify with the held key.
-> - **Blocking pool.** OIDC verification runs on the same blocking pool as verb execution; keep
->   `RESTACT_MAX_INFLIGHT` enabled (the default) — it bounds how many concurrent verifications (and
->   thus pool threads) an OIDC-header flood can consume.
+> - **Blocking pool.** Signature checks run briefly on the blocking pool. A request whose token names a key
+>   the host does not hold waits for the fetch already running without holding a pool thread, for at most the
+>   fetch's 8 s timeout, and stops waiting when its client goes away. At most 256 requests wait on one fetch;
+>   past that a request gets `503 unavailable` with `Retry-After: 1`.
 > - **Outbound egress.** With OIDC enabled, restact makes **outbound HTTPS** to `RESTACT_OIDC_JWKS_URL`
 >   (the IdP's JWKS endpoint) — a new egress requirement for a host that otherwise makes no outbound
 >   calls. In egress-restricted deployments (k8s `NetworkPolicy`, locked-down containers, air-gapped),
