@@ -213,14 +213,14 @@ pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), McpError
     Ok(())
 }
 
-/// `calls: string[]` -> the CSV the host's `calls=` query param expects; omitted
+/// `calls: string[]` -> the per-entry-encoded list the host's `calls=` query param expects; omitted
 /// entirely (not sent as `calls=`) when absent or empty: an empty list and no list mean
 /// the same thing.
 fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
     calls
         .as_ref()
         .filter(|list| !list.is_empty())
-        .map(|list| list.join(","))
+        .map(restact::host::encode_calls)
 }
 
 /// The logic behind `deploy_verb`: fetch discovery fresh (host-is-authoritative, same
@@ -670,7 +670,7 @@ fn module_params(
                 .filter_map(|e| e.get("verb").and_then(Value::as_str))
                 .collect();
             if !verbs.is_empty() {
-                p.insert("calls", verbs.join(","));
+                p.insert("calls", restact::host::encode_calls(&verbs));
             }
         }
         if let Some(fuel) = caps
@@ -1159,7 +1159,7 @@ mod tests {
     #[test]
     fn calls_array_joins_two_entries_with_comma() {
         let calls = Some(vec!["demo:greet".to_string(), "demo:wave".to_string()]);
-        assert_eq!(calls_csv(&calls).as_deref(), Some("demo:greet,demo:wave"));
+        assert_eq!(calls_csv(&calls).as_deref(), Some("demo%3Agreet,demo%3Awave"));
     }
 
     #[test]

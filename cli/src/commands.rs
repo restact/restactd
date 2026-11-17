@@ -486,7 +486,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             q.push(("lang".into(), lang.into()));
         }
         if !a.calls.is_empty() {
-            q.push(("calls".into(), a.calls.join(",")));
+            q.push(("calls".into(), restact::host::encode_calls(&a.calls)));
         }
         if let Some(r) = &a.requires {
             // Sent as given: `--requires ''` is the explicit clear (`requires=`), and an empty

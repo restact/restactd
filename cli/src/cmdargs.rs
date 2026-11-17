@@ -138,14 +138,19 @@ pub fn query_component(s: &str) -> String {
     out
 }
 
-/// `path` with `pairs` appended as a query string.
+/// `path` with `pairs` appended as a query string. A `calls` value is already
+/// `host::encode_calls` output (entries encoded one by one, joined by a raw `,`) and goes as is:
+/// the host splits the list before it decodes (ADR-0043).
 pub fn with_query(path: &str, pairs: &[(String, String)]) -> String {
     if pairs.is_empty() {
         return path.to_string();
     }
     let q: Vec<String> = pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", query_component(k), query_component(v)))
+        .map(|(k, v)| {
+            let v = if k == "calls" { v.clone() } else { query_component(v) };
+            format!("{}={}", query_component(k), v)
+        })
         .collect();
     format!("{path}?{}", q.join("&"))
 }
