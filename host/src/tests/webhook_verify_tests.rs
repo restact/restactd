@@ -136,11 +136,13 @@ struct Opts {
     atomic: bool,
     /// Register a native verb that composes the route its input names, for the native-compose entry-gate cell.
     native_caller: bool,
+    /// `(node permits, anonymous share, wait)` for the blocking-read limiter; the default host's is off.
+    read_limit: Option<(usize, Option<usize>, Duration)>,
 }
 
 impl Opts {
     fn new(be: Be) -> Self {
-        Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false, fault: false, atomic: false, native_caller: false }
+        Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false, fault: false, atomic: false, native_caller: false, read_limit: None }
     }
 }
 
@@ -235,6 +237,9 @@ impl Rig {
         st.secrets_backend = Some(wrapped);
         st.webhook_keys = Some(cache);
         st.mcp_enabled = o.mcp;
+        if let Some((n, share, wait)) = o.read_limit {
+            st.read_limiter = Arc::new(crate::read_limiter::ReadLimiter::new(Some(n), share, wait));
+        }
         st.http_verbs = config_from_values(&EnvValues { handlers: Some("1"), webhook: Some("1"), secrets_mount: true, ..Default::default() }).expect("the switches parse");
         assert!(st.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()), "setup: webhook verification is offered");
         let st = Arc::new(st);
@@ -1264,4 +1269,126 @@ async fn on_postgres_a_valid_delivery_runs_once_and_a_key_stores_nothing() {
     assert!(again.text.is_empty(), "{:?}", again.text);
     assert_eq!(count(&rig.st, "alice", &g.object).await, 1);
     idempotency_cell(&rig, "postgres").await;
+}
+
+
+// ---- the blocking-read limiter covers the pre-signature store reads ------------------------------------------
+//
+// The execute check and the secret-reference read run before the signature is verified, so any anonymous sender
+// can start them. Each delivery takes one permit for both, inside the anonymous share like any anonymous read, and
+// returns it before the signature check and the run.
+
+const WAIT: Duration = Duration::from_millis(50);
+const BUSY: &str = "too many reads in progress; retry later";
+
+/// A gated verb whose execute policy is `readers:<acl>` then `public`, so its execute check reads the store.
+async fn gated_with_readers_gate(rig: &Rig, src: &str) -> (Gated, String) {
+    let acl = uniq("wh-acl");
+    let r = send(&rig.st, "PUT", &format!("/v1/{acl}"), Some(&token("alice")), "application/json", json_bytes(&json!({"k": "v"})), &[]).await;
+    assert!(r.status.is_success(), "setup: the readers object: {}", r.text);
+    let g = gated(&rig.st, "alice", "github", src, "&runs_as=owner&fuel=100000000000").await;
+    let policy = json!({"execute": [format!("readers:{acl}"), "public"]});
+    let r = send(&rig.st, "PUT", &format!("/v1/{}/policy", g.route), Some(&token("alice")), "application/json", json_bytes(&policy), &[]).await;
+    assert!(r.status.is_success(), "setup: the execute policy: {} {}", r.status, r.text);
+    (g, acl)
+}
+
+fn reads_of(rig: &Rig, path: &str) -> usize {
+    rig.fault.as_ref().expect("a fault store").recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == path).count()
+}
+
+/// A full limiter refuses a junk-signature delivery `503` after the wait and reads nothing; once it frees, the
+/// same delivery gets its signature refusal, so the reads were skipped for the limiter and nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads() {
+    for be in BOTH {
+        let o = Opts { fault: true, read_limit: Some((1, None, WAIT)), ..Opts::new(be) };
+        let Some(rig) = Rig::open(o) else { return };
+        let (g, acl) = gated_with_readers_gate(&rig, RUN).await;
+        let body = br#"{"d":1}"#;
+        let junk = github("another-key-another-key-0000", body);
+        let store = rig.fault.clone().expect("a fault store");
+        store.record_reads();
+
+        let Ok(held) = rig.st.read_limiter.acquire(false, "").await else { panic!("the test's own permit") };
+        let t = std::time::Instant::now();
+        let r = deliver(&rig.st, &g.route, body, &junk).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {}", r.text);
+        assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
+        assert_eq!(r.code(), "unavailable", "[{be:?}] {}", r.text);
+        assert_eq!(r.detail(), BUSY, "[{be:?}] the limiter's refusal, not a secret-unavailable one");
+        assert!(t.elapsed() >= WAIT - Duration::from_millis(10), "[{be:?}] refused after {:?}, before the wait", t.elapsed());
+        assert_eq!(reads_of(&rig, &acl), 0, "[{be:?}] the execute check's `readers:` read ran under a full limiter");
+        assert_eq!(reads_of(&rig, &g.reference), 0, "[{be:?}] the secret-reference read ran under a full limiter");
+
+        drop(held);
+        let r = deliver(&rig.st, &g.route, body, &junk).await;
+        assert_signature_invalid(&r, "does not match", &format!("[{be:?}] once the limiter frees"));
+        assert!(reads_of(&rig, &acl) >= 1, "[{be:?}] the intercept did not see the execute check's read");
+        assert!(reads_of(&rig, &g.reference) >= 1, "[{be:?}] the intercept did not see the reference read");
+        assert_eq!(rig.st.read_limiter.available().0, 1, "[{be:?}] the permit is back");
+    }
+}
+
+/// The permit covers both reads and is back before the run: parked inside the reference read it is held, and
+/// while the verb runs it is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not_the_run() {
+    for be in BOTH {
+        let o = Opts { fault: true, read_limit: Some((1, None, Duration::from_secs(10))), ..Opts::new(be) };
+        let Some(rig) = Rig::open(o) else { return };
+        let (g, _acl) = gated_with_readers_gate(&rig, SLOW).await;
+        let latch = g.object.clone();
+        let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "0"})), &[]).await;
+        assert!(r.status.is_success(), "[{be:?}] setup: {}", r.text);
+        let store = rig.fault.clone().expect("a fault store");
+        let park = store.park_next_get_attrs(&g.reference);
+        let body = br#"{"d":1}"#.to_vec();
+        let total = rig.st.wasm_limiter.available_permits();
+
+        let st = rig.st.clone();
+        let (route, headers, b2) = (g.route.clone(), github(KEY, &body), body.clone());
+        let first = tokio::spawn(async move { deliver(&st, &route, &b2, &headers).await });
+        let p = park.clone();
+        assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(20))).await.unwrap(), "[{be:?}] the reference read never parked");
+        assert_eq!(rig.st.read_limiter.available().0, 0, "[{be:?}] the delivery held no read permit inside its reference read");
+        park.release();
+
+        until("the verb to be running", || async { rig.st.wasm_limiter.available_permits() < total }).await;
+        assert_eq!(rig.st.read_limiter.available().0, 1, "[{be:?}] the read permit was still held while the verb ran");
+
+        let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "1"})), &[]).await;
+        assert!(r.status.is_success(), "[{be:?}] {}", r.text);
+        let done = first.await.unwrap();
+        assert_eq!(done.status, StatusCode::OK, "[{be:?}] {}", done.text);
+        assert_eq!(rig.st.read_limiter.available().0, 1, "[{be:?}] the permit is back");
+    }
+}
+
+/// A delivery's pre-signature reads take the anonymous share like any anonymous read: under a full share an
+/// unauthenticated delivery gets `429` `quota` with `Retry-After: 1`, reads nothing, and leaves the limiter as
+/// it found it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads() {
+    for be in BOTH {
+        let o = Opts { fault: true, read_limit: Some((2, Some(1), WAIT)), ..Opts::new(be) };
+        let Some(rig) = Rig::open(o) else { return };
+        let (g, acl) = gated_with_readers_gate(&rig, RUN).await;
+        let store = rig.fault.clone().expect("a fault store");
+        store.record_reads();
+        let Ok(share) = rig.st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
+        assert_eq!(rig.st.read_limiter.available(), (1, 0), "[{be:?}] setup: the share is full");
+        let body = br#"{"d":1}"#;
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{be:?}] a delivery under a full share: {}", r.text);
+        assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
+        assert_eq!(r.code(), "quota", "[{be:?}] {}", r.text);
+        assert_eq!(reads_of(&rig, &acl), 0, "[{be:?}] the execute check's `readers:` read ran under a full share");
+        assert_eq!(reads_of(&rig, &g.reference), 0, "[{be:?}] the secret-reference read ran under a full share");
+        assert_eq!(rig.st.read_limiter.available(), (1, 0), "[{be:?}] the refusal took nothing");
+        drop(share);
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] once the share frees: {}", r.text);
+        assert_eq!(rig.st.read_limiter.available(), (2, 1), "[{be:?}] the delivery returned its permit and slot");
+    }
 }

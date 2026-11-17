@@ -558,6 +558,35 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   [ "$(pi_count "$out" 200 -)" = 3 ] && ok "[$p] anonymous: exactly 3 of 5 parallel sleepers ran (the anonymous cap)" || bad "[$p] anonymous: wanted 3 x 200, got $(pi_count "$out" 200 -); results: $(cat "$out"/*.res | tr '\n' ' ')"
   [ "$(pi_count "$out" 429 1)" = 2 ] && ok "[$p] anonymous: the other 2 were refused 429 in under 1 s" || bad "[$p] anonymous: wanted 2 x 429 under 1 s, got $(pi_count "$out" 429 1)"
   rm -rf "$out"
+
+  # Object reads are charged to the same buckets: a held anonymous share refuses an
+  # anonymous GET/HEAD at once, and alice's full cap refuses her next GET; bob and alice-vs-anonymous
+  # are untouched. The holders are sleepers, so the share is full for a known time.
+  curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1}' "$B/v1/pi-read/obj" && ok "[$p] alice seeds an object to read" || bad "[$p] seeding the object failed"
+  out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
+  pi_fire "$out" 3 - 3000
+  sleep 1
+  local g
+  g="$(curl -gs -m 5 -o "$out/rd.body" -D "$out/rd.hdr" -w '%{http_code} %{time_total}' "$B/v1/pi-read/obj")"
+  case "$g" in "429 "*) ok "[$p] anonymous GET past the share -> 429 (${g#* }s)";; *) bad "[$p] anonymous GET past the share: wanted 429, got '$g'";; esac
+  grep -q '"restact_code":"quota"' "$out/rd.body" && ok "[$p] ... carrying restact_code=quota" || bad "[$p] anonymous GET refusal body: $(cat "$out/rd.body")"
+  g="$(curl -gs -m 5 -I -o /dev/null -w '%{http_code}' "$B/v1/pi-read/obj")"
+  [ "$g" = 429 ] && ok "[$p] anonymous HEAD past the share -> 429" || bad "[$p] anonymous HEAD past the share: wanted 429, got '$g'"
+  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $A" "$B/v1/pi-read/obj")"
+  [ "$g" = 200 ] && ok "[$p] an authenticated GET is not charged to the anonymous share" || bad "[$p] authenticated GET while the share is full: wanted 200, got '$g'"
+  wait "${PI_PIDS[@]}"
+  code "[$p] an anonymous GET is served again once the share is free" 200 -m 5 "$B/v1/pi-read/obj"
+  rm -rf "$out"
+
+  out="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-out.XXXXXX")"
+  pi_fire "$out" 2 "$A" 3000
+  sleep 1
+  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $A" "$B/v1/pi-read/obj")"
+  [ "$g" = 429 ] && ok "[$p] alice's GET at her per-principal cap -> 429" || bad "[$p] alice's GET at her cap: wanted 429, got '$g'"
+  g="$(curl -gs -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $Bo" "$B/v1/pi-read/obj")"
+  [ "$g" = 200 ] && ok "[$p] bob's GET is unaffected" || bad "[$p] bob's GET: wanted 200, got '$g'"
+  wait "${PI_PIDS[@]}"
+  rm -rf "$out"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$PI_DATA"

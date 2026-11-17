@@ -1761,7 +1761,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
 /// that predate the helper and mint their own `restact.auth` span by hand
 /// (`list_objects_handler_inner`, `handle_v1_inner`, `upload_module`,
 /// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`),
-/// and MCP's `call_tool_impl` BY NAME (not by file — a second, unrelated
+/// and MCP's `call_tool_core` BY NAME (not by file — a second, unrelated
 /// direct call anywhere else in `mcp_facet.rs` is not exempt merely for
 /// living in that file), which cannot use the helper at all — its call
 /// runs already-current under `restact.mcp.call_tool`, not `restact.auth`.
@@ -1779,7 +1779,7 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
         "list_operations_inner",
         "get_operation_inner",
         "cancel_operation_inner",
-        "call_tool_impl", // MCP — exempt by NAME, not by file (see doc comment above)
+        "call_tool_core", // MCP — exempt by NAME, not by file (see doc comment above); `call_tool_impl` is its rmcp adapter
     ];
 
     let mut offenders = Vec::new();
@@ -1811,7 +1811,7 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
     assert!(
         offenders.is_empty(),
         "a call to authenticate_request() was found outside authenticate_in_span, the \
-         named ad-hoc wrappers, and MCP's call_tool_impl — a new authenticating call site \
+         named ad-hoc wrappers, and MCP's call_tool_core — a new authenticating call site \
          belongs in authenticate_in_span instead:\n{}",
         offenders.join("\n")
     );

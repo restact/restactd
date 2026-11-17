@@ -750,6 +750,8 @@ pub(crate) async fn serve(
     let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // ADR-0175: junk in either blocking-read variable refuses boot, even when the share would be inactive.
+    let (read_limit, read_share) = read_limiter::from_env().map_err(boot_fatal)?;
     // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
     // before the listener binds.
     let sse_streams = match env_u64("RESTACT_MAX_SSE_STREAMS", 256) {
@@ -833,6 +835,7 @@ pub(crate) async fn serve(
         secrets_backend: secrets_backend.clone(),
         webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
+        read_limiter: Arc::new(read_limiter::ReadLimiter::new(read_limit, read_share, read_limiter::READ_WAIT)),
         body_budget,
         response_budget,
         ready_ping: Default::default(),
@@ -933,6 +936,7 @@ pub(crate) async fn serve(
     let grants_live = grants::delegation_live(&state);
     let slot_state = state.clone();
     log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
+    log_read_limit(state_auth_configured, read_limit, read_share, wasm_permits);
     let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes, builtin_site);
 
@@ -1278,6 +1282,26 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 pub(crate) use super::listen::apply_send_buffer;
+
+/// The `blocking reads:` boot line (ADR-0175), and the warnings for an unbounded or crowded blocking pool.
+fn log_read_limit(authenticated: bool, limit: Option<usize>, share: Option<usize>, wasm_permits: usize) {
+    /// Tokio's default blocking-thread ceiling, which the host's runtime keeps.
+    const BLOCKING_THREADS: usize = 512;
+    let Some(n) = limit else {
+        tracing::info!(target: telemetry::facade::TARGET_BOOT, "blocking reads: off");
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_BLOCKING_READS is off; store reads for listings, metadata, discovery and the OpenAPI document are bounded only by the 512-thread blocking pool");
+        return;
+    };
+    let share = match (authenticated, share) {
+        (false, _) => "inactive (no authentication configured)".to_string(),
+        (true, Some(s)) => format!("{s} of {n}"),
+        (true, None) => "off".to_string(),
+    };
+    tracing::info!(target: telemetry::facade::TARGET_BOOT, "blocking reads: {n}; anonymous share: {share}");
+    if wasm_permits == 0 || wasm_permits.saturating_add(n) >= BLOCKING_THREADS {
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_WASM_INFLIGHT plus RESTACT_MAX_BLOCKING_READS reaches the 512-thread blocking pool; other blocking work can queue behind them");
+    }
+}
 
 /// The `anonymous shares:` boot line: each share against its parent, or `off` / `inactive`.
 fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usize, budget: Option<&body_budget::BodyBudget>) {
