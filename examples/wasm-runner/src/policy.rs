@@ -11,7 +11,13 @@ use crate::codes::{DISALLOWED_IMPORT, INVALID_COMPONENT};
 pub const ALLOWED_IMPORT_PREFIXES: &[&str] =
     &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
 
-pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
+
+/// The two interfaces only an HTTP frame (mode 0x03) links, matched without the version.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
+pub fn is_http_interface(name: &str) -> bool {
+    matches!(interface(name), "rest-act:plugin/request" | "rest-act:plugin/response")
+}
 
 /// The context Wasmtime gives its own parse and validation errors inside `Component::new`.
 const PARSE_FAILED: &str = "failed to parse WebAssembly module: ";

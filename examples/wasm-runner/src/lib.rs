@@ -4,8 +4,9 @@
 //! * The compiler build (`--features compiler`, the default) answers `FRAME_VALIDATE`: it checks the
 //!   component's imports, compiles it to a Pulley artifact and returns the artifact, its sha256 and
 //!   its import names.
-//! * The runtime build (`--no-default-features`) answers `FRAME_RUN`: it checks the artifact's
-//!   sha256 against the header, deserializes only after that matches, and runs it.
+//! * The runtime build (`--no-default-features`) answers `FRAME_RUN` and `FRAME_HTTP`: it checks the
+//!   artifact's sha256 against the header, deserializes only after that matches, and runs it. The HTTP
+//!   frame also links `request` and `response` into the verb.
 //!
 //! Each build answers `internal` to the other's mode. The frame is the ADR-0024 outer frame; the
 //! script segments are in `frame.rs`.
@@ -35,12 +36,12 @@ mod wasi;
 #[cfg(not(feature = "compiler"))]
 mod forward;
 
-/// The inner side: Wasmtime's bindings over the superset world, with every import fallible so a
-/// stub or a forwarder can trap.
+/// The inner side: Wasmtime's bindings over the superset world restactd binds, with every import
+/// fallible so a stub or a forwarder can trap.
 pub(crate) mod inner {
     wasmtime::component::bindgen!({
         path: "../../wit",
-        world: "rest-act:plugin/plugin-object-compose-event-llm",
+        world: "rest-act:plugin/plugin-object-compose-event-llm-http-handler",
         imports: { default: trappable },
     });
 }
@@ -54,7 +55,7 @@ wit_bindgen::generate!({
 #[cfg(not(feature = "compiler"))]
 wit_bindgen::generate!({
     path: "../../wit",
-    world: "rest-act:plugin/plugin-object-compose-event-llm",
+    world: "rest-act:plugin/plugin-object-compose-event-llm-http-handler",
 });
 
 // After `generate!`: its `export!` macro is in textual scope only below it.
@@ -84,9 +85,7 @@ fn dispatch(mut payload: Vec<u8>) -> Result<Vec<u8>, codes::Failure> {
             compile::validate(&payload[frame::OUTER_PREFIX..])
         }
         #[cfg(not(feature = "compiler"))]
-        frame::MODE_RUN => {
-            run::run(payload, input_at)
-        }
+        frame::MODE_RUN | frame::MODE_HTTP => run::run(payload, input_at, mode == frame::MODE_HTTP),
         _ => Err(frame::unsupported_mode()),
     }
 }

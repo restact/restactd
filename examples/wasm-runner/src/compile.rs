@@ -106,7 +106,7 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     // restactd's `link_check`.
     let linker = stub_host::world_linker(&engine).map_err(invalid)?;
     let pre = linker.instantiate_pre(&component).map_err(|e| or_memory(e, |e| forbidden(&unlinked_import(&format!("{e:#}")))))?;
-    crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| or_memory(e, |e| invalid_with("the component does not implement the verb world: ", e)))?;
+    crate::inner::PluginObjectComposeEventLlmHttpHandlerPre::new(pre).map_err(|e| or_memory(e, |e| invalid_with("the component does not implement the verb world: ", e)))?;
 
     let functions = imported_functions(&engine, &component, &walk.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>())?;
     let artifact = component.serialize().map_err(compile_error)?;

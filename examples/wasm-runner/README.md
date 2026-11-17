@@ -5,9 +5,9 @@ The trusted runner for compiled Wasm verbs (ADR-0162). One crate builds two comp
 | Build | Cargo features | Frame mode | Does |
 |---|---|---|---|
 | compiler | default (`compiler`, Cranelift) | `0x02` VALIDATE | Checks the imports, compiles the component to a Pulley artifact, returns an envelope. |
-| runtime | `--no-default-features` | `0x01` RUN | Hash-checks the artifact, deserializes it, and runs the verb under fuel and memory limits. |
+| runtime | `--no-default-features` | `0x01` RUN, `0x03` RUN HTTP | Hash-checks the artifact, deserializes it, and runs the verb under fuel and memory limits. `0x03` also links `request` and `response`, for a verb deployed with `http=true`. |
 
-Each build answers `internal` ("unsupported frame mode") to the other's mode.
+Each build answers `internal` ("unsupported frame mode") to the other's modes.
 
 The files, the frame, the host contract and the memory figures are documented in
 [`docs/reference/wasm-runner.md`](../../docs/reference/wasm-runner.md), and the code's layout in

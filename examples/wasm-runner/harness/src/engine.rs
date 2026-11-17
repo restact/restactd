@@ -518,7 +518,7 @@ fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
         return Inv::new("memory-limit", "memory limit exceeded");
     }
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
-        return Inv::new("cpu-budget", "cpu budget exhausted");
+        return Inv::new("cpu-budget", "CPU budget exhausted");
     }
     // The wasm stack is bounded guest memory, so restactd answers unbounded recursion memory-limit.
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::StackOverflow)) {

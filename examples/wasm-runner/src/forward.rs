@@ -1,11 +1,12 @@
-//! `ForwardHost`: the six host interfaces the inner verb imports, each call handed to the runner's own
-//! import of the same name. The inner and outer bindings are generated from the same `wit/`, so the
+//! `ForwardHost`: the host interfaces the inner verb imports, each call handed to the runner's own
+//! import of the same name. `request` and `response` are linked only in an HTTP frame. The inner and outer bindings are generated from the same `wit/`, so the
 //! two sides are the same shapes and an additive change to `wit/` breaks this build until it is
 //! forwarded. An error an import hands back is remembered for the minted-code gate (`codes::Handed`).
 use crate::codes::Handed;
-use crate::inner::rest_act::plugin::{compose, event, host, identity, llm, object, types};
+use crate::inner::rest_act::plugin::{compose, event, host, identity, llm, object, request, response, types};
 use crate::rest_act::plugin::{
     compose as o_compose, event as o_event, host as o_host, identity as o_identity, llm as o_llm, object as o_object,
+    request as o_request, response as o_response,
 };
 use crate::rest_act::plugin::{llm as ollm, object as oobj, types as otypes};
 
@@ -203,5 +204,27 @@ impl llm::Host for ForwardHost {
             },
         });
         self.reply(r)
+    }
+}
+
+// Forwarded verbatim and in order; the host holds the frame state and applies the response checks.
+impl request::Host for ForwardHost {
+    fn method(&mut self) -> wasmtime::Result<String> {
+        Ok(o_request::method())
+    }
+    fn header(&mut self, name: String) -> Reply<Option<String>> {
+        self.reply(o_request::header(&name))
+    }
+}
+
+impl response::Host for ForwardHost {
+    fn set_status(&mut self, status: u16) -> Reply<()> {
+        self.reply(o_response::set_status(status))
+    }
+    fn set_header(&mut self, name: String, value: String) -> Reply<()> {
+        self.reply(o_response::set_header(&name, &value))
+    }
+    fn set_content_type(&mut self, value: String) -> Reply<()> {
+        self.reply(o_response::set_content_type(&value))
     }
 }

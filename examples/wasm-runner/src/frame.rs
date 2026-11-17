@@ -8,6 +8,9 @@ pub const MAGIC: [u8; 2] = [0x52, 0x41];
 pub const MODE_RUN: u8 = 0x01;
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub const MODE_VALIDATE: u8 = 0x02;
+/// RUN of an HTTP verb: the frame of `MODE_RUN`, with `request` and `response` linked into the verb.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
+pub const MODE_HTTP: u8 = 0x03;
 
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_VERSION: u8 = 1;
