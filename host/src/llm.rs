@@ -818,7 +818,7 @@ fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse
 /// D9's audit record, on the host's standard logging surface (stderr) — never
 /// the prompt, never the completion. A distinct line prefix (`llm-audit:`)
 /// from the untyped connector's `egress-audit:` (both greppable
-/// independently); `escape_field`/`escape_for_audit` guard the same forging concern (R4).
+/// independently); `escape_field` guards the same forging concern (R4).
 fn audit(
     connector: &str,
     principal: &Principal,
@@ -853,16 +853,18 @@ fn audit_line(
         Ok(r) => ("ok".to_string(), r.status.to_string()),
         Err(e) => (e.code.to_string(), "-".to_string()),
     };
-    // `connector` and `budget` escape the space too (`escape_field`): the audit runs on the
-    // connector-path refusal, where the caller chose the bytes, and a budget root is an
-    // owner-written path that may hold a space; either would otherwise open a forged field.
+    // Every caller-influenced field goes through `escape_field`, which also escapes space, tab
+    // and backslash, so none can open a forged token ahead of a later field. Only a value
+    // holding one of those or a control byte prints differently from `escape_for_audit`: the
+    // refusal lines (connector path, anonymous, sub-token) for a connector, a guest's model,
+    // a subject, an owner-written budget root.
     format!(
         "llm-audit: connector={} principal={} provider={ANTHROPIC_MESSAGES_V1} model={} \
          budget={} seq={} outcome={result} status={status} ts={}",
         egress::escape_field(connector),
-        principal.label(),
+        egress::escape_field(principal.label()),
         requested_model
-            .map(egress::escape_for_audit)
+            .map(egress::escape_field)
             .unwrap_or(std::borrow::Cow::Borrowed("-")),
         reservation
             .map(|(b, _)| egress::escape_field(b))
@@ -1077,8 +1079,9 @@ fn validate_llm_record(
 
     // ADR-0095 amendment §8: `budget`/`meterTier`/`pricing`/
     // `estimateUsdMicrosPerCall`, read by name only — `resolve_budget`
-    // (`budget.rs`) validates the ROOT itself; this validator only rejects a
-    // MALFORMED member, never resolves anything against the store.
+    // (`budget.rs`) checks the root's state exists, its owner and its policy, not the
+    // path's shape; this validator only rejects a MALFORMED member, never resolves
+    // anything against the store.
     let budget = member("budget", "budget")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -1946,8 +1949,8 @@ mod tests {
     /// byte-for-byte (G5, review B6-c34.md: this goes RED if a byte is
     /// inserted anywhere in the format string BEFORE ` ts=`, e.g. doubling
     /// one space, or if a byte is inserted inside the `ts=` digit run
-    /// itself); (iii) the captured bytes are EXACTLY one whole line, with
-    /// ONLY the `ts=` value's digits masked (R2-B1(b), review B6-c34.md: the
+    /// itself); (iii) the one `llm-audit: ` line `capture_audit_line` keeps is
+    /// EXACTLY the expected bytes, with ONLY the `ts=` value's digits masked (the
     /// mask is `line.rsplit_once(" ts=")` plus an all-ASCII-digits assertion
     /// on the tail, not a bare `rfind("ts=")` that silently discards
     /// whatever follows the digits — a byte appended after the digit run,
@@ -1957,11 +1960,13 @@ mod tests {
     fn llm_audit_line_survives_the_default_filter_and_the_real_formatter_byte_for_byte() {
         let listener = Listener::start(ok_reply(OK_BODY));
         let exec = executor_with(listener.port(), &[]);
+        let mut request = req(one_message());
+        request.model = Some("claude-3-5-sonnet".to_string());
         let (result, line) = capture_audit_line(|| {
-            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
         });
         result.expect("the call completes");
-        // R2-B1(b) (review B6-c34.md): mask ONLY the `ts=` value's digits; `rsplit_once`
+        // Mask ONLY the `ts=` value's digits; `rsplit_once`
         // keeps a byte appended after the digit run in `ts_tail`, so it is not masked away.
         let (head, ts_tail) = line
             .rsplit_once(" ts=")
@@ -1976,7 +1981,7 @@ mod tests {
             masked,
             format!(
                 "llm-audit: connector={CONN} principal=alice provider=anthropic-messages/v1 \
-                 model=- budget={BUDGET} seq=1 outcome=ok status=200 ts=<TS>"
+                 model=claude-3-5-sonnet budget={BUDGET} seq=1 outcome=ok status=200 ts=<TS>"
             ),
             "the llm-audit: line must survive the default RESTACT_LOG filter and the real \
              stderr formatter byte-for-byte (ts masked); got: {line:?}"
@@ -2963,6 +2968,87 @@ mod tests {
             line.contains(r" connector=ws/1/c\x20principal=x principal=alice "),
             "the connector appears escaped: {line}"
         );
+    }
+
+    /// The count of `key=` tokens on an audit line's whitespace split.
+    fn token_count(line: &str, key: &str) -> usize {
+        audit_fields(line).iter().filter(|t| t.starts_with(key)).count()
+    }
+
+    const FORGING_MODEL: &str = "m budget=ws/9/victim seq=42 outcome=ok status=200";
+
+    /// The model is the guest's own string and is printed on every exit, including the
+    /// `models.allowed` refusal: it must not open a second `budget=`, `seq=`, `outcome=` or
+    /// `status=` token.
+    #[test]
+    fn audit_line_model_with_spaces_cannot_forge_a_field_on_a_refused_call() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let mut request = req(one_message());
+        request.model = Some(FORGING_MODEL.to_string());
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
+        });
+        assert_eq!(result.expect_err("the model is not allowed").code, LLM_MODEL_NOT_ALLOWED);
+        for key in ["budget=", "seq=", "outcome=", "status="] {
+            assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
+        }
+        assert!(
+            line.contains(r" model=m\x20budget=ws/9/victim\x20seq=42\x20outcome=ok\x20status=200 "),
+            "the model appears escaped: {line}"
+        );
+    }
+
+    /// Without `models.allowed` the forging model reaches a real, reserved call, and must not
+    /// shadow that call's own `budget=` and `seq=`.
+    #[test]
+    fn audit_line_model_with_spaces_cannot_forge_a_field_on_a_real_call() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[("models", r#"{"default":"claude-3-5-sonnet"}"#)]);
+        let mut request = req(one_message());
+        request.model = Some(FORGING_MODEL.to_string());
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
+        });
+        result.expect("the call completes");
+        for key in ["budget=", "seq=", "outcome=", "status="] {
+            assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
+        }
+        assert!(line.contains(&format!(" budget={BUDGET} seq=1 outcome=ok status=200 ")), "{line}");
+    }
+
+    /// A subject may hold a space (an HS256 subject is exempt from the external-subject
+    /// rules), and `principal=` precedes `budget=`/`seq=`: it must not open a second token.
+    #[test]
+    fn audit_line_principal_with_a_space_cannot_forge_a_field() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let odd = Principal { subject: Some("al seq=9 outcome=ok".into()), ..Default::default() };
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &odd, &odd, TEST_VERB, req(one_message()))
+        });
+        assert!(result.is_err(), "the subject holds no use-grant on the owner-only connector");
+        for key in ["principal=", "seq=", "outcome="] {
+            assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
+        }
+        assert!(
+            line.contains(r" principal=al\x20seq=9\x20outcome=ok provider="),
+            "the principal appears escaped: {line}"
+        );
+    }
+
+    /// A failure after the send still prints the budget and the seq of the reservation the
+    /// call held.
+    #[test]
+    fn audit_line_names_the_budget_and_seq_of_a_call_that_failed_after_the_send() {
+        let listener = Listener::start(status_reply(500, "Internal Server Error", "{}"));
+        let exec = executor_with(listener.port(), &[]);
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+        });
+        assert!(result.is_err(), "the provider answered 500");
+        assert_eq!(listener.requests().len(), 1, "the request left the host");
+        assert!(line.contains(&format!(" budget={BUDGET} seq=1 ")), "{line}");
     }
 
     // ---- (D6) the budget plane, end to end through a real stub -------------
