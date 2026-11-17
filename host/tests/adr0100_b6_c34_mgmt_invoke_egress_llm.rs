@@ -665,7 +665,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // dropping that opening) would still locate this call and pass every
         // other column, so `"warning: …"` -> `"notice: …"` (G3) would go
         // undetected.
-        fragment: "warning: auto-create object '{obj}' failed: {e}",
+        fragment: "warning: auto-create object '{obj}' failed: {e}{principal_field}",
         level: "warn",
         target: "TARGET_MGMT",
         args: "",

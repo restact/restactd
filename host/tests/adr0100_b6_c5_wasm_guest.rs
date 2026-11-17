@@ -813,7 +813,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // Rule 8: `e` may be an `InvokeError` carrying a guest message (the
         // brief's own worked example) — this site's target differs from its
         // two `[hook …] not fired` siblings immediately above.
-        fragment: "[hook {route}] not fired: {e}{registrant}",
+        fragment: "[hook {route}] not fired: {e}{registrant_field}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
         args: "",

@@ -1467,6 +1467,7 @@ mod tests {
         let err = reserve(e.ctx(), &b, req(CALLER, 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over the sub-ceiling");
         assert_names_no_principal("sub-ceiling", &err, BUDGET_EXHAUSTED);
         assert!(refused_detail(&err).contains("sub-ceiling"), "the refusal is the sub-ceiling one: {}", refused_detail(&err));
+        assert!(refused_detail(&err).contains("ws/b"), "the refusal names the budget path: {}", refused_detail(&err));
     }
 
     #[test]
@@ -1493,6 +1494,8 @@ mod tests {
         let b = resolve_budget(e.ctx(), Some("ws/b"), BUDGET_OWNER).expect("resolves");
         let err = reserve(e.ctx(), &b, req(CALLER, 1, 10), WALL, 1_000, FOLD_AFTER).expect_err("a caller entry that is not an object");
         assert_names_no_principal("malformed entry", &err, BUDGET_UNCONFIGURED);
+        let d = refused_detail(&err);
+        assert!(d.contains("subCeilings") && d.contains("ws/b"), "the refusal names the field and the budget path: {d}");
     }
 
     // ---- resolve_budget --------------------------------------------------

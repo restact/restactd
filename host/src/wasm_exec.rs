@@ -1040,7 +1040,7 @@ pub(crate) fn fire_hook(
         // nothing follows this field).
         let e_str = e.to_string();
         // A refusal's text names no principal, so the line names the registrant.
-        let registrant = if matches!(e, InvokeError::Forbidden(_)) {
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_)) {
             format!(" registrant='{}'", crate::egress::escape_field(&owner))
         } else {
             String::new()
@@ -1048,7 +1048,7 @@ pub(crate) fn fire_hook(
         let e = crate::egress::escape_for_audit(&e_str);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-            "[hook {route}] not fired: {e}{registrant}"
+            "[hook {route}] not fired: {e}{registrant_field}"
         );
     }
 }
@@ -2088,8 +2088,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     if matches!(&e, InvokeError::Unavailable(_)) {
                         return Err(e);
                     }
-                    // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
-                    // B-2(b)): `p.key` echoes TWICE here (once quoted, once
+                    // ADR-0100 D10: `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
                     // `check_object_write`'s error, which can carry a
                     // guest's own foreign `setAt` property name -- neither
