@@ -5,8 +5,8 @@ use super::{run, run_with_heap, SCRIPT_HEAP_BYTES};
 
 const MIB: usize = 1024 * 1024;
 
-/// Retain 1 MiB chunks up to `bound`, catch the allocation failure, then keep running and report
-/// the count reached and the error text.
+/// Retain up to 64 one-MiB chunks, catch the allocation failure, and return the count reached and
+/// the error text.
 const BOMB: &[u8] = br#"function invoke(i) {
     var a = [], err = "";
     try {

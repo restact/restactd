@@ -704,7 +704,8 @@ if [ -f "$RUNNER" ]; then
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS heap bomb is contained and the host survives it: an unbounded allocation is a catchable
   # `out of memory` -> 422 script-error, not a host trap. The catching bomb below pins the engine's
-  # own 24 MiB cap: at mem_mb=128 the host's wasm limiter alone would let it reach all 64 chunks.
+  # own 24 MiB cap: the host's wasm limiter alone would let it reach about 30 chunks at the default
+  # memory and all 64 at mem_mb=128.
   check_code "deploy jm:heap (unbounded allocation)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "UNBOUNDED-"+a.length; }' "$M?verb=jm:heap&kind=function&lang=text/javascript&$WALL"
   check_code "js heap bomb contained -> 422"         422 --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "js heap bomb is a catchable OOM"       "out of memory" --max-time 30 "$B/v1/jm:heap?input=x"
