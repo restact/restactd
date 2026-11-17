@@ -58,10 +58,20 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
+  **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
+  allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
+  itself (the data directory, delegation, the ancestry guard, the object and storage caps, the WASI caps) and the
+  parent's trace parent. Values a worker needs but whose settings it must not hold travel in `WireRequest`: the
+  resolved connector prefix and secrets mount pattern, which the worker installs on its engine before it runs the
+  verb, so the born-governed and mount rules decide the same way in both backends. The worker re-runs
+  `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
+  `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
+  over nor listed as parent-only with a reason.
+
   **A worker's cache-miss compile** runs in the memory-capped compile child, never in the worker. The parent hands
   the worker its resolved compile limits, the pool size, its instance id and the request's deadline in `WireRequest`
-  (`compile`), and `worker_command` removes every `RESTACT_COMPILE_*` variable, so the worker's own environment
-  decides none of it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
+  (`compile`), and the worker's own environment decides none of it: `worker_command` starts from an empty
+  environment, so no `RESTACT_COMPILE_*` variable reaches it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
   isolation host: at boot the parent makes a random instance id and the directories `slots/<id>/` and `refused/<id>/`
   under the compile-cache root, and holds an exclusive lock on `slots/<id>/alive` for its life. The parent's
   scheduler and every worker take one of the `compile-<i>.lock` files in that directory before a compile (a

@@ -240,7 +240,7 @@ fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
 /// Whether [`scrub_inherited_env`] strips `name` from a spawned host. The worker command reads the
 /// process environment itself, so it asks this instead of removing names after the fact.
 pub(crate) fn is_scrubbed(name: &str) -> bool {
-    !keys_to_scrub(std::iter::once(name)).is_empty() || name == "RESTACT_PG_ALLOW_PLAINTEXT"
+    !keys_to_scrub(std::iter::once(name)).is_empty()
 }
 
 /// Remove every inherited `RESTACT_*`, OpenTelemetry and proxy variable that is not in [`FORWARD`]

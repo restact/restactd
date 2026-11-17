@@ -103,8 +103,8 @@ plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. ar
 custom-route territory for your own `register_route` calls.
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
-the same registrations the parent did). Reading env vars to decide what to register is fine (the
-worker inherits them); registering based on a random seed or wall-clock is not.
+the same registrations the parent did). The worker receives only an allowlisted environment, so decide what to
+register from code or from allowlisted variables, and never from a random seed or the wall-clock.
 
 Uploaded Wasm components are compiled in a child process, and the child is your binary re-executed with
 `RESTACT_COMPILE_CHILD` set. So `main` must call `restactd::run` before it writes anything to stdout. A binary that

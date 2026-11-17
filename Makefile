@@ -501,7 +501,7 @@ isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=proc
 	./scripts/isolation-test.sh
 
 .PHONY: worker-env-test
-worker-env-test: ## The isolation worker's environment is rebuilt from an allowlist (restact#1512)
+worker-env-test: ## The isolation worker's environment is rebuilt from an allowlist
 	./scripts/worker-env-test.sh
 
 .PHONY: object-binding-test

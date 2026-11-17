@@ -340,6 +340,20 @@ impl WasmtimeExecutor {
         Ok(exec)
     }
 
+    /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
+    /// and the secrets mount pattern. A worker's environment holds neither setting, so its own reads at
+    /// construction find nothing and the parent hands these over in the request.
+    pub(crate) fn worker_hand_over(&self) -> (Option<String>, Option<String>) {
+        (self.ctx.egress_connector_prefix.clone(), self.ctx.secrets_mount_pattern.clone())
+    }
+
+    /// Install what [`worker_hand_over`](Self::worker_hand_over) produced, replacing whatever the worker's own
+    /// environment yielded, so both backends decide a verb's writes the same way.
+    pub(crate) fn adopt_worker_hand_over(&mut self, connector_prefix: Option<String>, secrets_mount_pattern: Option<String>) {
+        self.ctx.egress_connector_prefix = connector_prefix;
+        self.ctx.secrets_mount_pattern = secrets_mount_pattern;
+    }
+
     /// Rebuild the in-memory resolution index from the durable store. Each record goes
     /// through [`index_one`](Self::index_one) (blob → index → source-runtime register), the
     /// same per-record path the cross-node reload uses (review M-B).
