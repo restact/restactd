@@ -149,9 +149,15 @@ is refreshed by hand after each release, not automatically:
    (the skills and this file) by commit: each gets `--rev <commit>` right after
    `--locked`, and a `--root` under the `head` cache dir or the previous
    commit's moves to this commit's, because a tag can move and a commit cannot.
-   Each install command sits alone in its own code span or fenced line, in the
-   canonical form; the updater pins only a command it reads exactly, and
-   `--check` refuses any other.
+   An install command sits on ONE line, as a fenced line or one inline span.
+   The check reads each line alone and refuses any that names the git flag,
+   names the repository beside cargo or install, or names the crate beside
+   `cargo install`, unless it is exactly the canonical command. The only
+   `--root` allowed is the XDG cache path ending in `cargo-install/<commit>`
+   (`head` before the first release). The updater pins only a command it reads
+   exactly, and `--check` refuses any other. The check cannot see shell state
+   set elsewhere (aliases, functions, variables, words spliced on purpose), so
+   review the commands themselves.
    `--check` verifies the pins file against a checksums.txt and those
    commands against the commit, without writing (used by the fixture test
    below). `make plugins-check` fails when the commands and the pins file

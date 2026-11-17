@@ -2,19 +2,17 @@
 # lib-install-lines.sh — sourced by update-restact-pins.sh: reads the plugin docs' install
 # commands for our repository, checks them against the pinned release commit, and pins them.
 
-# _install_scan <mode> <value> <md-file> — modes `commands` (list the canonical commands) and
-# `problems` (value: the pinned rev) read; `rewrite` (value: the rev) prints the file pinned.
-# Markdown is not parsed: each line is judged alone. A line that looks like an install must be
-# the canonical command bare, or alone inside one inline span with harmless text around it;
-# anything else is refused, because a command we only half read could install a moving ref.
+# _install_scan <mode> <value> <md-file> — `commands` lists the canonical commands, `problems`
+# (value: the pinned rev) lists violations, `rewrite` (value: the rev) prints the file pinned.
+# Lines are judged one by one, no Markdown: see the ritual in plugins/README.md.
 _install_scan() {
-  awk -v mode="$1" -v value="$2" -v file="$3" '
+  LC_ALL=C awk -v mode="$1" -v value="$2" -v file="$3" '
     function hex40(   s, i) { for (i = 0; i < 40; i++) s = s "[0-9a-f]"; return s }
     BEGIN {
       key = "(" hex40() "|head)"
-      root = "(\"[$][{]XDG_CACHE_HOME:-[$]HOME/[.]cache[}]\"/restact/restact/cargo-install/" key "|[A-Za-z0-9_./~-]+/cargo-install/" key ")"
+      root = "\"[$][{]XDG_CACHE_HOME:-[$]HOME/[.]cache[}]\"/restact/restact/cargo-install/" key
       CANON = "^cargo install --locked( --rev " hex40() ")? --git https://github[.]com/stackumi/restactd( --root " root ")? (restact|restactd)$"
-      HINT = "an install command sits alone on one line: a fenced line, or one inline span; write it as cargo install --locked [--rev <commit>] --git https://github.com/stackumi/restactd [--root <path>/cargo-install/<commit>] restact"
+      HINT = "an install command sits alone on one line: a fenced line, or one inline span; write it as cargo install --locked [--rev <commit>] --git https://github.com/stackumi/restactd [--root \"${XDG_CACHE_HOME:-$HOME/.cache}\"/restact/restact/cargo-install/<commit>] restact"
       split("` $ { } ; | & \\ -- stackumi <code <pre", FORBID, " ")
     }
     # The line as the checker reads it: no CR, indentation, `>` markers or one list marker.
@@ -24,11 +22,29 @@ _install_scan() {
       sub(/^([-*+]|[0-9]+[.)]) +/, "", l); sub(/[ \t]+$/, "", l)
       return l
     }
-    function triggered(l,   low) {
-      low = tolower(l)
+    function trig(low) {
       if (index(low, "--git")) return 1
       if (index(low, "stackumi/restactd") && (index(low, "cargo") || index(low, "install"))) return 1
       return index(low, "cargo") && index(low, "install") && low ~ /(^|[^a-z0-9_])restactd?([^a-z0-9_]|$)/
+    }
+    # &#NN; and &#xNN; as the character they spell (a non-ASCII or oversized one becomes "?").
+    function decode(s,   out, body, n, i, c, ok) {
+      out = ""
+      while (match(s, /&#[xX]?[0-9a-fA-F]+;/)) {
+        body = substr(s, RSTART + 2, RLENGTH - 3); n = 0; ok = 1
+        if (body ~ /^[xX]/) { body = substr(body, 2); for (i = 1; i <= length(body); i++) n = n * 16 + index("0123456789abcdef", tolower(substr(body, i, 1))) - 1 }
+        else if (body ~ /^[0-9]+$/) n = body + 0
+        else ok = 0
+        c = (ok && length(body) < 8 && n > 0 && n < 128) ? sprintf("%c", n) : (ok ? "?" : "")
+        out = out substr(s, 1, RSTART - 1) c; s = substr(s, RSTART + RLENGTH)
+      }
+      return out s
+    }
+    # Judged as written and with quote, backslash and entity noise removed.
+    function triggered(l,   b) {
+      if (trig(tolower(l))) return 1
+      b = decode(l); gsub(/["\047\\]/, "", b)
+      return trig(tolower(b))
     }
     function squash(t) { gsub(/[ \t]+/, " ", t); sub(/^ /, "", t); sub(/ $/, "", t); return t }
     # The squashed command when the line passes (bare, or alone in one inline span), else "".
@@ -64,9 +80,14 @@ _install_scan() {
       a = index(raw, "`"); b = index(substr(raw, a + 1), "`") + a
       return substr(raw, 1, a) pin(substr(raw, a + 1, b - a - 1)) substr(raw, b)
     }
-    { l = normalize($0)
+    { l = normalize($0); cont = prev; prev = ($0 ~ /\\\r?$/)
       if (!triggered(l)) { if (mode == "rewrite") print; next }
       c = command(l)
+      if (cont) {
+        if (mode == "problems") print file ":" NR ": non-canonical install command (a command may not continue from the line before, which ends in a backslash): " substr(l, 1, 160)
+        if (mode == "rewrite") print
+        next
+      }
       if (mode == "rewrite") { print (c != "") ? rewrite_line($0, l) : $0; next }
       if (c == "") { if (mode == "problems") print file ":" NR ": non-canonical install command (" HINT "): " substr(l, 1, 160); next }
       if (mode == "commands") { print c; next }
