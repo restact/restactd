@@ -15,7 +15,8 @@
 # `## [X.Y.Z]` for a final).
 # The checks: the tag is well formed, equals the workspace version, `bump-version.sh --check` passes,
 # the CHANGELOG has a non-empty section (final: `## [X.Y.Z]`; candidate: `## [Unreleased]`), and the
-# tagged commit is an ancestor of origin/main. The SDK checks of design 7.6 are out of the 0.1.0 cut.
+# tagged commit is an ancestor of origin/main, and (a tag run) the restact-client plugin pins are empty on the first v* tag
+# and filled, consistent and strictly shaped once another v* tag exists. The SDK checks of design 7.6 are out of the 0.1.0 cut.
 set -u
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -421,11 +422,54 @@ expect_ok "pins: pins naming the older of two earlier tags, consistent, pass" "$
 R="$(pr_repo pg-modes v0.0.9)"
 expect_ok "pins: --dispatch-version with an earlier tag and empty pins is unchanged" "$R" --dispatch-version 0.1.0 -- 0.1.0 false
 expect_nightly "pins: --nightly with an earlier tag and empty pins is unchanged" "$R" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
-# 12. the pins file is data, never sourced
+# 12. the pins file is data, never sourced: a command substitution as the tag value is only a tag that names nothing
 R="$(pr_repo pg-data v0.0.9)"; MARK="$TMP/pins-marker"
 fx_pins "$R" "\$(touch $MARK)" "$(pr_commit "$R" v0.0.9)" "$H64a" "$H64b" "$H64c"
-expect_refused "pins: a command substitution in a pins value is refused as malformed" "$R" 'pins' --tag v0.1.0
-if [ ! -e "$MARK" ]; then ok "pins: the pins file is read as data, the substitution never ran"; else bad "pins: the pins file was sourced (the marker exists)"; fi
+expect_refused "pins: a command substitution as the tag is refused, naming it as no earlier v* tag" "$R" 'pins.*not an earlier' --tag v0.1.0
+if [ ! -e "$MARK" ]; then ok "pins: the substitution in the tag never ran"; else bad "pins: the pins file was sourced (the marker exists)"; fi
+# the bootstrap sources the file, so anything but the five assignments, blank lines and comments is refused unread
+pr_edit() { # pr_edit REPO SED_EXPR : edit the committed pins file in place, then commit, push and fetch
+  ( cd "$1" && sed -i "$2" "$FX_PINS_REL" && git add -A && "${GIT_T[@]}" commit -qm pins-edit && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+}
+R="$(pr_repo pg-inject v0.0.9)"; MARK="$TMP/pins-marker2"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+( cd "$R" && printf 'touch %s\n' "$MARK" >> "$FX_PINS_REL" && git add -A && "${GIT_T[@]}" commit -qm inject && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_refused "pins: an extra command line in the pins file is refused" "$R" 'pins.*(unexpected|line)' --tag v0.1.0
+pr_edit "$R" "\$d"
+pr_edit "$R" "s|^SHA256_AARCH64_APPLE_DARWIN=.*|SHA256_AARCH64_APPLE_DARWIN=\"\$(touch $MARK)\"|"
+expect_refused "pins: a command substitution as a digest is refused" "$R" 'SHA256_AARCH64_APPLE_DARWIN' --tag v0.1.0
+if [ ! -e "$MARK" ]; then ok "pins: neither the extra line nor the digest substitution ran"; else bad "pins: the pins file was sourced (the marker exists)"; fi
+# 13. strictness: the guard must read the file as the bootstrap sources it
+R="$(pr_repo pg-crlf v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"; pr_edit "$R" 's/$/\r/'
+expect_refused "pins: a CRLF pins file is refused" "$R" 'pins.*carriage|carriage.*pins' --tag v0.1.0
+R="$(pr_repo pg-dup v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+( cd "$R" && { printf '\n'; fx_pins_file "$TMP/pg-dup-empty.env" "" "" "" "" ""; cat "$TMP/pg-dup-empty.env"; } >> "$FX_PINS_REL" \
+  && git add -A && "${GIT_T[@]}" commit -qm dup && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_refused "pins: a filled block followed by a duplicate empty block is refused" "$R" 'RESTACT_MCP_RELEASE_TAG.*exactly one' --tag v0.1.0
+R="$(pr_repo pg-trail v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+pr_edit "$R" 's|^\(SHA256_X86_64_UNKNOWN_LINUX_GNU="[0-9a-f]*"\).*|\1x|'
+expect_refused "pins: bytes after the closing quote of a digest are refused" "$R" 'SHA256_X86_64_UNKNOWN_LINUX_GNU.*malformed' --tag v0.1.0
+R="$(pr_repo pg-quote v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+pr_edit "$R" "s|^SHA256_AARCH64_UNKNOWN_LINUX_GNU=.*|SHA256_AARCH64_UNKNOWN_LINUX_GNU='$H64b'|"
+expect_refused "pins: a single-quoted digest is refused as malformed" "$R" 'SHA256_AARCH64_UNKNOWN_LINUX_GNU.*malformed' --tag v0.1.0
+pr_edit "$R" "s|^SHA256_AARCH64_UNKNOWN_LINUX_GNU=.*|SHA256_AARCH64_UNKNOWN_LINUX_GNU=$H64b|"
+expect_refused "pins: an unquoted digest is refused as malformed" "$R" 'SHA256_AARCH64_UNKNOWN_LINUX_GNU.*malformed' --tag v0.1.0
+R="$(pr_repo pg-quote-tag v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+pr_edit "$R" "s|^RESTACT_MCP_RELEASE_TAG=.*|RESTACT_MCP_RELEASE_TAG=''|"
+expect_refused "pins: a single-quoted empty tag is malformed, not reported as empty" "$R" 'RESTACT_MCP_RELEASE_TAG.*malformed' --tag v0.1.0
+# 14. an ESC byte in the tag is refused and never echoed
+R="$(pr_repo pg-esc v0.0.9)"; ESC="$(printf '\033')"
+fx_pins "$R" "v0.0.8${ESC}[31m" "$(pr_commit "$R" v0.0.9)" "$H64a" "$H64b" "$H64c"
+pf "$R" --tag v0.1.0
+if [ "$RC" -eq 1 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -qi 'pins' && ! printf '%s%s' "$OUT" "$ERR" | grep -q "$ESC"; then
+  ok "pins: an ESC byte in the pins tag is refused and reaches neither stream"
+else bad "pins: an ESC byte in the pins tag" "rc=$RC stdout=[$OUT] stderr=[$ERR]"; fi
+# 15. the pins file is missing while an earlier tag exists
+R="$(pr_repo pg-nofile v0.0.9)"
+( cd "$R" && git rm -q "$FX_PINS_REL" && "${GIT_T[@]}" commit -qm nopins && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_refused "pins: a missing pins file with an earlier tag is refused, naming the file" "$R" 'restact-pins\.env' --tag v0.1.0
+# 16. the first release must carry empty pins: filled values cannot name an earlier tag
+R="$(fx_repo "$TMP" pg-first-filled 0.1.0 final)"; fx_pins "$R" v0.0.9 "$H40a" "$H64a" "$H64b" "$H64c"
+expect_refused "pins: filled pins on the first v* tag are refused" "$R" 'pins.*(filled|empty)' --tag v0.1.0
 
 # The existing modes still print exactly two lines (the nightly lines belong to --nightly alone).
 R="$(fx_repo "$TMP" two 0.1.0 final)"

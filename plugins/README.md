@@ -167,8 +167,9 @@ is refreshed by hand after each release, not automatically:
    `RESTACT_MCP_RELEASE_REV` the commit the tag points at) and commit it.
    Do this before the next `v*` tag: once an earlier `v*` tag exists, the
    release preflight (`scripts/release/preflight.sh`, in its tag mode) refuses a tag
-   while these pins are empty, name a tag that is not an earlier one, carry a
-   rev that is not that tag's commit, or hold a malformed digest.
+   while these pins are empty, `RESTACT_MCP_RELEASE_TAG` does not name another
+   `v*` tag in the repository (not necessarily the latest), the rev is not
+   that tag's commit, or a digest is malformed.
 
 **Pre-first-release posture:** `restact-pins.env` ships with
 `RESTACT_MCP_RELEASE_TAG=""`, `RESTACT_MCP_RELEASE_REV=""` and every `SHA256_*`
@@ -179,7 +180,7 @@ with the commit and the build date, and how to rebuild.
 
 The same HEAD build serves the gap after the first release: the pins name a
 published release, so they land in a commit after its tag, and until step 3 is
-merged users get the unpinned build and the warning on every launch. The next
+committed users get the unpinned build and the warning on every launch. The next
 `v*` tag cannot go out in that state, because the preflight refuses empty
 pins once an earlier `v*` tag exists (the first tag is the only exception).
 
