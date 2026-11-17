@@ -247,7 +247,7 @@ async fn e10_a_revoked_reader_gets_no_further_events() {
 #[tokio::test]
 async fn w1_acquire_waiting_outlasts_the_request_wait_and_is_never_refused() {
     let limiter = Arc::new(ReadLimiter::new(Some(1), None, WAIT));
-    let held = limiter.acquire(false, "").await.ok().expect("first permit");
+    let held = limiter.acquire(false, "").await.unwrap_or_else(|_| panic!("first permit"));
     let l = limiter.clone();
     let waiter = tokio::spawn(async move { l.acquire_waiting(false).await });
     tokio::time::sleep(WAIT * 6).await;
@@ -264,7 +264,7 @@ async fn w1_acquire_waiting_outlasts_the_request_wait_and_is_never_refused() {
 #[tokio::test]
 async fn w2_an_anonymous_waiting_acquire_waits_for_the_share_and_a_dropped_one_leaves_the_queue() {
     let limiter = Arc::new(ReadLimiter::new(Some(4), Some(1), WAIT));
-    let slot = limiter.acquire(true, "").await.ok().expect("the share's slot");
+    let slot = limiter.acquire(true, "").await.unwrap_or_else(|_| panic!("the share's slot"));
     let l = limiter.clone();
     let waiter = tokio::spawn(async move { l.acquire_waiting(true).await });
     tokio::time::sleep(WAIT * 4).await;

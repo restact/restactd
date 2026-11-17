@@ -69,10 +69,20 @@ impl ReadLimiter {
     }
 
     /// [`Self::acquire`] for a stream, which cannot answer `503` or `429` mid-body: it waits with no
-    /// timeout for the share slot, then for the node permit, and holds no thread while it waits.
+    /// timeout for the share slot, then for the node permit, and holds no thread while it waits. A stream
+    /// that waits falls behind and the event bus turns that into a `gap`. Dropping the future leaves nothing
+    /// held.
     pub(crate) async fn acquire_waiting(&self, anonymous: bool) -> ReadPermit {
-        let _ = anonymous;
-        todo!("ADR-0175: a stream's per-event gate waits for its permit")
+        // The semaphores are never closed, so an acquire only ever waits.
+        let slot = match (&self.share, anonymous) {
+            (Some(share), true) => share.clone().acquire_owned().await.ok(),
+            _ => None,
+        };
+        let permit = match &self.permits {
+            Some(permits) => permits.clone().acquire_owned().await.ok(),
+            None => None,
+        };
+        ReadPermit { _slot: slot, _permit: permit }
     }
 
     /// `(node permits free, share slots free)`.
