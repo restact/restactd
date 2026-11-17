@@ -95,12 +95,11 @@ detect_target() {
   esac
 }
 
-# head_stamp <root> — the file recording what an unpinned HEAD build was built from.
+# head_stamp <root> — records the commit and date a HEAD build was made.
 head_stamp() { printf '%s/.restact-head-build' "$1"; }
 
-# built_commit <root> — the commit cargo built, from its install metadata (the git source
-# is recorded as `...#<sha>`). That is what was compiled, where a `git ls-remote` taken
-# before the build could name a commit pushed after cargo fetched.
+# built_commit <root> — the commit cargo built, from its install metadata (`...#<sha>`):
+# what was compiled, where a git ls-remote before the build could name a later push.
 built_commit() {
   local f sha
   for f in "$1/.crates2.json" "$1/.crates.toml"; do
@@ -111,15 +110,15 @@ built_commit() {
   return 1
 }
 
-# warn_unpinned_head <root> — one launch-time notice for a HEAD build, from the stamp
-# written when it was built, so a reuse says what it is running and how to replace it.
+# warn_unpinned_head <root> — the launch-time notice for a HEAD build. A missing or empty
+# stamp falls back to cargo's metadata and the binary's mtime, so a reuse still says what runs.
 warn_unpinned_head() {
-  local root="$1" sha="unknown" built="unknown" stamp
+  local root="$1" sha="" built="" stamp
   stamp="$(head_stamp "$root")"
-  if [ -f "$stamp" ]; then
-    read -r sha built <"$stamp" || true
-  fi
-  log "running an unpinned HEAD build of restact: commit $sha, built $built; no release is pinned yet, so this is whatever HEAD was at build time"
+  if [ -s "$stamp" ]; then read -r sha built <"$stamp" || true; fi
+  { [ -n "$sha" ] && [ "$sha" != unknown ]; } || sha="$(built_commit "$root" || true)"
+  [ -n "$built" ] || built="$(date -u -r "$root/bin/restact" +%Y-%m-%d 2>/dev/null || true)"
+  log "running an unpinned HEAD build of restact: commit ${sha:-unknown}, built ${built:-unknown}; no release is pinned yet, so this is whatever HEAD was at build time"
   log "to rebuild from the current HEAD, delete $root (the cargo-install/head directory) and relaunch"
 }
 
@@ -175,7 +174,8 @@ cargo_fallback() {
     exit 1
   fi
   if [ "$key" = head ]; then
-    printf '%s %s\n' "$(built_commit "$root" || echo unknown)" "$(date -u +%Y-%m-%d)" >"$(head_stamp "$root")"
+    printf '%s %s\n' "$(built_commit "$root" || echo unknown)" "$(date -u +%Y-%m-%d)" >"$(head_stamp "$root").tmp" \
+      && mv -f "$(head_stamp "$root").tmp" "$(head_stamp "$root")"
     warn_unpinned_head "$root"
   fi
   exec "$bin" ${ARGS[@]+"${ARGS[@]}"}

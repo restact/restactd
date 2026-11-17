@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# lib-install-lines.sh — sourced by the plugin tests: finds the
-# `cargo install ... --git https://github.com/stackumi/restactd ... <crate>` commands
-# in the plugin docs and checks them against the pinned release tag.
+# lib-install-lines.sh — sourced by update-restact-pins.sh: finds the
+# `cargo install ... --git https://github.com/stackumi/restactd ... <crate>` commands in the
+# plugin docs and checks them against the pinned release commit.
 
-# install_commands <md-file> — one normalised command per line. A command may wrap
-# across lines and sit inside a `>` quote; it runs from `cargo install` to the crate
-# name (restact or restactd) or the closing backtick. A mention with no repo URL is prose, not a command.
+# install_commands <md-file> — one normalised command per line. A command runs from
+# `cargo install` to the crate name (restact or restactd) or the closing backtick, across a
+# wrap or a `>` quote, and counts only when our repository URL is inside that span: prose
+# naming no repository, and another repository's command, are not ours.
 install_commands() {
   sed -E 's/^[> ]+//' "$1" | tr '\n' ' ' | awk '
     {
       n = split($0, parts, "cargo install ")
       for (i = 2; i <= n; i++) {
-        if (parts[i] !~ /github\.com\/stackumi\/restactd/) continue
         m = split(parts[i], tok, /[ \t]+/)
         cmd = "cargo install"
         for (j = 1; j <= m; j++) {
@@ -19,31 +19,36 @@ install_commands() {
           cmd = cmd " " t
           if (closed || t == "restact" || t == "restactd") break
         }
-        print cmd
+        if (cmd ~ /(^| )https:\/\/github\.com\/stackumi\/restactd( |$)/) print cmd
       }
     }'
 }
 
 # install_line_problems <plugins-dir> <pins-file> — one line per violation, none when the
-# docs and the pins agree: every command is --locked, carries exactly the pinned
-# `--tag <tag>` when the pins file names a tag, and no --tag or --rev when it does not.
+# docs and the pins agree. A tag can move, so a command is pinned by commit: --locked, never
+# --tag, and with a pinned rev exactly one `--rev <rev>` right after --locked and any --root
+# under cargo-install/<rev>; with no rev, no --rev and any --root under cargo-install/head.
 install_line_problems() {
-  local dir="$1" pins="$2" tag f cmd count=0
-  tag="$(sed -nE 's/^RESTACT_MCP_RELEASE_TAG="([^"]*)".*/\1/p' "$pins")"
+  local dir="$1" pins="$2" rev f cmd tok root count=0
+  rev="$(sed -nE 's/^RESTACT_MCP_RELEASE_REV="([^"]*)".*/\1/p' "$pins")"
   while IFS= read -r f; do
     while IFS= read -r cmd; do
       [ -n "$cmd" ] || continue
       count=$((count + 1))
       case " $cmd " in *" --locked "*) ;; *) echo "$f: not --locked: $cmd" ;; esac
-      case " $cmd " in *" --rev "*) echo "$f: carries --rev: $cmd" ;; esac
-      if [ -n "$tag" ]; then
+      case " $cmd " in *" --tag "*) echo "$f: carries --tag: $cmd" ;; esac
+      root=""
+      for tok in $cmd; do case "$tok" in */cargo-install/*) root="${tok%\"}"; root="${root##*/cargo-install/}" ;; esac; done
+      if [ -n "$rev" ]; then
         case " $cmd " in
-          *" --tag $tag "*) ;;
-          *) echo "$f: not pinned to --tag $tag: $cmd" ;;
+          *" --locked --rev $rev "*) ;;
+          *) echo "$f: not pinned to --rev $rev right after --locked: $cmd" ;;
         esac
-        [ "$(grep -o -- '--tag' <<<"$cmd" | wc -l)" -le 1 ] || echo "$f: more than one --tag: $cmd"
+        [ "$(grep -o -- '--rev' <<<"$cmd" | wc -l)" -le 1 ] || echo "$f: more than one --rev: $cmd"
+        [ -z "$root" ] || [ "$root" = "$rev" ] || echo "$f: --root is cargo-install/$root, not cargo-install/$rev: $cmd"
       else
-        case " $cmd " in *" --tag "*) echo "$f: has --tag while the pins file has no tag: $cmd" ;; esac
+        case " $cmd " in *" --rev "*) echo "$f: has --rev while the pins file has none: $cmd" ;; esac
+        [ -z "$root" ] || [ "$root" = head ] || echo "$f: --root is cargo-install/$root, not cargo-install/head: $cmd"
       fi
     done < <(install_commands "$f")
   done < <(find "$dir" -name '*.md' -type f | sort)

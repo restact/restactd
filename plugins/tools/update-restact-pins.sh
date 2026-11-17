@@ -20,14 +20,14 @@
 #                               ls-remote); the bootstrap's source build pins it
 #
 #     --docs-dir <dir>         the plugin docs whose `cargo install --git` lines
-#                               follow the tag (default: plugins/ of this
+#                               follow the rev (default: plugins/ of this
 #                               checkout, but only when --pins-file is not
 #                               given, so a fixture run never touches them)
 #
-# Write mode also gives every `cargo install ... --git
-# https://github.com/stackumi/restactd ...` command in the docs `--tag <tag>`
-# right after `--locked` (an existing --tag is replaced); --check reports a
-# command that does not match the pins file.
+# Write mode also pins every `cargo install ... --git
+# https://github.com/stackumi/restactd ...` command in the docs by commit: `--rev
+# <rev>` right after `--locked` (a tag can move, so any --tag is removed) and a
+# --root of cargo-install/<rev>. --check reports a command that does not match.
 #
 # Fetch order (unless --checksums-file is given): `gh release download <tag>
 # --pattern checksums.txt`, falling back to a plain curl of the release's
@@ -193,45 +193,39 @@ resolve_rev() {
   printf '%s' "$sha"
 }
 
-# pin_install_lines <tag> <file> — rewrites the file's install commands (the ones
-# install_commands finds) to carry exactly `--tag <tag>` right after `--locked`;
-# the rest of the file is copied through untouched.
+# pin_install_lines <rev> <file> — gives each install command install_commands finds
+# `--rev <rev>` right after `--locked` (dropping any --tag or old --rev) and moves its
+# --root to cargo-install/<rev>; the rest of the file is copied through.
 pin_install_lines() {
-  local tag="$1" file="$2" out
+  local rev="$1" file="$2" out
   out="$(mktemp "${TMPDIR:-/tmp}/update-restact-pins-doc.XXXXXX")"
-  awk -v tag="$tag" '
-    # One command: the tokens after "cargo install " up to the crate name or the closing
-    # backtick, with the separators (a wrap, a `>` quote prefix) kept as they were. A --git
-    # mention that names no repository is pinned too, so prose and commands read alike;
-    # a command for any other repository is left alone.
-    function rewrite(p,   rest, out, sep, tok, st, closed, dropnext, git, other) {
-      rest = p; out = ""; dropnext = 0; git = 0; other = 0
+  awk -v rev="$rev" '
+    # The span from "cargo install " to the crate name or closing backtick, within one
+    # paragraph; wraps and `>` prefixes are kept. Unchanged unless our URL is inside it.
+    function rewrite(p,   rest, out, sep, tok, st, closed, dropnext, url) {
+      rest = p; out = ""; dropnext = 0; url = 0
       while (1) {
         sep = ""
         if (match(rest, /^([ \t]+|\n[> \t]*)/)) { sep = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1) }
-        if (!match(rest, /^[^ \t\n]+/)) return (git && !other) ? out sep rest : p
+        if (!match(rest, /^[^ \t\n]+/)) return url ? out sep rest : p
         tok = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
         st = tok; gsub(/[`;.,)]+$/, "", st); closed = (tok ~ /`/)
-        if (st == "--git") git = 1
-        if (st ~ /^(https?|ssh):/ || st ~ /^git@/) { if (st !~ /github\.com\/stackumi\/restactd$/) other = 1 }
+        if (st == "https://github.com/stackumi/restactd") url = 1
         if (dropnext) dropnext = 0
-        else if (st == "--tag") dropnext = 1
+        else if (st == "--tag" || st == "--rev") dropnext = 1
         else {
+          gsub(/cargo-install\/(head|[0-9a-f]{40})/, "cargo-install/" rev, tok)
           out = out sep tok
-          if (tok == "--locked") out = out " --tag " tag
+          if (tok == "--locked") out = out " --rev " rev
         }
-        if (closed || st == "restact" || st == "restactd") return (git && !other) ? out rest : p
+        if (closed || st == "restact" || st == "restactd") return url ? out rest : p
       }
     }
     { buf = buf $0 "\n" }
     END {
       n = split(buf, parts, "cargo install ")
       res = parts[1]
-      for (i = 2; i <= n; i++) {
-        p = parts[i]
-        p = rewrite(p)
-        res = res "cargo install " p
-      }
+      for (i = 2; i <= n; i++) res = res "cargo install " rewrite(parts[i])
       printf "%s", res
     }' "$file" >"$out"
   if ! cmp -s "$out" "$file"; then cat "$out" >"$file"; fi
@@ -298,14 +292,14 @@ main() {
       drift=1
     fi
     if [ -n "$docs_dir" ]; then
-      # The docs are judged against the tag being checked, whatever the pins file says.
-      problems="$(install_line_problems "$docs_dir" <(printf 'RESTACT_MCP_RELEASE_TAG="%s"\n' "$tag"))"
+      # The docs are judged against the rev being checked, whatever the pins file says.
+      problems="$(install_line_problems "$docs_dir" <(printf 'RESTACT_MCP_RELEASE_REV="%s"\n' "$rev"))"
       if [ -n "$problems" ]; then
         printf '%s\n' "$problems" >&2
-        echo "error: install lines under $docs_dir do not follow --tag $tag" >&2
+        echo "error: install lines under $docs_dir do not follow --rev $rev" >&2
         drift=1
       else
-        echo "ok: install lines under $docs_dir carry --tag $tag"
+        echo "ok: install lines under $docs_dir carry --rev $rev"
       fi
     fi
     exit "$drift"
@@ -316,8 +310,8 @@ main() {
   echo "wrote $pins_file (tag $tag, rev $rev, ${#KNOWN_TARGETS[@]} targets)"
   if [ -n "$docs_dir" ]; then
     local f
-    while IFS= read -r f; do pin_install_lines "$tag" "$f"; done < <(find "$docs_dir" -name '*.md' -type f | sort)
-    echo "pinned the cargo install lines under $docs_dir to --tag $tag"
+    while IFS= read -r f; do pin_install_lines "$rev" "$f"; done < <(find "$docs_dir" -name '*.md' -type f | sort)
+    echo "pinned the cargo install lines under $docs_dir to --rev $rev"
   fi
 }
 
