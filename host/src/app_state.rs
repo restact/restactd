@@ -128,6 +128,8 @@ pub(crate) struct AppState {
     pub(crate) exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
     pub(crate) jwt_secret: Option<Vec<u8>>,
+    /// `RESTACT_JWT_MAX_TTL_SECS`: the longest remaining lifetime an HS256 token may carry; `None` is no cap.
+    pub(crate) jwt_max_ttl: Option<u64>,
     /// Names of the trusted forwarded-identity headers a perimeter proxy sets;
     /// consulted ahead of the bearer path. Off unless `subject_header` is set
     /// (ADR-0026 Phase 1).

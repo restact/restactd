@@ -45,7 +45,8 @@ fn b64(b: &[u8]) -> String {
 
 fn mint(sub: &str) -> String {
     let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = b64(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#).as_bytes());
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = b64(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#).as_bytes());
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", b64(&mac.finalize().into_bytes()))

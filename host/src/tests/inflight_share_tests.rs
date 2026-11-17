@@ -584,7 +584,7 @@ async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_re
     // CORS configured: the CORS layer answers every OPTIONS itself, so the slot step lets it through.
     let (st, gate) = (authed(), Gate::new());
     let origins = crate::origin_guard::CorsOrigins::parse(Some("https://app.example"));
-    let cors = crate::cors_layer(&origins, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default()).expect("a CORS layer");
+    let cors = crate::cors_layer(&origins, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default(), None).expect("a CORS layer");
     let (app, _) = guard(real_app(&st, &gate).layer(cors), &st, limits(4, Some(2), true), false);
     let held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     wait_reached(&gate, 2).await;

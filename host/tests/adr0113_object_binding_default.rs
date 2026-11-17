@@ -186,7 +186,7 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
         ("RESTACT_ISOLATION", "process"),
     ]);
     let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = URL_SAFE_NO_PAD.encode(r#"{"sub":"alice","exp":9999999999}"#);
+    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"alice","exp":{}}}"#, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400));
     let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     let token = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));

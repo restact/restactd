@@ -115,6 +115,7 @@ pub(crate) fn mk_state_bound(
         delegation_enabled: true,
         exec,
         jwt_secret: jwt,
+        jwt_max_ttl: None,
         trusted_headers,
         subject_rules: Default::default(),
         oidc: None,
@@ -579,6 +580,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: None,
+        jwt_max_ttl: None,
         trusted_headers: Default::default(),
         subject_rules: Default::default(),
         oidc: None,
@@ -12921,6 +12923,7 @@ fn oidc_state() -> Arc<AppState> {
         delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
+        jwt_max_ttl: None,
         trusted_headers: Default::default(),
         subject_rules: Default::default(),
         oidc: Some(verifier),
@@ -16931,6 +16934,64 @@ async fn mint_sub_token_as(
     let (s, b) = post_as(state, "/v1/tokens/sub", token, body.to_string().as_bytes()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     serde_json::from_str(&b).unwrap()
+}
+
+/// The same state with the HS256 lifetime cap set (`RESTACT_JWT_MAX_TTL_SECS`). Call
+/// BEFORE any router/request holds a second `Arc` reference.
+pub(crate) fn with_jwt_max_ttl(state: Arc<AppState>, cap: Option<u64>) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.jwt_max_ttl = cap;
+    Arc::new(st)
+}
+
+/// An HS256 token must carry `exp` and, under a cap, expire within it: both refusals are `401`
+/// with the reason in the problem body, on a data read and on the sub-token mint, and the refused
+/// credential mints nothing. The within-cap bearer and a host-minted sub-token still work.
+#[tokio::test]
+async fn hs256_without_exp_or_over_the_cap_is_401_and_a_within_cap_token_works() {
+    let st = with_jwt_max_ttl(auth_state(), Some(3600));
+    let now = crate::store::now_unix();
+    let ok = mint(&format!(r#"{{"sub":"alice","exp":{}}}"#, now + 600));
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &ok, br#"{"name":"mine"}"#).await,
+        StatusCode::CREATED,
+        "control: a within-cap bearer writes"
+    );
+    let (s, b) = get_as(&st, "/v1/ws/1", &ok).await;
+    assert_eq!(s, StatusCode::OK, "control: {b}");
+
+    let no_exp = mint(r#"{"sub":"alice"}"#);
+    let (s, b) = get_as(&st, "/v1/ws/1", &no_exp).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert!(b.contains("missing exp"), "the reason is named: {b}");
+
+    let over = mint(&format!(r#"{{"sub":"alice","exp":{}}}"#, now + 3600 + 3600));
+    let (s, b) = get_as(&st, "/v1/ws/1", &over).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert!(b.contains("lifetime"), "the reason is named: {b}");
+
+    // An exp-less token must not mint a sub-token it could then outlive.
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &no_exp, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &over, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+
+    // A sub-token this host mints lives at most 900 s, so it is within any accepted cap.
+    let minted = mint_sub_token_as(&st, &ok, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = minted["token"].as_str().expect("token");
+    let (s, b) = get_as(&st, "/v1/ws/1", sub).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// With the cap off `exp` is still required: only the lifetime check goes away.
+#[tokio::test]
+async fn hs256_cap_off_still_requires_exp() {
+    let st = with_jwt_max_ttl(auth_state(), None);
+    let far = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = get_as(&st, "/v1/ws/none", &far).await;
+    assert_ne!(s, StatusCode::UNAUTHORIZED, "control: a far exp passes authentication: {b}");
+    let (s, b) = get_as(&st, "/v1/ws/none", &mint(r#"{"sub":"alice"}"#)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
 }
 
 /// L10 fix: the feature is advertised only when an HS256 issuer is

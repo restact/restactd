@@ -58,7 +58,7 @@ export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
 restactd token mint --sub alice                       # plain user
 restactd token mint --sub wizard --role admin         # role:admin
 restactd token mint --sub b1 --group builders --scope write:docs \
-    --claim dept=eng --ttl 1d                         # --ttl: a number and s, m, h or d (default 1h, max 30d)
+    --claim dept=eng --ttl 1d                         # --ttl: a number and s, m, h or d (default 1h, max 7d unless the server raises it)
 export RESTACT_TOKEN="$(restactd token mint --sub alice)"   # the restact CLI sends it to a server you chose (RESTACT_URL, --url or a context), never to the built-in 127.0.0.1:8080
 ```
 
