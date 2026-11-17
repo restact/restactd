@@ -61,6 +61,9 @@ pub(crate) const DEFAULT_JWKS_TTL_SECS: u64 = 3600;
 const MIN_REFETCH_SECS: u64 = 60;
 /// How long a caller waits for a fetch another caller started (the fetch's own timeout is 8 s).
 const FETCH_WAIT: Duration = Duration::from_secs(10);
+/// The most requests that may wait on one JWKS fetch; one more is refused with `KeysBusy`.
+#[cfg(test)]
+pub(crate) const MAX_FETCH_WAITERS: usize = 256;
 
 /// Static OIDC verifier configuration, parsed from `RESTACT_OIDC_*` env vars.
 #[derive(Clone, Debug)]
@@ -119,6 +122,9 @@ pub(crate) enum OidcError {
     /// A verified token whose `aud` names `restact-delegated` (#1092): delegated tokens are
     /// HS256-only on this host, so an OIDC credential naming that audience is never valid.
     DelegatedAudience,
+    /// Too many requests already wait on the fetch in flight: answered `503`, never a fall-through.
+    #[cfg(test)]
+    KeysBusy,
 }
 
 impl OidcError {
@@ -144,6 +150,8 @@ impl std::fmt::Display for OidcError {
             OidcError::Time(m) => write!(f, "{m}"),
             OidcError::MissingSubject => write!(f, "token has no usable subject claim"),
             OidcError::DelegatedAudience => write!(f, "delegated tokens are not accepted by this server"),
+            #[cfg(test)]
+            OidcError::KeysBusy => write!(f, "too many requests wait for the identity provider's keys"),
         }
     }
 }
@@ -373,6 +381,51 @@ impl HttpJwksProvider {
         Ok(found)
     }
 }
+
+/// Placeholder seams for the cells in `tests/oidc_refresh_tests.rs` and the inline tests below.
+#[cfg(test)]
+impl HttpJwksProvider {
+    /// Requests now waiting on the fetch in flight.
+    pub(crate) fn fetch_waiters(&self) -> usize {
+        0
+    }
+
+    /// As `new`, with the fetch timeout (and so every waiter's deadline) set to `timeout`.
+    pub(crate) fn with_fetch_timeout(url: String, ttl: u64, _timeout: Duration) -> Self {
+        Self::new(url, ttl)
+    }
+
+    /// The non-blocking provider step: what a caller must do next for `kid`.
+    pub(crate) fn begin(&self, _kid: &str, _now: u64) -> KeyStep {
+        todo!("HttpJwksProvider::begin")
+    }
+}
+
+/// What a caller does next for a key lookup (placeholder shape).
+#[cfg(test)]
+pub(crate) enum KeyStep {
+    Ready(Result<Option<Jwk>, JwksError>),
+    Wait(FetchWait),
+    Fetch(FetchClaim),
+    Busy,
+    Blocking,
+}
+
+/// A place in the queue of requests waiting on the fetch in flight (placeholder).
+#[cfg(test)]
+pub(crate) struct FetchWait;
+
+#[cfg(test)]
+impl FetchWait {
+    /// Resolves when the fetch this waiter joined ends.
+    pub(crate) async fn changed(&mut self) {
+        todo!("FetchWait::changed")
+    }
+}
+
+/// The right to run the fetch; settles the cache state when dropped, run or not (placeholder).
+#[cfg(test)]
+pub(crate) struct FetchClaim;
 
 impl JwksProvider for HttpJwksProvider {
     fn cached_jwk_for_kid(&self, kid: &str, now: u64) -> Option<Jwk> {
@@ -989,6 +1042,74 @@ mod tests {
 
     fn test_jwkset() -> JwkSet {
         serde_json::from_str(JWKS).expect("test JWKS")
+    }
+
+    /// Another caller's claim is held unrun: the blocking lookup answers what it holds at once rather
+    /// than waiting, so no pool thread ever waits on a fetch.
+    #[test]
+    fn http_provider_blocking_lookup_never_waits_on_another_claim() {
+        let p = Arc::new(HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS));
+        let claim = match p.begin("held-by-claim", 1_000) {
+            KeyStep::Fetch(c) => c,
+            _ => panic!("a cold cache hands the first caller the fetch"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = p.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(q.jwk_for_kid("other", 1_001).map(|k| k.is_some()));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(2)).expect("the blocking lookup waited on another caller's fetch");
+        assert!(matches!(got, Ok(false)), "nothing is held, so the answer is a miss");
+        drop(claim);
+    }
+
+    /// A claim dropped without running clears `fetching` and wakes a subscribed waiter.
+    #[tokio::test]
+    async fn http_provider_a_claim_dropped_unrun_wakes_its_waiters() {
+        let p = HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS);
+        let claim = match p.begin("k", 1_000) {
+            KeyStep::Fetch(c) => c,
+            _ => panic!("a cold cache hands the first caller the fetch"),
+        };
+        let mut waiter = match p.begin("k", 1_000) {
+            KeyStep::Wait(w) => w,
+            _ => panic!("a second caller waits on the fetch in flight"),
+        };
+        drop(claim);
+        tokio::time::timeout(Duration::from_secs(2), waiter.changed()).await.expect("the waiter was never woken");
+        drop(waiter);
+        assert!(
+            !matches!(p.begin("k", 1_001), KeyStep::Wait(_) | KeyStep::Busy),
+            "the dropped claim left `fetching` set"
+        );
+    }
+
+    /// A fetch that panics clears `fetching` and wakes a subscribed waiter.
+    #[tokio::test]
+    async fn http_provider_a_panicking_fetch_wakes_its_waiters() {
+        let p = Arc::new(HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS));
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let q = p.clone();
+        let t = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = q.jwk_for_kid_with("k", 1_000, || {
+                    let _ = claimed_tx.send(());
+                    let _ = go_rx.recv();
+                    panic!("the fetch panicked")
+                });
+            }));
+        });
+        claimed_rx.recv_timeout(Duration::from_secs(2)).expect("the fetch never started");
+        let mut waiter = match p.begin("k", 1_000) {
+            KeyStep::Wait(w) => w,
+            _ => panic!("a caller waits on the fetch in flight"),
+        };
+        go_tx.send(()).unwrap();
+        t.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), waiter.changed()).await.expect("the waiter was never woken");
+        drop(waiter);
+        assert!(!matches!(p.begin("k", 1_001), KeyStep::Wait(_) | KeyStep::Busy), "the panic left `fetching` set");
     }
 
     #[test]
