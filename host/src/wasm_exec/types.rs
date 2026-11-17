@@ -472,13 +472,10 @@ pub fn split_route(route: &str) -> (&str, &str) {
 /// pattern form). Deny-by-default is preserved: a wildcard is itself an explicit
 /// deploy-time declaration.
 pub fn call_allowed(allowed: &std::collections::HashSet<String>, target: &str) -> bool {
-    // `a/:x` names the route `a:x`, on either side of the comparison.
+    // `a/:x` names the route `a:x`; the declared entries are canonical from deploy.
     let target = crate::registry::join_verb_alias(target);
     let target = target.as_ref();
     if allowed.contains(target) {
-        return true;
-    }
-    if allowed.iter().any(|e| e.contains("/:") && crate::registry::join_verb_alias(e) == target) {
         return true;
     }
     let (_path, verb) = split_route(target);

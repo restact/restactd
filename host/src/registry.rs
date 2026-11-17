@@ -959,10 +959,8 @@ pub(crate) fn canonical_route(route: &str) -> String {
     render_route(&parse_pattern(object_path), verb)
 }
 
-/// Rewrites the `/a/:x` spelling of a route to its canonical `/a:x` and changes nothing else: a `:verb`
-/// segment that directly follows a non-empty segment holding a name and no verb is joined onto it, and only
-/// while the route holds no verb yet. A `.`, `..` or `@` segment is no name, so its own refusal still sees it. A leading `:verb`, one after an empty segment, and a second `:verb`
-/// (after a verb segment or a verb property) are left for their own refusals.
+/// Rewrites the alias `/a/:x` to `/a:x`: joins a `:verb` segment onto a preceding name segment while the route
+/// holds no verb. A leading, post-empty, `.`, `..` or `@` position is left for its own refusal.
 pub(crate) fn join_verb_alias(route: &str) -> std::borrow::Cow<'_, str> {
     if !route.contains("/:") {
         return std::borrow::Cow::Borrowed(route);
@@ -978,7 +976,7 @@ pub(crate) fn join_verb_alias(route: &str) -> std::borrow::Cow<'_, str> {
         out.push_str(seg);
         let has_verb = joined || seg.contains(':');
         verb_seen |= has_verb;
-        prev_name = !seg.is_empty() && !has_verb && !verb_seen && seg != "." && seg != ".." && !seg.starts_with('@');
+        prev_name = !seg.is_empty() && !verb_seen && seg != "." && seg != ".." && !seg.starts_with('@');
     }
     std::borrow::Cow::Owned(out)
 }
@@ -1079,6 +1077,7 @@ mod tests {
             ("things/{id}/:x", "things/{id}:x"),
             ("a/:x:y", "a:x:y"),
             ("*:x", "*:x"),
+            ("*/:x", "*:x"),
             ("a:x", "a:x"),
             ("a/b", "a/b"),
             ("", ""),

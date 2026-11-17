@@ -485,6 +485,26 @@ async fn a_percent_encoded_spelling_of_the_route_is_the_same_identity() {
     }
 }
 
+/// A `verifiers` entry written as the `ns/:recv` spelling lists the route `ns:recv`: the deploy and the delivery
+/// both match it, and a delivery through either spelling of the path runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifiers_entry_written_as_the_alias_lists_the_canonical_route() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let object = uniq("t21b");
+        let route = format!("{object}:recv");
+        let alias = format!("{object}/:recv");
+        let reference = put_ref(&rig.st, "alice", KEY, Some(&format!("[{}]", entry(&alias, "alice")))).await;
+        deploy_gated(&rig.st, "alice", &alias, &reference, "github", RUN, "&runs_as=owner").await;
+        let body = br#"{"d":1}"#;
+        let first = deliver(&rig.st, &route, body, &github(KEY, body)).await;
+        assert!(first.text.contains("ran:1"), "[{be:?}] the canonical path runs: {}", first.text);
+        let again = deliver(&rig.st, &alias, body, &github(KEY, body)).await;
+        assert_eq!(again.header("restact-webhook-replay"), Some("1"), "[{be:?}] the alias path is the same identity: {:?}", again.headers);
+        assert_eq!(count(&rig.st, "alice", &object).await, 1, "[{be:?}] one run");
+    }
+}
+
 // ---- refusals: steps 2, 4, 5 and 6 --------------------------------------------------------------------
 
 /// Plan: each `403` reason. Step 6: a MAC that does not match is `403 signature-invalid` with "does not match",

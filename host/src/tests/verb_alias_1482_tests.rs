@@ -447,7 +447,8 @@ async fn va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_r
 #[test]
 fn va1482_a_declared_call_to_one_spelling_admits_the_other() {
     use crate::wasm_exec::call_allowed;
-    let set = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<std::collections::HashSet<String>>();
+    // `calls=` entries are stored canonical (the deploy joins the alias), so a declared spelling is joined here too.
+    let set = |s: &[&str]| s.iter().map(|x| crate::registry::join_verb_alias(x).into_owned()).collect::<std::collections::HashSet<String>>();
     for (declared, target) in [
         ("a:x", "a/:x"),
         ("a/:x", "a:x"),
@@ -487,6 +488,28 @@ async fn va1482_compose_reaches_a_route_through_either_spelling_when_the_other_i
             assert_eq!(r.status, StatusCode::OK, "[{n}] {declared} -> {composed}: {}", r.text);
             assert_eq!(r.text.starts_with("ok:callee"), *want, "[{n}] declared {declared:?}, composed {composed:?}: {}", r.text);
         }
+    });
+}
+
+/// The root-scope hole the canonical-path rule closes: an alias must not plant a root accessor. `{id}/:get` is
+/// `{id}:get`, a root-scope route, so a non-operator is refused 403 exactly as for the canonical spelling and
+/// nothing is stored.
+#[tokio::test]
+async fn va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator() {
+    each_backend!(n, st, t, {
+        let bob = token("bob");
+        let mut seen = Vec::new();
+        for route in ["{id}/:get".to_string(), "{id}:get".to_string(), format!("{{id}}/{t}/:get"), "{id}/:onCreate".to_string()] {
+            let q = format!("/v1/modules?verb={route}&kind=function&exec=public&lang=text/javascript&wall_ms=30000");
+            let r = raw(&st, "POST", &q, Some(&bob), Some(JS), &returns("HIJACKED")).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] POST modules verb={route}: {}", r.text);
+            seen.push(route);
+        }
+        let d = raw(&st, "GET", "/.well-known/restact", Some(&token("alice")), None, "").await;
+        let routes: Vec<&str> = d.json["verbs"].as_array().expect("verbs").iter().filter_map(|v| v["route"].as_str()).collect();
+        assert!(!routes.iter().any(|r| r.starts_with("{id}")), "[{n}] nothing was stored for {seen:?}: {routes:?}");
+        let r = req(&st, "GET", &format!("{t}x:get"), Some("alice")).await;
+        assert!(!r.text.contains("HIJACKED"), "[{n}] no root accessor runs: {}", r.text);
     });
 }
 
