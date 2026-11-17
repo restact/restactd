@@ -43,6 +43,12 @@ ignore = [
     # affected operations. DROP THIS ENTRY once jsonwebtoken moves to p256 0.14 /
     # elliptic-curve 0.14.
     "RUSTSEC-2026-0387",
+    # Informational, not a vulnerability: `chrono` is unmaintained and has no
+    # patched release. Nothing here names it; `rmcp` requires it unconditionally
+    # (3.9.0 and 3.10.0) and turns on schemars' `chrono04`, so no version or
+    # feature choice of ours removes it. DROP THIS ENTRY once an `rmcp` release
+    # no longer depends on `chrono`; re-check at every `rmcp` bump.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
