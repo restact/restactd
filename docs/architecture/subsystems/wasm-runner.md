@@ -32,7 +32,7 @@ sources:
 | compiler | `compiler` (default): Cranelift and Pulley | VALIDATE `0x02` | `compile::validate` |
 | runtime | none: runtime and Pulley | RUN `0x01`, RUN HTTP `0x03` | `run::run` |
 
-`lib.rs` parses the ADR-0024 outer frame (`frame.rs`) and dispatches on the mode. Each build compiles only its own arm, so the compiler has no deserialize and no forwarding, and the runtime build has no Cranelift. The mode of the other build answers `internal`. The two builds target different worlds: the compiler the minimal `plugin` world, the runtime build `restactd:wasm-runner/runner`, which is the runner's import contract with the host: the imports of `plugin-object-compose-event-llm-http-handler` minus `compose`, plus the runner-private `fuel` interface (`wit-runner/fuel.wit`). That is not the verb's world: the superset `plugin-object-compose-event-llm-http-handler` is the inner world a verb is checked and run against, so a verb that imports `compose` links.
+`lib.rs` parses the ADR-0024 outer frame (`frame.rs`) and dispatches on the mode. Each build compiles only its own arm, so the compiler has no deserialize and no forwarding, and the runtime build has no Cranelift. The mode of the other build answers `internal`. The two builds target different worlds: the compiler the minimal `plugin` world, the runtime build `restactd:wasm-runner/runner`, which is the runner's import contract with the host: the imports of `plugin-object-compose-event-llm-http-handler` minus `compose`, plus the runner-private `fuel` interface (`wit-runner/fuel.wit`). That is not the verb's world: the verb world, `plugin-object-compose-event-llm-http-handler`, is the one a verb is checked and run against, so a verb that imports `compose` links.
 
 ## VALIDATE
 

@@ -24,7 +24,7 @@ pub fn link_compose(linker: &mut Linker<RunState>) -> wasmtime::Result<()> {
     )
 }
 
-/// The frame's last import call: the fuel it did not use.
+/// The frame's last import function call: the fuel it did not use.
 pub fn settle(left: u64) {
     outer::settle(left);
 }

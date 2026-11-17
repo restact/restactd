@@ -15,7 +15,7 @@ interface fuel {
     /// compose.invoke for the verb, lending the frame's remaining fuel to the tree.
     compose: func(verb: string, input: payload, lent: u64) -> metered;
 
-    /// Once per RUN that built a store, as the runner's last import call: the fuel the frame did not use.
+    /// Once per RUN that built a store, as the runner's last import function call: the fuel the frame did not use.
     settle: func(left: u64);
 }
 

@@ -94,8 +94,8 @@ workerd's, can stop a runaway instance.
     `@version` stripped (H15). The runner refuses `internal` if its import list and Wasmtime's type
     name the imports differently.
 - RUN: the script is a versioned header (the expected sha256, fuel, and memory bytes), then the
-  artifact. The input follows the frame as the verb's input. The header stays version 1 with its
-  layout; its fuel is the frame's grant from the host's ledger (H18).
+  artifact. The input follows the frame as the verb's input. The header is version 1; its fuel is the
+  frame's grant from the host's ledger (H18).
 - RUN HTTP, mode `0x03`, takes the same header and artifact as RUN. The verb reaches the request and sets
   its response only through the forwarded `request` and `response` imports, so the answer is the verb's
   payload, as in the script runners' `0x03` (ADR-0161 D16). The JavaScript runner's option bit `0x80` is
@@ -282,7 +282,8 @@ workerd's, can stop a runaway instance.
 - H19 MAY advertise `maxComputeUnits` only while it runs H18's ledger and every frame that can join
   the tree draws from that one pool in one unit. A host may charge frames that meter in another
   unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose frames are
-  not all charged to the pool takes the draft's composition rule 3 exception and advertises nothing.
+  not all charged to the pool takes the draft's composition rule 3 exception and advertises no
+  `maxComputeUnits`.
 
 **D9 — Version policy.** The wasm-runner's Wasmtime moves in lockstep with the host's. A static
 release test fails when they differ. A Wasmtime bump re-releases both files, which invalidates every
@@ -453,9 +454,9 @@ says so.
   `0x03` frames with one code path, keeping H7's attested codes for the wasm-runner.
 - The import vector marks `request` and `response` `host_rule: http`. A restactd unit test ties the
   marker to restactd's own HTTP import rule.
-- The runtime build's own import list grows by two interfaces whenever its world follows the superset. A
-  future interface in the superset (for example a webhook interface) changes it again and needs a
-  vector verdict.
+- The runtime build's own import list follows the verb world,
+  `plugin-object-compose-event-llm-http-handler`. A future interface there (for example a webhook
+  interface) changes it and needs a vector verdict.
 
 ## Channel reach
 
