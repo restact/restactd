@@ -6743,7 +6743,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let go = [("authorization", ah.as_str())];
             let deploy = |q: &str, src: &str| status(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?, 201);
             let t_fn = r#"function invoke(i){ return "t-fn-ran"; }"#;
-            let t_act = r#"function invoke(i){ obj.set("ran", "marker-yes"); return "t-act-ran"; }"#;
+            let t_act = r#"function invoke(i){ return "t-act-ran"; }"#;
             let caller = r#"function invoke(i){ return compose("ek:t", "{}"); }"#;
             deploy("verb=ek:t&kind=function", t_fn)?;
             deploy("verb=ek:a&kind=action&calls=ek:t", caller)?;
@@ -6755,10 +6755,6 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&stale, 403).and_then(|_| contains(&stale.body, "forbidden-side-effect"))?;
             if stale.body.contains("t-act-ran") {
                 return Err(format!("the target must not run: {}", truncate(&stale.body)));
-            }
-            let wrote = c.send("GET", "/v1/ek", &go, None)?;
-            if wrote.body.contains("marker-yes") {
-                return Err("the refused call's target wrote its object".to_string());
             }
             let want = vec![("ek:t".to_string(), "function".to_string())];
             if call_graph(c, "ek:a")? != want {

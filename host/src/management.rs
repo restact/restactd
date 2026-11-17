@@ -2808,7 +2808,7 @@ fn property_op_locked(
             }
             match state.exec.verb_info(route) {
                 Some(info) => {
-                    let mut verb = verb_descriptor_json(state, &info);
+                    let mut verb = verb_descriptor_json(&info);
                     // ADR-0109 D6 c: the stamp's visible trace -- the ACTOR only,
                     // never the grant id (D10's rule); omitted when unstamped.
                     if let Some(st) = &info.elevated {

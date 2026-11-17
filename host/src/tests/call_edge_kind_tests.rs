@@ -7,8 +7,8 @@
 //! compiles on the tree before the member exists and fails on assertion. Cells marked "guard" pass today
 //! and pin behaviour the change must keep.
 //!
-//! The runtime cells run in-process over every store; the process-isolation twin is the black-box
-//! legs (`scripts/spike-smoke.sh` under `RESTACT_ISOLATION=process`, `scripts/conformance-test.sh`).
+//! The runtime cells run in-process over every store; the process-isolation twin is the second pass of
+//! `scripts/conformance-test.sh` (COMPOSE/EDGE-KIND).
 //! The JavaScript cells need the JS runner (`scripts/build-js-runner.sh`) and skip with a note without it.
 
 use std::sync::Arc;
@@ -218,6 +218,12 @@ async fn the_bounds_apply_to_decoded_entries() {
     let r = deploy(&st, &tok, &format!("verb={ns}:long&kind=action&calls={long}")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "a decoded entry over the bound: {}", r.text);
     assert_eq!(r.json["restact_code"], "invalid-input", "{}", r.text);
+    // An entry over the bound as sent (1200 raw bytes of `%41`) and under it decoded (400 bytes) is accepted,
+    // stored decoded: the bound measures the decoded entry.
+    let route = format!("{ns}:wide");
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=action&calls={ns}{}:v", "%41".repeat(400))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "a raw-long, decoded-short entry: {}", r.text);
+    assert_eq!(allowed(&st, &route), strs(&[&format!("{ns}{}:v", "A".repeat(400))]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2587,7 +2587,7 @@ impl HostState {
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
-                edge: Some(CallEdge { kind: edge_kind, caller: self.verb.clone() }),
+                edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
             },
         );
