@@ -10665,7 +10665,7 @@ async fn deploy_js_llm_grant_follows_connector_availability() {
         assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
         let vi = st.exec.verb_info("g932:act").expect("deployed");
         assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
-        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let d = crate::discovery::verb_descriptor_json(&vi);
         let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
             .as_array()
             .unwrap()
@@ -21696,8 +21696,9 @@ const C1_HOOK_SRC: &str = r#"function invoke(i){ if (obj.path() !== "carolwitnes
 /// wildcard in the registry (it drops empty segments) but are NOT canonical.
 const C1_ROOT_SPELLINGS: [&str; 4] = ["/", "//", "/{id}", "//{id}/x"];
 
-/// Non-canonical spellings of a NON-root object path (leading, trailing, interior).
-const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a/", "a//b"];
+/// Non-canonical spellings of a NON-root object path (leading, trailing, interior). A single trailing
+/// `/` before `:verb` is the `/a/:verb` alias of `a:verb`, not a non-canonical path.
+const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a//", "a//b"];
 
 /// (a) Deploy: every non-canonical spelling x every reserved accessor and
 /// lifecycle hook name x {mem,fs} x {implicit,strict} x {non-operator, operator}
