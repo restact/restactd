@@ -899,11 +899,12 @@ impl ExecCtx {
             }
         };
         let (built, shared) = self.cache_built(sha, miss, key, &component, &census, opened);
-        lead.finish(shared);
-        // Written after the cache lock is free and the followers are released (ADR-0172 D9).
+        // Written after the cache lock is free (ADR-0172 D9) and before the followers are told, so one whose
+        // lookup misses (the entry evicted meanwhile) reopens it instead of compiling again.
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
             pending.store(disk);
         }
+        lead.finish(shared);
         built
     }
 
@@ -948,7 +949,7 @@ impl ExecCtx {
         key: &pre_cache::Key,
     ) -> Option<std::result::Result<VerbPre, PreError>> {
         use crate::compile_cache::lazy::{Reloaded, Shared};
-        // The caller, `pre_for_sha_lazy`, has just checked both negative caches under this sha's flight.
+        // `lead_lazy` checked both negative caches under this sha's flight just before.
         let charged = digest_of_hex(sha).map(|d| self.census_tuple(&d));
         let (out, run) = lazy.compile_reload(bytes, deadline, sha, &pre_cache::ring_key(key), &|| self.cached_as(sha, key).is_ok());
         let end = |shared: Option<Shared>| {

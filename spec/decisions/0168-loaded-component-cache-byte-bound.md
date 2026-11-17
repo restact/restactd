@@ -156,7 +156,9 @@ lock holds one `wasmtime-environ`, at Wasmtime's version, so a major upgrade can
 format with old types, and the decode refuses trailing bytes, so a format that appends a field fails rather than
 decoding. The encoding is fixed-width (a version byte and nineteen little-endian 64-bit counts, 153 bytes) and decoded
 strictly. The version is bumped when the encoding or any coefficient changes, and an entry
-with the old header or another version is a rejected entry and recompiles (ADR-0119 D5). The charge's arithmetic is
+with the old header or another version is a rejected entry and recompiles (ADR-0119 D5). The new header comes with
+a new fingerprint format constant, so entries live in a new directory beside the old one, which ADR-0119 D6's sweep
+removes, and two host versions on one cache root never reject each other's entries. The charge's arithmetic is
 checked and saturates above the ceiling. A census that fails where the compile succeeded is refused like a charge over
 the ceiling. restactd#1354's compiled-unit count is a separate compile-cost limit and does not change.
 

@@ -594,7 +594,7 @@ impl Scheduler {
             Some(Msg::Run) => {
                 let run = guard.run();
                 // A picked waiter runs the compile to its end: its slot file waits to its deadline, not the wait rule.
-                let more = deadline.map_or(cpu, |d| d.saturating_duration_since(Instant::now()));
+                let more = deadline.map_or(cpu, |d| d.saturating_duration_since(Instant::now()).min(self.backstop()));
                 match self.with_file(Instant::now(), more).await {
                     Some(mut lease) => {
                         lease.deferred = true;

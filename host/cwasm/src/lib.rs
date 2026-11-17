@@ -19,8 +19,9 @@ use zeroize::{Zeroizing, ZeroizeOnDrop};
 const HEADER: &[u8; 8] = b"RACWCC2\n";
 /// The HMAC label (ADR-0119 D4).
 const LABEL: &[u8] = b"restact-compile-cache-v2";
-/// Bumped when the host's use of the compatibility hash changes.
-const FORMAT: &[u8] = b"restact-cwasm-fingerprint-1";
+/// Bumped when the entry format or the host's use of the compatibility hash changes. It feeds the fingerprint, so a
+/// new value gives entries a new directory and two host versions on one cache root never reject each other's.
+const FORMAT: &[u8] = b"restact-cwasm-fingerprint-2";
 const TAG_LEN: usize = 32;
 /// The census field's length prefix.
 const LEN_LEN: usize = 2;
