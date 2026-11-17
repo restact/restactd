@@ -96,7 +96,9 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_GOVERNED_CREATION")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ISOLATION")
-        .env_remove("RESTACT_JWT_SECRET");
+        .env_remove("RESTACT_JWT_SECRET")
+        // CI raises it above the request timeout, which adds a boot line the allowlist rejects.
+        .env_remove("RESTACT_COMPILE_CPU_SECONDS");
 }
 
 struct HostProc {
