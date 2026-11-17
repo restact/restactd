@@ -10,6 +10,7 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D3 step 2's list of entries a data directory may hold gains `identity.key`; a checkpoint carries `identity.key-id` but not the key, and a restore leaves the live key in place.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
 
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.

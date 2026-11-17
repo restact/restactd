@@ -315,3 +315,11 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+
+/// ADR-0173: pairwise caller identity: derivation vectors, the key and its id, the boot matrix, the settings.
+#[cfg(test)]
+pub(crate) mod identity_key_tests;
+
+/// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
+#[cfg(test)]
+pub(crate) mod set_subject_tests;

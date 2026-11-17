@@ -302,15 +302,15 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   code "[$p] bob has his own count: his creation -> 201" 201 -X PUT -H "$Bo" -H "$J" -d '{"k":"v"}' "$B/v1/objs/b1"
 
   # A verb creating past the cap: the guest sees the code at the call.
-  local MK='function invoke(i){ obj.setAt("objs/vmade-" + caller.subject(),"k","v"); return "ok"; }'
-  local TRY='function invoke(i){ try { obj.setAt("objs/vtried-" + caller.subject(),"k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
+  local MK='function invoke(i){ obj.setAt("objs/vmade-" + i,"k","v"); return "ok"; }'
+  local TRY='function invoke(i){ try { obj.setAt("objs/vtried-" + i,"k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
   code "[$p] alice deploys objmk:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$MK" "$B/v1/modules?verb=objmk:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
   code "[$p] alice deploys objtry:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$TRY" "$B/v1/modules?verb=objtry:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  refused "[$p] alice's verb creating at her cap, uncaught" -X POST -H "$A" --data-binary x "$B/v1/objmk:go"
-  body "[$p] a verb that catches sees the code quota" 'caught:quota' -X POST -H "$A" --data-binary x "$B/v1/objtry:go"
+  refused "[$p] alice's verb creating at her cap, uncaught" -X POST -H "$A" --data-binary alice "$B/v1/objmk:go"
+  body "[$p] a verb that catches sees the code quota" 'caught:quota' -X POST -H "$A" --data-binary alice "$B/v1/objtry:go"
   code "[$p] nothing the refused verbs wrote is stored" 404 -H "$A" "$B/v1/objs/vmade-alice"
   code "[$p] ... nor the catching verb's object" 404 -H "$A" "$B/v1/objs/vtried-alice"
-  code "[$p] control: bob runs the same verb below his cap -> 200" 200 -X POST -H "$Bo" --data-binary x "$B/v1/objmk:go"
+  code "[$p] control: bob runs the same verb below his cap -> 200" 200 -X POST -H "$Bo" --data-binary bob "$B/v1/objmk:go"
   code "[$p] control: bob's verb creation is stored" 200 -H "$Bo" "$B/v1/objs/vmade-bob"
 
   code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/v1/objs/a1"

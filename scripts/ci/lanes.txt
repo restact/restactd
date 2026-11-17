@@ -20,7 +20,7 @@ warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh
 warmup|settle|cargo build -p restactd
 
 # --- lane A: timing-sensitive, CPU-light --------------------------------------------------------
-A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=iso,objbind,httpoff ./scripts/conformance-test.sh
+A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=iso,objbind,httpoff,identreal ./scripts/conformance-test.sh
 A|schedule|./scripts/schedule-test.sh
 A|accessor|RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 A|body-deadline|./scripts/body-deadline-test.sh
@@ -32,6 +32,7 @@ A|path-cap|./scripts/path-cap-test.sh
 A|attested-codes|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/attested-codes-test.sh
 A|reset|./scripts/reset-test.sh
 A|checkpoint|./scripts/checkpoint-test.sh
+A|pairwise-identity|RESTACT_REQUIRE_JS=1 ./scripts/pairwise-identity-test.sh
 A|transport|./scripts/transport-test.sh
 A|lifecycle|./scripts/lifecycle-test.sh
 A|native|./scripts/native-test.sh

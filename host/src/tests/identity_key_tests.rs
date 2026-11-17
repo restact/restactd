@@ -1,0 +1,364 @@
+//! ADR-0173 D2, D3, D5: the pairwise derivation against the shared fixture, the boot resolution of the
+//! identity key as a function of (store, setting), and the two environment settings.
+//!
+
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+
+use crate::identity::{claims_from, disclose_real_from, key_id, pairwise, resolve_boot_key};
+use crate::store::*;
+
+const FIXTURE: &str = include_str!("../../tests/fixtures/pairwise-subject-vectors.json");
+
+fn fixture_key() -> [u8; 32] {
+    core::array::from_fn(|i| i as u8)
+}
+
+// ---- D2: the derivation and the key id -----------------------------------------------------------
+
+#[test]
+fn pairwise_matches_the_shared_vectors() {
+    let doc: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    let rows = doc["vectors"].as_array().unwrap();
+    assert_eq!(rows.len(), 9, "the fixture holds the nine ADR rows");
+    let k = fixture_key();
+    for (i, r) in rows.iter().enumerate() {
+        // The anonymous identity is the stored owner string `anonymous`, whatever the row's `owner` text.
+        let owner = if r["owner_is_anonymous"].as_bool().unwrap() { "anonymous" } else { r["owner"].as_str().unwrap() };
+        let got = pairwise(&k, owner, r["subject"].as_str().unwrap());
+        assert_eq!(got, r["pairwise"].as_str().unwrap(), "row {}", i + 1);
+        assert_eq!(got.len(), 43, "row {}: 32 octets in unpadded base64url", i + 1);
+    }
+}
+
+/// The four values the draft's "Pairwise Subject Test Values" appendix publishes, under its key (00..1f).
+#[test]
+fn pairwise_matches_the_drafts_published_values() {
+    let k = fixture_key();
+    for (owner, caller, want) in [
+        ("alice", "bob", "mN5gVFaiHAz05FHnLW0oCRxgV1d1tFrTibRU-qTTVSo"),
+        ("anonymous", "bob", "wDoOvxNbfo7EtGppVy8m3acZp33uwI7AowxkEgcEwAI"),
+        ("alic", "ebob", "pTiGXPodnrjVEPH8hzB_7DNWIMS58_L9CGCR4vl0bDY"),
+        ("\u{e9}", "bob", "stg_dLgmRKdFb9ALJOAynB8y5YKlpLChAfmCPXXvTV8"),
+    ] {
+        assert_eq!(pairwise(&k, owner, caller), want, "owner {owner:?}, caller {caller:?}");
+    }
+}
+
+#[test]
+fn pairwise_separates_owner_from_subject_and_keys_from_each_other() {
+    let k = fixture_key();
+    assert_ne!(pairwise(&k, "ali", "cebob@example.com"), pairwise(&k, "alice", "bob@example.com"), "the length prefix separates them");
+    assert_ne!(pairwise(&k, "alice", "bob"), pairwise(&k, "carol", "bob"), "two owners see one caller under two names");
+    assert_ne!(pairwise(&k, "alice", "bob"), pairwise(&[9u8; 32], "alice", "bob"), "another key, another name");
+    assert_eq!(pairwise(&k, "alice", "bob"), pairwise(&k, "alice", "bob"), "deterministic");
+}
+
+#[test]
+fn key_id_matches_the_fixture_and_never_equals_a_pairwise_message_output() {
+    let doc: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    let id = key_id(&fixture_key());
+    assert_eq!(URL_SAFE_NO_PAD.encode(id), doc["key_id"].as_str().unwrap());
+    assert_eq!(id.iter().map(|b| format!("{b:02x}")).collect::<String>(), doc["key_id_hex"].as_str().unwrap());
+    assert_ne!(key_id(&[1u8; 32]), key_id(&[2u8; 32]));
+}
+
+// ---- D5: the settings ----------------------------------------------------------------------------
+
+fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+}
+
+#[test]
+fn disclose_real_parses_one_true_zero_false_and_unset_is_off() {
+    for (v, want) in [("1", true), ("true", true), ("yes", true), ("on", true), ("0", false), ("false", false), ("no", false), ("off", false)] {
+        assert_eq!(disclose_real_from(&env(&[("RESTACT_IDENTITY_DISCLOSE_REAL", v)])).unwrap(), want, "{v}");
+    }
+    assert!(!disclose_real_from(&env(&[])).unwrap(), "unset is off");
+}
+
+#[test]
+fn disclose_real_refuses_junk() {
+    for v in ["2", "", "maybe"] {
+        let e = disclose_real_from(&env(&[("RESTACT_IDENTITY_DISCLOSE_REAL", v)])).expect_err(v);
+        assert!(e.contains("RESTACT_IDENTITY_DISCLOSE_REAL"), "{v}: the refusal names the variable: {e}");
+    }
+}
+
+#[test]
+fn claims_list_parses_names_and_empty_or_unset_is_none() {
+    assert_eq!(claims_from(&env(&[])).unwrap(), Vec::<String>::new());
+    assert_eq!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "")])).unwrap(), Vec::<String>::new());
+    assert_eq!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "tenant,tier")])).unwrap(), vec!["tenant".to_string(), "tier".to_string()]);
+}
+
+#[test]
+fn claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries() {
+    for bad in ["sub", "tenant,sub", "act", "grant", "tenant,,tier", ",", "tenant,"] {
+        let e = claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", bad)])).expect_err(bad);
+        assert!(e.contains("RESTACT_IDENTITY_CLAIMS"), "{bad}: the refusal names the variable: {e}");
+    }
+    // The configured OIDC subject claim is refused too, whatever it is called.
+    let e = claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "email")])).expect_err("oidc subject claim");
+    assert!(e.contains("RESTACT_IDENTITY_CLAIMS"), "{e}");
+    assert!(claims_from(&env(&[("RESTACT_IDENTITY_CLAIMS", "email"), ("RESTACT_OIDC_SUBJECT_CLAIM", "oid")])).is_ok(), "control: another claim passes");
+}
+
+// ---- D3: the boot matrix -------------------------------------------------------------------------
+
+const K: [u8; 32] = [0xA1; 32];
+const OTHER: [u8; 32] = [0xB2; 32];
+const FRESH: [u8; 32] = [0xC3; 32];
+
+struct Setup {
+    data: bool,
+    key: Option<[u8; 32]>,
+    id: Option<[u8; 32]>,
+}
+
+fn attrs() -> Attrs {
+    let mut a = Attrs::new();
+    a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+    a
+}
+
+fn mem(s: &Setup) -> MemStore {
+    let store = MemStore::new();
+    if s.data {
+        store.put_attrs("things/1", &attrs()).unwrap();
+    }
+    if let Some(k) = s.key {
+        store.put_identity_key(&k, false).unwrap();
+    }
+    if let Some(id) = s.id {
+        store.put_identity_key_id(&id).unwrap();
+    }
+    store
+}
+
+fn no_key_bytes(text: &str) {
+    for k in [K, OTHER, FRESH] {
+        let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+        for enc in [hex, STANDARD.encode(k), URL_SAFE_NO_PAD.encode(k)] {
+            assert!(!text.contains(&enc), "a refusal must not carry key bytes: {text}");
+        }
+    }
+}
+
+#[test]
+fn boot_with_no_data_creates_the_key_and_its_id_whatever_the_rest_and_whatever_the_setting() {
+    let cases = [
+        ("nothing", None, None),
+        ("an id but no key", None, Some(key_id(&K))),
+        ("a key and no id", Some(K), None),
+        ("a key and its id", Some(K), Some(key_id(&K))),
+        ("a key and another key's id", Some(K), Some(key_id(&OTHER))),
+    ];
+    for disclose in [false, true] {
+        for (what, key, id) in cases {
+            let store = mem(&Setup { data: false, key, id });
+            let got = resolve_boot_key(&store, disclose, &FRESH).unwrap_or_else(|e| panic!("{what} (disclose={disclose}): {e}"));
+            let want = key.unwrap_or(FRESH);
+            assert_eq!(*got.key.as_ref().unwrap_or_else(|| panic!("{what}: a key is held")).as_ref(), want, "{what}: the stored key wins");
+            assert_eq!(got.created, key.is_none(), "{what}: created only when the fresh key was adopted");
+            assert_eq!(*store.load_identity_key().unwrap().unwrap(), want, "{what}: the key is stored");
+            assert_eq!(store.identity_key_id().unwrap(), Some(key_id(&want)), "{what}: the id records the key in use");
+        }
+    }
+}
+
+#[test]
+fn boot_with_data_and_the_matching_key_runs_and_changes_nothing() {
+    for disclose in [false, true] {
+        let store = mem(&Setup { data: true, key: Some(K), id: Some(key_id(&K)) });
+        let got = resolve_boot_key(&store, disclose, &FRESH).unwrap();
+        assert_eq!(*got.key.unwrap(), K);
+        assert!(!got.created);
+        assert_eq!(*store.load_identity_key().unwrap().unwrap(), K);
+        assert_eq!(store.identity_key_id().unwrap(), Some(key_id(&K)));
+    }
+}
+
+#[test]
+fn boot_with_data_a_key_and_no_id_writes_the_id_and_runs() {
+    for disclose in [false, true] {
+        let store = mem(&Setup { data: true, key: Some(K), id: None });
+        let got = resolve_boot_key(&store, disclose, &FRESH).unwrap();
+        assert_eq!(*got.key.unwrap(), K);
+        assert_eq!(store.identity_key_id().unwrap(), Some(key_id(&K)), "a store from before key ids learns its id");
+    }
+}
+
+#[test]
+fn boot_with_data_and_a_different_key_refuses_even_when_disclosing_and_names_the_remedy() {
+    for disclose in [false, true] {
+        let store = mem(&Setup { data: true, key: Some(K), id: Some(key_id(&OTHER)) });
+        let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose}: must refuse"));
+        assert!(e.contains("identity key"), "{e}");
+        assert!(e.contains("different identity key"), "names its case: {e}");
+        assert!(e.contains("identity-key create --replace"), "names the remedy: {e}");
+        no_key_bytes(&e);
+        assert_eq!(*store.load_identity_key().unwrap().unwrap(), K, "a refusal changes nothing");
+        assert_eq!(store.identity_key_id().unwrap(), Some(key_id(&OTHER)));
+    }
+}
+
+#[test]
+fn boot_with_data_and_a_lost_key_refuses_but_a_disclosing_host_runs_keyless() {
+    let store = mem(&Setup { data: true, key: None, id: Some(key_id(&K)) });
+    let e = resolve_boot_key(&store, false, &FRESH).err().expect("must refuse");
+    assert!(e.contains("missing"), "names its case: {e}");
+    assert!(e.contains("backup"), "says to put the key back: {e}");
+    assert!(e.contains("identity-key create --replace"), "names the other remedy: {e}");
+    no_key_bytes(&e);
+    assert!(store.load_identity_key().unwrap().is_none(), "a refusal creates no key");
+
+    let store = mem(&Setup { data: true, key: None, id: Some(key_id(&K)) });
+    let got = resolve_boot_key(&store, true, &FRESH).unwrap();
+    assert!(got.key.is_none(), "disclosing: run keyless");
+    assert!(store.load_identity_key().unwrap().is_none(), "keyless creates no key");
+    assert_eq!(store.identity_key_id().unwrap(), Some(key_id(&K)), "and leaves the recorded id alone");
+}
+
+#[test]
+fn boot_with_data_and_never_a_key_refuses_but_a_disclosing_host_runs_keyless() {
+    let store = mem(&Setup { data: true, key: None, id: None });
+    let e = resolve_boot_key(&store, false, &FRESH).err().expect("must refuse");
+    assert!(e.contains("never had an identity key"), "names its case: {e}");
+    assert!(e.contains("identity-key create"), "names the command: {e}");
+    assert!(e.contains("RESTACT_IDENTITY_DISCLOSE_REAL=1"), "names the opt-out: {e}");
+    no_key_bytes(&e);
+    assert!(store.load_identity_key().unwrap().is_none());
+    assert!(store.identity_key_id().unwrap().is_none());
+
+    let store = mem(&Setup { data: true, key: None, id: None });
+    let got = resolve_boot_key(&store, true, &FRESH).unwrap();
+    assert!(got.key.is_none(), "disclosing: run keyless");
+    assert!(store.load_identity_key().unwrap().is_none(), "keyless creates no key");
+    assert!(store.identity_key_id().unwrap().is_none());
+}
+
+#[test]
+fn boot_with_data_and_the_key_present_while_disclosing_loads_it() {
+    let store = mem(&Setup { data: true, key: Some(K), id: Some(key_id(&K)) });
+    let got = resolve_boot_key(&store, true, &FRESH).unwrap();
+    assert_eq!(*got.key.expect("loaded, not dropped"), K);
+}
+
+#[test]
+fn a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data() {
+    use std::os::unix::fs::PermissionsExt;
+    for disclose in [false, true] {
+        for data in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            if data {
+                store.put_attrs("things/1", &attrs()).unwrap();
+            }
+            let p = dir.path().join("identity.key");
+            std::fs::write(&p, [0x5Au8; 32]).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose} data={data}: must refuse"));
+            assert!(e.contains("identity key"), "{e}");
+            assert_eq!(std::fs::read(&p).unwrap(), vec![0x5Au8; 32], "the bad file is left as found");
+        }
+    }
+}
+
+// ---- D3: holds_data is read before the key --------------------------------------------------------
+
+/// A store that, after its first read of data, key or key id, lets another node finish its own boot:
+/// it writes the key, then a row. Every other call delegates.
+struct RacedStore {
+    inner: Arc<MemStore>,
+    armed: AtomicBool,
+    fired: AtomicBool,
+}
+
+impl RacedStore {
+    fn new() -> Self {
+        Self { inner: Arc::new(MemStore::new()), armed: AtomicBool::new(true), fired: AtomicBool::new(false) }
+    }
+    fn tick(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.inner.put_identity_key(&K, false).unwrap();
+            self.inner.put_attrs("things/1", &attrs()).unwrap();
+            self.fired.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Store for RacedStore {
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        let r = self.inner.deployments();
+        self.tick();
+        r
+    }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        let r = self.inner.query(q);
+        self.tick();
+        r
+    }
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        let r = self.inner.load_identity_key();
+        self.tick();
+        r
+    }
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        let r = self.inner.identity_key_id();
+        self.tick();
+        r
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> { self.inner.put_blob(sha256, bytes) }
+    fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> { self.inner.put_data_blob(sha256, bytes, pin) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
+    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(sha256) }
+    fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(rec) }
+    fn delete_deployment(&self, route: &str) -> io::Result<()> { self.inner.delete_deployment(route) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> { self.inner.get_attrs(object_path) }
+    fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> { self.inner.put_attrs(object_path, attrs) }
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()> { self.inner.delete_attrs(object_path) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
+    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
+    fn owner_stored_bytes(&self, owner: &str) -> io::Result<u64> { self.inner.owner_stored_bytes(owner) }
+    fn owner_object_count(&self, owner: &str) -> io::Result<u64> { self.inner.owner_object_count(owner) }
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> { self.inner.put_attrs_owner_move(object_path, attrs) }
+    fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
+    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(rec) }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> { self.inner.put_grant(rec) }
+    fn create_grant_record( &self, rec: &GrantRecord, now: u64, prune_limit: usize, cap: usize, ) -> io::Result<Option<usize>> { self.inner.create_grant_record(rec, now, prune_limit, cap) }
+    fn patch_grant_fields( &self, id: &str, subject: &str, now: u64, patch: &GrantPatch, ) -> io::Result<Option<GrantRecord>> { self.inner.patch_grant_fields(id, subject, now, patch) }
+    fn record_exchange( &self, id: &str, now: u64, rotation: Option<&SecretRotation>, ) -> io::Result<Option<GrantRecord>> { self.inner.record_exchange(id, now, rotation) }
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(code_hash) }
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, secret_hash) }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
+    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
+    fn checkpoint(&self, dest: &Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+}
+
+#[test]
+fn holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spuriously() {
+    let store = RacedStore::new();
+    let got = resolve_boot_key(&store, false, &FRESH).unwrap_or_else(|e| panic!("a store that gained its key and data mid-boot must not refuse: {e}"));
+    assert!(store.fired.load(Ordering::SeqCst), "the race fired, so this is not a vacuous pass");
+    assert_eq!(*got.key.expect("a key is held"), K, "the racer's key wins");
+}
+

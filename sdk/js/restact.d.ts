@@ -130,6 +130,10 @@ interface RestactObj {
   setAt(path: string, name: string, value: string): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
   setAtIf(path: string, name: string, value: string, expected: string | null | undefined): void;
+  /** Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it. */
+  setSubject(name: string): void;
+  /** Write the caller's real subject (not the value `subject()` returns) to a property of another object, without returning it. */
+  setSubjectAt(path: string, name: string): void;
   /** Read one page of objects under a path prefix, with the properties the caller can read. */
   query(...args: [] | [options: RestactQueryOptions]): RestactQueryPage;
   /** List the property, child and verb names of the bound object. */
@@ -207,6 +211,8 @@ interface RestactCaller {
   invoker(): string | undefined;
   /** The id of the delegated actor, or undefined when no delegation applies. */
   actor(): string | undefined;
+  /** Whether `subject()` and the invoker and actor ids are the caller's real ones or pairwise ones (one id per verb owner, shared by all of that owner's verbs). */
+  subjectKind(): "real" | "pairwise";
 }
 
 /** The identity of the caller the verb runs as. It needs no grant. */

@@ -93,6 +93,8 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_TRUSTED_GROUPS_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated groups → `Principal.groups` (for the `group:` policy matcher). Needs `RESTACT_TRUSTED_IDENTITY_HEADER`; set without it, boot is refused. |
 | `RESTACT_RESERVED_SUBJECT_PREFIXES` | *(unset)* | Comma-separated subject prefixes (entries trimmed, empty ones ignored), for example `agent:`. A subject from OIDC or the trusted identity header that starts with one is refused `401`; an HS256 bearer or sub-token may use it, which is how your own services authenticate inside the namespace. Combined with prefixes an embedder reserves through `HostBuilder::reserve_subject_prefix`; neither source can remove the other's, and `RESTACT_EXTERNAL_SUBJECT_ALLOW` cannot lower them. End each prefix with its separator (`agent:`, not `agent`). An entry holding whitespace or a control character refuses boot (`fatal:`). |
 | `RESTACT_EXTERNAL_SUBJECT_ALLOW` | *(unset)* | Comma-separated tokens from `colon` and `whitespace` that relax the default character rules for subjects from OIDC and the trusted identity header. By default such a subject is refused `401` when it contains `:` (or the fullwidth colon U+FF1A), whitespace, or a Unicode format character. `colon` lifts the `:` rule (set it when your IdP issues colon subjects: GitHub Actions, GitLab CI or Kubernetes workload tokens, SPIFFE, Tailscale tsidp, Keycloak federation without import); `whitespace` lifts the whitespace rule. Control characters and format characters are always refused, and reserved prefixes still apply. An unknown token refuses boot. The boot log states the rules in force and each refusal logs its mechanism and rule class (never the subject). |
+| `RESTACT_IDENTITY_DISCLOSE_REAL` | *(off)* | Set `1`/`true` to let verbs see the real caller identity. Off, the ambient `identity` capability returns a **pairwise** subject (a keyed hash of the verb's owner and the caller: stable for that owner, different for every other), `claim()` returns none except for the names in `RESTACT_IDENTITY_CLAIMS`, and `subject-kind()` says `pairwise`. On, verbs see the real subject and every claim, `subject-kind()` says `real`, discovery advertises `identity-real`, and boot logs a `warning:` naming the setting. Roles, scopes and groups are returned either way, and the host's own authorization always uses the real subject. A value that is not a boolean refuses boot. Decide it before verbs store data: switching later changes every identifier they hold. A store that already holds data but has no identity key refuses to boot unless this is on or you run `restactd identity-key create` ([Identity key](#identity-key)). Server-wide: there is no per-verb or per-owner override. See [ADR-0173](../spec/decisions/0173-pairwise-caller-identity.md). |
+| `RESTACT_IDENTITY_CLAIMS` | *(unset)* | Comma-separated claim names a verb's `claim(name)` may still read while pairwise identity is on (no effect when `RESTACT_IDENTITY_DISCLOSE_REAL` is on). Choose claims that do not identify one person across owners. Refuses boot when it names `sub`, `act`, `grant` or the `RESTACT_OIDC_SUBJECT_CLAIM` claim, or holds an empty or padded entry. |
 | `RESTACT_OIDC_ISSUER` | *(unset)* | Expected `iss` claim. One of the three variables that enable OIDC/JWKS verification (`RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_AUDIENCE`); all three are required. Setting any `RESTACT_OIDC_*` variable, even to an empty value, without all three of issuer, JWKS URL and audience non-blank refuses boot and names the missing variables, so a host never starts with OIDC silently off. Confirm the boot line `auth: OIDC/JWKS verification enabled …`. |
 | `RESTACT_OIDC_JWKS_URL` | *(unset)* | URL of the issuer's JWKS (signing keys). It must be `https://`: a remote plaintext URL refuses boot, because the JWKS is the trust root and a plaintext fetch can be tampered with. Plain `http://` is accepted only to a loopback host (`localhost`, any `127.0.0.0/8` address, or `::1`) for dev and test, and a URL that does not parse refuses boot. Redirects are not followed, so this must be the final URL. The key set is fetched with a size cap and cached (TTL plus a throttled refetch on an unknown `kid`). A failed fetch rejects a token whose `kid` is not held; a held key keeps verifying past its TTL until a fetch succeeds. |
 | `RESTACT_OIDC_AUDIENCE` | *(unset)* | Expected `aud` claim. **Audience validation is mandatory** — there is no way to disable it. |
@@ -633,6 +635,18 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
 > script-capable non-HTML type (`image/svg+xml`, `application/xhtml+xml`, any XML type) is also served
 > as an attachment; still, don't serve such output same-origin with privileged cookies.
 
+### Identity key
+
+Pairwise caller identity ([ADR-0173](../spec/decisions/0173-pairwise-caller-identity.md)) derives each identifier from one 32-byte secret per store, shared by every node and worker over it. The host never prints it, and no HTTP path, log line or discovery field reaches it.
+
+| Store | Key | Key id (not secret) |
+|---|---|---|
+| Filesystem | `<RESTACT_DATA_DIR>/identity.key`, mode `0600`, owned by the server's user, exactly 32 bytes | `identity.key-id` beside it |
+| PostgreSQL | the `host_keys` row `identity` | the `host_keys` row `identity-id` |
+| In memory | held in the process | held in the process |
+
+The key id records which key the stored data was written under. A checkpoint carries the key id but **not the key**, so back the key up on its own, as you do `page-token.key` and the JWT secret; a PostgreSQL dump holds both rows. A boot over an empty store creates the key itself; `restactd identity-key create` makes one offline for a store that predates the feature ([The identity key](operate/storage.md#the-identity-key), [boot refusals](operate/troubleshooting.md#refuses-to-start-over-the-identity-key)). **Losing the key changes every pairwise identifier**: data a verb keyed by its caller's identifier stops matching its owner. `POST /admin/reset` keeps the key.
+
 ### Log hygiene
 
 Escaping applies to every value a caller, a guest or a deployer can choose and the host writes into a
@@ -761,6 +775,7 @@ the stored representation and never runs a verb or an accessor.
 
 Before exposing a host beyond localhost:
 
+- [ ] **Caller identity setting decided before verbs store data.** Leave `RESTACT_IDENTITY_DISCLOSE_REAL` off (verbs see pairwise identifiers) or turn it on deliberately; changing it later changes every identifier verbs have stored. The [identity key](#identity-key) is backed up apart from checkpoints, and `RESTACT_IDENTITY_CLAIMS` lists only claims that do not identify a person across owners.
 - [ ] `RESTACT_JWT_SECRET` set (auth on, so the host is no longer anonymous-only).
 - [ ] If using `RESTACT_TRUSTED_IDENTITY_HEADER`: restact is reachable *only* through the trusted
       proxy, and that proxy **removes the client's copy of every trusted header (identity, roles,

@@ -191,7 +191,7 @@ def invoke(input):
         "roles": caller.roles(),
         "scopes": caller.scopes(),
         "groups": caller.groups(),
-        "dept": caller.claim("dept"),
+        "kind": caller.subject_kind(),
         "actor": caller.actor(),
         "invoker": caller.invoker(),
     }
@@ -199,7 +199,7 @@ def invoke(input):
 
 `caller.actor()` is the delegated client's id when the request runs under a delegated token, else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs; it is `None` unless the verb was deployed with `?invoker=1`.
 
-On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"dept":null,"actor":null,"invoker":null}`. With a bearer token, the subject and claims come from the token. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"kind":"pairwise","actor":null,"invoker":null}`. With a bearer token, the subject is an opaque pairwise identifier by default (`caller.subject_kind()` is `"pairwise"`, or `"real"` on a host that discloses) and `caller.claim()` returns `None` except for operator-listed names. To record the real subject, call `obj.set_subject(name)` or `obj.set_subject_at(path, name)` ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)). An older runner lacks `subject_kind`, `set_subject` and `set_subject_at`; rebuild it with `scripts/build-py-runner.sh`. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
 
 ## Call another verb
 

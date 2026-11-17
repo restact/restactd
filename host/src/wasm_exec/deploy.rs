@@ -832,6 +832,7 @@ impl WasmtimeExecutor {
             kind: VerbKind::Function,
             principal: Principal::anonymous(),
             invoker: Principal::anonymous(),
+            owner: "anonymous".to_string(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
             http: None,

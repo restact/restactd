@@ -111,7 +111,8 @@ whoami_subject() {
 
 say "M11 — restact mcp: host and bearer from the selected context"
 
-start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
+# Which token was sent is proved by the name the verb reads, so verbs see real identities (ADR-0173 D1).
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
 # exec=public: the verb must run for any caller (anonymous included) so the subject it reports is the
 # only thing that differs between the rows.
 out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $ROOT_JWT" \

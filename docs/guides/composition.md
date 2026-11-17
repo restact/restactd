@@ -179,12 +179,12 @@ curl -g                                    localhost:8080/v1/api:outer
 ```
 
 ```json
-{"outer":"alice","inner":{"subject":"alice","saw":"launch codes"}}
-{"outer":"bob","inner":{"subject":"bob","saw":null}}
+{"outer":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","inner":{"subject":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","saw":"launch codes"}}
+{"outer":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","inner":{"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","saw":null}}
 {"inner":{"saw":null}}
 ```
 
-The innermost verb reports the same subject as the outermost, and it reads the vault only for the person who could read it. The permission check happens at each hop, so composing verbs never widens what a caller can do.
+Subjects are pairwise by default (the values above are illustrative: opaque, and different on every server), computed per frame from the frame's verb owner and runs-as principal: here all three verbs belong to Alice, so every frame reports the same value for the same caller. A child owned by someone else sees a different value for that caller, and a `runs_as=owner` frame sees the owner's ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md) D4). The innermost verb reports the same subject as the outermost, and it reads the vault only for the person who could read it. The permission check happens at each hop, so composing verbs never widens what a caller can do.
 
 ## What happens when a callee fails
 

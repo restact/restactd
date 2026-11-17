@@ -819,17 +819,19 @@ pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
 /// created. The caller has already checked a filesystem root.
 pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     let key = page_token::ephemeral_key()?;
+    // The audit invokes no verb, so it needs no identity key.
+    let identity = crate::identity::IdentityConfig { key: None, disclose_real: false, claims: Vec::new() };
     let quotas = Arc::new(Quotas::for_worker(None));
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default())
 }
 
 /// The auth switches the audit computes from its own environment, through the server's own

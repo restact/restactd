@@ -116,6 +116,14 @@ class Obj:
         """Write a property of another object. Raises if the caller may not write it."""
         ...
 
+    def set_subject(self, name: str, /) -> None:
+        """Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it."""
+        ...
+
+    def set_subject_at(self, path: str, name: str, /) -> None:
+        """Write the caller's real subject (not the value `subject()` returns) to a property of another object, without returning it."""
+        ...
+
     def set_at_if(self, path: str, name: str, value: str, expected: Optional[str] = None) -> None:
         """Write a property of an object only if it holds `expected` (None means it must be absent).
 
@@ -173,6 +181,10 @@ class Caller:
 
     def actor(self, /) -> Optional[str]:
         """The subject acting on behalf of the caller under delegation, or None."""
+        ...
+
+    def subject_kind(self, /) -> str:
+        """`"real"` or `"pairwise"`: the form of the subject, invoker and actor this verb reads."""
         ...
 
     def invoker(self, /) -> Optional[str]:

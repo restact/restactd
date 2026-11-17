@@ -112,11 +112,12 @@ pub mod rest_act {
         ///
         /// AMBIENT, unlike the gated `compose`/`object`: identity reveals no new
         /// authority (the verb already executes AS this caller) and the sandbox has no
-        /// egress, so the value cannot leave except back to the same caller. The host
-        /// therefore links it with NO deploy-time grant, NO attenuation, and NO
-        /// per-property ACL — the same posture as `host.log`. A verb still IMPORTS the
-        /// interface to call it (unavoidable for a component), so it remains visible in
-        /// the verb's capability manifest.
+        /// egress. The subjects it returns are, by default, pairwise (stable per verb
+        /// owner, never the caller's real identifier), so they carry no usable identity
+        /// even if a verb stores them. The host therefore links it with NO deploy-time
+        /// grant, NO attenuation, and NO per-property ACL — the same posture as
+        /// `host.log`. A verb still IMPORTS the interface to call it (unavoidable for a
+        /// component), so it remains visible in the verb's capability manifest.
         /// Read-only view of the authenticated caller. Anonymous callers have no
         /// subject and empty roles/scopes/claims.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
@@ -125,9 +126,48 @@ pub mod rest_act {
             #[doc(hidden)]
             static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
             use super::super::super::_rt;
+            /// The form of every subject this interface returns on this host: `real`
+            /// (the authenticated identifier) or `pairwise` (an opaque identifier per
+            /// verb owner and caller). Anonymous callers have no subject and the form
+            /// does not change. Added additively after `actor`; advertised as the
+            /// `identity-subject-kind` feature.
+            #[repr(u8)]
+            #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+            pub enum SubjectForm {
+                Real,
+                Pairwise,
+            }
+            impl ::core::fmt::Debug for SubjectForm {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    match self {
+                        SubjectForm::Real => f.debug_tuple("SubjectForm::Real").finish(),
+                        SubjectForm::Pairwise => {
+                            f.debug_tuple("SubjectForm::Pairwise").finish()
+                        }
+                    }
+                }
+            }
+            impl SubjectForm {
+                #[doc(hidden)]
+                pub unsafe fn _lift(val: u8) -> SubjectForm {
+                    if !cfg!(debug_assertions) {
+                        return ::core::mem::transmute(val);
+                    }
+                    match val {
+                        0 => SubjectForm::Real,
+                        1 => SubjectForm::Pairwise,
+                        _ => panic!("invalid enum discriminant"),
+                    }
+                }
+            }
             #[allow(unused_unsafe, clippy::all)]
-            /// The authenticated subject (e.g. a user id or email), or none when the
-            /// caller is anonymous.
+            /// The caller's subject, or none when the caller is anonymous. In the
+            /// `pairwise` form (see `subject-kind`) an opaque identifier, stable for one
+            /// verb owner and one caller and different across owners; in the `real` form
+            /// the authenticated identifier (e.g. a user id or email).
             pub fn subject() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -376,7 +416,8 @@ pub mod rest_act {
             #[allow(unused_unsafe, clippy::all)]
             /// Look up a single scalar token claim by name (string/number/bool,
             /// stringified to match the `claim:<k>=<v>` matcher), or none if absent.
-            /// Array/object claims are not exposed here.
+            /// Array/object claims are not exposed here. In the `pairwise` form only
+            /// operator-allow-listed claims are returned, and never `sub`.
             pub fn claim(name: &str) -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -437,7 +478,8 @@ pub mod rest_act {
             /// authority-switched frame's execute policy was checked (`runs-as-owner`,
             /// or the synthesized registrant for a server-initiated tree), threaded
             /// unchanged through every descendant frame including a nested switch. In a
-            /// tree with no authority switch, equals `subject()`.
+            /// tree with no authority switch, equals `subject()`. Returned in the same
+            /// form as `subject()`.
             ///
             /// UNLIKE every other method on this interface, this one is NOT ambient: it
             /// is deny-by-default and returns none unless the READING verb was deployed
@@ -507,7 +549,8 @@ pub mod rest_act {
             /// delegation, whoever triggered it. None under the actor's own bearer
             /// elsewhere. Discloses the actor id only (a principal actor's subject, or
             /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
-            /// grant. Advertised as the `identity-actor` feature.
+            /// grant. Returned in the same form as `subject()`. Advertised as the
+            /// `identity-actor` feature.
             pub fn actor() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -557,6 +600,23 @@ pub mod rest_act {
                         _ => _rt::invalid_enum_discriminant(),
                     };
                     result6
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            pub fn subject_kind() -> SubjectForm {
+                unsafe {
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/identity@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "subject-kind"]
+                        fn wit_import0() -> i32;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import0() -> i32 {
+                        unreachable!()
+                    }
+                    let ret = unsafe { wit_import0() };
+                    SubjectForm::_lift(ret as u8)
                 }
             }
         }
@@ -749,22 +809,24 @@ pub(crate) use __export_plugin_identity_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 676] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x9e\x04\x01A\x02\x01\
-A\x0e\x01B\x0e\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0ci\
-s-anonymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\
-\x04\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07\
-invoker\x01\x01\x04\0\x05actor\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\
-\0\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-lev\
-el\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
-p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\x01\x02\x03\
-\0\x01\x07payload\x03\0\x07payload\x03\0\x02\x02\x03\0\x01\x10invocation-error\x03\
-\0\x10invocation-error\x03\0\x04\x02\x03\0\x01\x09log-level\x01B\x04\x02\x03\x02\
-\x01\x06\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\
-\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x07\x01j\x01\x03\x01\x05\
-\x01@\x01\x05input\x03\0\x08\x04\0\x06invoke\x01\x09\x04\0%rest-act:plugin/plugi\
-n-identity@0.1.0\x04\0\x0b\x15\x01\0\x0fplugin-identity\x03\0\0\0G\x09producers\x01\
-\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 733] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd7\x04\x01A\x02\x01\
+A\x0e\x01B\x12\x01m\x02\x04real\x08pairwise\x04\0\x0csubject-form\x03\0\0\x01ks\x01\
+@\0\0\x02\x04\0\x07subject\x01\x03\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x04\x01\
+ps\x01@\0\0\x05\x04\0\x05roles\x01\x06\x04\0\x06scopes\x01\x06\x04\0\x06groups\x01\
+\x06\x01@\x01\x04names\0\x02\x04\0\x05claim\x01\x07\x04\0\x07invoker\x01\x03\x04\
+\0\x05actor\x01\x03\x01@\0\0\x01\x04\0\x0csubject-kind\x01\x08\x03\0\x1erest-act\
+:plugin/identity@0.1.0\x05\0\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\
+\x05error\x04\0\x09log-level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invo\
+cation-error\x03\0\x02\x01p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin\
+/types@0.1.0\x05\x01\x02\x03\0\x01\x07payload\x03\0\x07payload\x03\0\x02\x02\x03\
+\0\x01\x10invocation-error\x03\0\x10invocation-error\x03\0\x04\x02\x03\0\x01\x09\
+log-level\x01B\x04\x02\x03\x02\x01\x06\x04\0\x09log-level\x03\0\0\x01@\x02\x05le\
+vel\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1\
+.0\x05\x07\x01j\x01\x03\x01\x05\x01@\x01\x05input\x03\0\x08\x04\0\x06invoke\x01\x09\
+\x04\0%rest-act:plugin/plugin-identity@0.1.0\x04\0\x0b\x15\x01\0\x0fplugin-ident\
+ity\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10\
+wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

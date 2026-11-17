@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the pairwise form unless the operator discloses, and native verbs see the same frames in real form, not "what guest verbs see".
+
 Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`.
 This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, which
 holds the `delegation-bound` error and the delegation actor; §Client actors; §The provenance facet; §Security

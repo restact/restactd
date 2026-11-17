@@ -733,6 +733,8 @@ fn corrupt_fixture(f: &Fixtures) -> (tempfile::TempDir, PathBuf, tempfile::TempD
     assert_eq!(cp.code, 0, "fixture snapshot: {}", cp.dump());
     let d = private_tempdir::private_tempdir();
     seed(f, d.path(), "A", false, INPROC);
+    // A snapshot carries its key id, not the key: the restoring directory holds the deployment's key (ADR-0173 D3).
+    std::fs::copy(src.join("identity.key"), d.path().join("identity.key")).unwrap();
     (work, s, d)
 }
 
@@ -1692,6 +1694,13 @@ fn i3_restore_creates_a_missing_data_directory() {
     let o = restore(&dp, &s);
     assert_eq!(o.code, 0, "{}", o.dump());
     assert!(dp.join("format.json").is_file(), "the store is in place: {:?}", names(&dp));
+    // Without the key the data refuses, naming the case (ADR-0173 D3).
+    match spawn(&dp, INPROC, None) {
+        Outcome::Booted(_) => panic!("a host booted over restored data with no identity key"),
+        Outcome::Exited { stderr, .. } => assert!(stderr.contains("identity key that is missing"), "{stderr}"),
+    }
+    // The key is not in the snapshot; the operator puts the deployment's key on the new volume (ADR-0173 D3).
+    std::fs::copy(base_store().join("identity.key"), dp.join("identity.key")).unwrap();
     let h = boot(&dp, INPROC);
     let (c, b) = h.get("/v1/things/a");
     assert!(c == 200 && b.contains("base"), "the restored data is served: {c} {b}");

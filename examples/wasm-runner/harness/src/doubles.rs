@@ -37,6 +37,7 @@ pub struct Doubles {
     pub self_path: Option<String>,
     pub invoker: Option<String>,
     pub actor: Option<String>,
+    pub subject_kind: identity::SubjectForm,
     pub scopes: Vec<String>,
     pub groups: Vec<String>,
     pub claims: BTreeMap<String, String>,
@@ -64,6 +65,7 @@ impl Default for Doubles {
             self_path: Some("/probe/self".into()),
             invoker: Some("invoker-sub".into()),
             actor: Some("actor-sub".into()),
+            subject_kind: identity::SubjectForm::Real,
             scopes: vec!["scope:a".into(), "scope:b".into()],
             groups: vec!["group:a".into(), "group:b".into()],
             claims: BTreeMap::from([("tenant".to_string(), "acme".to_string()), ("tier".to_string(), "gold".to_string())]),
@@ -175,6 +177,10 @@ impl identity::Host for Doubles {
         self.note("identity.actor()".into());
         self.actor.clone()
     }
+    fn subject_kind(&mut self) -> identity::SubjectForm {
+        self.note("identity.subject-kind()".into());
+        self.subject_kind
+    }
 }
 
 impl llm::Host for Doubles {
@@ -252,6 +258,18 @@ impl object::Host for Doubles {
         self.note(format!("object.remove-at({path:?}, {name:?})"));
         self.denied()?;
         self.objects.remove(&format!("{path}#{name}"));
+        Ok(())
+    }
+    fn set_subject(&mut self, name: String) -> Result<(), types::InvocationError> {
+        self.note(format!("object.set-subject({name:?})"));
+        self.denied()?;
+        self.objects.insert(name, object::PropertyValue::Text(self.subject.clone().unwrap_or_default()));
+        Ok(())
+    }
+    fn set_subject_at(&mut self, path: String, name: String) -> Result<(), types::InvocationError> {
+        self.note(format!("object.set-subject-at({path:?}, {name:?})"));
+        self.denied()?;
+        self.objects.insert(format!("{path}#{name}"), object::PropertyValue::Text(self.subject.clone().unwrap_or_default()));
         Ok(())
     }
     fn shape(&mut self) -> object::ObjectShape {

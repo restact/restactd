@@ -40,7 +40,7 @@ fn install_order() -> Vec<&'static str> {
 type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>;
 
 /// Entries a data directory without a store may hold (D3 step 2).
-const ALLOWED_BESIDES: [&str; 4] = ["lost+found", "locks", "snapshots", PAGE_TOKEN_KEY_FILE];
+const ALLOWED_BESIDES: [&str; 5] = ["lost+found", "locks", "snapshots", PAGE_TOKEN_KEY_FILE, crate::store::IDENTITY_KEY_FILE];
 
 /// The most marker text the command reads.
 const MARKER_CAP: u64 = 64 * 1024;

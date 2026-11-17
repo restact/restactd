@@ -361,3 +361,36 @@ fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {
         }
     }
 }
+
+// ---- ADR-0173 D3: the identity key and its id ----------------------------------------------------
+
+/// A data directory holding only `identity.key` (a key placed before a restore) is still empty enough.
+#[test]
+fn a_data_dir_holding_only_the_identity_key_is_accepted() {
+    let t = tempfile::tempdir().unwrap();
+    // Control: an unknown entry is refused, so the acceptance below is of the key and not of any file.
+    fs::write(t.path().join("stray.txt"), "x").unwrap();
+    assert!(check_data_dir_contents(t.path()).is_err(), "control: an unknown entry is refused");
+    fs::remove_file(t.path().join("stray.txt")).unwrap();
+
+    fs::write(t.path().join("identity.key"), [7u8; 32]).unwrap();
+    if let Err(f) = check_data_dir_contents(t.path()) {
+        panic!("a directory holding only identity.key must be accepted: {}", f.msg);
+    }
+}
+
+/// The snapshot's key id replaces the live one; the live key is neither moved aside nor replaced.
+#[test]
+fn the_snapshots_key_id_is_installed_and_the_live_key_is_kept() {
+    let w = world();
+    fs::write(w.data.join("identity.key"), "live:identity-key").unwrap();
+    fs::write(w.data.join("identity.key-id"), "orig:key-id").unwrap();
+    fs::write(w.staging.join("identity.key-id"), "snap:key-id").unwrap();
+
+    let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
+    swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
+
+    assert_eq!(fs::read_to_string(w.data.join("identity.key-id")).unwrap(), "snap:key-id", "the snapshot's key id is installed");
+    assert_eq!(fs::read_to_string(w.data.join("identity.key")).unwrap(), "live:identity-key", "the live key stays in place");
+    assert!(!w.previous.join("identity.key").exists(), "and is not moved aside with the artifacts");
+}

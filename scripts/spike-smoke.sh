@@ -1136,6 +1136,11 @@ check_json "who:me world is plugin-identity (scoped)" \
   "any(v['route']=='who:me' and v['verb']['capabilities']['world']=='plugin-identity' for v in d['verbs'])" \
   "$B/.well-known/restact"
 check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-known/restact"
+# ADR-0173: identities are pairwise by default, so the kind token is advertised with caller-identity, the real
+# identity is not, and set-subject (for prop: matchers) is offered.
+check_body "discovery advertises identity-subject-kind" '"identity-subject-kind"' "$B/.well-known/restact"
+check_body "discovery advertises object-set-subject" '"object-set-subject"' "$B/.well-known/restact"
+check_nbody "discovery does not advertise identity-real by default" '"identity-real"' "$B/.well-known/restact"
 # identity.groups() (ADR-0027 addendum): advertised as its own token so a client
 # can probe before depending on it; anonymous has no groups -> empty list.
 check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
@@ -1306,6 +1311,21 @@ else
     done
     check_json "discovery advertises delegated-tokens when signing is possible" \
       "'delegated-tokens' in d['service']['features'] and d['service']['delegation']['revocationLatencySeconds'] == 0" \
+      "$DB/.well-known/restact"
+    # Pairwise caller identity (ADR-0173): an authenticated caller reads a 43-character base64url identifier that is
+    # not its name, a second caller reads another one, and the same caller reads the same one again.
+    curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H "Content-Type: application/json" --data-binary "{}" "$DB/v1/pwspike"   # the default binding mode deploys onto an existing object
+    check_code "deploy who:me for the authenticated identity probe" 201 -X POST -H "Authorization: Bearer $DA" \
+      --data-binary @"$IDP" "$DB/v1/modules?verb=pwspike:me&kind=action&exec=public&$WALL"
+    PW_A="$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/v1/pwspike:me")"
+    PW_B="$(curl -gs -X POST -H "Authorization: Bearer $DBOB" --data-binary whoami "$DB/v1/pwspike:me")"
+    printf '%s' "$PW_A" | grep -Eq '^[A-Za-z0-9_-]{43}$' && ok "authenticated subject is 43 characters of base64url" \
+      || bad "authenticated subject is not a 43-character pairwise identifier (got: $PW_A)"
+    [ "$PW_A" != alice ] && [ "$PW_A" != "$PW_B" ] && [ "$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/v1/pwspike:me")" = "$PW_A" ] \
+      && ok "pairwise identifiers: stable per caller, different between callers, not the name" \
+      || bad "pairwise identifiers: alice read '$PW_A', bob '$PW_B'"
+    check_json "discovery advertises identity-subject-kind and object-set-subject, not identity-real" \
+      "{'identity-subject-kind','object-set-subject'} <= set(d['service']['features']) and 'identity-real' not in d['service']['features']" \
       "$DB/.well-known/restact"
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
       --data-binary '{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$DB/v1/dgspike/priv"

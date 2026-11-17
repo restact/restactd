@@ -196,6 +196,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // and SDK's bindings of them). Its own token for the same reason as `object-self-path`:
         // a component importing `remove` cannot LINK on an older host.
         "object-remove",
+        // `set-subject` / `set-subject-at` (ADR-0173 D7): a component importing them cannot LINK on an older host.
+        "object-set-subject",
         // Data-plane property removal: a `null` member in a `PUT /v1/<obj>` body removes
         // that property (the JSON merge-patch meaning of null), under exactly the
         // authority that sets it. Unconditional, like the other data-plane rules.
@@ -237,6 +239,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `invoker: true`) separately says THIS verb may read a value through
         // it. Unconditional, like `caller-groups` and `runs-as-owner`.
         "identity-invoker",
+        // `identity.subject-kind()` (ADR-0173 D1): present on every host, since the host always knows its form.
+        "identity-subject-kind",
         // Per-instance `prop:<name>` subject matcher in property ACLs and object
         // `$policy` (ADR-0042) — admits the subject named by the instance's own
         // property value (e.g. a letter readable only by its `for` addressee).
@@ -439,6 +443,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     let sub_tokens_available = state.jwt_secret.is_some() && state.sub_tokens_enabled;
     if sub_tokens_available {
         features.push("path-scoped-tokens");
+    }
+    // ADR-0173 D1: a verb sees real identities only on a host that discloses them.
+    if state.exec.identity_disclosed() {
+        features.push("identity-real");
     }
     // Delegated tokens (ADR-0109 D12): advertised ONLY when the host can sign
     // and the operator has not switched delegation off. The SAME predicate

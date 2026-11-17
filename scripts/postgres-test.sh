@@ -479,6 +479,12 @@ POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me
 [ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \
   || bad "windowed recovery: want 200 on B after the window, got $w4"
 
+# alice's pairwise identifier under the shared PG key, read once here and compared in Phase C and Phase L2
+# (the keys table is not truncated between phases; ADR-0173 D3).
+SUBJ_PY='import sys,json; print(json.load(sys.stdin).get("subject") or "")'
+pwA=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+[[ "$pwA" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "node A reads alice as a pairwise identifier" || bad "node A read '$pwA'"
+
 # ============================================================================
 # Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
 # A SINGLE node with RESTACT_ISOLATION=process and a (decoy) data dir: every invocation runs
@@ -500,7 +506,14 @@ else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; f
 # A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
 # whoami:me is a function, so this also exercises the GET + identity-capability path.
 who=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
-printf '%s' "$who" | grep -q "alice" && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+# The verb reads alice as a pairwise identifier, never her name (ADR-0173 D4); the shared PG key makes it the
+# one Phase B2 read, and another caller reads a different one.
+subj() { printf '%s' "$1" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("subject") or "")' 2>/dev/null; }
+whosub=$(subj "$who")
+whoC=$(subj "$(curl -sf -m 30 -H "Authorization: Bearer $CHARLIE" "$A/v1/whoami:me")")
+[[ "$whosub" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+[ -n "$whosub" ] && [ "$whosub" = "$pwA" ] && ok "the isolation parent (decoy data dir) uses the shared PG key: alice reads as on the non-isolated nodes" || bad "isolated read '$whosub', non-isolated '$pwA'"
+[ -n "$whoC" ] && [ "$whoC" != "$whosub" ] && ok "another caller reads a different identifier" || bad "charlie read '$whoC', alice '$whosub'"
 
 # A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
 # subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
@@ -1340,10 +1353,10 @@ hk() { # $1 = SQL -> scalar from the shared database (container psql, else a loc
   elif command -v psql >/dev/null 2>&1; then psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>/dev/null
   else echo SKIP; fi
 }
-n=$(hk "SELECT count(*) FROM host_keys")
+n=$(hk "SELECT string_agg(name, ',' ORDER BY name) FROM host_keys")
 if [ "$n" = SKIP ]; then echo "  (skip) no psql available to inspect host_keys"
 else
-  [ "$n" = 1 ] && ok "host_keys holds exactly one row after two nodes booted" || bad "host_keys has '$n' rows (want exactly 1)"
+  [ "$n" = "identity,identity-id,page-token" ] && ok "host_keys holds exactly the identity, identity-id and page-token rows after two nodes booted" || bad "host_keys rows are '$n' (want identity,identity-id,page-token)"
   n=$(hk "SELECT count(*) FROM host_keys WHERE name = 'page-token' AND octet_length(key) = 32")
   [ "$n" = 1 ] && ok "the row is 'page-token' with a 32-byte key" || bad "no 32-byte 'page-token' row (count '$n')"
 fi
@@ -1351,6 +1364,8 @@ start_two RESTACT_DEMO_NATIVE=1 || exit 2   # restart BOTH nodes, no truncate
 for node in "$A" "$B"; do
   c=$(code_of -H "Authorization: Bearer $ALICE" "$node/v1?pageSize=1&pageToken=$LT")
   [ "$c" = 200 ] && ok "the pre-restart listing token is accepted by $node after a full restart ($c)" || bad "pre-restart token refused by $node (HTTP $c)"
+  pw=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$node/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+  [ -n "$pwA" ] && [ "$pw" = "$pwA" ] && ok "$node reads alice as the same identifier after a full restart (shared key)" || bad "$node read '$pw', earlier '$pwA'"
 done
 
 # ============================================================================

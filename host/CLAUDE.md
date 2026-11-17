@@ -96,8 +96,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
   the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Then the
   ambient `identity` capability
-  (ADR-0027: `subject`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` — a trivial `identity::Host`
-  reading `HostState.principal`, ungated like `host.log`), and data-property enforcement
+  (ADR-0027, amended by ADR-0173: `subject`/`subject-kind`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` —
+  `identity::Host` answers pairwise values over the frame's `HostState.owner` via `identity.rs`, real only when the
+  operator discloses, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
   shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
   verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and
@@ -162,7 +163,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
-  compile cache's default key and the Fs page-token key (`page-token.key`).
+  compile cache's default key, the Fs page-token key (`page-token.key`) and the identity key beside it (`identity.key`, `identity.key-id`). `identity.rs` = the pairwise derivation, the key id and the `RESTACT_IDENTITY_*` settings (ADR-0173).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
   compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
   deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in

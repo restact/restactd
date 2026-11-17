@@ -81,6 +81,7 @@ mod discovery;
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
+mod identity;
 mod keyfile;
 mod executors;
 // ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).

@@ -11,6 +11,7 @@ mod audit;
 mod checkpoint;
 mod duration;
 mod healthcheck;
+mod identity_key;
 mod reown;
 mod restore;
 mod token;
@@ -134,6 +135,11 @@ enum Cmd {
         #[command(subcommand)]
         command: AuditCmd,
     },
+    /// Identity key commands
+    IdentityKey {
+        #[command(subcommand)]
+        command: IdentityKeyCmd,
+    },
     /// Token commands
     Token {
         #[command(subcommand)]
@@ -153,6 +159,22 @@ enum AuditCmd {
     /// data directory that holds an interrupted restore; 2 usage, or a data directory that is not
     /// a store root.
     Ancestry,
+}
+
+#[derive(Subcommand)]
+enum IdentityKeyCmd {
+    /// Create the store's identity key, the secret behind pairwise caller identities
+    ///
+    /// Run it with the server stopped: a filesystem store takes the data directory lock, and on
+    /// PostgreSQL stop every node first. It never prints the key. Exit codes: 0 created or replaced;
+    /// 1 refused, a key id is recorded but the key is gone (restore it, or pass --replace); 2 usage,
+    /// or an in-memory host; 3 a key is already present and nothing changed; 6 busy, a server holds
+    /// the data directory.
+    Create {
+        /// Write a new key whatever is there; every identifier verbs have stored changes
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -276,6 +298,18 @@ fn run_audit_ancestry() -> std::process::ExitCode {
     }
 }
 
+/// Run `identity-key create`: one stderr line, never the key.
+fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
+    let (code, msg) = match identity_key::run(replace) {
+        Ok(identity_key::Done::Created) => (0, "created the identity key".to_string()),
+        Ok(identity_key::Done::Replaced) => (0, "replaced the identity key; every identifier verbs have stored has changed".to_string()),
+        Ok(identity_key::Done::Present) => (3, "an identity key is already present; nothing changed".to_string()),
+        Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
+    };
+    eprintln!("restactd identity-key: {msg}");
+    std::process::ExitCode::from(code)
+}
+
 /// Run `token mint`: the token (or the JSON object) alone on stdout, a refusal as one stderr line.
 fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
     match token::mint(args) {
@@ -317,6 +351,7 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
             Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
         }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => Ok(run_identity_key_create(replace)),
         Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
             Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
         }

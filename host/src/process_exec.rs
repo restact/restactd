@@ -66,6 +66,17 @@ pub struct WireRequest {
     /// ADR-0172 D2: the parent's lock probe failed, so the worker writes nothing either.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compile_cache_read_only: bool,
+    /// ADR-0173 D8: the identity key, base64. Like the cache key it travels on stdin only, and the worker never
+    /// reads it from the store or its environment. Absent when the host discloses real identities (the worker has no use for it) or holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// ADR-0173 D8: the host discloses real identities. Absent is false, so a request without the identity
+    /// fields makes the worker trap `subject()` rather than disclose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_disclose_real: bool,
+    /// ADR-0173 D5: the claim names a verb may read while identities are pairwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_claims: Vec<String>,
     /// What each lifecycle-hook registrant may still spend under the parent's caps. The worker
     /// holds no caps, so it refuses a registrant's hook once that registrant's usage in this
     /// invocation reaches the remainder. Absent when no fuel or calls cap is configured.
@@ -418,6 +429,11 @@ fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
     now.saturating_add(timeout_ms - wasm_deadline_margin_ms(timeout_ms))
 }
 
+/// The identity key a worker request carries: none when the host discloses real identities (ADR-0173 D8).
+fn identity_key_wire(ic: &crate::identity::IdentityConfig) -> Option<zeroize::Zeroizing<String>> {
+    ic.key.as_ref().filter(|_| !ic.disclose_real).map(|k| zeroize::Zeroizing::new(b64(&k[..])))
+}
+
 pub fn b64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
@@ -722,6 +738,9 @@ impl ProcessExecutor {
             compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
             compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
             compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
+            identity_key_b64: identity_key_wire(self.inner.identity()),
+            identity_disclose_real: self.inner.identity().disclose_real,
+            identity_claims: self.inner.identity().claims.clone(),
             hook_allowance,
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
@@ -729,7 +748,7 @@ impl ProcessExecutor {
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
             http_entry: http.as_deref().map(|r| r.wire.clone()),
         };
-        // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
+        // The serialized request carries the cache and identity keys, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
         // unwiped copy of the key behind in a freed buffer.
         let req_json = {
@@ -1224,6 +1243,9 @@ fn over_limit_err(limit: usize) -> InvokeError {
 }
 
 impl Executor for ProcessExecutor {
+    fn identity_disclosed(&self) -> bool {
+        self.inner.identity_disclosed()
+    }
     // State + management plane stay in the parent process.
     fn deploy(
         &self,
@@ -1887,6 +1909,9 @@ mod tests {
             actor: None,
             compile_cache_root: None,
             compile_cache_key_b64: None,
+            identity_key_b64: None,
+            identity_disclose_real: false,
+            identity_claims: Vec::new(),
             compile_cache_max_bytes: None,
             compile_cache_pins: Vec::new(),
             compile_cache_read_only: false,
@@ -2303,6 +2328,14 @@ mod tests {
             .expect("worker invoke");
         assert!(String::from_utf8_lossy(&out).contains("hi"));
         assert_ne!(std::fs::read(&path).unwrap(), planted, "the planted entry was rejected and replaced");
+    }
+
+    #[test]
+    fn identity_key_travels_only_while_pairwise() {
+        let key = Some(zeroize::Zeroizing::new([7u8; 32]));
+        let mk = |disclose_real| crate::identity::IdentityConfig { key: key.clone(), disclose_real, claims: Vec::new() };
+        assert!(identity_key_wire(&mk(true)).is_none(), "a disclosing host holding a key must not send it");
+        assert_eq!(identity_key_wire(&mk(false)).as_deref().map(|k| unb64(k)), Some(vec![7u8; 32]));
     }
 
     #[test]

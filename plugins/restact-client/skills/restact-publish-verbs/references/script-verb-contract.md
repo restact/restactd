@@ -106,11 +106,13 @@ invoker's rights.
 | `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); feature `verb-object-query` |
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant, not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}` |
-| `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous |
+| `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous; by default an opaque PAIRWISE id (stable per user per verb owner, ADR-0173), not the login name |
+| `caller.subjectKind()` | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` (feature `identity-subject-kind`); an older runner lacks it |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | stores the caller's REAL subject in a property (a `set` of it); feature `object-set-subject`; anonymous caller refused; an older runner lacks it |
 | `caller.isAnonymous()` | `caller.is_anonymous()` | `identity.is-anonymous` | |
 | `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
-| `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None` |
+| `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None`; `null` unless the operator lists the name (`RESTACT_IDENTITY_CLAIMS`) or discloses |
 | `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `null`/`None` unless the verb was deployed with `?invoker=1` |
 | `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the delegation actor's id under a delegated token's bounds, else `null` |
 

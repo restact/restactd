@@ -11,7 +11,7 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 | Interface | Kind | What it lets a verb do |
 |---|---|---|
 | `host` (`log`) | ambient | Write a structured log record. Rate limited per tenant. |
-| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim` and `actor`. `invoker` is also in the interface but is not ambient: it returns a value only for a verb deployed with `?invoker=1`. It grants no authority the verb does not already have. |
+| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor` and `subject-kind`; `subject` is pairwise by default and `claim` is none unless the operator lists the name ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)). `invoker` is also in the interface but is not ambient: it returns a value only for a verb deployed with `?invoker=1`. It grants no authority the verb does not already have. |
 | `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values (and write them, from a compiled verb), run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
 | `compose` | gated | Call another verb by route. |
 | `event` | gated | Publish an event to a topic. |

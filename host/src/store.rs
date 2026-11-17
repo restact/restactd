@@ -2014,6 +2014,36 @@ pub trait Store: Send + Sync {
     /// isolation worker: `Ok(None)` when no key exists, creating nothing.
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>>;
 
+    /// The identity key (ADR-0173 D3), or `Ok(None)` when none exists; creates nothing. A key file that
+    /// fails its checks is an error.
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>>;
+
+    /// Store `key` as the identity key and return the stored one: insert-if-absent, or an overwrite when
+    /// `replace`. Outside the object namespace, and kept by `wipe_all`.
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>>;
+
+    /// The recorded id of the key the store's data was written under (not a secret), if any.
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>>;
+
+    /// Record the key id.
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()>;
+
+    /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
+    /// by pairwise subjects can live. Registrations, grants and blobs alone cannot.
+    fn holds_data(&self) -> io::Result<bool> {
+        if !self.deployments()?.is_empty() {
+            return Ok(true);
+        }
+        match self.query(&Query { limit: 1, ..Query::default() }) {
+            Ok((rows, _)) => Ok(!rows.is_empty()),
+            // A row that cannot be decoded is still a row: boot must not turn corruption into "no data".
+            Err(e) => match self.list_objects() {
+                Ok(paths) if !paths.is_empty() => Ok(true),
+                _ => Err(e),
+            },
+        }
+    }
+
     /// Copy the durable state to `dest` (created). Best-effort point-in-time:
     /// each source file is internally atomic (`write_atomic`), but there is no
     /// global lock — a write racing the copy lands in the snapshot or not, i.e.
@@ -2410,6 +2440,9 @@ pub struct MemStore {
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
+    /// The identity key and its id (ADR-0173 D3); `wipe_all` leaves both.
+    identity_key: Mutex<Option<[u8; 32]>>,
+    identity_key_id: Mutex<Option<[u8; 32]>>,
     /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
     /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
     /// by observing this counter's delta across two calls, rather than by timing
@@ -2859,6 +2892,23 @@ impl Store for MemStore {
     }
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         Ok(self.page_token_key.get().map(|k| zeroize::Zeroizing::new(*k)))
+    }
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        Ok((*self.identity_key.lock_safe()).map(zeroize::Zeroizing::new))
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        let mut slot = self.identity_key.lock_safe();
+        if replace || slot.is_none() {
+            *slot = Some(*key);
+        }
+        Ok(zeroize::Zeroizing::new(slot.unwrap_or(*key)))
+    }
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        Ok(*self.identity_key_id.lock_safe())
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        *self.identity_key_id.lock_safe() = Some(*id);
+        Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // A single-file JSON dump (testability; restore is an FsStore story —
@@ -4589,7 +4639,8 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                } else if name != FORMAT_FILE && name != WEBHOOK_REPLAY_LOG {
+                // The key id stays with the key: a reset keeps the key, so a later checkpoint must still name it (ADR-0173 D3).
+                } else if name != FORMAT_FILE && name != WEBHOOK_REPLAY_LOG && name != IDENTITY_KEY_ID_FILE {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4654,6 +4705,32 @@ impl Store for FsStore {
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        crate::keyfile::read_if_present(self.root_dir(), IDENTITY_KEY_FILE).map_err(io::Error::other)
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        if replace {
+            crate::keyfile::replace(self.root_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+        } else {
+            crate::keyfile::get_or_create(self.root_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+        }
+    }
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        // No symlink followed and at most 33 octets read, so a planted file can neither redirect nor flood the read.
+        let bad = || io::Error::other(format!("{IDENTITY_KEY_ID_FILE} is not 32 octets"));
+        match crate::datadir_lock::open_regular(&self.root_dir().join(IDENTITY_KEY_ID_FILE)) {
+            Ok(f) => {
+                let mut b = Vec::new();
+                io::Read::read_to_end(&mut io::Read::take(f, 33), &mut b)?;
+                <[u8; 32]>::try_from(b.as_slice()).map(Some).map_err(|_| bad())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        write_atomic(&self.root_dir().join(IDENTITY_KEY_ID_FILE), id)
+    }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
         let _hold = self.begin_reclaim_hold()?;
@@ -4701,6 +4778,11 @@ impl Drop for ReclaimHold<'_> {
 /// The page-token key file in an `FsStore` root (ADR-0071 A4).
 pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 
+/// The identity key and its id (ADR-0173 D3). The key is never a store artifact (a snapshot does not carry it);
+/// the id is one, and a store without it is still a store.
+pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
+pub(crate) const IDENTITY_KEY_ID_FILE: &str = "identity.key-id";
+
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
 pub(crate) const FORMAT_FILE: &str = "format.json";
 pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
@@ -4710,7 +4792,7 @@ pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
 /// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
 /// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
 /// The derived `object-counts.json` is left out on purpose: the boot recount rebuilds it from the rows.
-pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
+pub(crate) const STORE_ARTIFACTS: [&str; 9] = [
     "blobs",
     "state",
     "deployments.json",
@@ -4718,6 +4800,7 @@ pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
     "registrations.json",
     "grants.json",
     WEBHOOK_REPLAY_LOG,
+    IDENTITY_KEY_ID_FILE,
     FORMAT_FILE,
 ];
 
@@ -7611,6 +7694,237 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(store.load_page_token_key().is_err(), "{what} must be refused");
         }
+    }
+
+    // ---- ADR-0173 D3: the identity key slot, its id, and `holds_data` -----------------
+
+    use super::{IDENTITY_KEY_FILE, IDENTITY_KEY_ID_FILE};
+
+    fn some_attrs() -> Attrs {
+        let mut a = Attrs::new();
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        a
+    }
+
+    #[test]
+    fn identity_key_mem_is_insert_if_absent_replaceable_and_survives_wipe() {
+        let store = MemStore::new();
+        assert!(store.load_identity_key().unwrap().is_none(), "a fresh store holds no key");
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), false).unwrap(), key_a(), "the stored key wins");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), true).unwrap(), key_b(), "replace stores the new key");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b());
+        store.wipe_all().unwrap();
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b(), "wipe_all keeps the key");
+    }
+
+    #[test]
+    fn identity_key_id_mem_round_trips() {
+        let store = MemStore::new();
+        assert!(store.identity_key_id().unwrap().is_none());
+        let id = crate::identity::key_id(&key_a());
+        store.put_identity_key_id(&id).unwrap();
+        assert_eq!(store.identity_key_id().unwrap(), Some(id));
+    }
+
+    #[test]
+    fn identity_key_fs_is_insert_if_absent_persistent_and_0600() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), false).unwrap(), key_a(), "stored key wins");
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(*reopened.load_identity_key().unwrap().expect("present"), key_a(), "survives a reopen");
+        let path = dir.path().join(IDENTITY_KEY_FILE);
+        let md = std::fs::metadata(&path).expect("identity.key exists");
+        assert_eq!(md.len(), 32);
+        assert_eq!(md.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), key_a().to_vec());
+
+        assert_eq!(*store.put_identity_key(&key_b(), true).unwrap(), key_b(), "replace stores the new key");
+        assert_eq!(std::fs::read(&path).unwrap(), key_b().to_vec());
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600, "a replacement is 0600 too");
+        assert_eq!(*FsStore::open(dir.path()).unwrap().load_identity_key().unwrap().expect("present"), key_b());
+    }
+
+    #[test]
+    fn identity_key_fs_concurrent_first_boots_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8u8)
+            .map(|i| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let store = FsStore::open(&root).unwrap();
+                    let fresh = [i + 1; 32];
+                    barrier.wait();
+                    *store.put_identity_key(&fresh, false).unwrap()
+                })
+            })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let on_disk = std::fs::read(root.join(IDENTITY_KEY_FILE)).unwrap();
+        for k in &keys {
+            assert_eq!(k.to_vec(), on_disk, "every racer returns the single stored key");
+        }
+    }
+
+    #[test]
+    fn identity_key_fs_refuses_a_bad_key_file() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+        let write = |path: &std::path::Path, len: usize, mode: u32| {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path).unwrap();
+            std::io::Write::write_all(&mut f, &vec![0x5Au8; len]).unwrap();
+            // create_new honours the umask; force the mode under test.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, Setup)> = vec![
+            ("mode 0644", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_FILE), 32, 0o644))),
+            ("31 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_FILE), 31, 0o600))),
+            (
+                "a symlink to a valid key",
+                Box::new(move |d: &std::path::Path| {
+                    write(&d.join("real.key"), 32, 0o600);
+                    symlink(d.join("real.key"), d.join(IDENTITY_KEY_FILE)).unwrap();
+                }),
+            ),
+            ("a directory", Box::new(|d: &std::path::Path| std::fs::create_dir(d.join(IDENTITY_KEY_FILE)).unwrap())),
+        ];
+        for (what, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            setup(dir.path());
+            assert!(store.put_identity_key(&key_a(), false).is_err(), "{what} must be refused");
+            assert!(store.load_identity_key().is_err(), "{what} must be refused on load too");
+        }
+    }
+
+    #[test]
+    fn identity_key_id_fs_refuses_a_bad_id_file() {
+        use std::os::unix::fs::symlink;
+        let write = |path: &std::path::Path, len: usize| std::fs::write(path, vec![0x5Au8; len]).unwrap();
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, Setup)> = vec![
+            ("31 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_ID_FILE), 31))),
+            ("33 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_ID_FILE), 33))),
+            (
+                "a symlink to a valid id",
+                Box::new(move |d: &std::path::Path| {
+                    write(&d.join("real.id"), 32);
+                    symlink(d.join("real.id"), d.join(IDENTITY_KEY_ID_FILE)).unwrap();
+                }),
+            ),
+            ("a directory", Box::new(|d: &std::path::Path| std::fs::create_dir(d.join(IDENTITY_KEY_ID_FILE)).unwrap())),
+        ];
+        for (what, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            setup(dir.path());
+            assert!(store.identity_key_id().is_err(), "{what} must be refused");
+        }
+        // Control: a 32-octet regular file reads back.
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        write(&dir.path().join(IDENTITY_KEY_ID_FILE), 32);
+        assert_eq!(store.identity_key_id().unwrap(), Some([0x5Au8; 32]));
+    }
+
+    #[test]
+    fn identity_key_load_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert!(store.load_identity_key().unwrap().is_none(), "absent is Ok(None)");
+        assert!(store.identity_key_id().unwrap().is_none(), "an absent id is Ok(None)");
+        let strays: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("identity"))
+            .collect();
+        assert!(strays.is_empty(), "a load must create nothing, found {strays:?}");
+    }
+
+    #[test]
+    fn identity_key_id_fs_round_trips_and_survives_wipe_with_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_key(&key_a(), false).unwrap();
+        let id = crate::identity::key_id(&key_a());
+        store.put_identity_key_id(&id).unwrap();
+        assert_eq!(FsStore::open(dir.path()).unwrap().identity_key_id().unwrap(), Some(id), "survives a reopen");
+        assert!(dir.path().join(IDENTITY_KEY_ID_FILE).exists());
+
+        store.wipe_all().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(IDENTITY_KEY_FILE)).unwrap(),
+            key_a().to_vec(),
+            "wipe_all leaves the key"
+        );
+        assert_eq!(store.identity_key_id().unwrap(), Some(id), "wipe_all keeps the key id beside the key");
+    }
+
+    #[test]
+    fn identity_key_checkpoint_carries_the_id_but_not_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_key(&key_a(), false).unwrap();
+        store.put_identity_key_id(&crate::identity::key_id(&key_a())).unwrap();
+        store.put_attrs("things/1", &some_attrs()).unwrap();
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let dest = dest_root.path().join("snap");
+        store.checkpoint(&dest).unwrap();
+        assert!(dest.join("objects.json").exists(), "precondition: the checkpoint was written");
+        assert_eq!(
+            std::fs::read(dest.join(IDENTITY_KEY_ID_FILE)).unwrap(),
+            std::fs::read(dir.path().join(IDENTITY_KEY_ID_FILE)).unwrap(),
+            "the checkpoint carries the key id"
+        );
+        assert!(!dest.join(IDENTITY_KEY_FILE).exists(), "a checkpoint must not carry the identity key");
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<(&str, Box<dyn Fn() -> Arc<dyn Store>>)> = vec![
+            ("mem", Box::new(|| Arc::new(MemStore::new()) as Arc<dyn Store>)),
+            ("fs", {
+                let root = dir.path().to_path_buf();
+                let n = std::sync::atomic::AtomicUsize::new(0);
+                Box::new(move || {
+                    let sub = root.join(format!("s{}", n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+                    std::fs::create_dir(&sub).unwrap();
+                    Arc::new(FsStore::open(&sub).unwrap()) as Arc<dyn Store>
+                })
+            }),
+        ];
+        for (name, fresh) in stores {
+            let s = fresh();
+            assert!(!s.holds_data().unwrap(), "{name}: an empty store holds no data");
+            s.put_attrs("things/1", &some_attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one object is data");
+
+            let s = fresh();
+            s.put_deployment(&sample_deployment("things/{id}:go")).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one deployment is data");
+
+            let s = fresh();
+            s.put_attrs("@shared/counters/{id}", &some_attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one @shared row is data");
+        }
+    }
+
+    #[test]
+    fn holds_data_ignores_registrations_and_blobs_alone() {
+        let s = MemStore::new();
+        s.put_registration(&sample_registration("r1")).unwrap();
+        s.put_blob(&sha256_hex(b"x"), b"x").unwrap();
+        assert!(!s.holds_data().unwrap(), "registrations and blobs alone cannot hold pairwise-keyed data");
     }
 }
 

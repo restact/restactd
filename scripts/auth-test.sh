@@ -31,6 +31,8 @@ PASS=0; FAIL=0; HOST=
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+# A verb reads a principal as a pairwise identifier, not the real subject (ADR-0173 D4): relations, not literals.
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
 cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
@@ -168,7 +170,10 @@ code "PUT policy empty list -> 400"  400 "${AH[@]}" -X PUT \
 
 say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
 code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
-body "alice sees her subject"       "alice"     "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+WA="$(curl -gs "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"; WB="$(curl -gs "${BH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+is_pw "alice sees a pairwise subject" "$WA"
+is_pw "bob sees a pairwise subject" "$WB"
+[ "$WA" != "$WB" ] && ok "alice and bob read different identifiers" || bad "alice and bob read the same identifier '$WA'"
 body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
 body "anonymous is anonymous"       "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
@@ -326,7 +331,12 @@ code "no identity header -> 401"             401 -X POST --data-binary 'echo hi'
 code "forwarded alice + bearer bob -> 200"   200 "${FU[@]}"  "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "forwarded bob + bearer alice -> 403"   403 "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 # The forwarded-header principal also flows into the ambient caller identity.
-body "forwarded alice sees subject"          "alice" "${FU[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+F1="$(curl -gs "${FU[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+F2="$(curl -gs "${FU[@]}" "${BH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+F3="$(curl -gs "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+is_pw "forwarded alice sees a pairwise subject" "$F1"
+[ "$F1" = "$F2" ] && ok "the forwarded subject wins over a bearer for another: the same identifier" || bad "forwarded alice + bearer bob read '$F2', not '$F1'"
+[ "$F1" != "$F3" ] && ok "forwarded bob + bearer alice reads another identifier" || bad "forwarded bob + bearer alice read forwarded alice's '$F1'"
 stop_host
 
 # ---- Reserved external subjects (restact#325) -----------------------------------

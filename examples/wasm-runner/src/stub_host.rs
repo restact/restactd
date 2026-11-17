@@ -49,6 +49,12 @@ macro_rules! trap_interfaces {
             fn remove_at(&mut self, _: String, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
                 $crate::stub_host::never()
             }
+            fn set_subject(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
+            fn set_subject_at(&mut self, _: String, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+                $crate::stub_host::never()
+            }
             fn shape(&mut self) -> wasmtime::Result<object::ObjectShape> {
                 $crate::stub_host::never()
             }
@@ -109,6 +115,9 @@ macro_rules! trap_interfaces {
                 $crate::stub_host::never()
             }
             fn actor(&mut self) -> wasmtime::Result<Option<String>> {
+                $crate::stub_host::never()
+            }
+            fn subject_kind(&mut self) -> wasmtime::Result<identity::SubjectForm> {
                 $crate::stub_host::never()
             }
         }

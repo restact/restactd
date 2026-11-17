@@ -421,6 +421,8 @@ fn seeded_dir(f: impl FnOnce(&FsStore)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsStore::open(dir.path()).unwrap();
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
+    // A store with data boots only with its identity key (ADR-0173 D3).
+    crate::identity::IdentityConfig::for_store(&fs).expect("identity key");
     f(&fs);
     dir
 }

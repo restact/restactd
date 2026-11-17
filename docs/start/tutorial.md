@@ -75,7 +75,7 @@ curl -i -X PUT -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"detail":"'bob' may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":"","status":403,"title":"Forbidden","type":"about:blank"}
+{"detail":"the caller may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":"","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
 ```http
@@ -180,7 +180,7 @@ curl localhost:8080/v1/links:search
 
 ## 6. Let users add links as themselves
 
-A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `caller.subject()` is the authenticated identity, and `obj.setAt` writes to another object *as the caller*:
+A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `obj.setSubject(name)` stores the caller's real subject in a property, and `obj.setAt` writes to another object *as the caller*. (`caller.subject()` is an opaque per-owner identifier by default, not the login name; see [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller).)
 
 ```sh
 cat > add.js <<'EOF'
@@ -192,7 +192,7 @@ function invoke(input) {
   obj.setAt(path, "title", l.title ?? l.id);
   obj.setAt(path, "url", l.url);
   obj.setAt(path, "tag", l.tag ?? "misc");
-  obj.setAt(path, "addedBy", caller.subject() ?? "anonymous");
+  obj.setSubjectAt(path, "addedBy");
   return { added: path };
 }
 EOF
@@ -226,7 +226,7 @@ curl -X POST -H "Authorization: Bearer $BOB" \
 ```
 
 ```json
-{"detail":"'bob' may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":":add","status":403,"title":"Forbidden","type":"about:blank"}
+{"detail":"the caller may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":":add","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
 The same write check that blocked Bob's direct `PUT` in step 3 applies inside the verb. A verb can never do more than its caller. See [Identity and authority](../concepts/identity-and-authority.md).

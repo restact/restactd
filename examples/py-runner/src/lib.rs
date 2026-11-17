@@ -471,6 +471,15 @@ fn check_pv(r: ObjectRef<'_>, depth: usize, budget: &mut usize) -> Result<(), St
     }
 }
 
+fn subject_kind_name() -> String {
+    use crate::bindings::rest_act::plugin::identity::SubjectForm;
+    match identity::subject_kind() {
+        SubjectForm::Real => "real",
+        SubjectForm::Pairwise => "pairwise",
+    }
+    .to_string()
+}
+
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
     v.map(MontyObject::string).unwrap_or_else(MontyObject::none)
 }
@@ -971,6 +980,9 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // obj.remove(name) / obj.remove_at(path, name): remove a data property (feature object-remove).
         "remove" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::remove(&n))),
         "remove_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n))),
+        // obj.set_subject(name) / obj.set_subject_at(path, name) (ADR-0173 D7).
+        "set_subject" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::set_subject(&n))),
+        "set_subject_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::set_subject_at(&p, &n))),
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
         "set_at" if on(OBJ_INSTANCE) => set_call(function_name, args),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
@@ -993,6 +1005,8 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
         "invoker" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
         "actor" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
+        // caller.subject_kind() (ADR-0173 D6): "real" or "pairwise".
+        "subject_kind" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::string(subject_kind_name()))),
         // request.method() / request.header(name) and response.set_status / set_header /
         // set_content_type (ADR-0161 D6): the host validates each call.
         "method" if on(REQUEST_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::method()))),
@@ -1475,7 +1489,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "header", "invoker", "is_anonymous", "method", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "set_content_type", "set_header", "set_status", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "header", "invoker", "is_anonymous", "method", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "set_content_type", "set_header", "set_status", "set_subject", "set_subject_at", "shape", "shape_at", "subject", "subject_kind"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
@@ -1533,9 +1547,12 @@ mod tests {
             ("set_content_type", "on(RESPONSE_INSTANCE)"),
             ("set_header", "on(RESPONSE_INSTANCE)"),
             ("set_status", "on(RESPONSE_INSTANCE)"),
+            ("set_subject", "on(OBJ_INSTANCE)"),
+            ("set_subject_at", "on(OBJ_INSTANCE)"),
             ("shape", "on(OBJ_INSTANCE)"),
             ("shape_at", "on(OBJ_INSTANCE)"),
             ("subject", "on(CALLER_INSTANCE)"),
+            ("subject_kind", "on(CALLER_INSTANCE)"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -1766,6 +1783,9 @@ mod tests {
             ("groups", "caller.groups()", call("identity::groups", &[])),
             ("invoker", "caller.invoker()", call("identity::invoker", &[])),
             ("actor", "caller.actor()", call("identity::actor", &[])),
+            ("subject_kind", "caller.subject_kind()", call("identity::subject_kind", &[])),
+            ("set_subject", "obj.set_subject('k')", call("object::set_subject", &["k"])),
+            ("set_subject_at", "obj.set_subject_at('p', 'k')", call("object::set_subject_at", &["p", "k"])),
             ("compose", "compose('v', 'i')", call("compose::invoke", &["v", "i"])),
             ("compose_verb_only", "compose('v')", call("compose::invoke", &["v", ""])),
             ("compose_kwargs", "compose(verb='v', input='i')", call("compose::invoke", &["v", "i"])),
