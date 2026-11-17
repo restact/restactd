@@ -53,14 +53,18 @@ The result of a call is a list of bytes, or an error with a code and a message. 
 The script is the uploaded component. The input must be empty. The answer is one buffer, the envelope:
 
 ```text
-0x01                         envelope version
+0x02                         envelope version
 sha256 of the artifact       32 bytes
 import count                 u32 LE
 per import                   u16 LE length, then the UTF-8 name
+function count               u32 LE
+per function                 u16 LE length, then the UTF-8 entry <import name>#<function>
 artifact                     the rest of the buffer
 ```
 
 Each import name is the full name of a top-level import exactly as the component declares it, version included (for example `wasi:random/random@0.2.12`), in declaration order, with no normalisation and no de-duplication. A host with no component parser takes its grants from this list.
+
+The function list has one entry for each function that an imported instance's type declares, in import order and then declaration order. The import name in an entry is the same string as in the import list. It lets a host with no component parser apply the per-function feature tokens: `get-bytes` and `get-bytes-at` on the object import need `object-binary`, and `set-bytes` and `set-bytes-at` need `object-binary-write`. A component's import type lists only what the component uses, so an unused function does not appear. A bare type import and a type inside an instance carry no function and are left out.
 
 ### RUN (mode 0x01, runtime build)
 

@@ -70,12 +70,14 @@ export function runScript(artifact, { sha256, fuel = 10_000_000_000n, memory = 6
   return h;
 }
 
-/** Parses VALIDATE's answer: version, sha256, import count, imports, artifact. */
+/** Parses VALIDATE's answer: version, sha256, the import list, the function list, artifact. */
 export function parseEnvelope(b) {
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   let at = 1 + 32;
-  const n = dv.getUint32(at, true);
-  at += 4;
-  for (let i = 0; i < n; i++) at += 2 + dv.getUint16(at, true);
+  for (let list = 0; list < 2; list++) {
+    const n = dv.getUint32(at, true);
+    at += 4;
+    for (let i = 0; i < n; i++) at += 2 + dv.getUint16(at, true);
+  }
   return { sha256: b.subarray(1, 33), artifact: b.subarray(at) };
 }

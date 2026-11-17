@@ -1,7 +1,7 @@
 //! `FRAME_VALIDATE`, in order: size, restactd's compiled-unit count and instance cap, section walk, import
 //! allowlist (before any compile), compile, restactd's pool limits (`pool_parity.rs`), world check, then serialize and hash.
 use sha2::{Digest, Sha256};
-use wasmtime::component::Component;
+use wasmtime::component::{Component, types::ComponentItem};
 
 use crate::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
 use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, COMPILE_MEMORY, INVALID_COMPONENT};
@@ -42,6 +42,30 @@ fn unlinked_import(text: &str) -> String {
     }
 }
 
+/// `<import name>#<function>` for each function each imported instance's type declares, in import
+/// order then declaration order. A host with no component parser applies the per-function feature
+/// tokens from it. Bare type imports and instance-level types carry no function and stay out.
+fn imported_functions(engine: &wasmtime::Engine, component: &Component, import_order: &[&str]) -> Vec<String> {
+    let ty = component.component_type();
+    let mut instances: std::collections::HashMap<&str, _> = ty
+        .imports(engine)
+        .filter_map(|(name, item)| match item.ty {
+            ComponentItem::ComponentInstance(i) => Some((name, i)),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for name in import_order {
+        let Some(instance) = instances.remove(name) else { continue };
+        for (func, item) in instance.exports(engine) {
+            if matches!(item.ty, ComponentItem::ComponentFunc(_)) {
+                out.push(format!("{name}#{func}"));
+            }
+        }
+    }
+    out
+}
+
 pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     if bytes.len() > MAX_COMPONENT_BYTES {
         return Err(err(INVALID_COMPONENT, format!("component is {} bytes; limit is {MAX_COMPONENT_BYTES}", bytes.len())));
@@ -71,11 +95,12 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let pre = linker.instantiate_pre(&component).map_err(|e| or_memory(e, |e| forbidden(&unlinked_import(&format!("{e:#}")))))?;
     crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| or_memory(e, |e| invalid_with("the component does not implement the verb world: ", e)))?;
 
+    let functions = imported_functions(&engine, &component, &walk.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>());
     let artifact = component.serialize().map_err(compile_error)?;
     drop(component);
     let sha: [u8; 32] = Sha256::digest(&artifact).into();
     let imports: Vec<String> = walk.imports.into_iter().map(|i| i.name).collect();
-    frame::envelope(&sha, &imports, artifact)
+    frame::envelope(&sha, &imports, &functions, artifact)
 }
 
 #[cfg(test)]

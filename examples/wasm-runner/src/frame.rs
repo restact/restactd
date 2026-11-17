@@ -12,7 +12,7 @@ pub const MODE_VALIDATE: u8 = 0x02;
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_VERSION: u8 = 1;
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub const ENVELOPE_VERSION: u8 = 1;
+pub const ENVELOPE_VERSION: u8 = 2;
 /// Version, three reserved bytes, expected sha256, fuel, memory.
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_LEN: usize = 1 + 3 + 32 + 8 + 8;
@@ -93,21 +93,30 @@ pub fn parse_run_header(script: &[u8]) -> Result<RunHeader<'_>, Failure> {
     Ok(RunHeader { expected_sha256, fuel, memory, artifact: &script[HEADER_LEN..] })
 }
 
-/// The VALIDATE answer: `0x01 | sha256 | u32 LE count | (u16 LE len | name)* | artifact`.
+/// The VALIDATE answer: `0x02 | sha256 | imports | functions | artifact`. Each list is `u32 LE count`, then
+/// `u16 LE len | name` per entry. The artifact is taken by value and the head spliced in front, so the
+/// compile peak holds it once.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-/// The artifact is taken by value and the head spliced in front, so the compile peak holds it once.
-pub fn envelope(sha256: &[u8; 32], imports: &[String], mut artifact: Vec<u8>) -> Result<Vec<u8>, Failure> {
-    let mut head = Vec::with_capacity(1 + 32 + 4 + imports.iter().map(|n| n.len() + 2).sum::<usize>());
+pub fn envelope(sha256: &[u8; 32], imports: &[String], functions: &[String], mut artifact: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    let list_len = |names: &[String]| 4 + names.iter().map(|n| n.len() + 2).sum::<usize>();
+    let mut head = Vec::with_capacity(1 + 32 + list_len(imports) + list_len(functions));
     head.push(ENVELOPE_VERSION);
     head.extend_from_slice(sha256);
-    head.extend_from_slice(&u32::try_from(imports.len()).map_err(|_| err(INTERNAL, "too many imports"))?.to_le_bytes());
-    for name in imports {
-        let len = u16::try_from(name.len()).map_err(|_| err(INTERNAL, "an import name is too long"))?;
+    push_list(&mut head, imports, "imports", "an import name")?;
+    push_list(&mut head, functions, "imported functions", "an imported function name")?;
+    artifact.splice(0..0, head);
+    Ok(artifact)
+}
+
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+fn push_list(head: &mut Vec<u8>, names: &[String], what: &str, one: &str) -> Result<(), Failure> {
+    head.extend_from_slice(&u32::try_from(names.len()).map_err(|_| err(INTERNAL, format!("too many {what}")))?.to_le_bytes());
+    for name in names {
+        let len = u16::try_from(name.len()).map_err(|_| err(INTERNAL, format!("{one} is too long")))?;
         head.extend_from_slice(&len.to_le_bytes());
         head.extend_from_slice(name.as_bytes());
     }
-    artifact.splice(0..0, head);
-    Ok(artifact)
+    Ok(())
 }
 
 #[cfg(test)]

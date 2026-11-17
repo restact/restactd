@@ -17,7 +17,8 @@ deserialize gets a security review. **Amends:** none. It applies the order of AD
 deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's runner-code rule,
 without changing them. **Amended** on 2026-11-13 by Christopher Byrd: D3, D12, D13 and the host
 contract's H6, H12 and H14, for the compiler build's declared maximum, with the sentences in D1, D11,
-D13, the Alternatives and Residual risk that depend on them.
+D13, the Alternatives and Residual risk that depend on them. **Amended** on 2026-11-17: D2, VALIDATE's
+envelope is version 2 and adds the function list (requested in restactd#1502).
 
 ## Context
 
@@ -67,6 +68,11 @@ workerd's, can stop a runaway instance.
   - Each import name is the full interface name as the component declares it, version included (for
     example `wasi:random/random@0.2.6`), in declaration order. A host with no component parser takes
     its grants from this list (H8).
+  - The envelope is version 2 (amended 2026-11-17, requested in restactd#1502). After the import list
+    it carries a second list, `u32 LE count` then `u16 LE len | <import name>#<function>` per entry:
+    each function an imported instance's type declares, in import order then declaration order. A host
+    with no component parser applies the per-function feature tokens from it, for example refusing
+    `get-bytes` without `object-binary`.
 - RUN: the script is a versioned header (the expected sha256, fuel, and memory bytes), then the
   artifact. The input follows the frame as the verb's input.
 - The two frames share nothing. The envelope carries the hash, the import list and the artifact
