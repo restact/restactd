@@ -316,7 +316,7 @@ legacy_cells() { # legacy_cells <label> [KEY=VAL...]: the flags the host was sta
   deploy "$OT" "gv/{id}:bound" action text/javascript "$JS_BOUND" '&exec=public'
   code "[$p] seed gv/legacy" 201 -H "Authorization: Bearer $OT" -X PUT -H 'Content-Type: application/json' --data '{"k":"x"}' "$B/v1/gv/legacy"
   stop_host
-  python3 -I - "$DATA/state" gv/legacy <<'PY' || { bad "[$p] could not rewrite the stored record"; return 1; }
+  python3 -I - "$DATA/store/state" gv/legacy <<'PY' || { bad "[$p] could not rewrite the stored record"; return 1; }
 import hashlib, json, sys
 state, path = sys.argv[1:3]
 f = "%s/%s.json" % (state, hashlib.sha256(path.encode()).hexdigest())
