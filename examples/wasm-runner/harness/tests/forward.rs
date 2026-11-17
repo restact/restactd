@@ -1,4 +1,4 @@
-//! Every function of the six plugin interfaces reaches the host double through the runner exactly
+//! Every function of the six verb-tier plugin interfaces reaches the host double through the runner exactly
 //! as it does when restactd's engine runs the verb itself: same arguments, same answer, same trace.
 //! An error the double raises reaches the inner verb verbatim.
 use wasm_runner_harness::direct::Direct;

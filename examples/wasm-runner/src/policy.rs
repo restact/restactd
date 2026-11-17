@@ -11,7 +11,13 @@ use crate::codes::{DISALLOWED_IMPORT, INVALID_COMPONENT};
 pub const ALLOWED_IMPORT_PREFIXES: &[&str] =
     &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
 
-pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
+
+/// The two interfaces only an HTTP frame (mode 0x03) links, matched without the version.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
+pub fn is_http_interface(name: &str) -> bool {
+    matches!(interface(name), "rest-act:plugin/request" | "rest-act:plugin/response")
+}
 
 /// The context Wasmtime gives its own parse and validation errors inside `Component::new`.
 const PARSE_FAILED: &str = "failed to parse WebAssembly module: ";
@@ -125,6 +131,48 @@ mod tests {
                 "accept" => assert!(got.is_ok(), "{name}"),
                 _ => assert_eq!(got.unwrap_err().code, DISALLOWED_IMPORT, "{name}"),
             }
+        }
+    }
+
+    #[test]
+    fn the_http_interfaces_are_accepted_with_and_without_a_version() {
+        for n in ["rest-act:plugin/request@0.1.0", "rest-act:plugin/response@0.1.0", "rest-act:plugin/request", "rest-act:plugin/response"] {
+            assert!(check_imports(&[imp(n)]).is_ok(), "{n}");
+        }
+    }
+
+    /// The `0x01` refusal keys on this predicate, so it must see the names Wasmtime links to the host's `0.1.0`.
+    #[test]
+    fn the_http_predicate_matches_the_interface_without_its_version() {
+        for n in [
+            "rest-act:plugin/request",
+            "rest-act:plugin/response",
+            "rest-act:plugin/request@0.1.0",
+            "rest-act:plugin/response@0.1.1",
+            "rest-act:plugin/request@0.1.9",
+            "rest-act:plugin/request@0.1.0+build",
+        ] {
+            assert!(is_http_interface(n), "{n}");
+        }
+        for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex", "rest-act:plugin/host@0.1.0", "other:plugin/request@0.1.0", "request"] {
+            assert!(!is_http_interface(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_http_predicate_agrees_with_the_vectors_http_marker() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../tests/import-policy.json")).unwrap();
+        for e in doc["entries"].as_array().unwrap() {
+            let name = e["import"].as_str().unwrap();
+            assert_eq!(is_http_interface(name), e.get("host_rule").and_then(|v| v.as_str()) == Some("http"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_look_alike_of_an_http_interface_is_an_undefined_interface() {
+        for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex@0.1.0", "rest-act:plugin/requests"] {
+            let e = check_imports(&[imp(n)]).unwrap_err();
+            assert_eq!((e.code.as_str(), e.message.as_str()), (DISALLOWED_IMPORT, format!("module imports forbidden interface '{n}'").as_str()), "{n}");
         }
     }
 

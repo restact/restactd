@@ -787,7 +787,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     g.set("caller", caller)?;
 
     // request / response → the ambient HTTP view of the frame (ADR-0161 D6). Present in every mode;
-    // the host decides what a setter may do (a non-HTTP verb's setter is refused naming `http=true`).
+    // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
     let request_obj = Object::new(ctx.clone())?;
     request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
     request_obj.set(

@@ -1164,19 +1164,23 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     let empty = parent.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     let nofmt = parent.path().join("no-format");
-    std::fs::create_dir(&nofmt).unwrap();
-    std::fs::write(nofmt.join("objects.json"), "[]").unwrap();
+    std::fs::create_dir_all(nofmt.join("store")).unwrap();
+    std::fs::write(nofmt.join("store").join("objects.json"), "[]").unwrap();
     let foreign = parent.path().join("foreign-format");
-    std::fs::create_dir(&foreign).unwrap();
-    std::fs::write(foreign.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    std::fs::create_dir_all(foreign.join("store")).unwrap();
+    std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    // A format.json at the data dir's top level, not under store/, is refused.
+    let old_layout = parent.path().join("old-layout");
+    std::fs::create_dir(&old_layout).unwrap();
+    std::fs::write(old_layout.join("format.json"), r#"{"format":"restact-fsstore/1","createdAt":1}"#).unwrap();
     let afile = parent.path().join("a-file");
     std::fs::write(&afile, "x").unwrap();
     // A stamped root without `blobs/` and `state/`: opening the store would create them, and a
     // dry run only reads (D3), so both doors refuse and create nothing.
     let stamped = parent.path().join("stamped-incomplete");
-    std::fs::create_dir(&stamped).unwrap();
-    std::fs::copy(ok.path().join("format.json"), stamped.join("format.json")).unwrap();
-    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("a file", &afile), ("no blobs/state", &stamped)] {
+    std::fs::create_dir_all(stamped.join("store")).unwrap();
+    std::fs::copy(ok.path().join("store").join("format.json"), stamped.join("store").join("format.json")).unwrap();
+    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("old layout", &old_layout), ("a file", &afile), ("no blobs/state", &stamped)] {
         for extra in [&[][..], &["--dry-run"][..]] {
             let before = if dir.is_dir() { Some(tree(dir, false)) } else { None };
             let o = gogo(dir, "bob", "alice", "ws/acme", extra);
@@ -1194,8 +1198,8 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
         }
     }
     assert!(!missing.exists(), "the missing directory was created");
-    assert!(!empty.join("format.json").exists(), "a store was stamped into the empty directory");
-    assert!(!stamped.join("blobs").exists() && !stamped.join("state").exists(), "the store was completed");
+    assert!(!empty.join("store").exists() && !empty.join("format.json").exists(), "a store was stamped into the empty directory");
+    assert!(!stamped.join("store").join("blobs").exists() && !stamped.join("store").join("state").exists(), "the store was completed");
 }
 
 /// ADR-0131 D3 step 1 / D8: no `RESTACT_DATA_DIR` and no database URL is exit 2.
@@ -1270,7 +1274,7 @@ fn d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line()
         return;
     }
     let ro = |d: &Path, on: bool| {
-        std::fs::set_permissions(d.join("state"), std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+        std::fs::set_permissions(d.join("store").join("state"), std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
     };
     for json in [false, true] {
         let d = fresh(&plain_base());
@@ -1517,7 +1521,7 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         assert!(o.stdout.contains(&format!("\"objects\":{SUBTREE_OBJECTS}")), "{tag} {}", o.dump());
         let tallies: BTreeMap<String, serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(moved.path().join("object-counts.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(moved.path().join("store").join("object-counts.json")).unwrap()).unwrap();
         let counts: BTreeMap<&str, u64> = tallies.iter().filter_map(|(o, t)| Some((o.as_str(), t["n"].as_u64()?))).collect();
         assert_eq!((counts.get("alice"), counts.get("bob")), (Some(&4), Some(&1)), "{tag} counts after the move: {counts:?}");
         let h = boot(moved.path(), &auth_env(be, CAP));
