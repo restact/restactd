@@ -379,8 +379,8 @@ mod socket_filter;
 mod imp {
     use super::{ApplyStatus, ConfinePlan, FsGrant, CRATE_MAX_ABI};
     use landlock::{
-        make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetError, RulesetStatus, Scope, ABI,
+        make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetError, RulesetStatus, Scope, ABI,
     };
 
     fn crate_abi(n: u32) -> ABI {
@@ -495,6 +495,36 @@ mod imp {
             Ok(ApplyStatus { fully_enforced: status.ruleset == RulesetStatus::FullyEnforced, no_new_privs: status.no_new_privs })
         }
     }
+
+    /// A restriction that is only partly in force would read as protection it is not, so the child insists on all of it.
+    fn fully_enforced(status: &RestrictionStatus, what: &str) -> Result<(), String> {
+        if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+            return Err(format!("confinement: the kernel enforced only part of {what} ({:?}, no_new_privs={})", status.ruleset, status.no_new_privs));
+        }
+        Ok(())
+    }
+
+    /// Restrict the calling thread, and every thread and child it creates afterwards, to the descriptors it already
+    /// holds: every filesystem right is handled and none is granted, so no further `open` succeeds. Signals and
+    /// abstract UNIX sockets are scoped where the kernel can (ABI 6), and TCP `bind` and `connect` are refused
+    /// (ABI 4; Landlock covers TCP only, not MPTCP, UDP or SCTP). The caller must be single-threaded: a sibling
+    /// thread keeps no domain. The compile child uses it once its request and its memory map are open (ADR-0177).
+    pub fn restrict_to_open_files() -> Result<(), String> {
+        let err = |what: &str, e: &dyn std::fmt::Display| format!("compile child confinement: {what}: {e}");
+        let kernel = kernel_abi().ok_or_else(|| "compile child confinement: the kernel offers no Landlock".to_string())?;
+        let abi = crate_abi(kernel);
+        let mut rs = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
+        rs = rs.handle_access(AccessFs::from_all(abi)).map_err(|e| err("handling the filesystem rights", &e))?;
+        // No port rule is added, so every TCP bind and connect is refused (below ABI 4 the kernel cannot confine it).
+        if kernel >= 4 {
+            rs = rs.handle_access(AccessNet::from_all(abi)).map_err(|e| err("handling TCP", &e))?;
+        }
+        if kernel >= 6 {
+            rs = rs.scope(Scope::Signal | Scope::AbstractUnixSocket).map_err(|e| err("scoping signals and abstract sockets", &e))?;
+        }
+        let status = rs.create().map_err(|e| err("creating the ruleset", &e))?.restrict_self().map_err(|e| err("restricting this thread", &e))?;
+        fully_enforced(&status, "the child's domain")
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -515,9 +545,13 @@ mod imp {
             Err("worker confinement: Landlock is available on Linux only".to_string())
         }
     }
+
+    pub fn restrict_to_open_files() -> Result<(), String> {
+        Err("compile child confinement: Landlock is available on Linux only".to_string())
+    }
 }
 
-pub use imp::kernel_abi;
+pub use imp::{kernel_abi, restrict_to_open_files};
 
 /// What the kernel enforced after [`ConfinePlan::apply_reporting`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

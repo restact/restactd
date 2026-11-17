@@ -57,15 +57,27 @@ fn instant_of_unix_ms(ms: u64) -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_millis(ms.saturating_sub(now_ms))
 }
 
+/// The compile child's domain follows the worker's own decision (ADR-0177): a confined worker's child must confine
+/// too, and a worker the parent told to skip spawns a child that skips. `Undecided` never reaches here (the worker
+/// refused it); were it to, the child confines rather than run open.
+pub(crate) fn worker_child_domain(c: &crate::confine::WireConfinement) -> compile_child::ChildDomain {
+    use crate::confine::WireConfinement;
+    match c {
+        WireConfinement::Apply(_) => compile_child::ChildDomain::Required,
+        WireConfinement::Skip => compile_child::ChildDomain::Off,
+        WireConfinement::Undecided => compile_child::ChildDomain::Required,
+    }
+}
+
 /// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
 /// handed over and never the worker's own environment, inside the parent instance's slot files, spawning the
 /// binary the parent resolved. A hand-over the worker cannot install is refused: compiling in this process
 /// would skip the memory cap.
-fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile) -> Result<(), String> {
+fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile, domain: compile_child::ChildDomain) -> Result<(), String> {
     let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else {
         return Err("compile hand-over names no valid instance".into());
     };
-    let cfg = compile_child::ChildConfig::new(c.exe.clone()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
+    let cfg = compile_child::ChildConfig::new(c.exe.clone()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap).domain(domain);
     exec.set_compile_mode(compile_child::CompileMode::Child(cfg));
     let files = compile_cache::slots::SlotFiles::new(root.join("slots").join(id), c.slots);
     exec.set_compile_scheduler(compile_cache::sched::Scheduler::with_slot_files(c.slots, c.cpu_seconds, files));
@@ -240,7 +252,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
         if let Some(c) = &req.compile {
             let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
-            install_worker_compile(&mut exec, root, c).map_err(|m| anyhow::anyhow!(m))?;
+            install_worker_compile(&mut exec, root, c, worker_child_domain(&req.confinement)).map_err(|m| anyhow::anyhow!(m))?;
         }
         exec.set_ancestry_guard(ancestry_guard);
         if let Some(ms) = req.deadline_unix_ms {

@@ -1200,6 +1200,23 @@ pub(crate) async fn serve(
     }
 }
 
+/// The one `ChildConfig` this host compiles through: the resolved limits and the mode the variables name.
+pub(crate) fn host_child_config(
+    exe: std::path::PathBuf,
+    memory_mb: u64,
+    cpu_seconds: u32,
+    get: impl Fn(&str) -> Option<String>,
+) -> crate::compile_child::ChildConfig {
+    crate::compile_child::ChildConfig::new(exe).memory_mb(memory_mb).cpu_seconds(cpu_seconds).domain(compile_child_domain(get))
+}
+
+/// The domain of the compile child this host spawns itself (ADR-0177): the isolation and confinement variables
+/// through `child_domain`. A junk value reads as unset here; boot refuses it a few lines later.
+pub(crate) fn compile_child_domain(get: impl Fn(&str) -> Option<String>) -> crate::compile_child::ChildDomain {
+    let isolation = get("RESTACT_ISOLATION").is_some_and(|v| v == "process");
+    crate::compile_child::child_domain(isolation, get(confine::VARIABLE).as_deref())
+}
+
 /// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
 /// child under a scheduler from here on. Returns the switch that lets boot's own compiles use the child's threads.
 fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::path::PathBuf>) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
@@ -1243,10 +1260,12 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
             if platform == boot::Platform::MacOs { "not enforced on this platform".to_string() } else { "enforced".to_string() }
         }
     };
+    let cfg = host_child_config(exe, limits.memory_mb, limits.cpu_seconds, |k| std::env::var(k).ok());
+    let domain = crate::compile_child::describe_domain(cfg.domain_mode(), confine::kernel_abi());
     let (baseline_mb, oom_applied) = report.map_or((0, false), |r| (r.baseline_kib.div_ceil(1024), r.oom_score_adj == 1000));
     tracing::info!(
         target: TARGET,
-        "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={}",
+        "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={} child domain={domain}",
         limits.memory_mb,
         limits.cpu_seconds,
         limits.concurrency,
@@ -1267,7 +1286,6 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
             limits.cpu_seconds
         );
     }
-    let cfg = ChildConfig::new(exe).memory_mb(limits.memory_mb).cpu_seconds(limits.cpu_seconds);
     wexec.set_compile_mode(CompileMode::Child(cfg));
     wexec.set_compile_scheduler(compile_cache::sched::Scheduler::new(limits.concurrency as usize, limits.cpu_seconds));
     let parallel = wexec.compile_parallel_flag();
