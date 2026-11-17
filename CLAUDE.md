@@ -265,8 +265,9 @@ features and runs against any compliant server.
   dispatched, and the implementer makes them pass without weakening them. **code-reviewer**
   reviews every task's diff before it is done; findings are fixed and re-reviewed. docs-keeper
   updates docs as part of every program close, not after.
-- **Model tiers:** implementers run on sonnet; design, review and board work (architect,
-  code-reviewer, `board-*`) runs on Opus at `effort: xhigh`. **No agent runs on Fable** (Chris,
+- **Model tiers:** implementers run on sonnet (`host-engineer` at `effort: high`); design, review and
+  board work (architect, code-reviewer, the voting `board-*` experts) runs on Opus at `effort: xhigh`;
+  `board-researcher` runs on sonnet (Chris, 2026-11-17). **No agent runs on Fable** (Chris,
   2026-09-08: Fable is for the main session only). Each agent file pins its `model:`. A dispatch
   of a non-roster type (general-purpose, Explore, Plan) must set `model:` explicitly, or it
   inherits the main session's model.
