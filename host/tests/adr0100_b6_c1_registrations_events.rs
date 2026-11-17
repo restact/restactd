@@ -624,7 +624,7 @@ fn b6c1_durable_persist_failure_stderr_byte_identical() {
         "the baseline publish (state/ still writable) must not fail; stderr:\n{before}"
     );
 
-    let state_dir = host.data.path().join("state");
+    let state_dir = host.data.path().join("store").join("state");
     assert!(
         state_dir.is_dir(),
         "FsStore must have created state/ at {}",
@@ -830,7 +830,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
     );
     assert_eq!(host.post_route("b6c1dj:pub", ""), 200);
     host.settle();
-    let state_dir = host.data.path().join("state");
+    let state_dir = host.data.path().join("store").join("state");
     assert!(state_dir.is_dir());
     let _guard = ChmodRestoreGuard::lock_down(&state_dir);
     assert_eq!(host.post_route("b6c1dj:pub", ""), 200);
@@ -1008,7 +1008,7 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
     );
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
     host.settle();
-    let state_dir = host.data.path().join("state");
+    let state_dir = host.data.path().join("store").join("state");
     let _guard = ChmodRestoreGuard::lock_down(&state_dir);
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
     std::thread::sleep(Duration::from_millis(500));

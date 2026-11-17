@@ -125,7 +125,7 @@ pub const STRIPPED_ENV: &[&str] = &[
 pub fn seed_stripe_key(data: &std::path::Path) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let dir = data.join("locks");
+    let dir = data.join("store").join("locks");
     std::fs::create_dir_all(&dir).expect("locks dir");
     let path = dir.join("stripe.key");
     if path.exists() {
