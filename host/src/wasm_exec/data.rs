@@ -1617,6 +1617,10 @@ impl ExecCtx {
 
     /// A strict ancestor's raw attrs, read once per open [`AncestorMemoScope`] (a plain store read when
     /// none is open). Faults are never memoised, so they fail closed on every call as before.
+    ///
+    /// A miss also drops every memoised ancestor of `path`: they were read before `path`, and a
+    /// record read now must be judged by its governing ancestors as they stand now, as an unmemoised
+    /// walk (nearest first) would judge it.
     fn ancestor_attrs(&self, path: &str) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
         if let Some(hit) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned())) {
             return Ok(hit);
@@ -1625,6 +1629,7 @@ impl ExecCtx {
         ANCESTOR_MEMO.with(|m| {
             if let Some(m) = m.borrow_mut().as_mut() {
                 m.misses += 1;
+                m.attrs.retain(|k, _| !is_strict_ancestor(k, path));
                 m.attrs.insert(path.to_string(), fresh.clone());
             }
         });
@@ -1650,9 +1655,8 @@ impl ExecCtx {
         principal: &Principal,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
         for ancestor in ancestor_paths(object_path) {
-            // Read before the mount skip: the memo stays a nearest-first prefix, so a
-            // policy anchor above a slot is never cached before the slot it governs, and
-            // a fault on the slot fails closed.
+            // Read before the mount skip, as an unmemoised walk does, so a fault on the
+            // slot fails closed and the slot's read refreshes the anchors above it.
             match self.ancestor_attrs(&ancestor) {
                 Ok(attrs) => {
                     // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
@@ -4614,6 +4618,13 @@ const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
 
+/// Whether `anc` is a strict ancestor path of `path` (a whole-segment prefix).
+fn is_strict_ancestor(anc: &str, path: &str) -> bool {
+    path.len() > anc.len() && path.starts_with(anc) && path.as_bytes()[anc.len()] == b'/'
+}
+
+/// The memo's soundness rule: a memoised record is only ever used to judge records read before it.
+/// A fresh read of `path` therefore evicts the memoised ancestors of `path` (see `ancestor_attrs`).
 #[derive(Default)]
 struct AncestorMemo {
     attrs: std::collections::HashMap<String, std::rc::Rc<crate::store::Attrs>>,
