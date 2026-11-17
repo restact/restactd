@@ -718,7 +718,8 @@ impl RestactMcpServer {
                 None,
             ));
         };
-        let route = route.to_string();
+        // The `a/:x` spelling is the route `a:x`, as on `/v1`.
+        let route = crate::registry::join_verb_alias(route).into_owned();
 
         // HTTP parity (ADR-0138 D7): a dot segment is `400 invalid-input`, an unaddressable route
         // `404 not-found`, a route that resolves to no verb `404 verb-not-deployed`.
