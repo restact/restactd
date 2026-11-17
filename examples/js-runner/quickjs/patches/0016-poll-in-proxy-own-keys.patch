@@ -12,51 +12,52 @@ seconds, and the cost grows with the square, so a few hundred thousand keys
 
 The comparisons are counted in steps of one key, charged 32 to the unit and
 polled once a window of 2,048 has built up, and the key read from the returned
-array and the lookup of a target property count as a few keys each. A stop
-frees the keys read so far through the function's existing failure exit.
-Reflect.ownKeys, Object.keys and the like then make a value of each key of a
-proxy, which is as slow as the checks per key, so that loop charges them a
-chunk at a time too. The invariant check's scan is out of line, because
-inlined in this function its loop compiles to code a tenth slower.
+array and the lookup of a target property count as a few keys each, whether
+the target keeps the property or not. A stop frees the keys read so far
+through the function's existing failure exit. Reflect.ownKeys, Object.keys and
+the like then make a value of each key, about 1,000 fuel for an object's and
+1,700 for a proxy's, so that loop charges them a chunk at a time for every
+object. The invariant check's scan is out of line, because inlined in this
+function its loop compiles to code a tenth slower.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 48 ++++++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 46 insertions(+), 2 deletions(-)
+ quickjs.c | 49 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c6eded9..b1b3dfd 100644
+index cf082dc..4ce329d 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8818,6 +8818,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
- #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
- #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like: a generic Get of the length and of the element (about 500 fuel) */
+@@ -8820,6 +8820,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+ #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 +#define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 +#define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
 +#define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
 +#define JS_POLL_KEYS_LOOKUP_STEPS  32 /* the flags of one target property (about 800 fuel) */
 +#define JS_POLL_KEYS_SCAN_SHIFT    3 /* the final pass over the keys: 8 keys a step (about 3 fuel each) */
-+#define JS_POLL_NAMES_ITEM_UNITS   2 /* one name of a proxy's ownKeys made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
++#define JS_POLL_NAMES_ITEM_UNITS   2 /* one name made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
  #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
  #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
  #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
-@@ -41945,6 +41951,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -41967,6 +41973,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
          goto exception;
      for(j = i = 0; i < len; i++) {
          JSAtom atom = atoms[i].atom;
-+        /* a proxy's ownKeys hands back as many names as it likes, checked above and made into values here */
-+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 && p->class_id == JS_CLASS_PROXY &&
++        /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
++        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
 +            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_NAMES_ITEM_UNITS))
 +            goto exception;
          if (flags & JS_GPN_ENUM_ONLY) {
              int desc_flags, res;
  
-@@ -53775,6 +53785,17 @@ static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
+@@ -53807,6 +53817,28 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
+     return -1;
  }
  
- /* return the index of the property or -1 if not found */
 +/* the scan of the invariant check, out of line: kept in the big function it compiles to a slower loop */
 +static no_inline int find_prop_key_noinline(const JSPropertyEnum *tab, int n, JSAtom atom)
 +{
@@ -68,13 +69,6 @@ index c6eded9..b1b3dfd 100644
 +    return -1;
 +}
 +
- static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
- {
-     int i;
-@@ -53785,6 +53806,17 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
-     return -1;
- }
- 
 +/* The work of ownKeys' checks is counted in steps, one key compared (about 7 fuel) or a fraction of a lookup or an
 +   atom made, and charged a window of them at a time. Nonzero means the handler stopped it. */
 +static no_inline __exception int js_keys_flush(JSContext *ctx, int *work)
@@ -89,7 +83,7 @@ index c6eded9..b1b3dfd 100644
  static int js_proxy_get_own_property_names(JSContext *ctx,
                                             JSPropertyEnum **ptab,
                                             uint32_t *plen,
-@@ -53796,6 +53828,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53818,6 +53850,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      JSPropertyEnum *tab, *tab2;
      JSAtom atom;
      int res, is_extensible, idx;
@@ -97,7 +91,7 @@ index c6eded9..b1b3dfd 100644
  
      s = get_proxy_method(ctx, &method, obj, JS_ATOM_ownKeys);
      if (!s)
-@@ -53822,6 +53855,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53844,6 +53877,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      if (js_get_length32(ctx, &target_len, prop_array))
          goto fail;
      for(i = 0; i < target_len; i++) {
@@ -107,7 +101,7 @@ index c6eded9..b1b3dfd 100644
          val = JS_GetPropertyUint32(ctx, prop_array, i);
          if (JS_IsException(val))
              goto fail;
-@@ -53863,6 +53899,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53885,6 +53921,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
              JS_ThrowTypeError(ctx, "proxy: duplicate property");
              goto fail;
          }
@@ -117,7 +111,7 @@ index c6eded9..b1b3dfd 100644
      }
  
      is_extensible = JS_IsExtensible(ctx, s->target);
-@@ -53883,14 +53922,15 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53905,14 +53944,16 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
              goto fail;
          }
          {
@@ -131,11 +125,12 @@ index c6eded9..b1b3dfd 100644
                  if (!(desc_flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
 -                    idx = find_prop_key(tab, len, tab2[i].atom);
 +                    idx = find_prop_key_noinline(tab, len, tab2[i].atom);
++                    /* charged after the scan, which is at most len keys: the heap bounds it */
 +                    steps += idx >= 0 ? idx + 1 : len;
                      if (idx < 0) {
                          JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");
                          goto fail;
-@@ -53900,6 +53940,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53922,6 +53963,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                          tab[idx].is_enumerable = true;
                  }
              }
@@ -144,7 +139,7 @@ index c6eded9..b1b3dfd 100644
          }
      }
      if (!is_extensible) {
-@@ -53910,6 +53952,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53932,6 +53975,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                  goto fail;
              }
          }

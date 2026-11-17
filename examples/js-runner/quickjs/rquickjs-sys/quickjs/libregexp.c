@@ -74,15 +74,13 @@ typedef enum {
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
 #define INTERRUPT_COUNTER_INIT 10000
-/* An exec that reports to the embedder takes its steps (a loop iteration, a backtrack, 8 compared characters) from a
-   count the embedder keeps and hands over a window of them at a time. */
-#define LRE_STEPS_WINDOW 256
 /* characters of a back-reference compared per poll, and the characters one
    step stands for (a compare is a few instructions a character; a step is a
    loop iteration or a backtrack, about 8 times as much) */
 #define LRE_BACKREF_CHUNK 2048
 #define LRE_BACKREF_CHARS_SHIFT 3
-#define LRE_BACKREF_SMALL 64 /* bytes of a capture compared without a charge of its own */
+#define LRE_BACKREF_SMALL 64 /* bytes of a capture compared in one piece, with no poll between */
+#define LRE_BACKREF_FREE 32 /* bytes of a matched capture that a back-reference does not charge */
 
 /* unicode code points */
 #define CP_LS   0x2028
@@ -3286,7 +3284,6 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                     /* test the first not empty capture */
                     if (cptr1_start && cptr1_end) {
                         if ((size_t)(cptr1_end - cptr1_start) <= LRE_BACKREF_SMALL) {
-                            /* a short capture is compared as it always was: the backtrack that led here is a step */
                             if (opcode == REOP_back_reference ||
                                 opcode == REOP_back_reference_i) {
                                 cptr1 = cptr1_start;
@@ -3317,6 +3314,12 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                                         goto no_match;
                                 }
                             }
+                            /* A capture of more than LRE_BACKREF_FREE bytes that matched is charged like a long
+                               one, so a pattern of thousands of them is too. A mismatch ends in a backtrack, which
+                               is a step, and a shorter capture costs about what a few literals do. */
+                            if (cptr1_end - cptr1_start > LRE_BACKREF_FREE &&
+                                lre_poll_steps(s, BACKREF_STEPS(cptr1_end - cptr1_start)))
+                                return LRE_RET_TIMEOUT;
                             break;
                         }
                         if (opcode == REOP_back_reference ||

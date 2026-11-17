@@ -2932,6 +2932,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
         return NULL;
     }
     ctx->rt = rt;
+    ctx->regexp_steps = LRE_STEPS_WINDOW;
     list_add_tail(&ctx->link, &rt->context_list);
     for(i = 0; i < rt->class_count; i++)
         ctx->class_proto[i] = JS_NULL;
@@ -8816,14 +8817,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
 #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
 #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
-#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like: a generic Get of the length and of the element (about 500 fuel) */
 #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+#define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
 #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
 #define JS_POLL_KEYS_LOOKUP_STEPS  32 /* the flags of one target property (about 800 fuel) */
 #define JS_POLL_KEYS_SCAN_SHIFT    3 /* the final pass over the keys: 8 keys a step (about 3 fuel each) */
-#define JS_POLL_NAMES_ITEM_UNITS   2 /* one name of a proxy's ownKeys made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
+#define JS_POLL_NAMES_ITEM_UNITS   2 /* one name made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
 #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
 #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
 #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
@@ -17371,10 +17373,12 @@ static JSValue JS_GetIterator(JSContext *ctx, JSValueConst obj, bool is_async)
     return ret;
 }
 
-/* return *pdone = 2 if the iterator object is not parsed */
-static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
-                                JSValueConst method,
-                                int argc, JSValueConst *argv, int *pdone)
+/* return *pdone = 2 if the iterator object is not parsed. `poll`: a built-in iterator's step is not a call, so
+   JS_CallInternal does not poll for it; a native consumer's loop earns a unit a step here. The bytecode for-of
+   passes false (its loop polls). */
+static inline __attribute__((always_inline))
+JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst method,
+                          int argc, JSValueConst *argv, int *pdone, bool poll)
 {
     JSValue obj;
 
@@ -17391,6 +17395,10 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
             if (argc == 0) {
                 args[0] = JS_UNDEFINED;
                 argv = args;
+            }
+            if (poll && js_poll_small(ctx, JS_POLL_ITERATOR_STEP_UNITS)) {
+                *pdone = false;
+                return JS_EXCEPTION;
             }
             func = p->u.cfunc.c_function;
             return func.iterator_next(ctx, enum_obj, argc, argv,
@@ -17412,14 +17420,21 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
     return JS_EXCEPTION;
 }
 
-static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
-                               JSValueConst method,
-                               int argc, JSValueConst *argv, int *pdone)
+static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+                                JSValueConst method,
+                                int argc, JSValueConst *argv, int *pdone)
+{
+    return js_iterator_next2(ctx, enum_obj, method, argc, argv, pdone, true);
+}
+
+static inline __attribute__((always_inline))
+JSValue js_iterator_next(JSContext *ctx, JSValueConst enum_obj, JSValueConst method,
+                         int argc, JSValueConst *argv, int *pdone, bool poll)
 {
     JSValue obj, value, done_val;
     int done;
 
-    obj = JS_IteratorNext2(ctx, enum_obj, method, argc, argv, &done);
+    obj = js_iterator_next2(ctx, enum_obj, method, argc, argv, &done, poll);
     if (JS_IsException(obj))
         goto fail;
     if (likely(done == 0)) {
@@ -17445,6 +17460,13 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
     JS_FreeValue(ctx, obj);
     *pdone = false;
     return JS_EXCEPTION;
+}
+
+static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+                               JSValueConst method,
+                               int argc, JSValueConst *argv, int *pdone)
+{
+    return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, true);
 }
 
 /* return < 0 in case of exception */
@@ -17519,7 +17541,7 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
     int done = 1;
 
     if (likely(!JS_IsUndefined(sp[offset]))) {
-        value = JS_IteratorNext(ctx, sp[offset], sp[offset + 1], 0, NULL, &done);
+        value = js_iterator_next(ctx, sp[offset], sp[offset + 1], 0, NULL, &done, false);
         if (JS_IsException(value))
             done = -1;
         if (done) {
@@ -41951,8 +41973,8 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
         goto exception;
     for(j = i = 0; i < len; i++) {
         JSAtom atom = atoms[i].atom;
-        /* a proxy's ownKeys hands back as many names as it likes, checked above and made into values here */
-        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 && p->class_id == JS_CLASS_PROXY &&
+        /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
             js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_NAMES_ITEM_UNITS))
             goto exception;
         if (flags & JS_GPN_ENUM_ONLY) {
@@ -51042,7 +51064,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
         }
         last_index = end;
     }
-    if (js_buffer_append(ctx, b, str, next_src_pos, str->len) || js_poll_debited(ctx))
+    if (js_buffer_append(ctx, b, str, next_src_pos, str->len))
         goto fail;
     JS_FreeValue(ctx, str_val);
     js_free(ctx, capture);
@@ -53785,8 +53807,7 @@ static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
 }
 
 /* return the index of the property or -1 if not found */
-/* the scan of the invariant check, out of line: kept in the big function it compiles to a slower loop */
-static no_inline int find_prop_key_noinline(const JSPropertyEnum *tab, int n, JSAtom atom)
+static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
 {
     int i;
     for(i = 0; i < n; i++) {
@@ -53796,7 +53817,8 @@ static no_inline int find_prop_key_noinline(const JSPropertyEnum *tab, int n, JS
     return -1;
 }
 
-static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
+/* the scan of the invariant check, out of line: kept in the big function it compiles to a slower loop */
+static no_inline int find_prop_key_noinline(const JSPropertyEnum *tab, int n, JSAtom atom)
 {
     int i;
     for(i = 0; i < n; i++) {
@@ -53930,6 +53952,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
             if (res) {  /* safety, property should be found */
                 if (!(desc_flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
                     idx = find_prop_key_noinline(tab, len, tab2[i].atom);
+                    /* charged after the scan, which is at most len keys: the heap bounds it */
                     steps += idx >= 0 ? idx + 1 : len;
                     if (idx < 0) {
                         JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");

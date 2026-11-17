@@ -61,6 +61,8 @@ const char *lre_get_groupnames(const uint8_t *bc_buf);
 int lre_exec(uint8_t **capture,
              const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
              int cbuf_type, void *opaque);
+/* The steps an exec that reports to the embedder takes from *pending before it hands them over. */
+#define LRE_STEPS_WINDOW 256
 /* lre_exec that reports its work instead of calling lre_check_timeout once per 10,000 steps. Each loop iteration,
    backtrack and a few compared characters take from *pending, which the embedder keeps between calls; when it runs
    out, charge gets the steps done (a window of them) and refills it, and a non zero answer stops the match
