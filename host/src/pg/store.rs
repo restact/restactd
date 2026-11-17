@@ -1712,7 +1712,7 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         self.backend.block(async move {
             // `host_keys` is deliberately absent: a reset wipes data, not the host's page-token
-            // key, which every node shares (ADR-0071 A4).
+            // key, which every node shares (ADR-0071 A4). `identity_mode` stays with the identity key.
             // TRUNCATE every table. NOT `RESTART IDENTITY`: the event_log bigserial
             // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
             // sequences keep advancing across a wipe.
@@ -1801,11 +1801,29 @@ impl Store for PgStore {
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
         self.put_host_key("identity-id", id, true)
     }
+
     fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
-        Ok(None)
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let got: Option<String> = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1")
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            got.map(|m| crate::identity::IdentityMode::parse(&m).ok_or_else(|| io::Error::other("identity_mode holds an unknown mode")))
+                .transpose()
+        })
     }
-    fn put_identity_mode(&self, _mode: crate::identity::IdentityMode) -> io::Result<()> {
-        Ok(())
+
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            sqlx::query("INSERT INTO identity_mode (id, mode) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET mode = EXCLUDED.mode")
+                .bind(mode.as_str())
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        })
     }
 
     fn checkpoint(&self, _dest: &Path) -> io::Result<()> {

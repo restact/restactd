@@ -2033,11 +2033,9 @@ pub trait Store: Send + Sync {
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()>;
 
     /// The identity mode the store's data was written under, if recorded (ADR-0173 D3).
-    #[allow(dead_code)] // unread until the boot resolution lands
     fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>>;
 
     /// Record the identity mode: an upsert.
-    #[allow(dead_code)] // unwritten until the boot resolution lands
     fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()>;
 
     /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
@@ -2452,9 +2450,10 @@ pub struct MemStore {
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
-    /// The identity key and its id (ADR-0173 D3); `wipe_all` leaves both.
+    /// The identity key, its id and the mode the data was written under (ADR-0173 D3); `wipe_all` leaves all three.
     identity_key: Mutex<Option<[u8; 32]>>,
     identity_key_id: Mutex<Option<[u8; 32]>>,
+    identity_mode: Mutex<Option<crate::identity::IdentityMode>>,
     /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
     /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
     /// by observing this counter's delta across two calls, rather than by timing
@@ -2923,9 +2922,10 @@ impl Store for MemStore {
         Ok(())
     }
     fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
-        Ok(None)
+        Ok(*self.identity_mode.lock_safe())
     }
-    fn put_identity_mode(&self, _mode: crate::identity::IdentityMode) -> io::Result<()> {
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()> {
+        *self.identity_mode.lock_safe() = Some(mode);
         Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
@@ -4657,8 +4657,8 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                // The key id stays with the key: a reset keeps the key, so a later checkpoint must still name it (ADR-0173 D3).
-                } else if name != FORMAT_FILE && name != WEBHOOK_REPLAY_LOG && name != IDENTITY_KEY_ID_FILE {
+                // The key id and the mode stay with the key: a reset keeps the key, so a later checkpoint must still name them (ADR-0173 D3).
+                } else if name != FORMAT_FILE && name != WEBHOOK_REPLAY_LOG && name != IDENTITY_KEY_ID_FILE && name != IDENTITY_MODE_FILE {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4750,10 +4750,21 @@ impl Store for FsStore {
         write_atomic(&self.root_dir().join(IDENTITY_KEY_ID_FILE), id)
     }
     fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
-        Ok(None)
+        // Same bounded, no-symlink read as the key id: a planted file can neither redirect nor flood it.
+        let bad = |why: &str| io::Error::other(format!("{IDENTITY_MODE_FILE} {why}"));
+        match crate::datadir_lock::open_regular(&self.root_dir().join(IDENTITY_MODE_FILE)) {
+            Ok(f) => {
+                let mut b = Vec::new();
+                io::Read::read_to_end(&mut io::Read::take(f, 16), &mut b)?;
+                let text = std::str::from_utf8(&b).map_err(|_| bad("is not UTF-8"))?;
+                crate::identity::IdentityMode::parse(text).map(Some).ok_or_else(|| bad("is not `pairwise` or `real`"))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
-    fn put_identity_mode(&self, _mode: crate::identity::IdentityMode) -> io::Result<()> {
-        Ok(())
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()> {
+        write_atomic(&self.root_dir().join(IDENTITY_MODE_FILE), format!("{}\n", mode.as_str()).as_bytes())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
@@ -4807,7 +4818,6 @@ pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
 pub(crate) const IDENTITY_KEY_ID_FILE: &str = "identity.key-id";
 /// The identity mode a store was written under: `pairwise` or `real` (ADR-0173 D3).
-#[allow(dead_code)] // read by the tests until the Fs store uses it
 pub(crate) const IDENTITY_MODE_FILE: &str = "identity.mode";
 
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
@@ -4819,7 +4829,7 @@ pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
 /// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
 /// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
 /// The derived `object-counts.json` is left out on purpose: the boot recount rebuilds it from the rows.
-pub(crate) const STORE_ARTIFACTS: [&str; 9] = [
+pub(crate) const STORE_ARTIFACTS: [&str; 10] = [
     "blobs",
     "state",
     "deployments.json",
@@ -4828,6 +4838,7 @@ pub(crate) const STORE_ARTIFACTS: [&str; 9] = [
     "grants.json",
     WEBHOOK_REPLAY_LOG,
     IDENTITY_KEY_ID_FILE,
+    IDENTITY_MODE_FILE,
     FORMAT_FILE,
 ];
 

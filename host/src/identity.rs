@@ -120,12 +120,34 @@ pub(crate) fn claims_from(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<St
 
 /// What a verb reads of its caller's identity: a per-owner identifier, or the real subject
 /// (`RESTACT_IDENTITY_DISCLOSE_REAL`). The store records the mode its data was written under.
-// Dead in non-test builds until the boot resolution and the command read it; the implementer removes the allow.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdentityMode {
     Pairwise,
     Real,
+}
+
+impl IdentityMode {
+    /// The mode a host configured to disclose (or not) runs under.
+    pub(crate) fn of(disclose_real: bool) -> Self {
+        if disclose_real { Self::Real } else { Self::Pairwise }
+    }
+
+    /// The name the record, the command and the refusals use.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pairwise => "pairwise",
+            Self::Real => "real",
+        }
+    }
+
+    /// A recorded or typed name; one trailing newline is tolerated, nothing else.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text.strip_suffix('\n').unwrap_or(text) {
+            "pairwise" => Some(Self::Pairwise),
+            "real" => Some(Self::Real),
+            _ => None,
+        }
+    }
 }
 
 /// The boot resolution of the identity key (ADR-0173 D3): the key a host runs with, and whether this boot
@@ -135,11 +157,36 @@ pub(crate) struct BootKey {
     pub(crate) created: bool,
 }
 
-/// Decide the key a boot runs with from the store's data, key and key id. `holds_data` is read first: a node of
-/// this build stores the key before it writes data, so data seen before the key read implies a key.
+/// Decide the key a boot runs with from the store's data, recorded mode, key and key id. A store holding data
+/// refuses a boot whose mode differs from the recorded one, before any key row is read; the configured mode is
+/// recorded once the boot is accepted.
 pub(crate) fn resolve_boot_key(store: &dyn crate::store::Store, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {
-    let io = |e: std::io::Error| format!("identity key: {e}");
+    let io = |e: std::io::Error| format!("identity mode: {e}");
+    let want = IdentityMode::of(disclose_real);
+    // `holds_data` is read first: a node of this build stores the key before it writes data, so data seen
+    // before the key read implies a key.
     let data = store.holds_data().map_err(io)?;
+    let recorded = store.identity_mode().map_err(io)?;
+    if let (true, Some(was)) = (data, recorded) {
+        if was != want {
+            return Err(format!(
+                "identity mode: this store's data was written under the {was} identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for {want}. \
+                 Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run \
+                 `restactd identity-key mode {want}`, which changes every identifier verbs read.",
+                was = was.as_str(),
+                want = want.as_str(),
+            ));
+        }
+    }
+    let boot = resolve_key_rows(store, data, disclose_real, fresh)?;
+    if recorded != Some(want) {
+        store.put_identity_mode(want).map_err(io)?;
+    }
+    Ok(boot)
+}
+
+fn resolve_key_rows(store: &dyn crate::store::Store, data: bool, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {
+    let io = |e: std::io::Error| format!("identity key: {e}");
     // A key file that fails its checks refuses in every row, disclosing or not.
     let loaded = store.load_identity_key().map_err(io)?;
     if !data {

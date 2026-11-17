@@ -204,7 +204,7 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
     assert!(pos("state") < pos("webhook-replay.log"), "the replay log comes after state/: {names:?}");
     assert!(pos("webhook-replay.log") < pos("blobs"), "and before blobs/: {names:?}");
     assert!(pos("state") < pos("blobs"), "state/ comes before blobs/: {names:?}");
-    assert_eq!(names.len(), 9, "exactly the nine artifacts: {names:?}");
+    assert_eq!(names.len(), 10, "exactly the ten artifacts: {names:?}");
 
     let snap_root = tempfile::tempdir().unwrap();
     let snap = snap_root.path().join("snap");

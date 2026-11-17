@@ -220,6 +220,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_cli_egress = restactd.host.cli -> restactd.host.egress "uses" "" "Minor"
         r_cli_events = restactd.host.cli -> restactd.host.events "uses" "" "Minor"
         r_cli_executors = restactd.host.cli -> restactd.host.executors "uses" "" "Minor"
+        r_cli_identity = restactd.host.cli -> restactd.host.identity "uses" "" "Minor"
         r_cli_pg = restactd.host.cli -> restactd.host.pg "uses" "" "Minor"
         r_cli_reown = restactd.host.cli -> restactd.host.reown "uses" "" "Minor"
         r_cli_shared_state = restactd.host.cli -> restactd.host.shared_state "uses" "" "Minor"

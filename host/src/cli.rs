@@ -175,6 +175,25 @@ enum IdentityKeyCmd {
         #[arg(long)]
         replace: bool,
     },
+    /// Switch the identity mode the store's data is read under, pairwise or real
+    ///
+    /// A host whose RESTACT_IDENTITY_DISCLOSE_REAL disagrees with the recorded mode refuses to start;
+    /// this changes the record. Every identifier verbs read changes with it. Run it with the server
+    /// stopped: a filesystem store takes the data directory lock, and on PostgreSQL stop every node
+    /// first. It never prints the key. Exit codes: 0 switched; 1 refused, pairwise needs a key (run
+    /// `identity-key create` first); 2 usage, or an in-memory host; 3 the store is already that mode
+    /// and nothing changed; 6 busy, a server holds the data directory.
+    Mode {
+        /// pairwise gives verbs per-owner identifiers (needs a key); real gives them the real identity
+        #[arg(value_enum)]
+        mode: ModeArg,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ModeArg {
+    Pairwise,
+    Real,
 }
 
 #[derive(Subcommand)]
@@ -310,6 +329,22 @@ fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
     std::process::ExitCode::from(code)
 }
 
+/// Run `identity-key mode`: one stderr line, never the key.
+fn run_identity_key_mode(mode: ModeArg) -> std::process::ExitCode {
+    let mode = match mode {
+        ModeArg::Pairwise => crate::identity::IdentityMode::Pairwise,
+        ModeArg::Real => crate::identity::IdentityMode::Real,
+    };
+    let name = mode.as_str();
+    let (code, msg) = match identity_key::run_mode(mode) {
+        Ok(identity_key::ModeDone::Switched) => (0, format!("switched the identity mode to {name}; every identifier verbs read has changed")),
+        Ok(identity_key::ModeDone::Already) => (3, format!("the identity mode is already {name}; nothing changed")),
+        Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
+    };
+    eprintln!("restactd identity-key: {msg}");
+    std::process::ExitCode::from(code)
+}
+
 /// Run `token mint`: the token (or the JSON object) alone on stdout, a refusal as one stderr line.
 fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
     match token::mint(args) {
@@ -352,6 +387,7 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
         }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
         Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => Ok(run_identity_key_create(replace)),
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => Ok(run_identity_key_mode(mode)),
         Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
             Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
         }
