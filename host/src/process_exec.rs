@@ -2050,12 +2050,14 @@ mod tests {
             blob_scope: String::new(),
             replay_epoch: None,
             compile: None,
-            egress_connector_prefix: None,
-            secrets_mount_pattern: None,
+            egress_connector_prefix: Some("connectors/".to_string()),
+            secrets_mount_pattern: Some("secrets/{id}".to_string()),
             http_entry: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.egress_connector_prefix.as_deref(), Some("connectors/"));
+        assert_eq!(back.secrets_mount_pattern.as_deref(), Some("secrets/{id}"));
         assert_eq!(back.groups, vec!["platform".to_string(), "oncall".to_string()]);
         assert_eq!(back.roles, vec!["editor".to_string()]);
         assert_eq!(back.scopes, vec!["read".to_string(), "write".to_string()]);
@@ -2065,6 +2067,29 @@ mod tests {
             "scopes":[],"roles":[],"claims":{}}"#;
         let back: WireRequest = serde_json::from_str(legacy).unwrap();
         assert!(back.groups.is_empty());
+        assert!(back.egress_connector_prefix.is_none() && back.secrets_mount_pattern.is_none());
+    }
+
+    /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
+    /// environment holds neither setting, so what it derived there must be replaced, not merged.
+    #[test]
+    fn a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+        let mut parent = WasmtimeExecutor::new(store.clone()).unwrap();
+        assert_eq!(parent.worker_hand_over(), (None, None), "an unconfigured host hands over nothing");
+        parent.set_egress_connector_prefix(Some("connectors/".to_string()));
+        parent.set_secrets_mount_pattern(Some("secrets/{id}".to_string()));
+        let handed = parent.worker_hand_over();
+        assert_eq!(handed, (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
+
+        let mut worker = WasmtimeExecutor::new(store).unwrap();
+        worker.set_egress_connector_prefix(Some("from-env/".to_string()));
+        worker.set_secrets_mount_pattern(Some("env-secrets/{id}".to_string()));
+        worker.adopt_worker_hand_over(handed.0, handed.1);
+        assert_eq!(worker.worker_hand_over(), (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
+        worker.adopt_worker_hand_over(None, None);
+        assert_eq!(worker.worker_hand_over(), (None, None), "an absent hand-over clears what the worker derived");
     }
 
     /// `WireOutcomeTag` is `WireResponse.outcome`'s serde enum — a tag this
@@ -5985,45 +6010,111 @@ mod tests {
 
     // ---- every environment read on the worker path is classified ---------------------
 
-    /// The sources a worker's engine code lives in: the engine and its constructor, the stores, the quota,
-    /// secrets and egress modules, `configure_host` and the worker's own entry.
-    const WORKER_PATH_SOURCES: &[(&str, &str)] = &[
-        ("wasm_exec.rs", include_str!("wasm_exec.rs")),
-        ("wasm_exec/lifecycle.rs", include_str!("wasm_exec/lifecycle.rs")),
-        ("wasm_exec/types.rs", include_str!("wasm_exec/types.rs")),
-        ("wasm_exec/data.rs", include_str!("wasm_exec/data.rs")),
-        ("wasm_exec/deploy.rs", include_str!("wasm_exec/deploy.rs")),
-        ("wasm_exec/executor_impl.rs", include_str!("wasm_exec/executor_impl.rs")),
-        ("wasm_exec/manage.rs", include_str!("wasm_exec/manage.rs")),
-        ("wasm_exec/native.rs", include_str!("wasm_exec/native.rs")),
-        ("demo.rs", include_str!("demo.rs")),
-        ("worker.rs", include_str!("worker.rs")),
-        ("lib.rs", include_str!("lib.rs")),
-        ("quota.rs", include_str!("quota.rs")),
-        ("secrets.rs", include_str!("secrets.rs")),
-        ("egress.rs", include_str!("egress.rs")),
-        ("store.rs", include_str!("store.rs")),
-        ("coordinator.rs", include_str!("coordinator.rs")),
-        ("pg/mod.rs", include_str!("pg/mod.rs")),
-        ("pg/store.rs", include_str!("pg/store.rs")),
-        ("pg/shared.rs", include_str!("pg/shared.rs")),
-        ("pg/coordinator.rs", include_str!("pg/coordinator.rs")),
-        ("wasi_limits.rs", include_str!("wasi_limits.rs")),
-        ("guest_log.rs", include_str!("guest_log.rs")),
-        ("compile_cache.rs", include_str!("compile_cache.rs")),
-        ("events.rs", include_str!("events.rs")),
-        ("telemetry.rs", include_str!("telemetry.rs")),
+    /// Production sources that only the serving parent (or an operator command) runs. Every other
+    /// non-test file under `host/src` is a worker-path module and is scanned, so a new file is covered
+    /// without a list edit and joins this one only with a reason.
+    const SERVER_ONLY_SOURCES: &[(&str, &str)] = &[
+        ("main.rs", "the binary's entry"),
+        ("process_exec.rs", "the parent's spawner: its environment reads build the worker's environment"),
+        ("server/access_log.rs", "the serving parent's access log"),
+        ("server/inflight.rs", "the serving parent's request slots"),
+        ("server/listen.rs", "the serving parent's listeners"),
+        ("server/serve.rs", "the serving parent's boot; it resolves every setting and hands a worker what it needs"),
+        ("cli.rs", "an operator subcommand, never run as a worker"),
+        ("cli/audit.rs", "an operator subcommand, never run as a worker"),
+        ("cli/checkpoint.rs", "an operator subcommand, never run as a worker"),
+        ("cli/reown.rs", "an operator subcommand, never run as a worker"),
+        ("admin.rs", "the serving parent's admin handlers"),
+        ("bootstrap.rs", "the serving parent seeds the site, docs and runners at boot"),
+        ("body_budget.rs", "the serving parent's request-body budget"),
+        ("checkpoint.rs", "the serving parent's checkpoint timer"),
+        ("management.rs", "the serving parent's management handlers"),
+        ("mcp_facet.rs", "the serving parent's router"),
+        ("origin_guard.rs", "the serving parent's transport guard"),
+        ("principal_inflight.rs", "the serving parent's per-principal slots"),
+        ("registrations.rs", "the serving parent's schedule and subscription timers"),
+        ("response_budget.rs", "the serving parent's response-byte budget"),
+        ("site.rs", "the serving parent's built-in site"),
     ];
+
+    /// Calls of `env::var`/`var_os` whose argument is not a literal, each with where the name comes from.
+    /// The names are literals at the call sites, which the scan reads, so a dynamic read stays covered.
+    const DYNAMIC_ENV_READS: &[(&str, &str, &str)] = &[
+        ("boot.rs", "std::env::var(key)", "the boot parsers take each name as a literal from `serve`"),
+        ("boot.rs", "std::env::var_os(key)", "the boot parsers take each name as a literal from `serve`"),
+        ("events.rs", "std::env::var(var)", "the caller passes the one literal name it reads"),
+        ("guest_log.rs", "std::env::var(key)", "the caller passes a literal `RESTACT_GUEST_LOG_*` name"),
+        ("lib.rs", "var_os(crate::compile_child::CHILD_MARKER)", "the constant holds `RESTACT_COMPILE_CHILD`, which the scan reads"),
+        ("pg/mod.rs", "std::env::var(key)", "the caller passes a literal `RESTACT_PG_*` name"),
+        ("pg/mod.rs", "std::env::var(var)", "the caller passes a literal `RESTACT_PG_*` name"),
+                ("policy.rs", "std::env::var(env_key)", "the caller passes the literal `RESTACT_ADMIN_*` name"),
+        ("quota.rs", "std::env::var(k)", "the lookup serves the literal `RESTACT_QUOTA_*` names `from_lookup` asks for"),
+        ("secrets.rs", "std::env::var(key)", "the caller passes a literal `RESTACT_SECRETS_*` name"),
+        ("store.rs", "std::env::var_os(var)", "the debug-only test pause hook; its callers pass literal `RESTACT_TEST_*` names"),
+        ("telemetry.rs", "std::env::var(key)", "the caller passes a literal `OTEL_*` or `RESTACT_LOG*` name"),
+        ("telemetry.rs", "std::env::var_os(var)", "it walks the literal `OTEL_*` header names"),
+        ("wasi_limits.rs", "std::env::var_os(k)", "the lookup serves the literal `RESTACT_WASI_*` names the limits ask for"),
+        ("webhook_replay.rs", "std::env::var(v).is_ok()", "the names are the literal webhook constants the boot check lists"),
+        ("webhook_replay.rs", "std::env::var(k).ok()", "the names are the literal webhook constants the boot check lists"),
+    ];
+
+    /// A test-only source: a `tests/` or `*_tests/` directory, or a `*_tests.rs`/`tests.rs`/`test_support.rs` file.
+    fn is_test_source(rel: &str) -> bool {
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_some() {
+                if part == "tests" || part.ends_with("_tests") {
+                    return true;
+                }
+            } else {
+                let stem = part.trim_end_matches(".rs");
+                return stem == "tests" || stem == "test_support" || stem == "test_capture" || stem.ends_with("_tests") || stem.ends_with("_test");
+            }
+        }
+        false
+    }
+
+    /// Every non-test source under `host/src` as (relative path, text), in path order.
+    fn host_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    if !is_test_source(&rel) {
+                        out.push((rel, std::fs::read_to_string(&path).unwrap()));
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        walk(&root, &root, &mut out);
+        out
+    }
+
+    /// The sources a worker's code can run in: everything not listed server-only.
+    fn worker_path_sources() -> Vec<(String, String)> {
+        host_sources().into_iter().filter(|(rel, _)| !SERVER_ONLY_SOURCES.iter().any(|(n, _)| n == rel)).collect()
+    }
 
     /// Names these modules read that a worker must NOT receive, each with the reason it is safe: the worker's
     /// own read finds nothing, because the parent decides and hands over the result (or the read is the
     /// server's).
     const READ_BUT_PARENT_ONLY: &[(&str, &str)] = &[
+        ("RESTACT_BAKED_JS_RUNNER_SHA", "a build-time constant of the binary, not read at run time"),
+        ("RESTACT_BAKED_PY_RUNNER_SHA", "a build-time constant of the binary, not read at run time"),
+        ("RESTACT_BIND", "only the serving parent binds; a worker serves no HTTP"),
         ("RESTACT_BUILTIN_SITE", "only the server's router mounts the site; a worker serves no HTTP"),
+        ("RESTACT_CHECKPOINT_DIR", "only the serving parent checkpoints"),
         ("RESTACT_COMPILE_ALLOW_UNENFORCED", "a worker compiles in a child under the limits the parent sends on stdin"),
         ("RESTACT_COMPILE_CACHE_DIR", "the cache root travels in the request, never the environment"),
         ("RESTACT_COMPILE_CACHE_KEY_FILE", "the cache key travels in the request; a worker never reads the key file"),
         ("RESTACT_COMPILE_CACHE_MAX_BYTES", "the cap travels in the request"),
+        ("RESTACT_COMPILE_CHILD", "marks a compile child, which the parent starts with its own cleared environment; a worker must never carry it"),
         ("RESTACT_COMPILE_CONCURRENCY", "the pool size travels in the request"),
         ("RESTACT_COMPILE_CPU_SECONDS", "the compile limit travels in the request"),
         ("RESTACT_COMPILE_MAX_MEMORY_MB", "the compile limit travels in the request"),
@@ -6038,6 +6129,19 @@ mod tests {
         ("RESTACT_EGRESS_MAX_RESPONSE_BYTES", "mediated_call runs only in the server"),
         ("RESTACT_EGRESS_MAX_WALL_MS", "mediated_call runs only in the server"),
         ("RESTACT_ISOLATION", "the parent's switch; a worker's cache comes from the request"),
+        ("RESTACT_JS_RUNNER_SHA", "the runner pin is resolved by the parent at boot; a worker loads the runner it is told"),
+        ("RESTACT_JS_RUNNER_WASM", "the runner location is resolved by the parent at boot"),
+        ("RESTACT_JWT_SECRET", "a credential; only the parent authenticates, and a worker runs as the caller the request names"),
+        ("RESTACT_MAX_VERB_WALL_MS", "the wall limit is enforced by the parent and travels in the request; this read is the boot check"),
+        ("RESTACT_OBJECT_BINDING", "the parent resolves the binding mode; a worker is handed the bound object"),
+        ("RESTACT_OIDC_AUDIENCE", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_OIDC_ISSUER", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_OIDC_JWKS_TTL_SECS", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_OIDC_JWKS_URL", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_OIDC_JWT_HEADER", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_OIDC_SUBJECT_CLAIM", "authentication settings; only the parent verifies tokens"),
+        ("RESTACT_PY_RUNNER_SHA", "the runner pin is resolved by the parent at boot; a worker loads the runner it is told"),
+        ("RESTACT_PY_RUNNER_WASM", "the runner location is resolved by the parent at boot"),
         ("RESTACT_QUOTA_CALLS", "the parent owns the ledger; a worker's quotas are the ephemeral default"),
         ("RESTACT_QUOTA_EGRESS_BYTES", "the parent owns the ledger"),
         ("RESTACT_QUOTA_EGRESS_CALLS", "the parent owns the ledger"),
@@ -6049,18 +6153,31 @@ mod tests {
         ("RESTACT_SECRETS_TOKEN_FILE", "the backend credential is opened only by the server"),
         ("RESTACT_SECRETS_URL", "the parent hands over the resolved mount pattern; the location can name the credentials file"),
         ("RESTACT_TEST_CHECKPOINT_PAUSE_DIR", "a test hook in the checkpoint, which only the server runs"),
+        ("RESTACT_TEST_COMPILE_PROBE_FAIL", "a debug-only hook in the parent's boot probe"),
+        ("RESTACT_TRUSTED_GROUPS_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
+        ("RESTACT_TRUSTED_ROLES_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
+        ("RESTACT_TRUSTED_SCOPES_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
+        ("RESTACT_VERB_HTTP_HANDLERS", "the parent resolves the HTTP-handler switches; a worker is handed the verb's HTTP entry"),
+        ("RESTACT_VERB_HTTP_REDIRECT_ORIGINS", "the parent resolves the HTTP-handler switches; a worker is handed the verb's HTTP entry"),
+        ("RESTACT_VERB_HTTP_REQUEST_HEADERS", "the parent resolves the HTTP-handler switches; a worker is handed the verb's HTTP entry"),
+        ("RESTACT_WEBHOOK_MAX_BODY_BYTES", "the parent enforces the body cap before a worker runs"),
+        ("RESTACT_WEBHOOK_MAX_REPLAY_IDS", "the replay ledger is the parent's"),
+        ("RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER", "the replay ledger is the parent's"),
+        ("RESTACT_WEBHOOK_VERIFICATION", "the parent verifies a webhook before a worker runs"),
     ];
 
     /// `src` without comment lines and without its `#[cfg(test)] mod x { .. }` tail.
     fn production_lines(src: &str) -> String {
         let mut end = src.len();
         let mut from = 0;
-        while let Some(at) = src[from..].find("\n#[cfg(test)]\nmod ") {
+        while let Some(at) = src[from..].find("\n#[cfg(test)]\n") {
             let start = from + at;
             let line_end = src[start + 1..].find('\n').map_or(src.len(), |n| start + 1 + n);
             let after_attr = &src[start + "\n#[cfg(test)]\n".len()..];
             let header = after_attr.lines().next().unwrap_or("");
-            if header.ends_with('{') {
+            let is_mod = ["mod ", "pub mod ", "pub(crate) mod "].iter().any(|p| header.starts_with(p));
+            if is_mod && header.ends_with('{') {
                 end = start;
                 break;
             }
@@ -6090,15 +6207,15 @@ mod tests {
     /// read that is none of them is how the two backends split silently.
     #[test]
     fn every_environment_name_a_worker_path_module_reads_is_classified() {
-        let mut unclassified: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
-        for (file, src) in WORKER_PATH_SOURCES {
-            for name in env_literals(src) {
+        let mut unclassified: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (file, src) in worker_path_sources() {
+            for name in env_literals(&src) {
                 let known = WORKER_INHERITED.contains(&name.as_str())
                     || WORKER_INHERITED_PG.contains(&name.as_str())
                     || HANDED_OVER.contains(&name.as_str())
                     || READ_BUT_PARENT_ONLY.iter().any(|(n, _)| *n == name);
                 if !known {
-                    unclassified.entry(name).or_default().push(file);
+                    unclassified.entry(name).or_default().push(file.clone());
                 }
             }
         }
@@ -6109,9 +6226,71 @@ mod tests {
         );
     }
 
+    /// A read the literal scan cannot see by name: the whole environment, a name assembled at run time, or a
+    /// `var` call on a non-literal that is not a listed lookup seam.
+    fn opaque_environment_reads(file: &str, src: &str) -> Vec<String> {
+        let src = production_lines(src);
+        let mut found = Vec::new();
+        for line in src.lines() {
+            let t = line.trim();
+            for pat in ["env::vars(", "env::vars_os(", "concat!(\"RESTACT"] {
+                if t.contains(pat) {
+                    found.push(format!("{file}: {t}"));
+                }
+            }
+            for call in ["env::var(", "env::var_os("] {
+                let mut from = 0;
+                while let Some(at) = t[from..].find(call) {
+                    let arg = &t[from + at + call.len()..];
+                    from += at + call.len();
+                    if !arg.starts_with('"') && !DYNAMIC_ENV_READS.iter().any(|(f, frag, _)| *f == file && t.contains(frag)) {
+                        found.push(format!("{file}: {t}"));
+                    }
+                }
+            }
+            // A name left open for the rest to be appended: a prefix (`"RESTACT_X_"`) or a format string (`"RESTACT_{..}"`).
+            let mut from = 0;
+            while let Some(at) = t[from..].find("\"RESTACT_") {
+                let start = from + at + 1;
+                let len = t[start..].find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).unwrap_or(t.len() - start);
+                let rest = &t[start + len..];
+                if t[start..start + len].ends_with('_') && (rest.starts_with('"') || rest.starts_with('{')) {
+                    found.push(format!("{file}: {t}"));
+                }
+                from = start + len;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn no_worker_path_module_reads_the_environment_opaquely() {
+        let opaque: Vec<String> = worker_path_sources().iter().flat_map(|(f, s)| opaque_environment_reads(f, s)).collect();
+        assert!(
+            opaque.is_empty(),
+            "these reads hide a RESTACT_ name from the scan: read a literal name, or list the call in DYNAMIC_ENV_READS \
+             with where its names come from: {opaque:#?}"
+        );
+    }
+
+    #[test]
+    fn the_server_only_list_names_real_files_with_reasons() {
+        let all = host_sources();
+        for (file, reason) in SERVER_ONLY_SOURCES {
+            assert!(!reason.is_empty(), "{file} needs a reason");
+            assert!(all.iter().any(|(rel, _)| rel == file), "{file} is listed server-only but is not a source file: drop it");
+        }
+        for (file, frag, reason) in DYNAMIC_ENV_READS {
+            assert!(!reason.is_empty(), "{file} needs a reason");
+            let src = worker_path_sources();
+            let text = src.iter().find(|(rel, _)| rel == file).map(|(_, t)| production_lines(t));
+            assert!(text.is_some_and(|t| t.contains(frag)), "{file}: `{frag}` is listed but no longer appears: drop it");
+        }
+    }
+
     #[test]
     fn the_read_but_parent_only_list_stays_true() {
-        let read: std::collections::BTreeSet<String> = WORKER_PATH_SOURCES.iter().flat_map(|(_, src)| env_literals(src)).collect();
+        let read: std::collections::BTreeSet<String> = worker_path_sources().iter().flat_map(|(_, src)| env_literals(src)).collect();
         for (name, reason) in READ_BUT_PARENT_ONLY {
             assert!(!reason.is_empty(), "{name} needs a reason");
             assert!(read.contains(*name), "{name} is listed as read but no worker-path module reads it: drop it");
