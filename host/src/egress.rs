@@ -1548,8 +1548,8 @@ fn audit(
 /// char-based approach; the two remain otherwise distinct (this function
 /// still passes a literal space, tab and backslash through unchanged).
 ///
-/// Callers are the last, free-form field of a line (the guest `host.log` MESSAGE in
-/// `wasm_exec.rs`, the trailing error text of a warning), never one with a field after it.
+/// Callers print free-form text with no `key=` field after it (the guest `host.log`
+/// MESSAGE in `wasm_exec.rs`, the trailing error text of a warning, an error detail).
 /// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `server/access_log.rs`,
 /// the guest line's route and its drop marker's route in `wasm_exec.rs` /
 /// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
@@ -1689,10 +1689,10 @@ fn audit_line(
     let dest = destination
         .map(|d| d.authority())
         .unwrap_or_else(|| "-".to_string());
-    // `connector`, `method` and `path_and_query` are caller-supplied, and a validate refusal
-    // audits them as given, before any check; `principal.label()` may hold a space too.
-    // Each precedes another field, so each is escaped as a field (space, tab, backslash and
-    // controls). `dest` and the codes are host-derived.
+    // `connector`, `method` and `path_and_query` are caller-supplied, and a
+    // validate refusal audits them as given; `principal.label()` may hold a
+    // space too. Each precedes another field, so each is escaped as a field
+    // (space, tab, backslash, controls). `dest` and the codes are host-derived.
     let connector = escape_field(connector);
     let method = escape_field(&req.method);
     let path_and_query = escape_field(&req.path_and_query);
