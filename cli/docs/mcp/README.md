@@ -160,14 +160,26 @@ Unset keeps the default; an empty value is an error.
   every local client that sends no token of its own, so it needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
 - `RESTACT_MCP_BEARER_<NAME>`: the token for one `RESTACT_MCP_HOSTS` entry, with the name
   uppercased (`RESTACT_MCP_BEARER_ALPHA` for `alpha`).
-- Over HTTP (`RESTACT_MCP_LISTEN`), a request's own `Authorization: Bearer` header wins for that
-  request.
+- `RESTACT_MCP_SHARED_BEARER`: with two or more `RESTACT_MCP_HOSTS` over stdio, set `1` to let
+  `RESTACT_MCP_BEARER` also serve every host that has no `RESTACT_MCP_BEARER_<NAME>`. Without it, that
+  combination refuses to start and the error names each host lacking its own token. It takes
+  `1`/`true`/`on`/`yes` or the false forms. It does not lift the listener's refusal of
+  `RESTACT_MCP_BEARER` under `RESTACT_MCP_HOSTS`.
+- Over HTTP (`RESTACT_MCP_LISTEN`), a request's own `Authorization: Bearer` header wins for a call
+  that addresses one host. With several hosts, calls that fan out to all of them (`tools/list`,
+  `resources/list`, `resources/templates/list`, the guide) never carry it; each host gets its own
+  `RESTACT_MCP_BEARER_<NAME>` or none. The listing therefore shows what those per-host tokens see,
+  not the client's own view. The bridge cannot tell which host issued a client's token, so a call
+  addressed to host B sends the header to B.
 
 The bridge picks the first that applies: the request's header (HTTP only), then
-`RESTACT_MCP_BEARER_<NAME>`, then `RESTACT_MCP_BEARER`, then (over stdio, with one server taken
+`RESTACT_MCP_BEARER_<NAME>`, then `RESTACT_MCP_BEARER` (with several hosts, only under `RESTACT_MCP_SHARED_BEARER=1`), then (over stdio, with one server taken
 from the context) `RESTACT_TOKEN` or the context's stored token, then anonymous. A session id is never a
 credential: a request that arrives without its own header gets the configured token, not the token
 of an earlier request in the same session.
+
+At startup the bridge writes one line per host on stderr, `restact mcp: host '<name>' token source:
+own`, `shared` or `none (anonymous)`. It never prints a token.
 
 Neither `RESTACT_MCP_BEARER` nor `RESTACT_TOKEN` is sent to the default `http://127.0.0.1:8080`
 when no server was chosen. The bridge runs anonymously and prints one line on stderr naming the
