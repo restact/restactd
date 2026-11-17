@@ -490,7 +490,7 @@ fn restoring_an_old_format_snapshot_is_refused_and_changes_nothing() {
     assert_eq!(after, before, "nothing staged, nothing moved aside");
 }
 
-// ---- review follow-ups: snapshot shape, checkpoint destination, old-layout detection -------------
+// ---- snapshot shape, checkpoint and restore paths against store/, old-layout detection ----------
 
 /// A data directory holding an empty, stamped store, made by booting and stopping a host.
 fn empty_store_data_dir(env: &[(&str, &str)]) -> tempfile::TempDir {
@@ -514,6 +514,7 @@ fn restoring_a_snapshot_whose_store_is_a_symlink_is_refused_and_changes_nothing(
     let target = private_tempdir::private_tempdir();
     let rs = run(&["restore", "--from", s.to_str().unwrap()], Some(target.path()), &[]);
     assert_eq!(rs.code, 1, "a linked store/ is refused: {}", rs.dump());
+    assert!(rs.stderr.contains("symbolic link"), "the message says store/ is a link: {}", rs.dump());
     assert!(!target.path().join("store").exists(), "nothing was installed: {:?}", walk(target.path()));
     assert!(walk(target.path()).iter().all(|p| p.starts_with("locks")), "nothing but the lock was created: {:?}", walk(target.path()));
 }
@@ -538,11 +539,25 @@ fn checkpoint_refuses_a_destination_under_the_store_directory() {
     assert_eq!(o.code, 0, "a checkpoint directory beside store/ works: {}", o.dump());
 }
 
-#[test]
-fn the_server_refuses_a_checkpoint_directory_under_the_store_directory() {
-    let d = empty_store_data_dir(INPROC);
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+fn server_refuses_checkpoint_dir_under_store(env: &[(&str, &str)]) {
+    let d = empty_store_data_dir(env);
     let ckpt = d.path().join("store/snapshots");
-    match spawn(d.path(), &[("RESTACT_CHECKPOINT_DIR", ckpt.to_str().unwrap())], None) {
+    let mut env = env.to_vec();
+    env.push(("RESTACT_CHECKPOINT_DIR", ckpt.to_str().unwrap()));
+    match spawn(d.path(), &env, None) {
         Outcome::Exited { code, stderr } => {
             assert_eq!(code, Some(1), "boot refuses: {stderr}");
             assert!(stderr.contains("RESTACT_CHECKPOINT_DIR") && stderr.contains("store directory"), "names the variable and the store directory: {stderr}");
@@ -550,6 +565,32 @@ fn the_server_refuses_a_checkpoint_directory_under_the_store_directory() {
         Outcome::Booted(_) => panic!("the host booted with its checkpoint directory under store/"),
     }
     assert!(!ckpt.exists(), "nothing was created there");
+}
+
+#[test]
+fn the_server_refuses_a_checkpoint_directory_under_the_store_directory() {
+    server_refuses_checkpoint_dir_under_store(INPROC);
+}
+
+#[test]
+fn the_server_refuses_a_checkpoint_directory_under_the_store_directory_under_process_isolation() {
+    server_refuses_checkpoint_dir_under_store(PROCESS);
+}
+
+#[test]
+fn restore_refuses_a_snapshot_path_under_the_store_directory() {
+    let d = empty_store_data_dir(INPROC);
+    let snaps = private_tempdir::private_tempdir();
+    let s = snaps.path().join("S");
+    let cp = run(&["checkpoint", "--out", s.to_str().unwrap()], Some(d.path()), &[]);
+    assert_eq!(cp.code, 0, "setup checkpoint: {}", cp.dump());
+    let under = d.path().join("store/snap");
+    copy_tree(&s, &under);
+    let before = walk(d.path());
+    let rs = run(&["restore", "--from", under.to_str().unwrap()], Some(d.path()), &[]);
+    assert_eq!(rs.code, 2, "--from under store/: {}", rs.dump());
+    assert!(rs.stderr.contains("store directory"), "names the store directory: {}", rs.dump());
+    assert_eq!(walk(d.path()).into_iter().filter(|p| !p.starts_with("locks")).collect::<Vec<_>>(), before.into_iter().filter(|p| !p.starts_with("locks")).collect::<Vec<_>>(), "the data directory is unchanged");
 }
 
 #[test]

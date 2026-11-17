@@ -137,6 +137,18 @@ fn a_path_under_the_store_root_is_recognised_even_when_it_does_not_exist_yet() {
 }
 
 #[test]
+fn a_path_under_a_linked_store_roots_target_is_under_the_store_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let real = data.join("elsewhere");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, data.join("store")).unwrap();
+    assert!(crate::store::under_store_root(&real.join("snaps"), &data), "a canonical path under the link's target counts");
+    assert!(crate::store::under_store_root(&data.join("store/snaps"), &data));
+    assert!(!crate::store::under_store_root(&data.join("snapshots"), &data));
+}
+
+#[test]
 fn a_store_root_stamped_with_the_old_format_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("format.json"), r#"{"format":"restact-fsstore/1","createdAt":1}"#).unwrap();

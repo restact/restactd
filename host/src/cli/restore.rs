@@ -2,7 +2,7 @@
 //!
 //! The steps, in order, with the directory lock held from step 3:
 //!
-//! 1. `--from` must be a snapshot outside the data directory's store artifacts;
+//! 1. `--from` must be a snapshot outside the data directory's `store/`;
 //! 2. the data directory is created if missing, and must be a store root, hold a restore marker or
 //!    hold nothing but the entries a data directory may carry;
 //! 3. the lock;
@@ -24,11 +24,11 @@
 
 use std::path::{Path, PathBuf};
 
-use super::checkpoint::{data_dir, fail, inside_artifacts, is_store_root};
+use super::checkpoint::{data_dir, fail, is_store_root};
 use super::healthcheck::Failure;
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, RESTORE_MARKER};
 use crate::store::{
-    copy_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, verify_snapshot, verify_store_root, write_atomic, FORMAT_FILE,
+    copy_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, under_store_root, verify_snapshot, verify_store_root, write_atomic, FORMAT_FILE,
     PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
@@ -193,9 +193,9 @@ fn roll_back(data: &Path, marker: &Marker, rename: Rename) -> Result<(), String>
             }
         }
     }
-    // The renames above moved entries in and out of `store/` and `previous/store/`, not only the data directory.
+    // The renames moved entries in and out of `store/` and `previous/store/` too; `is_dir` follows a linked `store/`.
     for dir in [fs_store_root(data), previous.join(STORE_SUBDIR)] {
-        if is_real_dir(&dir) {
+        if dir.is_dir() {
             sync_dir(&dir).map_err(|e| format!("cannot flush {}: {e}", one_line(&dir.display().to_string())))?;
         }
     }
@@ -297,8 +297,8 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
         if from == *data {
             return Err(fail(2, format!("--from {} is the data directory itself", shown(&args.from))));
         }
-        if inside_artifacts(&from, data) {
-            return Err(fail(2, format!("--from {} lies inside the store artifacts of {}", shown(&args.from), shown(data))));
+        if under_store_root(&from, data) {
+            return Err(fail(2, format!("--from {} lies inside the store directory of {}", shown(&args.from), shown(data))));
         }
     }
     // The snapshot's `store/` must be a real directory, as `checkpoint`'s verification demands, not a link.
@@ -345,13 +345,11 @@ fn swap(data: &Path, staging: &Path, previous: &Path, rename: Rename) -> Result<
             move_to(&live, &previous.join(name), rename)?;
         }
     }
-    // The moves out must be durable before any move in (a crash between would otherwise be
-    // undecidable from the directory alone). The artifacts live under `store/`, so its entries are
-    // flushed beside the data directory's (the replay log, `previous/store`'s creation).
+    // Moves out are durable before any move in, `store/` entries included (ADR-0125 D3).
     let (live_store, kept_store) = (fs_store_root(data), previous.join(STORE_SUBDIR));
     // Either may be absent (a restore onto a fresh volume moves nothing aside).
     for dir in [&live_store, &kept_store] {
-        if is_real_dir(dir) {
+        if dir.is_dir() {
             flush(dir)?;
         }
     }

@@ -4732,10 +4732,8 @@ pub(crate) fn fs_store_root(data_dir: &Path) -> PathBuf {
 /// The top-level entries of the layout that kept the store's files directly in the data directory.
 const TOP_LEVEL_STORE_ENTRIES: [&str; 5] = [FORMAT_FILE, "deployments.json", "objects.json", "state", "blobs"];
 
-/// The refusal for a data directory that holds the store's files at its top level, or `None`. Nothing
-/// migrates it: opening it as a store would start an empty one beside those files. A top-level
-/// `format.json` that already names this host's format means `RESTACT_DATA_DIR` was set to the store
-/// directory itself, which gets its own message.
+/// The refusal for a data directory holding the store's files at its top level (nothing migrates them),
+/// or `None`; a top-level `format.json` already in this format means the data dir was set to `store/`.
 pub(crate) fn old_layout_refusal(data_dir: &Path) -> Option<String> {
     let shown = one_line_path(data_dir);
     let stamp_is_current = fs::symlink_metadata(data_dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false)
@@ -4785,9 +4783,11 @@ pub(crate) fn resolve_loose(path: &Path) -> PathBuf {
 }
 
 /// Whether the resolved `path` is the store root of `data_dir` or anything inside it: a place an
-/// isolation worker is granted, so a snapshot never goes there. Both are canonical.
+/// isolation worker is granted, so a snapshot never goes there. Both are canonical; a `store/` that is
+/// itself a link counts by its target too.
 pub(crate) fn under_store_root(path: &Path, data_dir: &Path) -> bool {
-    path.starts_with(fs_store_root(data_dir))
+    let root = fs_store_root(data_dir);
+    path.starts_with(&root) || fs::canonicalize(&root).is_ok_and(|real| path.starts_with(real))
 }
 
 fn one_line_path(p: &Path) -> String {
@@ -5046,7 +5046,9 @@ pub(crate) fn verify_snapshot(dir: &Path) -> Result<(), String> {
     let store = dir.join(STORE_SUBDIR);
     if !fs::symlink_metadata(&store).map(|m| m.is_dir()).unwrap_or(false) {
         let shown = dir.display();
-        return Err(if dir.join("memstore.json").is_file() {
+        return Err(if fs::symlink_metadata(&store).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            format!("{shown}/{STORE_SUBDIR} is a symbolic link; a snapshot keeps its store in a real {STORE_SUBDIR}/ directory")
+        } else if dir.join("memstore.json").is_file() {
             format!("{shown} is an in-memory diagnostic dump (memstore.json), not a filesystem store")
         } else if dir.join(FORMAT_FILE).is_file() {
             format!("{shown} keeps {FORMAT_FILE} at its top level, not under {STORE_SUBDIR}/; this host reads {STORE_FORMAT} snapshots with the store in {STORE_SUBDIR}/ and nothing converts one")

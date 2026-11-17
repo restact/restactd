@@ -331,14 +331,9 @@ impl Coordinator for InProcessCoordinator {
     }
 }
 
-/// Subdirectory holding lock files: `<data-dir>/locks` for the data-directory lock (opened only by the
-/// parent and the offline commands; workers inherit the parent's locked descriptor) and
-/// `<data-dir>/store/locks` for the per-stripe lock files, the stripe seed and the object-index lock
-/// (what workers open).
-/// Deliberately NOT one of `FsStore`'s artifacts: `checkpoint` enumerates only the known
-/// artifacts, and `wipe_all` (ADR-0047's admin reset) clears only `blobs/`, `state/` and the JSON
-/// manifests, so lock files are neither snapshotted as tenant state nor removed by a reset, which is
-/// right for both.
+/// Lock-file subdirectory: `<data-dir>/locks` holds the data-directory lock (workers inherit the
+/// parent's locked descriptor), `<data-dir>/store/locks` the stripe and object-index locks workers open.
+/// Not a store artifact, so neither `checkpoint` nor `wipe_all` touches it (ADR-0125 D3).
 pub(crate) const LOCK_SUBDIR: &str = "locks";
 
 /// The stripe-seed file inside the store's [`LOCK_SUBDIR`].

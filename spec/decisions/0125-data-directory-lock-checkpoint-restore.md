@@ -161,7 +161,7 @@ and says on stderr that the server will still finish the snapshot and announce i
 `@host/checkpoint`. The output is the snapshot path alone; `--json` prints
 `{"snapshot": PATH, "mode": "live"|"offline", "durationMs": N}`.
 
-`--out DIR` must not exist and must not lie inside the store artifacts or the store directory (exit 2). Offline, the copy
+`--out DIR` must not exist and must not lie inside the store directory (exit 2). Offline, the copy
 goes to DIR and no retention runs. Live, the server still writes into its own checkpoint directory,
 because an HTTP caller never chooses a server path, and the command copies that snapshot to DIR and
 verifies the copy.
@@ -193,7 +193,7 @@ sweep. The endpoint replies only after the rename.
 `restactd restore --from DIR [--json]` replaces a stopped host's store with a snapshot, in place.
 After the store decision (D2):
 
-1. `--from` must be a directory that is neither the data directory nor inside its store artifacts
+1. `--from` must be a directory that is neither the data directory nor inside its `store/`
    (exit 2), and a snapshot of a filesystem store (`store/format.json` naming the current format)
    rather than an in-memory dump (`memstore.json` without it is exit 1). A snapshot of the
    `restact-fsstore/1` format is refused (exit 1), and so is one whose `store/` is a symlink.
@@ -285,7 +285,7 @@ confined (C1, C2); what their records grant is the trust question. The live path
 it is an ordinary admin request, and a server never writes a snapshot outside its own checkpoint
 directory. The offline path and restore need write access to the data directory, which already lets
 that user rewrite every file in it. `--out` and `--from` are canonicalized and refused when they
-overlap the store artifacts, and the staging and move-aside directories are named by the command
+lie inside `store/`, and the staging and move-aside directories are named by the command
 inside the data directory, never at a path the caller or the marker supplies.
 
 ### D5. The admin-operation lock

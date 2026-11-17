@@ -256,7 +256,7 @@ The command copies the snapshot into a staging directory inside the data directo
 
 If a restore is cut off partway, the data directory holds `RESTORE-IN-PROGRESS.json` and the host refuses to start. Run `restactd restore --from` with the same snapshot again: it rolls back the interrupted run and restores afresh.
 
-`restore` creates a missing data directory, so it also restores onto a fresh volume. It refuses (exit 2) a directory that holds files that are not part of a store, so a wrong `RESTACT_DATA_DIR` is not overwritten. `--from` may not be the data directory or lie inside its store files. The same exit codes as `checkpoint` apply, minus 4 and 5.
+`restore` creates a missing data directory, so it also restores onto a fresh volume. It refuses (exit 2) a directory that holds files that are not part of a store, so a wrong `RESTACT_DATA_DIR` is not overwritten. `--from` may not be the data directory or lie inside its `store/` directory. The same exit codes as `checkpoint` apply, minus 4 and 5.
 
 To restore by hand, stop the host and either set `RESTACT_DATA_DIR` to the snapshot directory, or empty the data directory's store files and copy the snapshot's over them. Keep the old files until the restored host answers. Because a snapshot is a valid store root, the first option works as it stands, but the host then writes into the snapshot, so copy it first if you want to keep it.
 

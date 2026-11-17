@@ -408,8 +408,25 @@ fn the_rollback_flushes_the_store_directories_before_it_drops_the_marker() {
     roll_back(&w.data, &Marker { ts: TS.into() }, &mut rn).unwrap();
     let trace = crate::store::sync_trace::take();
     let data_flush = position(&trace, |e| e == sync_of(&w.data)).expect("the data directory is flushed");
+    let last_rename = last_position(&trace, |e| e.starts_with("rename ")).expect("the rollback renames");
     for dir in [w.data.join(STORE_SUBDIR), w.previous.join(STORE_SUBDIR)] {
         let at = position(&trace, |e| e == sync_of(&dir)).unwrap_or_else(|| panic!("{} is flushed: {trace:?}", dir.display()));
-        assert!(at < data_flush, "{} is flushed before the marker's removal: {trace:?}", dir.display());
+        assert!(last_rename < at && at < data_flush, "{} is flushed after the last rename and before the marker's removal: {trace:?}", dir.display());
     }
+}
+
+#[test]
+fn the_rollback_flushes_a_linked_store_directory_too() {
+    let w = world();
+    let mut real = |a: &Path, b: &Path| fs::rename(a, b);
+    swap(&w.data, &w.staging, &w.previous, &mut real).unwrap();
+    let elsewhere = w._t.path().join("elsewhere");
+    fs::rename(w.data.join(STORE_SUBDIR), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, w.data.join(STORE_SUBDIR)).unwrap();
+    crate::store::sync_trace::start();
+    let mut rn = traced_rename();
+    roll_back(&w.data, &Marker { ts: TS.into() }, &mut rn).unwrap();
+    let trace = crate::store::sync_trace::take();
+    let linked = format!("sync {}", w.data.join(STORE_SUBDIR).display());
+    assert!(trace.contains(&linked), "the linked store/ is flushed through the link: {trace:?}");
 }

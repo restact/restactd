@@ -53,8 +53,9 @@ pub(crate) fn refuse_checkpoint_dir_under_store(data_dir: &str, checkpoint_dir: 
         return Ok(());
     }
     let msg = format!(
-        "RESTACT_CHECKPOINT_DIR {} lies inside the store directory of RESTACT_DATA_DIR {data_dir}; choose a directory outside {}/",
-        checkpoint_dir.display(),
+        "RESTACT_CHECKPOINT_DIR {} lies inside the store directory of RESTACT_DATA_DIR {}; choose a directory outside {}/",
+        datadir_lock::one_line(&checkpoint_dir.display().to_string()),
+        datadir_lock::one_line(data_dir),
         crate::store::STORE_SUBDIR
     );
     tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");

@@ -19,7 +19,7 @@ use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::store::{
     copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree, under_store_root, verify_snapshot, FORMAT_FILE,
-    PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
+    STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
 /// What the command line asked for.
@@ -112,14 +112,6 @@ pub(super) fn check_offline_root(dir: &Path, doing: &str, who: &str) -> Result<(
         }
     }
     Ok(())
-}
-
-/// Whether `path` is one of the store artifacts of `data` (or inside one): an artifact of its `store/`,
-/// the page-token key, or the replay log beside it. Both are canonical.
-pub(super) fn inside_artifacts(path: &Path, data: &Path) -> bool {
-    let store = fs_store_root(data);
-    STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()).any(|a| path.starts_with(store.join(a)))
-        || path.starts_with(data.join(WEBHOOK_REPLAY_LOG))
 }
 
 /// A path for a message: control characters escaped, so it stays on one line.
