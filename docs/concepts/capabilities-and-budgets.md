@@ -64,7 +64,7 @@ Budget failures are ordinary HTTP errors with an RFC 9457 problem body.
 | Memory limit reached | `507` | `memory-limit` |
 | Composition cycle, depth or fan-out limit | `508` | `composition-cycle` |
 | Call to a verb outside the declared call graph | `403` | `not-declared` |
-| A function attempting a side effect | `403` | `forbidden-side-effect` |
+| A function attempting a side effect, or a call over an edge recorded as a function call to a verb that is now an action | `403` | `forbidden-side-effect` |
 
 ```json
 {

@@ -66,7 +66,7 @@ test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both
 	cargo test --locked --manifest-path $(WR_MANIFEST)
 	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
 	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)
-	node --test examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs
+	node --test examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs examples/wasm-runner/calibration/node/envelope.test.mjs
 
 .PHONY: clippy-wasm-runner
 clippy-wasm-runner: ## Clippy (warnings are errors) on the wasm-runner, native and wasm32-wasip2, both feature sets

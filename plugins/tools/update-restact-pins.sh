@@ -19,6 +19,13 @@
 #                               (default: asked of GitHub, via gh or git
 #                               ls-remote); the bootstrap's source build pins it
 #
+#     --docs-dir <dir>         the docs whose install commands follow the rev
+#                               (default: plugins/, but only without --pins-file,
+#                               so a fixture run never touches them)
+#
+# Write mode also pins our install commands in the docs by commit (--rev after
+# --locked, --root under cargo-install/<rev>); --check refuses any that differ.
+#
 # Fetch order (unless --checksums-file is given): `gh release download <tag>
 # --pattern checksums.txt`, falling back to a plain curl of the release's
 # public download URL.
@@ -32,6 +39,9 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=lib-install-lines.sh
+# shellcheck source-path=SCRIPTDIR
+. "$(dirname "$0")/lib-install-lines.sh"
 
 # Deterministic function of the Rust target triple -> pin variable name (see
 # the contract documented at the top of restact-pins.env): uppercase, `-` -> `_`.
@@ -180,24 +190,36 @@ resolve_rev() {
   printf '%s' "$sha"
 }
 
+# pin_install_lines <rev> <file> — pins each canonical install command in the file to
+# `--rev <rev>` and its --root to cargo-install/<rev>; anything else is left for --check.
+pin_install_lines() {
+  local rev="$1" file="$2" out
+  out="$(mktemp "${TMPDIR:-/tmp}/update-restact-pins-doc.XXXXXX")"
+  _install_scan rewrite "$rev" "$file" >"$out"
+  if ! cmp -s "$out" "$file"; then cat "$out" >"$file"; fi
+  rm -f "$out"
+}
+
 main() {
   [ $# -ge 1 ] || usage
   local tag="$1"; shift
   case "$tag" in --check|-h|--help) usage ;; esac
 
-  local check_mode="" checksums_file="" repo="" rev="" pins_file="$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env"
+  local check_mode="" checksums_file="" repo="" rev="" docs_dir="" pins_file="$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env" pins_given=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --check) check_mode=1 ;;
       --checksums-file) checksums_file="${2:?--checksums-file needs a path}"; shift ;;
       --repo) repo="${2:?--repo needs an owner/repo}"; shift ;;
-      --pins-file) pins_file="${2:?--pins-file needs a path}"; shift ;;
+      --pins-file) pins_file="${2:?--pins-file needs a path}"; pins_given=1; shift ;;
+      --docs-dir) docs_dir="${2:?--docs-dir needs a directory}"; shift ;;
       --rev) rev="${2:?--rev needs a commit}"; shift ;;
       *) echo "error: unknown option: $1" >&2; usage ;;
     esac
     shift
   done
 
+  [ -n "$docs_dir" ] || [ -n "$pins_given" ] || docs_dir="$REPO_ROOT/plugins"
   local tmp=""
   if [ -z "$checksums_file" ]; then
     [ -n "$repo" ] || repo="$(default_repo)" || exit 1
@@ -230,17 +252,35 @@ main() {
       echo "error: --check: pins file not found: $pins_file" >&2
       exit 1
     fi
+    local drift=0 problems=""
     if diff -u "$pins_file" <(printf '%s\n' "$rendered") >&2; then
       echo "ok: $pins_file matches $checksums_file (tag $tag)"
-      exit 0
+    else
+      echo "error: $pins_file is stale vs $checksums_file (tag $tag) — see diff above" >&2
+      drift=1
     fi
-    echo "error: $pins_file is stale vs $checksums_file (tag $tag) — see diff above" >&2
-    exit 1
+    if [ -n "$docs_dir" ]; then
+      # The docs are judged against the rev being checked, whatever the pins file says.
+      problems="$(install_line_problems "$docs_dir" <(printf 'RESTACT_MCP_RELEASE_REV="%s"\n' "$rev"))"
+      if [ -n "$problems" ]; then
+        printf '%s\n' "$problems" >&2
+        echo "error: install lines under $docs_dir do not follow --rev $rev" >&2
+        drift=1
+      else
+        echo "ok: install lines under $docs_dir carry --rev $rev"
+      fi
+    fi
+    exit "$drift"
   fi
 
   mkdir -p "$(dirname "$pins_file")"
   printf '%s\n' "$rendered" >"$pins_file"
   echo "wrote $pins_file (tag $tag, rev $rev, ${#KNOWN_TARGETS[@]} targets)"
+  if [ -n "$docs_dir" ]; then
+    local f
+    while IFS= read -r f; do pin_install_lines "$rev" "$f"; done < <(find "$docs_dir" -name '*.md' -type f | sort)
+    echo "pinned the cargo install lines under $docs_dir to --rev $rev"
+  fi
 }
 
 main "$@"

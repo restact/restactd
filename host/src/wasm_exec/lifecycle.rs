@@ -775,6 +775,13 @@ impl WasmtimeExecutor {
             wall_clock_ms: rec.wall_clock_ms,
         };
         let allowed_calls: HashSet<String> = rec.allowed_calls.iter().cloned().collect();
+        // Kinds are read, never recomputed, so every node and backend enforce the recorded ones; an
+        // undeclared name is ignored and a function loads none (ADR-0043).
+        let action_calls: HashSet<String> = if rec.kind == "action" {
+            rec.action_calls.iter().filter(|c| allowed_calls.contains(*c)).cloned().collect()
+        } else {
+            HashSet::new()
+        };
         let policy = rec.policy();
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
@@ -810,6 +817,7 @@ impl WasmtimeExecutor {
                 limits,
                 imports,
                 allowed_calls,
+                action_calls,
                 policy,
                 granted_compose,
                 granted_data,
