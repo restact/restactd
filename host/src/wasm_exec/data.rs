@@ -1650,12 +1650,15 @@ impl ExecCtx {
         principal: &Principal,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
         for ancestor in ancestor_paths(object_path) {
-            // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
-            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
-                continue;
-            }
+            // Read before the mount skip: the memo stays a nearest-first prefix, so a
+            // policy anchor above a slot is never cached before the slot it governs, and
+            // a fault on the slot fails closed.
             match self.ancestor_attrs(&ancestor) {
                 Ok(attrs) => {
+                    // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
+                    if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
+                        continue;
+                    }
                     let attrs = &*attrs;
                     let Some(v) = attrs.get(&decl.name) else { continue };
                     if !self.object_read_allowed_checked(&ancestor, attrs, principal)? {
