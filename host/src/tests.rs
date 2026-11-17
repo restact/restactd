@@ -321,3 +321,6 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+/// The worker confinement plan (restactd#1512): the pure ruleset plan, and a re-exec'd probe child under the real kernel domain.
+#[cfg(test)]
+pub(crate) mod confine_tests;

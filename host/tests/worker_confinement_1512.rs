@@ -1,0 +1,168 @@
+//! `RESTACT_WORKER_CONFINEMENT` at boot (restactd#1512, design D1/D3): a junk value refuses to start, `required`
+//! boots on a Landlock kernel and lists the enabled rights, `best-effort` boots, and a kernel without Landlock
+//! refuses under `required` (and by default under process isolation) but not under `best-effort` or `off`.
+//!
+//! "Landlock unavailable" is forced with `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=1`, a seam honoured by debug
+//! builds only (the cargo test binary is a debug build); a release build must ignore it.
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const VAR: &str = "RESTACT_WORKER_CONFINEMENT";
+const FORCE_UNAVAILABLE: (&str, &str) = ("RESTACT_TEST_CONFINEMENT_UNAVAILABLE", "1");
+
+struct Host {
+    child: Child,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn spawn(env: &[(&str, &str)]) -> (Child, u16, std::path::PathBuf, tempfile::TempDir) {
+    let port = free_port();
+    let td = tempfile::tempdir().unwrap();
+    let dir = td.path().to_path_buf();
+    let log = dir.join("host.log");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        .env("RESTACT_DATA_DIR", dir.join("data"))
+        .env("RESTACT_JWT_SECRET", "confine-1512-secret-padding-to-32-bytes!!")
+        .env("RESTACT_COMPILE_CACHE_DIR", dir.join("cc"))
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    (cmd.spawn().expect("spawn restactd"), port, log, td)
+}
+
+fn healthz(port: u16) -> bool {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    if s.write_all(format!("GET /healthz HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok();
+    out.starts_with("HTTP/1.1 200")
+}
+
+fn start(env: &[(&str, &str)]) -> (Host, String) {
+    let (child, port, log, dir) = spawn(env);
+    let mut h = Host { child, _dir: dir };
+    let end = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < end {
+        if let Some(st) = h.child.try_wait().unwrap() {
+            panic!("host exited early ({st}): {}", std::fs::read_to_string(&log).unwrap_or_default());
+        }
+        if healthz(port) {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            return (h, text);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("host never answered /healthz: {}", std::fs::read_to_string(&log).unwrap_or_default());
+}
+
+/// The host must exit 1 (not merely non-zero) and the log must name `needle`.
+fn refuses(env: &[(&str, &str)], needle: &str) {
+    let (mut child, _port, log, _dir) = spawn(env);
+    let end = Instant::now() + Duration::from_secs(20);
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{env:?} must refuse to start, but the host is still running");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(st.code(), Some(1), "{env:?} must exit 1");
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(text.contains(needle), "the refusal names {needle:?} for {env:?}; log: {text}");
+}
+
+/// Landlock present on the machine running the test (the same probe the host uses, seen from outside).
+fn landlock_here() -> bool {
+    std::fs::read_to_string("/sys/kernel/security/lsm").map(|s| s.contains("landlock")).unwrap_or(false)
+}
+
+#[test]
+fn a_junk_value_refuses_to_start_naming_the_variable() {
+    for junk in ["banana", "", "REQUIRED", "1"] {
+        refuses(&[("RESTACT_ISOLATION", "process"), (VAR, junk)], VAR);
+    }
+}
+
+#[test]
+fn a_junk_value_refuses_to_start_in_process_too() {
+    refuses(&[(VAR, "banana")], VAR);
+}
+
+#[test]
+fn required_under_process_isolation_boots_and_the_boot_line_lists_the_rights() {
+    if !landlock_here() {
+        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        return;
+    }
+    let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "required")]);
+    let line = log.lines().find(|l| l.to_lowercase().contains("worker confinement")).unwrap_or_else(|| panic!("no boot line naming `worker confinement`; log: {log}"));
+    let l = line.to_lowercase();
+    assert!(l.contains("landlock") && l.contains("abi"), "the boot line names the mechanism and the ABI: {line}");
+    assert!(l.contains("tcp") && l.contains("signal"), "the boot line lists the enabled rights (ABI 6+ here): {line}");
+}
+
+#[test]
+fn the_default_under_process_isolation_is_required() {
+    if !landlock_here() {
+        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        return;
+    }
+    let (_h, log) = start(&[("RESTACT_ISOLATION", "process")]);
+    assert!(log.to_lowercase().contains("worker confinement"), "the default confines and says so; log: {log}");
+}
+
+#[test]
+fn best_effort_boots_under_process_isolation() {
+    let (_h, _log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort")]);
+}
+
+#[test]
+fn required_refuses_when_confinement_is_unavailable() {
+    refuses(&[("RESTACT_ISOLATION", "process"), (VAR, "required"), FORCE_UNAVAILABLE], VAR);
+}
+
+#[test]
+fn the_default_refuses_when_confinement_is_unavailable() {
+    refuses(&[("RESTACT_ISOLATION", "process"), FORCE_UNAVAILABLE], VAR);
+}
+
+#[test]
+fn best_effort_and_off_boot_when_confinement_is_unavailable() {
+    let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), FORCE_UNAVAILABLE]);
+    assert!(log.contains(VAR) || log.to_lowercase().contains("unavailable"), "best-effort says it is running unconfined; log: {log}");
+    let (_h2, _) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), FORCE_UNAVAILABLE]);
+}
+
+#[test]
+fn the_unavailable_seam_does_not_leak_into_in_process_hosts() {
+    // No worker, nothing to confine: the in-process executor boots with the seam set and no variable.
+    let (_h, _) = start(&[FORCE_UNAVAILABLE]);
+}

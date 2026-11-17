@@ -1,0 +1,338 @@
+//! Worker confinement (restactd#1512): the pure ruleset plan for each store, the `RESTACT_WORKER_CONFINEMENT`
+//! parse, and a probe child confined by the real plan under the kernel's Landlock domain.
+//!
+//! API under test (`crate::confine`, implemented by the module's author):
+//!
+//! ```text
+//! pub enum ConfinementMode { Off, BestEffort, Required }
+//! impl ConfinementMode { pub fn parse(raw: Option<&str>, process_isolation: bool) -> Result<Self, String> }
+//! pub struct PlanInputs { pub abi: u32, pub store: StoreInputs, pub compile_cache_root: Option<PathBuf>,
+//!                         pub exe: PathBuf, pub withheld: Vec<PathBuf> }
+//! pub enum StoreInputs { Fs { root: PathBuf }, Pg { port: u16, extra_read: Vec<PathBuf> }, Mem }
+//! pub struct FsGrant { pub path: PathBuf, pub read: bool, pub write: bool, pub exec: bool }
+//! pub struct ConfinePlan { pub abi: u32, pub fs: Vec<FsGrant>, pub handles_tcp: bool,
+//!                          pub tcp_connect_ports: Vec<u16>, pub scope_signal: bool, pub scope_abstract_unix: bool }
+//! impl ConfinePlan { pub fn for_worker(&PlanInputs) -> Result<ConfinePlan, PlanError>;
+//!                    pub fn apply(&self) -> Result<(), String>;   // restricts the calling thread
+//!                    pub fn describe(&self) -> String; }          // the rights the boot line lists
+//! pub enum PlanError { SecretUnderGrant { secret: PathBuf, grant: PathBuf }, .. }
+//! pub fn kernel_abi() -> Option<u32>;  // landlock_create_ruleset(VERSION); None when Landlock is absent
+//! ```
+//!
+//! `withheld` holds every secret-bearing path (the `RESTACT_SECRETS_*` files, the key directory) so the Fs store
+//! layout is an input: today's root is the data dir, after the layout move it is `<data-dir>/store`.
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use crate::confine::{kernel_abi, ConfinePlan, ConfinementMode, PlanError, PlanInputs, StoreInputs};
+use std::path::{Path, PathBuf};
+
+fn inputs(abi: u32, store: StoreInputs, withheld: Vec<PathBuf>) -> PlanInputs {
+    PlanInputs { abi, store, compile_cache_root: None, exe: PathBuf::from("/usr/bin/restactd"), withheld }
+}
+
+fn covers(grant: &Path, p: &Path) -> bool {
+    p.starts_with(grant)
+}
+
+fn any_grant_covers(plan: &ConfinePlan, p: &Path) -> bool {
+    plan.fs.iter().any(|g| covers(&g.path, p))
+}
+
+// ---- the variable ----
+
+#[test]
+fn mode_parses_the_three_values_and_defaults_by_isolation() {
+    assert_eq!(ConfinementMode::parse(Some("off"), true), Ok(ConfinementMode::Off));
+    assert_eq!(ConfinementMode::parse(Some("best-effort"), true), Ok(ConfinementMode::BestEffort));
+    assert_eq!(ConfinementMode::parse(Some("required"), false), Ok(ConfinementMode::Required));
+    // D1: under process isolation the default fails closed.
+    assert_eq!(ConfinementMode::parse(None, true), Ok(ConfinementMode::Required));
+}
+
+#[test]
+fn mode_refuses_junk_naming_the_variable() {
+    for junk in ["banana", "", "REQUIRED", "1", "on"] {
+        let e = ConfinementMode::parse(Some(junk), true).expect_err(junk);
+        assert!(e.contains("RESTACT_WORKER_CONFINEMENT"), "{junk:?}: {e}");
+    }
+}
+
+// ---- Fs ----
+
+#[test]
+fn fs_worker_gets_the_store_root_and_no_tcp() {
+    let root = PathBuf::from("/srv/data/store");
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: root.clone() }, vec![])).unwrap();
+    let g = plan.fs.iter().find(|g| g.path == root).expect("a grant on the store root");
+    assert!(g.read && g.write, "the store root is read-write (atomic replace needs create, remove and write)");
+    // D8: connect() is handled (so denied) with no port allowed.
+    assert!(plan.handles_tcp, "ABI 10 handles TCP");
+    assert!(plan.tcp_connect_ports.is_empty(), "an Fs worker may connect to no port");
+}
+
+#[test]
+fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![])).unwrap();
+    for g in &plan.fs {
+        assert_ne!(g.path, Path::new("/"), "a grant on / confines nothing");
+        assert!(!covers(Path::new("/proc"), &g.path) && !covers(&g.path, Path::new("/proc/1/environ")), "no procfs grant: {:?}", g.path);
+        assert!(!covers(&g.path, Path::new("/root")) && !covers(&g.path, Path::new("/home")), "no home grant: {:?}", g.path);
+    }
+}
+
+#[test]
+fn fs_sibling_key_dir_is_not_under_any_grant() {
+    // The post-layout-move shape: the store lives in <data-dir>/store, keys/ is a sibling.
+    let keys = PathBuf::from("/srv/data/keys");
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![keys.clone()])).unwrap();
+    assert!(!any_grant_covers(&plan, &keys), "a worker is not granted the key directory");
+}
+
+#[test]
+fn fs_parent_only_data_dir_entries_are_not_under_any_grant() {
+    // The data-dir entries a worker must never reach once the store root is `<data-dir>/store`.
+    let d = Path::new("/srv/data");
+    let parent_only: Vec<PathBuf> = ["keys", "snapshots", "locks/data-dir.lock", "RESTORE-IN-PROGRESS.json"].iter().map(|n| d.join(n)).collect();
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: d.join("store") }, parent_only.clone())).unwrap();
+    for p in &parent_only {
+        assert!(!any_grant_covers(&plan, p), "{} must not be granted to a worker", p.display());
+    }
+}
+
+#[test]
+fn d5_refuses_a_secret_beneath_the_fs_root() {
+    let secret = PathBuf::from("/srv/data/secrets/token");
+    let e = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec![secret.clone()])).expect_err("must refuse");
+    match e {
+        PlanError::SecretUnderGrant { secret: s, grant } => {
+            assert_eq!(s, secret);
+            assert_eq!(grant, Path::new("/srv/data"));
+        }
+        other => panic!("wrong error: {other:?}"),
+    }
+}
+
+#[test]
+fn d5_refuses_the_old_layout_with_keys_under_the_root() {
+    // Today's layout: root = data dir, so a keys/ directory inside it is reachable and boot must refuse.
+    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec!["/srv/data/keys".into()]));
+    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{r:?}");
+}
+
+#[test]
+fn d5_refuses_a_secret_that_is_the_grant_itself() {
+    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec!["/srv/data/store".into()]));
+    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })));
+}
+
+#[test]
+fn d5_resolves_symlinks_before_comparing() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("store");
+    std::fs::create_dir_all(&root).unwrap();
+    let real = root.join("token");
+    std::fs::write(&real, b"s").unwrap();
+    let elsewhere = td.path().join("link");
+    std::os::unix::fs::symlink(&real, &elsewhere).unwrap();
+    // The operator names the secret by a path outside the root that resolves into it.
+    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: root.clone() }, vec![elsewhere]));
+    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{r:?}");
+    // A root that is itself a symlink to the real directory is compared by what it resolves to.
+    let rootlink = td.path().join("rootlink");
+    std::os::unix::fs::symlink(&root, &rootlink).unwrap();
+    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: rootlink }, vec![real]));
+    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{r:?}");
+}
+
+#[test]
+fn d5_is_a_path_prefix_check_not_a_string_prefix_check() {
+    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec!["/srv/data/store-keys/k".into()]));
+    assert!(r.is_ok(), "a sibling whose name merely starts with the root's is not beneath it: {r:?}");
+}
+
+#[test]
+fn compile_cache_root_is_read_write_and_also_checked_against_secrets() {
+    let mut i = inputs(10, StoreInputs::Mem, vec![]);
+    i.compile_cache_root = Some("/var/cache/restactd".into());
+    let plan = ConfinePlan::for_worker(&i).unwrap();
+    let g = plan.fs.iter().find(|g| g.path == Path::new("/var/cache/restactd")).expect("cache grant");
+    assert!(g.read && g.write);
+    i.withheld = vec!["/var/cache/restactd/key".into()];
+    assert!(matches!(ConfinePlan::for_worker(&i), Err(PlanError::SecretUnderGrant { .. })), "the cache key file must not sit under the cache grant");
+}
+
+#[test]
+fn the_worker_binary_is_executable_and_not_writable() {
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
+    let covering: Vec<_> = plan.fs.iter().filter(|g| covers(&g.path, Path::new("/usr/bin/restactd"))).collect();
+    assert!(covering.iter().any(|g| g.read && g.exec), "the compile child is the same binary");
+    assert!(covering.iter().all(|g| !g.write), "no write grant over the binary");
+}
+
+// ---- PG ----
+
+#[test]
+fn pg_worker_connects_only_to_the_url_port_and_reads_etc() {
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 6543, extra_read: vec![] }, vec![])).unwrap();
+    assert!(plan.handles_tcp);
+    assert_eq!(plan.tcp_connect_ports, vec![6543], "D8: only the URL's port");
+    let etc = plan.fs.iter().find(|g| covers(&g.path, Path::new("/etc/resolv.conf"))).expect("resolver files readable");
+    assert!(etc.read && !etc.write);
+}
+
+#[test]
+fn pg_worker_has_no_write_grant_and_reads_the_tls_paths() {
+    let tls = PathBuf::from("/run/secrets/pg-ca.pem");
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![tls.clone()] }, vec![])).unwrap();
+    assert!(plan.fs.iter().all(|g| !g.write), "no data dir under PG: {:?}", plan.fs);
+    let g = plan.fs.iter().find(|g| covers(&g.path, &tls)).expect("sslrootcert readable");
+    assert!(g.read && !g.write);
+}
+
+#[test]
+fn pg_extra_read_path_over_a_secret_is_refused() {
+    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec!["/run/secrets".into()] }, vec!["/run/secrets/token".into()]));
+    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "a TLS read grant over a secrets file is the same exposure: {r:?}");
+}
+
+// ---- Mem ----
+
+#[test]
+fn mem_worker_has_no_data_grant_and_no_tcp() {
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
+    assert!(plan.fs.iter().all(|g| !g.write), "{:?}", plan.fs);
+    assert!(plan.handles_tcp && plan.tcp_connect_ports.is_empty());
+}
+
+// ---- ABI gating ----
+
+#[test]
+fn rights_turn_on_with_the_abi() {
+    let fs = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![])).unwrap();
+    let p1 = fs(1);
+    assert!(!p1.handles_tcp && !p1.scope_signal && !p1.scope_abstract_unix, "ABI 1 has FS rules only");
+    assert!(p1.fs.iter().any(|g| g.write), "the FS rules still apply on ABI 1 (D3 floor)");
+    let p3 = fs(3);
+    assert!(!p3.handles_tcp);
+    let p4 = fs(4);
+    assert!(p4.handles_tcp && !p4.scope_signal);
+    let p5 = fs(5);
+    assert!(p5.handles_tcp && !p5.scope_signal);
+    let p6 = fs(6);
+    assert!(p6.handles_tcp && p6.scope_signal && p6.scope_abstract_unix);
+    assert_eq!(fs(10).abi, 10);
+}
+
+#[test]
+fn describe_names_the_enabled_rights_and_only_those() {
+    let d10 = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap().describe();
+    let d1 = ConfinePlan::for_worker(&inputs(1, StoreInputs::Mem, vec![])).unwrap().describe();
+    assert!(d10.contains("tcp") && d10.contains("signal"), "{d10}");
+    assert!(!d1.contains("tcp") && !d1.contains("signal"), "ABI 1 must not claim rights it lacks: {d1}");
+}
+
+// ---- the real kernel domain ----
+
+const PROBE_ENV: &str = "RESTACT_CONFINE_PROBE";
+
+/// Child half: runs only when the parent test re-execs this binary with the probe environment. It checks that
+/// every probe is open before the domain (so a denial is the domain's, not the sandbox's), applies the real plan,
+/// then prints `name=allowed|denied` lines the parent asserts on.
+#[test]
+fn probe_child() {
+    let Ok(spec) = std::env::var(PROBE_ENV) else { return };
+    let mut f = spec.split('|');
+    let (data, canary, db_port, other_port, store) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap().parse::<u16>().unwrap(), f.next().unwrap().parse::<u16>().unwrap(), f.next().unwrap());
+    let abi = kernel_abi().expect("the parent only spawns a probe when Landlock is present");
+    let ppid = rustix::process::getppid().expect("ppid").as_raw_nonzero().get() as u32;
+    let probes = |tag: &str| {
+        let environ = std::fs::read(format!("/proc/{ppid}/environ")).is_ok();
+        let can = std::fs::read(canary).is_ok();
+        let kill = rustix::process::test_kill_process(rustix::process::getppid().unwrap()).is_ok();
+        let tcp = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
+        let (db, other) = (tcp(db_port), tcp(other_port));
+        let w = std::fs::write(Path::new(data).join("w.tmp"), b"x").and_then(|_| std::fs::rename(Path::new(data).join("w.tmp"), Path::new(data).join("w"))).is_ok();
+        let r = std::fs::read(Path::new(data).join("w")).is_ok();
+        for (n, v) in [("environ", environ), ("canary", can), ("kill", kill), ("tcp_db", db), ("tcp_other", other), ("data_write", w), ("data_read", r)] {
+            println!("{tag}:{n}={}", if v { "allowed" } else { "denied" });
+        }
+    };
+    probes("before");
+    let plan = ConfinePlan::for_worker(&PlanInputs {
+        abi,
+        store: if store == "fs" { StoreInputs::Fs { root: PathBuf::from(data) } } else { StoreInputs::Pg { port: db_port, extra_read: vec![] } },
+        compile_cache_root: None,
+        exe: std::env::current_exe().unwrap(),
+        withheld: vec![],
+    })
+    .expect("plan");
+    plan.apply().expect("apply the real domain");
+    probes("after");
+    println!("PROBE-DONE abi={abi}");
+}
+
+fn run_probe(spec: &str) -> std::collections::BTreeMap<String, String> {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::confine_tests::probe_child", "--nocapture", "--test-threads=1"])
+        .env(PROBE_ENV, spec)
+        .output()
+        .expect("re-exec the test binary");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("PROBE-DONE"), "the probe child did not finish; stdout: {text}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.split_whitespace().next().unwrap_or("").to_string())).collect()
+}
+
+/// One probe run per store kind: an Fs worker keeps its data dir and no TCP; a PG worker keeps only the URL's
+/// port (and has no data dir to write).
+fn confined_probe(store: &str) {
+    let Some(abi) = kernel_abi() else {
+        eprintln!("SKIP: Landlock is not available on this kernel (landlock_create_ruleset VERSION failed)");
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let canary = outside.path().join("canary");
+    std::fs::write(&canary, b"secret").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let db = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (db_port, other_port) = (db.local_addr().unwrap().port(), other.local_addr().unwrap().port());
+    let r = run_probe(&format!("{}|{}|{db_port}|{other_port}|{store}", data.path().display(), canary.display()));
+    // Every probe must be open beforehand, else a denial proves nothing.
+    for k in ["environ", "canary", "kill", "tcp_db", "tcp_other", "data_write", "data_read"] {
+        assert_eq!(r[&format!("before:{k}")], "allowed", "baseline {k} must be open before the domain");
+    }
+    assert_eq!(r["after:environ"], "denied", "a confined child must not read the parent's /proc/<ppid>/environ");
+    assert_eq!(r["after:canary"], "denied", "a 0600 file outside the grants is unreadable");
+    if abi >= 6 {
+        assert_eq!(r["after:kill"], "denied", "ABI 6 scope: no signalling the parent");
+    }
+    if store == "fs" {
+        assert_eq!(r["after:data_write"], "allowed", "the data dir stays writable (create, write, rename)");
+        assert_eq!(r["after:data_read"], "allowed", "the data dir stays readable");
+        if abi >= 4 {
+            assert_eq!(r["after:tcp_db"], "denied", "D8: an Fs worker has no TCP at all");
+            assert_eq!(r["after:tcp_other"], "denied");
+        }
+    } else {
+        assert_eq!(r["after:data_write"], "denied", "a PG worker has no data dir to write");
+        if abi >= 4 {
+            assert_eq!(r["after:tcp_other"], "denied", "TCP to a port other than the database's is refused");
+            assert_eq!(r["after:tcp_db"], "allowed", "the database port stays reachable");
+        }
+    }
+}
+
+#[test]
+fn a_confined_fs_child_loses_the_parents_secrets_and_keeps_its_data_dir() {
+    confined_probe("fs");
+}
+
+#[test]
+fn a_confined_pg_child_loses_the_parents_secrets_and_reaches_only_the_db_port() {
+    confined_probe("pg");
+}
