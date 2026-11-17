@@ -29,9 +29,15 @@ def fail(msg):
     print(msg, file=sys.stderr); sys.exit(2)
 sums, results = sys.argv[1:3]
 built = {}
-for line in open(sums, encoding="utf-8"):
+try:
+    lines = open(sums, encoding="utf-8").read().splitlines()
+except (OSError, UnicodeDecodeError) as e:
+    fail("check-calibrated-pair: %s: not readable as UTF-8 text (%s)" % (sums, e))
+for line in lines:
     m = re.match(r"(\S+) [ *](\S+)\s*\Z", line)
     if m and m.group(2) in ("wasm_compiler.wasm", "wasm_runner.wasm"):
+        if m.group(2) in built:
+            fail("check-calibrated-pair: %s: more than one %s line" % (sums, m.group(2)))
         built[m.group(2)] = m.group(1)
 try:
     pair = json.load(open(results, encoding="utf-8"))["pair_sha256"]

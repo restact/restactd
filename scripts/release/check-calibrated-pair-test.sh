@@ -86,6 +86,27 @@ sums "$TMP/s-upper" "$(printf 'A%.0s' $(seq 1 64))" "$R"
 malformed "an uppercase sums hash" --sums "$TMP/s-upper" --results "$TMP/r"
 sums "$TMP/s-nonhex" "$(printf 'g%.0s' $(seq 1 64))" "$R"
 malformed "a non-hex sums hash" --sums "$TMP/s-nonhex" --results "$TMP/r"
+# Accepted input shapes: the `*` binary marker and CRLF line endings (a Windows-edited file).
+printf '%s *wasm_compiler.wasm\n%s *wasm_runner.wasm\n' "$C" "$R" > "$TMP/s-star"
+run --sums "$TMP/s-star" --results "$TMP/r"; cell "the * binary marker is accepted" 0 "wasm_compiler.wasm"
+printf '%s  wasm_compiler.wasm\r\n%s  wasm_runner.wasm\r\n' "$C" "$R" > "$TMP/s-crlf"
+run --sums "$TMP/s-crlf" --results "$TMP/r"; cell "CRLF line endings are accepted" 0 "wasm_compiler.wasm"
+printf '%s  wasm_compiler.wasm\r\n%s  wasm_runner.wasm\r\n' "$C2" "$R" > "$TMP/s-crlf-bad"
+run --sums "$TMP/s-crlf-bad" --results "$TMP/r"; cell "a CRLF mismatch still names the hashes without a stray CR" 1 "$C2"
+if printf '%s' "$ERR$OUT" | grep -q "$(printf '\r')"; then bad "no CR reaches the message"; else ok "no CR reaches the message"; fi
+
+# Ambiguous or unreadable input is malformed, not a last-one-wins.
+printf '%s  wasm_compiler.wasm\n%s  wasm_compiler.wasm\n%s  wasm_runner.wasm\n' "$C2" "$C" "$R" > "$TMP/s-dupc"
+malformed "a duplicate wasm_compiler.wasm line" --sums "$TMP/s-dupc" --results "$TMP/r"
+printf '%s  wasm_compiler.wasm\n%s  wasm_runner.wasm\n%s  wasm_runner.wasm\n' "$C" "$R" "$R" > "$TMP/s-dupr"
+malformed "a duplicate wasm_runner.wasm line, even with equal hashes" --sums "$TMP/s-dupr" --results "$TMP/r"
+printf '\377\376 not utf-8\n%s  wasm_compiler.wasm\n%s  wasm_runner.wasm\n' "$C" "$R" > "$TMP/s-bin"
+malformed "a sums file that is not UTF-8" --sums "$TMP/s-bin" --results "$TMP/r"
+run --sums "$TMP/s-bin" --results "$TMP/r"
+if printf '%s' "$ERR" | grep -q Traceback; then bad "a non-UTF-8 sums file gives no traceback" "[$ERR]"; elif [ "$(printf '%s\n' "$ERR" | wc -l)" -eq 1 ] && printf '%s' "$ERR" | grep -q '^check-calibrated-pair: '; then ok "a non-UTF-8 sums file gives one prefixed line"; else bad "a non-UTF-8 sums file gives one prefixed line" "[$ERR]"; fi
+printf '\377\376' > "$TMP/r-bin"
+malformed "a results file that is not UTF-8" --sums "$TMP/s" --results "$TMP/r-bin"
+
 results "$TMP/r-short" "${C:0:63}" "$R"
 malformed "a results hash of 63 hex" --sums "$TMP/s" --results "$TMP/r-short"
 results "$TMP/r-upper" "$(printf 'A%.0s' $(seq 1 64))" "$R"
