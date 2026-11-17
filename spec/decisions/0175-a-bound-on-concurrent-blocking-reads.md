@@ -23,7 +23,8 @@ and `quota` are registered codes with these meanings.
 4. On by default.
 5. The anonymous share: half the permits, its own variable, refused at once with `429` (decision 4).
 6. Covering the `:verb/<property>` reads as well as the other five surfaces (decision 2).
-7. Covering a webhook delivery's pre-signature reads with a node permit and no anonymous share (decision 2).
+7. Covering a webhook delivery's pre-signature reads like any other read: a node permit and, under authentication, the
+   anonymous share, since a sender is anonymous until its signature verifies (decision 2).
 
 ## Context
 
@@ -72,10 +73,14 @@ early after too many ancestor reads) does not limit how many reads run at once.
      too, after its authentication check, so an unauthenticated caller learns nothing of how busy the node is;
    - a webhook delivery's reads before its signature is verified: the execute check (its `readers:` matchers read the
      store) and the secret-reference read. Both run under one permit, held across the two hops and released before
-     the signature check and the run. This permit takes no anonymous share. Webhook senders are anonymous by design,
-     so a share would let anonymous listings starve deliveries, and any sender can start these reads before it
-     proves anything, so they are bounded by the node permits alone. A full limiter answers the delivery `503`
-     `unavailable` with `Retry-After: 1` before either read.
+     the signature check and the run. A delivery is anonymous until its signature verifies, and any sender can start
+     these reads before it proves anything, so the permit takes the anonymous share like any anonymous read
+     (decision 4). Without it, about 128 junk-signature posts could fill the node permits and starve authenticated
+     listings. A full limiter answers the delivery `503` `unavailable` with `Retry-After: 1`, a full share `429`
+     `quota`, both before either read. A flood of anonymous listings can therefore refuse a delivery, but
+     deliveries already share ADR-0170's anonymous request slots with that flood, so the share adds no new
+     starvation. The refusal is not a webhook verification refusal: it writes no `webhook-audit:` line and does not
+     count in `restact.webhook.deliveries`; the access log and the server span show it.
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
    listing, delegation and sub-tokens at the facet), immediately before the hop. The data-plane `GET` of one object
@@ -187,7 +192,7 @@ prints them as it prints any problem. The `restact mcp` bridge reads discovery a
 with the operator's token, so under authentication it is never anonymous and meets only the node limit, and a `503`
 reaches its agent as a tool error. The `/mcp` facet returns both refusals as structured tool errors and stops a
 cancelled read tool before it takes capacity. A subscribe is a covered read at its gate, so it gets the same two
-answers before the stream opens, and a webhook delivery gets the `503` before its signature is checked. The configuration, operations and error-code docs and the `plugins/`
+answers before the stream opens, and a webhook delivery gets the same two before its signature is checked. The configuration, operations and error-code docs and the `plugins/`
 cheat-sheets for host configuration and error codes carry the variables and the two answers.
 
 ## Residual risk
@@ -217,6 +222,8 @@ cheat-sheets for host configuration and error codes carry the variables and the 
 - A store read made on a runtime worker rather than the blocking pool is outside this limiter. A stream's per-event
   gates are the case that matters, since the request slot that would bound them returned at the response head; the
   reads of a request still in flight are bounded by its slot, but park a runtime worker while they run.
+- A legitimate webhook delivery gets `503` or `429` while the node's reads are saturated or the anonymous share is full,
+  before its signature is checked. A sender that does not retry loses the delivery until it is redelivered.
 - A cancelled facet call that has entered `invoke_verb` still waits for its wasm permit and runs, bounded by the wasm
   cap and ADR-0144's caps.
 

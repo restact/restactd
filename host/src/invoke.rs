@@ -1031,10 +1031,10 @@ async fn webhook_pipeline(
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
     let defining = state.exec.resolve_defining_route(route);
     v::check_route(route, defining.as_deref()).map_err(refuse)?;
-    // The steps that read the store before the signature is verified share one node permit: any anonymous
-    // sender can start them, so a full limiter refuses here, before either read (ADR-0175). No anonymous
-    // share, since senders are anonymous by design and a share would let listings starve deliveries.
-    let read_permit = state.read_limiter.acquire_node_only(route).await.map_err(Box::new)?;
+    // The steps that read the store before the signature is verified share one read permit: any anonymous
+    // sender can start them, so a full limiter refuses here, before either read. The anonymous share applies
+    // like any anonymous read, so a flood of junk-signature posts cannot starve authenticated listings (ADR-0175).
+    let read_permit = state.acquire_read(principal, route).await.map_err(Box::new)?;
     // Step 3: the real caller's execute check; the verb itself then runs as anonymous. `ExecutorReaders` is the
     // ReadersResolver, so a `readers:` matcher resolves here as at every other execute gate.
     // `readers:` matchers read the store and this runs before the signature check, so it stays off the reactor.

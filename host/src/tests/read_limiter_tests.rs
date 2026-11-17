@@ -536,12 +536,11 @@ async fn s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check() {
     let r = subscribe_as(&st, "/v1/@host/probe", Some("alice")).await;
     assert_busy(&r, t.elapsed(), "a host-topic subscribe");
     // The 401 comes first: an unauthenticated caller learns nothing about how busy the node is.
-    let t = Instant::now();
     let anon = subscribe_as(&st, "/v1/@host/probe", None).await;
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", anon.body);
-    assert!(t.elapsed() < Duration::from_millis(40), "the 401 waited for a read permit: {:?}", t.elapsed());
     assert_eq!(st.read_limiter.available().0, 0, "the refusals took no permit");
     drop(held);
+    assert_eq!(st.read_limiter.available().0, 1, "the 401 left no waiter queued for the freed permit");
 }
 
 #[tokio::test]
@@ -793,17 +792,24 @@ async fn c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end() {
     assert_eq!(doc_reads(&store), 1, "the read ran once and was not repeated");
 }
 
-/// `invoke_verb` is not raced: a call dropped inside an invocation lets it finish and release its
-/// permits. The parked read is the execute check on `gate:run`, which is inside the invocation.
+/// `invoke_verb` is never raced, not even at its wasm permit wait: a call dropped while queued stays queued,
+/// takes the permit when it frees and runs its invocation to the end. A race would hand the permit back
+/// (`available_permits() == 1`) and never reach the parked execute check on `gate:run`.
 #[tokio::test]
-async fn c6_an_invoke_verb_dropped_mid_invocation_runs_to_the_end() {
+async fn c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs() {
     let (st, store) = built_with_wasm(1);
+    let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
     let park = store.park_next_get_attrs("acl");
     let task = spawn_tool(&st, "invoke_verb", json!({"route": "gate:run"}));
-    let p = park.clone();
-    assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(), "the invocation never reached its execute check");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!park.wait_reached(Duration::from_millis(0)), "the invocation ran before it held a permit");
     task.abort();
     let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    assert_eq!(st.wasm_limiter.available_permits(), 0, "the dropped call left the wasm queue instead of taking the freed permit");
+    let p = park.clone();
+    assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(), "the invocation never reached its execute check");
     park.release();
     until("the invocation to finish and the wasm permit to be free", || st.wasm_limiter.available_permits() == 1).await;
     let v = tool(&st, "invoke_verb", json!({"route": "gate:run"})).await;

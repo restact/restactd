@@ -1341,21 +1341,30 @@ async fn a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not
     }
 }
 
-/// Webhook senders are anonymous, so a full anonymous share must not refuse a delivery: only the node permit
-/// counts, and the delivery leaves the share as it found it.
+/// A delivery's pre-signature reads take the anonymous share like any anonymous read: under a full share an
+/// unauthenticated delivery gets `429` `quota` with `Retry-After: 1`, reads nothing, and leaves the limiter as
+/// it found it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_anonymous_share_does_not_refuse_a_delivery() {
+async fn a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads() {
     for be in BOTH {
-        let o = Opts { read_limit: Some((2, Some(1), WAIT)), ..Opts::new(be) };
+        let o = Opts { fault: true, read_limit: Some((2, Some(1), WAIT)), ..Opts::new(be) };
         let Some(rig) = Rig::open(o) else { return };
-        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let (g, acl) = gated_with_readers_gate(&rig, RUN).await;
+        let store = rig.fault.clone().expect("a fault store");
+        store.record_reads();
         let Ok(share) = rig.st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
         assert_eq!(rig.st.read_limiter.available(), (1, 0), "[{be:?}] setup: the share is full");
         let body = br#"{"d":1}"#;
         let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
-        assert_eq!(r.status, StatusCode::OK, "[{be:?}] a delivery under a full share: {}", r.text);
-        assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
-        assert_eq!(rig.st.read_limiter.available(), (1, 0), "[{be:?}] the delivery took neither a share slot nor kept its permit");
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{be:?}] a delivery under a full share: {}", r.text);
+        assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
+        assert_eq!(r.code(), "quota", "[{be:?}] {}", r.text);
+        assert_eq!(reads_of(&rig, &acl), 0, "[{be:?}] the execute check's `readers:` read ran under a full share");
+        assert_eq!(reads_of(&rig, &g.reference), 0, "[{be:?}] the secret-reference read ran under a full share");
+        assert_eq!(rig.st.read_limiter.available(), (1, 0), "[{be:?}] the refusal took nothing");
         drop(share);
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] once the share frees: {}", r.text);
+        assert_eq!(rig.st.read_limiter.available(), (2, 1), "[{be:?}] the delivery returned its permit and slot");
     }
 }
