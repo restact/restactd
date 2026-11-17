@@ -79,7 +79,7 @@ fn measure(fault: &Arc<FaultStore>, exec: &WasmtimeExecutor, p: &str) -> (Vec<St
 }
 
 /// `shape` never lists or queries the whole store, and its cost does not move when the store grows
-/// twentyfold: it asks for the object's children and reads those.
+/// several times over: it asks for the object's children and reads those.
 #[test]
 fn shape_cost_does_not_list_the_store() {
     for b in backends() {
@@ -97,15 +97,17 @@ fn shape_cost_does_not_list_the_store() {
         let outside = |lo: usize, hi: usize| -> Vec<(String, Attrs)> {
             (lo..hi).map(|i| (format!("{t}/other/o{i:05}"), attrs("alice", PUBLIC_READ))).collect()
         };
+        // The durable stores seed slowly, so their large size is smaller; a whole-store listing still shows.
+        let big = if b.name == "mem" { 20_000 } else { 5_000 };
         rows.extend(outside(0, 1_000));
         seed_all(&b.store, rows);
         let want: Vec<String> = (0..30).map(|i| format!("{p}/c{i:02}")).collect();
 
         let (small_children, small) = measure(&fault, &exec, &p);
-        seed_all(&b.store, outside(1_000, 20_000));
+        seed_all(&b.store, outside(1_000, big));
         let (big_children, big) = measure(&fault, &exec, &p);
 
-        for (label, children, c) in [("1,000 outside", &small_children, &small), ("20,000 outside", &big_children, &big)] {
+        for (label, children, c) in [("1,000 outside", &small_children, &small), ("large outside", &big_children, &big)] {
             assert_eq!(children, &want, "{}: {label}: the thirty children, in path order", b.name);
             assert_eq!(c.list, 0, "{}: {label}: shape must not list the whole store", b.name);
             assert_eq!(c.query, 0, "{}: {label}: shape must not run a store-wide query", b.name);
@@ -116,7 +118,7 @@ fn shape_cost_does_not_list_the_store() {
         assert_eq!(
             (small.list, small.query, small.children, small.gets),
             (big.list, big.query, big.children, big.gets),
-            "{}: the counts must match at 1,000 and at 20,000 outside objects",
+            "{}: the counts must match at 1,000 and at the large outside size",
             b.name
         );
     }

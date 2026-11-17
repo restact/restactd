@@ -226,7 +226,7 @@ async fn http(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, cty
 }
 
 /// A shape held past the wall answers `504` with the problem code `timeout`, the same status and code
-/// as a spin verb that the epoch cuts.
+/// as a spin verb that overruns its wall clock.
 #[test]
 fn shape_wall_http_answers_504_timeout() {
     let Some(wasm) = probe_wasm() else { return };
@@ -245,7 +245,8 @@ fn shape_wall_http_answers_504_timeout() {
                 }
             };
             deploy("verb=wl:shape&kind=action&exec=public&wall_ms=300&object=allow".into()).await;
-            deploy("verb=sp/{id}:spin&kind=action&exec=public&wall_ms=300&object=allow".into()).await;
+            // Fuel far past what 300 ms burns, so the wall clock is what cuts the spin, not the fuel pool.
+            deploy("verb=sp/{id}:spin&kind=action&exec=public&wall_ms=300&fuel=100000000000000&object=allow".into()).await;
             for path in std::iter::once("p".to_string()).chain((0..CHILDREN).map(child)).chain(["sp/x".to_string()]) {
                 let (s, _, t) = http(&st, "PUT", &format!("/v1/{path}"), "application/json", br#"{"k":"1"}"#.to_vec()).await;
                 assert_eq!(s, StatusCode::CREATED, "seed {path}: {t}");
@@ -266,9 +267,10 @@ fn shape_wall_http_answers_504_timeout() {
     });
     assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
     assert!(took >= Duration::from_millis(500), "answered after {took:?}, before c0's FIFO was written");
-    assert_eq!(spin.0, StatusCode::GATEWAY_TIMEOUT, "control: a spin verb is cut by the epoch: {}", spin.2);
+    assert_eq!(spin.0, StatusCode::GATEWAY_TIMEOUT, "control: a spin verb is cut at its wall: {}", spin.2);
     assert_eq!(shape.0, StatusCode::GATEWAY_TIMEOUT, "a shape held past the wall: {}", shape.2);
-    assert_eq!(shape.1["code"], serde_json::json!("timeout"), "{}", shape.2);
-    assert_eq!(shape.1["code"], spin.1["code"], "the same code as an epoch overrun: {} vs {}", shape.2, spin.2);
+    assert_eq!(shape.1["restact_code"], serde_json::json!("timeout"), "{}", shape.2);
+    assert_eq!(spin.1["restact_code"], serde_json::json!("timeout"), "control: {}", spin.2);
+    assert_eq!(shape.1["restact_code"], spin.1["restact_code"], "the same code as an epoch overrun: {} vs {}", shape.2, spin.2);
     assert_eq!(shape.1["status"], spin.1["status"], "the same status field as an epoch overrun");
 }

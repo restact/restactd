@@ -2465,7 +2465,7 @@ mod tests {
     /// generic plan it is an index scan on `object_attrs_parent_path`, with no Sort, and over
     /// 5,000 grandchildren it visits only the children. A page query whose parent expression
     /// differs from the migration's loses the index, so this is the pin on the two agreeing.
-    /// The index is partial: a 2,000-byte `@shared/` key with a 1,998-byte parent must still insert.
+    /// The index is partial: a roughly 2,030-byte `@shared/` key with a roughly 2,027-byte parent (the tag adds to the round numbers) must still insert.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_children_page_uses_the_parent_index() {
         use sqlx::Row;
