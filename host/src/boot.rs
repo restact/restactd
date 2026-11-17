@@ -112,8 +112,12 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
     let cross_process = env_wants_cross_process_locks(data_dir);
     let data_dir_lock = data_dir.map(|dir| lock_data_dir(dir, cross_process)).transpose()?.flatten();
     let store: Arc<dyn Store> = match data_dir {
-        Some(dir) => match FsStore::open_with_caps(dir, object_cap, storage_cap) {
+        Some(dir) => match refuse_old_layout(dir)
+            .map(|()| FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap))?
+        {
             Ok(s) => {
+                // The replay log is a parent-only file at the data-directory root; a live checkpoint carries it.
+                let s = s.with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG));
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
                 // The counts are derived: a crash or a killed worker can leave one too high, and
@@ -166,6 +170,18 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
         listeners: None,
         data_dir_lock,
     })
+}
+
+/// A data directory in the layout before the store moved to `store/` is refused, never migrated or opened
+/// beside (#1512).
+fn refuse_old_layout(dir: &str) -> Result<(), BootError> {
+    match crate::store::old_layout_refusal(std::path::Path::new(dir)) {
+        Some(msg) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+            Err(BootError::refused(msg))
+        }
+        None => Ok(()),
+    }
 }
 
 /// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
@@ -278,7 +294,7 @@ fn fatal_random_source(e: &dyn std::fmt::Display) -> BootError {
     BootError::refused(e)
 }
 
-/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// The fatal pair for a missing or invalid `store/locks/stripe.key` under process isolation; the
 /// remedy is the file's, not the isolation setting (ADR-0072).
 fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(
@@ -334,7 +350,7 @@ pub(crate) fn select_fs_coordinator(
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,
-                        "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)"
+                        "coordinator: cross-process advisory locks at {dir}/store/locks (process isolation over a filesystem store)"
                     );
                     Ok(Arc::new(c))
                 }
@@ -827,7 +843,7 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
 }

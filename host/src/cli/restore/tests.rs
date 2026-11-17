@@ -23,11 +23,12 @@ use super::*;
 const TS: &str = "1000000000";
 
 fn is_dir_artifact(name: &str) -> bool {
-    name == "blobs" || name == "state"
+    name == "store/blobs" || name == "store/state"
 }
 
 fn put(root: &Path, name: &str, tag: &str) {
     let p = root.join(name);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
     if is_dir_artifact(name) {
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("f"), tag).unwrap();
@@ -52,11 +53,11 @@ fn world() -> World {
     let staging = data.join(format!("{STAGING_PREFIX}{TS}"));
     let previous = data.join(format!("{PRE_PREFIX}{TS}"));
     fs::create_dir(&staging).unwrap();
-    for n in STORE_ARTIFACTS {
+    for n in &replaced() {
         put(&data, n, &format!("orig:{n}"));
         put(&staging, n, &format!("snap:{n}"));
     }
-    fs::write(data.join(PAGE_TOKEN_KEY_FILE), "orig:key").unwrap();
+    fs::write(data.join(in_store(PAGE_TOKEN_KEY_FILE)), "orig:key").unwrap();
     fs::write(
         data.join(RESTORE_MARKER),
         format!(r#"{{"ts":"{TS}","from":"/nowhere"}}"#),
@@ -70,10 +71,10 @@ fn world() -> World {
     }
 }
 
-/// What the live artifacts (and the key) hold, by name.
+/// What the live artifacts (and the key) hold, by path under the data directory.
 fn live(data: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for n in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
+    for n in &moved_aside() {
         let p = data.join(n);
         let body = if is_dir_artifact(n) {
             fs::read_to_string(p.join("f"))
@@ -81,30 +82,36 @@ fn live(data: &Path) -> BTreeMap<String, String> {
             fs::read_to_string(&p)
         };
         if let Ok(b) = body {
-            out.insert((*n).to_string(), b);
+            out.insert(n.clone(), b);
         }
     }
     out
 }
 
 fn originals() -> BTreeMap<String, String> {
-    let mut m: BTreeMap<String, String> = STORE_ARTIFACTS
-        .iter()
-        .map(|n| (n.to_string(), format!("orig:{n}")))
+    let mut m: BTreeMap<String, String> = replaced()
+        .into_iter()
+        .map(|n| (n.clone(), format!("orig:{n}")))
         .collect();
-    m.insert(PAGE_TOKEN_KEY_FILE.into(), "orig:key".into());
+    m.insert(in_store(PAGE_TOKEN_KEY_FILE), "orig:key".into());
     m
 }
 
 fn snapshot() -> BTreeMap<String, String> {
-    STORE_ARTIFACTS
-        .iter()
-        .map(|n| (n.to_string(), format!("snap:{n}")))
+    replaced()
+        .into_iter()
+        .map(|n| (n.clone(), format!("snap:{n}")))
         .collect()
 }
 
-fn name_of(p: &Path) -> String {
-    p.file_name().unwrap().to_string_lossy().into_owned()
+/// `p` relative to `base`: the artifact's path under the data directory.
+fn rel(p: &Path, base: &Path) -> String {
+    p.strip_prefix(base).unwrap().to_string_lossy().into_owned()
+}
+
+/// Whether `p` is a live artifact path, as opposed to one in staging or in the pre-restore directory.
+fn is_live(p: &Path, w: &World) -> bool {
+    p.starts_with(&w.data) && !p.starts_with(&w.staging) && !p.starts_with(&w.previous)
 }
 
 /// Phase A, phase B and the rollback's two moves, as the real code orders them.
@@ -123,16 +130,13 @@ fn phase_a_precedes_phase_b_and_format_json_is_installed_first() {
     let kinds: Vec<(char, String)> = log
         .iter()
         .map(|(a, _)| {
-            (
-                if a.parent() == Some(w.data.as_path()) {
-                    'A'
-                } else if a.parent() == Some(w.staging.as_path()) {
-                    'B'
-                } else {
-                    '?'
-                },
-                name_of(a),
-            )
+            if is_live(a, &w) {
+                ('A', rel(a, &w.data))
+            } else if a.starts_with(&w.staging) {
+                ('B', rel(a, &w.staging))
+            } else {
+                ('?', String::new())
+            }
         })
         .collect();
     assert!(
@@ -149,12 +153,8 @@ fn phase_a_precedes_phase_b_and_format_json_is_installed_first() {
         "all of phase A before any of phase B: {kinds:?}"
     );
     let a: Vec<&str> = kinds[..first_b].iter().map(|(_, n)| n.as_str()).collect();
-    let mut want_a: Vec<&str> = STORE_ARTIFACTS
-        .iter()
-        .copied()
-        .chain([PAGE_TOKEN_KEY_FILE])
-        .collect();
-    let mut got_a = a.clone();
+    let mut want_a: Vec<String> = moved_aside();
+    let mut got_a: Vec<String> = a.iter().map(|n| n.to_string()).collect();
     want_a.sort_unstable();
     got_a.sort_unstable();
     assert_eq!(
@@ -162,30 +162,23 @@ fn phase_a_precedes_phase_b_and_format_json_is_installed_first() {
         "phase A moves every artifact and the key aside, each once"
     );
     let b: Vec<&str> = kinds[first_b..].iter().map(|(_, n)| n.as_str()).collect();
-    let want_b: Vec<&str> = std::iter::once(FORMAT_FILE)
-        .chain(
-            STORE_ARTIFACTS
-                .iter()
-                .copied()
-                .filter(|n| *n != FORMAT_FILE),
-        )
-        .collect();
+    let want_b: Vec<String> = install_order();
     assert_eq!(
         b, want_b,
-        "phase B installs format.json first, then STORE_ARTIFACTS in their order"
+        "phase B installs store/format.json first, then the other artifacts in their order"
     );
     // And where they land.
     for (from, to) in &log[first_b..] {
         assert_eq!(
             to,
-            &w.data.join(name_of(from)),
+            &w.data.join(rel(from, &w.staging)),
             "phase B installs onto the live path"
         );
     }
     for (from, to) in &log[..first_b] {
         assert_eq!(
             to,
-            &w.previous.join(name_of(from)),
+            &w.previous.join(rel(from, &w.data)),
             "phase A moves into pre-restore-<ts>"
         );
     }
@@ -207,33 +200,33 @@ fn the_rollback_sends_format_json_back_last_and_restores_the_originals() {
     assert!(roll_back(&w.data, &Marker { ts: TS.into() }, &mut rn).is_ok());
     let send_back: Vec<&(PathBuf, PathBuf)> = log
         .iter()
-        .filter(|(a, _)| a.parent() == Some(w.data.as_path()))
+        .filter(|(a, _)| is_live(a, &w))
         .collect();
     let moved_back: Vec<usize> = log
         .iter()
         .enumerate()
-        .filter(|(_, (a, _))| a.parent() == Some(w.previous.as_path()))
+        .filter(|(_, (a, _))| a.starts_with(&w.previous))
         .map(|(i, _)| i)
         .collect();
     assert_eq!(
         send_back.len(),
-        STORE_ARTIFACTS.len(),
+        replaced().len(),
         "every installed artifact goes back to staging: {log:?}"
     );
     assert_eq!(
-        name_of(&send_back.last().unwrap().0),
-        FORMAT_FILE,
+        rel(&send_back.last().unwrap().0, &w.data),
+        in_store(FORMAT_FILE),
         "format.json is the last send-back: {log:?}"
     );
     assert!(
         send_back
             .iter()
-            .all(|(_, to)| to.parent() == Some(w.staging.as_path())),
+            .all(|(_, to)| to.starts_with(&w.staging)),
         "send-backs land in staging"
     );
     let last_send = log
         .iter()
-        .rposition(|(a, _)| a.parent() == Some(w.data.as_path()))
+        .rposition(|(a, _)| is_live(a, &w))
         .unwrap();
     assert!(
         moved_back.iter().all(|i| *i > last_send),
@@ -241,7 +234,7 @@ fn the_rollback_sends_format_json_back_last_and_restores_the_originals() {
     );
     assert_eq!(
         moved_back.len(),
-        STORE_ARTIFACTS.len() + 1,
+        replaced().len() + 1,
         "the originals and the key come back"
     );
     assert_eq!(live(&w.data), originals());
@@ -311,8 +304,8 @@ fn a_swap_stopped_at_any_rename_recovers_to_the_originals_or_installs_the_snapsh
 }
 
 /// A recovery that is itself stopped at any of its renames, run again from the same marker, ends
-/// at the originals. Phase A is 8 renames, so a
-/// swap cut off at rename 12 has format.json and two more installed. `None` is a swap that
+/// at the originals. Phase A is 9 renames (the seven store artifacts, the replay log and the key), so a
+/// swap cut off at rename 12 has `store/format.json` and one more installed. `None` is a swap that
 /// completed with the marker not yet removed.
 #[test]
 fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {

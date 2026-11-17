@@ -234,7 +234,7 @@ impl LockStripes {
         Ok(Self::with_seed(&seed))
     }
 
-    /// Stripes keyed by `seed` (the data directory's `locks/stripe.key`).
+    /// Stripes keyed by `seed` (the store's `locks/stripe.key`).
     pub(crate) fn with_seed(seed: &[u8; 32]) -> Self {
         Self {
             stripes: (0..LOCK_STRIPES).map(|_| Arc::new(Mutex::new(()))).collect(),
@@ -331,15 +331,23 @@ impl Coordinator for InProcessCoordinator {
     }
 }
 
-/// Subdirectory of the filesystem data dir holding the per-stripe lock files.
+/// Subdirectory holding lock files: `<data-dir>/locks` for the data-directory lock (parent and offline
+/// commands only) and `<data-dir>/store/locks` for the per-stripe lock files, the stripe seed and the
+/// object-index lock (what workers open).
 /// Deliberately NOT one of `FsStore`'s artifacts: `checkpoint` enumerates only the known
 /// artifacts, and `wipe_all` (ADR-0047's admin reset) clears only `blobs/`, `state/`, and
 /// the three JSON files — so lock files are neither snapshotted as tenant state nor
 /// removed by a reset, which is right for both.
 pub(crate) const LOCK_SUBDIR: &str = "locks";
 
-/// The stripe-seed file inside [`LOCK_SUBDIR`].
+/// The stripe-seed file inside the store's [`LOCK_SUBDIR`].
 const STRIPE_SEED_FILE: &str = "stripe.key";
+
+/// The directory of the stripe locks and the seed: inside the store root, the only part of the data
+/// directory a worker opens. The data-directory lock stays out of it, in `<data-dir>/locks`.
+fn stripe_locks_dir(data_dir: &Path) -> PathBuf {
+    crate::store::fs_store_root(data_dir).join(LOCK_SUBDIR)
+}
 
 /// A missing or invalid stripe seed, kept distinct so boot can give the seed's own remedy.
 #[derive(Debug)]
@@ -458,7 +466,7 @@ impl Drop for StripeLock {
 /// provide, which the draft forbids.
 ///
 /// This impl maps `with_locks` onto `flock(LOCK_EX)` on
-/// `<data_dir>/locks/stripe-<n>.lock`, one file per lock stripe, acquired in the same
+/// `<data_dir>/store/locks/stripe-<n>.lock`, one file per lock stripe, acquired in the same
 /// **sorted + deduped stripe-index** order [`InProcessCoordinator`] uses. Dedup is
 /// load-bearing here rather than merely tidy: `flock` is per open-file-description, so
 /// acquiring one stripe twice in a single write set would self-deadlock.
@@ -476,7 +484,7 @@ impl Drop for StripeLock {
 ///   Spanning multiple hosts is the PostgreSQL backend's job (ADR-0050); a filesystem
 ///   data dir is not a cluster backend.
 pub struct FileLockCoordinator {
-    /// `<data_dir>/locks` — the directory holding `stripe-<n>.lock`.
+    /// `<data_dir>/store/locks` — the directory holding `stripe-<n>.lock`.
     dir: PathBuf,
     /// Delegate for the snapshot-read lock and the single-host claim/notify calls.
     inner: InProcessCoordinator,
@@ -501,7 +509,7 @@ impl FileLockCoordinator {
     /// state — including `$policy`, whose degradation direction is OPEN. This mirrors
     /// the posture `open_backends` already takes for a bad `RESTACT_DATABASE_URL`.
     fn open_with_seed(data_dir: &Path, store: Arc<dyn Store>, seed: &[u8; 32]) -> io::Result<Self> {
-        let dir = data_dir.join(LOCK_SUBDIR);
+        let dir = stripe_locks_dir(data_dir);
         let me = Self { dir, inner: InProcessCoordinator::with_seed(store, seed) };
         // PROVE that locking works here, at boot, instead of discovering it on the
         // first object write (when the only honest response left is a 500).
@@ -531,9 +539,9 @@ impl FileLockCoordinator {
         Self::open_with_seed(data_dir, store, &seed)
     }
 
-    /// Load `<data_dir>/locks/stripe.key`, creating it (and the directory) when absent.
+    /// Load `<data_dir>/store/locks/stripe.key`, creating it (and the directory) when absent.
     pub(crate) fn ensure_stripe_seed(data_dir: &Path) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
-        let dir = data_dir.join(LOCK_SUBDIR);
+        let dir = stripe_locks_dir(data_dir);
         fs::create_dir_all(&dir).map_err(|e| locks_dir_error(&dir, &e))?;
         let mut fresh = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut fresh[..])
@@ -545,7 +553,7 @@ impl FileLockCoordinator {
     /// missing or bad file is an error, so a worker can never lock under a mapping the
     /// server does not share.
     pub fn open_worker(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
-        let dir = data_dir.join(LOCK_SUBDIR);
+        let dir = stripe_locks_dir(data_dir);
         let seed = match crate::keyfile::read_if_present(&dir, STRIPE_SEED_FILE) {
             Ok(Some(k)) => k,
             Ok(None) => return Err(seed_error(data_dir, "absent; the server creates it at boot")),
@@ -556,7 +564,7 @@ impl FileLockCoordinator {
 
     /// The stripe seed file: 32 random bytes, 0600, one per data directory.
     pub(crate) fn stripe_seed_path(data_dir: &Path) -> PathBuf {
-        data_dir.join(LOCK_SUBDIR).join(STRIPE_SEED_FILE)
+        stripe_locks_dir(data_dir).join(STRIPE_SEED_FILE)
     }
 
     /// The lock file backing stripe `i`. Zero-length by design — the file is a name for

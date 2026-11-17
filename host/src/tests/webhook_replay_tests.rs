@@ -740,11 +740,11 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
 fn fs_a_live_checkpoint_copies_the_log_after_state() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
-    drop(crate::store::FsStore::open(&root).unwrap());
+    drop(crate::store::FsStore::open(crate::store::fs_store_root(&root)).unwrap());
     let g = open_fs(&root, &rig.clock, cfg(100, None));
     let t = token_of(g.webhook_claim(&id(1), &owner(0), Retention::Until(T0 + 600)), "claim");
     let snap = rig.fresh_root().join("snap");
-    crate::store::copy_store_root_with(&root, &snap, |p| {
+    crate::store::copy_snapshot_with(&crate::store::fs_store_root(&root), Some(&root.join(LOG)), &snap, |p| {
         if p.ends_with("state") {
             assert!(g.webhook_accept(&id(1), &t), "the delivery commits while the snapshot is being taken");
         }

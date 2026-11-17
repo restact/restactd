@@ -3,7 +3,11 @@
 //! With the data directory free the command copies the store artifacts itself, under the
 //! directory lock (the offline path). With a server holding it, the command asks that server
 //! (`POST /admin/checkpoint` on the loopback form of `RESTACT_BIND`), so the endpoint's gate,
-//! authentication and events all apply, then verifies what the server wrote. Diagnostics are the
+//! authentication and events all apply, then verifies what the server wrote.
+//!
+//! A snapshot mirrors the data directory: the store's artifacts under `store/`, the webhook replay
+//! log (a parent-only file at the data-directory root) beside it, and the `CHECKPOINT.json` stamp.
+//! It never carries `store/page-token.key`. Diagnostics are the
 //! caller's to print: this module returns the result or a [`Failure`].
 
 use std::io::BufRead;
@@ -14,7 +18,8 @@ use super::healthcheck::Failure;
 use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::store::{
-    copy_store_root, sync_dir, sync_tree, verify_store_root, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_FORMAT,
+    copy_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, verify_snapshot, FORMAT_FILE, PAGE_TOKEN_KEY_FILE,
+    STORE_ARTIFACTS, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
 /// What the command line asked for.
@@ -71,15 +76,16 @@ pub(super) fn data_dir(what: &str, may_be_missing: bool) -> Result<PathBuf, Fail
     }
 }
 
-/// Whether `dir` holds a regular `format.json`: the mark of a filesystem store root.
+/// Whether `dir` holds a regular `format.json`: the mark of a filesystem store root. Callers pass the
+/// store root (`fs_store_root` of the data directory), not the data directory.
 pub(super) fn is_store_root(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false)
 }
 
 /// The checks an offline command makes on a filesystem data directory before it opens the store
-/// (ADR-0124 D1's order): the restore marker (exit 1), a store root this binary reads (exit 2),
-/// and the `blobs/` and `state/` directories a server creates on its first open (exit 2), because
-/// opening the store would create them. `doing` completes "before ..." in the restore message:
+/// (ADR-0124 D1's order): the restore marker (exit 1), the old layout (exit 2), a store root this
+/// binary reads (exit 2), and the `blobs/` and `state/` directories a server creates on its first
+/// open (exit 2), because opening the store would create them. `doing` completes "before ..." in the restore message:
 /// "auditing" for the audit, "running reown" for reown. `who` names the command in "creates nothing".
 pub(super) fn check_offline_root(dir: &Path, doing: &str, who: &str) -> Result<(), Failure> {
     let name = shown(dir);
@@ -89,24 +95,31 @@ pub(super) fn check_offline_root(dir: &Path, doing: &str, who: &str) -> Result<(
             format!("{name} holds an interrupted restore (RESTORE-IN-PROGRESS.json); finish it with `restactd restore` before {doing}"),
         ));
     }
-    if !is_store_root(dir) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {name} is not a store root: it is missing, empty or has no {FORMAT_FILE}")));
+    if let Some(msg) = old_layout_refusal(dir) {
+        return Err(fail(2, msg));
     }
-    let stamp = std::fs::read_to_string(dir.join(FORMAT_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let store = fs_store_root(dir);
+    if !is_store_root(&store) {
+        return Err(fail(2, format!("RESTACT_DATA_DIR {name} is not a store root: it is missing, empty or has no {STORE_SUBDIR}/{FORMAT_FILE}")));
+    }
+    let stamp = std::fs::read_to_string(store.join(FORMAT_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     if stamp.as_ref().and_then(|v| v.get("format")).and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
+        return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {STORE_SUBDIR}/{FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
     }
     for sub in ["blobs", "state"] {
-        if !dir.join(sub).is_dir() {
+        if !store.join(sub).is_dir() {
             return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {who} creates nothing")));
         }
     }
     Ok(())
 }
 
-/// Whether `path` is one of the store artifacts of `data` (or inside one). Both are canonical.
+/// Whether `path` is one of the store artifacts of `data` (or inside one): an artifact of its `store/`,
+/// the page-token key, or the replay log beside it. Both are canonical.
 pub(super) fn inside_artifacts(path: &Path, data: &Path) -> bool {
-    STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()).any(|a| path.starts_with(data.join(a)))
+    let store = fs_store_root(data);
+    STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()).any(|a| path.starts_with(store.join(a)))
+        || path.starts_with(data.join(WEBHOOK_REPLAY_LOG))
 }
 
 /// A path for a message: control characters escaped, so it stays on one line.
@@ -190,8 +203,11 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
             ),
         ));
     }
-    if !is_store_root(&dir) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {} is not a store root (it has no {FORMAT_FILE})", shown(&dir))));
+    if let Some(msg) = old_layout_refusal(&dir) {
+        return Err(fail(2, msg));
+    }
+    if !is_store_root(&fs_store_root(&dir)) {
+        return Err(fail(2, format!("RESTACT_DATA_DIR {} is not a store root (it has no {STORE_SUBDIR}/{FORMAT_FILE})", shown(&dir))));
     }
     let data = std::fs::canonicalize(&dir).map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", shown(&dir))))?;
     let out = match &args.out {
@@ -255,7 +271,7 @@ fn publish(t: &Target, created: u64, reason: &str, fill: impl FnOnce(&Path) -> R
     let run = || -> Result<(), String> {
         fill(&t.partial)?;
         write_stamp(&t.partial, created, reason).map_err(|e| format!("cannot stamp the snapshot: {e}"))?;
-        verify_store_root(&t.partial).map_err(|e| format!("the snapshot failed verification: {e}"))?;
+        verify_snapshot(&t.partial).map_err(|e| format!("the snapshot failed verification: {e}"))?;
         sync_tree(&t.partial).map_err(|e| format!("cannot flush the snapshot: {e}"))?;
         std::fs::rename(&t.partial, &t.dest).map_err(|e| format!("cannot name the snapshot: {e}"))?;
         sync_dir(t.dest.parent().unwrap_or(Path::new("."))).map_err(|e| format!("cannot flush the snapshot's directory: {e}"))
@@ -290,7 +306,7 @@ fn offline(dir: &Path, data: &Path, out: Option<(PathBuf, PathBuf)>, started: In
         }
     };
     publish(&target, created, "offline", |p| {
-        copy_store_root(data, p).map_err(|e| format!("copying the store failed: {e}"))
+        copy_snapshot(&fs_store_root(data), Some(&data.join(WEBHOOK_REPLAY_LOG)), p).map_err(|e| format!("copying the store failed: {e}"))
     })?;
     if let Some(ckpt) = &target.retention {
         crate::checkpoint::prune_old(ckpt);
@@ -473,7 +489,7 @@ fn live(
             ),
         ));
     }
-    verify_store_root(&snapshot).map_err(|e| fail(1, format!("the snapshot failed verification: {e}")))?;
+    verify_snapshot(&snapshot).map_err(|e| fail(1, format!("the snapshot failed verification: {e}")))?;
     let created = std::fs::read(snapshot.join("CHECKPOINT.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -488,7 +504,8 @@ fn live(
         Some((shown_out, resolved)) => {
             let target = out_target(shown_out, resolved);
             publish(&target, created, "live", |p| {
-                copy_store_root(&snapshot, p).map_err(|e| format!("copying the snapshot failed: {e}"))
+                copy_snapshot(&snapshot.join(STORE_SUBDIR), Some(&snapshot.join(WEBHOOK_REPLAY_LOG)), p)
+                    .map_err(|e| format!("copying the snapshot failed: {e}"))
             })?;
             target.shown
         }

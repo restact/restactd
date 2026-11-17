@@ -15293,16 +15293,17 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
     let snap = v["snapshot"].as_str().expect("snapshot name in response");
     assert!(snap.starts_with("checkpoint-"), "{snap}");
 
-    // The snapshot is a valid FsStore root carrying the pre-checkpoint write.
+    // The snapshot's `store/` is a valid FsStore root carrying the pre-checkpoint write.
     let dir = snaps.path().join(snap);
-    assert!(dir.join("state").is_dir(), "state/ copied");
-    assert!(dir.join("format.json").is_file(), "store stamp copied");
+    let store_dir = dir.join(crate::store::STORE_SUBDIR);
+    assert!(store_dir.join("state").is_dir(), "state/ copied");
+    assert!(store_dir.join("format.json").is_file(), "store stamp copied");
     assert!(
         dir.join("CHECKPOINT.json").is_file(),
         "checkpoint metadata stamped"
     );
     use crate::store::Store as _;
-    let restored = crate::store::FsStore::open(&dir).unwrap();
+    let restored = crate::store::FsStore::open(&store_dir).unwrap();
     assert_eq!(
         restored
             .get_attrs("ck/probe")
