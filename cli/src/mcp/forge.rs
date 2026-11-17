@@ -233,9 +233,9 @@ fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
 /// `host_name`/`multi_host` name the RESOLVED host this call actually landed on (see
 /// `bridge::call_builtin_tool_impl`'s `resolve_host`) — the success text/structured
 /// content must name the tool exactly as `tools::build_catalog` would name it in
-/// `tools/list`, so in multi-host mode that's the `<host>--<encoded-route>` form, not
-/// the single-host encoding `tools::tool_name_for_route` alone produces. Getting this
-/// wrong means the announced name doesn't match anything `call_tool` will accept.
+/// `tools/list` (`tools::listed_tool_name`): host-prefixed in multi-host mode, and hashed
+/// when another route shares the encoding. Getting this wrong means the announced name
+/// doesn't match anything `call_tool` will accept.
 pub async fn deploy_impl(
     host: &HostCall<'_>,
     args: DeployArgs,
@@ -359,7 +359,8 @@ pub async fn deploy_impl(
         }
     }
 
-    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
+    // The name `tools/list` will show, which is not the plain encoding when another route shares it.
+    let tool_name = tools::listed_tool_name(&doc, host_name, &route, multi_host);
     let kind = match args.kind {
         VerbKind::Function => "function",
         VerbKind::Action => "action",
@@ -481,7 +482,7 @@ pub async fn deploy_impl(
             };
             let result = deploy_success_result(
                 &route,
-                &tool_name,
+                tool_name.as_deref(),
                 body,
                 created,
                 &warnings,
@@ -983,10 +984,16 @@ pub async fn delete_impl(
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
 
-    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
-
     match invocation {
-        Invocation::Ok { .. } => Ok((delete_success_result(&route, &tool_name), true)),
+        Invocation::Ok { .. } => {
+            // A failed discovery fetch leaves the tool out rather than guessing a name.
+            let tool_name = host
+                .discover()
+                .await
+                .ok()
+                .and_then(|doc| tools::listed_tool_name(&doc, host_name, &route, multi_host));
+            Ok((delete_success_result(&route, tool_name.as_deref()), true))
+        }
         Invocation::Problem(problem) => Ok((problem.into_tool_error(), false)),
     }
 }
@@ -1014,7 +1021,7 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 
 fn deploy_success_result(
     route: &str,
-    tool_name: &str,
+    tool_name: Option<&str>,
     mut host_body: Value,
     created: bool,
     warnings: &[String],
@@ -1028,13 +1035,20 @@ fn deploy_success_result(
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
     // A verify-gated verb is no tool and takes no unsigned call, so there is no recipe to give.
-    let text = if gated {
+    let text = if let (false, None) = (gated, tool_name) {
+        // The name tied with another route's, so no tool is listed for this one.
+        format!(
+            "Deployed '{route}' to the REST:ACT host. No MCP tool is listed for it (its name \
+             is claimed by another route); call it with the invoke_verb tool and route '{route}'."
+        )
+    } else if gated {
         format!(
             "Deployed '{route}' to the REST:ACT host. It is reachable by {} only: a call \
              without a valid signature is refused at the host, so it is not an MCP tool.",
             tools::SIGNED_DELIVERIES_ONLY
         )
     } else {
+        let tool_name = tool_name.unwrap_or_default();
         format!(
             "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
              '{tool_name}' once tools/list_changed has been picked up — or immediately \
@@ -1054,7 +1068,10 @@ fn deploy_success_result(
     if let Some(v) = host_body.pointer_mut("/http/verify").and_then(Value::as_object_mut) {
         v.retain(|k, _| k == "scheme");
     }
-    let mut structured = json!({"route": route, "tool": tool_name, "created": created});
+    let mut structured = json!({"route": route, "created": created});
+    if let (false, Some(tool_name), Some(o)) = (gated, tool_name, structured.as_object_mut()) {
+        o.insert("tool".to_string(), json!(tool_name));
+    }
     if gated {
         // A verb no tool serves names no tool (the exception to D9).
         if let Some(o) = structured.as_object_mut() {
@@ -1077,16 +1094,20 @@ fn deploy_success_result(
     result
 }
 
-fn delete_success_result(route: &str, tool_name: &str) -> CallToolResult {
-    let text = format!(
-        "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
-         being listed once tools/list_changed has been picked up."
-    );
+fn delete_success_result(route: &str, tool_name: Option<&str>) -> CallToolResult {
+    let text = match tool_name {
+        Some(tool_name) => format!(
+            "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
+             being listed once tools/list_changed has been picked up."
+        ),
+        None => format!("Deleted '{route}' from the REST:ACT host."),
+    };
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(json!({
-        "route": route,
-        "tool": tool_name,
-    }));
+    let mut structured = json!({"route": route});
+    if let (Some(tool_name), Some(o)) = (tool_name, structured.as_object_mut()) {
+        o.insert("tool".to_string(), json!(tool_name));
+    }
+    result.structured_content = Some(structured);
     result
 }
 
@@ -1614,6 +1635,72 @@ mod tests {
         assert_eq!(structured["tool"], "demo__shout");
     }
 
+    /// Discovery listing the given routes; every other request answers as a host would for a
+    /// new route (404 on OPTIONS, 200 elsewhere, 204 on DELETE).
+    async fn host_listing(routes: &'static [&'static str]) -> restact::testing::MockHost {
+        restact::testing::mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == "/.well-known/restact" {
+                return restact::testing::json_reply(
+                    200,
+                    &json!({"service": {}, "verbs": routes.iter()
+                        .map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}}))
+                        .collect::<Vec<_>>()}),
+                );
+            }
+            match req.method.as_str() {
+                "OPTIONS" => (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404.to_vec()),
+                "DELETE" => (204, String::new(), Vec::new()),
+                _ => restact::testing::json_reply(200, &json!({})),
+            }
+        })
+        .await
+    }
+
+    /// The tool name a deploy announces is the one tools/list will show: a route sharing its
+    /// encoding with another is listed hashed, never bare.
+    #[tokio::test]
+    async fn deploy_announces_the_listed_name_of_a_route_that_shares_an_encoding() {
+        let host = host_listing(&["team.x/y:run"]).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeployArgs {
+            object: "team-x/y".to_string(),
+            verb: "run".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            calls: None,
+            produces: None,
+            ..Default::default()
+        };
+        let (result, changed) = deploy_impl(&client.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "team-x/y:run");
+        assert_eq!(structured["tool"], "team-x_y__run_9a6b6cc39d78b367");
+    }
+
+    #[tokio::test]
+    async fn delete_announces_the_listed_name_of_a_route_that_shares_an_encoding() {
+        // Both routes are listed (the squatter contested) when the squatter is deleted.
+        let host = host_listing(&["team.x/y:run", "team-x/y:run"]).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeleteArgs {
+            object: "team-x/y".to_string(),
+            verb: "run".to_string(),
+        };
+        let (result, changed) = delete_impl(&client.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "team-x/y:run");
+        assert_eq!(structured["tool"], "team-x_y__run_9a6b6cc39d78b367");
+    }
+
     // --- Host problem responses --------------------------------------------------------
 
     #[tokio::test]
@@ -1663,7 +1750,16 @@ mod tests {
 
     #[tokio::test]
     async fn delete_verb_success_names_the_route_and_tool() {
-        let (url, handle) = mock_sequence(vec![(204, String::new(), b"")]).await;
+        // The delete, then the discovery fetch that names the tool as `tools/list` shows it.
+        let (url, handle) = mock_sequence(vec![
+            (204, String::new(), b""),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {}, "verbs": []}"#,
+            ),
+        ])
+        .await;
         let host = HostClient::new(&url, None).unwrap();
         let args = DeleteArgs {
             object: "demo".to_string(),
@@ -1686,6 +1782,27 @@ mod tests {
         let captured = handle.await.unwrap();
         assert_eq!(captured[0].method, "DELETE");
         assert_eq!(captured[0].path, "/v1/demo:shout/code");
+    }
+
+    #[tokio::test]
+    async fn delete_without_discovery_names_no_tool() {
+        let (url, _handle) = mock_sequence(vec![
+            (204, String::new(), b""),
+            (500, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeleteArgs { object: "demo".to_string(), verb: "shout".to_string() };
+        let (result, changed) = delete_impl(&host.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "demo:shout");
+        assert!(structured.get("tool").is_none(), "{structured}");
+        let text = format!("{:?}", result.content);
+        assert!(!text.contains("MCP tool") && !text.contains("demo__shout"), "{text}");
     }
 
     #[tokio::test]

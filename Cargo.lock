@@ -2539,6 +2539,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "restact",
+ "ring",
  "rmcp",
  "rustix",
  "rustls",
