@@ -18,6 +18,8 @@ pub(crate) async fn serve(
     mut builder: HostBuilder,
     lock_out: &mut Option<Arc<datadir_lock::DataDirLock>>,
 ) -> Result<(), BootError> {
+    // First, before any worker or compile child exists (ADR-0178).
+    boot::apply_parent_dumpable()?;
     // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
     // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
     // never half-on. Without inheritance, `nearest_marked_anchor` never resolves
@@ -34,8 +36,6 @@ pub(crate) async fn serve(
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
     // is not cited as a same-reason precedent here.)
-    // First, so no secret is read and no child spawns while the parent is still dumpable.
-    boot::apply_parent_dumpable()?;
     if governed_creation_refused() {
         return Err(BootError::refused("RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"));
     }

@@ -553,6 +553,8 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     let d = private_tempdir::private_tempdir();
     let env = [
         ("RESTACT_ISOLATION", "process"),
+        // Dumpable, so workers_of can read each worker's environ to tell it from the parent's other children.
+        ("RESTACT_PARENT_DUMPABLE", "1"),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
     ];
     let mut a = boot(d.path(), &env);

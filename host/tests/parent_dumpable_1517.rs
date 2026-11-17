@@ -1,7 +1,8 @@
 //! Under `RESTACT_ISOLATION=process` the serving parent is non-dumpable, so a same-uid worker that
-//! escapes its sandbox cannot read the parent's `/proc/<pid>/environ` (the HS256 key) or memory. The
+//! escapes its sandbox cannot read the parent's `/proc/<pid>/environ` (the HS256 key) or memory, and
+//! every worker is non-dumpable too, so a sibling cannot open its `/proc/<pid>/fd/{0,1}`. The
 //! in-process executor and the `RESTACT_PARENT_DUMPABLE=1` opt-out stay dumpable. Observed black-box
-//! on a spawned host: the kernel's answer to an `environ` read is the dumpable flag's effect.
+//! on a spawned host: the kernel's answer to an `environ` read is the dumpable flag's effect (ADR-0178).
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -30,6 +31,11 @@ fn free_port() -> u16 {
 }
 
 fn spawn(env: &[(&str, &str)]) -> (Child, u16, std::path::PathBuf, tempfile::TempDir) {
+    spawn_with(env, true)
+}
+
+/// `secret` false leaves the host unauthenticated, so a test can deploy a verb without minting a token.
+fn spawn_with(env: &[(&str, &str)], secret: bool) -> (Child, u16, std::path::PathBuf, tempfile::TempDir) {
     let port = free_port();
     let td = tempfile::tempdir().unwrap();
     let dir = td.path().to_path_buf();
@@ -39,10 +45,12 @@ fn spawn(env: &[(&str, &str)]) -> (Child, u16, std::path::PathBuf, tempfile::Tem
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RESTACT_BIND", format!("127.0.0.1:{port}"))
         .env("RESTACT_DATA_DIR", dir.join("data"))
-        .env("RESTACT_JWT_SECRET", SECRET)
         .env("RESTACT_COMPILE_CACHE_DIR", dir.join("cc"))
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&log).unwrap());
+    if secret {
+        cmd.env("RESTACT_JWT_SECRET", SECRET);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -62,7 +70,11 @@ fn healthz(port: u16) -> bool {
 
 /// Start a host and wait until it answers `/healthz`; panics (with the log) when it exits first.
 fn start(env: &[(&str, &str)]) -> (Host, std::path::PathBuf) {
-    let (child, port, log, dir) = spawn(env);
+    start_with(env, true)
+}
+
+fn start_with(env: &[(&str, &str)], secret: bool) -> (Host, std::path::PathBuf) {
+    let (child, port, log, dir) = spawn_with(env, secret);
     let mut h = Host { child, port, _dir: dir };
     let end = Instant::now() + Duration::from_secs(60);
     while Instant::now() < end {
@@ -116,38 +128,133 @@ fn dumpable_opt_out_keeps_the_parent_dumpable_and_warns() {
     assert!(text.contains("RESTACT_PARENT_DUMPABLE"), "the boot log warns about the opt-out; log: {text}");
 }
 
+/// Wait for a host that must refuse to start; the guard kills it if it does not.
+fn expect_refusal(env: &[(&str, &str)], what: &str) -> String {
+    let (child, port, log, dir) = spawn(env);
+    let mut h = Host { child, port, _dir: dir };
+    let end = Instant::now() + Duration::from_secs(10);
+    let st = loop {
+        if let Some(st) = h.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < end, "{what} must refuse to start, but the host is still running");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(!st.success(), "{what} must exit non-zero");
+    std::fs::read_to_string(log).unwrap()
+}
+
 #[test]
 fn a_junk_value_refuses_to_start_naming_the_variable() {
     for junk in ["banana", "2", ""] {
-        let (mut child, _port, log, _dir) = spawn(&[("RESTACT_ISOLATION", "process"), ("RESTACT_PARENT_DUMPABLE", junk)]);
-        let end = Instant::now() + Duration::from_secs(10);
-        let st = loop {
-            if let Some(st) = child.try_wait().unwrap() {
-                break st;
-            }
-            assert!(Instant::now() < end, "RESTACT_PARENT_DUMPABLE={junk:?} must refuse to start, but the host is still running");
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        let _ = child.wait();
-        assert!(!st.success(), "RESTACT_PARENT_DUMPABLE={junk:?} must exit non-zero");
-        let text = std::fs::read_to_string(log).unwrap();
+        let text = expect_refusal(&[("RESTACT_ISOLATION", "process"), ("RESTACT_PARENT_DUMPABLE", junk)], &format!("RESTACT_PARENT_DUMPABLE={junk:?}"));
         assert!(text.contains("RESTACT_PARENT_DUMPABLE"), "the refusal names the variable for {junk:?}; log: {text}");
     }
 }
 
 #[test]
 fn a_junk_value_refuses_to_start_in_process_too() {
-    let (mut child, _port, log, _dir) = spawn(&[("RESTACT_PARENT_DUMPABLE", "banana")]);
-    let end = Instant::now() + Duration::from_secs(10);
-    let st = loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            break st;
-        }
-        assert!(Instant::now() < end, "an in-process host must refuse a bad RESTACT_PARENT_DUMPABLE too");
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let _ = child.wait();
-    assert!(!st.success());
-    let text = std::fs::read_to_string(log).unwrap();
+    let text = expect_refusal(&[("RESTACT_PARENT_DUMPABLE", "banana")], "an in-process host with a bad RESTACT_PARENT_DUMPABLE");
     assert!(text.contains("RESTACT_PARENT_DUMPABLE"), "the refusal names the variable; log: {text}");
+}
+
+fn js_runner() -> Option<std::path::PathBuf> {
+    let p = std::env::var("RESTACT_JS_RUNNER_WASM")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"));
+    p.exists().then_some(p)
+}
+
+fn http(port: u16, method: &str, path: &str, body: &str) -> u16 {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return 0 };
+    s.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    if s.write_all(head.as_bytes()).is_err() || s.write_all(body.as_bytes()).is_err() {
+        return 0;
+    }
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok();
+    out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
+/// The pids of `parent`'s direct children that have a running thread: the worker spinning on the verb.
+fn spinning_children(parent: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
+        if rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()) != Some(parent) {
+            continue;
+        }
+        let running = std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| {
+            t.flatten().any(|t| {
+                std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| s.rsplit_once(')').and_then(|(_, r)| r.trim_start().chars().next()) == Some('R'))
+            })
+        });
+        if running {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Kills the spinning workers a test leaves behind (they outlive a killed parent for their wall budget).
+struct Reap(Vec<u32>);
+impl Drop for Reap {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            let _ = Command::new("kill").arg("-KILL").arg(pid.to_string()).status();
+        }
+    }
+}
+
+/// Start a host, run a verb that spins, and return the host and the spinning worker's pid once the
+/// worker has been running for a couple of seconds, so the exec-to-prctl window is long past.
+fn spinning_worker(env: &[(&str, &str)]) -> Option<(Host, u32, Reap)> {
+    let runner = js_runner().or_else(|| {
+        assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but the JS runner is missing");
+        eprintln!("SKIP: JS runner is missing; run scripts/build-js-runner.sh or set RESTACT_JS_RUNNER_WASM");
+        None
+    })?;
+    let runner = runner.to_str().unwrap().to_string();
+    let mut all = vec![("RESTACT_ISOLATION", "process"), ("RESTACT_JS_RUNNER_WASM", runner.as_str())];
+    all.extend_from_slice(env);
+    let (h, log) = start_with(&all, false);
+    let code = http(h.port, "POST", "/v1/modules?verb=spin/1:burn&kind=action&lang=text/javascript&wall_ms=20000&fuel=100000000000", "function invoke(i){ while(true){} }");
+    assert_eq!(code, 201, "deploying the spinning verb");
+    let port = h.port;
+    std::thread::spawn(move || {
+        http(port, "POST", "/v1/spin/1:burn", "x");
+    });
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut seen_since: Option<Instant> = None;
+    loop {
+        let kids = spinning_children(h.child.id());
+        if let Some(&pid) = kids.first() {
+            let since = *seen_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(2) {
+                return Some((h, pid, Reap(kids)));
+            }
+        } else {
+            seen_since = None;
+        }
+        assert!(Instant::now() < end, "no spinning worker appeared; log: {}", std::fs::read_to_string(&log).unwrap_or_default());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_worker_is_non_dumpable_under_process_isolation() {
+    let Some((_h, worker, _reap)) = spinning_worker(&[]) else { return };
+    assert_eq!(read_environ(worker), Err(std::io::ErrorKind::PermissionDenied), "a same-uid read of a worker's /proc/<pid>/environ must be refused");
+    // A sibling that escaped its sandbox opens the worker's request and reply descriptors the same way.
+    assert!(std::fs::File::open(format!("/proc/{worker}/fd/0")).is_err(), "a same-uid open of a worker's stdin must be refused");
+    assert!(std::fs::File::open(format!("/proc/{worker}/fd/1")).is_err(), "a same-uid open of a worker's stdout must be refused");
+}
+
+#[test]
+fn the_dumpable_opt_out_keeps_a_worker_dumpable() {
+    let Some((_h, worker, _reap)) = spinning_worker(&[("RESTACT_PARENT_DUMPABLE", "1")]) else { return };
+    assert!(read_environ(worker).is_ok(), "with the opt-out a worker's environ is readable by the same uid");
 }

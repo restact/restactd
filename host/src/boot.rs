@@ -560,16 +560,18 @@ pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
-/// The serving parent's dumpable flag. Under `RESTACT_ISOLATION=process` a same-uid worker that
-/// escapes its sandbox could otherwise read the parent's `/proc/<pid>/environ` (the HS256 key, the
-/// database URL) and memory, so the parent turns itself non-dumpable before it spawns anything or
-/// reads a secret. `RESTACT_PARENT_DUMPABLE=1` keeps it dumpable for gdb, perf and core dumps; the
-/// in-process executor has no outside worker and is left alone. A bad value refuses boot in both modes.
-/// A non-dumpable parent is invisible to `lsof`/`ss -p`/`fuser`, so the suites and `make kill` find it
-/// by pid (`scripts/lib/test-host.sh`).
+const PARENT_DUMPABLE: &str = "RESTACT_PARENT_DUMPABLE";
+
+/// The serving parent's dumpable flag (ADR-0178). Under `RESTACT_ISOLATION=process` a same-uid worker
+/// that escapes its sandbox could otherwise read the parent's `/proc/<pid>/environ` (the HS256 key, the
+/// database URL) and memory, so the parent turns itself non-dumpable before any worker or compile child
+/// exists. `RESTACT_PARENT_DUMPABLE=1` keeps the host and its workers dumpable for gdb, perf and core
+/// dumps; the in-process executor has no outside worker and is left alone. A bad value refuses boot in
+/// both modes. A non-dumpable parent is invisible to `lsof`/`ss -p`/`fuser`, so the suites and
+/// `make kill` find it by a registered pid, a flock-verified lock pid or a process group
+/// (`scripts/lib/test-host.sh`).
 pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
-    const KEY: &str = "RESTACT_PARENT_DUMPABLE";
-    let keep_dumpable = env_switch(KEY).map_err(|e| {
+    let keep_dumpable = env_switch(PARENT_DUMPABLE).map_err(|e| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         BootError::refused(e)
     })?;
@@ -577,16 +579,38 @@ pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
         return Ok(());
     }
     if keep_dumpable {
+        #[cfg(target_os = "linux")]
         tracing::warn!(
             target: telemetry::facade::TARGET_BOOT,
-            "warning: {KEY}=1 keeps this process dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
+            "warning: {PARENT_DUMPABLE} is set, so this process and its workers stay dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
         );
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
-        let line = format!("could not mark the process non-dumpable under RESTACT_ISOLATION=process: {e}; set {KEY}=1 to run dumpable");
+        let line = format!("could not mark the process non-dumpable under RESTACT_ISOLATION=process: {e}; set {PARENT_DUMPABLE}=1 to run dumpable");
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
+/// The worker-side hand-over of `RESTACT_PARENT_DUMPABLE`: the parent sets it on a worker only when it opted out.
+pub(crate) const WORKER_DUMPABLE: &str = "RESTACT_WORKER_DUMPABLE";
+
+/// A worker's dumpable flag (ADR-0178): non-dumpable before it reads its request, so a sibling that escaped
+/// its sandbox cannot open this one's `/proc/<pid>/fd/{0,1}` and read the request or forge the reply. exec
+/// resets the flag, so the parent's setting does not carry. The parent's opt-out reaches the worker only as
+/// the explicit `RESTACT_WORKER_DUMPABLE=1` the parent sets on it (`process_exec::worker_command`).
+/// Runs before telemetry exists, so a failure is plain stderr (stdout carries only the response).
+pub(crate) fn apply_worker_dumpable() -> Result<(), BootError> {
+    if std::env::var(WORKER_DUMPABLE).as_deref() == Ok("1") {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("worker could not mark itself non-dumpable: {e}");
+        eprintln!("fatal: {line}");
         return Err(BootError::refused(line));
     }
     Ok(())
