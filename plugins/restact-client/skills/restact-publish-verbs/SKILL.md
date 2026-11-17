@@ -55,8 +55,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > **The `restact` CLI.** Deploys use `restact deploy`. Point it at a server with
 > `--url <base-url>` or `RESTACT_URL`, and give it a token in `RESTACT_TOKEN`
 > (never on the command line). If `restact` is not on `PATH`, install it with
-> `cargo install --locked --git https://github.com/stackumi/restactd restact`; the
-> plugin's MCP bootstrap caches the same binary under `~/.cache/restact/restact/`.
+> `cargo install --locked --git https://github.com/stackumi/restactd restact`. The
+> plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
