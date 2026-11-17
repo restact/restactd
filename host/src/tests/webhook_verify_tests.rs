@@ -502,6 +502,11 @@ async fn a_verifiers_entry_written_as_the_alias_lists_the_canonical_route() {
         let again = deliver(&rig.st, &alias, body, &github(KEY, body)).await;
         assert_eq!(again.header("restact-webhook-replay"), Some("1"), "[{be:?}] the alias path is the same identity: {:?}", again.headers);
         assert_eq!(count(&rig.st, "alice", &object).await, 1, "[{be:?}] one run");
+        // The alias entry lists `ns:recv` only: it does not bind a different verb on the same object.
+        let other = format!("{object}:other");
+        let r = send(&rig.st, "POST", &format!("/v1/modules?verb={other}&kind=action&exec=public&http=true&request_headers=x-github-event&verify=github&verify_secret={reference}&llm=deny&lang=text/javascript&wall_ms=30000&runs_as=owner"), Some(&token("alice")), "text/javascript", RUN.as_bytes().to_vec(), &[]).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{be:?}] an alias entry for another route does not bind {other}: {}", r.text);
+        assert!(r.text.contains("secret-not-bound"), "[{be:?}] {}", r.text);
     }
 }
 

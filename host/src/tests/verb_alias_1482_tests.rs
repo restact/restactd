@@ -482,7 +482,7 @@ async fn va1482_compose_reaches_a_route_through_either_spelling_when_the_other_i
         ];
         for (i, (declared, composed, want)) in cases.iter().enumerate() {
             let hop = format!("{t}h{i}");
-            // `calls=` is a deploy parameter; the declared spelling is stored as written.
+            // `calls=` is a deploy parameter; the deploy stores it canonical.
             deploy(&st, "alice", &format!("{hop}:go"), &format!("kind=action&exec=public&calls={declared}"), &composer(composed)).await;
             let r = req(&st, "POST", &format!("{hop}:go"), Some("alice")).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] {declared} -> {composed}: {}", r.text);
