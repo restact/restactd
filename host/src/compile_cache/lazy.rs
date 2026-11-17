@@ -318,7 +318,6 @@ impl LazyCompiler {
         };
         let mut pending = None;
         let cache_entry = self.cache.as_ref().zip(entry_path.as_ref()).map(|(c, p)| (&**c, p.as_path(), hex.as_str(), seen));
-        super::deploy_handoff_pause();
         let out = super::child_compile(&self.policy, &self.cfg, cache_entry, fp, &self.engine, &digest, bytes, opts, None, Some(&mut pending));
         match out {
             Ok((c, census)) => {
