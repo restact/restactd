@@ -77,6 +77,35 @@ pub fn importing(name: &str) -> Vec<u8> {
     verb_component(&format!(r#"(import "{name}" (instance))"#))
 }
 
+/// The WAT `(import ...)` of `rest-act:plugin/object` with an instance type holding only `functions`, as `wit-component`
+/// writes one for a core module that calls exactly those (a name outside the five below is a test bug).
+pub fn object_import(functions: &[&str]) -> String {
+    let exports: String = functions
+        .iter()
+        .map(|f| match *f {
+            "get" => r#"(export "get" (func (param "name" string) (result (option $pv))))"#,
+            "get-bytes" => r#"(export "get-bytes" (func (result (option (tuple string (list u8))))))"#,
+            "get-bytes-at" => r#"(export "get-bytes-at" (func (param "path" string) (result (option (tuple string (list u8))))))"#,
+            "set-bytes" => r#"(export "set-bytes" (func (param "content-type" string) (param "data" (list u8)) (result (result (error $err)))))"#,
+            "set-bytes-at" => r#"(export "set-bytes-at" (func (param "path" string) (param "content-type" string) (param "data" (list u8)) (result (result (error $err)))))"#,
+            other => panic!("no fixture type for object function {other}"),
+        })
+        .collect();
+    format!(
+        r#"(import "rest-act:plugin/object@0.1.0" (instance
+          (type $pv0 (variant (case "text" string) (case "json" string)))
+          (export "property-value" (type $pv (eq $pv0)))
+          (type $err0 (record (field "code" string) (field "message" string)))
+          (export "invocation-error" (type $err (eq $err0)))
+          {exports}))"#
+    )
+}
+
+/// A valid verb whose only import is [`object_import`]`(functions)`.
+pub fn object_importing(functions: &[&str]) -> Vec<u8> {
+    verb_component(&object_import(functions))
+}
+
 /// `base` with a custom section appended so the whole is exactly `total` bytes.
 pub fn pad_to(base: &[u8], total: usize) -> Vec<u8> {
     assert!(total > base.len() + 8);

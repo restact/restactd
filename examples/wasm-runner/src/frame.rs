@@ -160,11 +160,47 @@ mod tests {
         assert!(parse_outer(&f[..6]).is_err());
     }
 
+    fn lists(e: &[u8], at: usize) -> (Vec<String>, usize) {
+        let n = u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
+        let mut at = at + 4;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let len = u16::from_le_bytes([e[at], e[at + 1]]) as usize;
+            out.push(String::from_utf8(e[at + 2..at + 2 + len].to_vec()).unwrap());
+            at += 2 + len;
+        }
+        (out, at)
+    }
+
+    #[test]
+    fn the_envelope_is_version_two() {
+        assert_eq!(ENVELOPE_VERSION, 2);
+    }
+
     #[test]
     fn the_envelope_keeps_declaration_order_and_the_artifact_last() {
-        let e = envelope(&[1u8; 32], &["b@1".into(), "a".into()], b"AR".to_vec()).unwrap();
-        assert_eq!(e[0], ENVELOPE_VERSION);
+        let functions = ["b@1#f".to_string(), "b@1#e".to_string(), "a#g".to_string()];
+        let e = envelope(&[1u8; 32], &["b@1".into(), "a".into()], &functions, b"AR".to_vec()).unwrap();
+        assert_eq!(e[0], 2);
+        assert_eq!(&e[1..33], &[1u8; 32]);
         assert_eq!(&e[33..37], &2u32.to_le_bytes());
-        assert_eq!(&e[37..], &[3, 0, b'b', b'@', b'1', 1, 0, b'a', b'A', b'R']);
+        let (imports, at) = lists(&e, 33);
+        assert_eq!(imports, ["b@1", "a"]);
+        assert_eq!(&e[at..at + 4], &3u32.to_le_bytes());
+        let (got, at) = lists(&e, at);
+        assert_eq!(got, functions);
+        assert_eq!(&e[at..], b"AR");
+    }
+
+    #[test]
+    fn an_empty_function_list_is_a_zero_count_before_the_artifact() {
+        let e = envelope(&[1u8; 32], &["a".into()], &[], b"AR".to_vec()).unwrap();
+        assert_eq!(&e[37..], &[1, 0, b'a', 0, 0, 0, 0, b'A', b'R']);
+    }
+
+    #[test]
+    fn a_function_entry_too_long_for_a_u16_length_is_refused() {
+        let long = "x".repeat(usize::from(u16::MAX) + 1);
+        assert!(envelope(&[1u8; 32], &[], &[long], b"AR".to_vec()).is_err());
     }
 }
