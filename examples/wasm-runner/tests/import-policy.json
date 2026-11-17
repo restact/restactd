@@ -31,6 +31,10 @@
       "runner": "accept"
     },
     {
+      "import": "restactd:wasm-runner/fuel@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
       "import": "rest-act:plugin/request@0.1.0",
       "runner": "disallowed-import",
       "restactd_deploy": "disallowed-import",

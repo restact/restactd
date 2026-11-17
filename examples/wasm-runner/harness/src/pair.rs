@@ -62,6 +62,11 @@ impl Pair {
         Ok(Pair { compiler: comp(artifact::COMPILER_FILE)?, runner: comp(artifact::RUNNER_FILE)?, engine })
     }
 
+    /// The runtime component's top-level import names, versions included.
+    pub fn runner_imports(&self) -> Vec<String> {
+        self.runner.component_type().imports(&self.engine).map(|(n, _)| n.to_string()).collect()
+    }
+
     /// Send a frame to the compiler build.
     pub fn compiler_call(&self, frame: &[u8], env: &Env, doubles: Doubles) -> Reply {
         engine::invoke(&self.engine, &self.compiler, frame, env, doubles, OUTER_MEMORY, None, false)

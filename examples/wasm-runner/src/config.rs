@@ -200,6 +200,25 @@ mod tests {
         assert_eq!(f["header_len"], frame::HEADER_LEN);
     }
 
+    /// The runtime build serves a world of its own, so a consumer finds both its name and its package in
+    /// the JSON and they must be the ones `wit-runner/` declares.
+    #[test]
+    fn the_runtime_world_equals_wit_runner_and_wasm_runner_json() {
+        let wit = include_str!("../wit-runner/fuel.wit");
+        let package = wit
+            .lines()
+            .find_map(|l| l.strip_prefix("package "))
+            .map(|p| p.trim_end_matches(';').trim())
+            .expect("wit-runner/fuel.wit declares a package");
+        assert!(wit.contains("\nworld runner {"), "wit-runner/fuel.wit declares the runtime world");
+        let j = json();
+        assert_eq!(j["runner_wit_package"], package);
+        let name = package.split('@').next().expect("a package name");
+        assert_eq!(j["worlds"]["runner"], format!("{name}/runner"));
+        assert_eq!(j["wit_package"], "rest-act:plugin@0.1.0", "the verbs' package is unchanged");
+        assert_eq!(j["worlds"]["compiler"], "plugin", "the compiler build still serves the standard world");
+    }
+
     #[test]
     fn the_runner_codes_equal_wasm_runner_json() {
         let j = json();

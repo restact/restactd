@@ -1,0 +1,26 @@
+package restactd:wasm-runner@0.1.0;
+
+/// The verb's compose with fuel accounting, imported by the runtime build only. No verb can
+/// import it: the runner's allowlist (src/policy.rs) refuses every interface outside rest-act:plugin.
+interface fuel {
+    use rest-act:plugin/types@0.1.0.{payload, invocation-error};
+
+    record metered {
+        reply: result<payload, invocation-error>,
+        /// The fuel the calling frame resumes with; never more than `lent`.
+        back: u64,
+    }
+
+    /// compose.invoke for the verb, lending the frame's remaining fuel to the tree.
+    compose: func(verb: string, input: payload, lent: u64) -> metered;
+
+    /// Once per RUN that built a store, as the runner's last import call: the fuel the frame did not use.
+    settle: func(left: u64);
+}
+
+/// The runtime build's world: today's plugin-object-compose-event-llm minus compose, plus fuel.
+world runner {
+    include rest-act:plugin/plugin-object-event@0.1.0;  // host, object, identity, event, export invoke
+    import rest-act:plugin/llm@0.1.0;
+    import fuel;
+}
