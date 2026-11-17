@@ -315,6 +315,9 @@ fn shape_cost_stops_between_empty_pages() {
         }
         rows.push((format!("{p}/zz"), attrs("alice", PUBLIC_READ)));
         seed_all(&b.store, rows);
+        // The cell bites only while the step budget ends the first page before any child.
+        let (page, next) = b.store.object_children(&p, None, 256).expect("first page");
+        assert!(page.is_empty() && next.is_some(), "{}: the first page is not empty and continuing", b.name);
         let park = fault.park_next_object_children();
         let (r, log) = run_held(b.name, &exec, &fault, &p, &park, "the first children page");
         assert!(matches!(r, Err(InvokeError::Timeout)), "{}: want Err(Timeout), got {r:?}", b.name);
