@@ -6082,6 +6082,7 @@ mod tests {
     const DYNAMIC_ENV_READS: &[(&str, &str, &str)] = &[
         ("boot.rs", "std::env::var(key)", "the boot parsers take each name as a literal from `serve`"),
         ("boot.rs", "std::env::var_os(key)", "the boot parsers take each name as a literal from `serve`"),
+        ("boot.rs", "std::env::var(WORKER_DUMPABLE)", "the constant holds `RESTACT_WORKER_DUMPABLE`, which the scan reads"),
         ("events.rs", "std::env::var(var)", "the caller passes the one literal name it reads"),
         ("guest_log.rs", "std::env::var(key)", "the caller passes a literal `RESTACT_GUEST_LOG_*` name"),
         ("lib.rs", "var_os(crate::compile_child::CHILD_MARKER)", "the constant holds `RESTACT_COMPILE_CHILD`, which the scan reads"),
