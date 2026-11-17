@@ -159,7 +159,7 @@ rmcp = { version = "3.7", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
-# Type-walk tests time thread CPU (load can't inflate it); the W1 child turns off THP so heap isn't 2 MiB-rounded.
+# Type-walk tests time thread CPU (load can't inflate it); the heap-measuring child turns off THP so heap isn't 2 MiB-rounded.
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["time", "thread"] }
 

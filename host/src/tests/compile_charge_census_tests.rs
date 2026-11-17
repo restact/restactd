@@ -60,7 +60,7 @@ fn stats(e: &WasmtimeExecutor) -> crate::compile_cache::CompileCacheStats {
     e.compile_cache_stats()
 }
 
-// ----------------------------------------------------------------------- K1
+// ----------------------------------------------------------------------- an undecodable census refuses the deploy
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn k1_a_census_that_cannot_be_decoded_refuses_the_deploy_like_a_charge_over_the_ceiling() {
@@ -84,7 +84,7 @@ fn k1_a_charge_frame_is_the_refused_class_with_the_charge_reason() {
     assert_eq!((f.class, f.reason), (Class::Refused, Some(Refusal::Charge)), "{f:?}");
 }
 
-// ----------------------------------------------------------------------- C3
+// ----------------------------------------------------------------------- another census version recompiles
 
 /// An entry whose census carries another version byte is a rejected entry too: the host's admit decodes strictly.
 #[test]
@@ -111,7 +111,7 @@ fn c3_an_entry_with_another_census_version_is_rejected_and_recompiled() {
     assert_ne!(std::fs::read(&path).unwrap(), sealed, "recompiled and rewritten with the real census");
 }
 
-// ----------------------------------------------------------------------- K2
+// ----------------------------------------------------------------------- a stored component over a higher ceiling
 
 fn lazy_trap(r: Result<Vec<u8>, InvokeError>) -> String {
     match r {
@@ -162,10 +162,10 @@ fn k2_an_entry_sealed_under_the_higher_ceiling_is_rejected_at_the_open_and_the_r
     assert_eq!((s.hits, s.rejected), (0, 1), "the admit closure rejected the entry at the open: {s:?}");
 }
 
-// ----------------------------------------------------------------------- K3
+// ----------------------------------------------------------------------- the real artifacts' charge
 
 /// Every built example verb and both runners: the census `load_component` returns charges each at most half the
-/// ceiling, and the charge covers what W1's measure finds.
+/// ceiling, and the charge covers what the measured-heap test finds.
 #[test]
 fn k3_the_real_artifacts_are_charged_at_most_half_the_ceiling_and_within_their_charge() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
@@ -210,7 +210,7 @@ fn k3_the_real_artifacts_are_charged_at_most_half_the_ceiling_and_within_their_c
     }
 }
 
-// ----------------------------------------------------------------------- K4
+// ----------------------------------------------------------------------- the census on every load path
 
 /// One component, the same census on every path that loads it.
 #[test]

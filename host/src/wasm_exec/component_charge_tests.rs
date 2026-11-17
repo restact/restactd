@@ -245,7 +245,7 @@ fn the_empty_string_is_refused_naming_the_variable() {
     assert!(e.contains(VARIABLE), "{e}");
 }
 
-// U10, the census: exact counts on hand-built components, compiled and serialized by the test's engine.
+// The census: exact counts on hand-built components, compiled and serialized by the test's engine.
 
 fn engine() -> Engine {
     let mut c = Config::new();

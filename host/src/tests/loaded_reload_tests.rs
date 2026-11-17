@@ -153,7 +153,7 @@ fn ok(r: &Reply) -> bool {
     r.status.is_success()
 }
 
-// ------------------------------------------------------------------------------------------ W3
+// ------------------------------------------------------------------------------------------ a reload from disk
 
 /// A reload from the disk cache opens the entry: no compile, no slot, however busy the compile slot is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -215,7 +215,7 @@ async fn w3_concurrent_reloads_of_an_evicted_sha_open_the_disk_entry_once() {
     assert_eq!(h.spawned(), 0, "nothing compiled");
 }
 
-// ------------------------------------------------------------------------------------------ W4
+// ------------------------------------------------------------------------------------------ a reload compile's ring turn
 
 /// The compile cells' fixture: key A's two verbs (the second evicts the first, so the first's next load is a
 /// reload), key C's verb never loaded on this host, and the bytes B will deploy. The disk cache is off.
@@ -309,7 +309,7 @@ async fn w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_bus
     assert!(ok(&b_reply), "{} {}", b_reply.status, b_reply.text);
 }
 
-// ------------------------------------------------------------------------------------------ W5
+// ------------------------------------------------------------------------------------------ a key cycling its verbs
 
 /// Key A's three verbs, room for one, called in a loop from four tasks: every call after the first round is a
 /// reload that must compile (the disk cache is off). Key V's verb and the bytes B deploys are cold or new.
@@ -404,7 +404,7 @@ async fn w5_a_first_call_of_its_own_verb_is_served_ahead_of_another_keys_reloads
     assert_eq!(after.priority_compiles, loads.priority_compiles + 1, "compiled in the priority class");
 }
 
-// ------------------------------------------------------------------------------------------ W8
+// ------------------------------------------------------------------------------------------ whose account a load is charged to
 
 /// An in-process host with the disk cache off, over a store whose verbs were deployed by another executor.
 fn world(store: Arc<dyn Store>, auth: bool) -> (Arc<AppState>, Arc<WasmtimeExecutor>) {
@@ -620,9 +620,9 @@ fn w8_the_bootstraps_examples_charge_the_host_key() {
     charged_to(&exec, &sha256_hex(&bytes), "host", "the bootstrap's demo verbs");
 }
 
-// ------------------------------------------------------------------------------------------ W9
+// ------------------------------------------------------------------------------------------ one compile shared by several keys
 
-/// W9's fixture: `count` verbs key `alice` loads first (each evicts the one before, so all but the last are ghosts
+/// The shared-compile fixture: `count` verbs key `alice` loads first (each evicts the one before, so all but the last are ghosts
 /// and their next load is a reload that must compile, the disk cache being off), plus one pad verb that stays loaded.
 struct Shared {
     h: Cold,
@@ -908,7 +908,7 @@ async fn w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims
     failed_turn(991, "deadline").await;
 }
 
-// ------------------------------------------------------------------------------------------ X3
+// ------------------------------------------------------------------------------------------ a worker bound below the floor
 
 /// A worker's executor takes the bound from the wire request as given, with no floor, and a tree of three
 /// components that together exceed it still answers right: the loads evict and reopen from the disk cache.

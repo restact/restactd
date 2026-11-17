@@ -74,7 +74,7 @@ fn census_at(entry: &[u8]) -> std::ops::Range<usize> {
     start..start + len
 }
 
-// --------------------------------------------------------------------------------- C1
+// --------------------------------------------------------------------------------- the census travels in the sealed entry
 
 #[test]
 fn c1_a_sealed_entry_opens_with_the_census_that_was_sealed() {
@@ -124,7 +124,7 @@ fn c1_a_census_moved_between_entries_does_not_carry_its_tag() {
     assert_eq!(open(&f.engine, &f.key, &f.fp, &DIGEST, &spliced, accept).err(), Some(Error::Tag));
 }
 
-// --------------------------------------------------------------------------------- C2
+// --------------------------------------------------------------------------------- reseal carries the census
 
 #[test]
 fn c2_reseal_carries_the_census_from_the_per_compile_key_to_the_cache_key() {
@@ -148,7 +148,7 @@ fn c2_reseal_refuses_an_entry_whose_census_was_altered_and_writes_nothing() {
     assert_eq!(bad, before, "a refusal leaves the entry byte for byte unchanged");
 }
 
-// --------------------------------------------------------------------------------- C3
+// --------------------------------------------------------------------------------- the old header
 
 /// The tag under the old format's inputs: label, fingerprint, digest, artifact.
 fn old_entry(key: &CacheKey, fp: &Fingerprint, artifact: &[u8]) -> Vec<u8> {
@@ -263,7 +263,7 @@ fn c3_a_census_over_the_bound_is_refused_by_open_even_under_a_valid_tag_and_a_pe
     assert!(!ran, "a census over the bound never reaches admit");
 }
 
-// --------------------------------------------------------------------------------- C5
+// --------------------------------------------------------------------------------- the closure sees the artifact
 
 #[test]
 fn c5_the_closure_sees_the_artifact_open_hands_the_deserializer_for_the_entry_seal_returned() {
@@ -311,7 +311,7 @@ fn c5_the_crates_public_functions_are_the_known_set() {
     assert_eq!(names, ["as_bytes", "as_bytes", "from_bytes", "from_bytes", "of", "open", "prefix", "reseal", "seal"]);
 }
 
-// --------------------------------------------------------------------------------- C6
+// --------------------------------------------------------------------------------- admit runs before the deserializer
 
 #[test]
 fn c6_admit_runs_before_the_artifact_is_deserialized() {

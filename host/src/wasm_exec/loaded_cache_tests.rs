@@ -167,7 +167,7 @@ fn disk_loads(e: &WasmtimeExecutor) -> u64 {
     s.hits + s.misses
 }
 
-// ------------------------------------------------------------------------------------------ W2
+// ------------------------------------------------------------------------------------------ eviction frees the pre
 
 #[test]
 fn w2_eviction_frees_the_pre_and_a_held_copy_is_reused() {
@@ -203,7 +203,7 @@ fn w2_eviction_frees_the_pre_and_a_held_copy_is_reused() {
     assert_eq!((after.hits, after.misses, after.rejected), (before.hits, before.misses, before.rejected), "a revive opens and compiles nothing");
 }
 
-// ------------------------------------------------------------------------------------------ W6
+// ------------------------------------------------------------------------------------------ deleting the routes of a sha
 
 #[test]
 fn w6_deleting_the_only_route_of_a_sha_drops_it_with_a_ghost_and_a_redeploy_warms_it() {
@@ -279,7 +279,7 @@ fn w6_a_held_refresh_that_removes_a_route_drops_its_sha() {
     peer_removal(|e, r| e.refresh_held(r).expect("refresh"));
 }
 
-// ------------------------------------------------------------------------------------------ W6, every store
+// ------------------------------------------------------------------------------------------ removal on every store
 
 /// `wasm` made byte-distinct by a trailing custom section named `tag`: a store shared with other tests (the
 /// PostgreSQL database) must not hold another route on the same sha.
@@ -295,7 +295,7 @@ fn tag() -> String {
     crate::tests::grants_tests::uniq("w6").replace('-', "")
 }
 
-/// The removal rules of W6 on mem, fs and (when `RESTACT_DATABASE_URL` is set) PostgreSQL.
+/// The removal rules on mem, fs and (when `RESTACT_DATABASE_URL` is set) PostgreSQL.
 #[test]
 fn w6_removal_drops_the_sha_on_every_store() {
     let Some((demo, wc)) = examples() else { return };
@@ -395,7 +395,7 @@ fn w6_a_peer_delete_and_redeploy_makes_the_next_call_a_reload_not_a_first_use() 
     assert_eq!(after.reload_compiles, 1, "it is a reload compile (node 2's disk cache is off)");
 }
 
-// ------------------------------------------------------------------------------------------ W7
+// ------------------------------------------------------------------------------------------ the reset
 
 #[test]
 fn w7_a_reset_leaves_no_unpinned_entry_and_no_ghost() {
@@ -416,7 +416,7 @@ fn w7_a_reset_leaves_no_unpinned_entry_and_no_ghost() {
     assert_eq!(probe::ghost_count(&e), 0, "no ghost remains");
 }
 
-// ------------------------------------------------------------------------------------------ U2, real runners
+// ------------------------------------------------------------------------------------------ the real runners
 
 fn runner(rel: &str, class: Artifact) -> Option<Vec<u8>> {
     let b = repo_file(rel);

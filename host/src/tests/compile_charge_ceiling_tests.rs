@@ -132,7 +132,7 @@ fn the_padded_pair_straddles_the_ceiling() {
     assert!(over > CEILING, "{} padded types must be charged over the ceiling: {over}", PAD_UNDER + 1);
 }
 
-// ------------------------------------------------------------ K1: the ceiling at a deploy
+// ------------------------------------------------------------ the ceiling at a deploy
 
 pub(crate) struct Rig {
     pub(crate) st: Arc<AppState>,
@@ -205,7 +205,7 @@ async fn k1_a_shape_charged_over_the_ceiling_is_refused_in_process_and_one_just_
     over_is_refused_and_under_is_accepted(false).await;
 }
 
-// ------------------------------------- K1: a child frame of the refused class with reason byte 6
+// ------------------------------------- a child frame of the refused class with reason byte 6
 
 /// A child that ignores its input and answers one refused frame: reason byte 6, with `message`.
 /// Writes an executable script and returns once it can be exec'd. A fork in another test thread can hold the
@@ -256,7 +256,7 @@ fn k1_the_parent_writes_the_detail_from_its_own_ceiling_whatever_the_frame_says(
     assert!(!f.detail.contains("childs"), "{f:?}");
 }
 
-// ------------------------------------------------------- C4: the entry overhead
+// ------------------------------------------------------- the entry overhead
 
 /// A stub child that writes an ok header declaring `declared` bytes, then `payload` zero bytes.
 fn framing_stub(declared: u64, payload: u64) -> std::process::Command {
@@ -334,7 +334,7 @@ fn c4_the_stores_and_the_opens_entry_caps_allow_the_artifact_plus_the_overhead()
     assert_eq!(cache.stats().hits, 1, "the open's read accepted it: {:?}", cache.stats());
 }
 
-// ------------------------------------------------------- C3: the old entry format recompiles
+// ------------------------------------------------------- the old entry format recompiles
 
 fn stats(e: &WasmtimeExecutor) -> CompileCacheStats {
     e.compile_cache_stats()
