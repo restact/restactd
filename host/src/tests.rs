@@ -37,6 +37,8 @@ pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
+pub(crate) mod object_read_shares_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;
