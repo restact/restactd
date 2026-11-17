@@ -197,6 +197,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
+  A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
+  ones among them. To see every child, page with `obj.query`.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
   `get`. The host advertises them as the `object-binary` feature, and the SDK exposes

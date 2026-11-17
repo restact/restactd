@@ -110,4 +110,12 @@ Both scripting tiers expose the increment: the JavaScript runner gains `obj.setA
 Per-property binary (non-UTF-8) values: `get`/`set`/`get-at`/`set-at` take and return `string`. Whole-object
 binary values exist via `get-bytes`/`get-bytes-at` ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)).
 
+## Amendment (2026-11-17, stackumi/restact#148): the child-examination bound
+
+`shape`/`shape-at` examine at most the first 10,000 direct children in sorted path order. The bound counts
+the candidates examined, readable or not, before the per-child read, so it bounds the work whatever a
+principal can read; the readable ones among them are listed. The order is applied above the `Store` trait, so
+every backend examines the same children. The proposed objects-draft text (stackumi/restact#148) sets a floor of 1,000 for any server's
+limit, and 10,000 is above it. A verb that needs every child pages with `query` ([ADR-0071](0071-verb-object-query.md)).
+
 [ADR-0023]: 0023-object-data-capability.md
