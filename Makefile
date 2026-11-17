@@ -66,7 +66,7 @@ test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both
 	cargo test --locked --manifest-path $(WR_MANIFEST)
 	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
 	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)
-	node --test examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs
+	node --test examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs examples/wasm-runner/calibration/node/envelope.test.mjs
 
 .PHONY: clippy-wasm-runner
 clippy-wasm-runner: ## Clippy (warnings are errors) on the wasm-runner, native and wasm32-wasip2, both feature sets
@@ -92,8 +92,8 @@ run-release: ## Run the host (release) on :8080, with the built-in site and the 
 	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
-kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
-	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
+kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
+	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"; test_host_kill_locked "$$p"
 
 ##@ Test / lint / CI gates
 .PHONY: test

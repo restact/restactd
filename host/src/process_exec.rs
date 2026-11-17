@@ -771,10 +771,17 @@ impl ProcessExecutor {
     /// [`worker_command`](Self::worker_command) over an explicit parent environment, so a test names the
     /// variables the parent holds instead of mutating its own.
     fn worker_command_from(&self, vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Command {
+        let vars: Vec<_> = vars.collect();
+        // The parent's debugging opt-out, read from the same environment the worker's is built from.
+        let keep_dumpable = vars
+            .iter()
+            .find(|(k, _)| k == crate::boot::PARENT_DUMPABLE)
+            .and_then(|(_, v)| crate::boot::parse_switch(crate::boot::PARENT_DUMPABLE, &v.to_string_lossy()).ok())
+            .unwrap_or(false);
         let mut cmd = Command::new(&self.exe);
         // A worker holds no variable the allowlist does not name.
         cmd.env_clear();
-        for (k, v) in worker_inherited_vars(vars, self.data_dir.is_none()) {
+        for (k, v) in worker_inherited_vars(vars.into_iter(), self.data_dir.is_none()) {
             cmd.env(k, v);
         }
         // The WASI and table caps are handed over resolved, like the object cap below.
@@ -800,6 +807,12 @@ impl ProcessExecutor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        // A worker is non-dumpable unless the parent's own debugging opt-out says otherwise; a value the parent
+        // happens to hold for the name is never trusted, so this is the only source.
+        cmd.env_remove(crate::boot::WORKER_DUMPABLE);
+        if keep_dumpable {
+            cmd.env(crate::boot::WORKER_DUMPABLE, "1");
+        }
         // The store is the parent's decision: a filesystem parent hands over its directory and, the URL not
         // being on its allowlist, never the URL (or `build_worker_executor` would open PostgreSQL instead).
         // A PostgreSQL parent's worker takes the URL from the allowlist above.
@@ -5825,6 +5838,8 @@ mod tests {
         "RESTACT_WASI_MAX_RANDOM_BYTES",
         "RESTACT_WASI_MAX_STREAM_WRITE_BYTES",
         "RESTACT_WASM_MAX_TABLE_ELEMENTS",
+        // Set only when the parent's debugging opt-out is on; the test below supplies it.
+        "RESTACT_WORKER_DUMPABLE",
     ];
 
     /// Every documented variable no worker acts on: the server's listener, authentication, admin and
@@ -5889,6 +5904,7 @@ mod tests {
         "RESTACT_OIDC_JWT_HEADER",
         "RESTACT_OIDC_SUBJECT_CLAIM",
         "RESTACT_OPENAPI_SPEC",
+        "RESTACT_PARENT_DUMPABLE",
         "RESTACT_PROBE_BIND",
         "RESTACT_PY_RUNNER_SHA",
         "RESTACT_PY_RUNNER_WASM",
@@ -6000,12 +6016,36 @@ mod tests {
         let store = Arc::new(FsStore::open(tmp.path()).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
-        let cmd = pe.worker_command();
+        let opt_out = [(std::ffi::OsString::from(crate::boot::PARENT_DUMPABLE), std::ffi::OsString::from("1"))];
+        let cmd = pe.worker_command_from(opt_out.into_iter());
         let set: Vec<String> =
             cmd.get_envs().filter(|(_, v)| v.is_some()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         for name in HANDED_OVER {
             assert!(set.iter().any(|k| k == name), "{name} is listed as handed over but worker_command does not set it: {set:?}");
         }
+    }
+
+    /// A worker is non-dumpable unless the parent opted out, and a `RESTACT_WORKER_DUMPABLE` the parent merely
+    /// holds never reaches it.
+    #[test]
+    fn a_worker_is_dumpable_only_when_the_parent_opted_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+        let pe = ProcessExecutor::new(WasmtimeExecutor::new(store).unwrap(), Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+        let held = |parent: &str| {
+            let vars = vec![
+                (std::ffi::OsString::from(crate::boot::PARENT_DUMPABLE), std::ffi::OsString::from(parent)),
+                (std::ffi::OsString::from(crate::boot::WORKER_DUMPABLE), std::ffi::OsString::from("1")),
+            ];
+            let cmd = pe.worker_command_from(vars.into_iter());
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(crate::boot::WORKER_DUMPABLE))
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(held("1"), Some("1".to_string()));
+        assert_eq!(held("true"), Some("1".to_string()));
+        assert_eq!(held("0"), None, "a false opt-out leaves the worker non-dumpable");
+        assert_eq!(held("junk"), None, "an unparsable opt-out is not an opt-out");
     }
 
     // ---- every environment read on the worker path is classified ---------------------
@@ -6142,6 +6182,7 @@ mod tests {
         ("RESTACT_OIDC_SUBJECT_CLAIM", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_PY_RUNNER_SHA", "the runner pin is resolved by the parent at boot; a worker loads the runner it is told"),
         ("RESTACT_PY_RUNNER_WASM", "the runner location is resolved by the parent at boot"),
+        ("RESTACT_PARENT_DUMPABLE", "the parent's debugging opt-out; a worker is handed RESTACT_WORKER_DUMPABLE instead"),
         ("RESTACT_QUOTA_CALLS", "the parent owns the ledger; a worker's quotas are the ephemeral default"),
         ("RESTACT_QUOTA_EGRESS_BYTES", "the parent owns the ledger"),
         ("RESTACT_QUOTA_EGRESS_CALLS", "the parent owns the ledger"),

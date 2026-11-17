@@ -106,7 +106,7 @@ nodes_ready() {
 ports_free() {
   local i
   for i in $(seq 1 50); do
-    [ -z "$(test_host_listeners "$PORT_A")$(test_host_listeners "$PORT_B")" ] && return 0
+    test_host_port_in_use "$PORT_A" || test_host_port_in_use "$PORT_B" || return 0
     sleep 0.1
   done
   return 1

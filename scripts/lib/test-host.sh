@@ -15,6 +15,12 @@
 #
 # Never kill hosts by binary-path pattern: that takes down every restactd on
 # the machine, other sessions' included. Kill only a restactd LISTENING on the suite's port.
+#
+# Under RESTACT_ISOLATION=process the serving parent is non-dumpable (ADR-0178), so lsof, ss -p and
+# fuser cannot map its port to its pid. A suite that starts such a host kills the pid it started
+# (HOST=$!), and may record it with test_host_adopt so test_host_kill_port finds it too. A hidden host
+# is never guessed at: the pid must be one a script registered for that port, or one a data-directory
+# lock proves holds the flock (test_host_kill_locked).
 
 RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8080}"
 export RESTACT_TEST_PORT
@@ -50,12 +56,59 @@ test_host_port_in_use() {
   fi
 }
 
+# test_host_running PID : status 0 if PID is alive and not a zombie (kill -0 succeeds on a zombie).
+test_host_running() {
+  local st
+  st="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  st="${st// /}"
+  case "$st" in ''|Z*) return 1 ;; esac
+  return 0
+}
+
+# test_host_adopt PID [PORT] : record a host this shell started on PORT (default $RESTACT_TEST_PORT), so
+# test_host_kill_port can stop it although lsof cannot see a non-dumpable isolating parent.
+TEST_HOST_ADOPTED=''
+test_host_adopt() { TEST_HOST_ADOPTED="$TEST_HOST_ADOPTED ${2:-$RESTACT_TEST_PORT}:$1"; }
+
+# test_host_comm_matches PID GLOB : status 0 if PID is running and its command name matches GLOB. comm
+# stays readable for a non-dumpable process.
+test_host_comm_matches() {
+  local comm
+  test_host_running "$1" || return 1
+  comm="$(ps -o comm= -p "$1" 2>/dev/null)" || return 1
+  comm="${comm##*/}"; comm="${comm// /}"
+  # shellcheck disable=SC2254  # GLOB is an intentional glob
+  case "$comm" in $2) return 0 ;; esac
+  return 1
+}
+
+# test_host_hidden_pids PORT COMM_GLOB -> the running pids registered with test_host_adopt for PORT whose
+# command name matches COMM_GLOB. Nothing else is guessed: a hidden host is tied to a port only by a pid
+# a script registered for it.
+test_host_hidden_pids() {
+  local port="$1" glob="$2" e
+  for e in $TEST_HOST_ADOPTED; do
+    [ "${e%%:*}" = "$port" ] && test_host_comm_matches "${e#*:}" "$glob" && echo "${e#*:}"
+  done
+  return 0
+}
+
 # test_host_kill_port [PORT [COMM_GLOB [SIGNAL]]] : SIGTERM (or SIGNAL, e.g. KILL) only processes listening on PORT (default
 # $RESTACT_TEST_PORT) whose command name matches COMM_GLOB (default restactd*; an embedding
-# binary passes its own name); anything else is reported and left alone.
+# binary passes its own name); anything else is reported and left alone. A host lsof cannot see
+# (non-dumpable under RESTACT_ISOLATION=process) is stopped only if its pid was registered for PORT
+# with test_host_adopt; otherwise it is reported and left running.
 test_host_kill_port() {
-  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" sig="${3:-TERM}" pid comm killed='' signalled='' i
-  for pid in $(test_host_listeners "$port"); do
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" sig="${3:-TERM}" pid comm killed='' signalled='' pids
+  pids="$(test_host_listeners "$port")"
+  if [ -z "$pids" ]; then
+    pids="$(test_host_hidden_pids "$port" "$glob")"
+    if [ -z "$pids" ] && test_host_port_in_use "$port"; then
+      echo "note: :$port is bound by a process lsof cannot see (a restactd under RESTACT_ISOLATION=process is non-dumpable) and no pid was registered for it; leaving it alone." >&2
+      echo "      Stop it by the pid its starter recorded, or with RESTACT_DATA_DIR=<its data dir> make kill." >&2
+    fi
+  fi
+  for pid in $pids; do
     comm="$(ps -o comm= -p "$pid" 2>/dev/null)" || continue   # exited since lsof
     comm="${comm##*/}"; comm="${comm// /}"                     # macOS prints the full path
     # shellcheck disable=SC2254  # COMM_GLOB is an intentional glob
@@ -67,13 +120,58 @@ test_host_kill_port() {
   if [ -n "$killed" ]; then
     # Wait for the processes themselves, not only the port: a host holds its data-directory
     # lock until it exits (bounded, 10 s).
-    for i in $(seq 1 100); do
+    for _ in $(seq 1 100); do
       killed=''
-      for pid in $signalled; do kill -0 "$pid" 2>/dev/null && killed=1; done
+      for pid in $signalled; do test_host_running "$pid" && killed=1; done
       [ -z "$killed" ] && break
       sleep 0.1
     done
   fi
+  return 0
+}
+
+# test_host_lock_held PID LOCKFILE : status 0 if /proc/locks shows PID holding a write flock on LOCKFILE.
+# The lock file's recorded pid alone is not proof: a crashed host leaves it behind, and the pid may since
+# belong to anything. /proc/locks names a lock by device and inode (device in hex, as the mount's
+# MAJ:MIN, which is not st_dev on btrfs), so both must match: inode numbers repeat across filesystems.
+test_host_lock_held() {
+  local pid="$1" lock="$2" ino mm maj min
+  [ -r /proc/locks ] || return 1
+  ino="$(stat -c %i "$lock" 2>/dev/null)" || return 1
+  mm="$(findmnt -no MAJ:MIN -T "$lock" 2>/dev/null | tr -d ' ')"
+  case "$mm" in [0-9]*:[0-9]*) ;; *) return 1 ;; esac
+  maj="${mm%%:*}"; min="${mm##*:}"
+  awk -v p="$pid" -v want="$(printf '%02x:%02x:%s' "$maj" "$min" "$ino")" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' /proc/locks
+}
+
+# test_host_kill_locked [PORT [SIGNAL]] : for a restactd lsof cannot see, whose data directory is
+# $RESTACT_DATA_DIR. The directory's lock file names the holder's pid (ADR-0125); it is signalled only
+# when PORT is still bound, /proc/locks shows that pid currently holding the flock, the lock says it serves
+# or is starting, and its command name is restactd. Anything else is not tied to this server and is left
+# alone, with how to stop it.
+test_host_kill_locked() {
+  local port="${1:-$RESTACT_TEST_PORT}" sig="${2:-TERM}" lock text pid
+  test_host_port_in_use "$port" || return 0
+  [ -z "$(test_host_listeners "$port")" ] || return 0   # something visible holds it: test_host_kill_port's job
+  lock="${RESTACT_DATA_DIR:-}/locks/data-dir.lock"
+  if [ -z "${RESTACT_DATA_DIR:-}" ] || [ ! -r "$lock" ]; then
+    echo "note: :$port is bound by a process lsof cannot see (a restactd under RESTACT_ISOLATION=process is non-dumpable)." >&2
+    echo "      Set RESTACT_DATA_DIR to its data directory and rerun, or stop it by the pid you started: kill <pid>." >&2
+    return 0
+  fi
+  text="$(head -c 1024 "$lock" 2>/dev/null)"
+  pid="$(printf '%s' "$text" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')"
+  case "$text" in *'"holder":"server"'*|*'"holder":"starting"'*) ;; *) pid='' ;; esac
+  if [ -z "$pid" ] || ! test_host_comm_matches "$pid" 'restactd*'; then
+    echo "note: :$port is bound, but $lock does not name a live restactd serving it; leaving it alone." >&2
+    return 0
+  fi
+  if ! test_host_lock_held "$pid" "$lock"; then
+    echo "note: $lock names pid $pid, but /proc/locks does not show that pid holding the lock (the file is stale); leaving :$port alone." >&2
+    return 0
+  fi
+  kill -"$sig" "$pid" 2>/dev/null || return 0
+  for _ in $(seq 1 100); do test_host_running "$pid" || break; sleep 0.1; done
   return 0
 }
 
@@ -91,7 +189,7 @@ test_host_preflight() {
     case "$comm" in $glob) ;; *) holder="$holder pid $pid ($comm)" ;; esac
   done
   if [ -z "$any" ] && test_host_port_in_use "$port"; then
-    holder=" an unidentifiable process (another user's or a container's, e.g. a k3d load balancer)"
+    holder=" an unidentifiable process (another user's or a container's, e.g. a k3d load balancer, or a restactd under RESTACT_ISOLATION=process, which lsof cannot see: RESTACT_DATA_DIR=<its data dir> make kill stops it)"
   fi
   if [ -n "$holder" ]; then
     echo "error: port $port is held by something that is not a restactd:$holder" >&2

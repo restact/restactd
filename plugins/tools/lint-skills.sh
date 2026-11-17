@@ -223,7 +223,7 @@ done
 # --- shellcheck ----------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then
   while IFS= read -r sh; do
-    shellcheck "$sh" || fail "shellcheck: ${sh#"$REPO_ROOT"/}"
+    shellcheck -x "$sh" || fail "shellcheck: ${sh#"$REPO_ROOT"/}"
   done < <(find "$REPO_ROOT/plugins" -name '*.sh' -not -path '*/references/*' | sort)
 else
   echo "warn: shellcheck not found — skipping shell lint" >&2

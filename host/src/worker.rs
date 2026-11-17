@@ -88,6 +88,9 @@ pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
+    // Non-dumpable before anything is read, stdin included (ADR-0178).
+    boot::apply_worker_dumpable()?;
+
     // The ancestor-creation guard's switch comes from the parent only; a worker without it is a
     // broken spawn and refuses to start (stderr only: stdout carries the response).
     let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())

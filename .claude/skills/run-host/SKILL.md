@@ -13,9 +13,11 @@ taken — `lsof -iTCP:9180 -sTCP:LISTEN` first.
 
 ```sh
 cargo build -p restactd                       # or: make build
-RESTACT_BIND=127.0.0.1:9180 RESTACT_BUILTIN_SITE=1 \
-  ./target/debug/restactd >"$SCRATCHPAD/host-9180.log" 2>&1
+RESTACT_BIND=127.0.0.1:9180 RESTACT_BUILTIN_SITE=1 sh -c \
+  "echo \$\$ >$SCRATCHPAD/host-9180.pid; exec ./target/debug/restactd" >"$SCRATCHPAD/host-9180.log" 2>&1
 ```
+
+The `sh -c ... exec` records the host's own pid, the one to stop it by (see Stop).
 
 Run the second command as a **background** Bash command so it survives across steps (the harness
 notifies when it exits). Put the log in your scratchpad, not the repo. Common additions:
@@ -42,12 +44,17 @@ so curl doesn't glob-expand `{id}`.
 
 ## Stop
 
-Kill **by port**, never by binary path:
+Kill the **pid you started**, or the port, never by binary path:
 
 ```sh
-RESTACT_BIND=127.0.0.1:9180 make kill     # kills only a restactd listening on :9180
+kill "$(cat "$SCRATCHPAD/host-9180.pid")"   # always works, including under RESTACT_ISOLATION=process
+RESTACT_BIND=127.0.0.1:9180 make kill      # kills only a restactd listening on :9180
 # or: lsof -tiTCP:9180 -sTCP:LISTEN | xargs -r kill
 ```
+
+Under `RESTACT_ISOLATION=process` the parent is non-dumpable, so `lsof` and the port lookup find
+nothing. Use the recorded pid, or `RESTACT_BIND=127.0.0.1:9180 RESTACT_DATA_DIR=<its data dir> make kill`
+(the pid comes from the data-dir lock). Or start with `RESTACT_PARENT_DUMPABLE=1` to keep it visible.
 
 Never `pkill -f target/debug/restactd`: it kills every restactd on the machine, including
 other sessions' hosts on unrelated ports.

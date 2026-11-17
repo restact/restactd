@@ -138,7 +138,7 @@ pub fn query_component(s: &str) -> String {
     out
 }
 
-/// `path` with `pairs` appended as a query string.
+/// `path` with `pairs` appended as a query string, every value encoded.
 pub fn with_query(path: &str, pairs: &[(String, String)]) -> String {
     if pairs.is_empty() {
         return path.to_string();
@@ -267,5 +267,16 @@ mod wire_origin_tests {
             wire_origin("http://[0:0:0:0:0:0:0:1]:9180/prefix/"),
             "http://[::1]:9180/prefix"
         );
+    }
+}
+
+#[cfg(test)]
+mod with_query_tests {
+    use super::with_query;
+
+    #[test]
+    fn with_query_encodes_a_calls_value_like_any_other() {
+        let q = with_query("/p", &[("calls".into(), "a&b#c".into())]);
+        assert_eq!(q, "/p?calls=a%26b%23c");
     }
 }

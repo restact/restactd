@@ -42,6 +42,7 @@ A|policy-inheritance|./scripts/policy-inheritance-test.sh
 A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
 A|sdk-http-world|./scripts/sdk-http-world-test.sh
 A|http-verb-edge|./scripts/http-verb-edge-test.sh
+A|parent-dumpable|./scripts/parent-dumpable-test.sh
 
 # --- lane B: spinners and many host boots -------------------------------------------------------
 B|body-budget|./scripts/body-budget-test.sh
