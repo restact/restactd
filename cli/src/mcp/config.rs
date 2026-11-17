@@ -838,16 +838,123 @@ mod tests {
         assert!(err.to_string().contains("RESTACT_MCP_HOSTS"));
     }
 
+    // Two or more hosts: the global token is only ever applied to a host that has no token of
+    // its own when the operator acknowledged sharing it; otherwise the bridge refuses to start.
+    const TWO_HOSTS: &str = "alpha=http://a:8080,beta=http://b:8080";
+
     #[test]
-    fn bearer_per_host_override_beats_global_and_falls_back_when_absent() {
+    fn bearer_per_host_override_beats_the_shared_global_and_the_global_fills_the_rest() {
         let config = Config::from_vars(&vars(&[
-            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
             ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
             ("RESTACT_MCP_BEARER", "global-token"),
+            ("RESTACT_MCP_SHARED_BEARER", "1"),
         ]))
         .unwrap();
         assert_eq!(config.hosts[0].bearer.as_deref(), Some("alpha-token"));
         assert_eq!(config.hosts[1].bearer.as_deref(), Some("global-token"));
+    }
+
+    #[test]
+    fn two_hosts_with_a_global_bearer_and_a_host_lacking_its_own_refuse() {
+        let err = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .expect_err("the global token must not silently reach a host with no token of its own");
+        let msg = err.to_string();
+        assert!(msg.contains("beta"), "must name the host: {msg}");
+        assert!(msg.contains("RESTACT_MCP_BEARER_BETA"), "must name the per-host fix: {msg}");
+        assert!(msg.contains("RESTACT_MCP_SHARED_BEARER"), "must name the opt-in fix: {msg}");
+        assert!(!msg.contains("RESTACT_MCP_BEARER_ALPHA"), "alpha has its own token: {msg}");
+        assert!(!msg.contains("global-token") && !msg.contains("alpha-token"), "no token value: {msg}");
+    }
+
+    #[test]
+    fn the_refusal_names_every_host_without_its_own_token() {
+        let msg = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080,beta=http://b:8080,gamma=http://c:8080"),
+            ("RESTACT_MCP_BEARER_BETA", "beta-token"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .expect_err("alpha and gamma have no token of their own")
+        .to_string();
+        assert!(msg.contains("RESTACT_MCP_BEARER_ALPHA"), "{msg}");
+        assert!(msg.contains("RESTACT_MCP_BEARER_GAMMA"), "{msg}");
+        assert!(!msg.contains("RESTACT_MCP_BEARER_BETA"), "{msg}");
+    }
+
+    #[test]
+    fn shared_bearer_off_spellings_still_refuse() {
+        for off in ["0", "false", "off", "no"] {
+            let pairs = vec![
+                ("RESTACT_MCP_HOSTS".to_string(), TWO_HOSTS.to_string()),
+                ("RESTACT_MCP_BEARER".to_string(), "global-token".to_string()),
+                ("RESTACT_MCP_SHARED_BEARER".to_string(), off.to_string()),
+            ];
+            assert!(Config::from_vars(&vars_owned(pairs)).is_err(), "{off}");
+        }
+    }
+
+    #[test]
+    fn shared_bearer_on_spellings_are_accepted_and_give_the_global_token_to_every_host() {
+        for on in ["1", "true", "on", "yes", "TRUE"] {
+            let pairs = vec![
+                ("RESTACT_MCP_HOSTS".to_string(), TWO_HOSTS.to_string()),
+                ("RESTACT_MCP_BEARER".to_string(), "global-token".to_string()),
+                ("RESTACT_MCP_SHARED_BEARER".to_string(), on.to_string()),
+            ];
+            let config = Config::from_vars(&vars_owned(pairs)).unwrap_or_else(|e| panic!("{on}: {e}"));
+            assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"), "{on}");
+            assert_eq!(config.hosts[1].bearer.as_deref(), Some("global-token"), "{on}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_shared_bearer_value_is_an_error_naming_the_variable_and_not_the_value() {
+        let err = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER", "global-token"),
+            ("RESTACT_MCP_SHARED_BEARER", "maybe-sorta"),
+        ]))
+        .expect_err("a non-boolean switch is a startup error");
+        let msg = err.to_string();
+        assert!(msg.contains("RESTACT_MCP_SHARED_BEARER"), "{msg}");
+        assert!(!msg.contains("maybe-sorta"), "{msg}");
+    }
+
+    #[test]
+    fn every_host_with_its_own_token_is_accepted_beside_a_global_token() {
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
+            ("RESTACT_MCP_BEARER_BETA", "beta-token"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[0].bearer.as_deref(), Some("alpha-token"));
+        assert_eq!(config.hosts[1].bearer.as_deref(), Some("beta-token"));
+    }
+
+    #[test]
+    fn two_hosts_without_any_global_token_are_accepted_and_a_tokenless_host_stays_anonymous() {
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[1].bearer, None);
+    }
+
+    #[test]
+    fn one_named_host_with_a_global_token_never_refuses() {
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"));
     }
 
     #[test]
@@ -1051,6 +1158,15 @@ mod tests {
         Config::from_vars_with_default(&vars_owned(pairs), default)
     }
 
+    fn shared_cfg_owned(extra: Vec<(String, String)>) -> anyhow::Result<Config> {
+        let mut pairs: Vec<(String, String)> = vec![(
+            LISTEN_LOOPBACK.0.to_string(),
+            LISTEN_LOOPBACK.1.to_string(),
+        )];
+        pairs.extend(extra);
+        Config::from_vars_with_default(&vars_owned(pairs), None)
+    }
+
     /// Each way a listener can share its authority: (name, env, context default).
     fn shared_parts() -> Vec<SharedCase> {
         vec![
@@ -1220,6 +1336,22 @@ mod tests {
         .expect_err("global bearer over HOSTS must refuse")
         .to_string();
         assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
+    }
+
+    #[test]
+    fn shared_bearer_does_not_lift_the_listen_refusal_of_a_global_bearer_over_hosts() {
+        for hosts in ["alpha=http://127.0.0.1:8080", "alpha=http://127.0.0.1:8080,beta=http://127.0.0.1:8081"] {
+            let pairs = vec![
+                ("RESTACT_MCP_HOSTS".to_string(), hosts.to_string()),
+                ("RESTACT_MCP_BEARER".to_string(), "tok".to_string()),
+                ("RESTACT_MCP_SHARED_BEARER".to_string(), "1".to_string()),
+            ];
+            let msg = shared_cfg_owned(pairs)
+                .expect_err("LISTEN + global bearer must still refuse")
+                .to_string();
+            assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
+            assert!(msg.contains(SHARED), "{msg}");
+        }
     }
 
     #[test]
