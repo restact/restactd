@@ -585,7 +585,8 @@ The request body is the verb's input, as for any verb. Two more reads exist:
 - `request.method()` is the method of the request that started this frame: `GET` for a function, `POST` for an
   action, or the data-plane method (`PUT`, `PATCH`, `DELETE`) when the verb is an accessor. A frame that no
   request started, such as a composed call or a hook, sees `GET` or `POST` by its kind. In a JavaScript or
-  Python verb deployed without `http=true`, calling it ends the call `500` `trap`.
+  Python verb deployed without `http=true`, calling it ends the call `500` `trap`. A verb that composes such a
+  verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
 - `request.header(name)` is the value of a header field the verb declared in `request_headers`, or none when the
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which

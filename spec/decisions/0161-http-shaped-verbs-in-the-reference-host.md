@@ -184,6 +184,8 @@ Several of the draft's rules meet the engine as it stands:
     buffered writes. The message names the call and the declaration it needs, for example
     "request.method is available only to a verb deployed with http=true". While the
     `verb-http-handler` token is off, every script verb is in that state.
+  - **The reach of the trap (stackumi/restact#147).** The trap ends the trapping verb's invocation only. A
+    caller that composed it receives `trap` from `compose` and may catch it, and keeps its own writes.
 - **D7 — An HTTP verb composes functions only, in this version.**
   - **At deployment.** `http=true` together with a declared call to a deployed action, or with a
     `*:` pattern, is refused `400 invalid-call-graph`.
