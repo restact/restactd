@@ -71,6 +71,14 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `alive` lock is free and the file is more than a minute old. Hosts that share a root therefore never share a pool
   (ADR-0164 D4; `compile_cache/{instance,slots,markers}.rs`).
 
+  **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
+  boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`
+  (512 MiB when the field is absent); `worker_command` removes the variable from the worker's environment. The worker
+  builds its cache from the wired value without the floor check, with one key (the request's principal), so the same
+  charge rule bounds what one request's tree keeps loaded. The parent itself retains only the pinned runners and the
+  data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
+  upload it will not run; every invocation and capability-write hook runs in a worker (ADR-0168, `wasm_exec/pre_cache.rs`).
+
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —

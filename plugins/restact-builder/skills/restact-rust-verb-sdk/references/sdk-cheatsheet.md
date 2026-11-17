@@ -142,7 +142,8 @@ wasm-bindgen emits), wide arithmetic, threads and component-model async; build w
 `-C target-feature=+exception-handling`, `+wide-arithmetic` or `+atomics`). It also refuses a component
 that compiles more than `RESTACT_MAX_COMPONENT_FUNCTIONS` functions (default 50,000) or flattens to more than
 2048 component instances, or declares a component-typed import; the detail names which limit fired and both
-numbers, or the construct.
+numbers, or the construct. A component whose compiled form needs over 128 MiB to keep loaded is refused too (`the
+compiled component needs more memory to keep loaded than this host allows`); split it or drop unused exports and types.
 
 ## Gotchas
 
