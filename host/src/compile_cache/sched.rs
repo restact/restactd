@@ -464,7 +464,9 @@ impl Run {
                 item.runner = None;
                 let own = item.waiters.iter().any(|w| w.key == self.key && !w.late);
                 st.items.insert(self.sha.clone(), item);
-                if own {
+                // A same-key waiter that joined during the run already queued the item.
+                let queued = st.queues.get(&self.key).is_some_and(|q| q.iter().any(|e| matches!(e, Entry::Item(s) if *s == self.sha)));
+                if own && !queued {
                     st.push(&self.key, Entry::Item(self.sha.clone()));
                 }
                 st.settle(&self.sha);
@@ -591,7 +593,9 @@ impl Scheduler {
             Some(Msg::Done(out)) => Joined::Shared(out),
             Some(Msg::Run) => {
                 let run = guard.run();
-                match self.with_file(started, wait).await {
+                // A picked waiter runs the compile to its end: its slot file waits to its deadline, not the wait rule.
+                let more = deadline.map_or(cpu, |d| d.saturating_duration_since(Instant::now()));
+                match self.with_file(Instant::now(), more).await {
                     Some(mut lease) => {
                         lease.deferred = true;
                         Joined::Run(lease, run)
@@ -958,6 +962,45 @@ mod tests {
             let st = sched.state.lock_safe();
             let stale = st.queues.values().flatten().any(|e| matches!(e, Entry::Item(s) if s == "s"));
             assert!(!stale, "no Item(s) may stay queued once nothing waits on it");
+        });
+    }
+
+    /// A run that ends unshared while a waiter of its own key joined during the run must not queue the item a
+    /// second time in that key's FIFO: the waiter's push already stands for it.
+    #[test]
+    fn a_run_ending_unshared_beside_a_same_key_waiter_queues_the_item_once() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let s2 = sched.clone();
+            let a2 = tokio::spawn(async move { s2.join_reload("s", "ka", None).await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(lease);
+            drop(run);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The waiter was picked for the freed slot, which consumed one entry; none may be left over.
+            let left = sched.state.lock_safe().queues.get("ka").map_or(0, |q| q.iter().filter(|e| matches!(e, Entry::Item(s) if s == "s")).count());
+            assert_eq!(left, 0, "no duplicate entry stays queued");
+            drop(a2.await);
+        });
+    }
+
+    /// A picked waiter takes its slot file within its own deadline, not what is left of the wait rule's window.
+    #[test]
+    fn a_picked_waiter_waits_for_its_slot_file_until_its_deadline() {
+        use crate::compile_cache::slots::SlotFiles;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let d = tempfile::tempdir().unwrap();
+            let sched = Scheduler::with_slot_files(2, 1, SlotFiles::new(d.path().to_path_buf(), 1));
+            let held = SlotFiles::new(d.path().to_path_buf(), 1).acquire(Duration::from_millis(100)).unwrap();
+            // A 2 s deadline less the 1 s CPU limit is a 1 s wait rule; the file frees at 1.5 s, inside the deadline.
+            let (joined, ()) = tokio::join!(sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_secs(2))), async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                drop(held)
+            });
+            assert!(matches!(joined, Joined::Run(..)), "a picked waiter runs the compile to its end, not busy");
         });
     }
 

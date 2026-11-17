@@ -203,6 +203,10 @@ impl<V> PreCache<V> {
     /// Whether any authentication is configured; it decides the anonymous key's share.
     pub fn set_auth(&mut self, auth: bool) {
         self.auth = auth;
+        let ids: Vec<u64> = self.keys.keys().copied().collect();
+        for id in ids {
+            self.refresh_over(id);
+        }
     }
 
     /// The counters a load bumps once it is served.

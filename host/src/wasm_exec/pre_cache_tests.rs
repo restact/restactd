@@ -35,7 +35,7 @@ fn fill(c: &mut Cache, prefix: &str, count: usize, charge: u64, key: &Key) {
     }
 }
 
-// ---------- U1: the bound ----------
+// ---------- the bound ----------
 
 #[test]
 fn u1_insert_past_the_bound_evicts_the_least_recently_used_until_it_fits() {
@@ -95,7 +95,7 @@ fn u1_evicted_values_are_handed_back_for_dropping_after_the_lock() {
     assert!(r.released.iter().any(|x| Arc::ptr_eq(x, &first)), "the evicted value must be released to the caller");
 }
 
-// ---------- U2: pins ----------
+// ---------- pins ----------
 
 #[test]
 fn u2_a_pinned_entry_is_never_evicted_and_is_outside_the_bound() {
@@ -184,7 +184,7 @@ fn u2_unpinning_drops_the_entry_leaves_a_ghost_and_adds_no_retained_bytes() {
     assert!(matches!(c.classify("runner", &p("alice")), Classified::Reload | Classified::Revive(_)));
 }
 
-// ---------- U3: shares with borrowing ----------
+// ---------- shares with borrowing ----------
 
 #[test]
 fn u3_one_key_alone_may_borrow_the_whole_bound() {
@@ -410,7 +410,19 @@ fn u3_property_victims_match_the_quadratic_reference_model_on_an_open_host() {
     }
 }
 
-// ---------- U4: share sizes ----------
+#[test]
+fn u3_configuring_auth_after_entries_exist_re_files_the_keys_over_their_new_share() {
+    // Open, the anonymous key's share is the whole bound; with auth it is half, so its 800 is over it.
+    let (vv, mut c) = (p("victim"), open_cache());
+    fill(&mut c, "v", 2, 100, &vv);
+    fill(&mut c, "a", 8, 100, &Key::Anonymous);
+    assert!(c.get("a0").is_some());
+    c.set_auth(true);
+    let r = ins(&mut c, "v2", 100, &vv);
+    assert_eq!(r.evicted, vec!["a1".to_string()], "the anonymous key's least recently used, not the globally oldest v0");
+}
+
+// ---------- share sizes ----------
 
 #[test]
 fn u4_under_auth_a_principal_has_a_quarter_the_anonymous_key_a_half_and_the_host_key_a_principals() {
@@ -436,7 +448,7 @@ fn u4_shares_scale_with_the_bound() {
     assert_eq!(c.share(&Key::Anonymous), 256 * 1024 * 1024);
 }
 
-// ---------- U5: drop and reset ----------
+// ---------- drop and reset ----------
 
 #[test]
 fn u5_dropping_a_sha_removes_its_entry_and_charge_and_leaves_a_ghost() {
@@ -495,7 +507,7 @@ fn u5_reset_removes_unpinned_entries_and_every_ghost_and_keeps_the_pins() {
     assert!(matches!(c.classify("s0", &Key::Anonymous), Classified::FirstUse), "a ghost is gone after reset");
 }
 
-// ---------- U6: ghosts and the weak map ----------
+// ---------- ghosts and the weak map ----------
 
 #[test]
 fn u6_an_entry_is_a_hit_an_evicted_or_dropped_sha_a_reload_and_an_unknown_sha_a_first_use() {
@@ -683,7 +695,7 @@ fn u6_while_saturated_a_held_value_is_still_recorded_and_revives() {
     assert!(Arc::ptr_eq(&r.value, &held));
 }
 
-// ---------- U9: an oversized entry ----------
+// ---------- an oversized entry ----------
 
 #[test]
 fn u9_an_entry_larger_than_the_bound_is_used_for_the_call_and_not_kept() {

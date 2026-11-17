@@ -388,12 +388,11 @@ impl Registry {
         } else if !is_native {
             self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !(t.verb == verb && t.path == path));
         }
-        let replaced: Vec<String> = w
-            .iter()
-            .filter(|e| e.verb == verb && e.path == path && e.is_native == is_native && !e.is_native)
-            .map(|e| e.dv.sha256.clone())
-            .collect();
-        w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
+        let (_, mut replaced) = take_where(&mut w, |e| e.verb == verb && e.path == path && e.is_native == is_native);
+        // A native default holds no stored component.
+        if is_native {
+            replaced.clear();
+        }
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         w.push(Entry { path, verb, dv: Arc::new(dv), is_native, stamp });
         unreferenced(&w, replaced)

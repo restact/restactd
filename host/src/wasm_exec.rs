@@ -947,14 +947,9 @@ impl ExecCtx {
         deadline: Option<std::time::Instant>,
         key: &pre_cache::Key,
     ) -> Option<std::result::Result<VerbPre, PreError>> {
-        use crate::compile_cache::lazy::{LazyFailure, Reloaded, Shared};
+        use crate::compile_cache::lazy::{Reloaded, Shared};
+        // The caller, `pre_for_sha_lazy`, has just checked both negative caches under this sha's flight.
         let charged = digest_of_hex(sha).map(|d| self.census_tuple(&d));
-        if let Some(detail) = charged.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
-            return Some(Err(lazy_invoke_error(&LazyFailure::charged(detail)).into()));
-        }
-        if let Some(f) = digest_of_hex(sha).and_then(|d| lazy.remembered(&d)) {
-            return Some(Err(lazy_invoke_error(&f).into()));
-        }
         let (out, run) = lazy.compile_reload(bytes, deadline, sha, &pre_cache::ring_key(key), &|| self.cached_as(sha, key).is_ok());
         let end = |shared: Option<Shared>| {
             if let Some(run) = run {
@@ -980,10 +975,12 @@ impl ExecCtx {
             Reloaded::Built(built) => {
                 let (component, census, pending, opened) = *built;
                 let (built, shared) = self.cache_built(sha, Miss::Reload, key, &component, &census, opened);
-                end(shared);
+                // Stored before the waiters are told: one whose cache lookup misses (evicted meanwhile) then
+                // reopens this entry instead of compiling again.
                 if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
                     pending.store(disk);
                 }
+                end(shared);
                 Some(built)
             }
         }
