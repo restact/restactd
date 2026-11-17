@@ -7145,6 +7145,44 @@ mod tests {
         assert!(reads <= 2 * N + 3 * D + 20, "{reads} store reads for {N} children at depth {D}; shared ancestors must be read once");
     }
 
+    /// A policy narrowed after chunk one's ancestor walks must govern chunk two's children: the memo
+    /// of one chunk may not outlive it into the next chunk's child reads.
+    #[test]
+    fn shape_does_not_judge_a_later_chunk_by_an_ancestor_memoised_earlier() {
+        const CHILDREN: usize = 300;
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/p", "alice", &[("body", "x")]);
+        for i in 0..CHILDREN {
+            seed(&exec, &format!("ws/p/c{i:03}"), "alice", &[("kind", "secret")]);
+        }
+        // c256 is the first child of the second chunk (256 per chunk, in path order).
+        let park = fs.park_next_get_attrs("ws/p/c256");
+        let shape = std::thread::scope(|s| {
+            let h = s.spawn(|| exec.ctx.object_shape_checked("ws/p", &bob()).expect("no fault"));
+            assert!(park.wait_reached(std::time::Duration::from_secs(20)), "shape never reached the second chunk, so the cell proves nothing");
+            let mut ws = BTreeMap::new();
+            ws.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+            ws.insert("$policy".to_string(), serde_json::Value::from(policy_json(true, &["owner"], &["owner"], &["owner"])));
+            mem.put_attrs("ws", &ws).expect("narrow the anchor");
+            park.release();
+            h.join().expect("shape thread")
+        });
+        assert!(
+            shape.children.iter().any(|c| c == "ws/p/c000"),
+            "control: the first chunk was judged before the narrowing"
+        );
+        assert!(
+            !shape.children.iter().any(|c| c.as_str() >= "ws/p/c256"),
+            "bob listed second-chunk children under an anchor narrowed to owner-only: {} of them",
+            shape.children.iter().filter(|c| c.as_str() >= "ws/p/c256").count()
+        );
+    }
+
     // ---- restact#291 / ADR-0071 amendment: sealed cursors ---------------------------
 
     fn token_chars_ok(t: &str) -> bool {
