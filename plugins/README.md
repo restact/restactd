@@ -94,9 +94,9 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    pinned sha256 gates whatever any path fetched, so the override cannot
    run an unverified binary.
 3. A no-release-yet tag, an unsupported platform, or a failed download
-   falls back to `cargo install --locked --git
-   https://github.com/stackumi/restactd restact`, so the build uses the committed
-   `Cargo.lock` rather than resolving dependencies afresh. It builds the
+   falls back to
+   `cargo install --locked --git https://github.com/stackumi/restactd restact`, so the build
+   uses the committed `Cargo.lock` rather than resolving dependencies afresh. It builds the
    commit the release tag points at (`RESTACT_MCP_RELEASE_REV`), else the
    tag, else `HEAD` before the first release, into
    `cargo-install/<commit|tag|head>/` under the same cache dir, so a build of
@@ -109,7 +109,7 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    script exists to hand off to.
 
 **Cold start:** the pinned-release path is near-instant on a cache hit; a
-first `cargo install` build compiles restact and its dependencies from source and can take several minutes — see
+first source build compiles restact and its dependencies and can take several minutes — see
 [`restact-client/README.md`](restact-client/README.md) for the client-facing
 note (`MCP_TIMEOUT`, reconnect-after-cold-build).
 
