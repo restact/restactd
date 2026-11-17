@@ -28,7 +28,9 @@
 #      uses the committed Cargo.lock: at the pinned commit
 #      (RESTACT_MCP_RELEASE_REV), else the pinned tag, else HEAD. Each is
 #      cached under its own cargo-install/<rev|tag|head> dir, so a build of an
-#      older pin is never run once the pins move.
+#      older pin is never run once the pins move. A HEAD build is never run
+#      silently: every launch, reuse included, says on stderr that it is
+#      unpinned, which commit it was built from and when, and how to rebuild.
 #
 # stdout is the MCP stdio JSON-RPC channel — every diagnostic in this script
 # goes to stderr, and the script always ends by `exec`ing the resolved binary
@@ -93,6 +95,33 @@ detect_target() {
   esac
 }
 
+# head_stamp <root> — records the commit and date a HEAD build was made.
+head_stamp() { printf '%s/.restact-head-build' "$1"; }
+
+# built_commit <root> — the commit cargo built, from its install metadata (`...#<sha>`):
+# what was compiled, where a git ls-remote before the build could name a later push.
+built_commit() {
+  local f sha
+  for f in "$1/.crates2.json" "$1/.crates.toml"; do
+    [ -f "$f" ] || continue
+    sha="$(grep -oE 'git\+[^" ]*#[0-9a-f]{40}' "$f" | head -n 1 | sed 's/.*#//')"
+    [ -z "$sha" ] || { printf '%s' "$sha"; return 0; }
+  done
+  return 1
+}
+
+# warn_unpinned_head <root> — the launch-time notice for a HEAD build. A missing or empty
+# stamp falls back to cargo's metadata and the binary's mtime, so a reuse still says what runs.
+warn_unpinned_head() {
+  local root="$1" sha="" built="" stamp
+  stamp="$(head_stamp "$root")"
+  if [ -s "$stamp" ]; then read -r sha built <"$stamp" || true; fi
+  { [ -n "$sha" ] && [ "$sha" != unknown ]; } || sha="$(built_commit "$root" || true)"
+  [ -n "$built" ] || built="$(date -u -r "$root/bin/restact" +%Y-%m-%d 2>/dev/null || true)"
+  log "running an unpinned HEAD build of restact: commit ${sha:-unknown}, built ${built:-unknown}; no release is pinned yet, so this is whatever HEAD was at build time"
+  log "to rebuild from the current HEAD, delete $root (the cargo-install/head directory) and relaunch"
+}
+
 # cargo_fallback <reason> — logs why, then builds+execs restact via
 # `cargo install --locked --git`, pinned to RESTACT_MCP_RELEASE_REV when set,
 # else RESTACT_MCP_RELEASE_TAG, else plain HEAD of the default branch. Never
@@ -125,6 +154,7 @@ cargo_fallback() {
   local bin="$root/bin/restact"
   if [ -x "$bin" ]; then
     log "reusing previously cargo-installed binary at $bin"
+    [ "$key" != head ] || warn_unpinned_head "$root"
     exec "$bin" ${ARGS[@]+"${ARGS[@]}"}
   fi
 
@@ -142,6 +172,14 @@ cargo_fallback() {
   if [ ! -x "$bin" ]; then
     log "cargo install reported success but $bin is missing"
     exit 1
+  fi
+  if [ "$key" = head ]; then
+    # A stamp that cannot be written only costs the date; the notice falls back to cargo's metadata.
+    if ! { printf '%s %s\n' "$(built_commit "$root" || echo unknown)" "$(date -u +%Y-%m-%d)" >"$(head_stamp "$root").tmp" \
+      && mv -f "$(head_stamp "$root").tmp" "$(head_stamp "$root")"; }; then
+      log "could not record the HEAD build stamp under $root"
+    fi
+    warn_unpinned_head "$root"
   fi
   exec "$bin" ${ARGS[@]+"${ARGS[@]}"}
 }

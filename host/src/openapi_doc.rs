@@ -285,7 +285,7 @@ fn openapi_paths(state: &AppState, principal: &Principal) -> (serde_json::Map<St
     let mut comps = Vec::new();
     for vi in crate::discovery::visible_descriptors(state, principal) {
         let method = method_for_kind(vi.kind);
-        let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
+        let descriptor = crate::discovery::verb_descriptor_redacted(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
         let path_key = format!("/v1/{disambiguated_path}:{verb}");
@@ -469,7 +469,17 @@ pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: He
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
     let authenticated = principal.subject.is_some();
-    let doc = openapi_document(&state, &principal);
+    let (st, pr) = (state.clone(), principal.clone());
+    let doc = match crate::invoke::run_blocking_read(move || openapi_document(&st, &pr)).await {
+        Ok(d) => d,
+        Err(j) => {
+            return with_identity_headers(
+                &state,
+                crate::http_util::problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("openapi task failed: {j}"), ""),
+                false,
+            )
+        }
+    };
     let body = serde_json::to_vec(&doc).unwrap_or_default();
     let etag = body_etag(&body);
     // Conditional GET: a matching `If-None-Match` is a cache revalidation → 304. The tag is a hash of

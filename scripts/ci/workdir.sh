@@ -124,13 +124,13 @@ head="$(G -C "$P" rev-parse HEAD)"
 # Prove the tree is the PR's: compare against the ephemeral clone's index, whose stat data cannot match.
 G --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$P" diff --quiet --no-ext-diff HEAD || fallback "persistent tree differs from the checkout" warn
 
-# ---- 5. clean (the target roots survive, the wasm-runner harness's two nested ones included)
+# ---- 5. clean (the target roots survive, the wasm-runner harness's nested ones included)
 WRH=examples/wasm-runner/harness
-for t in "$P"/target "$P"/examples/*/target "$P"/sdk/rust/target "$P/$WRH/target" "$P/$WRH/fixtures/probe/target"; do
+for t in "$P"/target "$P"/examples/*/target "$P"/sdk/rust/target "$P/$WRH/target" "$P/$WRH/fixtures/probe/target" "$P/$WRH/fixtures/object-get/target"; do
   if [ -L "$t" ]; then rm -f "$t"; fi
 done
 G -C "$P" clean -ffdxq -e /target/ -e '/examples/*/target/' -e '/sdk/rust/target/' \
-  -e "/$WRH/target/" -e "/$WRH/fixtures/probe/target/"
+  -e "/$WRH/target/" -e "/$WRH/fixtures/probe/target/" -e "/$WRH/fixtures/object-get/target/"
 
 # ---- 6. scrub the kept target roots: only cargo build state survives
 has_state() { # a dir holding a .fingerprint two levels down (no pipeline: SIGPIPE under pipefail)
@@ -161,7 +161,7 @@ scrub_root() { # a target root
     rm -rf "$e"
   done
 }
-for r in "$P/target" "$P"/examples/*/target "$P/sdk/rust/target" "$P/$WRH/target" "$P/$WRH/fixtures/probe/target"; do scrub_root "$r"; done
+for r in "$P/target" "$P"/examples/*/target "$P/sdk/rust/target" "$P/$WRH/target" "$P/$WRH/fixtures/probe/target" "$P/$WRH/fixtures/object-get/target"; do scrub_root "$r"; done
 find "$P" -path "$P/.git" -prune -o -name '*.cwasm' -exec rm -rf {} +
 find "$P" -path "$P/.git" -prune -o -name test-compile-cache -exec rm -rf {} + 2>/dev/null || true
 left="$(mktemp "${TMPDIR:-/tmp}/workdir.XXXXXX")"
