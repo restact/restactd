@@ -86,6 +86,7 @@ fn envelope_round_trips_and_the_run_header_has_its_documented_size() {
     let b = envelope_bytes(2, &["a:b/c@1.0.0", "wasi:cli/exit"], Some(&["a:b/c@1.0.0#f", "wasi:cli/exit#exit"]));
     let e = Envelope::parse(&b).unwrap();
     assert_eq!(e.imports, ["a:b/c@1.0.0", "wasi:cli/exit"]);
+    assert_eq!(e.functions, ["a:b/c@1.0.0#f", "wasi:cli/exit#exit"]);
     assert_eq!(e.artifact, b"ARTIFACT");
     assert_eq!(RunHeader::new(b"x", 1, 65536).encode().len(), frame::HEADER_LEN);
 }

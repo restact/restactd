@@ -11,6 +11,7 @@ import { insecure, insecureSeed, random } from '@bytecodealliance/preview2-shim/
 import * as compose from './imports/compose.js';
 import * as host from './imports/host.js';
 import * as stubs from './imports/unstubbed.js';
+export { parseEnvelope } from './envelope.mjs';
 
 export const here = dirname(fileURLToPath(import.meta.url));
 
@@ -68,16 +69,4 @@ export function runScript(artifact, { sha256, fuel = 10_000_000_000n, memory = 6
   new DataView(h.buffer).setBigUint64(44, BigInt(memory), true);
   h.set(artifact, 52);
   return h;
-}
-
-/** Parses VALIDATE's answer: version, sha256, the import list, the function list, artifact. */
-export function parseEnvelope(b) {
-  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  let at = 1 + 32;
-  for (let list = 0; list < 2; list++) {
-    const n = dv.getUint32(at, true);
-    at += 4;
-    for (let i = 0; i < n; i++) at += 2 + dv.getUint16(at, true);
-  }
-  return { sha256: b.subarray(1, 33), artifact: b.subarray(at) };
 }

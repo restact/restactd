@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use wasmtime::component::{Component, types::ComponentItem};
 
 use crate::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
-use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, COMPILE_MEMORY, INVALID_COMPONENT};
+use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, COMPILE_MEMORY, INTERNAL, INVALID_COMPONENT};
 use crate::config;
 use crate::frame::{self, MAX_COMPONENT_BYTES};
 use crate::policy;
@@ -45,15 +45,23 @@ fn unlinked_import(text: &str) -> String {
 /// `<import name>#<function>` for each function each imported instance's type declares, in import
 /// order then declaration order. A host with no component parser applies the per-function feature
 /// tokens from it. Bare type imports and instance-level types carry no function and stay out.
-fn imported_functions(engine: &wasmtime::Engine, component: &Component, import_order: &[&str]) -> Vec<String> {
+///
+/// The walk and Wasmtime's type name imports independently; if they disagree on an instance the
+/// list could omit a callable function, so any mismatch is refused.
+fn imported_functions(engine: &wasmtime::Engine, component: &Component, import_order: &[&str]) -> Result<Vec<String>, Failure> {
     let ty = component.component_type();
-    let mut instances: std::collections::HashMap<&str, _> = ty
-        .imports(engine)
-        .filter_map(|(name, item)| match item.ty {
-            ComponentItem::ComponentInstance(i) => Some((name, i)),
-            _ => None,
-        })
-        .collect();
+    let mut all = Vec::new();
+    let mut instances = std::collections::HashMap::new();
+    for (name, item) in ty.imports(engine) {
+        all.push(name);
+        if let ComponentItem::ComponentInstance(i) = item.ty {
+            instances.insert(name, i);
+        }
+    }
+    let instance_names: Vec<&str> = instances.keys().copied().collect();
+    if !names_agree(import_order, &all, &instance_names) {
+        return Err(err(INTERNAL, "the import list and the component's type disagree"));
+    }
     let mut out = Vec::new();
     for name in import_order {
         let Some(instance) = instances.remove(name) else { continue };
@@ -63,7 +71,12 @@ fn imported_functions(engine: &wasmtime::Engine, component: &Component, import_o
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// Every walked import has a counterpart in Wasmtime's type, and every instance Wasmtime types was walked.
+fn names_agree(walked: &[&str], typed: &[&str], typed_instances: &[&str]) -> bool {
+    walked.iter().all(|n| typed.contains(n)) && typed_instances.iter().all(|n| walked.contains(n))
 }
 
 pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
@@ -95,12 +108,32 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let pre = linker.instantiate_pre(&component).map_err(|e| or_memory(e, |e| forbidden(&unlinked_import(&format!("{e:#}")))))?;
     crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| or_memory(e, |e| invalid_with("the component does not implement the verb world: ", e)))?;
 
-    let functions = imported_functions(&engine, &component, &walk.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>());
+    let functions = imported_functions(&engine, &component, &walk.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>())?;
     let artifact = component.serialize().map_err(compile_error)?;
     drop(component);
     let sha: [u8; 32] = Sha256::digest(&artifact).into();
     let imports: Vec<String> = walk.imports.into_iter().map(|i| i.name).collect();
     frame::envelope(&sha, &imports, &functions, artifact)
+}
+
+#[cfg(test)]
+mod names_agree_tests {
+    use super::names_agree;
+
+    #[test]
+    fn matching_names_agree_and_a_bare_type_import_is_ignored() {
+        assert!(names_agree(&["a", "b"], &["a", "t", "b"], &["a", "b"]));
+    }
+
+    #[test]
+    fn a_walked_import_with_no_typed_counterpart_disagrees() {
+        assert!(!names_agree(&["a", "b;suffix"], &["a", "b"], &["a", "b"]));
+    }
+
+    #[test]
+    fn a_typed_instance_the_walk_did_not_name_disagrees() {
+        assert!(!names_agree(&["a"], &["a", "b"], &["a", "b"]));
+    }
 }
 
 #[cfg(test)]

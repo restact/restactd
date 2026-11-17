@@ -34,20 +34,27 @@ pub fn netizen() -> Vec<u8> {
 /// The probe verb, built with plain cargo for wasm32-wasip2 on first use.
 pub fn probe() -> Vec<u8> {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    let wasm = BUILT.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/probe");
-        let wasm = dir.join("target/wasm32-wasip2/release/wasm_runner_probe.wasm");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let out = std::process::Command::new(cargo)
-            .args(["build", "--release", "--locked", "--target", "wasm32-wasip2", "--manifest-path"])
-            .arg(dir.join("Cargo.toml"))
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .output()
-            .expect("run cargo");
-        assert!(out.status.success(), "building the probe failed:\n{}", String::from_utf8_lossy(&out.stderr));
-        wasm
-    });
-    read(wasm, "the probe build did not produce it")
+    read(BUILT.get_or_init(|| cargo_fixture("probe", "wasm_runner_probe")), "the probe build did not produce it")
+}
+
+/// A verb that imports `object` and calls only its `get`, built like the probe.
+pub fn object_get() -> Vec<u8> {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    read(BUILT.get_or_init(|| cargo_fixture("object-get", "wasm_runner_object_get")), "the object-get build did not produce it")
+}
+
+fn cargo_fixture(dir: &str, artifact: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(dir);
+    let wasm = dir.join(format!("target/wasm32-wasip2/release/{artifact}.wasm"));
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let out = std::process::Command::new(cargo)
+        .args(["build", "--release", "--locked", "--target", "wasm32-wasip2", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .expect("run cargo");
+    assert!(out.status.success(), "building {artifact} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    wasm
 }
 
 pub fn wat(src: &str) -> Vec<u8> {

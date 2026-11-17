@@ -18,7 +18,8 @@ deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's
 without changing them. **Amended** on 2026-11-13 by Christopher Byrd: D3, D12, D13 and the host
 contract's H6, H12 and H14, for the compiler build's declared maximum, with the sentences in D1, D11,
 D13, the Alternatives and Residual risk that depend on them. **Amended** on 2026-11-17: D2, VALIDATE's
-envelope is version 2 and adds the function list (requested in restactd#1502).
+envelope is version 2 and adds the function list, with the host contract's H15 (requested by Nathan
+Byrd in restactd#1502).
 
 ## Context
 
@@ -64,19 +65,24 @@ workerd's, can stop a runaway instance.
 **D2 — The frame.** The ADR-0024 outer frame is unchanged.
 
 - VALIDATE: the script is the component. The result is one buffer: a version byte, the artifact's
-  sha256, the component's top-level import names, then the artifact.
+  sha256, the component's top-level import names, the functions those imports declare (below), then the
+  artifact.
   - Each import name is the full interface name as the component declares it, version included (for
     example `wasi:random/random@0.2.6`), in declaration order. A host with no component parser takes
     its grants from this list (H8).
-  - The envelope is version 2 (amended 2026-11-17, requested in restactd#1502). After the import list
+  - The envelope is version 2 (amended 2026-11-17, requested by Nathan Byrd in restactd#1502). After the import list
     it carries a second list, `u32 LE count` then `u16 LE len | <import name>#<function>` per entry:
     each function an imported instance's type declares, in import order then declaration order. A host
     with no component parser applies the per-function feature tokens from it, for example refusing
-    `get-bytes` without `object-binary`.
+    `get-bytes` without `object-binary`. Entries keep the declared import name, and Wasmtime links any
+    `rest-act:plugin/object@0.1.x` to the host's `0.1.0`, so an interface can appear under another
+    patch version and more than once; a host matches `<namespace>:<package>/<interface>` with the
+    `@version` stripped (H15). The runner refuses `internal` if its import list and Wasmtime's type
+    name the imports differently.
 - RUN: the script is a versioned header (the expected sha256, fuel, and memory bytes), then the
   artifact. The input follows the frame as the verb's input.
-- The two frames share nothing. The envelope carries the hash, the import list and the artifact
-  together, and the run header carries everything a RUN needs. A host may compile in another isolate
+- The two frames share nothing. The envelope carries the hash, the import list, the function list and the
+  artifact together, and the run header carries everything a RUN needs. A host may compile in another isolate
   or process, or at another time, and nothing in either frame may assume otherwise.
 - A malformed header, or a fuel or memory value outside `[1, 100,000,000,000]` or
   `[64 KiB, 512 MiB]`, answers `internal`.
@@ -107,8 +113,8 @@ workerd's, can stop a runaway instance.
 
   restactd's figure is resident growth, which its data-segment limit does not count the same way, so the
   width of each band near the ceiling is estimated, not measured.
-- The host makes the checks that depend on its own state from the returned import list: an `llm`
-  import with no connector, llm purity, and the grants.
+- The host makes the checks that depend on its own state from the returned import list and function
+  list: an `llm` import with no connector, llm purity, the grants, and the per-function feature tokens.
 - A vector of import names, shared by the runner's tests and a restactd unit test, fails when the
   runner accepts an import restactd refuses, or when a host interface has no entry.
 
@@ -179,6 +185,9 @@ workerd's, can stop a runaway instance.
 - H7 SHOULD treat `cpu-budget`, `memory-limit`, `trap` and `internal` returned by a wasm-runner frame
   as attested by the runner, and pass every other code through its own reserved-code gate.
 - H8 MUST derive grants from the VALIDATE import list after its own state checks.
+- H15 MUST refuse with `disallowed-import` a component whose function list names a separately tokened
+  method the host does not implement, matching each entry's interface with its `@version` stripped,
+  across every entry (D2).
 - H9 MUST pin both components by sha256 from the release, directly or through the sha256 of
   `SHA256SUMS`, check them at load, and never patch them.
 - H10 On a re-pin, misses the cache and recompiles from the component. A rewrite of the recorded hash

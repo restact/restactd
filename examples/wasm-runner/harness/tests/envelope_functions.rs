@@ -145,3 +145,50 @@ fn the_envelope_lists_the_functions_wasmtime_reads_from_the_component() {
         assert_eq!(got, want, "{name}");
     }
 }
+
+/// A component whose only import is an empty instance whose name carries one name option: `0x00` is `implements`, `0x01`
+/// is a version suffix. The `0x02` name form that carries them needs the `cm-implements` or `cm-canon-names` features.
+fn name_with_option(name: &str, option: u8, value: &str) -> Vec<u8> {
+    let s = |x: &str| [&[x.len() as u8][..], x.as_bytes()].concat();
+    let import = [&[0x02u8][..], &s(name), &[0x01, option], &s(value), &[0x05, 0x00]].concat();
+    let mut b = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+    b.extend_from_slice(&[0x07, 0x03, 0x01, 0x42, 0x00]);
+    b.push(0x0a);
+    b.push((1 + import.len()) as u8);
+    b.push(0x01);
+    b.extend_from_slice(&import);
+    b
+}
+
+/// The runner's import list and Wasmtime's type name an import differently once a name carries an option, so the
+/// compiler must keep refusing these names: an engine that accepted them would need the two lists reconciled first.
+#[test]
+fn a_name_with_a_version_suffix_or_an_implements_label_is_refused_today() {
+    for (what, wasm) in [
+        ("version suffix", name_with_option("rest-act:plugin/host", 0x01, "@0.1.0")),
+        ("implements", name_with_option("rest-act:plugin/host", 0x00, "rest-act:plugin/host@0.1.0")),
+    ] {
+        let e = Pair::get().validate(&wasm).expect_err(what);
+        assert_eq!(e.code, "invalid-component", "{what}: {e:?}");
+        assert!(e.message.contains("the `cm-implements` feature is not active"), "{what}: {e:?}");
+    }
+}
+
+/// Wasmtime links `@0.1.x` to the host's `@0.1.0`, so an interface can appear under another patch version and twice.
+/// The list keeps each name as declared.
+#[test]
+fn an_object_interface_imported_twice_lists_both_entries_as_declared() {
+    let at = |version: &str, functions: &[&str]| fixtures::object_import(functions).replace("object@0.1.0", &format!("object@{version}"));
+    let wasm = fixtures::verb_component(&format!("{}{}", at("0.1.0", &["get"]), at("0.1.1", &["get-bytes"])));
+    let env = Pair::get().validate(&wasm).expect("valid");
+    assert_eq!(env.imports, ["rest-act:plugin/object@0.1.0", "rest-act:plugin/object@0.1.1"]);
+    assert_eq!(env.functions, ["rest-act:plugin/object@0.1.0#get", "rest-act:plugin/object@0.1.1#get-bytes"]);
+}
+
+/// The one a real toolchain builds, not hand-written WAT: wit-component types the object import with only `get`.
+#[test]
+fn a_cargo_built_verb_that_only_gets_lists_no_byte_method() {
+    let env = Pair::get().validate(&fixtures::object_get()).expect("valid");
+    let object: Vec<&String> = env.functions.iter().filter(|f| f.starts_with("rest-act:plugin/object@")).collect();
+    assert_eq!(object, [&entry("get")]);
+}
