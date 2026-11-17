@@ -529,3 +529,135 @@ async fn a3_an_open_host_has_no_share() {
     park.release();
     assert_eq!(parked.await.unwrap().status, StatusCode::OK);
 }
+
+// ---- facet cancellation (decision 7) -----------------------------------------------------------
+//
+// A dropped `POST /mcp` cancels the call's token. A waiter that ignores the token stays queued behind a
+// full limiter and takes the next permit that frees, so each cell frees the held permit and checks
+// SYNCHRONOUSLY that it came back: a queued waiter would have been handed it already (a semaphore hands
+// a released permit to the head of its queue), which leaves `available` at 0.
+
+fn built_with_wasm(wasm_permits: usize) -> (Arc<AppState>, Arc<FaultStore>) {
+    let (st, store) = built(false, 1, None, Duration::from_secs(10));
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(wasm_permits));
+    (Arc::new(st), store)
+}
+
+fn spawn_tool(st: &Arc<AppState>, name: &'static str, arguments: Value) -> tokio::task::JoinHandle<Value> {
+    let st = st.clone();
+    tokio::spawn(async move { tool(&st, name, arguments).await })
+}
+
+async fn cancel(task: tokio::task::JoinHandle<Value>) {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+fn query_reads(store: &FaultStore) -> usize {
+    store.recorded_reads().iter().filter(|(op, _, _)| *op == "query").count()
+}
+
+fn doc_reads(store: &FaultStore) -> usize {
+    store.recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == "doc").count()
+}
+
+#[tokio::test]
+async fn c1_a_cancelled_list_objects_leaves_the_read_queue_and_reads_nothing() {
+    let (st, store) = built(false, 1, None, Duration::from_secs(10));
+    let held = hold(&st).await;
+    store.record_reads();
+    cancel(spawn_tool(&st, "list_objects", json!({}))).await;
+    drop(held);
+    assert_eq!(st.read_limiter.available().0, 1, "the cancelled call was still queued and took the freed permit");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(st.read_limiter.available().0, 1);
+    assert_eq!(query_reads(&store), 0, "a call cancelled before it held a permit started a listing read");
+}
+
+#[tokio::test]
+async fn c2_a_cancelled_list_verbs_leaves_the_read_queue() {
+    let (st, _store) = built(false, 1, None, Duration::from_secs(10));
+    let held = hold(&st).await;
+    cancel(spawn_tool(&st, "list_verbs", json!({}))).await;
+    drop(held);
+    assert_eq!(st.read_limiter.available().0, 1, "the cancelled call was still queued and took the freed permit");
+}
+
+#[tokio::test]
+async fn c3_a_cancelled_get_object_leaves_the_wasm_queue_and_reads_nothing() {
+    let (st, store) = built_with_wasm(1);
+    let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
+    store.record_reads();
+    cancel(spawn_tool(&st, "get_object", json!({"path": "doc"}))).await;
+    drop(held);
+    assert_eq!(st.wasm_limiter.available_permits(), 1, "the cancelled call was still queued and took the freed wasm permit");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(st.wasm_limiter.available_permits(), 1);
+    assert_eq!(doc_reads(&store), 0, "a call cancelled before it held a permit read the object");
+}
+
+/// The control for c3: the same call, uncancelled, takes the freed permit and answers.
+#[tokio::test]
+async fn c3b_an_uncancelled_get_object_waits_for_the_wasm_permit_and_answers() {
+    let (st, store) = built_with_wasm(1);
+    let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
+    store.record_reads();
+    let task = spawn_tool(&st, "get_object", json!({"path": "doc"}));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(doc_reads(&store), 0, "the call read before it held a permit");
+    drop(held);
+    let v = task.await.unwrap();
+    assert_ne!(v["result"]["isError"], json!(true), "{v}");
+    assert!(doc_reads(&store) >= 1, "the intercept did not see the read");
+}
+
+#[tokio::test]
+async fn c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end() {
+    let (st, store) = built(false, 1, None, WAIT);
+    let park = park_next_query(&store);
+    store.record_reads();
+    let task = spawn_tool(&st, "list_objects", json!({}));
+    park.wait_reached().await;
+    task.abort();
+    let _ = task.await;
+    assert_eq!(st.read_limiter.available().0, 0, "the cancelled call's permit stays with its running read");
+    park.release();
+    until("the permit to return", || st.read_limiter.available().0 == 1).await;
+    assert_eq!(query_reads(&store), 1, "the read ran once and was not repeated");
+}
+
+#[tokio::test]
+async fn c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end() {
+    let (st, store) = built_with_wasm(1);
+    let park = store.park_next_get_attrs("doc");
+    store.record_reads();
+    let task = spawn_tool(&st, "get_object", json!({"path": "doc"}));
+    let p = park.clone();
+    assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(), "the read never parked");
+    task.abort();
+    let _ = task.await;
+    assert_eq!(st.wasm_limiter.available_permits(), 0, "the cancelled call's wasm permit stays with its running read");
+    park.release();
+    until("the wasm permit to return", || st.wasm_limiter.available_permits() == 1).await;
+    assert_eq!(doc_reads(&store), 1, "the read ran once and was not repeated");
+}
+
+/// `invoke_verb` is not raced: a call dropped inside an invocation lets it finish and release its
+/// permits. The parked read is the execute check on `gate:run`, which is inside the invocation.
+#[tokio::test]
+async fn c6_an_invoke_verb_dropped_mid_invocation_runs_to_the_end() {
+    let (st, store) = built_with_wasm(1);
+    let park = store.park_next_get_attrs("acl");
+    let task = spawn_tool(&st, "invoke_verb", json!({"route": "gate:run"}));
+    let p = park.clone();
+    assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(5))).await.unwrap(), "the invocation never reached its execute check");
+    task.abort();
+    let _ = task.await;
+    park.release();
+    until("the invocation to finish and the wasm permit to be free", || st.wasm_limiter.available_permits() == 1).await;
+    let v = tool(&st, "invoke_verb", json!({"route": "gate:run"})).await;
+    assert!(v["result"].is_object(), "the verb answers again after the dropped call: {v}");
+}
