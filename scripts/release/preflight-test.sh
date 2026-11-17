@@ -352,6 +352,81 @@ for bd in 2026111 202611123 2026111x abcdefgh "" "2026-11-12"; do
 done
 expect_usage "nightly usage: --nightly twice" "$N" --nightly --nightly --ref $MAIN
 expect_usage "nightly usage: an unknown option next to --nightly" "$N" --nightly --ref $MAIN --bogus
+# ---- the pins guard: once a release exists, a v* tag needs filled, consistent restact-client pins -----
+# The pins name a published release, so they land in a commit after that tag; a later tag with empty pins would ship a
+# bootstrap that builds unpinned HEAD. Only the first v* tag may carry empty pins. Reasons name the pins and the fix.
+H40a="$(printf 'a%.0s' $(seq 1 40))"; H64a="$(printf 'a%.0s' $(seq 1 64))"; H64b="$(printf 'b%.0s' $(seq 1 64))"; H64c="$(printf 'c%.0s' $(seq 1 64))"
+pr_tag() { # pr_tag REPO TAG : an annotated tag at HEAD, then a new commit on main so later tags and the pins commit sit after it
+  tag_at "$1" "$2" HEAD annotated; advance "$1"
+}
+pr_commit() { git -C "$1" rev-parse "$2^{commit}"; } # the commit an annotated tag points at
+pr_repo() { # pr_repo NAME TAG... : a 0.1.0 tree (v0.1.0 is the tag being released, not yet created) with earlier annotated tags
+  local n="$1" t r; shift
+  r="$(fx_repo "$TMP" "$n" 0.1.0 final)"
+  for t in "$@"; do pr_tag "$r" "$t"; done
+  printf '%s' "$r"
+}
+# pr_pins REPO TAG X A D : pins naming TAG with its true commit, then the given digests
+pr_pins() { fx_pins "$1" "$2" "$(pr_commit "$1" "$2")" "$3" "$4" "$5"; }
+pins_refused() { # pins_refused DESC REPO [WORD] : a v0.1.0 tag run is refused, naming the pins (and WORD)
+  expect_refused "$1" "$2" "pins${3:+.*$3|$3.*pins}" --tag v0.1.0
+}
+
+# 1. the first release: no other v* tag, empty pins
+R="$(fx_repo "$TMP" pg-first 0.1.0 final)"
+expect_ok "pins: the first v* tag passes with empty pins" "$R" --tag v0.1.0 -- 0.1.0 false
+# 2. an earlier v* tag, empty pins
+R="$(pr_repo pg-empty v0.0.9)"
+expect_refused "pins: an earlier v* tag and empty pins is refused, naming the fix" "$R" 'update-restact-pins\.sh' --tag v0.1.0
+pins_refused "pins: the refusal names the pins file" "$R"
+# 3. an earlier tag, consistent pins
+R="$(pr_repo pg-ok v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+expect_ok "pins: an earlier tag with filled, consistent pins passes" "$R" --tag v0.1.0 -- 0.1.0 false
+# 4. the pins tag does not exist
+R="$(pr_repo pg-ghost v0.0.9)"; fx_pins "$R" v0.0.8 "$(pr_commit "$R" v0.0.9)" "$H64a" "$H64b" "$H64c"
+pins_refused "pins: a pins tag that names no tag is refused" "$R" 'v0\.0\.8'
+# 5. the pins tag is the tag being released
+R="$(pr_repo pg-self v0.0.9)"; tag_at "$R" v0.1.0 HEAD annotated
+fx_pins "$R" v0.1.0 "$(pr_commit "$R" v0.1.0)" "$H64a" "$H64b" "$H64c"
+pins_refused "pins: pins naming the tag being released are refused" "$R" 'v0\.1\.0'
+# 6. the rev: the tag object, another commit, not 40-hex, uppercase
+R="$(pr_repo pg-rev v0.0.9)"
+fx_pins "$R" v0.0.9 "$(git -C "$R" rev-parse v0.0.9)" "$H64a" "$H64b" "$H64c"
+pins_refused "pins: a rev that is the annotated tag object, not its commit, is refused" "$R" 'rev'
+fx_pins "$R" v0.0.9 "$(git -C "$R" rev-parse HEAD)" "$H64a" "$H64b" "$H64c"
+pins_refused "pins: a rev that is another commit is refused" "$R" 'rev'
+for badrev in abc123 "${H40a}a" "$(pr_commit "$R" v0.0.9 | tr a-f A-F)" ""; do
+  fx_pins "$R" v0.0.9 "$badrev" "$H64a" "$H64b" "$H64c"
+  pins_refused "pins: a rev of [$badrev] (not 40 lowercase hex, or empty) is refused" "$R" 'rev'
+done
+# 7. the digests: each empty, short, uppercase
+R="$(pr_repo pg-sha v0.0.9)"; PC="$(pr_commit "$R" v0.0.9)"
+for bad in "" "${H64a%?}" "$(printf 'A%.0s' $(seq 1 64))"; do
+  fx_pins "$R" v0.0.9 "$PC" "$bad" "$H64b" "$H64c"; pins_refused "pins: x86_64 linux digest [$bad] is refused" "$R" 'SHA256_X86_64_UNKNOWN_LINUX_GNU'
+  fx_pins "$R" v0.0.9 "$PC" "$H64a" "$bad" "$H64c"; pins_refused "pins: aarch64 linux digest [$bad] is refused" "$R" 'SHA256_AARCH64_UNKNOWN_LINUX_GNU'
+  fx_pins "$R" v0.0.9 "$PC" "$H64a" "$H64b" "$bad"; pins_refused "pins: aarch64 darwin digest [$bad] is refused" "$R" 'SHA256_AARCH64_APPLE_DARWIN'
+done
+# 8. only an earlier rc tag counts as a release
+R="$(pr_repo pg-rc v0.0.9-rc.1)"
+pins_refused "pins: an earlier rc tag with empty pins is refused" "$R"
+pr_pins "$R" v0.0.9-rc.1 "$H64a" "$H64b" "$H64c"
+expect_ok "pins: pins naming that earlier rc tag, consistent, pass" "$R" --tag v0.1.0 -- 0.1.0 false
+# 9. nightly-* tags are not releases
+R="$(fx_repo "$TMP" pg-nightly 0.1.0 final)"; tag_at "$R" nightly-20261110 HEAD annotated; tag_at "$R" nightly-20261111
+expect_ok "pins: only nightly-* tags and empty pins passes (the first release)" "$R" --tag v0.1.0 -- 0.1.0 false
+# 10. any earlier tag will do, not only the latest
+R="$(pr_repo pg-two v0.0.8 v0.0.9)"; pr_pins "$R" v0.0.8 "$H64a" "$H64b" "$H64c"
+expect_ok "pins: pins naming the older of two earlier tags, consistent, pass" "$R" --tag v0.1.0 -- 0.1.0 false
+# 11. the other modes are untouched
+R="$(pr_repo pg-modes v0.0.9)"
+expect_ok "pins: --dispatch-version with an earlier tag and empty pins is unchanged" "$R" --dispatch-version 0.1.0 -- 0.1.0 false
+expect_nightly "pins: --nightly with an earlier tag and empty pins is unchanged" "$R" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+# 12. the pins file is data, never sourced
+R="$(pr_repo pg-data v0.0.9)"; MARK="$TMP/pins-marker"
+fx_pins "$R" "\$(touch $MARK)" "$(pr_commit "$R" v0.0.9)" "$H64a" "$H64b" "$H64c"
+expect_refused "pins: a command substitution in a pins value is refused as malformed" "$R" 'pins' --tag v0.1.0
+if [ ! -e "$MARK" ]; then ok "pins: the pins file is read as data, the substitution never ran"; else bad "pins: the pins file was sourced (the marker exists)"; fi
+
 # The existing modes still print exactly two lines (the nightly lines belong to --nightly alone).
 R="$(fx_repo "$TMP" two 0.1.0 final)"
 expect_ok "a tag run still prints exactly two lines" "$R" --tag v0.1.0 -- 0.1.0 false
