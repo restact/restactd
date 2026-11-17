@@ -26,7 +26,7 @@ License: MIT
  1 file changed, 46 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 717a9dc..9c7b5c2 100644
+index 12caa1b..dc73e94 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8818,6 +8818,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -42,7 +42,7 @@ index 717a9dc..9c7b5c2 100644
  #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
  #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
  #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
-@@ -41944,6 +41950,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -41945,6 +41951,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
          goto exception;
      for(j = i = 0; i < len; i++) {
          JSAtom atom = atoms[i].atom;
@@ -53,7 +53,7 @@ index 717a9dc..9c7b5c2 100644
          if (flags & JS_GPN_ENUM_ONLY) {
              int desc_flags, res;
  
-@@ -53769,6 +53779,17 @@ static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
+@@ -53772,6 +53782,17 @@ static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
  }
  
  /* return the index of the property or -1 if not found */
@@ -71,7 +71,7 @@ index 717a9dc..9c7b5c2 100644
  static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
  {
      int i;
-@@ -53779,6 +53800,17 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
+@@ -53782,6 +53803,17 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
      return -1;
  }
  
@@ -89,7 +89,7 @@ index 717a9dc..9c7b5c2 100644
  static int js_proxy_get_own_property_names(JSContext *ctx,
                                             JSPropertyEnum **ptab,
                                             uint32_t *plen,
-@@ -53790,6 +53822,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53793,6 +53825,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      JSPropertyEnum *tab, *tab2;
      JSAtom atom;
      int res, is_extensible, idx;
@@ -97,7 +97,7 @@ index 717a9dc..9c7b5c2 100644
  
      s = get_proxy_method(ctx, &method, obj, JS_ATOM_ownKeys);
      if (!s)
-@@ -53816,6 +53849,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53819,6 +53852,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      if (js_get_length32(ctx, &target_len, prop_array))
          goto fail;
      for(i = 0; i < target_len; i++) {
@@ -107,7 +107,7 @@ index 717a9dc..9c7b5c2 100644
          val = JS_GetPropertyUint32(ctx, prop_array, i);
          if (JS_IsException(val))
              goto fail;
-@@ -53857,6 +53893,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53860,6 +53896,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
              JS_ThrowTypeError(ctx, "proxy: duplicate property");
              goto fail;
          }
@@ -117,7 +117,7 @@ index 717a9dc..9c7b5c2 100644
      }
  
      is_extensible = JS_IsExtensible(ctx, s->target);
-@@ -53877,14 +53916,15 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53880,14 +53919,15 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
              goto fail;
          }
          {
@@ -135,7 +135,7 @@ index 717a9dc..9c7b5c2 100644
                      if (idx < 0) {
                          JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");
                          goto fail;
-@@ -53894,6 +53934,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53897,6 +53937,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                          tab[idx].is_enumerable = true;
                  }
              }
@@ -144,7 +144,7 @@ index 717a9dc..9c7b5c2 100644
          }
      }
      if (!is_extensible) {
-@@ -53904,6 +53946,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53907,6 +53949,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                  goto fail;
              }
          }

@@ -8829,7 +8829,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
 #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
 #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
-#define JS_POLL_SUBST_TOKENS_UNITS 64 /* 32 tokens of a replacement pattern (about 1,000 fuel each) */
+#define JS_POLL_SUBST_TOKENS      32 /* tokens of a replacement pattern per poll, one unit each (150 to 1,700 fuel each) */
+#define JS_POLL_SUBST_SCAN    131072 /* characters of a replacement pattern scanned for a `>` in one go (about 2M fuel) */
 
 /* A charge is at most one tick, so the int counter cannot overflow and a huge
    operand cannot skip the handler. */
@@ -48349,15 +48350,6 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
     return js_buffer_append_big(ctx, b, p, from, to);
 }
 
-/* The same for a value a replacement pattern names: a flat string is copied as above; a rope or a value to convert
-   goes the way it always did. */
-static int js_buffer_append_value(JSContext *ctx, StringBuffer *b, JSValueConst v)
-{
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING)
-        return js_buffer_append(ctx, b, JS_VALUE_GET_STRING(v), 0, JS_VALUE_GET_STRING(v)->len);
-    return string_buffer_concat_value(b, v);
-}
-
 /* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
    -2 if interrupted. */
 static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int from, int to)
@@ -48375,25 +48367,21 @@ static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int fr
     return -1;
 }
 
-static no_inline int js_find_char_far(JSContext *ctx, JSString *p, int c, int from, int to, int end, int j)
+/* The first `$` of a replacement pattern at or after `from`, once a window had none: what was scanned since *mark_i is
+   charged first, then the rest goes a window at a time. -1 if none, -2 if stopped; *mark_i is where the next charge
+   starts. */
+static no_inline int js_subst_find_far(JSContext *ctx, JSString *p, int from, int mark_i)
 {
-    int n = (j >= 0 ? j : end) - from;
-    if (n >= 256)
-        js_interrupt_debit_small(ctx, n >> JS_POLL_SCAN_SHIFT);
-    if (j >= 0 || end == to)
-        return j;
-    return js_find_char_big(ctx, p, c, end, to); /* nothing in the first chunk: the rest a window at a time */
+    if (js_poll_interrupts_n(ctx, (from - mark_i) >> JS_POLL_SCAN_SHIFT))
+        return -2;
+    return js_find_char_big(ctx, p, '$', from, p->len);
 }
 
-static inline int js_find_char(JSContext *ctx, JSString *p, int c, int from, int to)
-{
-    int end = to - from > JS_POLL_APPEND_CHUNK ? from + JS_POLL_APPEND_CHUNK : to;
-    int j = string_indexof_char_to(p, c, from, end);
-    if (likely(j >= 0 && j - from < 256))
-        return j;
-    return js_find_char_far(ctx, p, c, from, to, end, j);
-}
-
+/* A pattern of up to JS_POLL_SUBST_SCAN characters is scanned for `$` without a poll (about 2M fuel at most); a longer one
+   goes a window at a time. Every JS_POLL_SUBST_TOKENS tokens the pattern scanned and the output written since the last
+   poll are charged and the handler is polled, and the end of the call charges the rest when the pattern is 256
+   characters or more or a token was read since the last poll. A token costs the pristine loop plus one decrement; a copied value is charged once it is
+   copied, and one copy is at most the heap. */
 static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
                                            int argc, JSValueConst *argv)
 {
@@ -48405,7 +48393,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
     int c, c1;
     StringBuffer b_s, *b = &b_s;
     JSString *sp, *rp;
-    int tokens = 0;
+    int n = JS_POLL_SUBST_TOKENS, mark_i = 0, mark_len = 0, to;
 
     matched = argv[0];
     str = argv[1];
@@ -48433,30 +48421,47 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
 
     len = rp->len;
     i = 0;
+    to = len;
+    if (unlikely(len > JS_POLL_SUBST_SCAN))
+        to = JS_POLL_APPEND_CHUNK;
     for(;;) {
-        j = i + 1 < len ? js_find_char(ctx, rp, '$', i, len - 1) : -1;
-        if (j == -2)
-            goto exception;
-        if (j < 0)
+        j = string_indexof_char_to(rp, '$', i, to);
+        if (unlikely(j < 0)) {
+            if (to == len)
+                break;
+            /* none before `to`: the rest of a long pattern, a window at a time */
+            j = js_subst_find_far(ctx, rp, to < i ? i : to, mark_i);
+            if (j < 0) {
+                if (j == -2)
+                    goto exception;
+                mark_i = len;
+                break;
+            }
+            mark_i = j;
+            to = len - j > JS_POLL_APPEND_CHUNK ? j + JS_POLL_APPEND_CHUNK : len;
+        }
+        if (j + 1 >= len)
             break;
-        /* a token's lookup and copy are about 1,000 fuel; the unit is 550 of them or more */
-        if ((++tokens & 31) == 0 && js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS_UNITS))
-            goto exception;
-        if (js_buffer_append(ctx, b, rp, i, j))
-            goto exception;
+        if (unlikely(--n == 0)) {
+            n = JS_POLL_SUBST_TOKENS;
+            if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS + ((j - mark_i) >> JS_POLL_SCAN_SHIFT) +
+                                     ((b->len - mark_len) >> (JS_POLL_SCAN_SHIFT + (b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT)))))
+                goto exception;
+            mark_i = j;
+            mark_len = b->len;
+        }
+        string_buffer_concat(b, rp, i, j);
         j0 = j++;
         c = string_get(rp, j++);
         if (c == '$') {
             string_buffer_putc8(b, '$');
         } else if (c == '&') {
-            if (js_buffer_append_value(ctx, b, matched))
+            if (string_buffer_concat_value(b, matched))
                 goto exception;
         } else if (c == '`') {
-            if (js_buffer_append(ctx, b, sp, 0, position))
-                goto exception;
+            string_buffer_concat(b, sp, 0, position);
         } else if (c == '\'') {
-            if (js_buffer_append(ctx, b, sp, position + matched_len, sp->len))
-                goto exception;
+            string_buffer_concat(b, sp, position + matched_len, sp->len);
         } else if (c >= '0' && c <= '9') {
             k = c - '0';
             if (j < len) {
@@ -48477,45 +48482,35 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
                 if (JS_IsException(s))
                     goto exception;
                 if (!JS_IsUndefined(s)) {
-                    if (JS_VALUE_GET_TAG(s) == JS_TAG_STRING) {
-                        if (js_buffer_append_value(ctx, b, s)) {
-                            JS_FreeValue(ctx, s);
-                            goto exception;
-                        }
-                        JS_FreeValue(ctx, s);
-                    } else if (string_buffer_concat_value_free(b, s)) {
+                    if (string_buffer_concat_value_free(b, s))
                         goto exception;
-                    }
                 }
             } else {
                 goto norep;
             }
         } else if (c == '<' && !JS_IsUndefined(namedCaptures)) {
-            /* each unterminated `<` reads to the end of the pattern */
-            k = j < len ? js_find_char(ctx, rp, '>', j, len) : -1;
-            if (k == -2)
-                goto exception;
+            /* each `$<` with no `>` after it scans to the end of the pattern */
+            if (len - j > JS_POLL_SUBST_SCAN) {
+                k = js_find_char_big(ctx, rp, '>', j, len);
+                if (k == -2)
+                    goto exception;
+            } else {
+                k = string_indexof_char(rp, '>', j);
+                if (unlikely(k < 0 || k - j >= 256) && js_poll_interrupts_n(ctx, ((k < 0 ? len : k) - j) >> JS_POLL_SCAN_SHIFT))
+                    goto exception;
+            }
             if (k < 0)
                 goto norep;
+            n = n > 2 ? n - 2 : 1; /* a name lookup is about 1,700 fuel: three tokens */
             name = js_sub_string(ctx, rp, j, k);
             if (JS_IsException(name))
                 goto exception;
-            /* the name is copied and then hashed to find the group */
-            if (unlikely(k - j >= 256))
-                js_interrupt_debit_small(ctx, (k - j) >> JS_POLL_SCAN_SHIFT);
             capture = JS_GetPropertyValue(ctx, namedCaptures, name);
             if (JS_IsException(capture))
                 goto exception;
             if (!JS_IsUndefined(capture)) {
-                if (JS_VALUE_GET_TAG(capture) == JS_TAG_STRING) {
-                    if (js_buffer_append_value(ctx, b, capture)) {
-                        JS_FreeValue(ctx, capture);
-                        goto exception;
-                    }
-                    JS_FreeValue(ctx, capture);
-                } else if (string_buffer_concat_value_free(b, capture)) {
+                if (string_buffer_concat_value_free(b, capture))
                     goto exception;
-                }
             }
             j = k + 1;
         } else {
@@ -48524,8 +48519,16 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
         }
         i = j;
     }
-    if (js_buffer_append(ctx, b, rp, i, rp->len) || js_poll_debited(ctx))
-        goto exception;
+    if (unlikely(len >= 256 || n != JS_POLL_SUBST_TOKENS)) {
+        /* a short pattern with no token is a few thousand fuel at most; the tail is charged by the append, so the output
+           charged here is what came before it */
+        if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS - n + ((len - mark_i) >> JS_POLL_SCAN_SHIFT) +
+                                 ((b->len - mark_len) >> (JS_POLL_SCAN_SHIFT + (b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT)))) ||
+            js_buffer_append(ctx, b, rp, i, rp->len) || js_poll_debited(ctx))
+            goto exception;
+    } else {
+        string_buffer_concat(b, rp, i, rp->len);
+    }
     return string_buffer_end(b);
 exception:
     string_buffer_free(b);

@@ -758,6 +758,18 @@ hot_cases! {
     // GetSubstitution: each unterminated `$<` scans to the end of the replacement; each match expands the replacement.
     substitution_unterminated_named_group => "var r = '$<'.repeat(200000); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
     substitution_per_match_output => "var s = 'a'.repeat(3000), r = '$1'.repeat(200000); for (;;) { s.replace(/a(b)?/g, r); }";
+    // A pattern with no `$` for millions of characters, and `$<` with a `>` far off or none: scans, charged by what they read.
+    substitution_no_dollar_long => "var r = 'y'.repeat(1 << 21); for (;;) { 'x'.replace(/x/, r); }";
+    substitution_unterminated_named_group_long_scan => "var r = '$<' + 'a'.repeat(1 << 21); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
+    substitution_unterminated_named_group_scan_in_a_loop => "var r = '$<' + 'a'.repeat(100000); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
+    substitution_unterminated_named_group_short_pattern => "var r = '$<'.repeat(60000); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
+    // Tokens far apart, and tokens that cost more than the rest: the pattern read and the name lookups are charged.
+    substitution_text_before_a_token_in_a_loop => "var r = 'y'.repeat(3000) + '$$'; for (;;) { 'x'.replace(/x/, r); }";
+    substitution_sparse_tokens => "var r = ('y'.repeat(300) + '$1').repeat(400); for (;;) { 'x'.replace(/(x)/, r); }";
+    substitution_sparse_tokens_long_pattern => "var r = ('y'.repeat(5000) + '$1').repeat(60); for (;;) { 'x'.replace(/(x)/, r); }";
+    substitution_named_group_dense => "var r = '$<a>'.repeat(50000); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
+    // Fewer than 32 tokens and a long copy: the end of the call is the only poll of the expansion.
+    substitution_long_copy_short_pattern => "var s = 'a'.repeat(1 << 16); for (;;) { s.replace(/a/, \"$'$'\"); }";
     // JSON.stringify's replacer list: the array builder, and the per-object walk of the list.
     json_stringify_sparse_replacer_array => "var r = new Array(300000000); for (;;) { JSON.stringify({}, r); }";
     json_stringify_property_list_walk => "var k = Object.keys(Array(300).fill(0)), o = Array(3000).fill({}); for (;;) { JSON.stringify(o, k); }";
