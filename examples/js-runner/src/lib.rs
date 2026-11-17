@@ -2419,6 +2419,9 @@ mod builtin_abort_tests {
         iterator_drop => "Array.prototype.keys.call({ length: 2 ** 53 - 1 }).drop(2 ** 53 - 2).next()";
         iterator_join => "Array.prototype.values.call({ length: 2 ** 53 - 1 }).join('')";
         iterator_sum_precise => "Math.sumPrecise(Array.prototype.keys.call({ length: 2 ** 53 - 1 }))";
+        // A fast array's length can exceed what it holds, and a typed array is bounded only by the heap.
+        iterator_holey_fast_array => "var a = []; a.length = 2 ** 32 - 1; a.keys().includes(-1)";
+        iterator_typed_array => "new Uint8Array(1 << 22).values().includes(1)";
         set_is_disjoint_from => "new Set([1]).isDisjointFrom({ size: 0, has() {}, keys: () => Array.prototype.values.call({ length: 2 ** 53 - 1 }) })";
         set_union => "new Set([1]).union({ size: 0, has() {}, keys: () => Array.prototype.values.call({ length: 2 ** 53 - 1 }) })";
         // Each match runs under a private 10,000-step budget that starts over, so no match polls and the sum is unbounded.
@@ -2429,14 +2432,16 @@ mod builtin_abort_tests {
         // One opcode compares a capture that long, and steps are all the regexp counted.
         regexp_back_reference => concat!("/^(a*)\\1b/.test(", big!(12), ")");
         regexp_named_back_reference => concat!("/^(?<x>a*)\\k<x>b/.test(", big!(12), ")");
+        // A pattern of thousands of back-references to a capture of 33 to 64 bytes, one opcode after another.
+        regexp_short_back_references => concat!("new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i').test(", big!(20), ")");
         // Each unterminated `$<` is searched for to the end of the replacement, and each match expands the replacement.
         substitution_unterminated_named_group => "var r = '$<'; while (r.length < (1 << 18)) r = r + r; 'x'.replace(/(?<a>x)/, r)";
         substitution_per_match_output => "var s = 'a'; while (s.length < (1 << 12)) s = s + s; var r = '$1'; while (r.length < (1 << 17)) r = r + r; s.replace(/a(b)?/g, r)";
         json_stringify_sparse_replacer_array => "JSON.stringify({}, new Array(300000000))";
         // 300 distinct keys (their deduplication stays under the cap) walked for each of 1,500 objects.
         json_stringify_property_list_walk => "var k = Object.keys(Array(300).fill(0)); JSON.stringify(Array(1500).fill({}), k)";
-        proxy_own_keys_duplicate_check => "var k = Object.keys(Array(10000).fill(0)); Reflect.ownKeys(new Proxy({}, { ownKeys: () => k }))";
-        proxy_own_keys_invariant_check => "var k = Object.keys(Array(5000).fill(0)), t = Object.preventExtensions(Array(5000).fill(0)); Reflect.ownKeys(new Proxy(t, { ownKeys: () => k.concat('length') }))";
+        proxy_own_keys_duplicate_check => "var k = []; for (var i = 0; i < 4000; i++) k.push('' + i); Reflect.ownKeys(new Proxy({}, { ownKeys: () => k }))";
+        proxy_own_keys_invariant_check => "var k = []; for (var i = 0; i < 5000; i++) k.push('' + i); var t = Object.preventExtensions(Array(5000).fill(0)); Reflect.ownKeys(new Proxy(t, { ownKeys: () => k.concat('length') }))";
         // Element loops over a few million elements.
         typedarray_indexof => "new Uint8Array(1 << 23).indexOf(1)";
         typedarray_lastindexof => "new Uint8Array(1 << 23).lastIndexOf(1)";
@@ -2474,8 +2479,8 @@ mod builtin_abort_tests {
     #[test]
     fn the_sweep_victims_finish_under_the_cap() {
         for (name, setup) in [
-            ("distinct keys", "var k = Object.keys(Array(10000).fill(0));"),
-            ("keys and a non-extensible target", "var k = Object.keys(Array(5000).fill(0)), t = Object.preventExtensions(Array(5000).fill(0));"),
+            ("distinct keys", "var k = []; for (var i = 0; i < 4000; i++) k.push('' + i);"),
+            ("keys and a non-extensible target", "var k = []; for (var i = 0; i < 5000; i++) k.push('' + i); var t = Object.preventExtensions(Array(5000).fill(0));"),
             ("property list", "var k = Object.keys(Array(300).fill(0)), a = Array(1500).fill({});"),
             ("sparse array", "var a = new Array(300000000);"),
             ("two typed arrays", "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22);"),
@@ -2488,6 +2493,8 @@ mod builtin_abort_tests {
             ("replacement strings", "var r = '$<'; while (r.length < (1 << 18)) r = r + r; var q = '$1'; while (q.length < (1 << 17)) q = q + q;"),
             ("regexp text", "var s = 'a'; while (s.length < (1 << 15)) s = s + s; var m = 'a'; while (m.length < (1 << 12)) m = m + m;"),
             ("regexp pattern", "var s = 'a/'; while (s.length < (1 << 15)) s = s + s; var re = new RegExp(s);"),
+            ("holey fast array iterator", "var a = []; a.length = 2 ** 32 - 1;"),
+            ("short back-reference pattern", "var re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s;"),
             ("array-like iterator", "var it = Array.prototype.keys.call({ length: 2 ** 53 - 1 }), o = { size: 0, has() {}, keys: () => it };"),
         ] {
             expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));
