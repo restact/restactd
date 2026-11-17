@@ -1,6 +1,6 @@
 //! `FRAME_RUN` and `FRAME_HTTP`, in order: header, hash and load (`artifact.rs`), the mode's refusal,
-//! store limits, instantiate against the forwarding linker, call `invoke`, classify the outcome. The
-//! two modes differ only in whether `request` and `response` are linked.
+//! store limits, instantiate against the forwarding linker, call `invoke`, classify the outcome, then
+//! settle the frame's unused fuel. The two modes differ only in whether `request` and `response` are linked.
 use wasmtime::component::{HasSelf, Linker};
 use wasmtime::{Engine, Store, Trap};
 
@@ -9,7 +9,8 @@ use crate::codes::{self, err, Failure, Handed, CPU_BUDGET, INTERNAL, MEMORY_LIMI
 use crate::config;
 use crate::frame;
 use crate::forward::ForwardHost;
-use crate::inner::rest_act::plugin::{compose, event, host, identity, llm, object, request, response, types};
+use crate::fuel;
+use crate::inner::rest_act::plugin::{event, host, identity, llm, object, request, response, types};
 use crate::inner::PluginObjectComposeEventLlmHttpHandler;
 use crate::limits::Limiter;
 use crate::policy;
@@ -17,7 +18,7 @@ use crate::wasi::{self, InertWasi, MAX_HANDLES};
 
 pub struct RunState {
     limiter: Limiter,
-    host: ForwardHost,
+    pub(crate) host: ForwardHost,
     wasi: InertWasi,
 }
 
@@ -26,12 +27,14 @@ fn to_host(s: &mut RunState) -> &mut ForwardHost {
 }
 
 /// The forwarding linker, one interface at a time so the two HTTP ones are left out of a plain frame.
+/// The verb never reaches the runner's `fuel` import: only its own `compose` is bound, by `link_compose`.
 fn linker(engine: &Engine, http: bool) -> Result<Linker<RunState>, Failure> {
     let internal = |e: wasmtime::Error| err(INTERNAL, codes::cut(format!("{e:#}")));
     let mut linker = Linker::<RunState>::new(engine);
     types::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, to_host).map_err(internal)?;
     host::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, to_host).map_err(internal)?;
-    compose::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, to_host).map_err(internal)?;
+    // `compose` is the runner's own: it lends the store's fuel to the tree.
+    fuel::link_compose(&mut linker).map_err(internal)?;
     object::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, to_host).map_err(internal)?;
     event::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, to_host).map_err(internal)?;
     llm::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, to_host).map_err(internal)?;
@@ -76,28 +79,46 @@ pub fn run(mut frame: Vec<u8>, input_at: usize, http: bool) -> Result<Vec<u8>, F
             return Err(err(INTERNAL, codes::cut(format!("the artifact imports '{name}', which runs only in an HTTP frame (mode 0x03)"))));
         }
     }
-    let (fuel, memory) = (header.fuel, header.memory);
+    let (grant, memory) = (header.fuel, header.memory);
     // Wasmtime holds its own copy of the artifact now, so the script part can go.
     frame.drain(..input_at);
     let input = frame;
 
     let max_memory = usize::try_from(memory).map_err(|_| err(INTERNAL, "memory cap does not fit this platform"))?;
     let mut store = Store::new(&engine, RunState { limiter: Limiter::new(max_memory), host: ForwardHost { handed: Handed::default() }, wasi: InertWasi::new() });
+    // From here a store exists, so every path ends in one settle: the host charges the grant of a frame
+    // that never settles, and what the frame did not use is how it gives the rest back.
+    let outcome = execute(&mut store, &engine, &component, &input, grant, http).map_err(|e| match e {
+        Stop::Setup(e) => internal(e),
+        Stop::Failed(f) => f,
+    });
+    fuel::settle(store.get_fuel().unwrap_or(0));
+    outcome
+}
+
+enum Stop {
+    Setup(wasmtime::Error),
+    Failed(Failure),
+}
+
+// The generated `call_invoke` takes the payload as `&Vec<u8>`.
+#[allow(clippy::ptr_arg)]
+fn execute(store: &mut Store<RunState>, engine: &wasmtime::Engine, component: &wasmtime::component::Component, input: &Vec<u8>, grant: u64, http: bool) -> Result<Vec<u8>, Stop> {
     store.limiter(|s| &mut s.limiter);
     // One live handle is the store's own, so the cap leaves the guest MAX_HANDLES - 1.
     store.set_max_component_handles(MAX_HANDLES - 1);
-    store.set_fuel(fuel).map_err(internal)?;
+    store.set_fuel(grant).map_err(Stop::Setup)?;
 
-    let linker = linker(&engine, http)?;
+    let linker = linker(engine, http).map_err(Stop::Failed)?;
 
-    let verb = match PluginObjectComposeEventLlmHttpHandler::instantiate(&mut store, &component, &linker) {
+    let verb = match PluginObjectComposeEventLlmHttpHandler::instantiate(&mut *store, component, &linker) {
         Ok(v) => v,
-        Err(e) => return Err(classify(&store.data().limiter, &e)),
+        Err(e) => return Err(Stop::Failed(classify(&store.data().limiter, &e))),
     };
-    match verb.call_invoke(&mut store, &input) {
+    match verb.call_invoke(&mut *store, input) {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) => Err(codes::gate(&store.data().host.handed, e.code, e.message)),
-        Err(e) => Err(classify(&store.data().limiter, &e)),
+        Ok(Err(e)) => Err(Stop::Failed(codes::gate(&store.data().host.handed, e.code, e.message))),
+        Err(e) => Err(Stop::Failed(classify(&store.data().limiter, &e))),
     }
 }
 

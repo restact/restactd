@@ -62,7 +62,7 @@ impl Pair {
         Ok(Pair { compiler: comp(artifact::COMPILER_FILE)?, runner: comp(artifact::RUNNER_FILE)?, engine })
     }
 
-    /// The top-level import names of the runtime build's own component, as declared.
+    /// The top-level import names of the runtime build's own component, as declared, versions included.
     pub fn runner_imports(&self) -> Vec<String> {
         self.runner.component_type().imports(&self.engine).map(|(n, _)| n.to_string()).collect()
     }

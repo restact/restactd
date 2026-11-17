@@ -35,6 +35,8 @@ mod stub_host;
 mod wasi;
 #[cfg(not(feature = "compiler"))]
 mod forward;
+#[cfg(not(feature = "compiler"))]
+mod fuel;
 
 /// The inner side: Wasmtime's bindings over the superset world restactd binds, with every import
 /// fallible so a stub or a forwarder can trap.
@@ -52,10 +54,13 @@ wit_bindgen::generate!({
     world: "rest-act:plugin/plugin",
 });
 
+// The runtime build's world imports `fuel` from the runner-private package and the standard
+// interfaces from `wit/`; `generate_all` generates the latter in the same pass.
 #[cfg(not(feature = "compiler"))]
 wit_bindgen::generate!({
-    path: "../../wit",
-    world: "rest-act:plugin/plugin-object-compose-event-llm-http-handler",
+    path: ["../../wit", "wit-runner"],
+    world: "restactd:wasm-runner/runner",
+    generate_all,
 });
 
 // After `generate!`: its `export!` macro is in textual scope only below it.

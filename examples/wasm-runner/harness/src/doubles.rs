@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::bindings::rest_act::plugin::{compose, event, host, identity, llm, object, request, response, types};
+use crate::bindings::runner::restactd::wasm_runner::fuel;
 
 /// An inner error as the verb sees it: `(code, message)`.
 pub type Failure = (String, String);
@@ -23,6 +24,9 @@ impl Trace {
 }
 
 type ComposeFn = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, Failure> + Send>;
+/// `fuel.compose`: the verb, its input and the fuel lent; the reply and the fuel handed back.
+type MeteredFn = Box<dyn FnMut(&str, &[u8], u64) -> (Result<Vec<u8>, Failure>, u64) + Send>;
+type SettleFn = Box<dyn FnMut(u64) + Send>;
 
 /// One object a `query` answers with: its path, its properties and its order value.
 pub type QueryObject = (String, Vec<(String, object::PropertyValue)>, object::PropertyValue);
@@ -31,6 +35,11 @@ pub type QueryObject = (String, Vec<(String, object::PropertyValue)>, object::Pr
 pub struct Doubles {
     pub trace: Trace,
     pub compose: ComposeFn,
+    /// Answers `fuel.compose` when set; otherwise it is `compose` with the whole loan handed back.
+    pub metered: Option<MeteredFn>,
+    /// Told the fuel a frame did not use, when the runtime build settles. Not traced: the trace is
+    /// the verb's calls, and settling is the runner's own.
+    pub settle: Option<SettleFn>,
     pub subject: Option<String>,
     pub roles: Vec<String>,
     pub objects: BTreeMap<String, object::PropertyValue>,
@@ -66,6 +75,8 @@ impl Default for Doubles {
             compose: Box::new(|verb, input| {
                 Ok(format!("composed:{verb}:{}", String::from_utf8_lossy(input)).into_bytes())
             }),
+            metered: None,
+            settle: None,
             subject: Some("probe-subject".into()),
             roles: vec!["reader".into(), "writer".into()],
             objects: BTreeMap::new(),
@@ -95,6 +106,18 @@ impl Doubles {
     /// Answer every `compose.invoke` with `f`.
     pub fn with_compose(mut self, f: impl FnMut(&str, &[u8]) -> Result<Vec<u8>, Failure> + Send + 'static) -> Self {
         self.compose = Box::new(f);
+        self
+    }
+
+    /// Answer every `fuel.compose` with `f`.
+    pub fn with_metered(mut self, f: impl FnMut(&str, &[u8], u64) -> (Result<Vec<u8>, Failure>, u64) + Send + 'static) -> Self {
+        self.metered = Some(Box::new(f));
+        self
+    }
+
+    /// Hand every `fuel.settle` to `f`.
+    pub fn with_settle(mut self, f: impl FnMut(u64) + Send + 'static) -> Self {
+        self.settle = Some(Box::new(f));
         self
     }
 
@@ -152,6 +175,24 @@ impl compose::Host for Doubles {
         self.note(format!("compose.invoke({verb:?}, {:?})", lossy(&input)));
         self.denied()?;
         (self.compose)(&verb, &input).map_err(err)
+    }
+}
+
+/// The runtime build's compose. It leaves the same trace line as `compose.invoke`, so a verb's
+/// calls compare equal whichever build ran it.
+impl fuel::Host for Doubles {
+    fn compose(&mut self, verb: String, input: Vec<u8>, lent: u64) -> fuel::Metered {
+        self.note(format!("compose.invoke({verb:?}, {:?})", lossy(&input)));
+        let (reply, back) = match self.metered.as_mut() {
+            Some(f) => f(&verb, &input, lent),
+            None => (self.denied().map_err(|e| (e.code, e.message)).and_then(|()| (self.compose)(&verb, &input)), lent),
+        };
+        fuel::Metered { reply: reply.map_err(err), back }
+    }
+    fn settle(&mut self, left: u64) {
+        if let Some(f) = self.settle.as_mut() {
+            f(left);
+        }
     }
 }
 

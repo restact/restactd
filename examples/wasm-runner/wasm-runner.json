@@ -66,8 +66,9 @@
   },
   "runner_codes": ["cpu-budget", "memory-limit", "trap", "internal"],
   "wit_package": "rest-act:plugin@0.1.0",
+  "runner_wit_package": "restactd:wasm-runner@0.1.0",
   "worlds": {
     "compiler": "plugin",
-    "runner": "plugin-object-compose-event-llm-http-handler"
+    "runner": "restactd:wasm-runner/runner"
   }
 }
