@@ -460,7 +460,7 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   printf 'PNGDATA12345' > "$TMP/dave.png"
   local sha f; sha="$(sha256sum "$TMP/dave.png" | cut -d' ' -f1)"
   code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/dave.png" "$B/v1/$obj"
-  f="$(find "$DATA/blobs" -name "$sha.*" -type f | head -1)"
+  f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
   if [ -z "$f" ]; then bad "[$label] could not find the blob file for $sha under the data dir"; return; fi
   cp "$f" "$TMP/dave.blob"
   if [ -n "$OP" ]; then
@@ -509,10 +509,10 @@ fault_matrix "in-process"
 fault_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # restact#722: a blob nothing references is deleted, and a blob something references never is. Observed on
-# the filesystem store: `$DATA/blobs/<sha>.wasm` exists or it does not. Three legs: in-process, in-process
+# the filesystem store: `$DATA/store/blobs/<sha>.wasm` exists or it does not. Three legs: in-process, in-process
 # under atomic-invocation, and process isolation (whose workers write through their own store handle).
 sha_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
-blob_file() { printf '%s/blobs/%s.wasm' "$DATA" "$1"; }
+blob_file() { printf '%s/store/blobs/%s.wasm' "$DATA" "$1"; }
 blob_is() {  # blob_is <desc> <present|absent> <sha>
   if [ -f "$(blob_file "$3")" ]; then [ "$2" = present ] && ok "$1" || bad "$1 — the blob file $3 exists"
   else [ "$2" = absent ] && ok "$1" || bad "$1 — the blob file $3 is missing"; fi
@@ -520,7 +520,7 @@ blob_is() {  # blob_is <desc> <present|absent> <sha>
 # G10, never live: every `$blob` a stored object names has its file. <min> guards against a vacuous pass.
 assert_closed() {  # assert_closed <desc> <min refs seen>
   local d="$1" min="$2" s refs missing=""
-  refs="$(cat "$DATA"/state/*.json 2>/dev/null | grep -o '"\$blob" *: *"[0-9a-f]\{64\}"' | grep -o '[0-9a-f]\{64\}' | sort -u)"
+  refs="$(cat "$DATA"/store/state/*.json 2>/dev/null | grep -o '"\$blob" *: *"[0-9a-f]\{64\}"' | grep -o '[0-9a-f]\{64\}' | sort -u)"
   for s in $refs; do [ -f "$(blob_file "$s")" ] || missing="$missing $s"; done
   if [ "$(printf '%s\n' "$refs" | grep -c .)" -lt "$min" ]; then bad "$d: G10 saw fewer than $min stored references"
   elif [ -n "$missing" ]; then bad "$d: G10 a stored reference has no blob file:$missing"

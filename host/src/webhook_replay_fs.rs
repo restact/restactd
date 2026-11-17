@@ -1,7 +1,8 @@
-//! The replay guard's append-only log on a filesystem store (ADR-0161 D21). One file at the store
-//! root of fixed-size records, one per accepted identity; a pending claim is never written, so a
-//! restart forgets it. Only the parent's `SharedState` build loads, compacts or cleans up the log,
-//! never `FsStore::open`, so a worker opening the store leaves it alone.
+//! The replay guard's append-only log on a filesystem store (ADR-0161 D21). One file at the
+//! data-directory root (beside `store/`, which an isolation worker opens) of fixed-size records, one
+//! per accepted identity; a pending claim is never written, so a restart forgets it. Only the parent's
+//! `SharedState` build loads, compacts or cleans up the log, never `FsStore::open`, so a worker
+//! opening the store leaves it alone.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};

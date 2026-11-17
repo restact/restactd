@@ -194,6 +194,18 @@ fn authentication_on_boots_a_non_loopback_bind_without_the_override() {
     }
 }
 
+/// `RESTACT_JWT_MAX_TTL_SECS` configures no authentication, so setting it alone must not satisfy
+/// the unauthenticated-bind check.
+#[test]
+fn the_jwt_lifetime_cap_alone_is_not_authentication() {
+    for b in BACKENDS {
+        let mut env = open("0.0.0.0:0");
+        env.push(("RESTACT_JWT_MAX_TTL_SECS", "3600"));
+        let err = refused(b, &env, "only the JWT lifetime cap set");
+        assert!(err.contains(OVERRIDE), "{b:?}: still refused as unauthenticated\nstderr: {err}");
+    }
+}
+
 #[test]
 fn a_loopback_bind_with_no_authentication_is_unchanged() {
     for b in BACKENDS {

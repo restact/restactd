@@ -53,9 +53,9 @@ delegate() {
   [ -n "$DTOK" ]
 }
 
-ALICE=$(mint '{"sub":"alice","exp":9999999999}')
-BOB=$(mint '{"sub":"bob","exp":9999999999}')
-CAROL=$(mint '{"sub":"carol","exp":9999999999}')
+ALICE=$(mint_sub alice)
+BOB=$(mint_sub bob)
+CAROL=$(mint_sub carol)
 
 run_listing_gate_round() {
   say "M10 — get_provenance is listed exactly when the host advertises object-provenance"

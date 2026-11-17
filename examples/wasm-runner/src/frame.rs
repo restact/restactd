@@ -8,6 +8,9 @@ pub const MAGIC: [u8; 2] = [0x52, 0x41];
 pub const MODE_RUN: u8 = 0x01;
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub const MODE_VALIDATE: u8 = 0x02;
+/// RUN of an HTTP verb: the frame of `MODE_RUN`, with `request` and `response` linked into the verb.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
+pub const MODE_HTTP: u8 = 0x03;
 
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_VERSION: u8 = 1;
@@ -167,6 +170,16 @@ mod tests {
         f[3..7].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_outer(&f).is_err());
         assert!(parse_outer(&f[..6]).is_err());
+    }
+
+    #[test]
+    fn the_http_mode_byte_is_carried_with_the_same_script_and_input_cut() {
+        let mut f = MAGIC.to_vec();
+        f.push(0x03);
+        f.extend_from_slice(&2u32.to_le_bytes());
+        f.extend_from_slice(b"abin");
+        let o = parse_outer(&f).unwrap();
+        assert_eq!((o.mode, o.script, o.input), (0x03, &b"ab"[..], &b"in"[..]));
     }
 
     fn lists(e: &[u8], at: usize) -> (Vec<String>, usize) {

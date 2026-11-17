@@ -177,7 +177,7 @@ enum TokenCmd {
         /// An extra claim, K=V, readable as claim:K=V in a policy; repeatable
         #[arg(long = "claim", value_name = "K=V")]
         claims: Vec<String>,
-        /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d
+        /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d or RESTACT_JWT_MAX_TTL_SECS if shorter (default 7d)
         #[arg(long, value_name = "D", allow_hyphen_values = true)]
         ttl: Option<String>,
         /// Print {"token": ..., "expiresAt": UNIX_SECONDS} instead of the bare token

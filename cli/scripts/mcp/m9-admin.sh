@@ -647,8 +647,8 @@ run_etag_round() {
 run_deploy_auth_round() {
   say "M9 task 2 — a non-owner write-grantee passing exec on an existing verb is refused"
   local WIZ BOB
-  WIZ=$(mint '{"sub":"wiz","exp":9999999999}')
-  BOB=$(mint '{"sub":"bob","exp":9999999999}')
+  WIZ=$(mint_sub wiz)
+  BOB=$(mint_sub bob)
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
   req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ"

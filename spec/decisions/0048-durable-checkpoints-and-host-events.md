@@ -6,6 +6,7 @@ summary: >-
 # ADR-0048 — Durable checkpoints + host lifecycle events (`POST /admin/checkpoint`, `@host/…`, feature `admin-checkpoint`)
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): a live Fs checkpoint holds blob reclaim while it copies.
+Amended 2026-11-17 (#1512): the filesystem store's root is `<data-dir>/store/`, its stamp is `restact-fsstore/2`, and a snapshot mirrors the data directory ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D3).
 
 ## Context
 
@@ -32,9 +33,9 @@ needs a namespace guests can hear but never speak in.
 1. **`Store::checkpoint(dest)` + `Executor::checkpoint(dest)`** — copy the durable state into
    `dest`. For `FsStore` the copy enumerates ONLY the known artifacts (`blobs/`, `state/`,
    `deployments.json`, `objects.json`, `registrations.json`, the grants file, `format.json` — never a root walk, so
-   a snapshots dir under the root is never recursed into) and the result is **layout-compatible**:
-   a snapshot directory is itself a valid store root, restorable by pointing `RESTACT_DATA_DIR` at
-   it (or copying it over a wiped root). `MemStore::checkpoint` writes a single-file JSON dump
+   a snapshots dir is never recursed into) and the result mirrors the data directory: the artifacts
+   sit under `store/` in the snapshot, with `webhook-replay.log` beside them and a `CHECKPOINT.json`
+   stamp. A snapshot is restored with `restactd restore`; it is not itself a data directory. `MemStore::checkpoint` writes a single-file JSON dump
    (`memstore.json`, format `restact-memstore-dump/1`) — a diagnostic artifact; restore is an
    FsStore story and the asymmetry is deliberate (an ephemeral store has nothing durable to
    restore into).
@@ -78,10 +79,12 @@ needs a namespace guests can hear but never speak in.
    subscribe path admits `@host/…` for any **authenticated** principal (anonymous only on a
    no-auth deployment — there is no backing object, so the read-ACL gate cannot apply; requiring
    a principal is the conservative default).
-6. **Self-identifying store (`format.json`).** `FsStore::open` stamps a fresh root with
-   `{"format":"restact-fsstore/1","createdAt":…}`; on reopen it **refuses** a root whose stamp
-   names a different format (or does not parse) and **adopts** a pre-stamp root that already
-   holds data (refusing would brick every existing deployment), stamping it on the way. The stamp
+6. **Self-identifying store (`format.json`).** `FsStore::open` stamps a fresh store root
+   (`<data-dir>/store/`) with `{"format":"restact-fsstore/2","createdAt":…}`; on reopen it
+   **refuses** a root whose stamp names a different format (or does not parse) and **adopts** an
+   unstamped root that already holds data, stamping it on the way. A data directory whose top level
+   holds a `format.json` (the layout that kept the store at the root) is refused, and so is a
+   snapshot of the `restact-fsstore/1` format; nothing migrates either. The stamp
    **survives `wipe_all`** deliberately — a reset empties the world, but the root remains a
    restact store. The snapshot copy carries the stamp, so a restored root self-identifies too.
 7. **Discovery**: the feature token **`admin-checkpoint`** is advertised when the endpoint OR the

@@ -44,6 +44,11 @@ fn run_frames(payloads: Vec<Vec<u8>>) -> Option<Vec<Outcome>> {
 
 /// `run_frames` under a store memory limit of `max_memory` bytes.
 fn run_frames_in(max_memory: usize, payloads: Vec<Vec<u8>>) -> Option<Vec<Outcome>> {
+    run_frames_flagged(max_memory, payloads).map(|v| v.into_iter().map(|(r, _)| r).collect())
+}
+
+/// `run_frames_in`, with each frame's store `oom` flag: set when the store limit refused a grow.
+fn run_frames_flagged(max_memory: usize, payloads: Vec<Vec<u8>>) -> Option<Vec<(Outcome, bool)>> {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {
@@ -65,7 +70,7 @@ fn run_frames_in(max_memory: usize, payloads: Vec<Vec<u8>>) -> Option<Vec<Outcom
         let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
         let left = store.get_fuel().unwrap_or(0);
         assert!(left > fuel / 2, "the script must cost a small part of the fuel, so only the runner can trip: {left} left");
-        out.push(r);
+        out.push((r, store.data().oom));
     }
     Some(out)
 }
@@ -235,4 +240,85 @@ fn a_large_input_fits_the_default_store_limit() {
         return;
     };
     assert_eq!(r[0].as_ref().expect("a 9 MiB input runs under the default limit"), (9 * MIB).to_string().as_bytes());
+}
+
+/// The runner's declared linear-memory maximum, in pages. Declared by `examples/js-runner/build.rs`
+/// (ADR-0171 D9): the one memory bound an embedder with no outside limiter gets.
+const RUNNER_MAX_PAGES: u64 = 2560;
+
+/// Read from the built artifact, since the flag is applied at link time and no source states it.
+#[test]
+fn the_runner_declares_a_linear_memory_maximum_of_2560_pages() {
+    use wasmparser::{Parser, Payload};
+    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(bytes) = std::fs::read(js) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+        return;
+    };
+    let mut maxima = Vec::new();
+    for payload in Parser::new(0).parse_all(&bytes) {
+        if let Payload::MemorySection(reader) = payload.expect("parse js_runner.wasm") {
+            for m in reader {
+                maxima.push(m.expect("memory entry").maximum);
+            }
+        }
+    }
+    assert_eq!(maxima, vec![Some(RUNNER_MAX_PAGES)], "the runner's defined memories and their maxima, in pages");
+}
+
+fn repeat_char(c: char, n: usize) -> Vec<u8> {
+    std::iter::repeat_n(c, n).collect::<String>().into_bytes()
+}
+
+/// Guard: the worst inputs measured to succeed fit under a store limit 25% below the declared maximum
+/// (128 MiB = 2560 pages / 1.25), so the maximum leaves the headroom it was sized for.
+#[test]
+fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
+    let len = "function invoke(i){ return String(i.length); }";
+    let echo = "function invoke(i){ return i; }";
+    // Fills the heap to its cap with 64 KiB typed arrays, frees two, then echoes CJK input: the worst valid-UTF-8 HTTP case.
+    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 1000; n++) k.push(new Uint8Array(65536)); } catch (e) {} k.pop(); k.pop(); return i; }";
+    // 46 MiB of UTF-8 (two bytes a character) and 12 MiB of UTF-8 (three bytes a character).
+    let latin = repeat_char('\u{e9}', 23 * MIB);
+    let bad_utf8 = vec![0xFFu8; 12032 * 1024];
+    let ascii = vec![b'a'; 23 * MIB];
+    let cjk = repeat_char('\u{4e00}', 4 * MIB);
+    let Some(r) = run_frames_flagged(
+        128 * MIB,
+        vec![
+            frame::frame(frame::FRAME_RUN, len.as_bytes(), &latin),
+            frame::frame(frame::FRAME_RUN, len.as_bytes(), &bad_utf8),
+            frame::frame(frame::FRAME_RUN, echo.as_bytes(), &ascii),
+            frame::frame(frame::FRAME_RUN, cjk_fill.as_bytes(), &cjk),
+        ],
+    ) else {
+        return;
+    };
+    // A refused grow at the store limit can surface as QuickJS's own out-of-memory `script-error`, so the
+    // store's flag, not the outcome, says which bound was hit.
+    let check = |what: &str, (r, oom): &(Outcome, bool), want: &[u8]| match r {
+        Ok(v) => assert_eq!(v, want, "{what}"),
+        Err(e) if *oom => panic!("{what}: the store limit refused a grow, so the linear peak passed 128 MiB; re-measure the declared maximum ({e:?})"),
+        Err(e) => panic!("{what}: failed with no grow refused, so the heap baseline moved; lower the input ({e:?})"),
+    };
+    check("latin-1 46 MiB", &r[0], b"24117248");
+    check("invalid utf-8", &r[1], b"12320768");
+    check("ascii 23 MiB", &r[2], &ascii);
+    check("cjk 12 MiB", &r[3], &cjk);
+}
+
+/// An input whose copies outgrow the runner's declared maximum is the verb's memory limit (507), not a
+/// heap `script-error` and not a trap. The store limit is raised so only the runner's maximum can bind.
+/// Peaks near 300 MiB resident (input, frame, runner growth).
+#[test]
+fn growth_past_the_runner_maximum_is_a_memory_limit() {
+    let input = vec![b'a'; 80 * MIB];
+    let Some(r) = run_frames_in(
+        512 * MIB,
+        vec![frame::frame(frame::FRAME_RUN, b"function invoke(i){ return String(i.length); }", &input)],
+    ) else {
+        return;
+    };
+    assert!(matches!(r[0], Err(InvokeError::OutOfMemory)), "an 80 MiB input must end in memory-limit, got {:?}", r[0]);
 }

@@ -661,17 +661,15 @@ fn fs_the_log_is_compacted_when_it_doubles() {
     assert!(live < 100 * one, "200 expired records were compacted away, the file holds {live} bytes (one record is {one})");
 }
 
-/// The guard file travels with a snapshot, after `state/` (the identity is copied after the effect) and
-/// before `blobs/`.
+/// The guard file is parent-only and lives in the data directory, not the store: it is not a store
+/// artifact, and a snapshot carries it beside `store/` (see the live-checkpoint test below for its place
+/// in the copy order).
 #[test]
-fn fs_the_checkpoint_plan_lists_the_log_after_state() {
+fn fs_the_replay_log_is_not_a_store_artifact() {
     let root = std::path::Path::new("/store");
     let plan = crate::store::checkpoint_plan(root);
-    let at = |n: &str| plan.iter().position(|p| p == &root.join(n));
-    let log = at(LOG).unwrap_or_else(|| panic!("{LOG} is in the plan: {plan:?}"));
-    assert!(at("state").unwrap() < log, "the log is copied after state/");
-    assert!(log < at("blobs").unwrap(), "and before blobs/");
-    assert!(crate::store::STORE_ARTIFACTS.contains(&LOG));
+    assert!(!plan.iter().any(|p| p == &root.join(LOG)), "{LOG} is not in the store's plan: {plan:?}");
+    assert!(!crate::store::STORE_ARTIFACTS.contains(&LOG));
 }
 
 /// An operator reset empties the store but never unlinks the open guard file.
@@ -740,11 +738,11 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
 fn fs_a_live_checkpoint_copies_the_log_after_state() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
-    drop(crate::store::FsStore::open(&root).unwrap());
+    drop(crate::store::FsStore::open(crate::store::fs_store_root(&root)).unwrap());
     let g = open_fs(&root, &rig.clock, cfg(100, None));
     let t = token_of(g.webhook_claim(&id(1), &owner(0), Retention::Until(T0 + 600)), "claim");
     let snap = rig.fresh_root().join("snap");
-    crate::store::copy_store_root_with(&root, &snap, |p| {
+    crate::store::copy_snapshot_with(&crate::store::fs_store_root(&root), Some(&root.join(LOG)), &snap, |p| {
         if p.ends_with("state") {
             assert!(g.webhook_accept(&id(1), &t), "the delivery commits while the snapshot is being taken");
         }

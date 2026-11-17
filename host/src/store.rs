@@ -3052,6 +3052,9 @@ pub struct FsStore {
     /// The blobs each (scope, tree) pinned through this handle, so releasing a tree touches those
     /// blobs only. The pins themselves live in the meta files.
     pin_index: Mutex<HashMap<(String, String), BTreeSet<String>>>,
+    /// The parent's webhook replay log, which a live checkpoint carries beside `store/`: it lives in the
+    /// data directory, outside the store root (`None`: no log to carry, as in a worker).
+    replay_log: Option<PathBuf>,
     /// Set when the boot rebuild met a state file it could not read: that row's blob would look
     /// unreferenced, so the boot pass deletes nothing.
     rebuild_incomplete: std::sync::atomic::AtomicBool,
@@ -3304,14 +3307,14 @@ impl FsStore {
         // holds data is ADOPTED (refusing would brick every pre-stamp
         // deployment) and stamped going forward.
         //
-        // R2-M2: when a stamp is ALREADY present, this
+        // When a stamp is ALREADY present, this
         // half of the check is read-only (parse + compare, no write), so it
         // runs FIRST — before the two manifest tripwires below. Run after
         // them, a foreign-format root with a coincidentally-unparseable
         // manifest would surface the manifest refusal's remediation ("restore
         // deployments from a backup, or move the file aside") for a directory
         // that was never restact's to begin with; ADR-0048's own text ("this
-        // host reads restact-fsstore/1") is the one an operator actually
+        // host reads restact-fsstore/2") is the one an operator actually
         // needs there. Adopting a MISSING stamp IS a write, so that half stays
         // below, alongside the other post-tripwire side effects (`create_dir_all`
         // and the stamp write itself) — this half alone must never run before
@@ -3336,7 +3339,7 @@ impl FsStore {
                 ));
             }
         }
-        // M-2: validate BOTH manifests BEFORE any side effect —
+        // Validate BOTH manifests BEFORE any side effect —
         // a refused corrupt manifest must never leave `blobs/`, `state/` or a
         // freshly-written `format.json` behind first. The refusal's own
         // remediation text ("restore <kind> from a backup, or move the file
@@ -3411,6 +3414,7 @@ impl FsStore {
             blob_refs_dir,
             blob_pins_dir,
             pin_index: Mutex::new(HashMap::new()),
+            replay_log: None,
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_cache: Mutex::new(None),
             index_gen: std::sync::atomic::AtomicU64::new(0),
@@ -3427,6 +3431,12 @@ impl FsStore {
             #[cfg(test)]
             checkpoint_pause_dir: Mutex::new(None),
         })
+    }
+
+    /// The replay log a live checkpoint copies beside `store/` (the parent's data-directory file).
+    pub(crate) fn with_replay_log(mut self, log: PathBuf) -> Self {
+        self.replay_log = Some(log);
+        self
     }
 
     /// Make the `objects.json` write fail (or work again): the state file lands, the index write does not.
@@ -3725,6 +3735,7 @@ impl FsStore {
         // The meta is derived state that the boot rebuild recreates, so it is replaced atomically but not
         // fsynced: a torn file after a crash is discarded with the rest.
         let path = self.meta_path(sha256);
+        // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
         let tmp = path.with_extension(format!(
             "{}.{}.tmp",
             std::process::id(),
@@ -4711,7 +4722,7 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                } else if name != FORMAT_FILE && name != WEBHOOK_REPLAY_LOG {
+                } else if name != FORMAT_FILE {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4781,7 +4792,7 @@ impl Store for FsStore {
         let _hold = self.begin_reclaim_hold()?;
         // Test hook (restact#551), on the live path only: park after `state/`, before `blobs/`.
         // The offline `checkpoint` and `restore` copies never reach it.
-        copy_store_root_with(self.root_dir(), dest, |p| {
+        copy_snapshot_with(self.root_dir(), self.replay_log.as_deref(), dest, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
@@ -4825,26 +4836,101 @@ pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
 pub(crate) const FORMAT_FILE: &str = "format.json";
-pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
+pub(crate) const STORE_FORMAT: &str = "restact-fsstore/2";
 
-/// The store artifacts of a filesystem root, and nothing else: what a snapshot carries, what
-/// `wipe_all` empties and what `restactd restore` replaces (ADR-0125 D3). Everything else in a data
-/// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
-/// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
-/// The derived `object-counts.json` is left out on purpose: the boot recount rebuilds it from the rows.
-pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
+/// The data-dir subdirectory holding the filesystem store: the only data-dir path an isolation worker opens.
+/// Anything only the parent uses (the data-dir lock, the webhook replay log) stays beside it (#1512).
+pub(crate) const STORE_SUBDIR: &str = "store";
+
+/// The store root of the data directory `data_dir`.
+pub(crate) fn fs_store_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(STORE_SUBDIR)
+}
+
+/// The top-level entries of the layout that kept the store's files directly in the data directory.
+const TOP_LEVEL_STORE_ENTRIES: [&str; 5] = [FORMAT_FILE, "deployments.json", "objects.json", "state", "blobs"];
+
+/// The refusal for a data directory holding the store's files at its top level (nothing migrates them),
+/// or `None`; a top-level `format.json` already in this format means the data dir was set to `store/`.
+pub(crate) fn old_layout_refusal(data_dir: &Path) -> Option<String> {
+    let shown = one_line_path(data_dir);
+    let stamp_is_current = fs::symlink_metadata(data_dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false)
+        && fs::read(data_dir.join(FORMAT_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v.get("format").and_then(|f| f.as_str()) == Some(STORE_FORMAT));
+    if stamp_is_current {
+        return Some(format!(
+            "{shown} is a store directory ({FORMAT_FILE} naming {STORE_FORMAT} at its top level), not a data directory; set RESTACT_DATA_DIR to its parent, which keeps the store in {STORE_SUBDIR}/"
+        ));
+    }
+    if !TOP_LEVEL_STORE_ENTRIES.iter().any(|n| fs::symlink_metadata(data_dir.join(n)).is_ok()) {
+        return None;
+    }
+    Some(format!(
+        "{shown} has the store's files at its top level ({FORMAT_FILE}, deployments.json, objects.json, state/ or blobs/), a data-directory layout this host does not read; it keeps the store in {STORE_SUBDIR}/ and reads {STORE_FORMAT}, and nothing migrates the old files, so start from a new data directory or restore a current snapshot into one"
+    ))
+}
+
+/// A path that may not exist yet, made absolute and resolved through its deepest existing ancestor
+/// (links and `..` included), without creating anything.
+pub(crate) fn resolve_loose(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                if part == ".." {
+                    out.pop();
+                } else if part != "." {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(p)) => {
+                rest.push(n.to_os_string());
+                cur = p;
+            }
+            _ => return abs,
+        }
+    }
+}
+
+/// Whether the resolved `path` is the store root of `data_dir` or anything inside it: a place an
+/// isolation worker is granted, so a snapshot never goes there. Both are canonical; a `store/` that is
+/// itself a link counts by its target too.
+pub(crate) fn under_store_root(path: &Path, data_dir: &Path) -> bool {
+    let root = fs_store_root(data_dir);
+    path.starts_with(&root) || fs::canonicalize(&root).is_ok_and(|real| path.starts_with(real))
+}
+
+fn one_line_path(p: &Path) -> String {
+    crate::datadir_lock::one_line(&p.display().to_string())
+}
+
+/// The store artifacts of a filesystem store root, and nothing else: what a snapshot carries, what
+/// `wipe_all` empties and what `restactd restore` replaces (ADR-0125 D3). Everything else under the
+/// root (`locks/`) is not a store artifact. `page-token.key` is not one either: a snapshot never
+/// carries it (ADR-0071 A4) and only a restore moves it aside. The derived `object-counts.json` is
+/// left out on purpose: the boot recount rebuilds it from the rows. The webhook replay log is a
+/// snapshot artifact too but lives in the data directory, not here ([`WEBHOOK_REPLAY_LOG`]).
+pub(crate) const STORE_ARTIFACTS: [&str; 7] = [
     "blobs",
     "state",
     "deployments.json",
     "objects.json",
     "registrations.json",
     "grants.json",
-    WEBHOOK_REPLAY_LOG,
     FORMAT_FILE,
 ];
 
-/// The webhook replay guard's append-only log (ADR-0161 D21). A reset never unlinks it: the open guard
-/// appends to it, and forgetting accepted identities would reopen replay.
+/// The webhook replay guard's append-only log (ADR-0161 D21), at the data-directory root: only the
+/// parent opens it, so it stays out of the store a worker is granted. A reset never unlinks it: the
+/// open guard appends to it, and forgetting accepted identities would reopen replay.
 pub(crate) const WEBHOOK_REPLAY_LOG: &str = "webhook-replay.log";
 
 /// Whether an artifact is a directory of content files (`blobs/`, `state/`).
@@ -4854,15 +4940,12 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
 /// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
-/// manifest or object naming a blob it lacks. The webhook replay log follows `state/`: a delivery that
-/// commits during the copy may be missing from the snapshot, and its identity is copied after its effect,
-/// which narrows replay after a restore to a delivery whose commit and identity append straddle the log
-/// copy. Pure: it names paths and touches nothing.
+/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()
-        .filter(|n| !is_dir_artifact(n) && **n != WEBHOOK_REPLAY_LOG)
-        .chain(["state", WEBHOOK_REPLAY_LOG, "blobs"].iter())
+        .filter(|n| !is_dir_artifact(n))
+        .chain(["state", "blobs"].iter())
         .map(|n| root.join(n))
         .collect()
 }
@@ -4962,39 +5045,77 @@ pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
 
 /// Flush a directory's entries (a rename into it) to disk.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    sync_trace::note(format!("sync {}", dir.display()));
     fs::File::open(dir)?.sync_all()
 }
 
-/// Copy `plan`'s artifacts into `dest` in the order given, calling `done` after each. A missing
-/// artifact is skipped. Anything that is not a regular file or directory is refused before the
-/// first byte is copied.
-pub(crate) fn copy_plan(plan: &[PathBuf], dest: &Path, mut done: impl FnMut(&Path)) -> io::Result<()> {
-    for src in plan {
-        ensure_regular_tree(src)?;
+/// A per-thread trace of directory flushes, so a unit test can pin which directories a step flushes
+/// and in what order relative to the renames it notes itself.
+#[cfg(test)]
+pub(crate) mod sync_trace {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     }
-    fs::create_dir_all(dest)?;
-    for src in plan {
-        let name = src
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
-        copy_tree(src, &dest.join(name))?;
-        done(src);
+
+    pub(crate) fn note(entry: String) {
+        TRACE.with(|t| {
+            if let Some(v) = t.borrow_mut().as_mut() {
+                v.push(entry);
+            }
+        });
     }
-    Ok(())
+
+    pub(crate) fn start() {
+        TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn take() -> Vec<String> {
+        TRACE.with(|t| t.borrow_mut().take().unwrap_or_default())
+    }
 }
 
-/// Copy the store artifacts of the root `src_root` into `dest` (created), in
-/// [`checkpoint_plan`]'s order. Only the known artifacts are enumerated, never a walk of the root,
-/// which may hold the snapshots directory itself. The result is itself a valid store root. A
-/// failure removes a `dest` this call created.
-pub(crate) fn copy_store_root(src_root: &Path, dest: &Path) -> io::Result<()> {
-    copy_store_root_with(src_root, dest, |_| {})
+/// Copy a snapshot of the store at `store_root` into `dest` (created), in [`checkpoint_plan`]'s
+/// order. The snapshot mirrors the data directory: the artifacts go to `dest/store/` and the webhook
+/// replay log (when there is one at `replay_log`) to `dest/webhook-replay.log`. Only the known
+/// artifacts are enumerated, never a walk of a directory, which may hold the snapshots directory
+/// itself. A failure removes a `dest` this call created.
+pub(crate) fn copy_snapshot(store_root: &Path, replay_log: Option<&Path>, dest: &Path) -> io::Result<()> {
+    copy_snapshot_with(store_root, replay_log, dest, |_| {})
 }
 
-/// [`copy_store_root`] calling `after` with each artifact path once it is copied.
-pub(crate) fn copy_store_root_with(src_root: &Path, dest: &Path, after: impl FnMut(&Path)) -> io::Result<()> {
+/// [`copy_snapshot`] calling `after` with each store artifact path once it is copied. The log is copied
+/// right after `state/`: a delivery that commits during the copy may be missing from the snapshot, and
+/// its identity is copied after its effect, which narrows replay after a restore to a delivery whose
+/// commit and identity append straddle the log copy.
+pub(crate) fn copy_snapshot_with(
+    store_root: &Path,
+    replay_log: Option<&Path>,
+    dest: &Path,
+    mut after: impl FnMut(&Path),
+) -> io::Result<()> {
     let existed = dest.exists();
-    let r = copy_plan(&checkpoint_plan(src_root), dest, after);
+    let r = (|| {
+        let plan = checkpoint_plan(store_root);
+        for src in plan.iter().map(PathBuf::as_path).chain(replay_log) {
+            ensure_regular_tree(src)?;
+        }
+        let store_dest = dest.join(STORE_SUBDIR);
+        fs::create_dir_all(&store_dest)?;
+        for src in &plan {
+            let name = src
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
+            copy_tree(src, &store_dest.join(name))?;
+            after(src);
+            if let (Some(log), true) = (replay_log, name == "state") {
+                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG))?;
+            }
+        }
+        Ok(())
+    })();
     if r.is_err() && !existed {
         let _ = fs::remove_dir_all(dest);
     }
@@ -5034,6 +5155,26 @@ fn sha256_of_file(path: &Path) -> io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Check a snapshot directory without writing anything: its `store/` is a store root that
+/// [`verify_store_root`] accepts. A directory holding the store's files at its top level, not under
+/// `store/`, is named as such, and nothing converts it.
+pub(crate) fn verify_snapshot(dir: &Path) -> Result<(), String> {
+    let store = dir.join(STORE_SUBDIR);
+    if !fs::symlink_metadata(&store).map(|m| m.is_dir()).unwrap_or(false) {
+        let shown = dir.display();
+        return Err(if fs::symlink_metadata(&store).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            format!("{shown}/{STORE_SUBDIR} is a symbolic link; a snapshot keeps its store in a real {STORE_SUBDIR}/ directory")
+        } else if dir.join("memstore.json").is_file() {
+            format!("{shown} is an in-memory diagnostic dump (memstore.json), not a filesystem store")
+        } else if dir.join(FORMAT_FILE).is_file() {
+            format!("{shown} keeps {FORMAT_FILE} at its top level, not under {STORE_SUBDIR}/; this host reads {STORE_FORMAT} snapshots with the store in {STORE_SUBDIR}/ and nothing converts one")
+        } else {
+            format!("{shown} has no {STORE_SUBDIR}/ directory, so it is not a snapshot")
+        });
+    }
+    verify_store_root(&store)
 }
 
 /// Check a store root without writing anything (ADR-0125 D3): `format.json` names a layout this
@@ -5175,6 +5316,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id(),
         TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
+    // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
     let tmp = match path.parent() {
         Some(dir) => dir.join(tmp_name),
         None => PathBuf::from(tmp_name),
@@ -7070,7 +7212,7 @@ mod tests {
             &fs::read_to_string(dir.path().join("format.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(v["format"], "restact-fsstore/1");
+        assert_eq!(v["format"], "restact-fsstore/2");
         assert!(v["createdAt"].as_u64().is_some(), "stamp records creation time");
         let _again = FsStore::open(dir.path()).unwrap(); // reload accepts its own stamp
     }
@@ -7091,7 +7233,7 @@ mod tests {
     /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
     /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
     /// refusal and wording ("declares format … this host reads
-    /// restact-fsstore/1") — not the manifest tripwire's, whose remediation
+    /// restact-fsstore/2") — not the manifest tripwire's, whose remediation
     /// ("restore deployments from a backup, or move the file aside") makes no
     /// sense for a store this host never owned. Side-effect-free either way:
     /// the dir listing must be unchanged (M-2's own guarantee still holds).
@@ -7111,7 +7253,7 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(
-            msg.contains("declares format") && msg.contains("restact-fsstore/1"),
+            msg.contains("declares format") && msg.contains("restact-fsstore/2"),
             "expected ADR-0048's foreign-format wording, got: {msg}"
         );
         assert!(
@@ -7129,7 +7271,7 @@ mod tests {
     #[test]
     fn fsstore_checkpoint_copies_durable_state() {
         // ADR-0048: a checkpoint of an FsStore is layout-compatible — the
-        // snapshot directory IS a valid store root an FsStore can open.
+        // snapshot's `store/` IS a valid store root an FsStore can open.
         let dir = tempfile::tempdir().unwrap();
         let s = FsStore::open(dir.path()).unwrap();
         let mut attrs = BTreeMap::new();
@@ -7140,7 +7282,7 @@ mod tests {
         s.put_registration(&sample_registration("sub-1")).unwrap();
         let dest = dir.path().join("snapshots").join("checkpoint-test-1");
         s.checkpoint(&dest).unwrap();
-        let restored = FsStore::open(&dest).unwrap();
+        let restored = FsStore::open(dest.join(STORE_SUBDIR)).unwrap();
         assert_eq!(
             restored.get_attrs("moo/thing/1").unwrap().str_of("name"),
             Some("a coin")
@@ -7160,7 +7302,7 @@ mod tests {
         s.checkpoint(&first).unwrap();
         let second = dir.path().join("snapshots").join("checkpoint-2");
         s.checkpoint(&second).unwrap();
-        assert!(!second.join("snapshots").exists(), "no nested snapshots dir");
+        assert!(!second.join(STORE_SUBDIR).join("snapshots").exists(), "no nested snapshots dir");
     }
 
     #[test]
@@ -7694,7 +7836,7 @@ mod tests {
         store.checkpoint(&dest).unwrap();
         assert!(dest.exists(), "precondition: the checkpoint was written");
         assert!(
-            !dest.join(KEY_FILE).exists(),
+            !dest.join(KEY_FILE).exists() && !dest.join(STORE_SUBDIR).join(KEY_FILE).exists(),
             "a checkpoint must not carry the page-token key (a restore regenerates it)"
         );
 

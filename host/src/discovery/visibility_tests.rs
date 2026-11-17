@@ -133,7 +133,7 @@ type Keep = Option<tempfile::TempDir>;
 fn make_exec(process: bool, native: bool) -> (Arc<dyn Executor>, Keep) {
     let (inner, dir): (WasmtimeExecutor, Keep) = if process {
         let dir = tempfile::tempdir().expect("tempdir");
-        let fs = Arc::new(FsStore::open(dir.path()).expect("fs store"));
+        let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("fs store"));
         fs.page_token_key(&[7u8; 32]).expect("page-token key");
         let store: Arc<dyn Store> = fs;
         (WasmtimeExecutor::new(store).expect("executor"), Some(dir))
