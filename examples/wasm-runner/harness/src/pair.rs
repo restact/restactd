@@ -62,6 +62,16 @@ impl Pair {
         Ok(Pair { compiler: comp(artifact::COMPILER_FILE)?, runner: comp(artifact::RUNNER_FILE)?, engine })
     }
 
+    /// The top-level import names of the runtime build's own component, as declared.
+    pub fn runner_imports(&self) -> Vec<String> {
+        self.runner.component_type().imports(&self.engine).map(|(n, _)| n.to_string()).collect()
+    }
+
+    /// The top-level import names of the compiler build's own component, as declared.
+    pub fn compiler_imports(&self) -> Vec<String> {
+        self.compiler.component_type().imports(&self.engine).map(|(n, _)| n.to_string()).collect()
+    }
+
     /// Send a frame to the compiler build.
     pub fn compiler_call(&self, frame: &[u8], env: &Env, doubles: Doubles) -> Reply {
         engine::invoke(&self.engine, &self.compiler, frame, env, doubles, OUTER_MEMORY, None, false)
@@ -109,6 +119,17 @@ impl Pair {
     /// RUN `artifact` with a header built from `header`, in a fresh runner instance.
     pub fn run(&self, header: &RunHeader, artifact: &[u8], input: &[u8], doubles: Doubles) -> Reply {
         self.runner_call(&frame::run_frame(header, artifact, input), &Env::default(), doubles)
+    }
+
+    /// RUN `artifact` in an HTTP frame (mode `0x03`): the same header, artifact and limits.
+    pub fn run_http(&self, header: &RunHeader, artifact: &[u8], input: &[u8], doubles: Doubles) -> Reply {
+        self.runner_call(&frame::run_frame_mode(frame::MODE_HTTP, header, artifact, input), &Env::default(), doubles)
+    }
+
+    /// RUN an envelope's own artifact in an HTTP frame under its own hash.
+    pub fn run_envelope_http(&self, env: &Envelope, fuel: u64, memory: u64, input: &[u8], doubles: Doubles) -> Reply {
+        let header = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, fuel, memory) };
+        self.run_http(&header, &env.artifact, input, doubles)
     }
 
     /// RUN `artifact` under the outer WASI `env`.

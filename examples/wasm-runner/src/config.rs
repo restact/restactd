@@ -195,9 +195,18 @@ mod tests {
         assert_eq!(f["magic"], serde_json::json!(frame::MAGIC));
         assert_eq!(f["mode_run"], frame::MODE_RUN);
         assert_eq!(f["mode_validate"], frame::MODE_VALIDATE);
+        assert_eq!(f["mode_http"], frame::MODE_HTTP);
         assert_eq!(f["header_version"], frame::HEADER_VERSION);
         assert_eq!(f["envelope_version"], frame::ENVELOPE_VERSION);
         assert_eq!(f["header_len"], frame::HEADER_LEN);
+    }
+
+    #[test]
+    fn the_http_mode_and_the_two_worlds_are_recorded_in_wasm_runner_json() {
+        let j = json();
+        assert_eq!(j["frame"]["mode_http"], frame::MODE_HTTP, "0x03 is the script runners' FRAME_HTTP");
+        assert_eq!(j["worlds"]["runner"], "plugin-object-compose-event-llm-http-handler");
+        assert_eq!(j["worlds"]["compiler"], "plugin");
     }
 
     #[test]

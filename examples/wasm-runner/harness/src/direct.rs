@@ -14,11 +14,12 @@ use crate::doubles::Doubles;
 use crate::engine::{self, Env, Inv, Reply};
 use crate::frame::{self, MAX_COMPONENT_BYTES};
 
-/// restactd's import policy (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`). The vector under
+/// restactd's import policy (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`), with the HTTP interfaces
+/// granted as for a deployment that advertises `verb-http-handler` and declares `http`. The vector under
 /// `examples/wasm-runner/tests/` is what keeps the runner and restactd themselves in step; this
 /// copy only lets direct mode refuse what restactd refuses.
 const ALLOWED_PREFIXES: &[&str] = &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
-const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
 
 /// Mirrors `unlinked_import` in `host/src/wasm_exec/deploy.rs`: the backticked instance after
 /// "component imports instance", plus the member after "instance export" when the linker names one.

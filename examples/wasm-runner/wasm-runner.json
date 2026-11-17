@@ -30,6 +30,7 @@
     "magic": [82, 65],
     "mode_run": 1,
     "mode_validate": 2,
+    "mode_http": 3,
     "header_version": 1,
     "envelope_version": 2,
     "header_len": 52
@@ -67,6 +68,6 @@
   "wit_package": "rest-act:plugin@0.1.0",
   "worlds": {
     "compiler": "plugin",
-    "runner": "plugin-object-compose-event-llm"
+    "runner": "plugin-object-compose-event-llm-http-handler"
   }
 }

@@ -1,9 +1,9 @@
-//! Deterministic doubles for the six host interfaces. Each call is appended to a trace as one line
+//! Deterministic doubles for the eight host interfaces. Each call is appended to a trace as one line
 //! (`interface.function(args)`), so a direct run and a run through the pair can be compared call
 //! for call. The answers are canned and depend only on the arguments and on earlier calls.
 use std::collections::BTreeMap;
 
-use crate::bindings::rest_act::plugin::{compose, event, host, identity, llm, object, types};
+use crate::bindings::rest_act::plugin::{compose, event, host, identity, llm, object, request, response, types};
 
 /// An inner error as the verb sees it: `(code, message)`.
 pub type Failure = (String, String);
@@ -47,8 +47,16 @@ pub struct Doubles {
     pub query_objects: Vec<QueryObject>,
     pub completion_text: String,
     pub usd_micros: Option<u64>,
-    /// When set, every call that can fail answers this error (after it is traced).
+    /// When set, every fallible call except the `request`/`response` ones (see `deny_function`) answers this error
+    /// (after it is traced).
     pub deny: Option<Failure>,
+    /// What `request.method` answers.
+    pub method: String,
+    /// The request headers `request.header` answers from, by lowercase name.
+    pub request_headers: BTreeMap<String, String>,
+    /// Per `response` function (`set-status`, `set-header`, `set-content-type`) or `request.header`
+    /// (`header`): the error that one function answers, after it is traced.
+    pub deny_function: BTreeMap<String, Failure>,
 }
 
 impl Default for Doubles {
@@ -76,6 +84,9 @@ impl Default for Doubles {
             completion_text: "double completion".into(),
             usd_micros: Some(7),
             deny: None,
+            method: "POST".into(),
+            request_headers: BTreeMap::new(),
+            deny_function: BTreeMap::new(),
         }
     }
 }
@@ -92,6 +103,16 @@ impl Doubles {
     pub fn denying(mut self, code: &str, message: &str) -> Self {
         self.deny = Some((code.into(), message.into()));
         self
+    }
+
+    /// Make one `request`/`response` function answer `(code, message)`.
+    pub fn denying_function(mut self, function: &str, code: &str, message: &str) -> Self {
+        self.deny_function.insert(function.into(), (code.into(), message.into()));
+        self
+    }
+
+    fn denied_function(&self, function: &str) -> Result<(), types::InvocationError> {
+        self.deny_function.get(function).cloned().map_or(Ok(()), |f| Err(err(f)))
     }
 
     fn denied(&self) -> Result<(), types::InvocationError> {
@@ -308,5 +329,32 @@ impl object::Host for Doubles {
             .collect();
         let cursor = objects.last().map(|o| object::QueryCursor { order_value: pv_text(&o.order_value), path: o.path.clone() });
         object::QueryPage { objects, cursor }
+    }
+}
+
+impl request::Host for Doubles {
+    fn method(&mut self) -> String {
+        self.note("request.method()".into());
+        self.method.clone()
+    }
+    fn header(&mut self, name: String) -> Result<Option<String>, types::InvocationError> {
+        self.note(format!("request.header({name})"));
+        self.denied_function("header")?;
+        Ok(self.request_headers.get(&name.to_ascii_lowercase()).cloned())
+    }
+}
+
+impl response::Host for Doubles {
+    fn set_status(&mut self, status: u16) -> Result<(), types::InvocationError> {
+        self.note(format!("response.set-status({status})"));
+        self.denied_function("set-status")
+    }
+    fn set_header(&mut self, name: String, value: String) -> Result<(), types::InvocationError> {
+        self.note(format!("response.set-header({name}, {value})"));
+        self.denied_function("set-header")
+    }
+    fn set_content_type(&mut self, value: String) -> Result<(), types::InvocationError> {
+        self.note(format!("response.set-content-type({value})"));
+        self.denied_function("set-content-type")
     }
 }

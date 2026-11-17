@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 pub const MAGIC: [u8; 2] = [0x52, 0x41];
 pub const MODE_RUN: u8 = 0x01;
 pub const MODE_VALIDATE: u8 = 0x02;
+/// RUN of a verb whose record carries `http`: `request` and `response` are linked into it.
+pub const MODE_HTTP: u8 = 0x03;
 
 /// restactd's `DEFAULT_MAX_VERB_FUEL`.
 pub const MAX_INNER_FUEL: u64 = 100_000_000_000;
@@ -62,9 +64,14 @@ impl RunHeader {
 
 /// A RUN frame: the header, then the artifact, then the verb's input after the script segment.
 pub fn run_frame(header: &RunHeader, artifact: &[u8], input: &[u8]) -> Vec<u8> {
+    run_frame_mode(MODE_RUN, header, artifact, input)
+}
+
+/// A RUN frame in `mode` (`MODE_RUN` or `MODE_HTTP`).
+pub fn run_frame_mode(mode: u8, header: &RunHeader, artifact: &[u8], input: &[u8]) -> Vec<u8> {
     let mut script = header.encode();
     script.extend_from_slice(artifact);
-    outer(MODE_RUN, &script, input)
+    outer(mode, &script, input)
 }
 
 /// A VALIDATE frame; `input` is empty on the wire contract.
