@@ -130,6 +130,7 @@ mod tests {
                 "RESTACT_MCP_HOSTS" => Some("alpha=http://a:8080,beta=http://b:8080".to_string()),
                 "RESTACT_MCP_BEARER_ALPHA" => Some("alpha-token".to_string()),
                 "RESTACT_MCP_BEARER" => Some("global-token".to_string()),
+                "RESTACT_MCP_SHARED_BEARER" => Some("1".to_string()),
                 _ => None,
             }
         };

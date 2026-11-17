@@ -425,7 +425,7 @@ fn a_stdio_bridge_with_a_global_token_and_a_tokenless_host_refuses_to_start() {
 fn token_line<'a>(lines: &'a [String], host: &str) -> Option<&'a String> {
     lines.iter().find(|l| {
         let low = l.to_ascii_lowercase();
-        !low.contains("bridging") && low.contains("token") && low.contains(&format!("{host}"))
+        !low.contains("bridging") && low.contains("token") && low.contains(host)
     })
 }
 

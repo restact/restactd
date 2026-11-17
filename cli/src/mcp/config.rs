@@ -145,6 +145,9 @@ pub const ALLOW_NONLOOPBACK_VAR: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 /// local user and process (a strict switch, `parse_switch`).
 pub const ALLOW_SHARED_LISTENER_VAR: &str = "RESTACT_MCP_ALLOW_SHARED_LISTENER";
 
+/// Lets one `RESTACT_MCP_BEARER` reach every host of a multi-host stdio bridge (a strict switch).
+pub const SHARED_BEARER_VAR: &str = "RESTACT_MCP_SHARED_BEARER";
+
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
 
 /// `RESTACT_MCP_HOSTS` host names must match this alphabet/length (hand-rolled rather
@@ -357,6 +360,28 @@ impl Config {
             }
             if !allow_shared_listener {
                 shared_listener.clear();
+            }
+        }
+
+        // On stdio a global token would silently reach every host that has no token of its own.
+        let shared_bearer = match get(SHARED_BEARER_VAR) {
+            None => false,
+            Some(raw) => parse_switch(SHARED_BEARER_VAR, &raw).map_err(anyhow::Error::msg)?,
+        };
+        if listen.is_none() && multi_host && hosts.len() > 1 && !shared_bearer && bearer.is_some() {
+            let lacking: Vec<String> = hosts
+                .iter()
+                .map(|h| (h, format!("RESTACT_MCP_BEARER_{}", h.name.to_ascii_uppercase())))
+                .filter(|(_, key)| get(key).is_none())
+                .map(|(h, key)| format!("'{}' ({key})", h.name))
+                .collect();
+            if !lacking.is_empty() {
+                anyhow::bail!(
+                    "RESTACT_MCP_BEARER would be sent to every host in RESTACT_MCP_HOSTS that has \
+                     no token of its own, and these have none: {}. Set a per-host token for each, \
+                     or set {SHARED_BEARER_VAR}=1 to share the one token across all hosts",
+                    lacking.join(", ")
+                );
             }
         }
 

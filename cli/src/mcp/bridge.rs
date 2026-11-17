@@ -433,6 +433,13 @@ impl BridgeServer {
         self.multi_host
     }
 
+    /// The bearer for a call that fans out to every host. With several hosts the client's
+    /// header may be meant for only one, so each host answers with its own configured token
+    /// (or none); a single host is the addressed host and keeps the client's token.
+    fn fanout_bearer<'a>(&self, client: Option<&'a str>) -> Option<&'a str> {
+        if self.hosts.len() > 1 { None } else { client }
+    }
+
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
     /// authoritative and there is no staleness tolerance here by design (see
     /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
@@ -862,7 +869,7 @@ impl BridgeServer {
     ) -> Result<ReadResourceResult, McpError> {
         if uri.starts_with("restact-mcp:") {
             if uri == guide::GUIDE_URI {
-                return Ok(self.read_guide_impl(bearer).await);
+                return Ok(self.read_guide_impl(self.fanout_bearer(bearer)).await);
             }
             if let Some(result) = self.read_spec_impl(uri).await {
                 return result;
@@ -1565,7 +1572,9 @@ impl ServerHandler for BridgeServer {
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        let catalog = self.refresh_catalog(bearer.as_deref()).await?;
+        let catalog = self
+            .refresh_catalog(self.fanout_bearer(bearer.as_deref()))
+            .await?;
         Ok(ListToolsResult::with_all_items(catalog.tools)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
@@ -1664,7 +1673,7 @@ impl ServerHandler for BridgeServer {
     ) -> Result<ListResourcesResult, McpError> {
         let cursor = request.and_then(|r| r.cursor);
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        self.list_resources_impl(cursor, bearer.as_deref())
+        self.list_resources_impl(cursor, self.fanout_bearer(bearer.as_deref()))
             .await
             .map(|result| {
                 result
@@ -1685,7 +1694,9 @@ impl ServerHandler for BridgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        let templates = self.list_resource_templates_impl(bearer.as_deref()).await;
+        let templates = self
+            .list_resource_templates_impl(self.fanout_bearer(bearer.as_deref()))
+            .await;
         Ok(ListResourceTemplatesResult::with_all_items(templates)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
