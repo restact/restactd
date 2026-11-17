@@ -1524,6 +1524,44 @@ else
 fi
 
 
+# ---- A call edge's kind is recorded when its caller is written (ADR-0043) ----
+say "Calls: a stale function edge is refused until the caller is written again; the list splits before it decodes"
+if [ -f "$RUNNER" ]; then
+  EKJS='Content-Type: text/javascript'
+  EKM="$B/v1/modules"
+  EK_TFN='function invoke(i){ return "t-fn-ran"; }'
+  EK_TACT='function invoke(i){ obj.set("ran", "marker-yes"); return "t-act-ran"; }'
+  EK_CALLER='function invoke(i){ return compose("ekt:run", "{}"); }'
+  EKQ='lang=text/javascript&exec=public'
+  check_code "calls: deploy ekt:run as a function -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_TFN" "$EKM?verb=ekt:run&kind=function&$EKQ&$WALL"
+  check_code "calls: deploy eka:run as an action calling it -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=eka:run&kind=action&calls=ekt:run&$EKQ&$WALL"
+  check_body "calls: control, the call runs while the target is a function" "t-fn-ran" -X POST -d '{}' "$B/v1/eka:run"
+  check_code "calls: redeploy ekt:run as an action -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_TACT" "$EKM?verb=ekt:run&kind=action&$EKQ&$WALL"
+  check_code "calls: the stale function edge is refused -> 403" 403 -X POST -d '{}' "$B/v1/eka:run"
+  check_body "calls: ... as forbidden-side-effect" "forbidden-side-effect" -X POST -d '{}' "$B/v1/eka:run"
+  check_nbody "calls: ... and the target did not run" "t-act-ran" -X POST -d '{}' "$B/v1/eka:run"
+  check_nbody "calls: ... nor wrote its object" "marker-yes" "$B/v1/ekt"
+  check_json "calls: discovery keeps the recorded kind across the flip" \
+    "any(e['route'] == 'eka:run' and e['verb']['callGraph'] == [{'verb': 'ekt:run', 'kind': 'function'}] for e in d['verbs'])" \
+    "$B/.well-known/restact"
+  check_code_any "calls: a policy write on the caller is accepted" "200|204" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/eka:run/policy"
+  check_code "calls: ... still refused after the policy write" 403 -X POST -d '{}' "$B/v1/eka:run"
+  check_code "calls: deploy eka:run again -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=eka:run&kind=action&calls=ekt:run&$EKQ&$WALL"
+  check_body "calls: the redeployed caller reaches the action" "t-act-ran" -X POST -d '{}' "$B/v1/eka:run"
+  check_json "calls: discovery now records the edge as an action" \
+    "any(e['route'] == 'eka:run' and e['verb']['callGraph'] == [{'verb': 'ekt:run', 'kind': 'action'}] for e in d['verbs'])" \
+    "$B/.well-known/restact"
+  # The list is split on a literal comma before an entry is decoded: %2C stays inside its entry.
+  check_code "calls: calls=ek%2Cx:go,ekt:run -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=ekc:run&kind=action&calls=ek%2Cx:go,ekt:run&$EKQ&$WALL"
+  check_json "calls: ... declares two edges, one holding a comma" \
+    "any(e['route'] == 'ekc:run' and sorted(c['verb'] for c in e['verb']['callGraph']) == ['ek,x:go', 'ekt:run'] for e in d['verbs'])" \
+    "$B/.well-known/restact"
+  check_code "calls: an entry that is not UTF-8 -> 400" 400 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=ekb:run&kind=action&calls=ekt:run,%FF&$EKQ&$WALL"
+else
+  skip_or_fail "calls edge kinds — JS runner unavailable (run scripts/build-js-runner.sh)"
+fi
+
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

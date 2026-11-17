@@ -53,14 +53,22 @@ The result of a call is a list of bytes, or an error with a code and a message. 
 The script is the uploaded component. The input must be empty. The answer is one buffer, the envelope:
 
 ```text
-0x01                         envelope version
+0x02                         envelope version
 sha256 of the artifact       32 bytes
 import count                 u32 LE
 per import                   u16 LE length, then the UTF-8 name
+function count               u32 LE
+per function                 u16 LE length, then the UTF-8 entry <import name>#<function>
 artifact                     the rest of the buffer
 ```
 
 Each import name is the full name of a top-level import exactly as the component declares it, version included (for example `wasi:random/random@0.2.12`), in declaration order, with no normalisation and no de-duplication. A host with no component parser takes its grants from this list.
+
+The function list has one entry for each function that an imported instance's type declares, in import order and then declaration order. The import name in an entry is the same string as in the import list, as declared. It lets a host with no component parser apply the per-function feature tokens. For example, `get-bytes` and `get-bytes-at` on the object interface need `object-binary`, and `set-bytes` and `set-bytes-at` need `object-binary-write`. The object interface has other separately tokened methods: `path` needs `object-self-path`, `set-at-if` needs `object-cas`, `remove` and `remove-at` need `object-remove`, and `query` needs `verb-object-query`. A bare type import and a type inside an instance carry no function and are left out.
+
+A host finds the interface by matching `<namespace>:<package>/<interface>` with the `@version` stripped, across every entry, and then the function name. It must not match the literal `rest-act:plugin/object@0.1.0`: Wasmtime links any `rest-act:plugin/object@0.1.x` to the host's `0.1.0`, so a component can import the interface under another patch version or build metadata (`@0.1.1`, `@0.1.0+x`), and can import it twice, one name declaring `get` and another declaring `get-bytes`. Both appear in the list as declared.
+
+A component can declare a function it never calls, and it is listed all the same. `wit-component` declares only the functions the core module calls, but a hand-built component may declare more, which only makes a host refuse more.
 
 ### RUN (mode 0x01, runtime build)
 
@@ -79,7 +87,7 @@ The runner refuses a short header, an unknown version, a reserved byte that is n
 
 ### The two frames share nothing
 
-The envelope holds the hash, the import list and the artifact together. The run header holds everything a RUN needs. VALIDATE and RUN share no isolate, instance, process or cache, so a host may compile in one place and run in another, or store an envelope and run it days later. Nothing in either frame assumes otherwise.
+The envelope holds the hash, the import list, the function list and the artifact together. The run header holds everything a RUN needs. VALIDATE and RUN share no isolate, instance, process or cache, so a host may compile in one place and run in another, or store an envelope and run it days later. Nothing in either frame assumes otherwise.
 
 ### The runtime build's imports
 
@@ -102,11 +110,11 @@ The verb inside the runner sees an inert WASI. It has no environment, no argumen
 4. It compiles the component. A component Wasmtime cannot parse or validate answers `invalid-component`. An out-of-memory error Wasmtime returns from the compile answers `invalid-component` with restactd's memory text, the same text a trapped VALIDATE gets (see [VALIDATE that traps](#validate-that-traps)).
 5. It applies the limits restactd's pooling allocator would apply at compile time, which the runner has no pool to enforce. A component over them answers `invalid-component`.
 6. It links the component against the runtime build's world. A member or version the world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`. An out-of-memory error from linking answers the memory text.
-7. It serializes the artifact, hashes it and returns the envelope. An out-of-memory error from serializing answers the memory text.
+7. It reads the functions each imported instance's type declares from Wasmtime's component type, and refuses `internal` if that type and the import list name the imports differently. It serializes the artifact, hashes it and returns the envelope. An out-of-memory error from serializing answers the memory text.
 
 The runner serves only the `invoke` verb worlds: a component that imports `rest-act:plugin/request` or `rest-act:plugin/response` (an HTTP-shaped verb) is refused `disallowed-import`.
 
-The refusals and their wording are restactd's. A host makes the checks that depend on its own state from the returned import list: an `llm` import with no connector, `llm` purity, and the grants.
+The refusals and their wording are restactd's. A host makes the checks that depend on its own state from the returned import list and function list: an `llm` import with no connector, `llm` purity, the grants, and the per-function feature tokens.
 
 A test vector of import names, `examples/wasm-runner/tests/import-policy.json`, is shared by the runner's tests and a restactd unit test. It fails if the runner accepts an import restactd refuses, or if a host interface has no entry.
 
@@ -127,7 +135,7 @@ The store limits mirror restactd's: 1000 component instances and 1000 core insta
 
 | Code | Raised when |
 |---|---|
-| `internal` | The frame or a header is malformed, the mode belongs to the other build, VALIDATE has input, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. |
+| `internal` | The frame or a header is malformed, the mode belongs to the other build, VALIDATE has input, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. VALIDATE also answers it when an import name is so long that its function entry (`<import name>#<function>`) or the name itself exceeds 65,535 bytes, which the envelope's 16-bit length cannot carry, and when the import list and Wasmtime's component type disagree. |
 | `invalid-component` | The component is over 10 MiB, is over the compiled-unit count or the 2048-instance cap, is not a valid component, exceeds restactd's pool limits, does not implement the verb world, or needs more memory to compile than the compiler build's 1024 MiB maximum (the message is `compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)`, restactd's own). |
 | `disallowed-import` | The component imports an interface restactd refuses, or one the runtime build's world does not provide. The message is `module imports forbidden interface '<name>'`. |
 | `cpu-budget` | The inner verb ran out of fuel. |
@@ -162,6 +170,7 @@ A host that runs the wasm-runner follows these rules. MUST and SHOULD carry thei
 - **H6.** The host MUST bound the compiler and runner instances with a CPU deadline where it can preempt them (its own deadline or the platform's CPU limit). Where it cannot, it MUST also cap both instances' memory, through the builds' declared maximums (1024 MiB for the compiler, 2112 MiB for the runner) or a lower platform limit, and SHOULD refuse components above a size cap, for time (H12). A size cap alone does not bound VALIDATE's memory. The host SHOULD set inner fuel below its CPU deadline, using the published calibration. Untrusted Wasm verbs belong on a host that can preempt.
 - **H7.** The host SHOULD treat `cpu-budget`, `memory-limit`, `trap` and `internal` returned by a wasm-runner frame as attested by the runner, and pass every other code through its own reserved-code gate.
 - **H8.** The host MUST derive grants from the VALIDATE import list after its own state checks.
+- **H15.** The host MUST refuse with `disallowed-import` a component whose function list names a separately tokened method the host does not implement, matching each entry's interface with its `@version` stripped, across every entry.
 - **H9.** The host MUST pin both components by sha256 from the release, directly or through the sha256 of `SHA256SUMS`, check them at load, and never patch them.
 - **H10.** On a re-pin, the host misses the cache and recompiles from the component. A rewrite of the recorded hash that is conditional on the component hash is idempotent, because compiles are deterministic.
 - **H11.** The host MUST build the header only from its configuration and the verb record.
