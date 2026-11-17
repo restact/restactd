@@ -93,7 +93,8 @@ macro_rules! children_parent_expr {
 /// One page of the direct children of a parent: `$1` = the parent, `$2` = the lower bound (exclusive,
 /// never below `parent/`, which also drops a stored `parent/` key), `$3` = the page size. The partial
 /// predicate is repeated so the planner can prove migration 0021's index applies; it also holds the
-/// 1,024-byte path cap every store applies (the assert below ties it to the cap). The index supplies
+/// 1,024-byte path cap every store applies (the assert below only pins the cap's value, so a change to
+/// the cap must edit this literal and the migration's predicate with it). The index supplies
 /// the order, so there is no Sort.
 pub(super) const CHILDREN_PAGE_SQL: &str = concat!(
     "SELECT object_path FROM object_attrs WHERE (",

@@ -1178,9 +1178,8 @@ filled: delete and recreate the slot as the anchor owner"
     }
 }
 
-/// Max direct children a single `shape`/`shape-at` call enumerates (MOD-D3) —
-/// bounds the per-call `read_object` store I/O, which a host call (not interrupted
-/// by the epoch deadline) would otherwise run unbounded over a huge child set.
+/// Max addressable direct children one `shape`/`shape-at` call examines. It bounds the per-call
+/// `read_object` store I/O, which the epoch deadline does not interrupt mid host call.
 const MAX_SHAPE_CHILDREN: usize = 10_000;
 
 /// Hard per-call page cap for the VERB-TIER `object.query` binding (ADR-0071,
@@ -1822,6 +1821,7 @@ impl ExecCtx {
     /// applied per object by the caller.
     ///
     /// `Err` is a store fault listing the objects (`Unavailable`), never an empty list.
+    #[cfg(test)]
     pub(crate) fn object_paths_checked(&self) -> std::result::Result<Vec<String>, InvokeError> {
         let mut paths: Vec<String> = self
             .store
@@ -2758,27 +2758,40 @@ impl ExecCtx {
         ObjectRepr::Fault
     }
 
-    /// The shape of `object_path` for the `object.shape`/`shape-at` capability
-    /// (ADR-0033): readable property names + readable direct children + invokable
-    /// verb names, all evaluated against the runs-as-caller `principal`.
-    ///
-    /// Cost: O(total objects) for the `object_paths()` scan + one `read_object` per
-    /// direct child. This runs INSIDE a metered verb invocation (fuel/epoch), so a
-    /// verb that spams `shape` burns its own budget — keep it off any unmetered
-    /// path. Fine at reference scale; a prefix-scoped store query would replace the
-    /// full scan if object counts grow.
-    ///
-    /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
-    /// an empty or short shape (restact#1011); absent and read-denied stay empty.
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until) with no wall deadline.
+    /// Test fixtures only; the capability always passes its frame's deadline.
+    #[cfg(test)]
     pub(crate) fn object_shape_checked(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<ObjShape, InvokeError> {
+        self.object_shape_checked_until(object_path, principal, None)
+    }
+
+    /// The shape of `object_path` for the `object.shape`/`shape-at` capability
+    /// (ADR-0033): readable property names + readable direct children + invokable
+    /// verb names, all evaluated against the runs-as-caller `principal`.
+    ///
+    /// Cost: one `Store::object_children` page per 256 children plus one `read_object` per examined
+    /// child, at most `MAX_SHAPE_CHILDREN` of them, never a scan of the store. A host call is not
+    /// interrupted by the epoch, so `deadline` (the frame's armed wall deadline) is checked before every
+    /// store operation and `Err(Timeout)` ends the call, the same outcome as any other overrun.
+    ///
+    /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
+    /// an empty or short shape (restact#1011); absent and read-denied stay empty.
+    pub(crate) fn object_shape_checked_until(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> std::result::Result<ObjShape, InvokeError> {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
+        shape_wall_check(deadline)?;
         let properties = if is_addressable_object_path(object_path) {
             let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            shape_wall_check(deadline)?;
             self.read_object_from_attrs_held(object_path, &attrs, principal)?
                 .map(|(m, holders)| {
                     // restact#449: the listed names include inherited members.
@@ -2795,47 +2808,40 @@ impl ExecCtx {
         // child with ≥1 caller-readable property is listed; one with no readable
         // property only to its owner; a read-denied object (read_object → None)
         // never.
-        let prefix = format!("{object_path}/");
-        // MOD-D3: cap the number of children enumerated. Each kept child costs a
-        // `read_object` (store I/O), and a host call is NOT interrupted by the epoch
-        // deadline mid-call — so without a bound, `shape` on an object with a huge
-        // child set is an unmetered I/O amplification (cheap guest call → O(children)
-        // host reads). `take` stops the per-child reads once the cap is reached; a
-        // truncated result is acceptable (shape is advisory enumeration).
-        let candidates: Vec<String> = self
-            .object_paths_checked()?
-            .into_iter()
-            .filter(|p| matches!(p.strip_prefix(&prefix), Some(rest) if !rest.is_empty() && !rest.contains('/')))
-            // Cap the CANDIDATES (a cheap in-memory prefix filter, no I/O) before the
-            // per-child read, so the I/O is bounded to ≤ MAX_SHAPE_CHILDREN
-            // reads regardless of how many candidates are read-denied.
-            .take(MAX_SHAPE_CHILDREN)
-            .filter(|p| is_addressable_object_path(p))
-            .collect();
+        //
+        // The first MAX_SHAPE_CHILDREN addressable children in path order are examined; a truncated
+        // result is acceptable (shape is advisory enumeration). Pages never exceed what the current
+        // chunk still needs, so a chunk is always 256 consecutive examined children.
         let mut children: Vec<String> = Vec::new();
-        // Each chunk reads its children first, then walks their ancestors under one memo, so siblings
-        // share ancestor reads and every ancestor read follows its chunk's child reads. The chunk
-        // bounds how many child records are held at once.
-        for chunk in candidates.chunks(SHAPE_CHUNK) {
-            let mut loaded: Vec<(&String, crate::store::Attrs)> = Vec::with_capacity(chunk.len());
-            for p in chunk {
-                let attrs = self.store.get_attrs(p).map_err(|e| store_fault(p, "read", &e))?;
-                loaded.push((p, attrs));
-            }
-            let _memo = AncestorMemoScope::open();
-            for (p, attrs) in loaded {
-                let keep = match self.read_object_from_attrs(p, &attrs, principal)? {
-                    Some(readable) if !readable.is_empty() => true,
-                    Some(_) => attrs.str_of("$owner").map(|o| o == principal.label()).unwrap_or(false),
-                    None => false,
-                };
-                if keep {
-                    children.push(p.clone());
+        let mut chunk: Vec<String> = Vec::with_capacity(SHAPE_CHUNK);
+        let mut examined = 0usize;
+        let mut after: Option<String> = None;
+        loop {
+            shape_wall_check(deadline)?;
+            let want = (SHAPE_CHUNK - chunk.len()).min(MAX_SHAPE_CHILDREN - examined);
+            let (keys, resume) = self
+                .store
+                .object_children(object_path, after.as_deref(), want)
+                .map_err(|e| store_fault(object_path, "read", &e))?;
+            for k in keys {
+                if examined < MAX_SHAPE_CHILDREN && is_addressable_object_path(&k) {
+                    chunk.push(k);
+                    examined += 1;
                 }
             }
+            let done = resume.is_none() || examined >= MAX_SHAPE_CHILDREN;
+            if chunk.len() >= SHAPE_CHUNK || done {
+                self.shape_chunk(&chunk, principal, deadline, &mut children)?;
+                chunk.clear();
+            }
+            if done {
+                break;
+            }
+            after = resume;
         }
         // ADR-0139 D4: only the verbs the frame's principal could list in discovery.
         // One store read per distinct `readers:` path for this call (fail closed as before).
+        shape_wall_check(deadline)?;
         let ctx_readers: &dyn crate::policy::ReadersResolver = self;
         let readers = crate::discovery::RequestReaders::new(ctx_readers);
         let verbs = self.registry.visible_resolvable_verbs(object_path, principal, &readers);
@@ -2844,6 +2850,37 @@ impl ExecCtx {
             children,
             verbs,
         })
+    }
+
+    /// Reads one chunk's children first, then walks their ancestors under one memo, so siblings
+    /// share ancestor reads and every ancestor read follows its chunk's child reads. The chunk
+    /// bounds how many child records are held at once.
+    fn shape_chunk(
+        &self,
+        chunk: &[String],
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        children: &mut Vec<String>,
+    ) -> std::result::Result<(), InvokeError> {
+        let mut loaded: Vec<(&String, crate::store::Attrs)> = Vec::with_capacity(chunk.len());
+        for p in chunk {
+            shape_wall_check(deadline)?;
+            let attrs = self.store.get_attrs(p).map_err(|e| store_fault(p, "read", &e))?;
+            loaded.push((p, attrs));
+        }
+        let _memo = AncestorMemoScope::open();
+        for (p, attrs) in loaded {
+            shape_wall_check(deadline)?;
+            let keep = match self.read_object_from_attrs(p, &attrs, principal)? {
+                Some(readable) if !readable.is_empty() => true,
+                Some(_) => attrs.str_of("$owner").map(|o| o == principal.label()).unwrap_or(false),
+                None => false,
+            };
+            if keep {
+                children.push(p.clone());
+            }
+        }
+        Ok(())
     }
 
     /// [`object_shape_checked`](Self::object_shape_checked) read as lossy: a store fault is an
@@ -4621,6 +4658,14 @@ const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
+
+/// `Timeout` once the frame's wall deadline has passed (the predicate of `WallGuard::expired`).
+fn shape_wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), InvokeError> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(InvokeError::Timeout);
+    }
+    Ok(())
+}
 
 /// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
 /// nearest-first walk does. Entries carry a growing stamp and a walk keeps a floor, the stamp of the record

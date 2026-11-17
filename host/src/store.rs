@@ -1136,7 +1136,6 @@ fn probe_over_index(
 
 /// Index steps one children page may take before it hands back a resume cursor, so a parent with many
 /// segments that hold only descendants cannot keep Mem's index lock, or one store call, busy for long.
-#[cfg_attr(not(test), expect(dead_code))]
 const CHILDREN_PAGE_STEPS: usize = 1024;
 
 #[cfg(test)]
@@ -1156,7 +1155,6 @@ pub(crate) fn children_steps_take() -> usize {
 /// `MAX_OBJECT_PATH_BYTES`. A child's subtree is skipped with one seek to `parent/seg0` (`0` is the byte
 /// after `/`), so the cost is the children plus the child segments that have descendants, never the
 /// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
-#[cfg_attr(not(test), expect(dead_code))]
 fn children_over_index(
     index: &BTreeSet<String>,
     parent: &str,
@@ -1939,8 +1937,7 @@ pub trait Store: Send + Sync {
     ///
     /// Every store must override this: a default built on `list_objects` would silently cost the whole
     /// store, so the default fails closed.
-    #[cfg_attr(not(test), expect(dead_code))]
-    fn object_children(
+        fn object_children(
         &self,
         _parent: &str,
         _after: Option<&str>,
