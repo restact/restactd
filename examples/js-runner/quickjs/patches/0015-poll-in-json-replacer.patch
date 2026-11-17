@@ -24,7 +24,7 @@ License: MIT
  1 file changed, 16 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8b57c6c..cf082dc 100644
+index 88ca7fe..76923dc 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8820,6 +8820,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -37,7 +37,7 @@ index 8b57c6c..cf082dc 100644
  #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
  #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
  #define JS_POLL_SUBST_TOKENS      32 /* tokens of a replacement pattern per poll, one unit each (150 to 1,700 fuel each) */
-@@ -52710,6 +52713,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -52714,6 +52717,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
              string_buffer_putc8(jsc->b, '{');
              has_content = false;
              for(i = 0; i < len; i++) {
@@ -47,7 +47,7 @@ index 8b57c6c..cf082dc 100644
                  JS_FreeValue(ctx, prop);
                  prop = JS_GetPropertyInt64(ctx, tab, i);
                  if (JS_IsException(prop))
-@@ -52735,6 +52741,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -52739,6 +52745,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                      if (js_json_to_str(ctx, jsc, val, v, indent1))
                          goto exception;
                      has_content = true;
@@ -57,7 +57,7 @@ index 8b57c6c..cf082dc 100644
                  }
              }
              if (has_content && JS_VALUE_GET_STRING(jsc->gap)->len != 0) {
-@@ -52827,6 +52836,10 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+@@ -52831,6 +52840,10 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                  goto exception;
              for (i = j = 0; i < n; i++) {
                  JSValue present;
@@ -68,7 +68,7 @@ index 8b57c6c..cf082dc 100644
                  v = JS_GetPropertyInt64(ctx, replacer, i);
                  if (JS_IsException(v))
                      goto exception;
-@@ -52861,6 +52874,9 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+@@ -52865,6 +52878,9 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                      JS_FreeValue(ctx, v);
                  }
              }

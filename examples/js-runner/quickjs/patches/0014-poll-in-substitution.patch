@@ -25,11 +25,11 @@ copy is at most the heap. A stop frees the buffer, as the failure exits do.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 90 ++++++++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 86 insertions(+), 4 deletions(-)
+ quickjs.c | 94 ++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 90 insertions(+), 4 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8cb696b..8b57c6c 100644
+index bdd90ed..88ca7fe 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8822,6 +8822,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -168,6 +168,17 @@ index 8cb696b..8b57c6c 100644
      return string_buffer_end(b);
  exception:
      string_buffer_free(b);
+@@ -51422,6 +51504,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+     nextSourcePosition = 0;
+     for(j = 0; j < results->len; j++) {
+         JSValue result;
++        /* the results are as many as the matches; a replacement with no token charges nothing of its own */
++        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
++            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_MATCH_UNITS))
++            goto exception;
+         result = results->arr[j];
+         if (js_get_length32(ctx, &nCaptures, result) < 0)
+             goto exception;
 -- 
 2.56.0
 

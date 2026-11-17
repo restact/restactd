@@ -214,8 +214,8 @@ Approved 2026-11-14 by Nathan Byrd, before task B:
   runner's release note is revised. A restactd host keeps running already-deployed JS verbs on their deploy-time
   runner until they are redeployed, which needs no action, since restactd does not need the fix.
 - Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only
-  code costs the same fuel, except a `for-of` over a builtin iterator (its step is inlined without the poll, which a loop
-  has already: at most 0%, budget 1%); a
+  code costs the same fuel, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
+  polls: at most 0%, budget 1%); a
   patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
   where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16).

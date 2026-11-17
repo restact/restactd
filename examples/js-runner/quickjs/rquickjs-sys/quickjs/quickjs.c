@@ -45551,9 +45551,9 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
         }
         len = p->u.array.count;
     } else {
-        /* An array-like, or a sparse array, has as many steps as its length says, which nothing bounds, and a step
-           is not a call, so JS_CallInternal does not poll for it. A real array's step is as cheap as a loop
-           iteration and the array holds what it yields. */
+        /* An array-like, or a sparse array, has as many steps as its length says, which nothing bounds. The shared
+           step already charges a unit; the 2 more are for the generic Get of the length and of the element, which
+           a fast array (whose own steps are cheap) does not pay. */
         if (!p->fast_array && js_poll_small(ctx, JS_POLL_VIRTUAL_STEP_UNITS))
             goto fail1;
         if (js_get_length32(ctx, &len, it->obj)) {
@@ -51517,6 +51517,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
     nextSourcePosition = 0;
     for(j = 0; j < results->len; j++) {
         JSValue result;
+        /* the results are as many as the matches; a replacement with no token charges nothing of its own */
+        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_MATCH_UNITS))
+            goto exception;
         result = results->arr[j];
         if (js_get_length32(ctx, &nCaptures, result) < 0)
             goto exception;

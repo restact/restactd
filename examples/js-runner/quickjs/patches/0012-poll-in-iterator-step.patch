@@ -23,7 +23,7 @@ License: MIT
  1 file changed, 36 insertions(+), 9 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 3af9738..8e27933 100644
+index 3af9738..9c705ce 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8816,6 +8816,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -116,9 +116,9 @@ index 3af9738..8e27933 100644
          }
          len = p->u.array.count;
      } else {
-+        /* An array-like, or a sparse array, has as many steps as its length says, which nothing bounds, and a step
-+           is not a call, so JS_CallInternal does not poll for it. A real array's step is as cheap as a loop
-+           iteration and the array holds what it yields. */
++        /* An array-like, or a sparse array, has as many steps as its length says, which nothing bounds. The shared
++           step already charges a unit; the 2 more are for the generic Get of the length and of the element, which
++           a fast array (whose own steps are cheap) does not pay. */
 +        if (!p->fast_array && js_poll_small(ctx, JS_POLL_VIRTUAL_STEP_UNITS))
 +            goto fail1;
          if (js_get_length32(ctx, &len, it->obj)) {

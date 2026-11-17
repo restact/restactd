@@ -27,7 +27,7 @@ License: MIT
  1 file changed, 47 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index cf082dc..4ce329d 100644
+index 76923dc..74e2ae4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8820,6 +8820,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -54,7 +54,7 @@ index cf082dc..4ce329d 100644
          if (flags & JS_GPN_ENUM_ONLY) {
              int desc_flags, res;
  
-@@ -53807,6 +53817,28 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
+@@ -53811,6 +53821,28 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
      return -1;
  }
  
@@ -83,7 +83,7 @@ index cf082dc..4ce329d 100644
  static int js_proxy_get_own_property_names(JSContext *ctx,
                                             JSPropertyEnum **ptab,
                                             uint32_t *plen,
-@@ -53818,6 +53850,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53822,6 +53854,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      JSPropertyEnum *tab, *tab2;
      JSAtom atom;
      int res, is_extensible, idx;
@@ -91,7 +91,7 @@ index cf082dc..4ce329d 100644
  
      s = get_proxy_method(ctx, &method, obj, JS_ATOM_ownKeys);
      if (!s)
-@@ -53844,6 +53877,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53848,6 +53881,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
      if (js_get_length32(ctx, &target_len, prop_array))
          goto fail;
      for(i = 0; i < target_len; i++) {
@@ -101,7 +101,7 @@ index cf082dc..4ce329d 100644
          val = JS_GetPropertyUint32(ctx, prop_array, i);
          if (JS_IsException(val))
              goto fail;
-@@ -53885,6 +53921,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53889,6 +53925,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
              JS_ThrowTypeError(ctx, "proxy: duplicate property");
              goto fail;
          }
@@ -111,7 +111,7 @@ index cf082dc..4ce329d 100644
      }
  
      is_extensible = JS_IsExtensible(ctx, s->target);
-@@ -53905,14 +53944,16 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53909,14 +53948,16 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
              goto fail;
          }
          {
@@ -130,7 +130,7 @@ index cf082dc..4ce329d 100644
                      if (idx < 0) {
                          JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");
                          goto fail;
-@@ -53922,6 +53963,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53926,6 +53967,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                          tab[idx].is_enumerable = true;
                  }
              }
@@ -139,7 +139,7 @@ index cf082dc..4ce329d 100644
          }
      }
      if (!is_extensible) {
-@@ -53932,6 +53975,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
+@@ -53936,6 +53979,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                  goto fail;
              }
          }
