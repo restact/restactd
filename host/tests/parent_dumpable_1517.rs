@@ -134,3 +134,20 @@ fn a_junk_value_refuses_to_start_naming_the_variable() {
         assert!(text.contains("RESTACT_PARENT_DUMPABLE"), "the refusal names the variable for {junk:?}; log: {text}");
     }
 }
+
+#[test]
+fn a_junk_value_refuses_to_start_in_process_too() {
+    let (mut child, _port, log, _dir) = spawn(&[("RESTACT_PARENT_DUMPABLE", "banana")]);
+    let end = Instant::now() + Duration::from_secs(10);
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < end, "an in-process host must refuse a bad RESTACT_PARENT_DUMPABLE too");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = child.wait();
+    assert!(!st.success());
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(text.contains("RESTACT_PARENT_DUMPABLE"), "the refusal names the variable; log: {text}");
+}

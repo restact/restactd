@@ -560,6 +560,38 @@ pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+/// The serving parent's dumpable flag. Under `RESTACT_ISOLATION=process` a same-uid worker that
+/// escapes its sandbox could otherwise read the parent's `/proc/<pid>/environ` (the HS256 key, the
+/// database URL) and memory, so the parent turns itself non-dumpable before it spawns anything or
+/// reads a secret. `RESTACT_PARENT_DUMPABLE=1` keeps it dumpable for gdb, perf and core dumps; the
+/// in-process executor has no outside worker and is left alone. A bad value refuses boot in both modes.
+/// A non-dumpable parent is invisible to `lsof`/`ss -p`/`fuser`, so the suites and `make kill` find it
+/// by pid (`scripts/lib/test-host.sh`).
+pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
+    const KEY: &str = "RESTACT_PARENT_DUMPABLE";
+    let keep_dumpable = env_switch(KEY).map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })?;
+    if std::env::var("RESTACT_ISOLATION").as_deref() != Ok("process") {
+        return Ok(());
+    }
+    if keep_dumpable {
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: {KEY}=1 keeps this process dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
+        );
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("could not mark the process non-dumpable under RESTACT_ISOLATION=process: {e}; set {KEY}=1 to run dumpable");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
 /// Read a boolean switch env var: unset is false, a bad value is an `Err`.
 pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
     env_set(key)?.map_or(Ok(false), |v| parse_switch(key, &v))

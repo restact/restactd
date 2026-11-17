@@ -79,7 +79,8 @@ rec() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(l
 launch() {
   local mode="$1" cache="$2"
   local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_EXAMPLES=0)
-  [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process)
+  # Dumpable, so the ownership check below can see the listener (lsof cannot see a non-dumpable parent).
+  [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1)
   local t0 t1 up='' _ l n=0
   t0="$(now_us)"
   env "${env[@]}" "$HOST_BIN" >"$WORK/host.log" 2>&1 &

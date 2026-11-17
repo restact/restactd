@@ -34,6 +34,8 @@ pub(crate) async fn serve(
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
     // is not cited as a same-reason precedent here.)
+    // First, so no secret is read and no child spawns while the parent is still dumpable.
+    boot::apply_parent_dumpable()?;
     if governed_creation_refused() {
         return Err(BootError::refused("RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"));
     }

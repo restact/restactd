@@ -41,7 +41,7 @@ start_host() { # start_host KEY=VAL...   (sets HOST to the pid it started)
 # environ_state PID -> "readable" (holds the secret), "denied", or "other".
 environ_state() {
   local out
-  if out="$(cat "/proc/$1/environ" 2>/dev/null | tr '\0' '\n')"; then
+  if out="$(tr '\0' '\n' 2>/dev/null <"/proc/$1/environ")"; then
     case "$out" in *"$SECRET"*) echo readable ;; *) echo other ;; esac
   else
     echo denied
