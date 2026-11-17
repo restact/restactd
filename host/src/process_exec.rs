@@ -537,6 +537,8 @@ pub struct ProcessExecutor {
     stdout_limit: usize,
     /// The most lifecycle-event bytes one reply may carry.
     lifecycle_limit: usize,
+    /// The loaded-component bound this parent resolved at boot; every worker request carries it.
+    loaded_bound: u64,
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -565,6 +567,7 @@ impl ProcessExecutor {
             _ => None,
         };
         inner.set_warm_on_deploy(false);
+        let loaded_bound = inner.loaded_bound();
         let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
@@ -582,6 +585,7 @@ impl ProcessExecutor {
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
+            loaded_bound,
         })
     }
 
@@ -635,11 +639,6 @@ impl ProcessExecutor {
         crate::telemetry::facade::record_worker_exit(&span, exit);
         crate::telemetry::facade::record_worker_spawn_duration(exit, metric_start.elapsed().as_secs_f64());
         (result, consumed, wire_outcome)
-    }
-
-    /// The bound a worker request carries: this parent's resolved one, whatever its environment says now.
-    fn loaded_bound_for_wire(&self) -> u64 {
-        self.inner.loaded_bound()
     }
 
     /// The fully-built worker command, before spawn: `RESTACT_WORKER=1`, the scrubbed
@@ -736,6 +735,53 @@ impl ProcessExecutor {
         cmd
     }
 
+    /// The request a worker is handed; the bound it carries is this parent's resolved one, never an environment read.
+    fn wire_request(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: &[u8],
+        http: Option<&HttpRun>,
+        blob_scope: &str,
+    ) -> WireRequest {
+        let cache_wire = self.inner.compile_cache_for_worker();
+        let bound_wire = self.inner.compile_cache_bound_for_worker();
+        let hook_allowance = self.inner.hook_allowances();
+        WireRequest {
+            root: route.to_string(),
+            input_b64: b64(input),
+            principal: principal.subject.clone(),
+            required: required.map(|k| k.as_str().to_string()),
+            scopes: principal.scopes.clone(),
+            roles: principal.roles.clone(),
+            groups: principal.groups.clone(),
+            claims: principal.claims.clone(),
+            actor: crate::delegation::invoke_actor(),
+            compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
+            compile_cache_key_b64: cache_wire.map(|(_, k)| k),
+            compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
+            compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+            compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
+            loaded_components_max_bytes: self.loaded_bound,
+            hook_allowance,
+            deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
+            advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
+            blob_scope: blob_scope.to_string(),
+            replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
+            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
+                exe,
+                memory_mb,
+                cpu_seconds,
+                artifact_cap,
+                slots,
+                instance: self.instance.as_ref().map(|i| i.id().to_string()),
+                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
+            }),
+            http_entry: http.map(|r| r.wire.clone()),
+        }
+    }
+
     fn run_in_worker_inner(
         &self,
         route: &str,
@@ -756,53 +802,20 @@ impl ProcessExecutor {
         Option<crate::telemetry::facade::InvokeOutcome>,
     ) {
         use crate::telemetry::facade::WorkerExit;
-        let cache_wire = self.inner.compile_cache_for_worker();
-        let bound_wire = self.inner.compile_cache_bound_for_worker();
-        let hook_allowance = self.inner.hook_allowances();
-        let hook_allowance_present = hook_allowance.is_some();
-        let spawn_owners: std::collections::HashSet<String> = hook_allowance
-            .iter()
-            .flatten()
-            .map(|a| a.owner.clone())
-            .collect();
         static WORKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let blob_scope = format!(
             "{}/w{}",
             crate::store::process_blob_scope(),
             WORKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let req = WireRequest {
-            root: route.to_string(),
-            input_b64: b64(&input),
-            principal: principal.subject.clone(),
-            required: required.map(|k| k.as_str().to_string()),
-            scopes: principal.scopes.clone(),
-            roles: principal.roles.clone(),
-            groups: principal.groups.clone(),
-            claims: principal.claims.clone(),
-            actor: crate::delegation::invoke_actor(),
-            compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
-            compile_cache_key_b64: cache_wire.map(|(_, k)| k),
-            compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
-            compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
-            compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
-            loaded_components_max_bytes: self.loaded_bound_for_wire(),
-            hook_allowance,
-            deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
-            advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
-            blob_scope: blob_scope.clone(),
-            replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
-            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
-                exe,
-                memory_mb,
-                cpu_seconds,
-                artifact_cap,
-                slots,
-                instance: self.instance.as_ref().map(|i| i.id().to_string()),
-                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
-            }),
-            http_entry: http.as_deref().map(|r| r.wire.clone()),
-        };
+        let req = self.wire_request(route, required, principal, &input, http.as_deref(), &blob_scope);
+        let hook_allowance_present = req.hook_allowance.is_some();
+        let spawn_owners: std::collections::HashSet<String> = req
+            .hook_allowance
+            .iter()
+            .flatten()
+            .map(|a| a.owner.clone())
+            .collect();
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
         // unwiped copy of the key behind in a freed buffer.
@@ -2208,7 +2221,9 @@ mod tests {
         let store = Arc::new(FsStore::open(dir.path()).unwrap());
         let inner = WasmtimeExecutor::new_with_loaded_bound(store, None, 123_456_789).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        assert_eq!(pe.loaded_bound_for_wire(), 123_456_789);
+        let req = pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "");
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v[LOADED_BOUND_WIRE], 123_456_789, "the request a worker is handed carries the parent's bound: {v}");
     }
 
     /// The worker reads its bound from the request only: the parent's variable is removed from its environment
@@ -2219,6 +2234,8 @@ mod tests {
         let store = Arc::new(FsStore::open(dir.path()).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        // The test spawn scrubs every inherited RESTACT_* variable that is set, which would hide a missing removal.
+        assert!(std::env::var_os("RESTACT_LOADED_COMPONENTS_MAX_BYTES").is_none(), "unset RESTACT_LOADED_COMPONENTS_MAX_BYTES to run this cell");
         let cmd = pe.worker_command();
         let var = cmd.get_envs().find(|(k, _)| *k == "RESTACT_LOADED_COMPONENTS_MAX_BYTES");
         assert!(matches!(var, Some((_, None))), "the worker command removes the variable explicitly: {var:?}");
