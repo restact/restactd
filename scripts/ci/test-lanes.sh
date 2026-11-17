@@ -216,14 +216,17 @@ runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 1
 [ $((SECONDS - t0)) -lt 8 ] || { echo "FAIL runner: serial run took $((SECONDS - t0))s with a leaked sleep 12 (want < 8)"; fail=1; }
 # A restactd the entry leaks (an isolating host is non-dumpable, so no port lookup finds it) is reaped by process group;
 # one outside the entry's group is left alone.
-if command -v setsid >/dev/null 2>&1; then
+if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
+  . scripts/lib/test-host.sh
   mkdir -p "$T/bin"; cp "$(command -v sleep)" "$T/bin/restactd"
   rm -f "$T/leak.pid"
   "$T/bin/restactd" 60 & outside=$!
-  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & echo \$! >\"$T/leak.pid\"" "reaping leaked restactd" RESTACT_LANES=1
+  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & echo \$! >\"$T/leak.pid\"" "leak PASS" RESTACT_LANES=1
+  # the reap line is in the entry's own log, not the console tail (which stops 0.6 s after the entry)
+  if grep -q 'reaping leaked restactd' "$T/rt/lanes/A/leak.log" 2>/dev/null; then echo "ok   runner: the reap is logged in the entry's log"; else echo "FAIL runner: no reap line in the entry's log"; fail=1; fi
   leaked="$(cat "$T/leak.pid" 2>/dev/null)"
-  if [ -n "$leaked" ] && ! kill -0 "$leaked" 2>/dev/null; then echo "ok   runner: the leaked restactd is gone"; else echo "FAIL runner: leaked restactd pid '$leaked' still alive"; kill "$leaked" 2>/dev/null; fail=1; fi
-  if kill -0 "$outside" 2>/dev/null; then echo "ok   runner: a restactd outside the entry's group is untouched"; else echo "FAIL runner: reaped a restactd outside the entry's group"; fail=1; fi
+  if [ -n "$leaked" ] && ! test_host_running "$leaked"; then echo "ok   runner: the leaked restactd is gone"; else echo "FAIL runner: leaked restactd pid '$leaked' still alive"; kill "$leaked" 2>/dev/null; fail=1; fi
+  if test_host_running "$outside"; then echo "ok   runner: a restactd outside the entry's group is untouched"; else echo "FAIL runner: reaped a restactd outside the entry's group"; fail=1; fi
   kill "$outside" 2>/dev/null; wait "$outside" 2>/dev/null
 else echo "skip runner: process-group reap case (no setsid here)"; fi
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then

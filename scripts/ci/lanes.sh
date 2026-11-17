@@ -85,7 +85,8 @@ throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
 }
 HAVE_CG=0; [ -r /sys/fs/cgroup/cpu.stat ] && HAVE_CG=1
 
-SETSID=""; command -v setsid >/dev/null 2>&1 && SETSID="setsid --wait"
+# --wait is util-linux's; a setsid without it (or none) leaves the entry in the runner's group and only the port is reaped.
+SETSID=""; if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then SETSID="setsid --wait"; fi
 
 exec_entry() { # index port dir; the entry's exit status, after reaping what it leaked
   # $SETSID and $TO are deliberately unquoted: each is a command prefix or empty.

@@ -130,14 +130,18 @@ test_host_kill_port() {
   return 0
 }
 
-# test_host_lock_held PID LOCKFILE : status 0 if /proc/locks shows PID holding a write flock on LOCKFILE's
-# inode. The lock file's recorded pid alone is not proof: a crashed host leaves it behind, and the pid may
-# since belong to anything.
+# test_host_lock_held PID LOCKFILE : status 0 if /proc/locks shows PID holding a write flock on LOCKFILE.
+# The lock file's recorded pid alone is not proof: a crashed host leaves it behind, and the pid may since
+# belong to anything. /proc/locks names a lock by device and inode (device in hex, as the mount's
+# MAJ:MIN, which is not st_dev on btrfs), so both must match: inode numbers repeat across filesystems.
 test_host_lock_held() {
-  local pid="$1" lock="$2" ino
+  local pid="$1" lock="$2" ino mm maj min
   [ -r /proc/locks ] || return 1
   ino="$(stat -c %i "$lock" 2>/dev/null)" || return 1
-  awk -v p="$pid" -v i="$ino" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p { n = split($6, a, ":"); if (a[n] == i) f = 1 } END { exit !f }' /proc/locks
+  mm="$(findmnt -no MAJ:MIN -T "$lock" 2>/dev/null | tr -d ' ')"
+  case "$mm" in [0-9]*:[0-9]*) ;; *) return 1 ;; esac
+  maj="${mm%%:*}"; min="${mm##*:}"
+  awk -v p="$pid" -v want="$(printf '%02x:%02x:%s' "$maj" "$min" "$ino")" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' /proc/locks
 }
 
 # test_host_kill_locked [PORT [SIGNAL]] : for a restactd lsof cannot see, whose data directory is
