@@ -132,3 +132,8 @@ fn the_cargo_features_are_the_plans_and_leave_parallel_compilation_out() {
     // That feature is what makes compilation parallel; the `parallel_compilation: false` entry rests on its absence.
     assert!(!compiler.iter().chain(&runner).any(|f| f == "parallel-compilation"));
 }
+
+#[test]
+fn the_json_names_envelope_version_two() {
+    assert_eq!(json()["frame"]["envelope_version"], 2);
+}
