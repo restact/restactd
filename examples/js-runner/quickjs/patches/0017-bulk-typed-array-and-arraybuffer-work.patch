@@ -3,40 +3,47 @@ From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 17 Nov 2026 08:51:45 -0600
 Subject: [PATCH] Charge the bulk work of typed arrays and ArrayBuffers
 
-A typed array or ArrayBuffer of up to the 24 MiB heap is filled, scanned,
-reversed, copied, sliced, resized or transferred in one native call that never
-reached the handler: a loop of calls earned one unit per call, so a tick of
-4 MiB reverses took about 400M fuel, and a 4 MiB fill or scan 40M or more
-between two reads of the clock.
+A typed array or ArrayBuffer is filled, scanned, reversed, copied,
+sliced, resized or transferred in one native call that never reached
+the handler: a loop of calls earned one unit per call, so a tick of
+4 MiB reverses took about 400M fuel, and a 4 MiB fill or scan 40M or
+more between two reads of the clock.
 
-The work is counted in fuel on the runner build and charged, a unit per 800 of
-it rounded up, by one helper: a byte moved, filled or zeroed by memmove, memset
-or calloc is 1, a byte scanned by memchr 6, an element compared by a scan loop
-17, an element stored by a fill of 16 to 64 bits 15, an element moved by
-reverse 11. A call under 450 fuel earns only the unit of the interpreted loop
-around it. fill, indexOf, lastIndexOf and includes run a chunk of 2,048
-elements at a time, each charged for the elements it compared up to the hit.
-reverse of 262,144 elements or more runs out of line in chunks of swaps; a
-shorter one is charged once and keeps the original loops, which compile 5%
-slower when they are bounded by a chunk. copyWithin, set between arrays of one
-type, slice (and the generic loop of a slice whose species is another type),
-ArrayBuffer slice, resize and transfer, and the zeroing of a new buffer, are
-charged by the bytes they move or zero: before the work where it can be
-refused, after it where the buffers are only consistent then. A move, copy or
-fill of more than 2 MiB (2M fuel) is split into pieces of that size with a
-charge and a poll before each, so one libc call never runs on toward the
-ceiling; a resize or transfer that grows a buffer zeroes it in pieces too, the
-buffer growing by what is zeroed so every poll sees a consistent one. The
+The work is counted in fuel as measured on wasm32-wasip2 and charged,
+a unit per 800 of it rounded up, by one helper: a byte moved, filled
+or zeroed by memmove, memset or calloc is 1, a byte scanned by memchr
+6, an element compared by a scan loop 17, an element stored by a fill
+of 16 to 64 bits 15, an element moved by reverse 11. A call under 450
+fuel earns only the unit of the interpreted loop around it.
+
+fill, indexOf, lastIndexOf and includes run a chunk of 2,048 elements
+at a time, each charged for the elements it compared up to the hit.
+reverse of 262,144 elements or more runs out of line in chunks of
+swaps; a shorter one is charged once and keeps the original loops,
+which compile 5% slower when they are bounded by a chunk. copyWithin,
+set between arrays of one type, slice (and the generic loop of a slice
+whose species is another type), with, a typed array made from one of
+the same type, ArrayBuffer slice, resize and transfer, and the
+zeroing of a new buffer, are charged by the bytes they move or zero:
+before the work where it can be refused, after it where the buffers
+are only consistent then.
+
+A move, copy or fill of more than 1 MiB is split into pieces of that
+size with a charge and a poll before each, so one libc call never runs
+on toward the ceiling and a piece plus the tick it lands in stays
+under it; a resize or transfer that grows a buffer zeroes it in pieces
+too. The source of a transfer keeps its length meanwhile, and a resize
+grows by what is zeroed, so every poll sees a consistent buffer. The
 allocator's own copy in a realloc cannot be split from here.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 350 +++++++++++++++++++++++++++++++++++++++---------------
- 1 file changed, 256 insertions(+), 94 deletions(-)
+ quickjs.c | 361 +++++++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 264 insertions(+), 97 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 74e2ae4..b621b25 100644
+index 74e2ae4..cf6647e 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1497,6 +1497,8 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
@@ -65,7 +72,7 @@ index 74e2ae4..b621b25 100644
  
  /* A charge is at most one tick, so the int counter cannot overflow and a huge
     operand cannot skip the handler. */
-@@ -8892,6 +8904,78 @@ static inline __exception int js_poll_small(JSContext *ctx, int64_t units)
+@@ -8892,6 +8904,79 @@ static inline __exception int js_poll_small(JSContext *ctx, int64_t units)
      return unlikely(ctx->interrupt_counter <= 0) ? __js_poll_interrupts(ctx) : 0;
  }
  
@@ -79,8 +86,9 @@ index 74e2ae4..b621b25 100644
 +}
 +
 +/* One libc memmove, memcpy or memset runs at one fuel a byte, so a call over this many bytes is split, with a poll
-+   before each piece: a heap-sized call would otherwise run 25M fuel between two reads of the clock. */
-+#define JS_POLL_BULK_CHUNK (1 << 21)
++   before each piece: a heap-sized call would otherwise run 25M fuel between two reads of the clock, and a piece plus
++   the tick it lands in must stay under the 10M ceiling (a tick is 8M). */
++#define JS_POLL_BULK_CHUNK (1 << 20)
 +
 +static no_inline int js_memmove_chunks(JSContext *ctx, void *dst, const void *src, size_t n)
 +{
@@ -144,7 +152,7 @@ index 74e2ae4..b621b25 100644
  /* BigInt work builds up in `work` as limb steps (one multiply-add or divide step, about 30 fuel) and is charged, and the
     handler polled, a window of them at a time (out of line, so a short operation pays an add and a compare); the
     remainder carries to the next window. Nonzero means the handler stopped it: the caller unwinds. */
-@@ -60266,6 +60350,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
+@@ -60266,6 +60351,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
                            "SAB allocator hooks");
          goto fail;
      }
@@ -153,7 +161,7 @@ index 74e2ae4..b621b25 100644
      abuf = js_malloc(ctx, sizeof(*abuf));
      if (!abuf)
          goto fail;
-@@ -60284,9 +60370,19 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
+@@ -60284,9 +60371,19 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
              memset(abuf->data, 0, sab_alloc_len);
          } else {
              /* the allocation must be done after the object creation */
@@ -176,7 +184,7 @@ index 74e2ae4..b621b25 100644
          }
      } else {
          if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
-@@ -60739,8 +60835,25 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+@@ -60739,8 +60836,24 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
          if (!new_bs)
              return JS_ThrowOutOfMemory(ctx);
          bs = new_bs;
@@ -186,15 +194,14 @@ index 74e2ae4..b621b25 100644
 +            abuf->data = bs;
 +            abuf->byte_length = old_len;
 +            js_array_buffer_update_typed_arrays(abuf);
-+            while (abuf->byte_length < new_len) {
-+                int64_t c = new_len - abuf->byte_length;
++            /* the source keeps its length while it is zeroed past: a trip leaves it as the script made it */
++            for (int64_t k = old_len, c; k < new_len; k += c) {
++                c = new_len - k;
 +                if (c > JS_POLL_BULK_CHUNK)
 +                    c = JS_POLL_BULK_CHUNK;
 +                if (js_poll_work(ctx, c * JS_POLL_FUEL_COPY))
 +                    return JS_EXCEPTION;
-+                memset(bs + abuf->byte_length, 0, c);
-+                abuf->byte_length += c;
-+                js_array_buffer_update_typed_arrays(abuf);
++                memset(bs + k, 0, c);
 +            }
 +            old_len = new_len;
 +        } else if (new_len > old_len) {
@@ -278,7 +285,22 @@ index 74e2ae4..b621b25 100644
              goto done;
          }
          if (dest_abuf->data == src_abuf->data) {
-@@ -61615,13 +61752,25 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
+@@ -61364,8 +61501,12 @@ static JSValue js_typed_array_with(JSContext *ctx, JSValueConst this_val,
+     if (copy_len > 0) {
+         ta = p->u.typed_array;
+         src_abuf = ta->buffer->u.array_buffer;
+-        memcpy(abuf->data, src_abuf->data + ta->offset,
+-               (size_t)copy_len << size_log2);
++        if (js_memmove_polled(ctx, abuf->data, src_abuf->data + ta->offset,
++                              (size_t)copy_len << size_log2)) {
++            JS_FreeValue(ctx, val);
++            JS_FreeValue(ctx, arr);
++            return JS_EXCEPTION;
++        }
+     }
+ 
+     if (JS_SetPropertyInt64(ctx, arr, idx, val) < 0) {
+@@ -61615,13 +61756,25 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
      count = min_int(count, space);
      if (count > 0) {
          shift = typed_array_size_log2(p->class_id);
@@ -307,7 +329,7 @@ index 74e2ae4..b621b25 100644
  static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
  {
-@@ -61693,23 +61842,18 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
+@@ -61693,23 +61846,18 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
      switch(shift) {
      case 0:
          if (k < final) {
@@ -336,7 +358,7 @@ index 74e2ae4..b621b25 100644
          break;
      default:
          abort();
-@@ -61782,6 +61926,26 @@ exception:
+@@ -61782,6 +61930,26 @@ exception:
  #define special_lastIndexOf 1
  #define special_includes -1
  
@@ -363,7 +385,7 @@ index 74e2ae4..b621b25 100644
  static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
                                        int argc, JSValueConst *argv, int special)
  {
-@@ -61921,17 +62085,20 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -61921,17 +62089,20 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              v = v64;
              if (inc > 0) {
                  pp = NULL;
@@ -392,7 +414,7 @@ index 74e2ae4..b621b25 100644
              }
          }
          break;
-@@ -61946,12 +62113,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -61946,12 +62117,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
          scan16:
              pv = p->u.array.u.uint16_ptr;
              v = v64;
@@ -406,7 +428,7 @@ index 74e2ae4..b621b25 100644
          }
          break;
      case JS_CLASS_INT32_ARRAY:
-@@ -61965,12 +62127,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -61965,12 +62131,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
          scan32:
              pv = p->u.array.u.uint32_ptr;
              v = v64;
@@ -420,7 +442,7 @@ index 74e2ae4..b621b25 100644
          }
          break;
      case JS_CLASS_FLOAT16_ARRAY:
-@@ -61981,29 +62138,14 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -61981,29 +62142,14 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              /* special case: indexOf returns -1, includes finds NaN */
              if (special != special_includes)
                  goto done;
@@ -453,7 +475,7 @@ index 74e2ae4..b621b25 100644
          }
          break;
      case JS_CLASS_FLOAT32_ARRAY:
-@@ -62014,20 +62156,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62014,20 +62160,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              /* special case: indexOf returns -1, includes finds NaN */
              if (special != special_includes)
                  goto done;
@@ -476,7 +498,7 @@ index 74e2ae4..b621b25 100644
          }
          break;
      case JS_CLASS_FLOAT64_ARRAY:
-@@ -62038,20 +62170,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62038,20 +62174,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              /* special case: indexOf returns -1, includes finds NaN */
              if (special != special_includes)
                  goto done;
@@ -499,7 +521,7 @@ index 74e2ae4..b621b25 100644
          }
          break;
      case JS_CLASS_BIG_INT64_ARRAY:
-@@ -62066,12 +62188,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62066,12 +62192,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
          scan64:
              pv = p->u.array.u.uint64_ptr;
              v = v64;
@@ -513,7 +535,7 @@ index 74e2ae4..b621b25 100644
          }
          break;
      }
-@@ -62165,6 +62282,39 @@ exception:
+@@ -62165,6 +62286,39 @@ exception:
      return JS_EXCEPTION;
  }
  
@@ -553,7 +575,7 @@ index 74e2ae4..b621b25 100644
  static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
                                        int argc, JSValueConst *argv)
  {
-@@ -62178,6 +62328,10 @@ static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
+@@ -62178,6 +62332,10 @@ static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
      if (typed_array_is_immutable(p))
          return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
      if (len > 0) {
@@ -564,7 +586,7 @@ index 74e2ae4..b621b25 100644
          switch (typed_array_size_log2(p->class_id)) {
          case 0:
              {
-@@ -62302,16 +62456,23 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -62302,16 +62460,23 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
                     in increasing order, observable when the species
                     constructor returns a view over the same buffer that
                     overlaps the source ahead of it */
@@ -591,7 +613,7 @@ index 74e2ae4..b621b25 100644
                  val = JS_GetPropertyValue(ctx, this_val, js_int32(start + n));
                  if (JS_IsException(val))
                      goto exception;
-@@ -62319,6 +62480,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -62319,6 +62484,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
                                          JS_PROP_THROW) < 0)
                      goto exception;
              }
@@ -599,6 +621,16 @@ index 74e2ae4..b621b25 100644
          }
      }
      return arr;
+@@ -62950,7 +63116,8 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+         goto fail;
+     if (p->class_id == classid) {
+         /* same type: copy the content */
+-        memcpy(abuf->data, src_abuf->data + ta->offset, abuf->byte_length);
++        if (js_memmove_polled(ctx, abuf->data, src_abuf->data + ta->offset, abuf->byte_length))
++            goto fail;
+     } else {
+         for(i = 0; i < len; i++) {
+             JSValue val;
 -- 
 2.56.0
 

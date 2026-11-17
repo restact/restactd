@@ -90,9 +90,11 @@ Facts the decision rests on:
     acceptance test already asserts for interpreted loops;
   - the floor (500k fuel per tick, above `MIN_FUEL_PER_TICK`) keeps the pinned product true, so the tick cap
     still cannot preempt restactd's fuel. Over-charging is an availability bug, not a safe default.
-  - Bulk copies are the exception: a `memory.copy` or `memory.fill` costs one unit of fuel whatever its length,
-    so those sites are charged by bytes against time (about one interpreted poll point per KiB) and tested by
-    clock reads per call instead of by fuel.
+  - Bulk copies are charged by bytes: this build's libc copies and fills cost about one fuel a byte (loops, not
+    `memory.copy` or `memory.fill`, which would cost one unit whatever their length and take the fuel cells below
+    the floor, the alarm for a toolchain that turns bulk memory on), so those sites are charged and tested by
+    fuel like the rest, and a call over 1 MiB is split into pieces with a poll between. A moved realloc's own copy
+    is the stretch left (#1578).
 - **D4 — Charging rules.** Charge work actually done, never an upper bound (a search that mismatches at the first
   character is charged one character). Tight inner loops stay free of per-element checks: they process chunks of
   at most 2048 elements (upstream's `JS_INTERRUPT_POLL_INTERVAL`) and charge per chunk. One charge is at most a

@@ -811,6 +811,59 @@ hot_cases! {
     regexp_escape_long => "var s = 'a'.repeat(1 << 21); for (;;) { RegExp.escape(s); }";
 }
 
+// The same builtins over the characters that cost several times what the cells above do (ASCII, U+0100 and plain
+// spaces): a weight that fits only those runs a tick over the ceiling here. Each is one input class of the site.
+hot_cases! {
+    string_to_upper_case_latin1_long => "var s = '\\u00e9'.repeat(1 << 21); for (;;) { s.toUpperCase(); }";
+    string_to_lower_case_latin1_long => "var s = '\\u00c0'.repeat(1 << 21); for (;;) { s.toLowerCase(); }";
+    string_to_upper_case_sharp_s_long => "var s = '\\u00df'.repeat(1 << 19); for (;;) { s.toUpperCase(); }";
+    string_to_upper_case_ligature_long => "var s = '\\ufb03'.repeat(1 << 18); for (;;) { s.toUpperCase(); }";
+    string_to_upper_case_three_wide_long => "var s = '\\u1fe7'.repeat(1 << 17); for (;;) { s.toUpperCase(); }";
+    string_to_lower_case_kelvin_long => "var s = '\\u212a'.repeat(1 << 21); for (;;) { s.toLowerCase(); }";
+    string_to_lower_case_sigma_pairs_long => "var s = 'a\\u03a3'.repeat(1 << 20); for (;;) { s.toLowerCase(); }";
+    string_to_lower_case_sigmas_long => "var s = '\\u03a3'.repeat(1 << 19); for (;;) { s.toLowerCase(); }";
+    string_trim_start_wide_space_long => "var s = '\\u3001'.padStart((1 << 21) + 1, '\\u3000'); for (;;) { s.trimStart(); }";
+    string_trim_end_wide_space_long => "var s = '\\u3001'.padEnd((1 << 21) + 1, '\\ufeff'); for (;;) { s.trimEnd(); }";
+    string_trim_end_line_separator_long => "var s = '\\u3001'.padEnd((1 << 21) + 1, '\\u2028'); for (;;) { s.trimEnd(); }";
+    string_to_well_formed_lone_lead_long => "var s = '\\ud83da'.repeat(1 << 20); for (;;) { s.toWellFormed(); }";
+    string_to_well_formed_lone_trail_long => "var s = '\\udc00a'.repeat(1 << 20); for (;;) { s.toWellFormed(); }";
+    global_escape_end_of_the_set_long => "var s = '@'.repeat(1 << 21); for (;;) { escape(s); }";
+    global_escape_wide_long => "var s = '\\u4e2d'.repeat(1 << 19); for (;;) { escape(s); }";
+    global_escape_latin1_long => "var s = '\\u00e9'.repeat(1 << 18); for (;;) { escape(s); }";
+    global_unescape_bad_sequences_long => "var s = '%4g'.repeat(1 << 18); for (;;) { unescape(s); }";
+    global_unescape_lone_percent_long => "var s = '%'.repeat(1 << 21); for (;;) { unescape(s); }";
+    encode_uri_component_marks_long => "var s = \"'\".repeat(1 << 21); for (;;) { encodeURIComponent(s); }";
+    encode_uri_reserved_long => "var s = '#'.repeat(1 << 21); for (;;) { encodeURI(s); }";
+    encode_uri_latin1_long => "var s = '\\u00ff'.repeat(1 << 17); for (;;) { encodeURI(s); }";
+    regexp_escape_wide_long => "var s = '\\u0100'.repeat(1 << 20); for (;;) { RegExp.escape(s); }";
+    regexp_escape_wide_mid_long => "var s = '\\u2125'.repeat(1 << 18); for (;;) { RegExp.escape(s); }";
+    regexp_escape_cjk_long => "var s = '\\u4e2d'.repeat(1 << 20); for (;;) { RegExp.escape(s); }";
+    regexp_escape_wide_space_long => "var s = '\\u3000'.repeat(1 << 16); for (;;) { RegExp.escape(s); }";
+    regexp_escape_hex_long => "var s = ' '.repeat(1 << 19); for (;;) { RegExp.escape(s); }";
+    regexp_escape_underscore_long => "var s = '_'.repeat(1 << 21); for (;;) { RegExp.escape(s); }";
+    // Final sigma: the two scans over case-ignorable characters (a mark costs about 800 fuel), and a sigma's own test.
+    // The text is wide throughout and made by padding, not by `+`: a rope of wide text is flattened at about 8 fuel a byte
+    // and a result that turns wide late is widened in one stretch (quickjs/POLL-INVENTORY.md).
+    string_to_lower_case_sigma_after_marks_long => "var s = '\\u03a3'.padStart(1 << 20, '\\u0301'); for (;;) { s.toLowerCase(); }";
+    string_to_lower_case_sigma_after_apostrophes_long => "var s = '\\u03a3'.padStart(1 << 21, '\\u2019'); for (;;) { s.toLowerCase(); }";
+    string_to_lower_case_sigma_before_apostrophes_long => "var s = '\\u0100\\u03a3'.padEnd(1 << 21, '\\u2019'); for (;;) { s.toLowerCase(); }";
+}
+
+// A heap-sized zeroing next to a scan: a piece of the zeroing and the tick it lands in must stay under the ceiling.
+hot_cases! {
+    typedarray_fill_then_includes_in_a_loop => "var u = new Float16Array(8 << 20); for (;;) { u.fill(0); u.includes(NaN); }";
+    typedarray_new_then_indexof_in_a_loop => "var v = new Uint8Array(1 << 20); for (;;) { new Uint8Array(16 << 20); v.indexOf(1); }";
+}
+
+// Copies that were one memcpy: `with`, and the constructor of a same-type array (`new T(ta)`, `toReversed`, `toSorted`).
+hot_cases! {
+    typedarray_with_one_call_at_the_heap_maximum => "var u = new Uint8Array(10 << 20); for (;;) { u.with(0, 1); }";
+    typedarray_new_from_typedarray_one_call_at_the_heap_maximum => "var u = new Uint8Array(10 << 20); for (;;) { new Uint8Array(u); }";
+    typedarray_to_reversed_one_call_at_the_heap_maximum => "var u = new Uint8Array(10 << 20); for (;;) { u.toReversed(); }";
+    typedarray_with_in_a_loop => "var u = new Uint8Array(1 << 20); for (;;) { u.with(0, 1); }";
+    typedarray_new_from_typedarray_in_a_loop => "var u = new Uint8Array(1 << 20); for (;;) { new Uint8Array(u); }";
+}
+
 // Native consumers of built-in iterators: every step is polled, whatever the iterator walks. A fast array's length can
 // exceed what it holds, and the typed array, string, Map and Set iterators are bounded only by the heap.
 hot_cases! {

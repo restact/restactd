@@ -178,7 +178,7 @@ const BACKSTOP_EXIT: i32 = 97;
 /// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
 /// `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0173) charges its native
 /// builtins by the work they do, so they reach the handler about every 10M fuel; what it does not
-/// charge (one libc bulk call, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
+/// charge (a realloc's copy of a heap-sized block, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
@@ -2473,6 +2473,16 @@ mod builtin_abort_tests {
         regexp_escape => concat!("RegExp.escape(", big!(21), ")");
         // The pattern is compiled once; `source` walks it on every read.
         regexp_source_in_a_loop => "var s = 'a/'; while (s.length < (1 << 15)) s = s + s; var re = new RegExp(s); for (var j = 0; j < 100; j++) re.source";
+        // Characters that cost several times an ASCII one, and the final-sigma scans over case-ignorable characters.
+        string_to_upper_case_latin1 => "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; s.toUpperCase()";
+        string_trim_end_wide_space => "var s = '\\u3000'; while (s.length < (1 << 21)) s = s + s; ('a' + s).trimEnd()";
+        regexp_escape_wide_mid => "var s = '\\u2125'; while (s.length < (1 << 19)) s = s + s; RegExp.escape(s)";
+        string_to_lower_case_sigma_after_apostrophes => "var t = \"'\"; while (t.length < (1 << 21)) t = t + t; ('a' + t + '\\u03a3').toLowerCase()";
+        string_to_lower_case_sigma_after_marks => "var t = '\\u0301'; while (t.length < (1 << 20)) t = t + t; ('a' + t + '\\u03a3').toLowerCase()";
+        string_to_lower_case_sigma_before_marks => "var t = '\\u0301'; while (t.length < (1 << 20)) t = t + t; ('a\\u03a3' + t).toLowerCase()";
+        // Copies that were one memcpy.
+        typedarray_with_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.with(0, 1)";
+        typedarray_new_from_typedarray_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) new Uint8Array(u)";
     }
 
     /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build
@@ -2497,6 +2507,8 @@ mod builtin_abort_tests {
             ("holey fast array iterator", "var a = []; a.length = 2 ** 32 - 1;"),
             ("short back-reference pattern", "var re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s;"),
             ("array-like iterator", "var it = Array.prototype.keys.call({ length: 2 ** 53 - 1 }), o = { size: 0, has() {}, keys: () => it };"),
+            ("case-ignorable strings", "var t = \"'\"; while (t.length < (1 << 21)) t = t + t; var m = '\\u0301'; while (m.length < (1 << 20)) m = m + m;"),
+            ("latin1 and wide space strings", "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; var w = '\\u3000'; while (w.length < (1 << 21)) w = w + w; var x = '\\u2125'; while (x.length < (1 << 19)) x = x + x;"),
         ] {
             expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));
         }

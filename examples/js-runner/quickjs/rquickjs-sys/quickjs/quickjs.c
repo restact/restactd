@@ -8848,23 +8848,37 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_BYTE_LOOP    17 /* a byte copied by the overlapping loop of slice */
 #define JS_POLL_FUEL_SWAP         11 /* an element moved by reverse: a swap is two */
 /* Text builtins are charged by the characters they read, and the ones they write beyond that: */
-#define JS_POLL_FUEL_TRIM           47 /* a white space skipped by trimStart or trimEnd */
-#define JS_POLL_TRIM_FAST           10 /* white space whose charge is JS_POLL_FUEL_MIN or more */
-#define JS_POLL_FUEL_CASE          150 /* a character case-converted into an 8-bit result */
-#define JS_POLL_FUEL_CASE_WIDE     485 /* the same into a wide one */
+#define JS_POLL_FUEL_TRIM           47 /* a white space of an 8-bit string skipped by trimStart or trimEnd */
+#define JS_POLL_TRIM_WIDE_EXTRA      4 /* a white space of U+0100 or above costs this many more of them (up to 248 fuel, U+FEFF) */
+#define JS_POLL_TRIM_FAST ((JS_POLL_FUEL_MIN + JS_POLL_FUEL_TRIM - 1) / JS_POLL_FUEL_TRIM) /* white space whose charge is JS_POLL_FUEL_MIN or more */
+#define JS_POLL_FUEL_CASE          150 /* an ASCII character case-converted */
+#define JS_POLL_FUEL_CASE_NON_ASCII 490 /* a character of a chunk holding one that is not ASCII, beside that: the table search, up to three out */
+#define JS_POLL_FUEL_SIGMA        3000 /* the final-sigma test of a U+03A3 */
+#define JS_POLL_FUEL_IGNORABLE    1500 /* a case-ignorable character that test skips: up to 1,450 with the table search */
+#define JS_POLL_SIGMA_CHUNK        512 /* of them per poll */
+#define JS_POLL_REGEXP_ESCAPE_CHUNK (JS_INTERRUPT_POLL_INTERVAL >> 2) /* characters of RegExp.escape per poll: its dearest cost 2,900 fuel */
 #define JS_POLL_FUEL_WELLFORMED     26 /* a wide character checked by isWellFormed */
-#define JS_POLL_FUEL_TOWELLFORMED   27 /* a wide character of toWellFormed, beside its copy (2 a byte) */
-#define JS_POLL_FUEL_ESCAPE        324 /* a character escape reads */
-#define JS_POLL_FUEL_ESCAPE_OUT    198 /* one it writes beyond the one it read */
+#define JS_POLL_FUEL_TOWELLFORMED   32 /* a wide character of toWellFormed, beside its copy (2 a byte) */
+#define JS_POLL_FUEL_LONE_SURROGATE 40 /* a lone surrogate it replaces, beside that */
+#define JS_POLL_FUEL_ESCAPE        590 /* a character escape reads: up to 69 bytes of memchr, the dearest for '.' */
+#define JS_POLL_FUEL_ESCAPE_OUT     70 /* one it writes beyond the one it read */
 #define JS_POLL_FUEL_UNESCAPE       85 /* a character unescape reads */
+#define JS_POLL_FUEL_UNESCAPE_BAD  150 /* a % it cannot decode, beside that */
 #define JS_POLL_FUEL_ENCODE        100 /* a character encodeURI or encodeURIComponent reads */
-#define JS_POLL_FUEL_ENCODE_OUT    140 /* one it writes beyond the one it read */
+#define JS_POLL_FUEL_ENCODE_MARK_COMPONENT 140 /* one that is not a letter or digit and below U+0100, beside that: the marks scan */
+#define JS_POLL_FUEL_ENCODE_MARK   320 /* the same in encodeURI, which scans the reserved characters too */
+#define JS_POLL_FUEL_ENCODE_OUT     70 /* one it writes beyond the one it read */
 #define JS_POLL_FUEL_DECODE         90 /* a character decodeURI or decodeURIComponent reads */
 #define JS_POLL_FUEL_DECODE_SEQ    175 /* a percent sequence of decodeURI */
 #define JS_POLL_FUEL_DECODE_SEQ_COMPONENT 20 /* and of decodeURIComponent */
 #define JS_POLL_FUEL_REGEXP_ESCAPE 114 /* a character RegExp.escape reads */
 #define JS_POLL_FUEL_REGEXP_ESCAPE_OUT 214 /* one it writes beyond the one it read */
-#define JS_POLL_FUEL_SNPRINTF     2850 /* a character it writes as a \x or \u escape through snprintf, beyond that */
+#define JS_POLL_FUEL_REGEXP_ESCAPE_UNDERSCORE 170 /* an underscore, which the symbol scan passes without writing more */
+#define JS_POLL_FUEL_REGEXP_ESCAPE_X 1350 /* a character it writes as \xHH through snprintf, beside those */
+#define JS_POLL_FUEL_REGEXP_ESCAPE_U 1750 /* as \uHHHH: a white space or a surrogate, whose test searches a table */
+#define JS_POLL_FUEL_REGEXP_ESCAPE_WIDE_LOW  390 /* another wide character, below U+1680: the white space test is dearer the higher it searches, */
+#define JS_POLL_FUEL_REGEXP_ESCAPE_WIDE_MID  750 /* up to U+3000 */
+#define JS_POLL_FUEL_REGEXP_ESCAPE_WIDE_HIGH  70 /* and cheap above it */
 #define JS_POLL_FUEL_SOURCE         96 /* a character of a pattern the source getter reads */
 #define JS_POLL_FUEL_SOURCE_OUT     56 /* one it writes beyond the one it read */
 #define JS_POLL_REVERSE_BIG (JS_INTERRUPT_POLL_INTERVAL << 7) /* elements: a reverse this long polls inside, a shorter one fits under the ceiling */
@@ -8938,8 +8952,9 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
 }
 
 /* One libc memmove, memcpy or memset runs at one fuel a byte, so a call over this many bytes is split, with a poll
-   before each piece: a heap-sized call would otherwise run 25M fuel between two reads of the clock. */
-#define JS_POLL_BULK_CHUNK (1 << 21)
+   before each piece: a heap-sized call would otherwise run 25M fuel between two reads of the clock, and a piece plus
+   the tick it lands in must stay under the 10M ceiling (a tick is 8M). */
+#define JS_POLL_BULK_CHUNK (1 << 20)
 
 static no_inline int js_memmove_chunks(JSContext *ctx, void *dst, const void *src, size_t n)
 {
@@ -48231,6 +48246,7 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
     JSValue ret;
     JSString *p, *q;
     uint32_t c, i, i0, end, n;
+    int nlone;
 
     str = JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(str))
@@ -48270,20 +48286,24 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
     n = p->len;
 again:
     i0 = i;
+    nlone = 0;
     end = n - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : n;
     for (; i < end; i++) {
         c = str16(p)[i];
         if (!is_surrogate(c))
             continue;
+        nlone++;
         if (is_lo_surrogate(c) || i + 1 == n) {
             str16(p)[i] = 0xFFFD;
             continue;
         }
         c = str16(p)[++i];
-        if (!is_lo_surrogate(c))
+        if (is_lo_surrogate(c))
+            nlone--;
+        else
             str16(p)[--i] = 0xFFFD;
     }
-    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_TOWELLFORMED)) {
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_TOWELLFORMED + (int64_t)nlone * JS_POLL_FUEL_LONE_SURROGATE)) {
         JS_FreeValue(ctx, ret);
         return JS_EXCEPTION;
     }
@@ -49223,21 +49243,30 @@ fail:
     return JS_EXCEPTION;
 }
 
+/* lre_is_space, counting in *nw the extra weight of a character that needs the table search */
+static inline int js_trim_is_space(uint32_t c, int *nw)
+{
+    if (c < 256)
+        return lre_is_space_byte(c);
+    *nw += JS_POLL_TRIM_WIDE_EXTRA;
+    return lre_is_space_non_ascii(c);
+}
+
 /* The rest of a run of white space from pos towards limit (forward if dir is 1, else backward), a chunk at a time,
    charged and polled. Returns where the run ends, or -1 if interrupted. */
 static int js_string_trim_run(JSContext *ctx, JSString *p, int pos, int limit, int dir)
 {
     for (;;) {
-        int p0 = pos, e = (limit - pos) * dir > JS_INTERRUPT_POLL_INTERVAL ?
+        int p0 = pos, nw = 0, e = (limit - pos) * dir > JS_INTERRUPT_POLL_INTERVAL ?
             pos + dir * JS_INTERRUPT_POLL_INTERVAL : limit;
         if (dir > 0) {
-            while (pos != e && lre_is_space(string_get(p, pos)))
+            while (pos != e && js_trim_is_space(string_get(p, pos), &nw))
                 pos++;
         } else {
-            while (pos != e && lre_is_space(string_get(p, pos - 1)))
+            while (pos != e && js_trim_is_space(string_get(p, pos - 1), &nw))
                 pos--;
         }
-        if (js_poll_work(ctx, (int64_t)(pos - p0) * dir * JS_POLL_FUEL_TRIM))
+        if (js_poll_work(ctx, ((int64_t)(pos - p0) * dir + nw) * JS_POLL_FUEL_TRIM))
             return -1;
         if (pos != e || e == limit)
             return pos;
@@ -49248,7 +49277,7 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int magic)
 {
     JSValue str, ret;
-    int a, b, lim, len;
+    int a, b, lim, len, nw = 0;
     JSString *p;
 
     str = JS_ToStringCheckObject(ctx, this_val);
@@ -49259,18 +49288,18 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
     b = len = p->len;
     lim = len > JS_INTERRUPT_POLL_INTERVAL ? JS_INTERRUPT_POLL_INTERVAL : len;
     if (magic & 1) {
-        while (a < lim && lre_is_space(string_get(p, a)))
+        while (a < lim && js_trim_is_space(string_get(p, a), &nw))
             a++;
     }
     if (magic & 2) {
-        lim = b - a > JS_INTERRUPT_POLL_INTERVAL ? b - JS_INTERRUPT_POLL_INTERVAL : a;
-        while (b != lim && lre_is_space(string_get(p, b - 1)))
+        lim = max_int(a, b - JS_INTERRUPT_POLL_INTERVAL);
+        while (b != lim && js_trim_is_space(string_get(p, b - 1), &nw))
             b--;
     }
     /* The white space of the two chunks (at most 4,096) is charged once, and under JS_POLL_TRIM_FAST of it not at all
        (as js_poll_work would not); a run that fills a chunk goes on in js_string_trim_run, which charges it by chunks. */
-    if (unlikely(a + len - b >= JS_POLL_TRIM_FAST)) {
-        if (js_poll_small(ctx, ((a + len - b) * JS_POLL_FUEL_TRIM + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT))
+    if (unlikely(a + len - b + nw >= JS_POLL_TRIM_FAST)) {
+        if (js_poll_work(ctx, (int64_t)(a + len - b + nw) * JS_POLL_FUEL_TRIM))
             goto fail;
         if (a == JS_INTERRUPT_POLL_INTERVAL && a < b && (a = js_string_trim_run(ctx, p, a, b, 1)) < 0)
             goto fail;
@@ -49310,31 +49339,54 @@ static int string_prevc(JSString *p, int *pidx)
     return c;
 }
 
-static bool test_final_sigma(JSString *p, int sigma_pos)
+/* Returns 1 for a final sigma, 0 for another, -1 if interrupted. The two scans over case-ignorable characters
+   (marks, apostrophes) are linear in what lies around the sigma, so they are charged and polled a chunk at a time. */
+static int test_final_sigma(JSContext *ctx, JSString *p, int sigma_pos)
 {
-    int k, c1;
+    int k, c1, n;
 
+    if (js_poll_work(ctx, JS_POLL_FUEL_SIGMA))
+        return -1;
     /* before C: skip case ignorable chars and check there is
        a cased letter */
     k = sigma_pos;
+    n = 0;
     for(;;) {
         c1 = string_prevc(p, &k);
         if (!lre_is_case_ignorable(c1))
             break;
+        if (unlikely(++n == JS_POLL_SIGMA_CHUNK)) {
+            n = 0;
+            if (js_poll_work(ctx, (int64_t)JS_POLL_SIGMA_CHUNK * JS_POLL_FUEL_IGNORABLE))
+                return -1;
+        }
     }
+    if (js_poll_work(ctx, (int64_t)n * JS_POLL_FUEL_IGNORABLE))
+        return -1;
     if (!lre_is_cased(c1))
-        return false;
+        return 0;
 
     /* after C: skip case ignorable chars and check there is
        no cased letter */
     k = sigma_pos + 1;
+    n = 0;
     for(;;) {
-        if (k >= p->len)
-            return true;
+        if (k >= p->len) {
+            if (js_poll_work(ctx, (int64_t)n * JS_POLL_FUEL_IGNORABLE))
+                return -1;
+            return 1;
+        }
         c1 = string_getc(p, &k);
         if (!lre_is_case_ignorable(c1))
             break;
+        if (unlikely(++n == JS_POLL_SIGMA_CHUNK)) {
+            n = 0;
+            if (js_poll_work(ctx, (int64_t)JS_POLL_SIGMA_CHUNK * JS_POLL_FUEL_IGNORABLE))
+                return -1;
+        }
     }
+    if (js_poll_work(ctx, (int64_t)n * JS_POLL_FUEL_IGNORABLE))
+        return -1;
     return !lre_is_cased(c1);
 }
 
@@ -49460,7 +49512,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     JSValue val;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int i, i0, end, c, j, l;
+    int i, i0, end, c, j, l, nna;
     uint32_t res[LRE_CC_RES_LEN_MAX];
 
     val = JS_ToStringCheckObject(ctx, this_val);
@@ -49474,21 +49526,28 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     i = 0;
 again:
     i0 = i;
+    nna = 0;
     end = p->len - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : p->len;
     for(; i < end;) {
         c = string_getc(p, &i);
-        if (c == 0x3a3 && to_lower && test_final_sigma(p, i - 1)) {
-            res[0] = 0x3c2; /* final sigma */
-            l = 1;
-        } else {
-            l = lre_case_conv(res, c, to_lower);
+        nna |= c;
+        if (c == 0x3a3 && to_lower) {
+            l = test_final_sigma(ctx, p, i - 1);
+            if (l < 0)
+                goto fail;
+            if (l) {
+                res[0] = 0x3c2; /* final sigma */
+                goto put;
+            }
         }
+        l = lre_case_conv(res, c, to_lower);
+    put:
         for(j = 0; j < l; j++) {
             if (string_buffer_putc(b, res[j]))
                 goto fail;
         }
     }
-    if (js_poll_work(ctx, (int64_t)(i - i0) * (b->is_wide_char ? JS_POLL_FUEL_CASE_WIDE : JS_POLL_FUEL_CASE)))
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_CASE + (nna >= 128 ? (int64_t)(i - i0) * JS_POLL_FUEL_CASE_NON_ASCII : 0)))
         goto fail;
     if (i < p->len)
         goto again;
@@ -50896,7 +50955,7 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     JSValue str, ret;
     JSString *p;
     uint32_t c, i, i0, end;
-    int blen, nsnp;
+    int blen, extra;
     char s[16];
 
     if (!JS_IsString(argv[0]))
@@ -50914,8 +50973,8 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
 again:
     i0 = i;
     blen = b->len;
-    nsnp = 0;
-    end = p->len - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : p->len;
+    extra = 0;
+    end = p->len - i > JS_POLL_REGEXP_ESCAPE_CHUNK ? i + JS_POLL_REGEXP_ESCAPE_CHUNK : p->len;
     for (; i < end; i++) {
         c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
         if (c < 33) {
@@ -50935,24 +50994,28 @@ again:
                 goto hex2;
             } else if (c != '_') {
                 string_buffer_putc8(b, '\\');
+            } else {
+                extra += JS_POLL_FUEL_REGEXP_ESCAPE_UNDERSCORE;
             }
             string_buffer_putc8(b, c);
         } else if (c < 256) {
         hex2:
-            nsnp++;
+            extra += JS_POLL_FUEL_REGEXP_ESCAPE_X;
             snprintf(s, sizeof(s), "\\x%02x", c);
             string_buffer_puts8(b, s);
         } else if (is_surrogate(c) || lre_is_white_space(c) || c == 0xFEFF) {
-            nsnp++;
+            extra += JS_POLL_FUEL_REGEXP_ESCAPE_U;
             snprintf(s, sizeof(s), "\\u%04x", c);
             string_buffer_puts8(b, s);
         } else {
+            extra += c < 0x1680 ? JS_POLL_FUEL_REGEXP_ESCAPE_WIDE_LOW :
+                c < 0x3000 ? JS_POLL_FUEL_REGEXP_ESCAPE_WIDE_MID : JS_POLL_FUEL_REGEXP_ESCAPE_WIDE_HIGH;
             string_buffer_putc16(b, c);
         }
     }
     if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_REGEXP_ESCAPE +
                      (int64_t)(b->len - blen - (int)(i - i0)) * JS_POLL_FUEL_REGEXP_ESCAPE_OUT +
-                     (int64_t)nsnp * JS_POLL_FUEL_SNPRINTF)) {
+                     (int64_t)extra)) {
         string_buffer_free(b);
         JS_FreeValue(ctx, str);
         return JS_EXCEPTION;
@@ -58467,8 +58530,9 @@ fail:
     return JS_EXCEPTION;
 }
 
+/* Aligned like uri_marks, below. */
 static int isUnescaped(int c) {
-    static char const unescaped_chars[] =
+    static char const unescaped_chars[] __attribute__((aligned(16))) =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         "abcdefghijklmnopqrstuvwxyz"
         "0123456789"
@@ -58480,12 +58544,13 @@ static int isUnescaped(int c) {
 /* 16-byte aligned: libc's memchr is fast only when the literal happens to be aligned, so its place must not decide the cost */
 static const char uri_marks[16] __attribute__((aligned(16))) = "-_.!~*'()";
 
-static int isURIUnescaped(int c, int isComponent) {
+/* *nsym counts the characters below U+0100 that are not letters or digits: the ones that reach the memchr */
+static int isURIUnescaped(int c, int isComponent, int *nsym) {
     return c < 0x100 &&
         ((c >= 0x61 && c <= 0x7a) ||
          (c >= 0x41 && c <= 0x5a) ||
          (c >= 0x30 && c <= 0x39) ||
-         memchr(uri_marks, c, 9) != NULL ||
+         (++*nsym, memchr(uri_marks, c, 9) != NULL) ||
          (!isComponent && isURIReserved(c)));
 }
 
@@ -58512,7 +58577,7 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
     JSValue str;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int k, k0, end, blen, c, c1;
+    int k, k0, end, blen, c, c1, nsym;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -58524,11 +58589,12 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
 again:
     k0 = k;
     blen = b->len;
+    nsym = 0;
     end = p->len - k > JS_INTERRUPT_POLL_INTERVAL ? k + JS_INTERRUPT_POLL_INTERVAL : p->len;
     for (; k < end;) {
         c = string_get(p, k);
         k++;
-        if (isURIUnescaped(c, isComponent)) {
+        if (isURIUnescaped(c, isComponent, &nsym)) {
             string_buffer_putc16(b, c);
         } else {
             if (is_lo_surrogate(c)) {
@@ -58567,6 +58633,7 @@ again:
         }
     }
     if (js_poll_work(ctx, (int64_t)(k - k0) * JS_POLL_FUEL_ENCODE +
+                     (int64_t)nsym * (isComponent ? JS_POLL_FUEL_ENCODE_MARK_COMPONENT : JS_POLL_FUEL_ENCODE_MARK) +
                      (int64_t)(b->len - blen - (k - k0)) * JS_POLL_FUEL_ENCODE_OUT))
         goto fail;
     if (k < p->len)
@@ -58626,7 +58693,7 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
     JSValue str;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int i, i0, end, len, c, n;
+    int i, i0, end, len, c, n, nbad;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -58638,6 +58705,7 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
     len = p->len;
 again:
     i0 = i;
+    nbad = 0;
     end = len - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : len;
     for (; i < end; i++) {
         c = string_get(p, i);
@@ -58652,11 +58720,13 @@ again:
             &&  (n = string_get_hex(p, i + 1, 2)) >= 0) {
                 c = n;
                 i += 3 - 1;
+            } else {
+                nbad++;
             }
         }
         string_buffer_putc16(b, c);
     }
-    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_UNESCAPE)) {
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_UNESCAPE + (int64_t)nbad * JS_POLL_FUEL_UNESCAPE_BAD)) {
         JS_FreeValue(ctx, str);
         string_buffer_free(b);
         return JS_EXCEPTION;
@@ -61037,15 +61107,14 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
             abuf->data = bs;
             abuf->byte_length = old_len;
             js_array_buffer_update_typed_arrays(abuf);
-            while (abuf->byte_length < new_len) {
-                int64_t c = new_len - abuf->byte_length;
+            /* the source keeps its length while it is zeroed past: a trip leaves it as the script made it */
+            for (int64_t k = old_len, c; k < new_len; k += c) {
+                c = new_len - k;
                 if (c > JS_POLL_BULK_CHUNK)
                     c = JS_POLL_BULK_CHUNK;
                 if (js_poll_work(ctx, c * JS_POLL_FUEL_COPY))
                     return JS_EXCEPTION;
-                memset(bs + abuf->byte_length, 0, c);
-                abuf->byte_length += c;
-                js_array_buffer_update_typed_arrays(abuf);
+                memset(bs + k, 0, c);
             }
             old_len = new_len;
         } else if (new_len > old_len) {
@@ -61698,8 +61767,12 @@ static JSValue js_typed_array_with(JSContext *ctx, JSValueConst this_val,
     if (copy_len > 0) {
         ta = p->u.typed_array;
         src_abuf = ta->buffer->u.array_buffer;
-        memcpy(abuf->data, src_abuf->data + ta->offset,
-               (size_t)copy_len << size_log2);
+        if (js_memmove_polled(ctx, abuf->data, src_abuf->data + ta->offset,
+                              (size_t)copy_len << size_log2)) {
+            JS_FreeValue(ctx, val);
+            JS_FreeValue(ctx, arr);
+            return JS_EXCEPTION;
+        }
     }
 
     if (JS_SetPropertyInt64(ctx, arr, idx, val) < 0) {
@@ -63309,7 +63382,8 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
         goto fail;
     if (p->class_id == classid) {
         /* same type: copy the content */
-        memcpy(abuf->data, src_abuf->data + ta->offset, abuf->byte_length);
+        if (js_memmove_polled(ctx, abuf->data, src_abuf->data + ta->offset, abuf->byte_length))
+            goto fail;
     } else {
         for(i = 0; i < len; i++) {
             JSValue val;
