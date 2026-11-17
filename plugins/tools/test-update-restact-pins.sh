@@ -374,6 +374,8 @@ leave_alone() { # <label> <line>...
   leave_alone "another repository's command beside ours" "cargo install --git https://github.com/other/x thing && cargo install --locked --git $UR restact"
   leave_alone "the command split from its URL by a blank line" 'Build it with cargo install --locked --git' '' "$UR restact is the repository."
   leave_alone "a crates.io install" "cargo install restact"
+  # shellcheck disable=SC1003 # the trailing backslash is the text under test
+  leave_alone "a command line after a backslash line" 'cargo install --branch main \' "cargo install --locked --git $UR restact"
   leave_alone "a backslash continuation" '```sh' "cargo install --locked --git $UR \\" 'restact' '```'
 }
 # Prose that names cargo-install/head outside the span is never rewritten.

@@ -45,7 +45,8 @@ def _trig(low):
 
 def triggered(line):
     """Judged on the line as written and on a copy with quote, backslash and entity noise removed."""
-    plain = re.sub(r"&#[xX]?[0-9a-fA-F]+;", lambda m: _entity(m.group(0)), line)
+    named = re.sub(r"&[A-Za-z][A-Za-z0-9]*;", "", line)
+    plain = re.sub(r"&#[xX]?[0-9a-fA-F]+;", lambda m: _entity(m.group(0)), named)
     bare = re.sub(r"[\"'\\]", "", plain)
     return _trig(line.lower()) or _trig(bare.lower())
 

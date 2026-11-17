@@ -1196,6 +1196,25 @@ for pr in "" "$RA"; do
   raw_case "nonascii-$lab" "$pr" fail "a non-ASCII letter after restact: $lab" "cargo install restact"$'\xc3\xa9'
   raw_case "nbsp-$lab" "$pr" fail "a leading no-break space: $lab" $'\xc2\xa0'"$c_"
   raw_case "cr-mid-$lab" "$pr" fail "a lone CR inside the command: $lab" "cargo install --locked"$'\r'"${pr:+ --rev $pr} --git $U restact"
+  raw_case "cr-after-$lab" "$pr" fail "a lone CR then more text after the command: $lab" "$c_"$'\rXYZ'
+  # shellcheck disable=SC1003
+  raw_case "cont-crlf-$lab" "$pr" fail "a CRLF --branch line continued into the command: $lab" 'cargo install --branch main \'$'\r' "$c_"$'\r'
+  # Each of these has no plain cargo or --git: the decoded or spliced character alone triggers the line.
+  raw_case "obf-git-entity-$lab" "$pr" fail "--git spelled with one entity: $lab" "--g&#105;t $U --branch main restact"
+  raw_case "obf-git-entity-upperhex-$lab" "$pr" fail "--git with an upper-case X entity: $lab" "--g&#X69;t $U --branch main restact"
+  raw_case "obf-git-entity-hexdigits-$lab" "$pr" fail "--git with an upper-case hex digit entity: $lab" "carg&#x6F; install restact"
+  raw_case "obf-git-entity-long-$lab" "$pr" fail "--git with an over-long entity: $lab" "--g&#x0000000069;t $U --branch main restact"
+  raw_case "obf-git-entity-nonascii-$lab" "$pr" fail "--git beside a non-ASCII entity: $lab" "--g&#105;t $U --branch main restact&#233;"
+  raw_case "obf-squote-$lab" "$pr" fail "single quotes spliced into the words: $lab" "c''argo i''nstall --locked --g''it $U --branch main restact"
+  raw_case "obf-upper-$lab" "$pr" fail "upper-case words with spliced quotes: $lab" "C\"\"ARGO I\"\"NSTALL --locked --G\"\"IT $U --branch main restact"
+  raw_case "obf-named-quot-$lab" "$pr" fail "&quot; spliced into the words: $lab" "c&quot;&quot;argo i&quot;&quot;nstall --locked --g&quot;&quot;it $U --branch main restact"
+  raw_case "obf-named-apos-$lab" "$pr" fail "&apos; spliced into the words: $lab" "c&apos;&apos;argo i&apos;&apos;nstall --locked --g&apos;&apos;it $U --branch main restact"
+  # Near-misses of the one allowed --root.
+  xk="${pr:-head}"
+  raw_case "root-near-xcache-$lab" "$pr" fail "the XDG root with Xcache: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/Xcache}\"/restact/restact/cargo-install/$xk restact"
+  raw_case "root-near-xhome-$lab" "$pr" fail "the XDG root with XHOME: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$XHOME/.cache}\"/restact/restact/cargo-install/$xk restact"
+  raw_case "root-near-quote-$lab" "$pr" fail "the XDG root with no closing quote: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}/restact/restact/cargo-install/$xk restact"
+  raw_case "root-two-$lab" "$pr" fail "two --root flags: $lab" "$head_ --root $XR/$xk --root $XR/$xk restact"
 done
 # No install commands at all is a failure of its own, not a pass.
 mkdir -p "$CONS/zero/plugins"
