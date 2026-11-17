@@ -206,6 +206,8 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
         "input_b64": "",
         "principal": null,
         "required": null,
+        "parent_pid": std::process::id(),
+        "confinement": "skip",
     });
     child
         .stdin

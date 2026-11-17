@@ -481,7 +481,7 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // A worker dies with the server that spawned it, so none outlives it and writes the store after a new
     // server took the directory (ADR-0125 D1). First thing: the kernel's kill follows the parent from here on,
     // and the worker checks it is still the same parent once its request names it (`worker.rs`).
-    if std::env::var_os("RESTACT_WORKER").is_some() {
+    if crate::telemetry::is_worker() {
         crate::confine::die_with_parent();
     }
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
