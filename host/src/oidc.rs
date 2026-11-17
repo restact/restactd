@@ -97,8 +97,8 @@ impl OidcConfig {
 #[derive(Clone, Debug)]
 pub(crate) struct JwksError(pub String);
 
-/// Why an OIDC token was rejected. Mapped to a 401 at the HTTP layer; messages
-/// are coarse on purpose (no token internals).
+/// Why an OIDC token was rejected. Mapped to a 401 at the HTTP layer, except `KeysBusy` (503);
+/// messages are coarse on purpose (no token internals).
 #[derive(Debug)]
 pub(crate) enum OidcError {
     /// The token isn't a well-formed JWT (or its header won't decode).
@@ -644,6 +644,11 @@ impl OidcVerifier {
             Ok(found) => found,
             Err(e) => return Ok(Err(e)),
         };
+        // A key the source no longer carries needs no CPU work: answered here, not on a pool thread.
+        if found.is_none() {
+            self.forget_key(&kid);
+            return Ok(Err(OidcError::UnknownKid));
+        }
         // Signature and claims are microseconds of CPU, kept off the reactor.
         tokio::task::spawn_blocking(move || self.verify_with_jwk(&token, &kid, found, now, true)).await
     }
@@ -681,7 +686,10 @@ impl OidcVerifier {
         let Some(kid) = decode_header(token).ok().and_then(|h| h.kid) else { return };
         match self.provider.begin(&kid, now) {
             // The blocking thread only fetches; a caller already waiting on another's fetch needs nothing.
-            KeyStep::Fetch(claim) => drop(tokio::task::spawn_blocking(move || claim.run())),
+            KeyStep::Fetch(claim) => {
+                drop(tokio::task::spawn_blocking(move || claim.run()));
+                return;
+            }
             KeyStep::Blocking => {}
             KeyStep::Ready(_) | KeyStep::Wait(_) | KeyStep::Busy => return,
         }
@@ -719,6 +727,13 @@ impl OidcVerifier {
         self.verify_with_jwk(token, &kid, found, now, !cached_only)
     }
 
+    /// The JWKS no longer carries this kid: drop its parsed key rather than hold it.
+    fn forget_key(&self, kid: &str) {
+        if let Ok(mut g) = self.keys.lock() {
+            g.remove(kid);
+        }
+    }
+
     /// Signature and claims against the key the source returned. `evict_absent` drops a parsed key
     /// the source no longer carries (the classifier's cached lookup leaves the parsed keys alone).
     fn verify_with_jwk(
@@ -730,11 +745,8 @@ impl OidcVerifier {
         evict_absent: bool,
     ) -> Result<Principal, OidcError> {
         let jwk = found.ok_or_else(|| {
-            // The JWKS no longer carries this kid: drop its parsed key rather than hold it.
             if evict_absent {
-                if let Ok(mut g) = self.keys.lock() {
-                    g.remove(kid);
-                }
+                self.forget_key(kid);
             }
             OidcError::UnknownKid
         })?;
@@ -1257,6 +1269,46 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), waiter.changed()).await.expect("the waiter was never woken");
         drop(waiter);
         assert!(!matches!(p.begin("k", 1_001), KeyStep::Wait(_) | KeyStep::Busy), "the panic left `fetching` set");
+    }
+
+    /// A refresh that owns the fetch runs it and stops: no second blocking task queues behind it.
+    #[test]
+    fn a_refresh_that_owns_the_fetch_starts_no_second_task() {
+        // The endpoint accepts at the TCP level and never answers, so the fetch holds its one thread.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/jwks", l.local_addr().unwrap());
+        let provider = Arc::new(HttpJwksProvider::with_fetch_timeout(url, DEFAULT_JWKS_TTL_SECS, Duration::from_secs(1)));
+        let v = OidcVerifier::new(&cfg(), provider);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(1).enable_all().build().unwrap();
+        rt.block_on(async { v.refresh_detached(RS256_TOKEN, NOW) });
+        assert!(!v.refreshing.load(Ordering::Acquire), "the refresh queued a second task behind the fetch it owns");
+        rt.shutdown_background();
+    }
+
+    /// A waiter of a finished fetch returns no place of the fetch that replaced it.
+    #[test]
+    fn http_provider_a_stale_waiter_does_not_return_a_newer_fetchs_place() {
+        let p = HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS);
+        let claim1 = match p.begin("k", 1_000) {
+            KeyStep::Fetch(c) => c,
+            _ => panic!("a cold cache hands the first caller the fetch"),
+        };
+        let w1 = match p.begin("k", 1_000) {
+            KeyStep::Wait(w) => w,
+            _ => panic!("a second caller waits on the fetch in flight"),
+        };
+        drop(claim1);
+        let claim2 = match p.begin("k", 1_000 + MIN_REFETCH_SECS) {
+            KeyStep::Fetch(c) => c,
+            _ => panic!("the throttle window reopened, so the next caller owns a new fetch"),
+        };
+        let _w2 = match p.begin("k", 1_000 + MIN_REFETCH_SECS) {
+            KeyStep::Wait(w) => w,
+            _ => panic!("a caller waits on the new fetch"),
+        };
+        drop(w1);
+        assert_eq!(p.fetch_waiters(), 1, "the old fetch's waiter returned the new fetch's place");
+        drop(claim2);
     }
 
     #[test]

@@ -662,3 +662,25 @@ fn t7_a_refresh_never_waits_on_a_fetch_in_flight() {
         claimer.abort();
     });
 }
+
+/// A waiter whose fetch never settles ends at the fetch's own deadline: the claim is held unrun, so
+/// no timeout of the HTTP client can settle it first.
+#[test]
+fn t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles() {
+    constrained("t8", async {
+        let key = OidcKey::generate();
+        let server = serve(&key.jwks);
+        let provider = Arc::new(HttpJwksProvider::with_fetch_timeout(server.url.clone(), 3600, Duration::from_millis(300)));
+        let (st, provider) = host_with(&server, 3600, provider);
+        let claim = match provider.begin("unknown-kid-1", now_unix()) {
+            crate::oidc::KeyStep::Fetch(c) => c,
+            _ => panic!("a cold cache hands the first caller the fetch"),
+        };
+        let a = tokio::time::timeout(Duration::from_secs(1), chain(st.clone(), unknown_kid_token()))
+            .await
+            .expect("the waiter outlived the fetch deadline while the fetch never settled");
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(provider.fetch_waiters(), 0, "the answered waiter still holds its place");
+        drop(claim);
+    });
+}
