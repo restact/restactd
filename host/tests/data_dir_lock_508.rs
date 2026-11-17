@@ -544,6 +544,9 @@ fn workers_of(parent: u32) -> Vec<u32> {
     out
 }
 
+/// How long the spinning worker must keep running before the parent is killed.
+const SPIN_SETTLE: Duration = Duration::from_millis(400);
+
 /// A worker keeps the lock past its parent. A verb spins until its wall budget; the parent is
 /// SIGKILLed mid-call; a second host is refused while the worker lives and boots once it has
 /// exited. Timing comes from the worker's pid, not sleeps.
@@ -566,6 +569,7 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
         201
     );
 
+    let before = workers_of(a.pid());
     let url = format!("{}/v1/spin/1:burn", a.base);
     std::thread::spawn(move || {
         let _ = http()
@@ -577,17 +581,28 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     });
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    // Wait for the spinning worker (one of its threads running, state R; the guest may spin on a
-    // thread other than the main one), then take every worker the parent has, so the wait below
-    // covers whichever of them still holds the lock.
-    let workers = loop {
+    // The spinning call's worker is one that did not exist before the POST and has a running thread
+    // in every sample for SPIN_SETTLE. A worker that is still starting, or finishing an unrelated
+    // call, is in state R too but exits at once, and the lock goes with it.
+    let mut candidate: Option<(u32, Instant)> = None;
+    let (spinner, workers) = loop {
         let w = workers_of(a.pid());
-        if w.iter().any(|&p| has_running_thread(p)) {
-            break w;
+        candidate = match candidate {
+            Some((p, since)) if w.contains(&p) && has_running_thread(p) => Some((p, since)),
+            _ => w
+                .iter()
+                .copied()
+                .find(|p| !before.contains(p) && has_running_thread(*p))
+                .map(|p| (p, Instant::now())),
+        };
+        if let Some((p, since)) = candidate {
+            if since.elapsed() >= SPIN_SETTLE {
+                break (p, w);
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "no worker child of {} appeared; stderr:\n{}",
+            "no worker of {} kept running for {SPIN_SETTLE:?}; stderr:\n{}",
             a.pid(),
             a.stderr()
         );
@@ -595,8 +610,8 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     };
     a.crash_and_wait();
     assert!(
-        workers.iter().any(|&w| is_alive(w)),
-        "precondition: a worker of {workers:?} must outlive the SIGKILLed parent"
+        is_alive(spinner),
+        "precondition: the spinning worker {spinner} must outlive the SIGKILLed parent"
     );
 
     expect_refused(
