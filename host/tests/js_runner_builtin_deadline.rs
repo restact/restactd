@@ -815,6 +815,11 @@ hot_cases! {
     iterator_sum_precise_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { Math.sumPrecise(u.values()); }";
 }
 
+// The loop over the collected results of a global replace, with a replacement that has no `$` token.
+hot_cases! {
+    regexp_replace_global_plain_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/a/g, 'c'); }";
+}
+
 // A pattern of thousands of back-references to a capture of 33 to 64 bytes: each that matches is a step. (A capture of 32
 // bytes or less costs about what a few literals do and is not charged; a chain of them is the straight-line residual.)
 hot_cases! {
