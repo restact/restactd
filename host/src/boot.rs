@@ -560,16 +560,11 @@ pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
-const PARENT_DUMPABLE: &str = "RESTACT_PARENT_DUMPABLE";
+pub(crate) const PARENT_DUMPABLE: &str = "RESTACT_PARENT_DUMPABLE";
 
-/// The serving parent's dumpable flag (ADR-0178). Under `RESTACT_ISOLATION=process` a same-uid worker
-/// that escapes its sandbox could otherwise read the parent's `/proc/<pid>/environ` (the HS256 key, the
-/// database URL) and memory, so the parent turns itself non-dumpable before any worker or compile child
-/// exists. `RESTACT_PARENT_DUMPABLE=1` keeps the host and its workers dumpable for gdb, perf and core
-/// dumps; the in-process executor has no outside worker and is left alone. A bad value refuses boot in
-/// both modes. A non-dumpable parent is invisible to `lsof`/`ss -p`/`fuser`, so the suites and
-/// `make kill` find it by a registered pid, a flock-verified lock pid or a process group
-/// (`scripts/lib/test-host.sh`).
+/// The serving parent turns itself non-dumpable under `RESTACT_ISOLATION=process`, before any worker or
+/// compile child exists; `RESTACT_PARENT_DUMPABLE` set to a true value opts the host and its workers out
+/// (ADR-0178). A bad value refuses boot in both modes.
 pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
     let keep_dumpable = env_switch(PARENT_DUMPABLE).map_err(|e| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
@@ -582,7 +577,7 @@ pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
         #[cfg(target_os = "linux")]
         tracing::warn!(
             target: telemetry::facade::TARGET_BOOT,
-            "warning: {PARENT_DUMPABLE} is set, so this process and its workers stay dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
+            "warning: {PARENT_DUMPABLE} is set to a true value, so this process and its workers stay dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
         );
         return Ok(());
     }
@@ -598,11 +593,8 @@ pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
 /// The worker-side hand-over of `RESTACT_PARENT_DUMPABLE`: the parent sets it on a worker only when it opted out.
 pub(crate) const WORKER_DUMPABLE: &str = "RESTACT_WORKER_DUMPABLE";
 
-/// A worker's dumpable flag (ADR-0178): non-dumpable before it reads its request, so a sibling that escaped
-/// its sandbox cannot open this one's `/proc/<pid>/fd/{0,1}` and read the request or forge the reply. exec
-/// resets the flag, so the parent's setting does not carry. The parent's opt-out reaches the worker only as
-/// the explicit `RESTACT_WORKER_DUMPABLE=1` the parent sets on it (`process_exec::worker_command`).
-/// A failure goes to stderr only: stdout carries just the response.
+/// A worker is non-dumpable before it reads its request, unless the parent handed over `WORKER_DUMPABLE=1`
+/// (ADR-0178). Failure goes to stderr only: stdout carries just the response.
 pub(crate) fn apply_worker_dumpable() -> Result<(), BootError> {
     if std::env::var(WORKER_DUMPABLE).as_deref() == Ok("1") {
         return Ok(());

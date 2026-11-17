@@ -258,3 +258,16 @@ fn the_dumpable_opt_out_keeps_a_worker_dumpable() {
     let Some((_h, worker, _reap)) = spinning_worker(&[("RESTACT_PARENT_DUMPABLE", "1")]) else { return };
     assert!(read_environ(worker).is_ok(), "with the opt-out a worker's environ is readable by the same uid");
 }
+
+// The hand-over comes only from the parent's own decision: an inherited value must not reach a worker.
+#[test]
+fn an_inherited_worker_dumpable_value_does_not_reach_a_worker() {
+    let Some((_h, worker, _reap)) = spinning_worker(&[("RESTACT_WORKER_DUMPABLE", "1")]) else { return };
+    assert_eq!(read_environ(worker), Err(std::io::ErrorKind::PermissionDenied), "an inherited RESTACT_WORKER_DUMPABLE=1 must not make a worker dumpable");
+}
+
+#[test]
+fn an_inherited_worker_dumpable_value_with_the_opt_out_set_false_does_not_reach_a_worker() {
+    let Some((_h, worker, _reap)) = spinning_worker(&[("RESTACT_WORKER_DUMPABLE", "1"), ("RESTACT_PARENT_DUMPABLE", "0")]) else { return };
+    assert_eq!(read_environ(worker), Err(std::io::ErrorKind::PermissionDenied), "RESTACT_PARENT_DUMPABLE=0 keeps workers non-dumpable whatever was inherited");
+}

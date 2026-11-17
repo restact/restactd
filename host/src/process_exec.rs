@@ -703,7 +703,7 @@ impl ProcessExecutor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        if crate::boot::env_switch("RESTACT_PARENT_DUMPABLE").unwrap_or(false) {
+        if crate::boot::env_switch(crate::boot::PARENT_DUMPABLE).unwrap_or(false) {
             cmd.env(crate::boot::WORKER_DUMPABLE, "1");
         }
         // The filesystem store dir, when there is one. On the PostgreSQL backend
