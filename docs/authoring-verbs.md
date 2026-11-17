@@ -272,7 +272,7 @@ curl -X POST --data-binary @summarize.wasm \
 ```
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
-depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. See [Architecture → Composition](architecture.md#composition).
+depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. Each edge's kind is recorded when the verb is written, so redeploy a caller after a callee changes kind (a call over a stale function edge is `403` `forbidden-side-effect`). See [Architecture → Composition](architecture.md#composition).
 
 The verb you call may be native: a privileged primitive the platform exposes (an indexed
 cross-user query, a media transform) that your uploaded verb composes but cannot bypass. This is how

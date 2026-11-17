@@ -1226,6 +1226,8 @@ struct HostState {
     call_stack: Arc<CallStack>,
     /// What THIS verb is permitted to call.
     allowed_calls: HashSet<String>,
+    /// The declared edges recorded as action calls; the rest of `allowed_calls` are function calls (ADR-0043).
+    action_calls: HashSet<String>,
     /// This verb's own id — the CONCRETE route this frame was invoked on
     /// (e.g. `ws/x:noisy` for a caller-invented `{id}` segment `x`). Used for
     /// cycle detection and error messages; NEVER for the guest-log line or
@@ -2570,6 +2572,13 @@ impl HostState {
         // Runs-as-caller: the composed verb is checked against the SAME caller,
         // and its authority is attenuated by THIS verb's effective set. The caller's
         // kind is threaded so a `function` can never compose an `action` (C2).
+        // An exact declared edge decides; with none, a `*:` pattern admitted the call, which is an action
+        // call (ADR-0043).
+        let edge_kind = if self.allowed_calls.contains(&verb) && !self.action_calls.contains(&verb) {
+            VerbKind::Function
+        } else {
+            VerbKind::Action
+        };
         let core_result = invoke_core(
             &self.ctx,
             &verb,
@@ -2585,6 +2594,7 @@ impl HostState {
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
+                edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
             },
         );
@@ -4665,12 +4675,21 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
 /// capability set — which flows DOWN the tree as an intersection so a descendant
 /// never exceeds an ancestor — and its kind. A `function` caller may not reach an
 /// `action` (C2); the request root has no caller, so `kind` is `None` there.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CallerCtx {
     caps: CapSet,
     kind: Option<VerbKind>,
+    /// The edge that admitted this call, `None` for a root (ADR-0043).
+    edge: Option<CallEdge>,
     /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
     under_http: bool,
+}
+
+/// The declared edge a composed call travels, with the route of the verb that declared it.
+#[derive(Clone)]
+struct CallEdge {
+    kind: VerbKind,
+    caller: String,
 }
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
@@ -4819,6 +4838,17 @@ fn invoke_core_resolved(
         return Err(InvokeError::FunctionSideEffect(format!(
             "a function may not invoke the action '{route}'"
         )));
+    }
+
+    // An edge recorded as a function call refuses a target that is an action now, until the caller is
+    // written again (ADR-0043); after C5 and before the execute policy.
+    if let Some(edge) = &caller.edge {
+        if edge.kind == VerbKind::Function && dv.kind == VerbKind::Action {
+            return Err(InvokeError::FunctionSideEffect(format!(
+                "'{route}' is an action, but '{}' recorded this call as a function call when its record was last written; write '{}' again to record the edge's current kind",
+                edge.caller, edge.caller
+            )));
+        }
     }
 
     // D7 is decided here, on the record that runs, so a callee redeployed as an action between a
@@ -5047,6 +5077,7 @@ fn invoke_core_resolved(
                 delegation_refusal: delegation_refusal.clone(),
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
+                action_calls: dv.action_calls.clone(),
                 verb: route.to_string(),
                 // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
                 // pattern, never the caller's concrete route — from
@@ -5454,6 +5485,7 @@ fn invoke_native(
         delegation_refusal: delegation_refusal.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
+        action_calls: dv.action_calls.clone(),
         verb: route.to_string(),
         // ADR-0100 D6 fix round (B1/B2): the host-minted deployed pattern,
         // never the caller's concrete route. Native verbs never call
@@ -6218,6 +6250,7 @@ fn run_tree(
     let root = CallerCtx {
         caps: CapSet::all(),
         kind: None,
+        edge: None,
         under_http: false,
     };
     let result = invoke_core_resolved(
@@ -6737,6 +6770,7 @@ mod llm_call_site_tests {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
             route_pattern: "ws/1/verbs/caller".to_string(),
             kind,
@@ -6946,6 +6980,7 @@ mod script_blob_read_tests {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "ws/1/verbs/reader".to_string(),
             route_pattern: "ws/1/verbs/reader".to_string(),
             kind,

@@ -6722,6 +6722,73 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.skip("AUTHZ/OWNER-GIVER-CODE", "needs a JS source tier");
     }
 
+    // Each declared call's kind is recorded when the caller is written (ADR-0043, draft "The `calls`
+    // parameter"), and the list is split on a literal `,` before an entry is decoded.
+    if has_js {
+        let call_graph = |c: &Client, route: &str| -> Result<Vec<(String, String)>, String> {
+            let d = c.send("GET", "/.well-known/restact", &[("authorization", ah.as_str())], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
+                .ok_or_else(|| format!("{route} is missing from discovery"))?;
+            let mut edges: Vec<(String, String)> = entry["verb"]["callGraph"]
+                .as_array()
+                .ok_or("no callGraph")?
+                .iter()
+                .map(|e| (e["verb"].as_str().unwrap_or("").to_string(), e["kind"].as_str().unwrap_or("").to_string()))
+                .collect();
+            edges.sort();
+            Ok(edges)
+        };
+        r.run("COMPOSE/EDGE-KIND", Level::Optional("composition"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let go = [("authorization", ah.as_str())];
+            let deploy = |q: &str, src: &str| status(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?, 201);
+            let t_fn = r#"function invoke(i){ return "t-fn-ran"; }"#;
+            let t_act = r#"function invoke(i){ return "t-act-ran"; }"#;
+            let caller = r#"function invoke(i){ return compose("ek:t", "{}"); }"#;
+            deploy("verb=ek:t&kind=function", t_fn)?;
+            deploy("verb=ek:a&kind=action&calls=ek:t", caller)?;
+            let ok = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&ok, 200).and_then(|_| contains(&ok.body, "t-fn-ran"))?;
+            // The target becomes an action: the edge was recorded as a function call, so it is refused.
+            deploy("verb=ek:t&kind=action", t_act)?;
+            let stale = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&stale, 403).and_then(|_| contains(&stale.body, "forbidden-side-effect"))?;
+            if stale.body.contains("t-act-ran") {
+                return Err(format!("the target must not run: {}", truncate(&stale.body)));
+            }
+            let want = vec![("ek:t".to_string(), "function".to_string())];
+            if call_graph(c, "ek:a")? != want {
+                return Err(format!("discovery must keep the recorded kind: {:?}", call_graph(c, "ek:a")?));
+            }
+            // Writing the caller again records the edge as an action call.
+            deploy("verb=ek:a&kind=action&calls=ek:t", caller)?;
+            let again = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&again, 200).and_then(|_| contains(&again.body, "t-act-ran"))
+        });
+        r.run("COMPOSE/CALLS-COMMA", Level::Optional("composition"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let src = r#"function invoke(i){ return "x"; }"#;
+            status(
+                &c.send("POST", "/v1/modules?verb=ekc:a&kind=action&calls=ekc%2Cx:go,ekc:t&exec=public&lang=text/javascript&wall_ms=30000", &ha, Some(src.as_bytes()))?,
+                201,
+            )?;
+            let got: Vec<String> = call_graph(c, "ekc:a")?.into_iter().map(|(v, _)| v).collect();
+            let want = vec!["ekc,x:go".to_string(), "ekc:t".to_string()];
+            if got == want {
+                Ok(())
+            } else {
+                Err(format!("the list splits before it decodes: wanted {want:?}, got {got:?}"))
+            }
+        });
+    } else {
+        r.skip("COMPOSE/EDGE-KIND", "needs a JS source tier");
+        r.skip("COMPOSE/CALLS-COMMA", "needs a JS source tier");
+    }
+
     // ADR-0111 D3/D5 (restact#254): the operator-only `admin-reown` recovery route. The runner
     // reads the operator's bearer from RESTACT_TOKEN_OPERATOR (the script mints it and starts
     // both backends with RESTACT_ADMIN_REOWN naming that subject); without it both checks skip.

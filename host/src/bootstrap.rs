@@ -154,6 +154,8 @@ impl BootVerb {
             memory_bytes,
             wall_clock_ms,
             allowed_calls,
+            // Derived at the write from the registry, like `imports`.
+            action_calls: _,
             imports,
             source_media_type,
             created_at_unix: _,
@@ -753,6 +755,20 @@ mod tests {
             "produces": v.produces,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_hosts_own_call_lists_are_canonical() {
+        let mut paths = BootPaths::from_env();
+        paths.demo_wasm = Some("demo.wasm".into());
+        let verbs: Vec<BootVerb> =
+            [paths.demo_verbs(), paths.js_verbs(), paths.py_verbs(), paths.render_verbs()].into_iter().flatten().collect();
+        assert!(verbs.iter().any(|v| !v.allowed_calls.is_empty()), "control: some boot verb declares a call");
+        for v in &verbs {
+            for c in v.allowed_calls {
+                assert_eq!(crate::management::canonical_call_entry(c), *c, "{} declares '{c}' in a non-canonical spelling", v.route);
+            }
+        }
     }
 
     #[test]
