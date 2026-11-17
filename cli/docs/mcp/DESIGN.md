@@ -594,7 +594,13 @@ Per host call, first match wins:
 1. The MCP request's own `Authorization: Bearer <token>` header (HTTP transport only — extracted
    per the mechanism above; never present on stdio).
 2. `RESTACT_MCP_BEARER_<NAME>` for the specific host the call is routed to (multi-host only).
-3. `RESTACT_MCP_BEARER` (the global fallback, same as M0–M3).
+3. `RESTACT_MCP_BEARER` (the global fallback). With one host this is the plain fallback. With two or
+   more hosts it applies to a host without its own token only when
+   `RESTACT_MCP_SHARED_BEARER=1`; without that switch, a global token plus any host lacking a
+   `RESTACT_MCP_BEARER_<NAME>` is a startup refusal, over stdio and under `RESTACT_MCP_LISTEN`
+   alike. The error names each such host and both fixes: set a per-host token, or set
+   `RESTACT_MCP_SHARED_BEARER`. A listener additionally needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`;
+   neither switch implies the other.
 4. Anonymous — no `Authorization` header sent to the host at all.
 
 Only Bearer-scheme `Authorization` headers are read; a non-Bearer scheme (`Basic`, `Digest`, …) is
@@ -620,10 +626,18 @@ parts. This was chosen over a transport secret or a 0600 Unix socket for now: it
 credential to manage and leaves the per-client `Authorization` flow as it was. A listener with
 neither part, and stdio, are unchanged.
 
+**Residual: a client's token follows the host a call addresses.** The bridge cannot tell which host
+issued a client's token, so a call that addresses a host sends the client's `Authorization` header to
+it. The same holds for a built-in tool (deploy, data, admin, `invoke_verb`) called without `host`: it
+goes to the first configured host and carries the client's token. A host also writes its own tool
+descriptions, so a hostile host can lure an agent into calling one of its tools and receive the token
+that way. Listing no longer leaks it, since fan-out calls never carry the client's header. The stricter
+option, a per-host passthrough opt-in (for example `RESTACT_MCP_PASSTHROUGH_<NAME>`), is not built.
+
 ### Multi-host: naming, routing, and the no-cursor-multiplexing decision
 
 `RESTACT_MCP_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `RESTACT_MCP_HOST_URL` entirely
-when set (names `^[a-zA-Z0-9_-]{1,32}$`; duplicate/empty name or URL is a startup error). **Any**
+when set (names `^[a-zA-Z0-9_-]{1,32}$` that contain no `--` and do not end in `-`, since tool names are `<name>--<tool>`; duplicate/empty name or URL is a startup error). **Any**
 named entry — even a single one — switches the bridge into multi-host mode; a bare
 `RESTACT_MCP_HOST_URL` (or the default) stays single-host with zero prefixes anywhere, bit-for-bit
 the M0–M3 behavior. This mirrors M0's "encode as little as possible" posture: multi-host naming is
@@ -704,12 +718,20 @@ host B: 201 Created                                   -- lands on host B, NOT th
 
 - **Multi-host `resources/list` has no cursor/pagination** (see above) — accepted scope cut, not
   planned for a fix absent a concrete deployment that needs it.
-- **A passed-through bearer is forwarded to whichever host the call routes to, with no per-host
-  audience check.** In multi-host mode the bridge cannot verify which host a caller's token was
-  actually minted for; forwarding the one token the caller presented to whichever host the tool
-  name resolves to is the direct reading of runs-as-caller, but it is a token-audience smell. A future refinement is a per-host passthrough opt-out (e.g. "only forward
-  headers to host X"); not blocking for this milestone since every host still independently
-  authorizes (or rejects) whatever bearer arrives, the same as it always has.
+- **A passed-through bearer goes to one host at a time.** With several hosts under
+  `RESTACT_MCP_LISTEN`, a client's own `Authorization` header is forwarded only on a call that
+  addresses exactly one host (a tool call, or a resource read of a URI naming one host), and only
+  to that host. Calls that fan out to every host (`tools/list`, `resources/list`,
+  `resources/templates/list`, the guide read, the OpenAPI fetch while the catalog is built) never
+  carry the client's header; each host gets its own `RESTACT_MCP_BEARER_<NAME>` or no token.
+  Single-host mode is unchanged.
+- **Listing shows what each host's configured token sees.** Because discovery is filtered per
+  caller, `tools/list` and `resources/list` in multi-host listen mode reflect the per-host tokens,
+  not the client's own view. A client sees its own view of a host only through a call it makes.
+- **The bridge cannot tell which host issued a client's token.** A tool call addressed to host B
+  carries the client's header to B, even if the token was minted for host A; B authorizes or
+  rejects it as it would any bearer. A per-host passthrough opt-in is the stricter option and is
+  not built.
 - **No axum middleware / pre-validated auth state.** The bridge reads the raw `Authorization` header
   verbatim and forwards it; it does not parse, validate, or cache anything about it (consistent with
   that the bridge holds no authority beyond its configured token and file root). An operator wanting request-level
