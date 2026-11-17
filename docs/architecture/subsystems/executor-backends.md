@@ -10,6 +10,7 @@ sources:
   - path: host/src/compile_cache/slots.rs
   - path: host/src/compile_cache/markers.rs
   - path: host/src/boot.rs
+  - path: host/src/confine.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs

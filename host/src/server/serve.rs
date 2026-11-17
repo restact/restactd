@@ -443,12 +443,29 @@ pub(crate) async fn serve(
         return Err(BootError::refused("RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"));
     }
     let process_isolation = isolate;
+    // A junk value refuses boot in either executor mode; the mode only acts under process isolation.
+    let confinement_mode = match std::env::var(confine::VARIABLE) {
+        Ok(v) => confine::ConfinementMode::parse(Some(&v), process_isolation),
+        Err(std::env::VarError::NotPresent) => confine::ConfinementMode::parse(None, process_isolation),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{} is not valid UTF-8", confine::VARIABLE)),
+    }
+    .map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })?;
     let exec: Arc<dyn Executor> = if process_isolation {
         println!(
             "isolation: per-request worker process{}",
             if pg_active { ", postgresql-backed" } else { "" }
         );
         telemetry::facade::set_isolation_posture("process");
+        // The worker applies this plan to itself once it is wired in; boot decides and reports it now.
+        let _worker_confinement = boot::plan_worker_confinement(
+            confinement_mode,
+            data_dir.as_deref(),
+            if pg_active { pg_url.as_deref() } else { None },
+            wexec.compile_cache_root(),
+        )?;
         // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the
         // worker then inherits `RESTACT_DATABASE_URL`; with a directory it is stripped.
         Arc::new(process_exec::ProcessExecutor::new(

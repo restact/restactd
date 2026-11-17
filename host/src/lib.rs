@@ -71,6 +71,7 @@ mod compile_cache;
 // The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
 #[allow(dead_code)]
 mod compile_child;
+mod confine;
 mod coordinator;
 mod data_plane;
 mod datadir_lock;

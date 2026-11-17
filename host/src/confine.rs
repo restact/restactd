@@ -1,0 +1,441 @@
+//! Landlock confinement of the isolation worker (restactd#1512).
+//!
+//! A worker runs verb code and the Wasmtime/Cranelift stack, so an escape lands in a process with the
+//! server's uid. [`ConfinePlan`] is the pure description of what that process may still touch, per store
+//! kind; [`ConfinePlan::apply`] turns it into a kernel domain on the calling thread. A Landlock domain
+//! also cuts procfs and ptrace access to every process outside it, which closes the parent's
+//! `/proc/<ppid>/environ` without making the parent non-dumpable.
+//!
+//! The plan only ever lists rights the probed kernel ABI has, so `required` is "the whole plan is
+//! enforced" and the boot line can name exactly what is on.
+
+use std::path::{Component, Path, PathBuf};
+
+/// The variable that selects the mode.
+pub(crate) const VARIABLE: &str = "RESTACT_WORKER_CONFINEMENT";
+
+/// The newest ABI the landlock crate can express; a newer kernel is treated as this one.
+// Used by `apply`, which the worker calls once it is wired in; until then only tests reach it.
+#[allow(dead_code)]
+const CRATE_MAX_ABI: u32 = 9;
+
+/// What boot does about confining the workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementMode {
+    /// Workers run unconfined.
+    Off,
+    /// Confine when the kernel can; warn and run unconfined when it cannot.
+    BestEffort,
+    /// Confine, and refuse to start when the kernel cannot.
+    Required,
+}
+
+impl ConfinementMode {
+    /// Parse the variable. Unset is `required` under process isolation (the operator chose isolation for its
+    /// boundary, so an unavailable kernel fails closed) and `off` in-process, where no worker exists.
+    pub fn parse(raw: Option<&str>, process_isolation: bool) -> Result<Self, String> {
+        match raw {
+            None => Ok(if process_isolation { Self::Required } else { Self::Off }),
+            Some("off") => Ok(Self::Off),
+            Some("best-effort") => Ok(Self::BestEffort),
+            Some("required") => Ok(Self::Required),
+            Some(other) => Err(format!("{VARIABLE}={other:?} is not a known value; set it to `off`, `best-effort` or `required`")),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::BestEffort => "best-effort",
+            Self::Required => "required",
+        }
+    }
+}
+
+/// Which store the worker opens, and so what filesystem and network it keeps.
+#[derive(Debug, Clone)]
+pub enum StoreInputs {
+    /// A filesystem store: read-write on `root`, no TCP.
+    Fs { root: PathBuf },
+    /// PostgreSQL: TCP to `port` only, plus read on the TLS and socket paths the URL names.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    Pg { port: u16, extra_read: Vec<PathBuf> },
+    /// No durable store (nothing to open under isolation, kept for the plan's completeness).
+    Mem,
+}
+
+/// Everything [`ConfinePlan::for_worker`] reads. Paths are absolute.
+#[derive(Debug, Clone)]
+pub struct PlanInputs {
+    /// The kernel's Landlock ABI, from [`kernel_abi`].
+    pub abi: u32,
+    pub store: StoreInputs,
+    /// The compile-cache root, when the cache is on.
+    pub compile_cache_root: Option<PathBuf>,
+    /// The binary a worker re-execs as its compile child.
+    pub exe: PathBuf,
+    /// Secret-bearing paths no grant may cover (D5): the secrets files, the key directory, the cache key file.
+    pub withheld: Vec<PathBuf>,
+}
+
+/// One filesystem grant. A grant on a directory covers everything beneath it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsGrant {
+    pub path: PathBuf,
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+    /// A system path that may be absent on this host: skipped when missing rather than refusing.
+    pub optional: bool,
+    /// Connecting to a pathname UNIX socket beneath the path (a PostgreSQL socket directory), ABI 9+.
+    pub unix_connect: bool,
+    /// Why the worker needs it.
+    pub why: &'static str,
+}
+
+/// The ruleset the worker applies to itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinePlan {
+    pub abi: u32,
+    pub fs: Vec<FsGrant>,
+    /// TCP `bind`/`connect` are handled (so denied unless a port is listed).
+    pub handles_tcp: bool,
+    pub tcp_connect_ports: Vec<u16>,
+    pub scope_signal: bool,
+    pub scope_abstract_unix: bool,
+}
+
+/// Why no plan could be made.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlanError {
+    /// A secret-bearing path resolves at or beneath a grant, so an escaped worker could read it (D5).
+    SecretUnderGrant { secret: PathBuf, grant: PathBuf },
+    /// A path was relative; a grant is an inode, so it must name one unambiguously.
+    NotAbsolute(PathBuf),
+    /// The kernel offers no Landlock.
+    NoLandlock,
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SecretUnderGrant { secret, grant } => write!(
+                f,
+                "{} lies beneath the worker grant {}, so a confined worker could still read it; keep secrets outside the data directory, the compile cache and any TLS read path",
+                secret.display(),
+                grant.display()
+            ),
+            Self::NotAbsolute(p) => write!(f, "{} is not an absolute path", p.display()),
+            Self::NoLandlock => f.write_str("the kernel offers no Landlock"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+fn grant(path: impl Into<PathBuf>, read: bool, write: bool, exec: bool, optional: bool, why: &'static str) -> FsGrant {
+    FsGrant { path: path.into(), read, write, exec, optional, unix_connect: false, why }
+}
+
+/// Paths a PostgreSQL worker reads lazily: name resolution (`libnss_*` are `dlopen`ed on first lookup, which
+/// happens after the domain is applied) and the TLS trust store. Each is a file or a narrow directory, never
+/// all of `/etc`, so an operator's secrets under `/etc/<app>/` stay outside the plan.
+const PG_SYSTEM_READ: &[(&str, &str)] = &[
+    ("/etc/resolv.conf", "DNS: the resolver's nameservers"),
+    ("/etc/hosts", "name resolution: static hosts"),
+    ("/etc/nsswitch.conf", "name resolution: the lookup order"),
+    ("/etc/host.conf", "name resolution: resolver options"),
+    ("/etc/gai.conf", "name resolution: address ordering"),
+    ("/etc/services", "name resolution: service names"),
+    ("/etc/protocols", "name resolution: protocol names"),
+    ("/etc/ssl", "TLS: the trust store and its symlinks"),
+    ("/etc/pki", "TLS: the trust store on RPM distributions"),
+    ("/etc/ca-certificates", "TLS: the trust store configuration"),
+    ("/usr/share/ca-certificates", "TLS: where Debian's /etc/ssl/certs links point"),
+    ("/usr/share/pki", "TLS: where RPM distributions' trust links point"),
+];
+
+impl ConfinePlan {
+    /// The plan for one worker, or the first reason there is none. Pure apart from resolving symlinks in the
+    /// D5 check; nothing here touches the kernel.
+    pub fn for_worker(i: &PlanInputs) -> Result<ConfinePlan, PlanError> {
+        if i.abi == 0 {
+            return Err(PlanError::NoLandlock);
+        }
+        let mut fs: Vec<FsGrant> = Vec::new();
+
+        // The compile child is this same binary, re-exec'd after the domain is applied.
+        fs.push(grant(&i.exe, true, false, true, false, "the compile child re-execs this binary"));
+        // ld.so, libc and any library the child or a lazy `dlopen` loads; Landlock checks Execute on the
+        // interpreter and on the binary at exec time. `/lib` and `/lib64` are symlinks on merged-usr hosts.
+        for lib in ["/usr/lib", "/lib", "/usr/lib64", "/lib64"] {
+            fs.push(grant(lib, true, false, true, true, "the dynamic loader and libraries for the compile child and lazy loads"));
+        }
+        fs.push(grant("/etc/ld.so.cache", true, false, false, true, "the loader's library cache at the compile child's exec"));
+        fs.push(grant("/etc/ld.so.preload", true, false, false, true, "the loader reads it at exec when the host has one"));
+        fs.push(grant("/dev/null", true, true, false, true, "the compile child's stdio is /dev/null"));
+        fs.push(grant("/dev/urandom", true, false, false, true, "the random source when getrandom is unavailable"));
+        // Read-only: the compile child's own `/proc/<pid>` (its memory-map check, ADR-0164). Landlock still
+        // refuses every process outside the domain through its ptrace rule, so this does not reopen the
+        // parent's `environ`; the probe test pins that.
+        fs.push(grant("/proc", true, false, false, true, "the compile child reads its own /proc/<pid> (needed until workers stop compiling)"));
+
+        let mut tcp_connect_ports = Vec::new();
+        match &i.store {
+            StoreInputs::Fs { root } => {
+                fs.push(grant(root, true, true, false, false, "the filesystem store: objects, blobs, manifests and their atomic replace"));
+            }
+            StoreInputs::Pg { port, extra_read } => {
+                tcp_connect_ports.push(*port);
+                for (p, why) in PG_SYSTEM_READ {
+                    fs.push(grant(*p, true, false, false, true, why));
+                }
+                for p in extra_read {
+                    let mut g = grant(p, true, false, false, true, "a TLS or socket path the database URL names");
+                    // The URL's `host=` names a UNIX-socket directory (or the socket itself); a certificate is a plain file.
+                    g.unix_connect = is_dir_or_socket(p);
+                    fs.push(g);
+                }
+            }
+            StoreInputs::Mem => {}
+        }
+        if let Some(root) = &i.compile_cache_root {
+            fs.push(grant(root, true, true, false, false, "the compile cache: entries, the in-flight directory and the slot files"));
+        }
+
+        for p in fs.iter().map(|g| &g.path).chain(&i.withheld) {
+            if !p.is_absolute() {
+                return Err(PlanError::NotAbsolute(p.clone()));
+            }
+        }
+        // D5: every secret must lie outside every grant, so a grant can never be the way an escaped worker
+        // reads a key. Compared on resolved paths, by component, never by string prefix.
+        for secret in &i.withheld {
+            let resolved = resolve(secret);
+            for g in &fs {
+                if resolved.starts_with(resolve(&g.path)) {
+                    return Err(PlanError::SecretUnderGrant { secret: secret.clone(), grant: g.path.clone() });
+                }
+            }
+        }
+
+        Ok(ConfinePlan {
+            abi: i.abi,
+            fs,
+            handles_tcp: i.abi >= 4,
+            tcp_connect_ports,
+            scope_signal: i.abi >= 6,
+            scope_abstract_unix: i.abi >= 6,
+        })
+    }
+
+    /// The rights that are on, for the boot line. Names only rights this ABI has.
+    pub fn describe(&self) -> String {
+        let mut rights = vec!["fs"];
+        let a = self.abi;
+        for (min, name) in [(2, "refer"), (3, "truncate"), (5, "ioctl-dev")] {
+            if a >= min {
+                rights.push(name);
+            }
+        }
+        if self.handles_tcp {
+            rights.push("tcp");
+        }
+        if self.scope_signal {
+            rights.push("signal");
+        }
+        if self.scope_abstract_unix {
+            rights.push("abstract-unix");
+        }
+        if a >= 9 {
+            rights.push("resolve-unix");
+        }
+        format!("landlock abi {a} ({})", rights.join(", "))
+    }
+
+    /// One line per grant with its reason, for a debug log.
+    pub fn explain(&self) -> Vec<String> {
+        self.fs
+            .iter()
+            .map(|g| {
+                let rights = format!("{}{}{}", if g.read { "r" } else { "-" }, if g.write { "w" } else { "-" }, if g.exec { "x" } else { "-" });
+                format!("{rights} {}: {}", g.path.display(), g.why)
+            })
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+fn is_dir_or_socket(p: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_dir() || m.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn is_dir_or_socket(p: &Path) -> bool {
+    p.is_dir()
+}
+
+/// Resolve what exists (symlinks included) and keep the rest lexically, so a path that does not exist yet
+/// compares by where it will be. `..` in the missing part is collapsed.
+fn resolve(p: &Path) -> PathBuf {
+    if let Ok(c) = p.canonicalize() {
+        return c;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p;
+    loop {
+        match cur.canonicalize() {
+            Ok(mut base) => {
+                for part in missing.iter().rev() {
+                    if part == ".." {
+                        base.pop();
+                    } else if part != "." {
+                        base.push(part);
+                    }
+                }
+                return base;
+            }
+            Err(_) => match (cur.parent(), cur.components().next_back()) {
+                (Some(parent), Some(Component::Normal(name))) => {
+                    missing.push(name.to_owned());
+                    cur = parent;
+                }
+                (Some(parent), Some(Component::ParentDir)) => {
+                    missing.push("..".into());
+                    cur = parent;
+                }
+                (Some(parent), Some(Component::CurDir)) => cur = parent,
+                _ => return p.to_path_buf(),
+            },
+        }
+    }
+}
+
+// `apply` and its helpers have no caller until the worker applies its plan; tests exercise them.
+#[allow(dead_code)]
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{ConfinePlan, FsGrant, CRATE_MAX_ABI};
+    use landlock::{
+        make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+        RulesetError, RulesetStatus, Scope, ABI,
+    };
+
+    fn crate_abi(n: u32) -> ABI {
+        ABI::from(n.min(CRATE_MAX_ABI) as i32)
+    }
+
+    /// The highest Landlock ABI the kernel offers that this build can tell apart, `None` when Landlock is
+    /// absent, disabled or blocked by a seccomp profile. The crate keeps its own version query private, so each
+    /// level is asked whether its newest right can be handled under a hard requirement; no ruleset is created
+    /// and nothing is restricted. Levels 7 and 8 add nothing this host uses and read as 6.
+    pub fn kernel_abi() -> Option<u32> {
+        let strict = || Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
+        type Probe = Box<dyn Fn() -> Result<(), RulesetError>>;
+        let probes: [(u32, Probe); 7] = [
+            (1, Box::new(move || strict().handle_access(AccessFs::from_all(ABI::V1)).map(drop))),
+            (2, Box::new(move || strict().handle_access(AccessFs::from_all(ABI::V2)).map(drop))),
+            (3, Box::new(move || strict().handle_access(AccessFs::from_all(ABI::V3)).map(drop))),
+            (4, Box::new(move || strict().handle_access(AccessNet::from_all(ABI::V4)).map(drop))),
+            (5, Box::new(move || strict().handle_access(AccessFs::from_all(ABI::V5)).map(drop))),
+            (6, Box::new(move || strict().scope(Scope::from_all(ABI::V6)).map(drop))),
+            (9, Box::new(move || strict().handle_access(AccessFs::from_all(ABI::V9)).map(drop))),
+        ];
+        probes.iter().take_while(|(_, ok)| ok().is_ok()).last().map(|(n, _)| *n)
+    }
+
+    fn access_for(g: &FsGrant, abi: ABI, is_dir: bool) -> BitFlags<AccessFs> {
+        let mut a = BitFlags::empty();
+        if g.read {
+            a |= make_bitflags!(AccessFs::{ReadFile | ReadDir});
+        }
+        if g.exec {
+            a |= AccessFs::Execute;
+        }
+        if g.write {
+            a |= make_bitflags!(AccessFs::{WriteFile | RemoveDir | RemoveFile | MakeDir | MakeReg});
+            // A cross-directory rename (the compile cache publishes from `inflight/`) needs Refer.
+            if abi >= ABI::V2 {
+                a |= AccessFs::Refer;
+            }
+            if abi >= ABI::V3 {
+                a |= AccessFs::Truncate;
+            }
+        }
+        if g.unix_connect && abi >= ABI::V9 {
+            a |= AccessFs::ResolveUnix;
+        }
+        if is_dir {
+            a
+        } else {
+            a & AccessFs::from_file(abi)
+        }
+    }
+
+    impl ConfinePlan {
+        /// Restrict the calling thread, and every thread and child it creates afterwards, to this plan. The
+        /// caller must be single-threaded (a sibling thread keeps no domain). Everything in the plan is
+        /// required: a right the kernel lacks, or a rule that cannot be added, is an error and nothing is
+        /// half-applied beyond the ruleset the kernel already holds.
+        pub fn apply(&self) -> Result<(), String> {
+            let abi = crate_abi(self.abi);
+            let err = |what: &str, e: &dyn std::fmt::Display| format!("worker confinement: {what}: {e}");
+            let mut rs = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
+            rs = rs.handle_access(AccessFs::from_all(abi)).map_err(|e| err("handling the filesystem rights", &e))?;
+            if self.handles_tcp {
+                rs = rs.handle_access(AccessNet::from_all(abi)).map_err(|e| err("handling TCP", &e))?;
+            }
+            let mut scopes = BitFlags::<Scope>::empty();
+            if self.scope_signal {
+                scopes |= Scope::Signal;
+            }
+            if self.scope_abstract_unix {
+                scopes |= Scope::AbstractUnixSocket;
+            }
+            if !scopes.is_empty() {
+                rs = rs.scope(scopes).map_err(|e| err("scoping signals and abstract sockets", &e))?;
+            }
+            let mut created = rs.create().map_err(|e| err("creating the ruleset", &e))?;
+            for g in &self.fs {
+                let fd = match PathFd::new(&g.path) {
+                    Ok(fd) => fd,
+                    Err(_) if g.optional => continue,
+                    Err(e) => return Err(err(&format!("granting {}", g.path.display()), &e)),
+                };
+                let is_dir = std::fs::metadata(&g.path).map(|m| m.is_dir()).unwrap_or(true);
+                created = created
+                    .add_rule(PathBeneath::new(fd, access_for(g, abi, is_dir)))
+                    .map_err(|e| err(&format!("granting {}", g.path.display()), &e))?;
+            }
+            for port in &self.tcp_connect_ports {
+                created = created.add_rule(NetPort::new(*port, AccessNet::ConnectTcp)).map_err(|e| err(&format!("allowing TCP port {port}"), &e))?;
+            }
+            let status = created.restrict_self().map_err(|e| err("restricting this thread", &e))?;
+            if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+                return Err(format!("worker confinement: the kernel enforced only part of the plan ({:?}, no_new_privs={})", status.ruleset, status.no_new_privs));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::ConfinePlan;
+
+    /// Landlock is Linux-only.
+    pub fn kernel_abi() -> Option<u32> {
+        None
+    }
+
+    impl ConfinePlan {
+        pub fn apply(&self) -> Result<(), String> {
+            Err("worker confinement: Landlock is available on Linux only".to_string())
+        }
+    }
+}
+
+pub use imp::kernel_abi;

@@ -153,6 +153,10 @@ rmcp = { version = "3.7", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+# Landlock confinement of the isolation worker (restactd#1512); Linux only, safe wrapper over the raw syscalls.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.7"
+
 # The type-walk tests time the walking thread's CPU, which load does not inflate.
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["time"] }

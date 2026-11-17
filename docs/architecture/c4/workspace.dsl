@@ -50,6 +50,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "Executor backends" {
                     boot = component "boot" "Process environment to running backends: env checks, data-dir lock, coordinator and store selection." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
+                    confine = component "confine" "Landlock confinement of the isolation worker." "Rust module" "Component"
                     coordinator = component "coordinator" "The Coordinator seam: object-write coordination + server-initiated-work claims behind a trait." "Rust module" "Component"
                     executors = component "executors" "The Executor seam." "Rust module" "Component"
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
@@ -694,6 +695,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.boot
             include restactd.host.compile_cache
             include restactd.host.compile_child
+            include restactd.host.confine
             include restactd.host.coordinator
             include restactd.host.executors
             include restactd.host.management

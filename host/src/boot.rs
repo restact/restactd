@@ -789,6 +789,176 @@ pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResul
     (loose, tight)
 }
 
+/// What boot does with the confinement mode and the kernel's answer (restactd#1512).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfinementDecision {
+    /// `off`: workers run unconfined, by the operator's choice.
+    Off,
+    /// `best-effort` on a kernel without Landlock: boot with this warning.
+    Unconfined { warning: String },
+    /// Boot, confining each worker with this ABI.
+    Enforce { abi: u32 },
+    /// Refuse to start with this text.
+    Refuse { text: String },
+}
+
+/// Pure: the mode and the probed ABI decide. `required` on a kernel without Landlock fails closed.
+pub(crate) fn decide_confinement(mode: confine::ConfinementMode, abi: Option<u32>) -> ConfinementDecision {
+    use confine::{ConfinementMode, VARIABLE};
+    let why = if cfg!(target_os = "linux") {
+        "this kernel offers no Landlock (it is disabled, not built in, or blocked by a seccomp profile)"
+    } else {
+        "Landlock is available on Linux only"
+    };
+    match (mode, abi) {
+        (ConfinementMode::Off, _) => ConfinementDecision::Off,
+        (_, Some(abi)) => ConfinementDecision::Enforce { abi },
+        (ConfinementMode::BestEffort, None) => ConfinementDecision::Unconfined {
+            warning: format!("warning: worker confinement unavailable: {why}; {VARIABLE}=best-effort runs the workers unconfined"),
+        },
+        (ConfinementMode::Required, None) => ConfinementDecision::Refuse {
+            text: format!("worker confinement unavailable: {why}; {VARIABLE}=required refuses to start without it; set {VARIABLE}=best-effort or off to run the workers unconfined"),
+        },
+    }
+}
+
+/// The kernel's Landlock ABI. Debug builds only: `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=1` reports it absent, so a
+/// black-box suite can reach the refusal on a kernel that has it. A release build never reads the variable, since an
+/// environment variable must not be able to switch a safety control off.
+#[cfg(debug_assertions)]
+fn probe_landlock() -> Option<u32> {
+    if std::env::var("RESTACT_TEST_CONFINEMENT_UNAVAILABLE").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    confine::kernel_abi()
+}
+
+#[cfg(not(debug_assertions))]
+fn probe_landlock() -> Option<u32> {
+    confine::kernel_abi()
+}
+
+/// The directory a filesystem-store worker may read and write. Today the store's files sit directly in the data
+/// directory, so that is the root; when the layout moves them into a subdirectory this is the one place that changes.
+fn worker_fs_store_root(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.to_path_buf()
+}
+
+/// Secret-bearing paths under the data directory that no worker may read; empty until the layout gives them a
+/// directory of their own beside the store root.
+fn worker_withheld_store_paths(_data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+fn absolute(p: &str) -> std::io::Result<std::path::PathBuf> {
+    std::path::absolute(p)
+}
+
+/// The secret files the operator pointed the host at: the secrets backend's file and token, and an explicit
+/// compile-cache key. The default cache key lives inside the cache root and is handed to workers on stdin, so it
+/// is not listed.
+fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    if let Some(p) = env_opt("RESTACT_SECRETS_TOKEN_FILE") {
+        out.push(absolute(&p)?);
+    }
+    if let Some(u) = env_opt("RESTACT_SECRETS_URL") {
+        if let Some(rest) = u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")) {
+            out.push(absolute(rest)?);
+        }
+    }
+    if let Some(p) = env_opt("RESTACT_COMPILE_CACHE_KEY_FILE") {
+        out.push(absolute(&p)?);
+    }
+    Ok(out)
+}
+
+/// The port and the read paths a PostgreSQL worker needs, from the URL and the libpq-style variables.
+#[cfg(feature = "postgres")]
+fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
+    use std::str::FromStr;
+    let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|_| "RESTACT_DATABASE_URL is not a valid PostgreSQL URL".to_string())?;
+    let mut extra_read: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(sock) = opts.get_socket() {
+        extra_read.push(sock.clone());
+    }
+    if let Ok(u) = url::Url::parse(url) {
+        const KEYS: [&str; 7] = ["sslrootcert", "ssl-root-cert", "ssl-ca", "sslcert", "ssl-cert", "sslkey", "ssl-key"];
+        for (k, v) in u.query_pairs() {
+            if KEYS.contains(&k.as_ref()) && !v.is_empty() {
+                extra_read.push(v.as_ref().into());
+            }
+        }
+    }
+    for var in ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(v) = env_opt(var) {
+            extra_read.push(v.into());
+        }
+    }
+    let extra_read = extra_read.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
+    Ok(confine::StoreInputs::Pg { port: opts.get_port(), extra_read })
+}
+
+/// Under process isolation, decide whether the workers will be confined and say so.
+/// Builds the plan from the real configuration, refuses when a secret lies beneath a grant, probes the kernel and
+/// applies the mode. Returns the plan the worker will apply, when confinement is on. The parent never restricts
+/// itself here; the worker does, in its own process.
+pub(crate) fn plan_worker_confinement(
+    mode: confine::ConfinementMode,
+    data_dir: Option<&str>,
+    pg_url: Option<&str>,
+    compile_cache_root: Option<std::path::PathBuf>,
+) -> Result<Option<confine::ConfinePlan>, BootError> {
+    const TARGET: &str = telemetry::facade::TARGET_BOOT;
+    let refuse = |text: String| {
+        tracing::error!(target: TARGET, "fatal: {text}");
+        BootError::refused(text)
+    };
+    if mode == confine::ConfinementMode::Off {
+        tracing::warn!(
+            target: TARGET,
+            "warning: worker confinement: off ({}=off); an escaped worker keeps this server's file and network reach",
+            confine::VARIABLE
+        );
+        return Ok(None);
+    }
+    let abi = probe_landlock();
+    let setup = || -> Result<confine::PlanInputs, String> {
+        let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("worker confinement: cannot resolve this binary's path: {e}"))?;
+        let mut withheld = operator_secret_paths().map_err(|e| format!("worker confinement: cannot resolve a secret path: {e}"))?;
+        let store = match (pg_url, data_dir) {
+            #[cfg(feature = "postgres")]
+            (Some(url), _) => pg_confine_inputs(url)?,
+            (_, Some(dir)) => {
+                let dir = absolute(dir).map_err(|e| format!("worker confinement: cannot resolve RESTACT_DATA_DIR: {e}"))?;
+                withheld.extend(worker_withheld_store_paths(&dir));
+                confine::StoreInputs::Fs { root: worker_fs_store_root(&dir) }
+            }
+            _ => confine::StoreInputs::Mem,
+        };
+        Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, exe, withheld })
+    };
+    // D5 runs whether or not the kernel can enforce, so a secret placed under a grant is refused on every host.
+    let plan = setup().map_err(refuse)?;
+    let plan = confine::ConfinePlan::for_worker(&plan).map_err(|e| refuse(format!("worker confinement: {e}")))?;
+    match decide_confinement(mode, abi) {
+        ConfinementDecision::Off => Ok(None),
+        ConfinementDecision::Refuse { text } => Err(refuse(text)),
+        ConfinementDecision::Unconfined { warning } => {
+            tracing::warn!(target: TARGET, "{warning}");
+            Ok(None)
+        }
+        ConfinementDecision::Enforce { .. } => {
+            tracing::info!(target: TARGET, "worker confinement: {} ({}={})", plan.describe(), confine::VARIABLE, mode.name());
+            for line in plan.explain() {
+                tracing::debug!(target: TARGET, "worker confinement grant: {line}");
+            }
+            Ok(Some(plan))
+        }
+    }
+}
+
+
 #[cfg(test)]
 pub(crate) fn jwks_url_is_secure(url: &str) -> bool {
     secure_jwks_url(url).is_some()

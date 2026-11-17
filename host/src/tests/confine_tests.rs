@@ -76,7 +76,13 @@ fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![])).unwrap();
     for g in &plan.fs {
         assert_ne!(g.path, Path::new("/"), "a grant on / confines nothing");
-        assert!(!covers(Path::new("/proc"), &g.path) && !covers(&g.path, Path::new("/proc/1/environ")), "no procfs grant: {:?}", g.path);
+        // procfs is granted read-only as `/proc` itself (the compile child's own `/proc/<pid>`); the domain's
+        // ptrace rule still hides every other process, which the probe tests below pin by reading the parent's environ.
+        if covers(Path::new("/proc"), &g.path) {
+            assert!(g.path == Path::new("/proc") && g.read && !g.write && !g.exec, "procfs is read-only and only as /proc: {g:?}");
+        } else {
+            assert!(!covers(&g.path, Path::new("/proc/1/environ")), "no grant covers another process's procfs: {:?}", g.path);
+        }
         assert!(!covers(&g.path, Path::new("/root")) && !covers(&g.path, Path::new("/home")), "no home grant: {:?}", g.path);
     }
 }
@@ -185,7 +191,8 @@ fn pg_worker_connects_only_to_the_url_port_and_reads_etc() {
 fn pg_worker_has_no_write_grant_and_reads_the_tls_paths() {
     let tls = PathBuf::from("/run/secrets/pg-ca.pem");
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![tls.clone()] }, vec![])).unwrap();
-    assert!(plan.fs.iter().all(|g| !g.write), "no data dir under PG: {:?}", plan.fs);
+    // `/dev/null` is the compile child's stderr; it is not a data directory.
+    assert!(plan.fs.iter().filter(|g| g.path != Path::new("/dev/null")).all(|g| !g.write), "no data dir under PG: {:?}", plan.fs);
     let g = plan.fs.iter().find(|g| covers(&g.path, &tls)).expect("sslrootcert readable");
     assert!(g.read && !g.write);
 }
@@ -201,7 +208,7 @@ fn pg_extra_read_path_over_a_secret_is_refused() {
 #[test]
 fn mem_worker_has_no_data_grant_and_no_tcp() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
-    assert!(plan.fs.iter().all(|g| !g.write), "{:?}", plan.fs);
+    assert!(plan.fs.iter().filter(|g| g.path != Path::new("/dev/null")).all(|g| !g.write), "{:?}", plan.fs);
     assert!(plan.handles_tcp && plan.tcp_connect_ports.is_empty());
 }
 
@@ -280,7 +287,7 @@ fn run_probe(spec: &str) -> std::collections::BTreeMap<String, String> {
         .expect("re-exec the test binary");
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(text.contains("PROBE-DONE"), "the probe child did not finish; stdout: {text}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
-    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.split_whitespace().next().unwrap_or("").to_string())).collect()
+    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.rsplit(' ').next().unwrap_or(k).to_string(), v.split_whitespace().next().unwrap_or("").to_string())).collect()
 }
 
 /// One probe run per store kind: an Fs worker keeps its data dir and no TCP; a PG worker keeps only the URL's
