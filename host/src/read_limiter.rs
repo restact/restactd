@@ -68,6 +68,13 @@ impl ReadLimiter {
         Ok(ReadPermit { _slot: slot, _permit: permit })
     }
 
+    /// [`Self::acquire`] for a stream, which cannot answer `503` or `429` mid-body: it waits with no
+    /// timeout for the share slot, then for the node permit, and holds no thread while it waits.
+    pub(crate) async fn acquire_waiting(&self, anonymous: bool) -> ReadPermit {
+        let _ = anonymous;
+        todo!("ADR-0175: a stream's per-event gate waits for its permit")
+    }
+
     /// `(node permits free, share slots free)`.
     #[cfg(test)]
     pub(crate) fn available(&self) -> (usize, usize) {
