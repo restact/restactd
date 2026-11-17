@@ -24,10 +24,24 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     };
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
-    let verbs: Vec<serde_json::Value> = visible_descriptors(&state, &principal)
-        .iter()
-        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&state, vi) }))
-        .collect();
+    let (st, pr) = (state.clone(), principal.clone());
+    let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(move || {
+        visible_descriptors(&st, &pr)
+            .iter()
+            .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(vi) }))
+            .collect()
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(j) => {
+            return with_identity_headers(
+                &state,
+                problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("discovery task failed: {j}"), ""),
+                false,
+            )
+        }
+    };
     let body = Json(serde_json::json!({
         "service": service_config_json(&state),
         "verbs": verbs,
@@ -613,8 +627,8 @@ fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> ser
 }
 
 /// Render a deployed verb as an x-restact-verb descriptor.
-pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(state, vi, false)
+pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
+    verb_descriptor_json_inner(vi, false)
 }
 
 /// Like [`verb_descriptor_json`] but **redacts owner-sensitive fields** (M16): each
@@ -622,11 +636,11 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
 /// read/write `acl` tokens (cross-tenant authorization reconnaissance) are omitted.
 /// Used for the UNAUTHENTICATED discovery document; the read-gated `:meta` channel
 /// uses the full descriptor.
-pub(crate) fn verb_descriptor_redacted(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(state, vi, true)
+pub(crate) fn verb_descriptor_redacted(vi: &VerbInfo) -> serde_json::Value {
+    verb_descriptor_json_inner(vi, true)
 }
 
-fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> serde_json::Value {
+fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value {
     // Capability manifest. For a hand-written wasm verb the component's imports
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
@@ -706,21 +720,13 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     } else {
         world
     };
-    // Declared call graph with each edge's kind (M11). A FUNCTION caller may only
-    // call functions — enforced at deploy + runtime (C2) — so its edges are always
-    // `function`, even for a not-yet-deployed callee whose kind can't be resolved
-    // (the prior default-`action` produced a schema-invalid descriptor for a
-    // function). An ACTION's edge kind is the callee's current kind (default action).
-    let caller_is_function = vi.kind.as_str() == "function";
+    // Declared call graph with each edge's kind (M11): the kind recorded when the caller was written, which
+    // is what the host enforces (ADR-0043). A function's edges are all function calls.
     let call_graph: Vec<serde_json::Value> = vi
         .allowed_calls
         .iter()
         .map(|c| {
-            let kind = if caller_is_function {
-                "function"
-            } else {
-                state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action")
-            };
+            let kind = if vi.action_calls.contains(c) { "action" } else { "function" };
             serde_json::json!({ "verb": c, "kind": kind })
         })
         .collect();
@@ -939,6 +945,7 @@ mod tests {
             binding: crate::registry::Binding::Entity,
             imports: vec!["rest-act:plugin/object@0.1.0".to_string()],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "application/wasm".to_string(),
             granted_compose: false,
@@ -966,8 +973,7 @@ mod tests {
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
         };
-        let state = fresh_state();
-        let desc = super::verb_descriptor_json(&state, &vi);
+        let desc = super::verb_descriptor_json(&vi);
         let keys: Vec<&str> = desc.as_object().expect("descriptor is an object").keys().map(String::as_str).collect();
         let undeclared: Vec<&str> = keys.iter().filter(|k| !declared.contains_key(**k)).copied().collect();
         assert!(
@@ -1019,7 +1025,7 @@ mod tests {
         let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.unwrap();
         let status = resp.status();
         assert_eq!(status, 201, "deploy with schemas");
-        let desc = super::verb_descriptor_json(&state, &state.exec.verb_info("t9:probe").expect("deployed"));
+        let desc = super::verb_descriptor_json(&state.exec.verb_info("t9:probe").expect("deployed"));
         assert_eq!(desc["inputSchema"], serde_json::json!({"type": "object"}), "{desc}");
         assert_eq!(desc["outputSchema"], serde_json::json!({"type": "string"}), "{desc}");
         for k in desc.as_object().unwrap().keys() {
@@ -1177,6 +1183,7 @@ mod tests {
             binding: crate::registry::Binding::Unbound,
             imports: vec![],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "text/javascript".to_string(),
             granted_compose: false,
@@ -1213,20 +1220,19 @@ mod tests {
     #[test]
     fn descriptor_lists_llm_iff_the_stored_grant_on_any_host() {
         let llm = "rest-act:plugin/llm".to_string();
-        for (host, state) in [
-            ("no egress", fresh_state()),
-            ("egress configured", crate::tests::http_tests::fresh_state_egress_configured()),
-        ] {
+        // The descriptor takes no host state, so one rendering stands for every host.
+        {
+            let host = "any host";
             for (rendering, granted_d, ungranted_d) in [
                 (
                     "verb_descriptor_json",
-                    super::verb_descriptor_json(&state, &source_verb_info(true)),
-                    super::verb_descriptor_json(&state, &source_verb_info(false)),
+                    super::verb_descriptor_json(&source_verb_info(true)),
+                    super::verb_descriptor_json(&source_verb_info(false)),
                 ),
                 (
                     "verb_descriptor_redacted",
-                    super::verb_descriptor_redacted(&state, &source_verb_info(true)),
-                    super::verb_descriptor_redacted(&state, &source_verb_info(false)),
+                    super::verb_descriptor_redacted(&source_verb_info(true)),
+                    super::verb_descriptor_redacted(&source_verb_info(false)),
                 ),
             ] {
                 let (ifaces, net) = descriptor_facts(&granted_d);

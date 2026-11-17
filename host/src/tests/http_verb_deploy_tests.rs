@@ -613,6 +613,12 @@ async fn the_record_round_trips_on_every_backend() {
         be.store.put_deployment(&plain).expect("put");
         let got = be.store.deployments().expect("list").into_iter().find(|r| r.route == route).expect("stored");
         assert_eq!(got.http, plain.http, "[{}] the declaration survives the store", be.name);
+
+        plain.allowed_calls = vec!["rt:a".into(), "rt:b".into()];
+        plain.action_calls = vec!["rt:b".into()];
+        be.store.put_deployment(&plain).expect("put");
+        let got = be.store.deployments().expect("list").into_iter().find(|r| r.route == route).expect("stored");
+        assert_eq!(got.action_calls, plain.action_calls, "[{}] the recorded action edges survive the store", be.name);
     }
 }
 
