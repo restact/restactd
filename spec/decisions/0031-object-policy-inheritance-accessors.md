@@ -170,6 +170,9 @@ root and capture every bare data-plane request, running as the caller.
   after percent-decoding), is `400 invalid-input` at deploy and on every `:verb/<prop>` route for
   every caller: the registry drops empty segments, so `/:get`, `//:get`, `/{id}:get` would otherwise
   alias root scope past the gate.
+  **Amendment (2026-11-17, restactd#1482):** `/a/:x` is first rewritten to `/a:x` (draft, Addressing) and is not such a path; it
+  reaches this gate as its canonical form (`{id}/:get` is `{id}:get`, `403` to a non-operator). A leading `:verb`
+  or one after an empty segment is never joined, so `/:get`, `//:get` and `a//:x` stay refused.
 - **Operator clean-up.** The operator may `DELETE :code` of any root-scope verb on an auth-on host
   (find one with `GET /v1/:onCreate/meta` or discovery).
 - **Root `:props`.** `PUT :verb/props` at root scope is operator-only (`403` otherwise): a declared
