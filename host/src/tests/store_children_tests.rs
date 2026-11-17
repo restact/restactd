@@ -141,13 +141,16 @@ fn store_children_cost_is_children_not_store() {
             a.insert("v".into(), serde_json::json!(1));
             a
         };
-        for i in 0..50_000 {
+        // Fs rewrites its index file per key, so seeding it is quadratic: keep it small there. A whole-store
+        // scan still takes far more steps than the bound at either size.
+        let (outside, grand) = if b.name == "mem" { (50_000, 1_000) } else { (1_000, 100) };
+        for i in 0..outside {
             batch.push((format!("{t}x/o{i:06}"), attrs()));
         }
         for i in 0..20 {
             batch.push((format!("{t}/c{i:02}"), attrs()));
         }
-        for i in 0..1_000 {
+        for i in 0..grand {
             batch.push((format!("{t}/c05/g{i:04}"), attrs()));
         }
         for chunk in batch.chunks(5_000) {
@@ -160,7 +163,7 @@ fn store_children_cost_is_children_not_store() {
         assert_eq!(got.len(), 20, "{}: the twenty direct children", b.name);
         // One step per child, one per skipped child subtree (c05), one per page.
         let bound = 20 + 1 + pages;
-        assert!(steps <= bound, "{}: {steps} steps for 20 children over a 51,000-key store (bound {bound})", b.name);
+        assert!(steps <= bound, "{}: {steps} steps for 20 children among {} keys (bound {bound})", b.name, outside + 20 + grand);
         assert!(steps > 0, "{}: the step counter never moved, so the bound proves nothing", b.name);
     }
 }
