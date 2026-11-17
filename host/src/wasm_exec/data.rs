@@ -7090,8 +7090,9 @@ mod tests {
         );
     }
 
-    /// A mount slot under an anchor, with two inheritable declarations (`value` first) on a child
-    /// whose own `$policy` keeps the object-level gate from walking ancestors.
+    /// Seeds anchor `ws/w1/secrets`, mount slot `ws/w1/secrets/k` (stores `p`) and child
+    /// `ws/w1/secrets/k/c`, declaring each of `decls` inheritable in the order given. The child's
+    /// own `$policy` keeps its object-level gate from walking ancestors.
     fn mount_slot_under_anchor(decls: &[&str]) -> (WasmtimeExecutor, Arc<crate::tests::fault_store_tests::FaultStore>, crate::store::Attrs) {
         let mem = Arc::new(MemStore::new());
         let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
@@ -7126,9 +7127,8 @@ mod tests {
         assert!(slot < anchor, "the anchor was read before the mount slot: {log:?}");
     }
 
-    /// A store fault on the mount slot fails the read closed (only `value` is declared, so nothing
-    /// else reads the slot), never as the anchor's value or a
-    /// farther holder's.
+    /// A store fault on the mount slot fails the read closed, never as the anchor's value or a
+    /// farther holder's. Only `value` is declared, so nothing else reads the slot.
     #[test]
     fn store_fault_on_a_mount_slot_fails_the_inherit_walk_closed() {
         let (exec, fs, attrs) = mount_slot_under_anchor(&["value"]);
@@ -7141,6 +7141,39 @@ mod tests {
         let got = exec.ctx.read_object_from_attrs_held("ws/w1/secrets/k/c", &attrs, &bob());
         assert!(matches!(got, Err(InvokeError::Unavailable(_))), "a faulted mount slot must be Unavailable, got {got:?}");
         assert!(fs.injected() > 0, "the injected fault on the mount slot was never exercised");
+    }
+
+    /// Rows read under one memo scope: an anchor memoised for row one may not judge row two, whose
+    /// holder is read fresh after the anchor was narrowed.
+    #[test]
+    fn a_later_row_is_not_judged_by_an_anchor_memoised_for_an_earlier_row() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mut pd = acl_pdef("p", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("ws/", "decl-p", verb_owned_by("alice", pd));
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/a", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k/c", "alice", &[("note", "n")]);
+        let attrs_of = |path: &str| exec.ctx.store.get_attrs(path).expect("attrs");
+        let (a, c) = (attrs_of("ws/g/a"), attrs_of("ws/g/k/c"));
+
+        let scope = AncestorMemoScope::open();
+        let first = exec.ctx.read_object_from_attrs_held("ws/g/a", &a, &bob()).expect("no fault");
+        assert!(first.is_some(), "control: row one is readable while the anchor is public");
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/k", "alice", &[("p", "secret-written-after-narrowing")]);
+        let memoised = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        drop(scope);
+
+        let fresh = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        assert!(fresh.is_none(), "control: a fresh read is denied under the narrowed anchor, got {fresh:?}");
+        assert!(
+            memoised.is_none(),
+            "bob read ws/g/k/c under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
+        );
     }
 
     /// An explicit small read bound ends the page short with a cursor; the pages together are the

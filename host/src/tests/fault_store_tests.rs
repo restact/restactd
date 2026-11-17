@@ -200,8 +200,9 @@ impl FaultStore {
     /// Arm a one-shot hook that runs inside the query that follows `skip` others, before it reads.
     pub(crate) fn before_query_after(&self, skip: usize, f: Box<dyn FnOnce() + Send>) { *self.before_query.lock().unwrap() = Some((skip, f)); }
     pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) { *self.after_blob.lock().unwrap() = Some(f); }
-    /// How many `get_attrs` errors were actually injected.
+    /// Every `get_attrs` path in call order, faulted reads included.
     pub(crate) fn get_attrs_log(&self) -> Vec<String> { self.get_log.lock().unwrap().clone() }
+    /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
         self.injected.load(Ordering::SeqCst)
     }
