@@ -82,6 +82,9 @@ pub(crate) mod compile_child_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+/// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
+#[cfg(test)]
+pub(crate) mod loaded_reload_tests;
 #[cfg(test)]
 pub(crate) mod compile_instance_tests;
 #[cfg(test)]

@@ -22,10 +22,10 @@ use crate::store::MemStore;
 use crate::tests::require_artifact::{missing, Artifact};
 
 /// Reads of `ExecCtx::pre_cache`: the one seam over the cache's accessors.
-mod probe {
+pub(crate) mod probe {
     use super::*;
 
-    pub fn value(e: &WasmtimeExecutor, sha: &str) -> Option<VerbPre> {
+    pub(super) fn value(e:&WasmtimeExecutor, sha: &str) -> Option<VerbPre> {
         let mut c = e.ctx.pre_cache.lock_safe();
         if c.contains(sha) {
             c.get(sha)
@@ -55,6 +55,31 @@ mod probe {
     pub fn is_pinned(e: &WasmtimeExecutor, sha: &str) -> bool {
         e.ctx.pre_cache.lock_safe().is_pinned(sha)
     }
+    /// The key an entry is charged to, as `principal:<subject>`, `anonymous` or `host`; `None` for a non-entry.
+    pub fn key_of(e: &WasmtimeExecutor, sha: &str) -> Option<String> {
+        use crate::wasm_exec::pre_cache::Key;
+        e.ctx.pre_cache.lock_safe().key_of(sha).map(|k| match k {
+            Key::Principal(s) => format!("principal:{s}"),
+            Key::Anonymous => "anonymous".to_string(),
+            Key::Host => "host".to_string(),
+        })
+    }
+
+    /// How the executor's loads were served (ADR-0168 D8).
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct LoadStats {
+        pub first_loads: u64,
+        pub priority_compiles: u64,
+        pub reload_opens: u64,
+        pub reload_compiles: u64,
+        pub revives: u64,
+        pub evictions: u64,
+    }
+    /// No executor stats accessor exists yet, so this reads zeros and every cell asserting a count is red.
+    /// Rewrite it over the accessor D8 names (beside `compile_cache_stats`) without weakening an assertion.
+    pub fn load_stats(_e: &WasmtimeExecutor) -> LoadStats {
+        LoadStats::default()
+    }
 }
 
 fn repo_file(rel: &str) -> Option<Vec<u8>> {
@@ -71,7 +96,7 @@ fn examples() -> Option<(Vec<u8>, Vec<u8>)> {
     Some((demo?, wc?))
 }
 
-fn sha_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -111,7 +136,7 @@ fn exec_over(store: Arc<dyn VerbStore>, cfg: &CompileCacheConfig) -> WasmtimeExe
 }
 
 /// What the cache charges `bytes`: the loaded component's charge, as an insert takes it.
-fn charge_of(e: &WasmtimeExecutor, bytes: &[u8]) -> u64 {
+pub(crate) fn charge_of(e: &WasmtimeExecutor, bytes: &[u8]) -> u64 {
     let unbounded = CensusPolicy { ceiling: u64::MAX, ..e.ctx.census.clone() };
     let (component, census) = crate::compile_cache::load_component_under(
         &unbounded,
@@ -246,6 +271,122 @@ fn w6_a_reload_that_removes_a_route_drops_its_sha() {
 #[test]
 fn w6_a_held_refresh_that_removes_a_route_drops_its_sha() {
     peer_removal(|e, r| e.refresh_held(r).expect("refresh"));
+}
+
+// ------------------------------------------------------------------------------------------ W6, every store
+
+/// `wasm` made byte-distinct by a trailing custom section named `tag`: a store shared with other tests (the
+/// PostgreSQL database) must not hold another route on the same sha.
+fn unique_bytes(wasm: &[u8], tag: &str) -> Vec<u8> {
+    let mut d = wasm.to_vec();
+    let name = tag.as_bytes();
+    d.extend_from_slice(&[0x00, (name.len() + 1) as u8, name.len() as u8]);
+    d.extend_from_slice(name);
+    d
+}
+
+fn tag() -> String {
+    crate::tests::grants_tests::uniq("w6").replace('-', "")
+}
+
+/// The removal rules of W6 on mem, fs and (when `RESTACT_DATABASE_URL` is set) PostgreSQL.
+#[test]
+fn w6_removal_drops_the_sha_on_every_store() {
+    let Some((demo, wc)) = examples() else { return };
+    for b in crate::tests::grants_tests::backends() {
+        let n = b.name;
+        let (t, tmp) = (tag(), tempfile::tempdir().unwrap());
+        let (da, db) = (unique_bytes(&demo, &format!("a{t}")), unique_bytes(&wc, &format!("b{t}")));
+        let (a, bsha) = (sha_hex(&da), sha_hex(&db));
+        let e = exec_over(b.store.clone(), &cfg_in(tmp.path()));
+
+        // The only route of a sha: a delete drops it with a ghost, a redeploy warms it again.
+        let r = format!("{t}d:echo");
+        e.deploy(&r, &da, opts()).expect("deploy");
+        e.remove(&r).expect("deployed").expect("removed");
+        assert!(!probe::contains(&e, &a) && probe::is_ghost(&e, &a), "[{n}] the last route's removal drops the entry and leaves a ghost");
+        assert_eq!(probe::retained_bytes(&e), 0, "[{n}] the charge goes with it");
+        e.deploy(&r, &da, opts()).expect("redeploy");
+        assert!(probe::contains(&e, &a) && !probe::is_ghost(&e, &a), "[{n}] a redeploy of the same bytes warms the entry again");
+        e.remove(&r).expect("deployed").expect("removed");
+
+        // One sha on two routes stays until the last is deleted.
+        let (x, y) = (format!("{t}x:echo"), format!("{t}y:echo"));
+        e.deploy(&x, &da, opts()).expect("deploy x");
+        e.deploy(&y, &da, opts()).expect("deploy y");
+        e.remove(&x).expect("deployed").expect("removed");
+        assert!(probe::contains(&e, &a), "[{n}] another route still references the sha");
+        e.remove(&y).expect("deployed").expect("removed");
+        assert!(!probe::contains(&e, &a) && probe::is_ghost(&e, &a), "[{n}] the last route's removal drops it");
+
+        // A code replace and a rollback drop the sha no route references.
+        let r = format!("{t}r:echo");
+        e.deploy(&r, &da, opts()).expect("deploy");
+        e.replace_code(&r, &db, None, None, None).expect("deployed").expect("replaced");
+        assert!(!probe::contains(&e, &a) && probe::is_ghost(&e, &a), "[{n}] a replace drops the old sha");
+        e.rollback(&r, &a, None, None, None, None, None).expect("deployed").expect("rolled back");
+        assert!(!probe::contains(&e, &bsha) && probe::is_ghost(&e, &bsha), "[{n}] a rollback drops the sha it leaves");
+        e.remove(&r).expect("deployed").expect("removed");
+    }
+}
+
+/// A route another node removed, seen through `reload_route` or `refresh_held`, on every store.
+#[test]
+fn w6_a_resync_that_removes_a_route_drops_its_sha_on_every_store() {
+    let Some((demo, _)) = examples() else { return };
+    for b in crate::tests::grants_tests::backends() {
+        let n = b.name;
+        for held in [false, true] {
+            let (t, tmp) = (tag(), tempfile::tempdir().unwrap());
+            let bytes = unique_bytes(&demo, &t);
+            let a = sha_hex(&bytes);
+            let cfg = cfg_in(tmp.path());
+            let r = format!("{t}p:echo");
+            let node1 = exec_over(b.store.clone(), &cfg);
+            node1.deploy(&r, &bytes, opts()).expect("deploy");
+            let node2 = exec_over(b.store.clone(), &cfg);
+            node2.remove(&r).expect("node 2 knows the route").expect("removed");
+            assert!(probe::contains(&node1, &a), "[{n}] node 1 has not heard yet");
+            if held {
+                node1.refresh_held(&r).expect("refresh");
+            } else {
+                node1.reload_route(&r);
+            }
+            assert!(!probe::contains(&node1, &a) && probe::is_ghost(&node1, &a), "[{n}] held={held}: a resync that removes the route drops the sha with a ghost");
+        }
+    }
+}
+
+/// Two executors on one database stand for two nodes. Node 2 (disk cache off) loads a sha, node 1 deletes and
+/// redeploys the same bytes, node 2 resyncs after each: its next call is a reload (a ghost), not a first use.
+#[cfg(feature = "postgres")]
+#[test]
+fn w6_a_peer_delete_and_redeploy_makes_the_next_call_a_reload_not_a_first_use() {
+    let Some((demo, _)) = examples() else { return };
+    let (all, mut spare) = crate::tests::grants_tests::backends_with_spare(1);
+    let Some(b) = all.into_iter().find(|b| b.name == "postgres") else { return };
+    let url = std::env::var("RESTACT_DATABASE_URL").expect("the postgres backend is live");
+    let node2_store: Arc<dyn VerbStore> = crate::pg::test_support::connect_in(spare.take().expect("units reserved with the backends"), &url).expect("connect node 2").store;
+    let (t, tmp) = (tag(), tempfile::tempdir().unwrap());
+    let bytes = unique_bytes(&demo, &t);
+    let a = sha_hex(&bytes);
+    let r = format!("{t}n:echo");
+    let node1 = exec_over(b.store.clone(), &cfg_in(tmp.path()));
+    node1.deploy(&r, &bytes, opts()).expect("node 1 deploys");
+    let node2 = WasmtimeExecutor::new_with_compile_cache(node2_store, None).expect("node 2");
+    assert!(call(&node2, &r).contains("hi"), "node 2 serves it: a first use");
+    let loads = probe::load_stats(&node2);
+    assert_eq!(loads.first_loads, 1, "node 2's first call is its one first load");
+
+    node1.remove(&r).expect("deployed").expect("removed");
+    node2.reload_route(&r);
+    assert!(!probe::contains(&node2, &a) && probe::is_ghost(&node2, &a), "node 2's resync drops the sha with a ghost");
+    node1.deploy(&r, &bytes, opts()).expect("node 1 redeploys the same bytes");
+    node2.reload_route(&r);
+    assert!(call(&node2, &r).contains("hi"), "node 2 serves it again");
+    let after = probe::load_stats(&node2);
+    assert_eq!(after.first_loads, 1, "the second load is not a first use: its sha has a ghost");
+    assert_eq!(after.reload_compiles, 1, "it is a reload compile (node 2's disk cache is off)");
 }
 
 // ------------------------------------------------------------------------------------------ W7

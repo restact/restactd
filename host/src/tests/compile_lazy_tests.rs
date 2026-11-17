@@ -39,7 +39,7 @@ const CPU_SECONDS: u32 = 2;
 // ------------------------------------------------------------------------------------------ rig
 
 /// The stub compile child. It reads its whole request first, so the writer never sees EPIPE.
-fn stub_exe(dir: &Path) -> PathBuf {
+pub(crate) fn stub_exe(dir: &Path) -> PathBuf {
     let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
     let exe = dir.join("stub.sh");
     let d = dir.display();
