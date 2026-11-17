@@ -818,18 +818,33 @@ impl RestactMcpServer {
                 "",
             ));
         };
-        let resp = data_plane_op(
-            &self.state,
-            path,
-            &Method::GET,
-            principal,
-            Bytes::new(),
-            crate::Preconditions::default(),
-            None,
-            false,
-            crate::ancestry_guard::CreateOrigin::REQUEST,
-        );
-        response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')))).await
+        // The same admission as a data-plane GET (ADR-0144): the per-principal slot first, then a wasm
+        // permit, with the read on the blocking pool holding both until it ends.
+        let route_uri = format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')));
+        let slot = match self.state.principal_inflight.try_acquire(&self.state, principal, path) {
+            Ok(s) => s,
+            Err(resp) => return response_to_tool_result(resp, version, &route_uri).await,
+        };
+        let (st, p, pr) = (self.state.clone(), path.to_string(), principal.clone());
+        let resp = crate::invoke::run_wasm_blocking(&self.state.wasm_limiter, move || {
+            let _slot = slot;
+            data_plane_op(
+                &st,
+                &p,
+                &Method::GET,
+                &pr,
+                Bytes::new(),
+                crate::Preconditions::default(),
+                None,
+                false,
+                crate::ancestry_guard::CreateOrigin::REQUEST,
+            )
+        })
+        .await
+        .unwrap_or_else(|j| {
+            crate::http_util::problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("data-plane task failed: {j}"), path)
+        });
+        response_to_tool_result(resp, version, &route_uri).await
     }
 }
 

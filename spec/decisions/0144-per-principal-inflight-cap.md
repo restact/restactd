@@ -11,6 +11,8 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): a verified delivery takes its in-flight slot under the owner's webhook account.
 
+Amended 2026-11-17: the slot also covers data-plane object reads and the `/mcp` facet's `get_object`; see "Amendment: object reads" below.
+
 Accepted 2026-11-04 by Chris Byrd. Amends ADR-0123 (validation now takes a slot). No feature token.
 **No `wit/` change.**
 
@@ -71,3 +73,16 @@ LLM calls, slow storage), and needs a rate knob plus changes to the executor and
 - A delegate holds its grantor's bucket, so it can exhaust the grantor's slots; a delegate with
   grants from k subjects gets k times the cap.
 - An open host is unprotected by design.
+
+## Amendment: object reads (2026-11-17)
+
+A data-plane `GET` or `HEAD` of one object and the facet's `get_object` hold a global wasm permit while
+the store read runs, but took no slot, so a flood of slow anonymous reads (large values on PostgreSQL,
+deep ancestor walks) could hold every `RESTACT_MAX_WASM_INFLIGHT` permit and make invocations wait out
+their deadline with `504`. They now take the same slot as `PUT` and `DELETE`, keyed by the billed
+principal: an anonymous caller on an authenticated host is held to the anonymous share, an authenticated
+principal to its cap, and a read over either is `429` `quota` with `Retry-After: 1` (a structured tool
+error on the facet). The slot moves into the blocking closure, so a client that disconnects keeps it
+until the read ends. Reads stay under the wasm permit rather than moving to the blocking-read limiter:
+one limiter, one cap, one rule for every data-plane method. The facet's read also moves off the runtime
+thread onto the blocking pool, as the data plane's already was.

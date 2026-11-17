@@ -1,4 +1,4 @@
-//! restact#1026: one principal cannot hold every `RESTACT_MAX_WASM_INFLIGHT` permit.
+//! restact#1026: one principal cannot hold every `RESTACT_MAX_WASM_INFLIGHT` permit, by invocations, data-plane object reads or writes.
 //!
 //! The sleepers are `examples/clock-probe-sdk` in its `sleep:<ms>` mode (restact#976): they hold
 //! a slot for a known wall time while burning no fuel. Every cell here but the `route_executor_invoke`

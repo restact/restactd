@@ -427,11 +427,10 @@ async fn handle_v1_inner(
                 }
             }
             // No accessor (or dispatch off): serve stored object data. The data
-            // plane does synchronous FsStore I/O; run it off the async runtime
-            // thread, like the invoke handlers (review M1). M2: route it through the
-            // wasm in-flight limiter too — a PUT/DELETE can fire a lifecycle-hook
-            // verb (wasm), so the permit bounds that work alongside the invoke paths
-            // (a write itself is cheap; over-acquiring a permit for it is harmless).
+            // plane does synchronous store I/O; run it off the async runtime thread,
+            // like the invoke handlers. Every method takes the ADR-0144 per-principal
+            // slot and a wasm permit: a PUT/DELETE can fire a lifecycle-hook verb, and
+            // a flood of slow reads would otherwise hold every permit.
             let st = state.clone();
             let delegated = deleg.is_some();
             let origin = ancestry_guard::operator_origin(&state, &headers, &principal, delegated);
@@ -460,17 +459,14 @@ async fn handle_v1_inner(
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
-            // restact#1026: only PUT/DELETE can fire a hook; reads run no guest code.
-            let slot = if matches!(method, Method::PUT | Method::DELETE) {
-                match state.principal_inflight.try_acquire(&state, &principal, &path) {
-                    Ok(s) => s,
-                    Err(r) => {
-                        access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
-                        return r;
-                    }
+            // The slot moves into the blocking closure, so a dropped request keeps it
+            // until the store read ends (ADR-0144).
+            let slot = match state.principal_inflight.try_acquire(&state, &principal, &path) {
+                Ok(s) => s,
+                Err(r) => {
+                    access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                    return r;
                 }
-            } else {
-                None
             };
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 let _slot = slot;
