@@ -975,12 +975,9 @@ mk_docs() { # <name> <rev-in-docs or ""> [root-key] -> a doc tree under $CONS/<n
   [ -z "$2" ] || r=" --rev $2"
   mkdir -p "$d/a/skills/x"
   {
-    echo "Install it with \`cargo install --locked$r --git $U restact\`; done."
-    echo '> If missing, install it with `cargo install --locked'"$r"' --git'
-    echo "> $U restactd\`; the bootstrap reuses it."
-    # shellcheck disable=SC2016 # literal backticks in the fixture
-    echo 'Prose that names `cargo install --locked --git` with no repository is not a command.'
-    echo "Another project: \`cargo install --git https://github.com/other/x\` (ours is at $U)."
+    echo "Install it with \`cargo install --locked$r --git $U restact\`."
+    echo "> Or with \`cargo install --locked$r --git $U restactd\`, the same release."
+    echo "Source: $U for the code."
   } >"$d/a/skills/x/SKILL.md"
   printf '%s\n' '```sh' "cargo install --locked$r --git $U --root /c/cargo-install/$key restact" '```' >"$d/README.md"
 }
@@ -1051,17 +1048,18 @@ for pr in "" "$RA"; do
   line_case "post-rev-$lab" "$pr" fail "$head_ --rev $RC restact"
   line_case "post-features-$lab" "$pr" fail "$head_ --features x restact"
   line_case "post-branch-eq-$lab" "$pr" fail "$head_ --branch=main restact"
-  line_case "post-control-$lab" "$pr" pass "$head_ --root /c/cargo-install/${pr:-head} --force restact"
-  line_case "post-force-$lab" "$pr" pass "$head_ --force restactd"
-  # Only --force is canonical (no -f), in the one fixed order (--root before --force).
+  line_case "post-control-$lab" "$pr" pass "$head_ --root /c/cargo-install/${pr:-head} restact"
+  # --force is not part of the canonical command, in either order, nor is -f.
+  line_case "force-$lab" "$pr" fail "$head_ --force restactd"
+  line_case "root-force-$lab" "$pr" fail "$head_ --root /c/cargo-install/${pr:-head} --force restact"
   line_case "short-force-$lab" "$pr" fail "$head_ -f restact"
   line_case "force-root-order-$lab" "$pr" fail "$head_ --force --root /c/cargo-install/${pr:-head} restact"
   # Other spellings of the program word are refused too, never skipped.
   line_case "exe-$lab" "$pr" fail "cargo.exe install --locked${pr:+ --rev $pr} --git $U restact"
   # shellcheck disable=SC2016 # the literal text of a shell variable in a doc
   line_case "var-$lab" "$pr" fail '$CARGO'" install --locked${pr:+ --rev $pr} --git $U restact"
-  # Commands split at the shell separators: the other repository's command beside ours is not ours.
-  line_case "break-$lab" "$pr" pass "cargo install --git https://github.com/other/x thing && $head_ restact"
+  # Two commands on one line: the line holds --git and an & outside any one span, so it fails.
+  line_case "break-$lab" "$pr" fail "cargo install --git https://github.com/other/x thing && $head_ restact"
   # A segment naming our repository and `cargo` must be the exact command, `install` word or not.
   line_case "noinstall-$lab" "$pr" fail "cargo doc --git $U"
   # Nothing but the exact command is accepted: a crate spelled cargo, a second command, a
@@ -1073,10 +1071,9 @@ for pr in "" "$RA"; do
   line_case "cargo-var-default-$lab" "$pr" fail '"${CARGO:-cargo}"'" install --locked${pr:+ --rev $pr} --git $U restact"
   line_case "binstall-$lab" "$pr" fail "cargo-binstall --git $U restact"
   line_case "extra-word-$lab" "$pr" fail "$head_ restact main"
-  # Whitespace is collapsed before the match, and a separator ends the segment: a trailing
-  # `;--branch main` is its own segment, which names no repository and is not ours.
+  # Runs of spaces and tabs collapse before the match.
   line_case "twospace-$lab" "$pr" pass "cargo  install --locked${pr:+ --rev $pr} --git $U restact"
-  line_case "separated-$lab" "$pr" pass "$head_ restact;--branch main"
+  line_case "separated-$lab" "$pr" fail "$head_ restact;--branch main"
   line_case "glued-url-$lab" "$pr" fail "${head_};--branch main restact"
   # A double-backtick span with a nested command substitution.
   mkdir -p "$CONS/nested-$lab/plugins"
@@ -1084,10 +1081,89 @@ for pr in "" "$RA"; do
   # shellcheck disable=SC2016 # literal backticks
   printf 'Good: `%s`.\n\nNested: ``%s `echo --branch main` ``.\n' "$good" "$head_ restact" >"$CONS/nested-$lab/plugins/README.md"
   check_case "nested-$lab" "$pr" fail "a double-backtick span with a nested command substitution, $lab"
-  # Separate fenced lines are separate units: the second line is not part of the command.
+  # A fenced exact line passes; the next line, which names no repository, is not judged with it.
   mkdir -p "$CONS/fence-$lab/plugins"
   printf '%s\n' '```sh' "$head_ restact" 'restact --version' '```' >"$CONS/fence-$lab/plugins/README.md"
-  check_case "fence-$lab" "$pr" pass "a fenced block with the command and, on the next line, restact --version, $lab"
+  check_case "fence-$lab" "$pr" pass "a fenced exact line, then restact --version on the next line, $lab"
+done
+# raw_case <name> <pins-rev> <expect> <label> <line>...: a good command beside the given raw lines.
+raw_case() {
+  local name="$1" pr="$2" want="$3" label="$4" d good; shift 4
+  d="$CONS/$name/plugins"; mkdir -p "$d"
+  good="cargo install --locked${pr:+ --rev $pr} --git $U restact"
+  # shellcheck disable=SC2016 # the backticks are Markdown
+  { printf 'Good: `%s`.\n\n' "$good"; printf '%s\n' "$@"; } >"$d/README.md"
+  check_case "$name" "$pr" "$want" "$label"
+}
+# The checker reads raw lines, not Markdown: a command is a whole line, or the one span on it.
+for pr in "" "$RA"; do
+  lab="${pr:+pinned}${pr:-unpinned}"; head_="cargo install --locked${pr:+ --rev $pr} --git $U"; c_="$head_ restact"
+  # Prose fragments around a span join into a command.
+  # shellcheck disable=SC2016 # literal backticks throughout: Markdown, not substitution
+  {
+    raw_case "i1-mid-$lab" "$pr" fail "text, a span, then the crate: $lab" "$head_ \`--branch main\` restact"
+    raw_case "i1-end-$lab" "$pr" fail "the command, then a span: $lab" "$c_ \`--branch main\`"
+    raw_case "i1-two-$lab" "$pr" fail "two spans on one line: $lab" "\`$c_\` \`--branch main\`"
+    raw_case "i1-tail-$lab" "$pr" fail "a canonical span with --branch outside it: $lab" "\`$c_\` --branch main"
+    raw_case "i1-three-$lab" "$pr" fail "a command across three adjacent spans: $lab" "\`cargo install --locked --git\` \`$U\` \`restact\`"
+  }
+  # A free-text --root carries flags past a parser.
+  # shellcheck disable=SC2016
+  raw_case "i2-ifs-$lab" "$pr" fail "--root with \${IFS}: $lab" "$head_ --root /c/cargo-install/head"'${IFS}--branch${IFS}main restact'
+  raw_case "i2-brace-$lab" "$pr" fail "--root with brace expansion: $lab" "$head_ --root /c/{a,b}/cargo-install/head restact"
+  raw_case "i2-quote-$lab" "$pr" fail "--root with a quoted ;, bare line: $lab" "$head_ --root \"x restact;\" restact --branch=main"
+  # shellcheck disable=SC2016
+  raw_case "i2-quote-span-$lab" "$pr" fail "--root with a quoted ;, in a span: $lab" "\`$head_ --root \"x restact;\" restact --branch=main\`"
+  raw_case "i2-quote1-$lab" "$pr" fail "--root in single quotes: $lab" "$head_ --root '/c/cargo-install/head' restact"
+  raw_case "i2-dq-$lab" "$pr" fail "--root in double quotes: $lab" "$head_ --root \"/c/cargo-install/head\" restact"
+  raw_case "i2-home-$lab" "$pr" fail "--root with \$HOME: $lab" "$head_ --root \$HOME/cargo-install/head restact"
+  raw_case "i2-bslash-$lab" "$pr" fail "--root with a backslash: $lab" "$head_ --root /c\\ d/cargo-install/head restact"
+  raw_case "i2-tilde-$lab" "$pr" pass "--root under ~: $lab" "$head_ --root ~/x/cargo-install/${pr:-head} restact"
+  raw_case "i2-xdg-$lab" "$pr" pass "the XDG --root literal: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/${pr:-head} restact"
+  raw_case "i2-xdg-key-$lab" "$pr" fail "the XDG --root literal with another key: $lab" "$head_ --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/zzz restact"
+  raw_case "i2-xdg-other-$lab" "$pr" fail "the XDG --root with another variable: $lab" "$head_ --root \"\${XDG_DATA_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/${pr:-head} restact"
+  # Fence parsing differs between Markdown readers; a line is judged alone.
+  raw_case "i3-triple-$lab" "$pr" fail "a single-line triple-backtick span: $lab" "\`\`\`$c_\`\`\`"
+  raw_case "i3-closer-$lab" "$pr" fail "an info-string closer holding a command: $lab" '```' "\`\`\` $c_ --branch main" '```'
+  # shellcheck disable=SC2016
+  raw_case "m1-var-$lab" "$pr" fail "--git \"\$R\": $lab" 'cargo install --locked --git "$R" restact'
+  raw_case "m1-splitquote-$lab" "$pr" fail "the URL split by quotes: $lab" "cargo install --locked --git https://github.com/stack\"\"umi/restactd restact"
+  raw_case "crates-io-$lab" "$pr" fail "a crates.io install: $lab" "cargo install restact"
+  raw_case "crates-io-span-$lab" "$pr" fail "a crates.io install in a span: $lab" "Use \`cargo install --locked restactd\`."
+  raw_case "bslash-$lab" "$pr" fail "a backslash continuation: $lab" '```sh' "$head_ \\" 'restact' '```'
+  # CRLF: the \r is stripped, then the line is judged like any other.
+  d="$CONS/crlf-$lab/plugins"; mkdir -p "$d"; printf '%s\r\n' "$c_" >"$d/README.md"; check_case "crlf-$lab" "$pr" pass "a CRLF fenced exact line: $lab"
+  printf '%s --branch main\r\n' "$c_" >"$d/README.md"; check_case "crlf-$lab" "$pr" fail "a CRLF line with a flag after the crate: $lab"
+  # Quote and list markers are stripped from the front of a line.
+  # shellcheck disable=SC2016
+  for mark in '' '> ' '>> ' '- ' '* ' '+ ' '1. ' '12) ' '  - ' '> - '; do
+    raw_case "mark-${mark//[^a-z0-9]/_}-$lab" "$pr" pass "a command after the marker '$mark': $lab" "$mark\`$c_\`" "${mark}$c_"
+  done
+  raw_case "mark-bad-$lab" "$pr" fail "a marker with no space is text before the command: $lab" "-$c_"
+  # Text around the one span may not carry any of the forbidden characters or words.
+  # shellcheck disable=SC1003,SC2016 # a lone backslash and dollar are the characters under test
+  for bad in '$' '{' '}' ';' '|' '&' '\' '--' 'stackumi' 'STACKUMI' '<code' '<pre' '`'; do
+    # shellcheck disable=SC2016
+    raw_case "out-$(printf '%s' "$bad" | od -An -tx1 | tr -d ' \n')-$lab" "$pr" fail "text '$bad' before the span: $lab" "see $bad here \`$c_\`"
+    # shellcheck disable=SC2016
+    raw_case "outa-$(printf '%s' "$bad" | od -An -tx1 | tr -d ' \n')-$lab" "$pr" fail "text '$bad' after the span: $lab" "\`$c_\` and $bad more"
+  done
+  # shellcheck disable=SC2016
+  raw_case "out-ok-$lab" "$pr" pass "plain text around the span: $lab" "Run \`$c_\` to install it (Linux, macOS)."
+  # The hex alphabet and length of --rev, and the backtick count.
+  for badrev in "${RA%?}g" "${RA%?}" "${RA}a" "$(printf '%s' "$RA" | tr a A)"; do
+    raw_case "hex-${#badrev}-${badrev: -1}-$lab" "$pr" fail "--rev $badrev: $lab" "cargo install --locked --rev $badrev --git $U restact"
+  done
+  # shellcheck disable=SC2016
+  raw_case "tick1-$lab" "$pr" fail "one backtick: $lab" "\`$c_"
+  # shellcheck disable=SC2016
+  raw_case "tick3-$lab" "$pr" fail "three backticks: $lab" "\`$c_\` \`"
+  # Triggers: a repo link that names no install, cargo or --git is only prose.
+  raw_case "prose-link-$lab" "$pr" pass "a repo link in prose: $lab" "The source is at $U, see the releases."
+  raw_case "prose-install-$lab" "$pr" fail "install beside the repo name: $lab" "Install from $U now."
+  raw_case "prose-noinstall-$lab" "$pr" pass "cargo and restact with no install: $lab" "Run cargo build to compile restact."
+  raw_case "prose-nocargo-$lab" "$pr" pass "install restact with no cargo: $lab" "Install restact from the release page."
+  raw_case "prose-git-$lab" "$pr" fail "--git alone: $lab" "pass --git to cargo"
 done
 # No install commands at all is a failure of its own, not a pass.
 mkdir -p "$CONS/zero/plugins"
@@ -1100,16 +1176,16 @@ elif grep -q 'no cargo install' "$CONS/zero.err"; then
 else
   fail "a docs dir with no install commands failed --check for another reason: $(cat "$CONS/zero.err")"
 fi
-# A wrap right after `cargo install`, inline or `>`-quoted, is a command like any other.
+# A command split across lines is refused: the line holding --git or the URL is not the command.
 mkdir -p "$CONS/wrap/plugins"
 printf '%s\n' 'Inline: `cargo install' "--locked --rev $RA --git $U restact\`." '' '> Quoted: `cargo install' "> --locked --rev $RA --git $U restactd\`." >"$CONS/wrap/plugins/README.md"
-check_case wrap "$RA" pass "wrapped right after cargo install, inline and quoted"
+check_case wrap "$RA" fail "a pinned command wrapped right after cargo install, inline and quoted"
 printf '%s\n' 'Inline: `cargo install' "--locked --git $U restact\`." >"$CONS/wrap/plugins/README.md"
 check_case wrap "$RA" fail "an unpinned command wrapped right after cargo install"
-if [ "$(ti_count "$CONS/c-match/plugins")" -eq 3 ] && [ "$(install_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md" | wc -l)" -eq 2 ]; then
-  pass "install-line consistency: the readers agree on the fixture (prose with no URL and another repository's command do not count)"
+if [ "$(ti_count "$CONS/c-match/plugins")" -eq 3 ]; then
+  pass "install-line consistency: the oracle counts the fixture's 3 commands (prose with a repo link counts for nothing)"
 else
-  fail "install-line consistency: reader counts differ on the fixture: oracle $(ti_count "$CONS/c-match/plugins"), production $(install_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md" | wc -l) for the skill"
+  fail "install-line consistency: expected 3 commands in the fixture, the oracle counts $(ti_count "$CONS/c-match/plugins")"
 fi
 
 # The committed tree: its docs agree with its committed pins file, and the floor of real
