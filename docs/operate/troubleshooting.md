@@ -35,7 +35,7 @@ RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
 
 Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
 
-A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid you started, or through its data directory's lock, which names the pid (`RESTACT_DATA_DIR=<dir> make kill`, with `RESTACT_BIND` set if the port is not 8080). `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
+A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid your supervisor or shell recorded when it started it. Where you have a checkout and a filesystem host, `RESTACT_DATA_DIR=<dir> make kill` (with `RESTACT_BIND` set if the port is not 8080) reads the pid from the data directory's lock and signals it only if the kernel shows that pid holding the lock; a PostgreSQL host has no such lock, so only the recorded pid works. `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it and its workers. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
 
 ### Refuses to start on a non-loopback address
 

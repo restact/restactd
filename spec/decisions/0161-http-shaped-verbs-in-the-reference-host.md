@@ -908,14 +908,14 @@ Several of the draft's rules meet the engine as it stands:
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
   token, so a lost claim aborts the commit.
 - **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user
-  on the same store, so a sandbox escape can read the parent's environment and 0600 files, commit
-  any writes, and still be answered 500. Verifying in the parent gives both backends one behaviour
+  on the same store, so a sandbox escape can read the server user's 0600 files (and, on PostgreSQL, the
+  database URL), commit any writes, and still be answered 500. The parent and every worker are
+  non-dumpable under process isolation, so an escape reads neither the parent's environment nor its
+  memory (ADR-0178). Verifying in the parent gives both backends one behaviour
   and keeps the key out of the worker, but contains no escape (ADR-0119's threat bound). A follow-up
   narrows what a worker holds: no `RESTACT_SECRETS_TOKEN_FILE` (the mount pattern comes in
   `WireRequest`), a review of the compile-cache key it hands the
-  worker, and uid, landlock or seccomp separation weighed. The parent is now non-dumpable on Linux
-  under process isolation (`RESTACT_PARENT_DUMPABLE=1` opts out), so a worker cannot read its
-  environment or memory; the 0600 files and the PostgreSQL URL stay readable to it.
+  worker, and uid, landlock or seccomp separation weighed.
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
   publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's
   calls times the hooks each delivery fires (D20). A subscription also drops deliveries inside its min-gap, after the sender has had
