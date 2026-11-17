@@ -485,9 +485,6 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if source {
             q.push(("lang".into(), lang.into()));
         }
-        if !a.calls.is_empty() {
-            q.push(("calls".into(), a.calls.join(",")));
-        }
         if let Some(r) = &a.requires {
             // Sent as given: `--requires ''` is the explicit clear (`requires=`), and an empty
             // token among others reaches the host, which refuses the list.
@@ -537,7 +534,12 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if a.create_only {
             headers.push(("If-None-Match", "*".to_string()));
         }
-        ("POST", with_query("/v1/modules", &q))
+        let mut target = with_query("/v1/modules", &q);
+        if !a.calls.is_empty() {
+            // Appended by hand: the entries are encoded one by one and joined by a raw comma (ADR-0043).
+            target.push_str(&format!("&calls={}", restact::host::encode_calls(&a.calls)));
+        }
+        ("POST", target)
     };
     restact::cmdargs::check_request_url(cx.client.base(), &path)
         .map_err(|e| CliError::new(exit::USAGE, e.to_string()))?;

@@ -658,7 +658,7 @@ impl RestactMcpServer {
                     .map(|d| d.0);
                 self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
             }
-            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
+            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal).await),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
             GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers)).await),
             other => Err(McpError::invalid_params(
@@ -689,7 +689,8 @@ impl RestactMcpServer {
                 None,
             ));
         };
-        let route = route.to_string();
+        // The `a/:x` spelling is the route `a:x`, as on `/v1`.
+        let route = crate::registry::join_verb_alias(route).into_owned();
 
         // HTTP parity (ADR-0138 D7): a dot segment is `400 invalid-input`, an unaddressable route
         // `404 not-found`, a route that resolves to no verb `404 verb-not-deployed`.
@@ -759,16 +760,31 @@ impl RestactMcpServer {
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }
 
-    fn list_verbs(&self, principal: &Principal) -> CallToolResult {
-        let verbs: Vec<Value> = crate::discovery::visible_descriptors(&self.state, principal)
-            .iter()
-            .map(|vi| {
-                serde_json::json!({
-                    "route": vi.route,
-                    "verb": crate::discovery::verb_descriptor_redacted(&self.state, vi),
+    async fn list_verbs(&self, principal: &Principal) -> CallToolResult {
+        let (st, pr) = (self.state.clone(), principal.clone());
+        let verbs: Vec<Value> = match crate::invoke::run_blocking_read(move || {
+            crate::discovery::visible_descriptors(&st, &pr)
+                .iter()
+                .map(|vi| {
+                    serde_json::json!({
+                        "route": vi.route,
+                        "verb": crate::discovery::verb_descriptor_redacted(vi),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(j) => {
+                return CallToolResult::structured_error(problem_value(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("verb-listing task failed: {j}"),
+                    "",
+                ))
+            }
+        };
         CallToolResult::structured(serde_json::json!({ "verbs": verbs }))
     }
 
@@ -792,15 +808,27 @@ impl RestactMcpServer {
             Some(i) => prefix.split_at(i + 1),
             None => ("", prefix.as_str()),
         };
-        let resp = list_objects_op(
-            &self.state,
-            principal,
-            page_size,
-            page_token.as_deref(),
-            None,
-            None,
-            (!head.is_empty()).then_some(head),
-        );
+        let (st, pr, head_owned) = (self.state.clone(), principal.clone(), head.to_string());
+        let resp = crate::invoke::run_blocking_read(move || {
+            list_objects_op(
+                &st,
+                &pr,
+                page_size,
+                page_token.as_deref(),
+                None,
+                None,
+                (!head_owned.is_empty()).then_some(head_owned.as_str()),
+            )
+        })
+        .await
+        .unwrap_or_else(|j| {
+            crate::http_util::problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("object-listing task failed: {j}"),
+                "",
+            )
+        });
         let result = response_to_tool_result(resp, version, &format!("{origin}/v1")).await;
         if tail.is_empty() {
             result
@@ -818,17 +846,29 @@ impl RestactMcpServer {
                 "",
             ));
         };
-        let resp = data_plane_op(
-            &self.state,
-            path,
-            &Method::GET,
-            principal,
-            Bytes::new(),
-            crate::Preconditions::default(),
-            None,
-            false,
-            crate::ancestry_guard::CreateOrigin::REQUEST,
-        );
+        let (st, pr, p) = (self.state.clone(), principal.clone(), path.to_string());
+        let resp = crate::invoke::run_wasm_blocking(&self.state.wasm_limiter, move || {
+            data_plane_op(
+                &st,
+                &p,
+                &Method::GET,
+                &pr,
+                Bytes::new(),
+                crate::Preconditions::default(),
+                None,
+                false,
+                crate::ancestry_guard::CreateOrigin::REQUEST,
+            )
+        })
+        .await
+        .unwrap_or_else(|j| {
+            crate::http_util::problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("data-plane task failed: {j}"),
+                path,
+            )
+        });
         response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')))).await
     }
 }
