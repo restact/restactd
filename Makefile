@@ -557,7 +557,7 @@ self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbo
 	./scripts/self-path-test.sh
 
 .PHONY: identity-scrub-test
-identity-scrub-test: build ## Refusal details a verb can read name no principal: JS and Python probes plus the data-plane bodies, both backends (restactd#1495)
+identity-scrub-test: build ## Refusal details a verb can read name no principal: JS and Python probes plus the data-plane bodies, both backends
 	./scripts/identity-scrub-test.sh
 
 .PHONY: replay-floor-test
