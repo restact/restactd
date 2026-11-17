@@ -141,6 +141,33 @@ mod tests {
         }
     }
 
+    /// The `0x01` refusal keys on this predicate, so it must see the names Wasmtime links to the host's `0.1.0`.
+    #[test]
+    fn the_http_predicate_matches_the_interface_without_its_version() {
+        for n in [
+            "rest-act:plugin/request",
+            "rest-act:plugin/response",
+            "rest-act:plugin/request@0.1.0",
+            "rest-act:plugin/response@0.1.1",
+            "rest-act:plugin/request@0.1.9",
+            "rest-act:plugin/request@0.1.0+build",
+        ] {
+            assert!(is_http_interface(n), "{n}");
+        }
+        for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex", "rest-act:plugin/host@0.1.0", "other:plugin/request@0.1.0", "request"] {
+            assert!(!is_http_interface(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_http_predicate_agrees_with_the_vectors_http_marker() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../tests/import-policy.json")).unwrap();
+        for e in doc["entries"].as_array().unwrap() {
+            let name = e["import"].as_str().unwrap();
+            assert_eq!(is_http_interface(name), e.get("host_rule").and_then(|v| v.as_str()) == Some("http"), "{name}");
+        }
+    }
+
     #[test]
     fn a_look_alike_of_an_http_interface_is_an_undefined_interface() {
         for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex@0.1.0", "rest-act:plugin/requests"] {

@@ -1,4 +1,4 @@
-//! The HTTP frame (mode 0x03, ADR-0162 amended by restactd#1494): an uploaded component that imports `request` and
+//! The HTTP frame (mode 0x03, ADR-0162 D2, D6, H16, H17): an uploaded component that imports `request` and
 //! `response` is accepted by VALIDATE and runs only in a 0x03 RUN, where the runner forwards each call to the host
 //! verbatim and keeps no HTTP state. The reference side is direct mode, restactd's own engine shape with the same doubles.
 use wasm_runner_harness::direct::Direct;
@@ -183,6 +183,41 @@ fn the_same_artifact_runs_in_the_http_frame_after_the_plain_refusal() {
     assert_eq!(Pair::get().run_envelope_http(&env, FUEL, MEMORY, FULL.as_bytes(), request()).ok(), b"GETvaok");
 }
 
+/// Names Wasmtime links to the host's `0.1.0`, and an HTTP import that is not the first entry: the plain frame
+/// refuses each, naming the first HTTP entry as declared, and calls nothing. Per-mode linking is the second lock
+/// behind this refusal and cannot be seen on its own, since the refusal answers first; the HTTP frame running the
+/// same artifact shows only that it is the refusal, not the artifact, that stopped the plain one.
+#[test]
+fn a_plain_run_refuses_every_spelling_of_an_http_import_and_an_http_import_that_is_not_first() {
+    let host = r#"(import "rest-act:plugin/host@0.1.0" (instance))"#;
+    let imp = |n: &str| format!(r#"(import "{n}" (instance))"#);
+    let cases: [(&str, Vec<u8>, &str); 5] = [
+        ("another patch version", fixtures::importing("rest-act:plugin/response@0.1.1"), "rest-act:plugin/response@0.1.1"),
+        ("build metadata", fixtures::importing("rest-act:plugin/request@0.1.0+x"), "rest-act:plugin/request@0.1.0+x"),
+        ("a later entry", fixtures::verb_component(&format!("{host}{}", imp("rest-act:plugin/request@0.1.0+x"))), "rest-act:plugin/request@0.1.0+x"),
+        ("the first of two", fixtures::verb_component(&format!("{}{}", imp("rest-act:plugin/request@0.1.0"), imp("rest-act:plugin/request@0.1.1"))), "rest-act:plugin/request@0.1.0"),
+        ("no version", fixtures::importing("rest-act:plugin/request"), "rest-act:plugin/request"),
+    ];
+    for (what, wasm, named) in cases {
+        let env = Pair::get().validate(&wasm).unwrap_or_else(|e| panic!("{what}: VALIDATE refused: {}: {}", e.code, e.message));
+        let plain = Pair::get().run_envelope(&env, FUEL, MEMORY, b"", Doubles::default());
+        let e = plain.err();
+        assert_eq!(e.code, "internal", "{what}: {e:?}");
+        assert_eq!(e.message, format!("the artifact imports '{named}', which runs only in an HTTP frame (mode 0x03)"), "{what}");
+        assert!(plain.trace.lines().is_empty(), "{what}: {:?}", plain.trace);
+        Pair::get().run_envelope_http(&env, FUEL, MEMORY, b"", Doubles::default()).ok();
+    }
+}
+
+#[test]
+fn a_plain_runs_refusal_text_is_capped() {
+    let long = format!("rest-act:plugin/request@0.1.0+{}", "a".repeat(3000));
+    let env = Pair::get().validate(&fixtures::importing(&long)).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    let e = Pair::get().run_envelope(&env, FUEL, MEMORY, b"", Doubles::default());
+    assert_eq!(e.err().code, "internal");
+    assert!(e.err().message.len() <= 1024, "{} bytes", e.err().message.len());
+}
+
 // 9. A non-HTTP artifact runs the same in both modes.
 
 #[test]
@@ -256,7 +291,7 @@ fn the_pair_and_direct_mode_answer_an_http_verb_alike() {
     let cases: [Case; 4] = [
         ("every op", FULL, request),
         ("a refused setter", FULL, || request().denying_function("set-status", "invalid-verb-response", "d")),
-        ("a refused header", r#"[{"op":"set-header","name":"X-B","value":"v"},{"op":"body","value":"b"}]"#, || request().denying_function("set-header", "invalid-verb-response", "no")),
+        ("a refused set-header", r#"[{"op":"set-header","name":"X-B","value":"v"},{"op":"body","value":"b"}]"#, || request().denying_function("set-header", "invalid-verb-response", "no")),
         ("a returned error", r#"[{"op":"set-status","value":204},{"op":"fail","code":"invalid-input","message":"e"}]"#, request),
     ];
     for (label, input, doubles) in cases {

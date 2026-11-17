@@ -90,7 +90,6 @@ fn dispatch(mut payload: Vec<u8>) -> Result<Vec<u8>, codes::Failure> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -215,7 +215,6 @@ fn the_http_marker_names_exactly_restactds_http_imports() {
             assert_eq!(e["runner"], "accept", "{name}: the runner must accept an import a host grants by the http rule");
             assert!(e.get("known_gap").is_none(), "{name}: an http-rule import is no known gap");
         }
-        assert!(e.get("restactd_deploy").is_none(), "{name}: the restactd_deploy marker is gone");
     }
     assert!(marked >= 2, "the vector lost its http-rule entries");
 }

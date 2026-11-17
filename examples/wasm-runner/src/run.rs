@@ -54,7 +54,7 @@ pub fn run(mut frame: Vec<u8>, input_at: usize, http: bool) -> Result<Vec<u8>, F
     if !http {
         let declared = component.component_type().imports(&engine).map(|(name, _)| name.to_string()).find(|n| policy::is_http_interface(n));
         if let Some(name) = declared {
-            return Err(err(INTERNAL, format!("the artifact imports '{name}', which runs only in an HTTP frame (mode 0x03)")));
+            return Err(err(INTERNAL, codes::cut(format!("the artifact imports '{name}', which runs only in an HTTP frame (mode 0x03)"))));
         }
     }
     let (fuel, memory) = (header.fuel, header.memory);

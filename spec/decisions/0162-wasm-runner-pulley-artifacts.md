@@ -98,7 +98,8 @@ workerd's, can stop a runaway instance.
 
 - The order is: the size cap (10 MiB); the compiled-unit count and instance cap; a top-level parse; restactd's import allowlist
   (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`), applied before any compile; a compile; a typed world
-  check against `plugin-object-compose-event-llm-http-handler`, the world restactd's deploy checks; the imported-function list read from Wasmtime's type; serialize; hash.
+  check against `plugin-object-compose-event-llm-http-handler`, the world restactd's deploy checks; the
+  imported-function list read from Wasmtime's type; serialize; hash.
 - The refusals are restactd's: `invalid-component` and `disallowed-import`.
 - VALIDATE refuses restactd's compiled-unit count at its default (50,000) and the 2048 flattened-instance cap,
   after the size cap and before compiling, from the same source file as restactd, by the maintainers' ruling
@@ -219,7 +220,8 @@ workerd's, can stop a runaway instance.
   sticky setter refusal, the response checks, and the precedence of a trap or limit. With
   `verb-http-handler` not advertised, a stored HTTP verb answers `501` before it runs. H7 is unchanged:
   an `invalid-verb-response` in a wasm-runner answer is the verb's own and goes through the reserved-code
-  gate.
+  gate, because the runner never mints it. A host MUST NOT take the script runners' attested-code list
+  for this runner: a verb could then forge a `500` with any detail it likes.
 - H9 MUST pin both components by sha256 from the release, directly or through the sha256 of
   `SHA256SUMS`, check them at load, and never patch them.
 - H10 On a re-pin, misses the cache and recompiles from the component. A rewrite of the recorded hash
@@ -363,7 +365,7 @@ says so.
 - **Shipping the pair in the server tarballs and images.** Lost: 6 MB that restactd never loads.
 - **A new error code for integrity failures.** Lost: a registry change, and no client acts
   differently from `internal`.
-- **The superset world for the compiler.** Lost: it gives hosts six interfaces to deny for a
+- **The superset world for the compiler.** Lost: it gives hosts eight interfaces to deny for a
   component that never calls them.
 - **A third build for HTTP verbs.** Lost: about 3 MB, a third pinned file name and calibration, and a
   per-verb choice of build, to spare a host two imports it already gives the script runners.

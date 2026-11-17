@@ -47,7 +47,8 @@ pub struct Doubles {
     pub query_objects: Vec<QueryObject>,
     pub completion_text: String,
     pub usd_micros: Option<u64>,
-    /// When set, every call that can fail answers this error (after it is traced).
+    /// When set, every fallible call except the `request`/`response` ones (see `deny_function`) answers this error
+    /// (after it is traced).
     pub deny: Option<Failure>,
     /// What `request.method` answers.
     pub method: String,
