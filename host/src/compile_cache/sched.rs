@@ -549,6 +549,32 @@ impl LazyNegativeCache {
     }
 }
 
+/// Test seam for the shared reload item's pick (ADR-0168 D6 rule 1): a hook set for one scheduler that the
+/// pick runs, once, immediately before it takes the scheduler's critical section, so a test can hold the pick
+/// while a waiter's wait-rule time passes. Keyed by the scheduler's address so parallel tests do not see each
+/// other's.
+#[cfg(test)]
+static PICK_HOOKS: Mutex<Vec<(usize, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_pick_hook(sched: &Arc<Scheduler>, f: impl FnOnce() + Send + 'static) {
+    PICK_HOOKS.lock_safe().push((Arc::as_ptr(sched) as usize, Box::new(f)));
+}
+
+/// Runs the hook set for `sched`, if any. The shared reload item's pick calls this; nothing does yet.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn run_pick_hook(sched: &Scheduler) {
+    let key = sched as *const Scheduler as usize;
+    let hook = {
+        let mut hooks = PICK_HOOKS.lock_safe();
+        hooks.iter().position(|(k, _)| *k == key).map(|i| hooks.remove(i).1)
+    };
+    if let Some(h) = hook {
+        h();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

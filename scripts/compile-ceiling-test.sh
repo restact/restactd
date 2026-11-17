@@ -13,6 +13,9 @@
 #   host B      the defaults: both runners register, the demo and a JS verb deploy, the boot line names the limits
 #   ceiling     a deploy charged over the loaded-component ceiling is 400 invalid-component with D8's detail and no
 #               cache entry; one charged at it deploys 201 (padded demo, both backends)
+#   loaded      at the floor bound (RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728) three shapes each charged just under the
+#               ceiling, called in rotation three times: every call 200, no busy 503, and in-process the debug log shows
+#               the eviction lines (ADR-0168 D8, B4); under isolation each worker loads one
 #   deadline    a 504 at the request deadline leaves no child
 #   queue       per-principal queues, the open host's shared queue, a refused deploy answered from memory, the charge,
 #               contention being free, abandoned requests, and cache hits that never stall the host
@@ -241,6 +244,39 @@ ceiling_row() {
   r=$(dep "$under" cl:under)
   [ "$(st "$r")" = 201 ] && ok "the shape charged at the ceiling deploys 201" || bad "the under-ceiling shape answered $(st "$r"), not 201: $(body cl:under)"
   [ -n "$(entry_of "$under")" ] && ok "and its entry is cached, so the refusal was the charge's" || bad "the accepted shape has no cache entry"
+  no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
+}
+
+# ------------------------------------------------------------------- the loaded-component bound
+# At the floor (128 MiB, the ceiling) three padded shapes, each charged just under it, cannot be kept loaded together:
+# called in rotation every call is a reload. With the disk cache on a reload is an open, so every call answers 200 and
+# none answers the busy 503. In-process the debug log names each eviction (ADR-0168 D8); under isolation each worker
+# loads one component and the calls answer the same.
+loaded_row() {
+  say "loaded${ISO:+ (isolation)}: three components charged at the ceiling, called in rotation at the floor bound"
+  AUTH=0
+  start_host ld RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728 RESTACT_LOG='warn,restactd=debug,restact.=info' || { bad "loaded-bound host did not boot"; tail -5 "$LOG"; return; }
+  local n i round r busy=0 notok=0 f
+  for i in 0 1 2; do
+    n=$((32512 + i)); f="$FX/ld$i.wasm"
+    CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$f" "$n" || { echo "fixture generator failed for padded" >&2; exit 2; }
+    [ "$(st "$(dep "$f" "ld$i:run")")" = 201 ] && ok "shape $i (padded $n) deploys 201" || { bad "shape $i did not deploy: $(body "ld$i:run")"; return; }
+  done
+  for round in 1 2 3; do
+    for i in 0 1 2; do
+      r=$(curl -gs -o "$RUN_DIR/ld.body" -w '%{http_code}' --max-time 60 -X POST --data-binary 'echo hi' "$B/v1/ld$i:run")
+      [ "$r" = 503 ] && busy=$((busy+1))
+      [ "$r" = 200 ] || { notok=$((notok+1)); echo "    round $round shape $i answered $r: $(cat "$RUN_DIR/ld.body")"; }
+    done
+  done
+  [ "$notok" -eq 0 ] && ok "all nine calls answer 200" || bad "$notok of nine calls did not answer 200"
+  [ "$busy" -eq 0 ] && ok "no call answered the busy 503 with the disk cache on" || bad "$busy calls answered 503"
+  line_has 'loaded components: up to 134217728 bytes per process' && ok "the boot line names the floor bound that was in force" || bad "no boot line 'loaded components: up to 134217728 bytes per process'"
+  if [ -z "${ISO:-}" ]; then
+    # One of three is kept, so each call after the first evicts one; D8 logs each at debug, naming the loaded-component cache.
+    local ev; ev=$(grep -ciE 'loaded.*evict|evict.*loaded' "$LOG")
+    [ "$ev" -ge 6 ] && ok "the debug log shows the eviction lines ($ev)" || bad "wanted at least six eviction lines in the debug log, found $ev"
+  fi
   no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
 }
 
@@ -858,6 +894,7 @@ if [ -z "$PG_ONLY" ]; then
     want host_a && { host_a; hit_row; }
     want host_b && host_b
     want ceiling && ceiling_row
+    want loaded && loaded_row
     want deadline && deadline_row
     want queue && queue_rows
     want property && { property_rows; property_burst_rows; property_nocache_rows; }

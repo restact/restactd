@@ -560,3 +560,291 @@ fn w8_the_bootstraps_examples_charge_the_host_key() {
     crate::bootstrap::bootstrap_demo(&st, demo.to_str().unwrap()).expect("the demo verbs deploy");
     charged_to(&exec, &sha256_hex(&bytes), "host", "the bootstrap's demo verbs");
 }
+
+// ------------------------------------------------------------------------------------------ W9
+
+/// W9's fixture: `count` verbs key `alice` loads first (each evicts the one before, so all but the last are ghosts
+/// and their next load is a reload that must compile, the disk cache being off), plus one pad verb that stays loaded.
+struct Shared {
+    h: Cold,
+    r: Vec<String>,
+    b: Vec<Vec<u8>>,
+    n0: usize,
+}
+
+async fn shared_fixture(seed_base: usize, count: usize) -> Shared {
+    let b: Vec<Vec<u8>> = (0..=count).map(|i| wat_unique(seed_base + i)).collect();
+    let r: Vec<String> = (0..=count).map(|i| route(&format!("w{i}"))).collect();
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let all: Vec<(&str, &[u8], Option<&str>)> = r.iter().zip(&b).map(|(r, b)| (r.as_str(), b.as_slice(), None)).collect();
+    seed(&store, None, &all);
+    let h = cold(store, None, bound_for_one(&b[0]), None);
+    for route in &r {
+        let reply = h.call_as("alice", route, Duration::from_secs(60)).await;
+        assert!(ok(&reply), "setup: first use of {route}: {} {}", reply.status, reply.text);
+    }
+    for (i, bytes) in b.iter().enumerate().take(count) {
+        assert!(probe::is_ghost(&h.exec, &sha256_hex(bytes)), "setup: verb {i} was evicted, so its next load is a reload");
+    }
+    let n0 = h.spawned();
+    assert_eq!(n0, count + 1, "setup: every first use compiled in the child");
+    Shared { h, r, b, n0 }
+}
+
+impl Cold {
+    fn write(&self, name: &str, content: &str) {
+        std::fs::write(self.dir.path().join(name), content).unwrap();
+    }
+}
+
+async fn nap(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// A call's reply, failing the cell (not hanging it) when the call never answers.
+async fn reply_of(t: tokio::task::JoinHandle<Reply>, what: &str) -> Reply {
+    tokio::time::timeout(Duration::from_secs(40), t).await.unwrap_or_else(|_| panic!("{what} never answered")).unwrap()
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_two_keys_missing_the_same_evicted_sha_share_one_compile() {
+    let Shared { h, r, b, n0 } = shared_fixture(901, 1).await;
+    let loads = probe::load_stats(&h.exec);
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    let a = h.start_call("alice", &r[0], LONG);
+    nap(200).await;
+    let v = h.start_call("vera", &r[0], LONG);
+    nap(300).await;
+    drop(slot);
+    let (a, v) = (reply_of(a, "alice's reload").await, reply_of(v, "vera's reload").await);
+    assert!(ok(&a) && ok(&v), "{} {} / {} {}", a.status, a.text, v.status, v.text);
+    assert_eq!(h.spawned(), n0 + 1, "one compile for the two waiters");
+    assert!(has(&h.request(n0 + 1), &b[0]));
+    assert_eq!(probe::load_stats(&h.exec).reload_compiles, loads.reload_compiles + 1, "the stats count one reload compile");
+}
+
+/// The attack: A queues five reloads of its own, then calls V's evicted verb S (behind the five in A's FIFO); V calls S.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_victim_reload_joined_by_a_long_queue_is_served_in_the_victims_own_next_turn() {
+    let Shared { h, r, b, n0 } = shared_fixture(911, 6).await;
+    let s = 5;
+    // Compile n0+3 parks, so S's entry is still there to read once V's call is done.
+    h.flag(&format!("gate.{}", n0 + 3));
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    let mut a: Vec<_> = Vec::new();
+    for route in &r[..5] {
+        a.push(h.start_call("alice", route, LONG));
+        nap(150).await;
+    }
+    let a_s = h.start_call("alice", &r[s], LONG);
+    nap(150).await;
+    let v_s = h.start_call("vera", &r[s], LONG);
+    nap(300).await;
+    assert_eq!(h.spawned(), n0, "nothing compiles while the slot is held");
+    drop(slot);
+
+    let v = tokio::time::timeout(Duration::from_secs(20), v_s).await;
+    let (second, key) = (h.child_with(&b[s], n0 + 1, n0 + 2), probe::key_of(&h.exec, &sha256_hex(&b[s])));
+    h.flag(&format!("go.{}", n0 + 3));
+    let v = v.expect("V's call did not complete within its own next turn: it waited behind A's five reloads").unwrap();
+    assert!(ok(&v), "{} {}", v.status, v.text);
+    assert_eq!(second, Some(n0 + 2), "S compiled in the second turn (A's first, then V's), ahead of A's other four");
+    assert_eq!(key.as_deref(), Some("principal:vera"), "S is charged to V, whose turn ran it");
+    for (i, t) in a.into_iter().enumerate() {
+        let reply = reply_of(t, "one of A's reloads").await;
+        assert!(ok(&reply), "A's reload {i}: {} {}", reply.status, reply.text);
+    }
+    assert!(ok(&reply_of(a_s, "A's call of S").await), "A's call of S got the outcome");
+}
+
+/// The reverse: A's turn reaches the item first, so S is A's, and V's turn goes to V's next queued item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_when_the_other_keys_turn_reaches_the_item_first_the_waiters_turn_is_not_spent() {
+    let Shared { h, r, b, n0 } = shared_fixture(921, 2).await;
+    let (s, x) = (0, 1);
+    h.flag(&format!("gate.{}", n0 + 2));
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    let a_s = h.start_call("alice", &r[s], LONG);
+    nap(200).await;
+    let v_x = h.start_call("vera", &r[x], LONG);
+    nap(200).await;
+    let v_s = h.start_call("vera", &r[s], LONG);
+    nap(300).await;
+    drop(slot);
+
+    until("V's turn serves its own X", Duration::from_secs(15), || h.spawned() == n0 + 2).await;
+    until("V's call of S is done without a turn of its own", Duration::from_secs(15), || v_s.is_finished()).await;
+    let key = probe::key_of(&h.exec, &sha256_hex(&b[s]));
+    let order = (h.child_with(&b[s], n0 + 1, n0 + 2), h.child_with(&b[x], n0 + 1, n0 + 2));
+    h.flag(&format!("go.{}", n0 + 2));
+    assert_eq!(order, (Some(n0 + 1), Some(n0 + 2)), "S in A's turn, then X in V's, with no compile of S in V's turn");
+    assert_eq!(key.as_deref(), Some("principal:alice"), "S is charged to A, whose turn ran it");
+    for (what, t) in [("A's S", a_s), ("V's X", v_x), ("V's S", v_s)] {
+        let reply = reply_of(t, what).await;
+        assert!(ok(&reply), "{what}: {} {}", reply.status, reply.text);
+    }
+    assert_eq!(h.spawned(), n0 + 2, "two compiles in all");
+}
+
+/// One waiter giving up by the wait rule leaves the item for the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_waiter_that_gives_up_leaves_the_item_for_the_others() {
+    let Shared { h, r, n0, .. } = shared_fixture(931, 1).await;
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    // A wait of one second: the deadline less the compile CPU limit.
+    let a = h.start_call("alice", &r[0], Duration::from_secs(CPU_SECONDS as u64 + 1));
+    nap(200).await;
+    let v = h.start_call("vera", &r[0], LONG);
+    let a = reply_of(a, "alice's reload").await;
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "alice ran out of wait: {} {}", a.status, a.text);
+    drop(slot);
+    let v = reply_of(v, "vera's reload").await;
+    assert!(ok(&v), "the item stayed for vera: {} {}", v.status, v.text);
+    assert_eq!(h.spawned(), n0 + 1);
+}
+
+/// When every waiter of a key has given up, that key's FIFO no longer holds the item: A's turn goes to A's next item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_key_whose_every_waiter_gave_up_no_longer_queues_the_item() {
+    let Shared { h, r, b, n0 } = shared_fixture(941, 2).await;
+    let (s, y) = (0, 1);
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    let a_s = h.start_call("alice", &r[s], Duration::from_secs(CPU_SECONDS as u64 + 1));
+    nap(200).await;
+    let a_y = h.start_call("alice", &r[y], LONG);
+    nap(200).await;
+    let v_s = h.start_call("vera", &r[s], LONG);
+    let a_s = reply_of(a_s, "alice's call of S").await;
+    assert_eq!(a_s.status, StatusCode::SERVICE_UNAVAILABLE, "alice's only waiter on S ran out of wait: {} {}", a_s.status, a_s.text);
+    drop(slot);
+    let (a_y, v_s) = (reply_of(a_y, "alice's Y").await, reply_of(v_s, "vera's S").await);
+    assert!(ok(&a_y) && ok(&v_s), "{} {} / {} {}", a_y.status, a_y.text, v_s.status, v_s.text);
+    assert_eq!(h.child_with(&b[y], n0 + 1, n0 + 2), Some(n0 + 1), "A's turn went to A's own Y: S had left A's FIFO");
+    assert_eq!(h.child_with(&b[s], n0 + 1, n0 + 2), Some(n0 + 2), "S compiled in V's turn");
+    assert_eq!(probe::key_of(&h.exec, &sha256_hex(&b[s])).as_deref(), Some("principal:vera"));
+}
+
+/// Rule 1: a waiter picked to run the compile is not removed when its wait-rule time passes during the compile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_picked_waiter_outlives_its_wait_time_and_the_others_get_the_outcome() {
+    let Shared { h, r, b, n0 } = shared_fixture(951, 1).await;
+    h.flag(&format!("gate.{}", n0 + 1));
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    // The wait is five seconds; the compile is parked for six, so the wait time passes while it runs.
+    let a = h.start_call("alice", &r[0], Duration::from_secs(CPU_SECONDS as u64 + 5));
+    nap(200).await;
+    let v = h.start_call("vera", &r[0], LONG);
+    nap(200).await;
+    drop(slot);
+    until("the compile child spawns", Duration::from_secs(5), || h.spawned() > n0).await;
+    nap(6000).await;
+    h.flag(&format!("go.{}", n0 + 1));
+    let (a, v) = (reply_of(a, "alice's reload").await, reply_of(v, "vera's reload").await);
+    assert!(ok(&a), "the picked waiter ran the compile to its end: {} {}", a.status, a.text);
+    assert!(ok(&v), "the other waiter got the outcome: {} {}", v.status, v.text);
+    assert_eq!(h.spawned(), n0 + 1);
+    assert!(has(&h.request(n0 + 1), &b[0]));
+    assert_eq!(probe::key_of(&h.exec, &sha256_hex(&b[0])).as_deref(), Some("principal:alice"), "charged to the turn's key");
+}
+
+/// Rule 1 at the race: a hook holds the pick while the waiter's wait time passes. Exactly one wins, and nothing
+/// is half done: the waiter either left (busy, no compile) or was picked (200, one compile).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner() {
+    let Shared { h, r, n0, .. } = shared_fixture(961, 1).await;
+    let fired = Arc::new(AtomicBool::new(false));
+    let f = fired.clone();
+    crate::compile_cache::sched::set_pick_hook(&h.sched, move || {
+        f.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1800));
+    });
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    // A wait of one second, which passes while the hook holds the pick.
+    let a = h.start_call("alice", &r[0], Duration::from_secs(CPU_SECONDS as u64 + 1));
+    nap(300).await;
+    drop(slot);
+    let a = reply_of(a, "alice's reload").await;
+    assert!(fired.load(Ordering::SeqCst), "the pick hook never ran: the shared item's pick does not call it");
+    let spawned = h.spawned();
+    let won_by_pick = a.status.is_success() && spawned == n0 + 1;
+    let won_by_leave = a.status == StatusCode::SERVICE_UNAVAILABLE && spawned == n0;
+    assert!(won_by_pick || won_by_leave, "exactly one wins: {} {} with {} compiles after {n0}", a.status, a.text, spawned - n0);
+    until("the scheduler is idle", Duration::from_secs(10), || h.sched.running() == 0 && h.sched.waiting() == 0).await;
+}
+
+/// Rule 2: of one key's waiters, the one with more time left runs the compile, so the compile is not cut at the
+/// shorter waiter's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_the_waiter_with_more_time_left_runs_the_compile() {
+    let Shared { h, r, n0, .. } = shared_fixture(971, 1).await;
+    h.flag(&format!("gate.{}", n0 + 1));
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    let short = h.start_call("alice", &r[0], Duration::from_secs(6));
+    nap(200).await;
+    let long = h.start_call("alice", &r[0], LONG);
+    nap(200).await;
+    drop(slot);
+    until("the compile child spawns", Duration::from_secs(5), || h.spawned() > n0).await;
+    nap(7000).await; // past the short waiter's deadline
+    h.flag(&format!("go.{}", n0 + 1));
+    let (_short, long) = (reply_of(short, "the short waiter").await, reply_of(long, "the long waiter").await);
+    assert!(ok(&long), "the compile was not cut at the short deadline: {} {}", long.status, long.text);
+    assert_eq!(h.spawned(), n0 + 1, "one compile: it was not killed and redone");
+}
+
+/// Rules 3 and 4, for a failure that is not shared: A's turn runs S and fails; V keeps its place, and S is served in
+/// V's own next turn, before V's later X. `mode` is a stub mode (a crash) or `deadline` (the runner's deadline ends
+/// the compile while the child is parked).
+async fn failed_turn(seed_base: usize, mode: &str) {
+    let Shared { h, r, b, n0 } = shared_fixture(seed_base, 3).await;
+    let (s, a2, x) = (0, 1, 2);
+    let gate = mode == "deadline";
+    if gate {
+        h.flag(&format!("gate.{}", n0 + 1));
+    } else {
+        h.write(&format!("mode.{}", n0 + 1), mode);
+    }
+    let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
+    // Two waiters of A on S (the runner is the one with more time left), then A's own A2.
+    let (d1, d2) = if gate { (Duration::from_secs(4), Duration::from_secs(5)) } else { (Duration::from_secs(30), LONG) };
+    let a1 = h.start_call("alice", &r[s], d1);
+    nap(150).await;
+    let a2w = h.start_call("alice", &r[s], d2);
+    nap(150).await;
+    let a_other = h.start_call("alice", &r[a2], LONG);
+    nap(150).await;
+    let v_s = h.start_call("vera", &r[s], LONG);
+    nap(150).await;
+    let v_x = h.start_call("vera", &r[x], LONG);
+    nap(300).await;
+    drop(slot);
+
+    let v_s = reply_of(v_s, "V's call of S").await;
+    let (a1, a2w) = (reply_of(a1, "A's first waiter").await, reply_of(a2w, "A's second waiter").await);
+    assert!(ok(&v_s), "V's call completes: {} {}", v_s.status, v_s.text);
+    let both = (has(&h.request(n0 + 1), &b[s]), has(&h.request(n0 + 2), &b[s]));
+    assert_eq!(both, (true, true), "S compiled in A's turn, which failed, then again in the very next turn, which is V's");
+    if probe::contains(&h.exec, &sha256_hex(&b[s])) {
+        assert_eq!(probe::key_of(&h.exec, &sha256_hex(&b[s])).as_deref(), Some("principal:vera"), "S is charged to V, not to A whose turn failed");
+    }
+    if !gate {
+        // The runner answers its own failure; the other waiter keeps waiting and gets V's compile.
+        let fails = [&a1, &a2w].iter().filter(|r| !ok(r)).count();
+        assert_eq!(fails, 1, "a crash is the runner's alone, not shared: {} / {}", a1.status, a2w.status);
+    }
+    let x = reply_of(v_x, "V's X").await;
+    assert!(ok(&x), "{} {}", x.status, x.text);
+    assert!(ok(&reply_of(a_other, "A's own").await));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_crash_in_a_turn_shares_no_outcome_and_keeps_the_victims_place() {
+    failed_turn(981, "crash").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims_place() {
+    failed_turn(991, "deadline").await;
+}

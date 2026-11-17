@@ -6,7 +6,7 @@
 //! request it was sent (`in.<n>`) and its pid (`PIDS`), then acts as the test files say:
 //! - `gate.<n>` present: park until `go.<n>` appears;
 //! - `mode` or `mode.<n>` (the latter wins): `real` (default; the real child), `busy` (exit 3), `xcpu` (SIGXCPU),
-//!   `abrt` (SIGABRT, the memory class) or `refused` (a refusal frame).
+//!   `abrt` (SIGABRT, the memory class), `refused` (a refusal frame) or `crash` (garbage on stdout, a failed hand-off).
 //!
 //! A cell that never sees its child spawned means the parent compiled the bytes itself, which is the gap.
 //!
@@ -61,6 +61,7 @@ case $m in
   busy) exit 3;;
   xcpu) kill -s XCPU $$; sleep 5;;
   abrt) kill -s ABRT $$; sleep 5;;
+  crash) echo junk; exit 0;;
   refused) printf 'RACR1\n\002\004\003\000bad'; exit 0;;
   *) exec {r} < $d/in.$n;;
 esac
