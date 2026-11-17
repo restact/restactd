@@ -32,6 +32,8 @@ A verb's binding determines what `<obj>` looks like:
 | **Collection** | `docs:bulkImport` | `docs:bulkImport` |
 | **Unbound** (service root) | `:bulkImport` | `/v1/:bulkImport` (operator-only to deploy on an auth host) |
 
+`/v1/docs/:wordCount` is the same route as `/v1/docs:wordCount`; the host rewrites it to the second form first, on a request, a deployment's `verb=` and a `calls=` entry alike.
+
 Invocation **resolves up the path hierarchy**: `:ping` on `docs/42` searches `docs/42`, then
 `docs`, then the root, and runs the first match — bound to the original target.
 
