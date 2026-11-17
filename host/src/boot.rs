@@ -1030,8 +1030,25 @@ pub(crate) fn decide_after_probe(mode: confine::ConfinementMode, abi: u32, probe
 /// workers apply, or `None` when `best-effort` found it does not apply. Says what is on in the boot line.
 pub(crate) fn confirm_worker_confinement(mode: confine::ConfinementMode, plan: Option<confine::ConfinePlan>) -> Result<Option<confine::ConfinePlan>, BootError> {
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
-    let Some(plan) = plan else { return Ok(None) };
-    let probed = std::env::current_exe().map_err(|e| format!("cannot find this binary to run the boot probe: {e}")).and_then(|exe| confine::probe_apply(&exe, &plan));
+    let Some(mut plan) = plan else { return Ok(None) };
+    let probe = |plan: &confine::ConfinePlan| {
+        std::env::current_exe().map_err(|e| format!("cannot find this binary to run the boot probe: {e}")).and_then(|exe| confine::probe_apply(&exe, plan))
+    };
+    let mut probed = probe(&plan);
+    // The socket filter is the one part of the plan `best-effort` may drop on its own: Landlock keeps confining the
+    // filesystem and TCP, and the warning says what stays open.
+    if let (Err(why), confine::ConfinementMode::BestEffort, Some(_)) = (&probed, mode, plan.socket_filter) {
+        let bare = plan.without_socket_filter();
+        if probe(&bare).is_ok() {
+            tracing::warn!(
+                target: TARGET,
+                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets",
+                confine::VARIABLE
+            );
+            plan = bare;
+            probed = Ok(());
+        }
+    }
     match decide_after_probe(mode, plan.abi, probed) {
         ConfinementDecision::Off => Ok(None),
         ConfinementDecision::Refuse { text } => {

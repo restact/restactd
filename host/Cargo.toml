@@ -158,6 +158,10 @@ rustix = { version = "1", features = ["fs", "process"] }
 # Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.7"
+# The worker's socket() filter, built as data and installed with seccomp(2); no serde, no JSON policy parsing.
+seccompiler = { version = "=0.5.0", default-features = false }
+# Syscall numbers and socket constants for that filter; already in the tree through seccompiler.
+libc = "0.2"
 
 # The type-walk tests time the walking thread's CPU, which load does not inflate.
 [target.'cfg(unix)'.dev-dependencies]

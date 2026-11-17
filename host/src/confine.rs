@@ -6,6 +6,9 @@
 //! also cuts procfs and ptrace access to every process outside it, which closes the parent's
 //! `/proc/<ppid>/environ` without making the parent non-dumpable.
 //!
+//! A seccomp `socket()` filter ([`socket_filter`]) covers what Landlock's TCP rules do not: UDP, MPTCP, SCTP, raw
+//! and packet sockets, and `io_uring`, which could create a socket without the call.
+//!
 //! The plan only ever lists rights the probed kernel ABI has, so `required` is "the whole plan is
 //! enforced" and the boot line can name exactly what is on.
 
@@ -77,6 +80,26 @@ pub struct PlanInputs {
     pub withheld: Vec<PathBuf>,
 }
 
+/// Which `socket()` calls the worker's seccomp filter leaves open (ADR-0177).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SocketFilter {
+    /// A filesystem or in-memory worker has no network and no use for any socket: every `socket()` is refused.
+    NoSockets,
+    /// A PostgreSQL worker keeps `AF_UNIX`, and `AF_INET`/`AF_INET6` stream sockets over TCP and datagram sockets
+    /// over UDP (name resolution); every other family, type and protocol is refused.
+    Database,
+}
+
+impl SocketFilter {
+    fn summary(self) -> &'static str {
+        match self {
+            Self::NoSockets => "no sockets",
+            Self::Database => "unix, tcp and udp sockets only",
+        }
+    }
+}
+
 /// One filesystem grant. A grant on a directory covers everything beneath it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsGrant {
@@ -103,6 +126,9 @@ pub struct ConfinePlan {
     pub tcp_connect_ports: Vec<u16>,
     pub scope_signal: bool,
     pub scope_abstract_unix: bool,
+    /// The seccomp `socket()` filter installed after the domain, or `None` for none (`best-effort` on a kernel or
+    /// architecture that cannot install it).
+    pub socket_filter: Option<SocketFilter>,
 }
 
 /// Why no plan could be made.
@@ -227,7 +253,16 @@ impl ConfinePlan {
             tcp_connect_ports,
             scope_signal: i.abi >= 6,
             scope_abstract_unix: i.abi >= 6,
+            socket_filter: Some(match &i.store {
+                StoreInputs::Pg { .. } => SocketFilter::Database,
+                StoreInputs::Fs { .. } | StoreInputs::Mem => SocketFilter::NoSockets,
+            }),
         })
+    }
+
+    /// The same plan without the socket filter, for `best-effort` when the filter cannot install.
+    pub fn without_socket_filter(&self) -> ConfinePlan {
+        ConfinePlan { socket_filter: None, ..self.clone() }
     }
 
     /// The rights that are on and what stays open, for the boot line. Names only rights this ABI has.
@@ -266,7 +301,11 @@ impl ConfinePlan {
         }
         // The crate cannot tell a newer kernel apart, so the cap reads as "or newer" and no kernel number is shown.
         let abi = if a >= CRATE_MAX_ABI { format!("{a} or newer") } else { a.to_string() };
-        format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", "))
+        let landlock = format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", "));
+        match self.socket_filter {
+            Some(f) => format!("{landlock}; seccomp socket filter ({}, no MPTCP, SCTP or io_uring)", f.summary()),
+            None => landlock,
+        }
     }
 
     /// One line per grant with its reason, for a debug log.
@@ -327,6 +366,9 @@ fn resolve(p: &Path) -> PathBuf {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+mod socket_filter;
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -442,6 +484,9 @@ mod imp {
                 }
             }
             let status = created.restrict_self().map_err(|e| err("restricting this thread", &e))?;
+            if let Some(kind) = self.socket_filter {
+                super::socket_filter::install(kind).map_err(|e| format!("worker confinement: {e}"))?;
+            }
             Ok(ApplyStatus { fully_enforced: status.ruleset == RulesetStatus::FullyEnforced, no_new_privs: status.no_new_privs })
         }
     }

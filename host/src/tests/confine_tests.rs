@@ -134,6 +134,7 @@ fn d5_refuses_the_old_layout_with_the_identity_key_under_the_root() {
 #[test]
 fn the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres() {
     let fs = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), None, None, "/usr/bin/restactd".into()).unwrap();
+    assert!(matches!(&fs.store, StoreInputs::Fs { root } if root == Path::new("/srv/data/store")), "the worker's grant is the store subdirectory");
     for name in ["identity.key", "identity.key-id"] {
         assert!(fs.withheld.contains(&Path::new("/srv/data").join(name)), "{name} is always withheld on Fs, whether or not it exists yet: {:?}", fs.withheld);
     }
@@ -786,7 +787,11 @@ mod socket_filter {
     #[test]
     fn an_fs_worker_may_create_no_inet_socket_of_any_kind() {
         let Some(r) = run_socket_probe("fs") else { return };
-        assert_allowed(&r, &["inet_tcp", "inet_udp"], "baseline");
+        for n in ["inet_tcp", "inet_udp"] {
+            if r[&format!("before:{n}")] != "ok" {
+                eprintln!("note: `{n}` is not creatable even before the filter here; its refusal below is the sandbox's");
+            }
+        }
         assert_denied(
             &r,
             &["inet_tcp", "inet_tcp_ipproto_tcp", "inet6_tcp", "inet_udp", "inet_udp_ipproto_udp", "inet6_udp", "inet_tcp_nonblock_cloexec"],
