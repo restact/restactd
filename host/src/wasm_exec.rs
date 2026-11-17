@@ -1226,6 +1226,8 @@ struct HostState {
     call_stack: Arc<CallStack>,
     /// What THIS verb is permitted to call.
     allowed_calls: HashSet<String>,
+    /// The declared edges recorded as action calls; the rest of `allowed_calls` are function calls (ADR-0043).
+    action_calls: HashSet<String>,
     /// This verb's own id — the CONCRETE route this frame was invoked on
     /// (e.g. `ws/x:noisy` for a caller-invented `{id}` segment `x`). Used for
     /// cycle detection and error messages; NEVER for the guest-log line or
@@ -1350,6 +1352,12 @@ struct ObjData {
     inherited: BTreeMap<String, (String, serde_json::Value)>,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
+}
+
+/// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
+/// leaves nothing (ADR-0127 D5).
+fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
+    overlay.keys().any(|k| wrote.contains(k))
 }
 
 /// One foreign object's buffered state (ADR-0046).
@@ -2228,7 +2236,7 @@ fn bound_creation_admission(ctx: &ExecCtx, principal: &Principal, d: &mut ObjDat
     let verdict = match &d.ancestry_checked {
         Some(v) => v.clone(),
         None => {
-            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+            let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
             let v = match ctx.admit_creation_pending(
                 &d.object_path,
                 principal,
@@ -2564,6 +2572,13 @@ impl HostState {
         // Runs-as-caller: the composed verb is checked against the SAME caller,
         // and its authority is attenuated by THIS verb's effective set. The caller's
         // kind is threaded so a `function` can never compose an `action` (C2).
+        // An exact declared edge decides; with none, a `*:` pattern admitted the call, which is an action
+        // call (ADR-0043).
+        let edge_kind = if self.allowed_calls.contains(&verb) && !self.action_calls.contains(&verb) {
+            VerbKind::Function
+        } else {
+            VerbKind::Action
+        };
         let core_result = invoke_core(
             &self.ctx,
             &verb,
@@ -2579,6 +2594,7 @@ impl HostState {
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
+                edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
             },
         );
@@ -2794,7 +2810,7 @@ impl HostState {
         // confused deputy.
         // The bound object's buffered create is not in the owner's count yet; the call-time
         // count check adds it.
-        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
         self.ctx
             .object_set_at(&path, &name, value, &self.principal, pending)
             .map_err(object_write_error_to_ie)
@@ -2929,7 +2945,7 @@ impl HostState {
             // Default (`conditional`) level: the foreign write runs as the caller and commits
             // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
             // object's buffered create is not in the owner's count yet; the count check adds it.
-            let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+            let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
             let cs = &self.call_stack;
             ctx.object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending, &|o| cs.inflight_of(o, &target))
                 .map_err(object_write_error_to_ie)?;
@@ -2946,7 +2962,7 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+        let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
         ctx.blob_write_gate(path, &self.principal, &d.stored_instance, None, true, staged, data.len() as u64, &inflight)
@@ -2984,9 +3000,9 @@ impl HostState {
         let pending_creates = d
             .foreign
             .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
             .count() as u64
-            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
+            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
         if !d.foreign.contains_key(path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -3114,9 +3130,9 @@ impl HostState {
         let pending_creates = d
             .foreign
             .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
             .count() as u64
-            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
+            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -3305,7 +3321,7 @@ impl HostState {
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
         // D1 step 4: an object stored in the invocation's view (the snapshot plus its writes).
-        if buf.stored.is_empty() && buf.wrote.is_empty() {
+        if buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
             return Err(ie("not-found", "object not found".into()));
         }
         // D1 step 5: the authority a `set-at` of the name needs. A non-reader is answered as at
@@ -3349,6 +3365,11 @@ impl HostState {
         }
         buf.attrs.remove(&name);
         buf.wrote.insert(name);
+        // A cancelled pending create is not counted, so its cached admission (the owner-count
+        // decision) is re-run when it is created again (ADR-0127 D5).
+        if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
+            buf.ancestry_admitted = false;
+        }
         Ok(())
     }
 }
@@ -3475,7 +3496,7 @@ impl rest_act::plugin::object::Host for HostState {
                 self.ctx.registry.resolve_property(&d.object_path, &name),
                 Some((p, _, p_def)) if p.scope == PropScope::Shared && p_def == d.def_path
             );
-            let in_view = !d.stored_instance.is_empty() || !d.wrote_instance.is_empty();
+            let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
             if !own_shared && !in_view {
                 return Err(ie("not-found", "object not found".into()));
             }
@@ -3533,6 +3554,10 @@ impl rest_act::plugin::object::Host for HostState {
                 // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
                 d.instance_attrs.remove(&name);
                 d.wrote_instance.insert(name);
+                // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
+                if d.pending_create && !leaves_set(&d.wrote_instance, &d.instance_attrs) {
+                    d.ancestry_checked = None;
+                }
                 Ok(())
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
@@ -4650,12 +4675,21 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
 /// capability set — which flows DOWN the tree as an intersection so a descendant
 /// never exceeds an ancestor — and its kind. A `function` caller may not reach an
 /// `action` (C2); the request root has no caller, so `kind` is `None` there.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CallerCtx {
     caps: CapSet,
     kind: Option<VerbKind>,
+    /// The edge that admitted this call, `None` for a root (ADR-0043).
+    edge: Option<CallEdge>,
     /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
     under_http: bool,
+}
+
+/// The declared edge a composed call travels, with the route of the verb that declared it.
+#[derive(Clone)]
+struct CallEdge {
+    kind: VerbKind,
+    caller: String,
 }
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
@@ -4804,6 +4838,17 @@ fn invoke_core_resolved(
         return Err(InvokeError::FunctionSideEffect(format!(
             "a function may not invoke the action '{route}'"
         )));
+    }
+
+    // An edge recorded as a function call refuses a target that is an action now, until the caller is
+    // written again (ADR-0043); after C5 and before the execute policy.
+    if let Some(edge) = &caller.edge {
+        if edge.kind == VerbKind::Function && dv.kind == VerbKind::Action {
+            return Err(InvokeError::FunctionSideEffect(format!(
+                "'{route}' is an action, but '{}' recorded this call as a function call when its record was last written; write '{}' again to record the edge's current kind",
+                edge.caller, edge.caller
+            )));
+        }
     }
 
     // D7 is decided here, on the record that runs, so a callee redeployed as an action between a
@@ -5032,6 +5077,7 @@ fn invoke_core_resolved(
                 delegation_refusal: delegation_refusal.clone(),
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
+                action_calls: dv.action_calls.clone(),
                 verb: route.to_string(),
                 // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
                 // pattern, never the caller's concrete route — from
@@ -5224,6 +5270,40 @@ fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
 }
 
 #[cfg(test)]
+mod leaves_set_tests {
+    use super::leaves_set;
+    use crate::store::Attrs;
+    use std::collections::HashSet;
+
+    fn names(n: &[&str]) -> HashSet<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_tombstone_alone_leaves_nothing_set() {
+        assert!(!leaves_set(&names(&["n"]), &Attrs::new()));
+        assert!(!leaves_set(&HashSet::new(), &Attrs::new()));
+    }
+
+    #[test]
+    fn a_property_left_set_keeps_the_path_in_view() {
+        let mut a = Attrs::new();
+        a.insert("m".into(), serde_json::json!(1));
+        assert!(leaves_set(&names(&["n", "m"]), &a));
+    }
+
+    #[test]
+    fn a_binary_value_keeps_a_cancelled_path_in_view() {
+        let mut a = Attrs::new();
+        for k in super::data::BLOB_REF_KEYS {
+            a.insert((*k).to_string(), serde_json::json!("x"));
+        }
+        let wrote: HashSet<String> = super::data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()).chain(["n".to_string()]).collect();
+        assert!(leaves_set(&wrote, &a));
+    }
+}
+
+#[cfg(test)]
 mod worker_deadline_tests {
     use super::deadline_passed;
     use std::time::{Duration, Instant};
@@ -5405,6 +5485,7 @@ fn invoke_native(
         delegation_refusal: delegation_refusal.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
+        action_calls: dv.action_calls.clone(),
         verb: route.to_string(),
         // ADR-0100 D6 fix round (B1/B2): the host-minted deployed pattern,
         // never the caller's concrete route. Native verbs never call
@@ -6169,6 +6250,7 @@ fn run_tree(
     let root = CallerCtx {
         caps: CapSet::all(),
         kind: None,
+        edge: None,
         under_http: false,
     };
     let result = invoke_core_resolved(
@@ -6688,6 +6770,7 @@ mod llm_call_site_tests {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
             route_pattern: "ws/1/verbs/caller".to_string(),
             kind,
@@ -6897,6 +6980,7 @@ mod script_blob_read_tests {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "ws/1/verbs/reader".to_string(),
             route_pattern: "ws/1/verbs/reader".to_string(),
             kind,

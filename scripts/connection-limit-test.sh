@@ -347,8 +347,9 @@ def cell_B9(port, wasm):
              f"output_schema={q(sch)}", f"produces={q('text/plain')}"]
     parts += [f"requires={q(t)}" for t in feats]
     def target(n_calls):
-        calls = ",".join(f"b9:{i:04d}" + "x" * 55 for i in range(n_calls))
-        p = parts + ([f"calls={q(calls)}"] if n_calls else [])
+        # The server splits `calls` on a raw comma before decoding, so each entry is quoted and the join stays raw.
+        calls = ",".join(q(f"b9:{i:04d}" + "x" * 55) for i in range(n_calls))
+        p = parts + ([f"calls={calls}"] if n_calls else [])
         return "/v1/modules?" + "&".join(p)
     n = 0
     while n <= 256 and len(target(n)) < 64600: n += 8

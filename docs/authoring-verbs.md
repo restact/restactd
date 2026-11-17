@@ -274,7 +274,7 @@ curl -X POST --data-binary @summarize.wasm \
 ```
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
-depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. See [Architecture → Composition](architecture.md#composition).
+depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. Each edge's kind is recorded when the verb is written, so redeploy a caller after a callee changes kind (a call over a stale function edge is `403` `forbidden-side-effect`). See [Architecture → Composition](architecture.md#composition).
 
 The verb you call may be native: a privileged primitive the platform exposes (an indexed
 cross-user query, a media transform) that your uploaded verb composes but cannot bypass. This is how
@@ -602,7 +602,7 @@ is checked again when the verb returns.
 | Setter | Rules |
 |---|---|
 | `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
-| `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
+| `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. It refuses a file name with a slash, backslash, quote or percent sign, a control, format, private-use or unassigned character, a line or paragraph separator, a space other than U+0020, or more than 255 bytes. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
 | `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type. |
 
 Whole-response rules:

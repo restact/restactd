@@ -285,7 +285,7 @@ fn openapi_paths(state: &AppState, principal: &Principal) -> (serde_json::Map<St
     let mut comps = Vec::new();
     for vi in crate::discovery::visible_descriptors(state, principal) {
         let method = method_for_kind(vi.kind);
-        let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
+        let descriptor = crate::discovery::verb_descriptor_redacted(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
         let path_key = format!("/v1/{disambiguated_path}:{verb}");
