@@ -11,7 +11,7 @@ summary: >-
 
 **Status.** Accepted 2026-11-17 (option (a), approved by Christopher Byrd). **Amends:** ADR-0095 (the envelope table's
 `bySubject` and `principal` members, and the D6.5 billing rule's "the sub-ceiling consulted is the real caller's"),
-ADR-0109 (the sentence "reserve and reconcile key on the real caller's label"). **Relates to:** ADR-0173.
+ADR-0109 (the sentence "reserve and reconcile key on the real caller's label"). **Relates to:** ADR-0173. **Normative text:** stackumi/restact#174 (the connectors draft's budget key), pending approval.
 **Feature token:** none; the budget object shape is unchanged. **Driven by:** restactd#1549, a residual channel
 found in the #1495 design review.
 
@@ -37,8 +37,8 @@ resolved or a byte is sent, and a pre-send failure keeps it.
    `bySubject` key the fold credits.
 2. **B, not the verb's owner.** An id scoped to the verb's owner V would be a value B and V could match directly.
    When V is B the key equals the verb's own `caller.subject()`, so an application's records line up.
-3. **A host with no identity key and no disclosure refuses the call** with `internal`, as a verb read of
-   `subject()` does.
+3. **A host with no identity key and no disclosure refuses the call** with a catchable `internal` error, before
+   any reserve. A verb's read of `subject()` traps the frame instead.
 4. **The `llm-audit:` line gains `invoker=`**, the real billed principal with the usual escaping, right after
    `principal=`. Attribution by real subject lives in the logs, which only the operator reads, not in the budget
    object.
@@ -69,8 +69,10 @@ What the owner keeps:
 What it costs:
 
 - The owner cannot cap a caller by name before that caller's first spend.
-- `restactd identity-key create --replace` changes every id, so every `subCeilings` entry stops binding. The root
-  ceiling still binds.
+- Three things change every id, so every `subCeilings` entry stops binding until the owner sets it again: a new
+  identity key (`restactd identity-key create --replace`), a change of the disclosure setting
+  (`RESTACT_IDENTITY_DISCLOSE_REAL`), and an operator's reassignment of the budget's owner (an admin reown). The
+  root ceiling still binds.
 - A ceiling keyed by real subject binds nobody on a host that does not disclose. A deployment that keys ceilings by
   real subject runs with disclosure on or re-keys its ceilings to the ids.
 - Per-caller spend reports that used real subjects read ids now; the real subject is in `invoker=`.
@@ -89,9 +91,12 @@ operator reads.
 
 - An id is stable for one owner, so B can follow one caller across B's own budgets. That is the same handle B's
   verbs already have through `identity.subject()`.
+- A verb owner V that spends through B's connector and may read `<b>/state` sees which entry its own call
+  changed, so it can pair B's key for its caller with V's own id: a match by the time of the call, as the
+  Security Considerations of the connectors draft put it. B keeps `read` on `<b>/state` to itself to prevent it.
 - Under disclosure the keys are real subjects again; the host logs a warning at boot for that setting.
 
 ## References
 
 ADR-0095 (typed connectors and `llm`, D6.5), ADR-0109 (delegated tokens, the budget plane), ADR-0173 (pairwise
-caller identity), ADR-0027 (the identity capability).
+caller identity), ADR-0027 (the identity capability); stackumi/restact#174 (the budget key in the connectors draft).

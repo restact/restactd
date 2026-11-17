@@ -225,7 +225,7 @@ fn subject_ceiling(attrs: &crate::store::Attrs, path: &str, principal: &str) -> 
     let Some(entry) = map.get(principal) else { return Ok(None) };
     let entry = entry.as_object().ok_or_else(|| {
         // The detail reaches a guest, so the entry's principal is logged, not named there.
-        log_budget_refusal(path, "a `subCeilings` entry is not an object", &[("principal", principal)]);
+        log_budget_refusal(path, "a `subCeilings` entry is not an object", &[("key", principal)]);
         unconfigured(format!("the budget at {path:?}: a `subCeilings` entry is not an object"))
     })?;
     dec_member(entry.get("ceilingUsdMicros"))
@@ -544,7 +544,7 @@ pub(crate) fn reserve(
                     log_budget_refusal(
                         &budget.state_path,
                         "a sub-ceiling would be exceeded",
-                        &[("principal", req.principal.as_str())],
+                        &[("key", req.principal.as_str())],
                     );
                     return Err(exhausted(format!(
                         "the caller's sub-ceiling ({sc}) would be exceeded on {:?}",
