@@ -140,6 +140,8 @@ pub(crate) mod delegation_advert_tests;
 pub(crate) mod delegation_client_subject_tests;
 #[cfg(test)]
 pub(crate) mod fault_store_tests;
+#[cfg(test)]
+pub(crate) mod blocking_offload_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
