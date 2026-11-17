@@ -168,7 +168,7 @@ workerd's, can stop a runaway instance.
 - A verb's compose lends the frame's remaining fuel to the host through `fuel.compose`, and the
   frame resumes with the fuel the host gives back, never more than it lent.
 - Once a RUN has built its store, the runner reports the fuel the frame did not use through
-  `fuel.settle`, once, whatever the outcome.
+  `fuel.settle`, once, whatever the outcome, in both `0x01` and `0x03` frames.
 - The engine and store are fresh for each frame.
 - `OutOfFuel` answers `cpu-budget`, a limiter denial `memory-limit`, any other trap `trap`.
 - The runner mints `cpu-budget`, `memory-limit`, `trap` and `internal`. An inner verb that returns
@@ -454,9 +454,11 @@ says so.
   `0x03` frames with one code path, keeping H7's attested codes for the wasm-runner.
 - The import vector marks `request` and `response` `host_rule: http`. A restactd unit test ties the
   marker to restactd's own HTTP import rule.
-- The runtime build's own import list follows the verb world,
-  `plugin-object-compose-event-llm-http-handler`. A future interface there (for example a webhook
-  interface) changes it and needs a vector verdict.
+- The runtime build's own import list is written out by hand in the `runner` world of
+  `wit-runner/fuel.wit` and linked one interface at a time in `run.rs`. A new interface in the verb
+  world (for example a webhook interface) is not picked up on its own: it needs a line in that world,
+  a forwarder in `forward.rs`, a link in `run.rs`, and a vector verdict, or a verb using it passes
+  VALIDATE and traps at RUN.
 
 ## Channel reach
 
