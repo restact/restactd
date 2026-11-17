@@ -1,6 +1,6 @@
-//! The framed query/answer channel between an isolation parent and its worker (`crate::frames`,
-//! restact#1511). The layer must be bounded in both directions before it allocates, and an exchange
-//! must end at the request deadline whatever the worker or the parent does.
+//! The length-prefixed parent-worker frame protocol (`crate::frames`). The layer must be bounded in
+//! both directions before it allocates, and an exchange must end at the request deadline whatever the
+//! worker or the parent does.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::VecDeque;
@@ -252,6 +252,20 @@ fn query_json_over_4_kib_is_refused_both_ways() {
 }
 
 #[test]
+fn query_json_of_exactly_4_kib_is_accepted_and_one_more_byte_is_refused() {
+    let padded = |n: usize| json!({"id": 1, "kind": "artifact", "pad": "x".repeat(n)});
+    let base = serde_json::to_vec(&padded(0)).unwrap().len();
+    let at = serde_json::to_vec(&padded(4096 - base)).unwrap();
+    let over = serde_json::to_vec(&padded(4097 - base)).unwrap();
+    assert_eq!((at.len(), over.len()), (4096, 4097));
+    assert!(decode_query(&at).is_ok(), "decode at the cap");
+    assert!(matches!(decode_query(&over), Err(FrameError::TooLarge { .. })), "decode over the cap");
+    let body = |n: usize| json!({"pad": "x".repeat(n)});
+    assert!(encode_query(1, QueryKind::Artifact, &body(4096 - base)).is_ok(), "encode at the cap");
+    assert!(matches!(encode_query(1, QueryKind::Artifact, &body(4097 - base)), Err(FrameError::TooLarge { .. })), "encode over");
+}
+
+#[test]
 fn query_of_unknown_kind_is_refused() {
     let raw = serde_json::to_vec(&json!({"id": 1, "kind": "shell"})).unwrap();
     assert!(matches!(decode_query(&raw), Err(FrameError::Malformed(_))));
@@ -459,7 +473,7 @@ fn a_query_arriving_after_the_deadline_is_not_answered() {
     let (_stdin_r, stdin_w) = pipe();
     let deadline = Instant::now() + Duration::from_millis(150);
     let late = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(300));
         let _ = write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap());
         w
     });
@@ -550,7 +564,6 @@ fn a_parent_that_dies_mid_query_leaves_the_worker_with_an_error() {
     // vanishing must surface as an error from read_frame, never a hang or a fabricated frame.
     let (mut stdin_r, stdin_w) = pipe();
     let worker = std::thread::spawn(move || read_frame(&mut stdin_r, cap(1 << 20)));
-    std::thread::sleep(Duration::from_millis(50));
     drop(stdin_w);
     assert!(bounded(move || worker.join().unwrap()).is_err());
 }
@@ -850,13 +863,14 @@ fn the_reader_runs_a_bounded_number_of_frames_ahead() {
     for _ in 0..10 {
         w.write_all(&one).unwrap();
     }
+    write_frame(&mut w, FrameType::Reply, b"{}").unwrap();
     let taken = Arc::new(Mutex::new(0usize));
     let reader = Counting { inner: r, taken: taken.clone() };
     let t2 = taken.clone();
     let seen = Arc::new(Mutex::new(None));
     let s2 = seen.clone();
     let out = bounded(move || {
-        let res = serve_exchange(reader, stdin_w, Instant::now() + Duration::from_millis(800), &limits(), move |q| {
+        let res = serve_exchange(reader, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), move |q| {
             if s2.lock().unwrap().is_none() {
                 // While the first answer is pending, let the reader run as far ahead as it can.
                 std::thread::sleep(Duration::from_millis(300));
@@ -867,9 +881,10 @@ fn the_reader_runs_a_bounded_number_of_frames_ahead() {
         drop(w);
         res
     });
-    let consumed = seen.lock().unwrap().unwrap();
+    assert!(out.is_ok(), "{out:?}");
+    let consumed = (*seen.lock().unwrap()).expect("the first query was answered");
     // The frame being answered, one in the channel, one blocked in `send`.
-    assert!(consumed <= 3 * one.len(), "read ahead {} frames: {out:?}", consumed / one.len());
+    assert!(consumed <= 3 * one.len(), "read ahead {} frames", consumed / one.len());
 }
 
 /// Records the largest buffer it is asked to fill.
@@ -896,6 +911,30 @@ fn a_frame_claiming_more_than_it_sends_costs_a_bounded_buffer() {
     let err = read_frame(&mut r, cap(2 << 20)).unwrap_err();
     assert!(matches!(&err, FrameError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof), "{err:?}");
     assert!(*widest.lock().unwrap() <= 64 * 1024, "asked to fill {} bytes", widest.lock().unwrap());
+}
+
+#[test]
+fn an_interrupted_read_is_retried_and_the_frame_still_arrives() {
+    struct InterruptOnce {
+        inner: Cursor<Vec<u8>>,
+        // Fires on the first read of the payload (after the 4-byte length and the type byte).
+        fired: bool,
+    }
+    impl Read for InterruptOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.fired && self.inner.position() >= 5 {
+                self.fired = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.inner.read(buf)
+        }
+    }
+    let mut wire = Vec::new();
+    write_frame(&mut wire, FrameType::Reply, b"hello").unwrap();
+    let mut r = InterruptOnce { inner: Cursor::new(wire), fired: false };
+    let f = read_frame(&mut r, cap(1 << 20)).unwrap();
+    assert!(r.fired, "the interrupt was never offered");
+    assert_eq!(f.payload, b"hello");
 }
 
 #[test]

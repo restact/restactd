@@ -1,6 +1,7 @@
 //! The framed query/answer channel between an isolation parent and its worker
 //!
-//! The worker asks the parent for what it does not hold over its stdio (restact#1511, restact#1495).
+//! The length-prefixed parent-worker frame protocol: the worker asks the parent, over its stdio, for
+//! what it does not hold.
 //! Both directions are bounded before anything is allocated, and one deadline covers the whole exchange.
 //!
 //! Wire: `u32` big-endian length (counting the type byte and the payload), a type byte, the payload.
@@ -19,8 +20,8 @@ pub(crate) const QUERY_JSON_CAP: usize = 4 * 1024;
 /// Each kind's cap counts every query, not only distinct ones, because a well-behaved worker
 /// memoizes: the cap bounds the parent's work even before the deadline.
 pub(crate) const PAIRWISE_QUERY_CAP: usize = 256;
-/// Covers a legal call tree: compose depth 8 times fan-out 16 (wasm_exec.rs), the two runners and
-/// lifecycle hooks. One answer is in flight at a time and the one deadline bounds total time.
+/// Covers a legal call tree (compose depth 8 times fan-out 16, wasm_exec.rs) plus the two runners;
+/// the one deadline bounds the rest. One answer is in flight at a time.
 pub(crate) const ARTIFACT_QUERY_CAP: usize = 256;
 /// A frame's payload is read in steps of this size, so the buffer tracks the bytes that arrived.
 const READ_CHUNK: usize = 64 * 1024;
@@ -109,15 +110,13 @@ pub(crate) fn read_frame<R: Read>(r: &mut R, cap_for: impl Fn(FrameType) -> usiz
     // Grow by what is about to be read, never by the claimed length: a peer that claims a large frame
     // and sends little costs one chunk, not the claim.
     let mut payload = Vec::new();
+    let mut chunk = vec![0u8; payload_len.min(READ_CHUNK)];
     while payload.len() < payload_len {
-        let start = payload.len();
-        let want = (payload_len - start).min(READ_CHUNK);
-        payload.reserve_exact(want);
-        payload.resize(start + want, 0);
-        match r.read(&mut payload[start..]) {
+        let want = (payload_len - payload.len()).min(READ_CHUNK);
+        match r.read(&mut chunk[..want]) {
             Ok(0) => return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into())),
-            Ok(n) => payload.truncate(start + n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => payload.truncate(start),
+            Ok(n) => payload.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -413,10 +412,8 @@ fn broken_pipe() -> ExchangeError {
 }
 
 /// Writes answers on its own thread so a worker that stops reading stdin cannot hold the exchange
-/// past its deadline. The thread ends when the exchange drops its sender or the pipe breaks. A write
-/// blocked on a full pipe keeps its answer (the tail included) and the pipe's write end until the
-/// pipe's last reader closes, which can be after the exchange returned; the caller ends that by
-/// killing the worker and anything it forked.
+/// past its deadline. A write blocked on a full pipe keeps its answer and the pipe's write end until
+/// the last reader closes, so the caller must kill the worker and anything it forked.
 struct AnswerWriter {
     tx: SyncSender<EncodedAnswer>,
     done: Receiver<Result<(), FrameError>>,
@@ -498,10 +495,8 @@ pub(crate) fn answer_query(
 /// the calling thread, so the caller bounds its own work (a compile on a miss) by the same deadline.
 ///
 /// The worker's stdout is read on a helper thread so the deadline holds against a silent worker. The
-/// reader runs at most two frames ahead of the one being answered (one in the channel, one blocked in
-/// `send`), each capped, and stops after a non-query frame. On the deadline this returns and the
-/// helper ends at EOF, when the caller kills or reaps the child; until then it holds the pipe and at
-/// most those two frames.
+/// reader runs at most two capped frames ahead (one queued, one blocked in `send`) and stops after a
+/// non-query frame; after the deadline it holds the pipe and those frames until the child is killed.
 pub(crate) fn serve_exchange<R, W>(
     child_stdout: R,
     child_stdin: W,
