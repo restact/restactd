@@ -471,14 +471,17 @@ for ws in v f; do
 done
 if [ ! -e "$MARK" ]; then ok "pins: neither the VT nor the FF line ran"; else bad "pins: a VT or FF line ran (the marker exists)"; fi
 # the real committed file, UTF-8 header and trailing comments untouched
-put_real() { cp "$HERE/../../plugins/restact-client/mcp/restact-pins.env" "$1/$FX_PINS_REL"; ( cd "$1" && git add -A && "${GIT_T[@]}" commit -qm real && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1; }
+put_real() { # a missing source must fail loudly, or both cases would pass on the fixture's own empty file
+  cp "$HERE/../../plugins/restact-client/mcp/restact-pins.env" "$1/$FX_PINS_REL" || { bad "pins: the committed pins file is where this test expects it"; return 1; }
+  ( cd "$1" && git add -A && "${GIT_T[@]}" commit -qm real && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1; }
 R="$(fx_repo "$TMP" pg-real-first 0.1.0 final)"; put_real "$R"
 expect_ok "pins: the real committed pins file passes on the first v* tag" "$R" --tag v0.1.0 -- 0.1.0 false
 R="$(pr_repo pg-real-later v0.0.9)"; put_real "$R"
 expect_refused "pins: the real committed pins file, still empty, is refused once an earlier tag exists" "$R" 'pins.*update-restact-pins' --tag v0.1.0
 # the tag value is restricted before it is used: git allows $ and backticks in tag names
 # shellcheck disable=SC2016 # the dollar sign is the point: git allows it in a tag name
-R="$(pr_repo pg-dollar 'v0.0.9$x')"; fx_pins "$R" 'v0.0.9$x' "$(pr_commit "$R" 'v0.0.9$x')" "$H64a" "$H64b" "$H64c"
+DTAG='v0.0.9$x'
+R="$(pr_repo pg-dollar "$DTAG")"; fx_pins "$R" "$DTAG" "$(pr_commit "$R" "$DTAG")" "$H64a" "$H64b" "$H64c"
 expect_refused "pins: an existing tag whose name holds a dollar sign is refused as a pins tag" "$R" 'pins.*not a plain' --tag v0.1.0
 # 14. an ESC byte in the tag is refused and never echoed
 R="$(pr_repo pg-esc v0.0.9)"; ESC="$(printf '\033')"

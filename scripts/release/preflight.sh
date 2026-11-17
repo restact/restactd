@@ -25,8 +25,8 @@
 # bootstrap that builds unpinned HEAD. So once any other v* tag exists in the checkout (an rc counts, nightly-* does
 # not), the pins must name one of those tags, carry its commit (not the annotated tag object) as the rev, and hold
 # three 64-hex digests; the first v* tag must carry empty pins. The bootstrap sources the file, so the guard refuses
-# a CR, a repeated name, a line that is not NAME="value" and any other line than blanks and comments; the file itself
-# is read as data, never sourced. The fix is `plugins/tools/update-restact-pins.sh <earlier tag>`, committed before tagging.
+# a NUL or CR byte, a repeated name, a line that is not NAME="value", any other line than blanks and comments, and a
+# tag that is not a plain v-name (bash would expand $ or a backtick); the file itself is read as data, never sourced. The fix is `plugins/tools/update-restact-pins.sh <earlier tag>`, committed before tagging.
 # A DISPATCH run is a rehearsal: only the semver shape is checked (no workspace match), and the notes
 # come from `## [X.Y.Z]` when that is non-empty and else from `## [Unreleased]`. It only reads; it
 # never edits the tree.
