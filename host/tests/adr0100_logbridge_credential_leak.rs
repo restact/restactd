@@ -294,7 +294,7 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
 
     let token = mint_hs256(
         r#"{"alg":"HS256","typ":"JWT"}"#,
-        r#"{"sub":"logbridge-tester","exp":9999999999}"#,
+        &format!(r#"{{"sub":"logbridge-tester","exp":{}}}"#, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400),
         jwt_secret.as_bytes(),
     );
 
