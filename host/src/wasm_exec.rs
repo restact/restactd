@@ -689,7 +689,7 @@ impl ExecCtx {
                 return Err(e.into());
             }
         };
-        let (component, pending) = match lazy.compile(&bytes, deadline) {
+        let (component, pending, lease) = match lazy.compile(&bytes, deadline) {
             Ok(x) => x,
             Err(f) => {
                 lead.finish(Shared::of_failure(&f));
@@ -707,8 +707,11 @@ impl ExecCtx {
         });
         // Written after the cache lock is free and the followers are released (ADR-0172 D9).
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+            crate::compile_cache::store_delay_pause();
             pending.store(disk);
         }
+        // Freed only now: the next worker to take the slot must find the entry on disk.
+        drop(lease);
         built
     }
 
