@@ -9417,8 +9417,8 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             };
             let dr = format!("{d}:run");
             // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
-            // (the name itself on an `identity-real` host). A delegated actor must read what the actor's own
-            // bearer reads (ADR-0173 D4).
+            // (the name itself on an `identity-real` host). The delegated actor is `delegated` there
+            // (ADR-0173 D4); the actor itself is the fixed string `delegated` unless the host discloses.
             let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
             let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
             reading_of(real, &ra, "alice")?;
@@ -9433,9 +9433,11 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                     _ => None,
                 }
             };
+            // The actor of a delegated frame: its id on a host that discloses, else the fixed string `delegated`.
+            let actor_reading = |n: Option<&str>| -> Option<String> { n.map(|n| if real { n.to_string() } else { "delegated".to_string() }) };
             let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
-                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != reading(a) {
-                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), reading(a)));
+                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != actor_reading(a) {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), actor_reading(a)));
                 }
                 Ok(())
             };
@@ -9484,7 +9486,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 want(&seen_of(c), Some("alice"), None, "a hook fired by a non-delegated write")?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
                 stored(&any(c).send("PUT", &format!("/v1/{coll}/dg"), &hj, Some(br#"{"v":"1"}"#))?)?;
-                if !poll_body(c, ah, &mark, &rb, 15)? {
+                if !poll_body(c, ah, &mark, &actor_reading(Some("bob")).unwrap_or_default(), 15)? {
                     return Err(format!("the hook fired by a delegated write never reported actor=bob; last: {}", seen_of(c)));
                 }
                 want(&seen_of(c), Some("alice"), Some("bob"), "a hook fired by a delegated write")?;
@@ -9557,8 +9559,8 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
             };
             let dr = format!("{d}:run");
             // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
-            // (the name itself on an `identity-real` host). A delegated actor must read what the actor's own
-            // bearer reads (ADR-0173 D4).
+            // (the name itself on an `identity-real` host). The delegated actor is `delegated` there
+            // (ADR-0173 D4).
             let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
             let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
             reading_of(real, &ra, "alice")?;
@@ -9573,9 +9575,11 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
                     _ => None,
                 }
             };
+            // The actor of a delegated frame: its id on a host that discloses, else the fixed string `delegated`.
+            let actor_reading = |n: Option<&str>| -> Option<String> { n.map(|n| if real { n.to_string() } else { "delegated".to_string() }) };
             let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
-                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != reading(a) {
-                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), reading(a)));
+                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != actor_reading(a) {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), actor_reading(a)));
                 }
                 Ok(())
             };

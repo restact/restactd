@@ -1012,7 +1012,12 @@ async fn redeem(st: &Arc<AppState>, code: &str, verifier: &str) -> Resp {
 
 /// Redeem the whole way: returns (grant id, first secret, actor id).
 pub(crate) async fn signed_in(st: &Arc<AppState>, owner_tok: &str) -> (String, String, String) {
-    let (g, v) = client_grant(st, owner_tok, json!({})).await;
+    signed_in_with(st, owner_tok, json!({})).await
+}
+
+/// As [`signed_in`], with `extra` members on the grant request (for example `{"read_only": false}`).
+pub(crate) async fn signed_in_with(st: &Arc<AppState>, owner_tok: &str, extra: Value) -> (String, String, String) {
+    let (g, v) = client_grant(st, owner_tok, extra).await;
     let r = ok(redeem(st, g["code"].as_str().unwrap(), &v).await);
     (
         r.json["grant_id"].as_str().unwrap().to_string(),

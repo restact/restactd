@@ -18,7 +18,8 @@
 //! - JS: `caller.actor()` returns the actor id as a string, and `null` or `undefined` when
 //!   there is none (these tests read it as `caller.actor() || null`).
 //! - Native: `NativeCtx::actor(&self) -> Option<String>` (see the integration test).
-//! - Value: a principal actor's subject. Never the delegating subject, never a grant id.
+//! - Value: the fixed string `delegated` on a host that does not disclose (the actor id on one that does).
+//!   Never the delegating subject, never a grant id, never a pairwise form of the actor.
 //! - Read from the frame record (`HostState.actor`), so it holds across composition, a
 //!   `runs_as` switch, hooks, registration firings and async operations (D6 a), and a
 //!   stamped frame reports the STAMP's actor even under the actor's own bearer (D6 c).
@@ -94,15 +95,18 @@ fn expect(w: impl std::borrow::Borrow<W>, owner: &str, v: &Value, subject: Optio
     // The verb is owned by `owner`, so it reads `pw(owner, caller)`; the real name must never appear.
     let store = &w.borrow().store;
     let pwn = |s: Option<&str>| s.map(|s| crate::tests::test_support::pw(store.as_ref(), owner, s));
-    let (subject, actor) = (pwn(subject), pwn(actor));
-    let (subject, actor) = (subject.as_deref(), actor.as_deref());
-    assert_eq!(v["s"].as_str(), subject, "{what}: the frame's subject (control): {v}");
+    assert_eq!(v["s"].as_str(), pwn(subject).as_deref(), "{what}: the frame's subject (control): {v}");
     let got = v["a"].as_str();
+    // A host that does not disclose answers the fixed string `delegated`, never the actor or a pairwise form of it.
     let ok = match actor {
-        Some(_) => got == actor,
+        Some(_) => got == Some("delegated"),
         None => got.is_none() || got == Some("NOAPI"),
     };
-    assert!(ok, "{what}: identity.actor() want {actor:?} (\"NOAPI\" = the binding is missing), got {v}");
+    assert!(ok, "{what}: identity.actor() want {:?} (\"NOAPI\" = the binding is missing), got {v}", actor.map(|_| "delegated"));
+    if let Some(a) = actor {
+        assert!(!v.to_string().contains(&pwn(Some(a)).unwrap_or_default()), "{what}: a pairwise form of the actor reached the guest: {v}");
+        assert!(!v.to_string().contains(a), "{what}: the actor's real subject reached the guest: {v}");
+    }
 }
 
 // =========================================================================

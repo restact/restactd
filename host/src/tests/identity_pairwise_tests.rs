@@ -277,19 +277,98 @@ async fn core_accessor(w: &W, n: &str) {
     assert_ne!(v["s"].as_str(), Some(pw(w.store.as_ref(), &carol, &carol).as_str()), "[{n}] not the object owner's frame");
 }
 
-/// D4 delegated actor: pw(owner, actor), never the delegating subject, over the same owner as `subject()`.
+/// Delegation draft: a host that does not disclose answers the fixed string `delegated` for `actor()`, never a
+/// name, a pairwise form of it, or the delegating subject. The leak check runs over the whole probe body, so no
+/// field can carry the actor's identity either.
+fn assert_actor_delegated(w: &W, v: &Value, owners: &[&str], actor: &str, n: &str, what: &str) {
+    let st = w.store.as_ref();
+    assert_eq!(v["a"].as_str(), Some("delegated"), "[{n}] {what}: actor() is the fixed string `delegated`: {v}");
+    assert_ne!(v["a"], v["s"], "[{n}] {what}: the actor is not the delegating subject");
+    let body = v.to_string();
+    assert!(!body.contains(actor), "[{n}] {what}: the actor's real subject reached the guest: {v}");
+    for o in owners {
+        assert!(!body.contains(&pw(st, o, actor)), "[{n}] {what}: a pairwise form of the actor reached the guest: {v}");
+    }
+}
+
+/// D4 delegated actor on a non-disclosing host: `delegated`, while `subject()` stays pw(owner, delegating subject).
 async fn core_actor(w: &W, n: &str) {
-    let (alice, at, bob, _bt) = pair();
+    let (alice, at, bob, bt) = pair();
     let dave = uniq("dave");
     let route = deploy_probe(w, &tok(&dave), "", PROBE).await;
     let (_g, dt) = w.grant(&at, &bob, false).await;
     let v = probe(w, &dt, &route).await;
     let st = w.store.as_ref();
     assert_eq!(v["s"].as_str(), Some(pw(st, &dave, &alice).as_str()), "[{n}] control: dave's verb reads the delegating subject: {v}");
-    assert_eq!(v["a"].as_str(), Some(pw(st, &dave, &bob).as_str()), "[{n}] actor() is pw(owner, actor): {v}");
-    assert_ne!(v["a"].as_str(), Some(pw(st, &alice, &bob).as_str()), "[{n}] not computed over the delegating subject as owner");
-    assert_ne!(v["a"], v["s"], "[{n}] the actor is not the delegating subject");
-    assert!(!v.to_string().contains(&bob), "[{n}] the actor's real subject reached the guest: {v}");
+    assert_actor_delegated(w, &v, &[&dave, &alice], &bob, n, "delegated call");
+    // Controls: the actor's own bearer and an anonymous caller are not delegated, so there is no actor to name.
+    let own = probe(w, &bt, &route).await;
+    assert_eq!(own["s"].as_str(), Some(pw(st, &dave, &bob).as_str()), "[{n}] control: bob's own call: {own}");
+    assert!(own["a"].is_null(), "[{n}] a non-delegated frame has no actor: {own}");
+    let anon = j(&w.req("POST", &format!("/v1/{route}"), None, Some(json!({}))).await.text);
+    assert!(anon["a"].is_null(), "[{n}] an anonymous frame has no actor: {anon}");
+}
+
+/// The fixed string holds for a `client:` actor too, and its id never reaches the guest.
+async fn core_actor_client(w: &W, n: &str) {
+    let _g = crate::tests::grants_exchange_tests::client_lock().await;
+    let alice = uniq("alice");
+    let at = tok(&alice);
+    let dave = uniq("dave");
+    let route = deploy_probe(w, &tok(&dave), "", PROBE).await;
+    let (gid, secret, cid) = crate::tests::grants_exchange_tests::signed_in_with(&w.st, &at, json!({"read_only": false})).await;
+    assert!(cid.starts_with("client:"), "[{n}] setup: a client actor: {cid}");
+    let r = crate::tests::grants_exchange_tests::ok(crate::tests::grants_exchange_tests::xchg(&w.st, &gid, &secret, crate::tests::grants_exchange_tests::SECRET_TYPE).await);
+    let dt = r.json["access_token"].as_str().expect("access_token").to_string();
+    let v = probe(w, &dt, &route).await;
+    assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), &dave, &alice).as_str()), "[{n}] control: the client acts as alice: {v}");
+    assert_actor_delegated(w, &v, &[&dave, &alice], &cid, n, "client actor");
+    assert!(!v.to_string().contains("client:"), "[{n}] a client id reached the guest: {v}");
+}
+
+/// `actor()` rides an authority switch as `delegated`; the same frame with no delegation has none.
+async fn core_actor_switched(w: &W, n: &str) {
+    let (alice, at, bob, _bt) = pair();
+    let carol = uniq("carol");
+    let ct = tok(&carol);
+    let sw = deploy_probe(w, &ct, "runs_as=owner", PROBE).await;
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    let v = probe(w, &dt, &sw).await;
+    assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), &carol, &carol).as_str()), "[{n}] control: the switched frame runs as its owner: {v}");
+    assert_actor_delegated(w, &v, &[&carol, &alice], &bob, n, "authority-switched frame");
+    assert!(probe(w, &ct, &sw).await["a"].is_null(), "[{n}] control: the same frame with no delegation has no actor");
+}
+
+/// A hook reached by delegated work reads `delegated`; a hook of a non-delegated write has none.
+async fn core_actor_hook(w: &W, n: &str) {
+    let (alice, at, bob, _bt) = pair();
+    let (c, mark) = (uniq("idah"), uniq("idam"));
+    w.obj(&at, &mark).await;
+    let src = format!(
+        r#"function invoke(i){{ var r = JSON.stringify({{s: caller.subject()||null, a: caller.actor()||null}}); obj.setAt("{mark}","seen",r); return r; }}"#
+    );
+    w.must_deploy(&at, &format!("{c}/{{id}}:onCreate"), "kind=action", &src).await;
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    // Control first: a hook fired by a non-delegated write has none, so the value recorded next is the delegated write's.
+    let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+    let own = j(&w.text(&at, &mark, "seen").await);
+    assert_eq!(own["s"].as_str(), Some(pw(w.store.as_ref(), &alice, &alice).as_str()), "[{n}] control: the hook ran: {own}");
+    assert!(own["a"].is_null(), "[{n}] a hook of a non-delegated write has no actor: {own}");
+    let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+    let seen = j(&w.text(&at, &mark, "seen").await);
+    assert_actor_delegated(w, &seen, &[&alice, &bob], &bob, n, "hook reached by delegated work");
+}
+
+/// A host that discloses real identities still answers the actor id.
+async fn core_actor_disclose(w: &W, n: &str) {
+    let (alice, at, bob, _bt) = pair();
+    let route = deploy_probe(w, &at, "", PROBE).await;
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    let v = probe(w, &dt, &route).await;
+    assert_eq!(v["s"].as_str(), Some(alice.as_str()), "[{n}] control: disclosing, the delegating subject: {v}");
+    assert_eq!(v["a"].as_str(), Some(bob.as_str()), "[{n}] disclosing: the actor id, unchanged: {v}");
 }
 
 /// D5: `claim("sub")` and `claim("email")` are none; an allow-listed claim returns its value; `sub` is never
@@ -330,8 +409,8 @@ async fn core_disclose(w: &W, n: &str) {
     assert_eq!(va["k"], "real", "[{n}] the kind does not depend on the caller: {va}");
 }
 
-/// D4: no key and no disclosure traps `subject()`, `invoker()` and `actor()` rather than answer a real name or a
-/// misleading none.
+/// D4: no key and no disclosure traps `subject()` and `invoker()` rather than answer a real name or a misleading
+/// none; `actor()` needs no key and still answers `delegated`.
 async fn core_fail_closed(w: &W, n: &str) {
     let (alice, at, bob, _bt) = pair();
     let carol = uniq("carol");
@@ -344,7 +423,9 @@ async fn core_fail_closed(w: &W, n: &str) {
     // Control: the interface itself is live and ambient reads that need no key still answer.
     let r = w.hit(&ct, &live).await;
     assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "false"), "[{n}] control: is-anonymous answers: {}", r.text);
-    for (route, tok, what) in [(&subj, &ct, "subject"), (&inv, &ct, "invoker"), (&act, &dt, "actor")] {
+    let r = w.hit(&dt, &act).await;
+    assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "delegated"), "[{n}] actor() needs no key and answers `delegated`: {}", r.text);
+    for (route, tok, what) in [(&subj, &ct, "subject"), (&inv, &ct, "invoker")] {
         let r = w.hit(tok, route).await;
         assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{n}] {what}() with no key must trap: {}", r.text);
         for real in [&carol, &alice, &bob] {
@@ -401,6 +482,7 @@ async fn deploy_wasm(w: &W, tok: &str, bytes: &[u8]) -> String {
 const PY_SRC: &str = "def invoke(i):\n\
     \x20   if i == 'who': return caller.subject() or 'anon'\n\
     \x20   if i == 'kind': return caller.subject_kind()\n\
+    \x20   if i == 'actor': return caller.actor() or '<none>'\n\
     \x20   if i == 'sub': return caller.claim('sub') or '<none>'\n\
     \x20   if i == 'dept': return caller.claim('dept') or '<none>'\n\
     \x20   return 'x'\n";
@@ -455,6 +537,18 @@ async fn core_other_tiers_pairwise(w: &W, n: &str, wasm: &[u8], py: bool) {
         assert!(matches!(anon.as_str(), "anonymous" | "anon"), "[{n}/{tier}] anonymous has no subject, got {anon:?}");
         assert_eq!(ask_anon(w, &a1, kind).await, "pairwise", "[{n}/{tier}] subject-kind does not depend on the caller");
     }
+}
+
+/// The Python tier's `caller.actor()`: `delegated` under a delegation on a non-disclosing host, none otherwise.
+async fn core_actor_py(w: &W, n: &str, disclosing: bool) {
+    let (alice, at, bob, bt) = pair();
+    let route = deploy_py(w, &at).await;
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    let got = ask(w, &dt, &route, "actor").await;
+    let want = if disclosing { bob.as_str() } else { "delegated" };
+    assert_eq!(got, want, "[{n}/py] actor() under delegation");
+    assert!(!got.contains(&alice), "[{n}/py] the delegating subject reached the actor: {got}");
+    assert_eq!(ask(w, &bt, &route, "actor").await, "<none>", "[{n}/py] control: a non-delegated frame has no actor");
 }
 
 /// A Claims world (`dept` allow-listed): Wasm and Python return it, and still withhold `sub`.
@@ -548,6 +642,30 @@ async fn idpw_server_initiated_and_accessor_frames() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn idpw_actor_of_a_client_grant_is_delegated() {
+    for b in bk() {
+        let Some(w) = world(b.store.clone(), Mode::Pairwise) else { return };
+        core_actor_client(&w, b.name).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_actor_in_a_switched_frame_is_delegated() {
+    for b in bk() {
+        let Some(w) = world(b.store.clone(), Mode::Pairwise) else { return };
+        core_actor_switched(&w, b.name).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_actor_in_a_hook_of_delegated_work_is_delegated() {
+    for b in bk() {
+        let Some(w) = world(b.store.clone(), Mode::Pairwise) else { return };
+        core_actor_hook(&w, b.name).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn idpw_claims_withheld_unless_allow_listed() {
     for b in bk() {
         let Some(w) = world(b.store.clone(), Mode::Pairwise) else { return };
@@ -562,6 +680,7 @@ async fn idpw_disclosing_host_returns_real_values() {
     for b in bk() {
         let Some(w) = world(b.store.clone(), Mode::Disclose) else { return };
         core_disclose(&w, b.name).await;
+        core_actor_disclose(&w, b.name).await;
     }
 }
 
@@ -588,12 +707,18 @@ async fn idpw_wasm_and_python_tiers() {
         let Some(w) = world(b.store.clone(), Mode::Pairwise) else { return };
         let py = with_py(&w);
         core_other_tiers_pairwise(&w, b.name, &wasm, py).await;
+        if py {
+            core_actor_py(&w, b.name, false).await;
+        }
         let Some(w) = world(b.store.clone(), Mode::Claims) else { return };
         let py = with_py(&w);
         core_other_tiers_claims(&w, b.name, &wasm, py).await;
         let Some(w) = world(b.store.clone(), Mode::Disclose) else { return };
         let py = with_py(&w);
         core_other_tiers_real(&w, b.name, &wasm, py).await;
+        if py {
+            core_actor_py(&w, b.name, true).await;
+        }
     }
 }
 
@@ -647,7 +772,28 @@ async fn idpw_frames_under_process_isolation() {
     if let Some(wasm) = wasm_probe() {
         let py = with_py(&w);
         core_other_tiers_pairwise(&w, "process", &wasm, py).await;
+        if py {
+            core_actor_py(&w, "process", false).await;
+        }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_actor_client_under_process_isolation() {
+    let Some(w) = process_world(Mode::Pairwise) else { return };
+    core_actor_client(&w, "process").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_actor_switched_frame_under_process_isolation() {
+    let Some(w) = process_world(Mode::Pairwise) else { return };
+    core_actor_switched(&w, "process").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_actor_hook_under_process_isolation() {
+    let Some(w) = process_world(Mode::Pairwise) else { return };
+    core_actor_hook(&w, "process").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -664,6 +810,7 @@ async fn idpw_claim_allow_list_under_process_isolation() {
 async fn idpw_disclosing_under_process_isolation() {
     let Some(w) = process_world(Mode::Disclose) else { return };
     core_disclose(&w, "process").await;
+    core_actor_disclose(&w, "process").await;
     core_discovery(&w, "process", true).await;
     if let Some(wasm) = wasm_probe() {
         let py = with_py(&w);
