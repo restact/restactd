@@ -89,18 +89,20 @@ fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
 }
 
 #[test]
-fn fs_sibling_key_dir_is_not_under_any_grant() {
-    // The post-layout-move shape: the store lives in <data-dir>/store, keys/ is a sibling.
-    let keys = PathBuf::from("/srv/data/keys");
-    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![keys.clone()])).unwrap();
-    assert!(!any_grant_covers(&plan, &keys), "a worker is not granted the key directory");
+fn fs_root_identity_key_files_are_not_under_any_grant() {
+    // The post-layout-move shape: the store lives in <data-dir>/store, the identity key files sit beside it.
+    let key_files = [PathBuf::from("/srv/data/identity.key"), PathBuf::from("/srv/data/identity.key-id")];
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, key_files.to_vec())).unwrap();
+    for k in &key_files {
+        assert!(!any_grant_covers(&plan, k), "a worker cannot read {} from disk", k.display());
+    }
 }
 
 #[test]
 fn fs_parent_only_data_dir_entries_are_not_under_any_grant() {
     // The data-dir entries a worker must never reach once the store root is `<data-dir>/store`.
     let d = Path::new("/srv/data");
-    let parent_only: Vec<PathBuf> = ["keys", "snapshots", "locks/data-dir.lock", "RESTORE-IN-PROGRESS.json"].iter().map(|n| d.join(n)).collect();
+    let parent_only: Vec<PathBuf> = ["identity.key", "identity.key-id", "snapshots", "locks/data-dir.lock", "RESTORE-IN-PROGRESS.json"].iter().map(|n| d.join(n)).collect();
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: d.join("store") }, parent_only.clone())).unwrap();
     for p in &parent_only {
         assert!(!any_grant_covers(&plan, p), "{} must not be granted to a worker", p.display());
@@ -121,10 +123,25 @@ fn d5_refuses_a_secret_beneath_the_fs_root() {
 }
 
 #[test]
-fn d5_refuses_the_old_layout_with_keys_under_the_root() {
-    // Today's layout: root = data dir, so a keys/ directory inside it is reachable and boot must refuse.
-    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec!["/srv/data/keys".into()]));
-    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{r:?}");
+fn d5_refuses_the_old_layout_with_the_identity_key_under_the_root() {
+    // Today's layout: root = data dir, so the identity key files inside it are readable from disk and boot must refuse.
+    for name in ["identity.key", "identity.key-id"] {
+        let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec![Path::new("/srv/data").join(name)]));
+        assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{name}: {r:?}");
+    }
+}
+
+#[test]
+fn the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres() {
+    let fs = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), None, None, "/usr/bin/restactd".into()).unwrap();
+    for name in ["identity.key", "identity.key-id"] {
+        assert!(fs.withheld.contains(&Path::new("/srv/data").join(name)), "{name} is always withheld on Fs, whether or not it exists yet: {:?}", fs.withheld);
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let pg = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), Some("postgres://u@127.0.0.1:5432/d"), None, "/usr/bin/restactd".into()).unwrap();
+        assert!(pg.withheld.iter().all(|p| !p.ends_with("identity.key") && !p.ends_with("identity.key-id")), "the PostgreSQL key is a row, not a file: {:?}", pg.withheld);
+    }
 }
 
 #[test]

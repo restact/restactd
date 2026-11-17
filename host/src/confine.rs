@@ -73,7 +73,7 @@ pub struct PlanInputs {
     pub compile_cache_root: Option<PathBuf>,
     /// The binary a worker re-execs as its compile child.
     pub exe: PathBuf,
-    /// Secret-bearing paths no grant may cover (D5): the secrets files, the key directory, the cache key file.
+    /// Secret-bearing paths no grant may cover (D5): the secrets files, the identity key files, the cache key file.
     pub withheld: Vec<PathBuf>,
 }
 
