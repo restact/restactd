@@ -1026,6 +1026,7 @@ impl Store for PgStore {
         bound: usize,
     ) -> io::Result<Probe> {
         crate::store::check_probe_prefix(prefix)?;
+        crate::store::check_probe_deadline()?;
         if bound == 0 {
             return Ok(Probe::BoundReached);
         }

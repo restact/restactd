@@ -549,7 +549,7 @@ async fn commit_cell(atomic: bool, what: &'static str) {
     assert!(released.load(Ordering::SeqCst), "{what}: the verb never reached the gate, so the commit re-probe was never held");
     assert!(took >= Duration::from_millis(1400), "{what}: answered after {took:?}, before c0's FIFO was written: the commit's re-probe never waited");
     assert_eq!(out.status, StatusCode::GATEWAY_TIMEOUT, "{what}: want 504, got {}: {}", out.status, out.text);
-    assert_eq!(out.json["code"], serde_json::json!("timeout"), "{what}: the refusal is the timeout, not the claim code: {}", out.text);
+    assert_eq!(out.json["restact_code"], serde_json::json!("timeout"), "{what}: the refusal is the timeout, not the claim code: {}", out.text);
     assert!(!out.text.contains("ancestor-claim"), "{what}: {}", out.text);
     let store = FsStore::open(&d).unwrap();
     assert!(store.get_attrs(&bound).unwrap().is_empty(), "{what}: a creation whose commit probe timed out was committed unprobed");
@@ -594,7 +594,7 @@ fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it()
     assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
     assert!(took >= Duration::from_millis(500), "answered after {took:?}, before c0's FIFO was written");
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
-    assert_eq!(r.json["code"], serde_json::json!("timeout"), "{}", r.text);
+    assert_eq!(r.json["restact_code"], serde_json::json!("timeout"), "{}", r.text);
     let store = FsStore::open(&d).unwrap();
     assert!(store.get_attrs("p").unwrap().is_empty(), "a create whose probe timed out was committed");
 }

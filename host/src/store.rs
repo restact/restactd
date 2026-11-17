@@ -1109,6 +1109,67 @@ pub(crate) fn check_probe_prefix(prefix: &str) -> io::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    /// When the ancestor-creation probe running on this thread must stop. The probe is synchronous on
+    /// the calling thread, in a process-isolation worker too, so a thread-local reaches every store
+    /// without widening `Store::probe_foreign_descendant`.
+    static PROBE_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scopes the deadline the ancestor-creation probe on this thread must end by (ADR-0118). Dropping the
+/// guard restores the previous deadline, so scopes nest.
+#[must_use]
+pub(crate) struct ProbeDeadline(Option<std::time::Instant>);
+
+impl ProbeDeadline {
+    /// Make `deadline` this thread's probe deadline until the guard drops.
+    pub(crate) fn enter(deadline: Option<std::time::Instant>) -> ProbeDeadline {
+        ProbeDeadline(PROBE_DEADLINE.with(|c| c.replace(deadline)))
+    }
+}
+
+impl Drop for ProbeDeadline {
+    fn drop(&mut self) {
+        PROBE_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+
+/// This thread's probe deadline, if a scope set one.
+pub(crate) fn probe_deadline() -> Option<std::time::Instant> {
+    PROBE_DEADLINE.with(std::cell::Cell::get)
+}
+
+/// Whether this thread's probe deadline has passed (`false` with none set); the same predicate as
+/// the frame's wall verdict, with no slack.
+pub(crate) fn probe_deadline_passed() -> bool {
+    probe_deadline().is_some_and(|d| std::time::Instant::now() >= d)
+}
+
+/// The typed marker inside the `TimedOut` error a probe returns once its deadline has passed.
+#[derive(Debug)]
+struct ProbeTimeout;
+
+impl std::fmt::Display for ProbeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the ancestor-creation probe ran past its deadline")
+    }
+}
+
+impl std::error::Error for ProbeTimeout {}
+
+/// Whether `e` is the probe's typed deadline error (kind `TimedOut` carrying the marker).
+pub(crate) fn is_probe_timeout(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::TimedOut && e.get_ref().is_some_and(|inner| inner.is::<ProbeTimeout>())
+}
+
+/// The check each probe step makes before it reads: a passed deadline ends the walk with the typed error.
+pub(crate) fn check_probe_deadline() -> io::Result<()> {
+    if probe_deadline_passed() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, ProbeTimeout));
+    }
+    Ok(())
+}
+
 /// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
 fn probe_over_index(
     index: &BTreeSet<String>,
@@ -1124,6 +1185,7 @@ fn probe_over_index(
         if visited >= bound {
             break;
         }
+        check_probe_deadline()?;
         let attrs = get_attrs(path)?;
         let stored = attrs.str_of("$owner");
         if probe_row_is_foreign(stored, owner) {
@@ -1202,33 +1264,6 @@ pub(crate) fn object_quota_error(owner: &str) -> io::Error {
 
 pub(crate) fn storage_quota_error(owner: &str) -> io::Error {
     io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: QuotaDimension::Storage })
-}
-
-// Stubs the probe-deadline tests compile against; the implementation replaces them and drops the cfg.
-
-/// Scopes the deadline the ancestor-creation probe on this thread must end by (ADR-0118).
-#[cfg(test)]
-#[must_use]
-pub(crate) struct ProbeDeadline;
-
-#[cfg(test)]
-impl ProbeDeadline {
-    /// Make `deadline` this thread's probe deadline until the guard drops, which restores the previous one.
-    pub(crate) fn enter(_deadline: Option<std::time::Instant>) -> ProbeDeadline {
-        todo!("scoped probe deadline")
-    }
-}
-
-/// Whether this thread's probe deadline has passed (`false` with none set).
-#[cfg(test)]
-pub(crate) fn probe_deadline_passed() -> bool {
-    todo!("probe deadline predicate")
-}
-
-/// Whether `e` is the probe's typed deadline error (kind `TimedOut` carrying the marker).
-#[cfg(test)]
-pub(crate) fn is_probe_timeout(_e: &io::Error) -> bool {
-    todo!("typed probe timeout marker")
 }
 
 /// The bytes a row charges its owner (ADR-0152 D1): N when `$owner` and `$blob` are JSON
@@ -2857,6 +2892,7 @@ impl Store for MemStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let lo = format!("{prefix}/");
         let window: BTreeSet<String> = self
             .index
@@ -4600,6 +4636,7 @@ impl Store for FsStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let index = {
             let _cached = self.objects.lock_safe();
             read_object_index(&self.objects_path)?

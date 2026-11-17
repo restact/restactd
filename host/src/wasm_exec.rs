@@ -133,6 +133,13 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.get-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
+        // The ancestor-creation probe's deadline ends the frame as a trap, so a guest cannot catch it and
+        // go on (ADR-0118).
+        "rest-act:plugin/object.set": trappable,
+        "rest-act:plugin/object.set-at": trappable,
+        "rest-act:plugin/object.set-at-if": trappable,
+        "rest-act:plugin/object.set-bytes": trappable,
+        "rest-act:plugin/object.set-bytes-at": trappable,
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
@@ -1627,7 +1634,10 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         }
                         // The ancestor-creation guard, the race backstop for the call-time check.
                         if let Err(e) = ctx.admit_creation(&d.object_path, principal, true, crate::ancestry_guard::CreateOrigin::VerbFrame, "commit") {
-                            log_ancestry_discard(&d.object_path);
+                            // A probe past its deadline refuses fail closed too, and keeps its `timeout` code.
+                            if !matches!(e, InvokeError::Timeout) {
+                                log_ancestry_discard(&d.object_path);
+                            }
                             claim = Some(e);
                             return Ok(());
                         }
@@ -2102,7 +2112,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         log_object_cap_discard(&format!("creating {}", p.key), crate::store::QuotaDimension::Objects);
                         return Err(e);
                     }
-                    if matches!(&e, InvokeError::Unavailable(_)) {
+                    if matches!(&e, InvokeError::Unavailable(_) | InvokeError::Timeout) {
                         return Err(e);
                     }
                     // ADR-0100 D10: `p.key` echoes TWICE here (once quoted, once
@@ -2241,6 +2251,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),
+        Err(e @ InvokeError::Timeout) => Err(e),
         _ => Ok(()),
     }
 }
@@ -3443,9 +3454,13 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(v.map(|v| value_out(&v)))
     }
 
-    fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {
-        let value = value_in(value).map_err(invoke_error_to_ie)?;
-        self.set_value(name, value)
+    fn set(&mut self, name: String, value: PropertyValue) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let r = match value_in(value) {
+            Ok(value) => self.set_value(name, value),
+            Err(e) => Err(invoke_error_to_ie(e)),
+        };
+        trap_on_probe_timeout(r)
     }
 
     fn get_at(&mut self, path: String, name: String) -> wasmtime::Result<Option<PropertyValue>> {
@@ -3458,9 +3473,13 @@ impl rest_act::plugin::object::Host for HostState {
         path: String,
         name: String,
         value: PropertyValue,
-    ) -> std::result::Result<(), InvocationError> {
-        let value = value_in(value).map_err(invoke_error_to_ie)?;
-        self.set_at_value(path, name, value)
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let r = match value_in(value) {
+            Ok(value) => self.set_at_value(path, name, value),
+            Err(e) => Err(invoke_error_to_ie(e)),
+        };
+        trap_on_probe_timeout(r)
     }
 
     fn set_at_if(
@@ -3469,10 +3488,14 @@ impl rest_act::plugin::object::Host for HostState {
         name: String,
         value: PropertyValue,
         expected: Option<PropertyValue>,
-    ) -> std::result::Result<(), InvocationError> {
-        let value = value_in(value).map_err(invoke_error_to_ie)?;
-        let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
-        self.set_at_if_value(path, name, value, expected)
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let r = (|| {
+            let value = value_in(value).map_err(invoke_error_to_ie)?;
+            let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
+            self.set_at_if_value(path, name, value, expected)
+        })();
+        trap_on_probe_timeout(r)
     }
 
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
@@ -3672,12 +3695,14 @@ impl rest_act::plugin::object::Host for HostState {
         self.read_blob(&path)
     }
 
-    fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
-        self.set_bytes_value(None, content_type, data)
+    fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        trap_on_probe_timeout(self.set_bytes_value(None, content_type, data))
     }
 
-    fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
-        self.set_bytes_value(Some(path), content_type, data)
+    fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        trap_on_probe_timeout(self.set_bytes_value(Some(path), content_type, data))
     }
 
     fn query(
@@ -4349,6 +4374,15 @@ impl std::fmt::Display for StoreFaultTrap {
 }
 
 impl std::error::Error for StoreFaultTrap {}
+
+/// A creating write whose ancestor-creation probe ran past its deadline ends the frame as a trap, so a
+/// guest cannot catch the error and go on (ADR-0118). Nothing else a write returns carries `timeout`.
+fn trap_on_probe_timeout(r: std::result::Result<(), InvocationError>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+    match r {
+        Err(e) if e.code == "timeout" => Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Timeout))),
+        other => Ok(other),
+    }
+}
 
 /// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
 /// `oom` flag directly so it is independent of the concrete `Store` state type.
@@ -5590,6 +5624,10 @@ fn invoke_native(
                         InvokeError::Unavailable(m) => {
                             store_fault = Some(InvokeError::Unavailable(m.clone()));
                             ie("unavailable", m)
+                        }
+                        InvokeError::Timeout => {
+                            store_fault = Some(InvokeError::Timeout);
+                            ie("timeout", "the commit ran past its wall-clock deadline".into())
                         }
                         other => ie("trap", other.to_string()),
                     });

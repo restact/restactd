@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ancestry_guard::{claim_detail, AncestryGuard, CreateOrigin, CLAIM_CODE};
-use crate::store::{probe_row_is_foreign, Probe, FOREIGN_DESCENDANT_BOUND};
+use crate::store::{check_probe_deadline, is_probe_timeout, probe_deadline, probe_row_is_foreign, Probe, ProbeDeadline, FOREIGN_DESCENDANT_BOUND};
 use crate::telemetry::facade::TARGET_ANCESTRY;
 
 /// What the walks found.
@@ -118,6 +118,10 @@ impl ExecCtx {
     /// Definitions first (one store listing by route prefix), then the stored objects with what is left of the
     /// bound. Under the operator exemption only an orphan definition counts; the object walk
     /// still runs so the exemption is logged only when it mattered.
+    ///
+    /// The walks end by the tightest deadline in reach (a verb frame's wall, set by its call site, the
+    /// tree's, a worker's, the request's), so a slow store cannot outlive the caller's wall. A passed
+    /// deadline is `Timeout`, never a store fault, and the caller refuses the creation (ADR-0118).
     fn find_foreign_below(
         &self,
         path: &str,
@@ -125,12 +129,17 @@ impl ExecCtx {
         exempt: bool,
     ) -> std::result::Result<Finding, InvokeError> {
         let owner = principal.subject.as_deref();
+        let deadline = [probe_deadline(), lazy_deadline()].into_iter().flatten().min();
+        let _scope = ProbeDeadline::enter(deadline);
+        let timed_out = || check_probe_deadline().map_err(|_| InvokeError::Timeout);
         let mut visited = 0usize;
         let mut exempted = false;
         if self.ancestry_guard == AncestryGuard::ObjectsAndDefinitions {
+            timed_out()?;
             let mut defs = self.definitions_at_or_below(path)?;
             defs.sort();
             for (route, anchor, def_owner) in defs {
+                timed_out()?;
                 if visited >= FOREIGN_DESCENDANT_BOUND {
                     return Ok(Finding::Bound);
                 }
@@ -147,11 +156,13 @@ impl ExecCtx {
         }
         let left = FOREIGN_DESCENDANT_BOUND - visited;
         let hit = |f: Finding| if exempt { Finding::Exempted } else { f };
+        timed_out()?;
         match self.store.probe_foreign_descendant(path, owner, left) {
             Ok(Probe::None) if exempted => Ok(Finding::Exempted),
             Ok(Probe::None) => Ok(Finding::Clear),
             Ok(Probe::Foreign { path, owner }) => Ok(hit(Finding::Foreign { kind: "object", path, owner })),
             Ok(Probe::BoundReached) => Ok(hit(Finding::Bound)),
+            Err(e) if is_probe_timeout(&e) => Err(InvokeError::Timeout),
             Err(e) => Err(super::data::store_fault(path, "read", &e)),
         }
     }
