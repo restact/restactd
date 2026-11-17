@@ -591,6 +591,10 @@ connection-limit-test: build ## Connection bounds: open-connection cap (reset at
 body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
 	./scripts/body-budget-test.sh
 
+.PHONY: read-limit-test
+read-limit-test: build ## Blocking-read limiter (RESTACT_MAX_BLOCKING_READS): 503 when full, the permit outlives a dropped client, the anonymous share (429), off switch, boot lines and refusals, both backends
+	./scripts/read-limit-test.sh
+
 .PHONY: response-budget-test
 response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIGHT_RESPONSE_BYTES): 503 for a safe response that does not fit, unsafe waits, SSE replay charged, off switch, boot refusal, both backends
 	./scripts/response-budget-test.sh
