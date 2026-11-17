@@ -92,6 +92,8 @@ pub(crate) enum Classified<V> {
 pub(crate) struct Inserted<V> {
     /// The value to use for this call.
     pub value: Arc<V>,
+    /// True when the sha was already cached, so the caller's copy was dropped.
+    pub hit: bool,
     /// False when the value was used but not kept (charge above the bound).
     pub kept: bool,
     /// Shas evicted to make room, in eviction order.
@@ -275,14 +277,16 @@ impl<V> PreCache<V> {
     /// Insert an unpinned entry charged `charge` bytes to `key`, evicting by the fair-share order.
     /// A sha that is already pinned is left unchanged. A sha that is already an entry is a hit.
     pub fn insert(&mut self, sha: &str, value: Arc<V>, charge: u64, key: &Key) -> Inserted<V> {
-        let mut out = Inserted { value, kept: true, evicted: Vec::new(), released: Vec::new() };
+        let mut out = Inserted { value, hit: false, kept: true, evicted: Vec::new(), released: Vec::new() };
         // The caller's copy is handed back, not dropped here: its drop can be a module teardown.
         if let Some(p) = self.pinned.get(sha) {
             out.released.push(std::mem::replace(&mut out.value, p.value.clone()));
+            out.hit = true;
             return out;
         }
         if let Some(v) = self.get(sha) {
             out.released.push(std::mem::replace(&mut out.value, v));
+            out.hit = true;
             return out;
         }
         if let Some(rec) = self.weak.remove(sha) {

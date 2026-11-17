@@ -814,17 +814,9 @@ impl ExecCtx {
         let deadline = lazy_deadline();
         let key = current_load_key();
         loop {
-            match self.cached_as(sha, &key) {
-                Ok(p) => {
-                    self.note_cache_use(sha);
-                    return Ok(p);
-                }
-                // A reload that must compile is one ring item shared by its waiters; `None`: it was built.
-                Err(Miss::Reload) => match self.reload_lazy(lazy, sha, deadline, &key) {
-                    Some(done) => return done,
-                    None => continue,
-                },
-                Err(Miss::First) => {}
+            if let Ok(p) = self.cached_as(sha, &key) {
+                self.note_cache_use(sha);
+                return Ok(p);
             }
             match self.lazy_flights.join(sha, deadline) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
@@ -873,6 +865,25 @@ impl ExecCtx {
                 return Err(e.into());
             }
         };
+        if miss == Miss::Reload {
+            // The open is this flight's; a compile is a ring item shared by the waiters (ADR-0168 D6).
+            return match lazy.open_reload(&bytes, deadline) {
+                Ok(Some((component, census, _, opened))) => {
+                    let (built, shared) = self.cache_built(sha, miss, key, &component, &census, opened);
+                    lead.finish(shared);
+                    built
+                }
+                Ok(None) => {
+                    lead.finish(None);
+                    // `None`: another waiter's run built it, so the cache answers.
+                    self.reload_lazy(lazy, sha, deadline, key).unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
+                }
+                Err(f) => {
+                    lead.finish(Shared::of_failure(&f));
+                    Err(lazy_invoke_error(&f).into())
+                }
+            };
+        }
         let (component, census, pending, opened) = match lazy.compile(&bytes, deadline) {
             Ok(x) => x,
             Err(f) => {
@@ -909,7 +920,9 @@ impl ExecCtx {
         if let Ok(pre) = &mut built {
             let mut cache = self.pre_cache.lock_safe();
             let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(component, census), key);
-            note_load(&mut cache, miss, !opened, false);
+            if !ins.hit {
+                note_load(&mut cache, miss, !opened, false);
+            }
             drop(cache);
             *pre = ins.value;
             drop(ins.released);
@@ -943,14 +956,17 @@ impl ExecCtx {
             Ok(b) => b,
             Err(e) => return Some(Err(e.into())),
         };
-        let (out, run) = lazy.compile_reload(&bytes, deadline, sha, &pre_cache::ring_key(key));
+        let (out, run) = lazy.compile_reload(&bytes, deadline, sha, &pre_cache::ring_key(key), &|| self.cached_as(sha, key).is_ok());
         let end = |shared: Option<Shared>| {
             if let Some(run) = run {
                 run.finish(shared);
             }
         };
         match out {
-            Reloaded::Shared(Shared::Built) => None,
+            Reloaded::Shared(Shared::Built) => {
+                end(Some(Shared::Built));
+                None
+            }
             Reloaded::Shared(Shared::Link(m)) => Some(Err(PreError::Link(anyhow::anyhow!(m)))),
             Reloaded::Shared(Shared::Failed(f)) => Some(Err(lazy_invoke_error(&f).into())),
             Reloaded::Failed(f) => {

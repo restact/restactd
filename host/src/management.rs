@@ -2947,15 +2947,18 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            let rollback_result = state.exec.rollback(
-                route,
-                &target.sha256,
-                target.source_sha256.as_deref(),
-                target.source_media_type.as_deref(),
-                deployed_by.clone(),
-                via.clone(),
-                hint,
-            );
+            let rollback_result = {
+                let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+                state.exec.rollback(
+                    route,
+                    &target.sha256,
+                    target.source_sha256.as_deref(),
+                    target.source_media_type.as_deref(),
+                    deployed_by.clone(),
+                    via.clone(),
+                    hint,
+                )
+            };
             match rollback_result {
                 Some(Ok(info)) => {
                     let etag = format!("\"{}\"", info.sha256);

@@ -226,9 +226,24 @@ impl LazyCompiler {
         self.compile_under(probe, bytes, deadline, lease, started)
     }
 
+    /// A reload's disk open alone (the caller holds the sha's flight): `None` when the entry must be compiled.
+    pub(crate) fn open_reload(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Option<Built>, LazyFailure> {
+        Ok(match self.prepare(bytes, deadline)? {
+            Prepared::Opened(b) => Some(b),
+            Prepared::Compile(_) => None,
+        })
+    }
+
     /// A reload (ADR-0168 D6): a verified cache entry opens, else the compile is the shared ring item for `sha`,
     /// run in `key`'s turn. The run, when this caller had it, comes back to be finished once the entry is cached.
-    pub(crate) fn compile_reload(&self, bytes: &[u8], deadline: Option<Instant>, sha: &str, key: &str) -> (Reloaded, Option<Run>) {
+    pub(crate) fn compile_reload(
+        &self,
+        bytes: &[u8],
+        deadline: Option<Instant>,
+        sha: &str,
+        key: &str,
+        cached: &dyn Fn() -> bool,
+    ) -> (Reloaded, Option<Run>) {
         let probe = match self.prepare(bytes, deadline) {
             Ok(Prepared::Opened(b)) => return (Reloaded::Built(Box::new(b)), None),
             Ok(Prepared::Compile(p)) => p,
@@ -237,6 +252,11 @@ impl LazyCompiler {
         let started = Instant::now();
         match block_on(self.sched.join_reload(sha, key, deadline)) {
             Some(Joined::Run(lease, run)) => {
+                // A run that ended while this caller classified or queued has built it.
+                if cached() {
+                    drop(lease);
+                    return (Reloaded::Shared(Shared::Built), Some(run));
+                }
                 let out = match self.compile_under(probe, bytes, deadline, lease, started) {
                     Ok(b) => Reloaded::Built(Box::new(b)),
                     Err(f) => Reloaded::Failed(f),

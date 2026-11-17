@@ -87,6 +87,8 @@ struct ItemWaiter {
     key: String,
     /// The request's deadline; `None` outlasts every deadline.
     until: Option<Instant>,
+    /// Past the wait rule: it waits on a running compile and is never picked to run one with too little time left.
+    late: bool,
     tx: Option<oneshot::Sender<Msg>>,
 }
 
@@ -255,7 +257,7 @@ impl Scheduler {
     fn pick(st: &mut State, sha: &str, key: &str) -> bool {
         let Some(item) = st.items.get_mut(sha) else { return false };
         loop {
-            let best = item.waiters.iter().enumerate().filter(|(_, w)| w.key == key).max_by_key(|(_, w)| (w.until.is_none(), w.until)).map(|(i, _)| i);
+            let best = item.waiters.iter().enumerate().filter(|(_, w)| w.key == key && !w.late).max_by_key(|(_, w)| (w.until.is_none(), w.until)).map(|(i, _)| i);
             let Some(i) = best else { return false };
             let Some(tx) = item.waiters[i].tx.take() else {
                 item.waiters.remove(i);
@@ -496,8 +498,16 @@ impl ItemGuard {
         None
     }
 
-    fn item_running(&self) -> bool {
-        self.sched.state.lock_safe().items.get(&self.sha).is_some_and(|i| i.runner.is_some())
+    /// The item is running: this waiter stops being a candidate to run it. An answer already sent comes back.
+    fn defer_to_running(&mut self) -> Option<Option<Msg>> {
+        let mut st = self.sched.state.lock_safe();
+        if let Ok(m) = self.rx.try_recv() {
+            return Some(Some(m));
+        }
+        let item = st.items.get_mut(&self.sha)?;
+        item.runner.as_ref()?;
+        item.waiters.iter_mut().filter(|w| w.id == self.id).for_each(|w| w.late = true);
+        Some(None)
     }
 
     fn run(&self) -> Run {
@@ -533,7 +543,7 @@ impl Scheduler {
             st.next_id += 1;
             let item = st.items.entry(sha.to_string()).or_default();
             let own = item.waiters.iter().any(|w| w.key == key);
-            item.waiters.push(ItemWaiter { id, key: key.to_string(), until: deadline, tx: Some(tx) });
+            item.waiters.push(ItemWaiter { id, key: key.to_string(), until: deadline, late: false, tx: Some(tx) });
             if !own {
                 st.push(key, Entry::Item(sha.to_string()));
             }
@@ -547,10 +557,16 @@ impl Scheduler {
         };
         // The wait rule bounds the wait for a turn. A compile already running ends within its own limits, so a
         // waiter on it keeps waiting up to its deadline.
-        if msg.is_none() && guard.item_running() {
-            let more = deadline.map_or(cpu, |d| d.saturating_duration_since(Instant::now()));
-            if let Ok(Ok(m)) = tokio::time::timeout(more, &mut guard.rx).await {
-                msg = Some(m);
+        if msg.is_none() {
+            match guard.defer_to_running() {
+                Some(Some(m)) => msg = Some(m),
+                Some(None) => {
+                    let more = deadline.map_or(cpu, |d| d.saturating_duration_since(Instant::now()));
+                    if let Ok(Ok(m)) = tokio::time::timeout(more, &mut guard.rx).await {
+                        msg = Some(m);
+                    }
+                }
+                None => {}
             }
         }
         let msg = msg.or_else(|| guard.leave());

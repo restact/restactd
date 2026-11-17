@@ -182,6 +182,34 @@ async fn w3_a_reload_from_disk_compiles_nothing_and_takes_no_slot() {
     assert_eq!(loads_after.reload_compiles, loads_before.reload_compiles, "and no reload compile");
 }
 
+/// Concurrent reloads of one evicted sha open its disk entry once: the open stays single-flighted (ADR-0168 D6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_concurrent_reloads_of_an_evicted_sha_open_the_disk_entry_once() {
+    let (a1, a2) = (wat_unique(321), wat_unique(322));
+    let (ra1, ra2) = (route("a1"), route("a2"));
+    let home = tempfile::tempdir().unwrap();
+    let cfg = cache_cfg(home.path());
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    seed(&store, Some(&cfg), &[(&ra1, &a1, None), (&ra2, &a2, None)]);
+    let h = cold(store, Some(cfg), bound_for_one(&a1), None);
+    for r in [&ra1, &ra2] {
+        let reply = h.call_as("alice", r, Duration::from_secs(30)).await;
+        assert!(ok(&reply), "first use of {r}: {} {}", reply.status, reply.text);
+    }
+    assert!(probe::is_ghost(&h.exec, &sha256_hex(&a1)), "setup: the first verb was evicted and left a ghost");
+
+    let (before, loads_before) = (h.exec.compile_cache_stats(), probe::load_stats(&h.exec));
+    let calls: Vec<_> = (0..8).map(|i| h.start_call(&format!("u{i}"), &ra1, Duration::from_secs(30))).collect();
+    for c in calls {
+        let r = c.await.unwrap();
+        assert!(ok(&r), "a concurrent reload is served: {} {}", r.status, r.text);
+    }
+    let (after, loads_after) = (h.exec.compile_cache_stats(), probe::load_stats(&h.exec));
+    assert_eq!(after.hits, before.hits + 1, "the disk entry was opened once for all eight callers");
+    assert_eq!(loads_after.reload_opens, loads_before.reload_opens + 1, "one reload open is counted");
+    assert_eq!(h.spawned(), 0, "nothing compiled");
+}
+
 // ------------------------------------------------------------------------------------------ W4
 
 /// The compile cells' fixture: key A's two verbs (the second evicts the first, so the first's next load is a
