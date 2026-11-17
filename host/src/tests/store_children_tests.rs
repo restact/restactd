@@ -190,6 +190,7 @@ fn store_children_cost_is_children_not_store() {
 
 /// A page ends at the step budget after skipping many child subtrees: it may be empty, still resumes
 /// from just after the last skipped subtree, and the rest comes back whole.
+/// The 1,030 subtrees and the `d1023` cursor derive from the page budget (`CHILDREN_PAGE_STEPS`, 1,024).
 #[test]
 fn store_children_page_budget_resumes_after_a_skipped_subtree() {
     for b in backends() {

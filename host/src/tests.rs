@@ -330,3 +330,9 @@ pub(crate) mod spans_tests;
 
 #[cfg(test)]
 pub(crate) mod store_children_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_cost_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_wall_tests;
