@@ -65,7 +65,7 @@ curl -s -X POST http://localhost:8080/mcp \
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"anon\":false,\"groups\":[],\"roles\":[],\"scopes\":[],\"subject\":\"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90\"}"}],"structuredContent":{"anon":false,…,"subject":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90"},"isError":false}}
 ```
 
-The `subject` is the pairwise identifier a verb reads by default (opaque; the real login name only on a host that discloses, [ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)). Each call goes through the same authentication, policy and quota path as the equivalent HTTP request. A missing or bad token comes back as a tool result with `isError: true` and the usual problem body, for example `401 invalid bearer token`. An anonymous request follows whatever the HTTP side allows, so on a host with no authentication configured the endpoint is open too.
+The `subject` is the pairwise identifier a verb reads by default (opaque; the real login name only on a host that discloses). Each call goes through the same authentication, policy and quota path as the equivalent HTTP request. A missing or bad token comes back as a tool result with `isError: true` and the usual problem body, for example `401 invalid bearer token`. An anonymous request follows whatever the HTTP side allows, so on a host with no authentication configured the endpoint is open too.
 
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 

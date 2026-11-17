@@ -163,11 +163,11 @@ When Bob reads `/v1/notes/a1` he gets `404`, the same answer as for an object th
 
 By default `caller.subject()` is a **pairwise** identifier: an opaque 43-character value that is stable for one user towards one verb owner and differs between owners, so the `identity` interface does not tell a verb's author who the caller is, and does not let two owners link a caller across their verbs by it. `caller.subjectKind()` returns `"pairwise"`; `caller.claim()` returns nothing except names listed in `RESTACT_IDENTITY_CLAIMS`; roles, scopes and groups are unchanged. An operator can switch to real identities with `RESTACT_IDENTITY_DISCLOSE_REAL` (`subjectKind()` is then `"real"`, and discovery advertises `identity-real`). The operator side is in [Configuration](../configuration.md).
 
-A verb that must record the real subject (to grant the caller later through a `prop:` matcher, say) calls `obj.setSubject(name)` or `obj.setSubjectAt(path, name)`, which store it in a property without returning it. An anonymous caller is refused: "the anonymous caller has no subject to write". Refusal messages say "the caller may not …" and never name a principal. See [ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md).
+A verb that must record the real subject (to grant the caller later through a `prop:` matcher, say) calls `obj.setSubject(name)` or `obj.setSubjectAt(path, name)`, which store it in a property without returning it. An anonymous caller is refused: "the anonymous caller has no subject to write". Refusal messages say "the caller may not …" and never name a principal.
 
 **Limits.** This is the `identity` interface only, not anonymity. A caller can still be revealed by:
 
-- an action verb granted `object`, which can `setSubject` and then `get` the property (every authenticated caller, unless creation is governed; [restact#166](https://github.com/stackumi/restact/issues/166) proposes closing this);
+- an action verb granted `object`, which can `setSubject` and then `get` the property (every authenticated caller, unless creation is governed);
 - hook input and event payloads, which carry real subjects;
 - values clients stored in properties the verb can read;
 - roles, scopes and groups, which are not withheld;

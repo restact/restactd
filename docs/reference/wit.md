@@ -97,7 +97,7 @@ Ambient except for `invoker`. A verb already runs as its caller, so reading the 
 | `actor()` | The delegation actor that bounds this frame, or `none`. Never reveals the delegating subject. | `identity-actor` |
 | `subject-kind()` | `subject-form` (`enum { real, pairwise }`): the form of every subject this interface returns on this host. Script tiers return the case name as a string. | `identity-subject-kind` |
 
-`subject`, `invoker` and `actor` are computed per frame from the frame's verb owner and runs-as principal; native verbs, and hook input and event payloads, carry real subjects by design ([restact#151](https://github.com/stackumi/restact/issues/151), decided by [restact#162](https://github.com/stackumi/restact/pull/162)). See [Identity and authority](../concepts/identity-and-authority.md) and [ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md).
+`subject`, `invoker` and `actor` are computed per frame from the frame's verb owner and runs-as principal; native verbs, and hook input and event payloads, carry real subjects by design. See [Identity and authority](../concepts/identity-and-authority.md).
 
 ### event
 
