@@ -660,35 +660,45 @@ async fn a_calling_verb_catches_a_callees_trap_in_python() {
     }
 }
 
-/// The trap discards the callee's frame, never the caller's, at both consistency levels.
+/// The trap discards the callee's frame, never the caller's, at both consistency levels. The control callee makes
+/// the same write without the call, so the missing `k` is the trap's discard.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caught_callee_trap_keeps_the_callers_writes_in_python() {
     for backend in backends() {
         for atomic in [false, true] {
-            let be = format!("{}/{}", backend.name, if atomic { "atomic" } else { "default" });
             let Some(py) = py_runner() else { return };
             let st = open_at(backend.store.clone(), &py, atomic);
-            let ns = uniq("t17q").replace('-', "");
-            let kid_src = "def invoke(i):\n    obj.set('k', 'v')\n    return request.method()\n";
-            deploy(&st, &format!("{ns}/%7Bid%7D:kid"), "kind=action&object=allow", kid_src).await;
-            let src = format!("def invoke(i):\n    obj.set('mark', '1')\n    try:\n        compose('{ns}/o1:kid', '')\n    except Exception:\n        return 'caught'\n    return 'returned'\n");
-            deploy(&st, &format!("{ns}/%7Bid%7D:run"), &format!("kind=action&object=allow&calls={ns}/%7Bid%7D:kid"), &src).await;
-            let o = post_headers(&st, &format!("{ns}/o1:run"), &[]).await;
-            assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
-            assert!(o.text.contains("caught"), "[{be}] the callee's trap reached the caller as an error: {}", o.text);
-            let req = Request::builder()
-                .method("GET")
-                .uri(format!("/v1/{ns}/o1"))
-                .header(header::HOST, "localhost")
-                .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
-                .body(Body::empty())
-                .expect("request");
-            let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
-            assert_eq!(resp.status(), StatusCode::OK, "[{be}] the object exists");
-            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-            let t = String::from_utf8_lossy(&bytes).into_owned();
-            assert!(t.contains("mark"), "[{be}] the caller's write survived the callee's trap: {t}");
-            assert!(!t.contains("\"k\""), "[{be}] the trapped callee's write was discarded: {t}");
+            for (label, kid_src, want_k) in [
+                ("trapping callee", "def invoke(i):\n    obj.set('k', 'v')\n    return request.method()\n", false),
+                ("control callee", "def invoke(i):\n    obj.set('k', 'v')\n    return 'ok'\n", true),
+            ] {
+                let be = format!("{}/{}/{label}", backend.name, if atomic { "atomic" } else { "default" });
+                let ns = uniq("t17q").replace('-', "");
+                deploy(&st, &format!("{ns}/%7Bid%7D:kid"), "kind=action&object=allow", kid_src).await;
+                // The edge is the concrete object: `{id}` in a declared edge names a literal object.
+                let src = format!("def invoke(i):\n    obj.set('mark', '1')\n    try:\n        compose('{ns}/o1:kid', '')\n    except Exception as e:\n        return 'caught:' + str(e)\n    return 'returned'\n");
+                deploy(&st, &format!("{ns}/%7Bid%7D:run"), &format!("kind=action&object=allow&calls={ns}/o1:kid"), &src).await;
+                let o = post_headers(&st, &format!("{ns}/o1:run"), &[]).await;
+                assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+                if want_k {
+                    assert!(o.text.contains("returned"), "[{be}] control: the callee ran to completion: {}", o.text);
+                } else {
+                    assert!(o.text.contains("caught:") && o.text.contains("trap"), "[{be}] the callee trapped and the caller caught trap: {}", o.text);
+                }
+                let req = Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/{ns}/o1"))
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+                    .body(Body::empty())
+                    .expect("request");
+                let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+                assert_eq!(resp.status(), StatusCode::OK, "[{be}] the object exists");
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                let t = String::from_utf8_lossy(&bytes).into_owned();
+                assert!(t.contains("mark"), "[{be}] the caller's write survived: {t}");
+                assert_eq!(t.contains("\"k\""), want_k, "[{be}] the callee's write: {t}");
+            }
         }
     }
 }

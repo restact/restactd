@@ -4436,7 +4436,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     });
 
     // A verb in a source-only language deployed without `http=true` holds neither `request` nor `response`: a call
-    // of any function of either ends that verb's invocation as `500` `trap`; a caller of it catches the `trap`. Skips where no source language is advertised.
+    // of any function of either ends that verb's invocation as `500` `trap`; a caller of it catches the `trap` (only where `composition` is advertised). Skips where no source language is advertised.
     let has_source = r.features.contains("source-languages");
     let nohttp = |c: &Client| -> Result<(), String> {
         let route = format!("{}:run", httpv_fresh_key("nohttp").replace('-', ""));
@@ -4484,22 +4484,25 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             status(&deploy(control)?, 201)?;
             status(&run()?, 200).map_err(|e| format!("{lang} control: {e}"))?;
             // A trap ends only the trapping verb's invocation: a verb that composes the trapping one gets `trap`
-            // back as an error it may catch, and answers.
+            // back as an error it may catch, and answers. Needs `composition`.
+            if !has_composition {
+                return Ok(());
+            }
             let kid = format!("{}:run", httpv_fresh_key("nohttpkid").replace('-', ""));
             let kid_src = if lang == "text/javascript" { "function invoke(i){ return request.method(); }" } else { "def invoke(i):\n    return request.method()\n" };
             let r = c.send("POST", &format!("/v1/modules?verb={kid}&kind=function&lang={lang}&wall_ms=30000"), &hs, Some(kid_src.as_bytes()))?;
             status(&r, 201).map_err(|e| format!("deploying the {lang} callee: {e}"))?;
             let caller_src = if lang == "text/javascript" {
-                format!("function invoke(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return 'CAUGHT ' + String(e.message); }} return 'RAN_OK'; }}")
+                format!("function hostCode(e){{ var m=String((e&&e.message)||\"\"); return m.indexOf(\"\\u0001restact-host-error\\u0001\")===0 ? m.split(\"\\u0001\")[2] : null; }} function invoke(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return 'CAUGHT:' + hostCode(e); }} return 'RAN_OK'; }}")
             } else {
-                format!("def invoke(i):\n    try:\n        compose('{kid}', '')\n    except Exception as e:\n        return 'CAUGHT ' + str(e)\n    return 'RAN_OK'\n")
+                format!("def invoke(i):\n    try:\n        compose('{kid}', '')\n    except Exception as e:\n        m = str(e)\n        parts = m.split(chr(1))\n        return 'CAUGHT:' + (parts[2] if m.startswith(chr(1) + 'restact-host-error' + chr(1)) and len(parts) > 2 else 'none')\n    return 'RAN_OK'\n")
             };
             let r = c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&calls={kid}&wall_ms=30000"), &hs, Some(caller_src.as_bytes()))?;
             status(&r, 201).map_err(|e| format!("deploying the {lang} caller: {e}"))?;
             let r = run()?;
             status(&r, 200).map_err(|e| format!("{lang} a caller that catches its callee's trap: {e}"))?;
-            if !r.body.contains("CAUGHT") || !r.body.contains("trap") || r.body.contains("RAN_OK") {
-                return Err(format!("{lang} the caller did not catch a trap from its callee: {}", truncate(&r.body)));
+            if !r.body.contains("CAUGHT:trap") || r.body.contains("RAN_OK") {
+                return Err(format!("{lang} the caller did not catch hostCode trap from its callee: {}", truncate(&r.body)));
             }
             return Ok(());
         }
