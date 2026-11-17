@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [17]
 summary: >-
   An HS256 token without exp is refused 401 on every path, the clock-unavailable guard always applies, and
@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0176 — HS256 tokens must expire, with a capped lifetime
 
-**Status.** Proposed (a maintainer rules before merge) · **Date:** 2026-11-17 · **Amends:** ADR-0017 · **Feature
+**Status.** Accepted 2026-11-17, approved by Christopher Byrd on restactd#1513 · **Date:** 2026-11-17 · **Amends:** ADR-0017 · **Feature
 token:** none · **Driven by:** restactd#1513 · **Relates to:** ADR-0026, ADR-0092, ADR-0109, ADR-0165 (D10 grammar),
 restactd#1521, restactd#1517. No draft, `wit/`, x-restact schema or registry change.
 
