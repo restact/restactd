@@ -82,8 +82,8 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
 pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, ($3::text IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) = 'anonymous' OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
 /// The parent of a key: the key minus its last `/segment` (NULL for a key with no `/`). The index of
-/// migration 0021 is built on this exact text, and the planner matches an expression index only on
-/// identical text, so the migration and the page query below must not drift from it.
+/// migration 0021 is built on this expression, and the planner uses an expression index only when the
+/// query holds the same expression, so the migration and the page query below must not drift from it.
 macro_rules! children_parent_expr {
     () => {
         "CASE WHEN strpos(object_path, '/') > 0 THEN left(object_path, length(object_path) - strpos(reverse(object_path), '/')) END"
@@ -93,12 +93,15 @@ macro_rules! children_parent_expr {
 /// One page of the direct children of a parent: `$1` = the parent, `$2` = the lower bound (exclusive,
 /// never below `parent/`, which also drops a stored `parent/` key), `$3` = the page size. The partial
 /// predicate is repeated so the planner can prove migration 0021's index applies; it also holds the
-/// 1,024-byte path cap every store applies. The index supplies the order, so there is no Sort.
+/// 1,024-byte path cap every store applies (the assert below ties it to the cap). The index supplies
+/// the order, so there is no Sort.
 pub(super) const CHILDREN_PAGE_SQL: &str = concat!(
     "SELECT object_path FROM object_attrs WHERE (",
     children_parent_expr!(),
     ") = $1 AND octet_length(object_path) <= 1024 AND object_path ~>~ $2 ORDER BY object_path USING ~<~ LIMIT $3"
 );
+// The SQL's literal 1024 and the migration's partial predicate are this cap; Mem and Fs apply the constant.
+const _: () = assert!(crate::wasm_exec::MAX_OBJECT_PATH_BYTES == 1024);
 
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1097,7 +1100,7 @@ impl Store for PgStore {
                 .fetch_all(&pool)
                 .await
                 .map_err(to_io)?;
-            let resume = if rows.len() as i64 >= n { rows.last().cloned() } else { None };
+            let resume = if rows.len() >= limit { rows.last().cloned() } else { None };
             Ok((rows, resume))
         })
     }

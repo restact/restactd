@@ -1184,6 +1184,7 @@ fn children_over_index(
     for steps in 0.. {
         if steps >= CHILDREN_PAGE_STEPS {
             // Every step before this one set a cursor, so this is always `Some`.
+            debug_assert!(cursor.is_some());
             return (out, cursor);
         }
         #[cfg(test)]
