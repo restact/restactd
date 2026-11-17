@@ -139,7 +139,8 @@ fn a_reload_whose_slot_file_never_comes_answers_busy_and_hands_the_turn_on() {
             // First in line, with a deadline that leaves 0.5 s for the file.
             sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_millis(1500))),
             sched.join_reload("t", "kb", Some(Instant::now() + Duration::from_secs(10))),
-            async { tokio::time::sleep(Duration::from_millis(900)).await; drop(held) },
+            // Freed well after ka's wait ends, so a stalled runtime cannot hand ka the file.
+            async { tokio::time::sleep(Duration::from_millis(2000)).await; drop(held) },
         )
     });
     assert!(matches!(a, Joined::Busy), "no slot file within the wait is busy");
