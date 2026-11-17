@@ -23,6 +23,10 @@ and needs no key (so it no longer traps); the Delegation draft's value-form rule
 2026-11-17). D4's table and its trappable sentence, the Context list and D8 say so below. D10's engine messages read `may not …`
 (the wording of the refusal scrub merged beside this change), not `the caller may not …`.
 
+**Amended** on 2026-11-17: the store records the identity mode (`pairwise` or `real`) beside the key id, a boot over data
+whose recorded mode differs from `RESTACT_IDENTITY_DISCLOSE_REAL` refuses, and `restactd identity-key mode <pairwise|real>`
+switches it offline (approved by Christopher Byrd, 2026-11-17). D3 and the last residual-risk bullet say so below.
+
 **Amendments, approved by Nathan Byrd on 2026-11-16:** D3 (`--replace` and the reset), D7, D11 and Consequences were
 edited in place after the whole-branch reviews.
 
@@ -129,10 +133,22 @@ key), `identity_key_id()`, `put_identity_key_id(id)`. And one with a default bod
 any object (`query` with prefix `""` and limit 1). Objects (including `@shared/<def>` rows) and deployments are where
 verb data keyed by pairwise subjects can live; registrations, grants and blobs alone cannot hold it.
 
+**The recorded mode.** The store also holds the mode the data was written under, `pairwise` or `real`: Fs
+`<RESTACT_DATA_DIR>/identity.mode` (the word and an optional newline, an optional member of `STORE_ARTIFACTS`),
+PostgreSQL a one-row table `identity_mode` (migration 0021), Mem a field. A record that is not one of the two words
+refuses boot, with data or without. The host writes the configured mode after the boot is accepted, when it differs
+from the record.
+
 **Boot resolution** (`serve()`, right after the page-token key at `host/src/server/serve.rs:270`, before the executor
 is built and before any bootstrap writes). `holds_data()` is read **first**: a node of this build always stores the key
 before it writes data, so a store with data has a key, and two PostgreSQL nodes booting together over an empty database
-cannot see each other's bootstrap rows without also seeing the key.
+cannot see each other's bootstrap rows without also seeing the key. The mode rows come before the key rows.
+
+| Store | Recorded mode | Boot |
+|---|---|---|
+| data | differs from the configured mode | refuse: this data was written under the other mode |
+| data | matches, or none recorded | continue to the key rows |
+| no data | any | continue to the key rows; the configured mode is recorded |
 
 | Store | Key | Key id | Boot |
 |---|---|---|---|
@@ -155,11 +171,20 @@ is `fatal:` on the boot target with `BootError::refused`, and names its case and
 - *differs:* "identity key: this store's data was written under a different identity key than the one present. Put the
   matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every
   identifier verbs have stored."
+- *mode mismatch:* "identity mode: this store's data was written under the `<was>` identity mode, but
+  RESTACT_IDENTITY_DISCLOSE_REAL asks for `<want>`. Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is
+  pairwise), or stop the server and run `restactd identity-key mode <want>`, which changes every identifier verbs read."
 
 The boot is quiet by default (`host/src/server/serve.rs:249-250`): one line only when the host discloses, runs keyless,
 or has just created a key.
 
-**The operator act** is a one-shot command, `restactd identity-key create [--replace]`. Filesystem: it takes the data
+**The operator act** is a one-shot command, `restactd identity-key create [--replace]`; its sibling
+`restactd identity-key mode <pairwise|real>`, which records the mode offline under the same lock (or the same PostgreSQL
+connection) and never prints the key. `mode` exits `0` switched (stderr says every identifier verbs read has changed),
+`3` already in that mode, `1` pairwise with no key (run `create` first), `2` usage or an in-memory host, `6` busy; it
+needs a complete store root and creates no layout.
+
+`create` on the filesystem takes the data
 directory lock offline (ADR-0125 D1). PostgreSQL: it connects as `restactd audit` does and migrates nothing; the docs
 say to stop every node first. It never prints the key. Exit codes: `0` created (or replaced); `3` a key is already
 present, nothing changed (so a Kubernetes Job or a Helm hook can run it on every deploy); `1` refused: a key id is
@@ -169,13 +194,14 @@ key, or over none, and says that every identifier changes. It does not repair a 
 or type): the existing key is read first, so that is refused with exit `1`, and the operator fixes it (`chmod`) or
 removes it first.
 
-**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key and `identity.key-id` beside it on every
-store, as it keeps the page-token key. A checkpoint carries the
-key id but not the key. `restactd restore` installs the snapshot's key id with the other artifacts, leaves the live key
+**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key, `identity.key-id` and the recorded mode
+beside it on every store, as it keeps the page-token key. A checkpoint carries the
+key id and `identity.mode` but not the key. `restactd restore` installs the snapshot's key id and mode with the other
+artifacts (a snapshot without a mode leaves the target's unrecorded, and the next boot writes it), leaves the live key
 in place, and accepts a data directory that holds only `identity.key` (one more entry in ADR-0125 D3 step 2's list), so
 an operator can place a deployment's key before restoring its snapshot elsewhere. A restore that pairs data with the
 wrong key, or with none, therefore refuses at the next boot with the case named. On PostgreSQL the key and its id both
-live in `host_keys`, which `pg_dump` carries and the reset keeps.
+live in `host_keys` and the mode in `identity_mode`; `pg_dump` carries them and the reset keeps them.
 
 The key and its id are outside the object namespace: no data-plane path, listing, query, discovery field, OpenAPI
 document or log line reaches either.
@@ -447,8 +473,9 @@ the setting:
   that agree with each other, so the mismatch is not detected.
 - **A key row edited by hand without its id** makes every node refuse at its next boot. (`--replace` while PostgreSQL
   nodes run is under Consequences.)
-- **A forgotten disclosure setting:** a deployment that flips `RESTACT_IDENTITY_DISCLOSE_REAL` changes what every verb
-  reads from then on, with no error.
+- **A flipped disclosure setting on an empty store** is not detected: with no data there is no recorded mode to
+  disagree with, so the setting flips freely until the first write. A PostgreSQL node that is not restarted after
+  `identity-key mode` keeps serving under the setting it booted with; the record is read only at boot.
 
 ## References
 

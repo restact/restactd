@@ -75,6 +75,14 @@ A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, becaus
 
 Pairwise caller identity needs a per-store key ([Identity key](../configuration.md#identity-key)). A store with no data creates it and boots. Otherwise the boot refuses in these cases, each with a `fatal:` line that names its remedy.
 
+The store's data was written under the other identity mode than `RESTACT_IDENTITY_DISCLOSE_REAL` asks for:
+
+```text
+fatal: identity mode: this store's data was written under the pairwise identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for real. Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run `restactd identity-key mode real`, which changes every identifier verbs read.
+```
+
+Put the setting back, or switch the record on purpose with the server stopped ([The identity key](storage.md#the-identity-key)). Switching changes every identifier verbs read.
+
 The store holds data but never had a key (written by a build before the feature):
 
 ```text

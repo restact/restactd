@@ -166,7 +166,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
-  compile cache's default key, the Fs page-token key (`page-token.key`) and the identity key beside it (`identity.key`, `identity.key-id`). `identity.rs` = the pairwise derivation, the key id and the `RESTACT_IDENTITY_*` settings (ADR-0173).
+  compile cache's default key, the Fs page-token key (`page-token.key`) and the identity key beside it (`identity.key`, `identity.key-id`, `identity.mode`). `identity.rs` = the pairwise derivation, the key id and the `RESTACT_IDENTITY_*` settings (ADR-0173).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
   compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
   deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in

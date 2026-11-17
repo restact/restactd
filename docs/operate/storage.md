@@ -280,7 +280,7 @@ A stopping host finishes a checkpoint that is already copying, with no cap, and 
 
 A snapshot holds the store: deployed verbs and their records, objects, registrations (including schedules and subscriptions) and grants. It does not hold:
 
-- `identity.key`, the pairwise-identity key ([The identity key](#the-identity-key)). A snapshot carries only its non-secret id, `identity.key-id`; `restactd restore` installs that id and keeps the live key. Back the key up on its own: a store restored beside the wrong key, or none, refuses to boot.
+- `identity.key`, the pairwise-identity key ([The identity key](#the-identity-key)). A snapshot carries only its non-secret id, `identity.key-id`, and the recorded identity mode, `identity.mode`; `restactd restore` installs both and keeps the live key. Back the key up on its own: a store restored beside the wrong key, or none, refuses to boot.
 - `page-token.key`, the key that seals page tokens and query cursors. A restore makes a new one, so outstanding `pageToken`s and any query cursor a verb stored stop working. Nothing else depends on it. To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The data directory must support hard links, or the host refuses to boot.
 - The compile cache (`RESTACT_COMPILE_CACHE_DIR`). Verbs recompile once after a restore.
 - `locks/`, which belongs to the directory and not to its contents. Under `RESTACT_ISOLATION=process` it holds the lock files and `stripe.key`, the seed that keys the write-lock stripe hash; the server creates a new seed at boot when none exists. Without process isolation, and on PostgreSQL, the host draws a random seed per process and writes no file. Never delete or replace `stripe.key` while the server runs: its isolation workers fail every invocation until it restarts, and a replaced seed would give the server and its workers different lock mappings.
@@ -354,6 +354,14 @@ The command never prints the key and writes one stderr line. On the filesystem i
 | 2 | Usage, no store configured, or an in-memory host. |
 | 3 | A key is already present; nothing changed. |
 | 6 | Busy: a server or another restactd command holds the data directory. |
+
+**The identity mode.** The store records whether its data was written under pairwise or real identifiers, and a boot whose `RESTACT_IDENTITY_DISCLOSE_REAL` disagrees with that record over a store that holds data refuses ([troubleshooting](troubleshooting.md#refuses-to-start-over-the-identity-key)). To change the mode on purpose, stop every node and run:
+
+```sh
+restactd identity-key mode real        # or pairwise
+```
+
+then set `RESTACT_IDENTITY_DISCLOSE_REAL` to match before starting. Exit `0` switched, `3` already in that mode, `1` for `pairwise` when there is no key (run `identity-key create` first), `2` usage or an in-memory host, `6` busy. Every identifier verbs read changes. A PostgreSQL node that keeps running keeps the setting it booted with until it restarts. The record survives `POST /admin/reset` and is part of a checkpoint.
 
 Exit 3 makes it safe to run on every deploy. In a container, run it in a one-off container on the data volume; on Kubernetes, as a Job (or Helm hook) before the Deployment starts, as for [restore](#containers-and-kubernetes):
 
