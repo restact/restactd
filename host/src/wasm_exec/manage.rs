@@ -284,6 +284,7 @@ impl WasmtimeExecutor {
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
                     Some(bound),
+                    EdgeKinds::Keep(dv.action_calls.clone()),
                 )
                 .map(|_| ()),
             );
@@ -330,13 +331,17 @@ impl WasmtimeExecutor {
                 Ok(p) => p,
                 Err(e) => return Some(Err(e)),
             };
-            return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts).map(|_| ()));
+            return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()));
         }
         let bytes = match self.store.get_blob(&dv.sha256) {
             Ok(Some(b)) => b,
             _ => return Some(Err(DeployError::Io("code blob missing".into()))),
         };
-        Some(self.deploy(route, &bytes, opts).map(|_| ()))
+        let prepared = match self.prepare_deploy(route, &bytes, true, &opts) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(self.commit_deploy_with(route, &bytes, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()))
     }
 
     /// The digest of the stored code a policy write on `route` would re-validate, for the plan to compile or

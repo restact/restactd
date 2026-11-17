@@ -697,6 +697,9 @@ pub(crate) async fn serve(
     // diagnostics only, nothing durable to snapshot).
     let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
     let checkpoint_dir = checkpoint_dir_setting(data_dir.as_deref());
+    if let (Some(dir), false) = (data_dir.as_deref(), pg_active) {
+        crate::boot::refuse_checkpoint_dir_under_store(dir, &checkpoint_dir)?;
+    }
     // A copy cut off by an earlier run left `.partial-*` behind; none can be running yet. Only a
     // filesystem-store host owns its checkpoint directory (the data-dir lock makes it the sole
     // writer); an in-memory host dumps under a shared temp path and must not sweep it.

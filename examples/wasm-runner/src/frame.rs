@@ -12,7 +12,7 @@ pub const MODE_VALIDATE: u8 = 0x02;
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_VERSION: u8 = 1;
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub const ENVELOPE_VERSION: u8 = 1;
+pub const ENVELOPE_VERSION: u8 = 2;
 /// Version, three reserved bytes, expected sha256, fuel, memory.
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_LEN: usize = 1 + 3 + 32 + 8 + 8;
@@ -93,21 +93,30 @@ pub fn parse_run_header(script: &[u8]) -> Result<RunHeader<'_>, Failure> {
     Ok(RunHeader { expected_sha256, fuel, memory, artifact: &script[HEADER_LEN..] })
 }
 
-/// The VALIDATE answer: `0x01 | sha256 | u32 LE count | (u16 LE len | name)* | artifact`.
+/// The VALIDATE answer: `0x02 | sha256 | imports | functions | artifact`. Each list is `u32 LE count`, then
+/// `u16 LE len | name` per entry. The artifact is taken by value and the head spliced in front, so the
+/// compile peak holds it once.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-/// The artifact is taken by value and the head spliced in front, so the compile peak holds it once.
-pub fn envelope(sha256: &[u8; 32], imports: &[String], mut artifact: Vec<u8>) -> Result<Vec<u8>, Failure> {
-    let mut head = Vec::with_capacity(1 + 32 + 4 + imports.iter().map(|n| n.len() + 2).sum::<usize>());
+pub fn envelope(sha256: &[u8; 32], imports: &[String], functions: &[String], mut artifact: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    let list_len = |names: &[String]| 4 + names.iter().map(|n| n.len() + 2).sum::<usize>();
+    let mut head = Vec::with_capacity(1 + 32 + list_len(imports) + list_len(functions));
     head.push(ENVELOPE_VERSION);
     head.extend_from_slice(sha256);
-    head.extend_from_slice(&u32::try_from(imports.len()).map_err(|_| err(INTERNAL, "too many imports"))?.to_le_bytes());
-    for name in imports {
-        let len = u16::try_from(name.len()).map_err(|_| err(INTERNAL, "an import name is too long"))?;
+    push_list(&mut head, imports, "imports", "an import name")?;
+    push_list(&mut head, functions, "imported functions", "an imported function name")?;
+    artifact.splice(0..0, head);
+    Ok(artifact)
+}
+
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+fn push_list(head: &mut Vec<u8>, names: &[String], what: &str, one: &str) -> Result<(), Failure> {
+    head.extend_from_slice(&u32::try_from(names.len()).map_err(|_| err(INTERNAL, format!("too many {what}")))?.to_le_bytes());
+    for name in names {
+        let len = u16::try_from(name.len()).map_err(|_| err(INTERNAL, format!("{one} is too long")))?;
         head.extend_from_slice(&len.to_le_bytes());
         head.extend_from_slice(name.as_bytes());
     }
-    artifact.splice(0..0, head);
-    Ok(artifact)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -160,11 +169,47 @@ mod tests {
         assert!(parse_outer(&f[..6]).is_err());
     }
 
+    fn lists(e: &[u8], at: usize) -> (Vec<String>, usize) {
+        let n = u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
+        let mut at = at + 4;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let len = u16::from_le_bytes([e[at], e[at + 1]]) as usize;
+            out.push(String::from_utf8(e[at + 2..at + 2 + len].to_vec()).unwrap());
+            at += 2 + len;
+        }
+        (out, at)
+    }
+
+    #[test]
+    fn the_envelope_is_version_two() {
+        assert_eq!(ENVELOPE_VERSION, 2);
+    }
+
     #[test]
     fn the_envelope_keeps_declaration_order_and_the_artifact_last() {
-        let e = envelope(&[1u8; 32], &["b@1".into(), "a".into()], b"AR".to_vec()).unwrap();
-        assert_eq!(e[0], ENVELOPE_VERSION);
+        let functions = ["b@1#f".to_string(), "b@1#e".to_string(), "a#g".to_string()];
+        let e = envelope(&[1u8; 32], &["b@1".into(), "a".into()], &functions, b"AR".to_vec()).unwrap();
+        assert_eq!(e[0], 2);
+        assert_eq!(&e[1..33], &[1u8; 32]);
         assert_eq!(&e[33..37], &2u32.to_le_bytes());
-        assert_eq!(&e[37..], &[3, 0, b'b', b'@', b'1', 1, 0, b'a', b'A', b'R']);
+        let (imports, at) = lists(&e, 33);
+        assert_eq!(imports, ["b@1", "a"]);
+        assert_eq!(&e[at..at + 4], &3u32.to_le_bytes());
+        let (got, at) = lists(&e, at);
+        assert_eq!(got, functions);
+        assert_eq!(&e[at..], b"AR");
+    }
+
+    #[test]
+    fn an_empty_function_list_is_a_zero_count_before_the_artifact() {
+        let e = envelope(&[1u8; 32], &["a".into()], &[], b"AR".to_vec()).unwrap();
+        assert_eq!(&e[37..], &[1, 0, b'a', 0, 0, 0, 0, b'A', b'R']);
+    }
+
+    #[test]
+    fn a_function_entry_too_long_for_a_u16_length_is_refused() {
+        let long = "x".repeat(usize::from(u16::MAX) + 1);
+        assert!(envelope(&[1u8; 32], &[], &[long], b"AR".to_vec()).is_err());
     }
 }

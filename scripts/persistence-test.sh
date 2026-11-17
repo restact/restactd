@@ -72,7 +72,7 @@ EJ0="$(etag_of etag/json)"; EB0="$(etag_of etag/bin)"
 stop_host
 
 say "Page-token key file (ADR-0071 A4)"
-KEYFILE="$DATA/page-token.key"
+KEYFILE="$DATA/store/page-token.key"
 if [ -f "$KEYFILE" ]; then
   [ "$(file_size "$KEYFILE")" = 32 ] && ok "page-token.key is 32 bytes" || bad "page-token.key is $(file_size "$KEYFILE") bytes, want 32"
   [ "$(file_mode "$KEYFILE")" = 600 ] && ok "page-token.key is mode 600" || bad "page-token.key is mode $(file_mode "$KEYFILE"), want 600"
@@ -81,8 +81,8 @@ else
 fi
 
 say "On-disk content-addressed store"
-ls "$DATA"/blobs/*.wasm >/dev/null 2>&1 && ok "blob written under $DATA/blobs" || bad "no blob on disk"
-grep -q 'persist:echo' "$DATA/deployments.json" 2>/dev/null && ok "manifest records persist:echo" || bad "manifest missing persist:echo"
+ls "$DATA"/store/blobs/*.wasm >/dev/null 2>&1 && ok "blob written under $DATA/store/blobs" || bad "no blob on disk"
+grep -q 'persist:echo' "$DATA/store/deployments.json" 2>/dev/null && ok "manifest records persist:echo" || bad "manifest missing persist:echo"
 
 say "Second host (restart, same data dir) — verb restored WITHOUT re-upload"
 start_host || { echo "host did not restart; see $LOG"; exit 2; }
@@ -104,7 +104,7 @@ say "Backward-compat: a pre-PERF-C2 manifest (no \"imports\") recovers by compil
 # Lazy loading reads imports from the record; strip them to simulate an older
 # manifest and confirm the host falls back to compiling to recover imports —
 # the verb must still load, invoke, and advertise its capabilities.
-python3 - "$DATA/deployments.json" <<'PY'
+python3 - "$DATA/store/deployments.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 recs = json.load(open(p))
@@ -112,7 +112,7 @@ for r in recs:
     r.pop("imports", None)
 json.dump(recs, open(p, "w"), indent=2)
 PY
-if grep -q '"imports"' "$DATA/deployments.json"; then bad "imports not stripped from manifest"; else ok "stripped imports from manifest (simulates old store)"; fi
+if grep -q '"imports"' "$DATA/store/deployments.json"; then bad "imports not stripped from manifest"; else ok "stripped imports from manifest (simulates old store)"; fi
 start_host || { echo "host did not restart; see $LOG"; exit 2; }
 got=$(curl -gs -X POST --data-binary 'echo legacy' "$B/v1/persist:echo")
 [ "$got" = "legacy" ] && ok "invoke after import-strip -> '$got' (compile-fallback)" || bad "invoke after import-strip -> '$got'"

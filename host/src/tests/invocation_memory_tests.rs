@@ -94,7 +94,7 @@ fn executors() -> Vec<(&'static str, Arc<dyn Executor>, Option<tempfile::TempDir
     let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
     // The worker opens the data directory as its own store, so the parent must deploy into that same one.
     let dir = tempfile::tempdir().expect("tempdir");
-    let fs = Arc::new(FsStore::open(dir.path()).expect("worker store"));
+    let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store"));
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
     let store: Arc<dyn Store> = fs;
     let inner = WasmtimeExecutor::new(store).expect("executor");
