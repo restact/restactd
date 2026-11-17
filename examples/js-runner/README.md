@@ -50,4 +50,19 @@ unchanged `[0x52 0x41] [mode] [u32 LE script length] [script] [input]`.
 - A script that exhausts the heap fails with `script-error` and the message `Error: out of memory`, the same as
   at the default heap.
 - Any other option bit, or an unknown mode, is a malformed frame. Pin the runner build you encode against.
-- restactd sends no cap; wasmtime's memory limiter bounds its guests.
+- restactd sends no cap. Its memory limiter binds a verb below 160 MiB, and the runner's declared maximum (next
+  section) binds above it.
+
+### Linear-memory maximum
+
+The runner's core module declares a maximum of 2560 pages (160 MiB) on its linear memory, set by `build.rs`
+(ADR-0171 D9). The heap cap bounds only the QuickJS heap; the frame, the copy of the input, the result and
+allocator fragmentation live beside it. The figure is the largest peak of any successful call measured, a
+roughly 47 MiB Latin-1 input that only `compose` can deliver (119 MiB), plus at least 25%.
+
+- A call that reaches the maximum ends in `script-error` with `Error: out of memory`, or in a wasm trap
+  (`unreachable`). The embedder's process is unaffected.
+- An embedder may bound a call lower with its own limiter. restactd does, at the verb's `mem_mb`.
+- An embedder that reuses one instance across calls should discard it after a trap or an out-of-memory error:
+  a call whose result fails to convert leaves memory behind that a later call on the instance cannot use.
+- Check a build with `wasm-tools print js_runner.wasm | rg '^\s*\(memory'`; it prints `19 2560`.

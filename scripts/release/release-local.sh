@@ -7,7 +7,7 @@
 # The per-target build is scripts/release/build-target.sh (binaries, the four tarballs, the smoke), the same script the
 # release workflow's build legs run. Then the verify stage runs the scripts the workflow's verify job runs: checksums.sh
 # (the exact asset set, written as checksums.txt; Linux x86_64 only, the one target a local run can complete),
-# notes.sh (the release notes render) and update-restact-pins.sh --checksums-file, the pins parse (only when all three targets are present, which a local run never has).
+# check-calibrated-pair.sh --warn (the wasm-runner pair against the calibration), notes.sh (the release notes render) and update-restact-pins.sh --checksums-file, the pins parse (only when all three targets are present, which a local run never has).
 #   Linux x86_64:  binaries are built in the pinned manylinux_2_28 container (needs Docker) and every ELF is
 #                  checked against the glibc 2.28 floor. Runners and fixtures come from Docker builds too.
 #   Linux aarch64: binaries are built natively in the aarch64 manylinux_2_28 container (no emulation, no cross build) with the
@@ -73,6 +73,7 @@ if [ "$T" = x86_64-unknown-linux-gnu ]; then
 else
   echo "release-local: checksums.sh needs the whole asset set of a target; only x86_64-unknown-linux-gnu can complete one locally (skipped on $T)"
 fi
+bash scripts/release/check-calibrated-pair.sh --warn --sums "$RUNNERS_DIR/wasm-runner/SHA256SUMS" --results examples/wasm-runner/calibration/results.json
 bash scripts/release/notes.sh --tag "v$V" --runner-sums "$RUNNERS_DIR/SHA256SUMS" --wasm-runner-sums "$RUNNERS_DIR/wasm-runner/SHA256SUMS" --no-images --dispatch >/dev/null
 if [ -f "$OUT/assets/checksums.txt" ] && [ "$(ls "$OUT"/assets/restact-v"${V}"-*.tar.gz 2>/dev/null | wc -l)" -eq 3 ]; then
   plugins/tools/update-restact-pins.sh "v$V" --rev "$(git rev-parse HEAD)" --checksums-file "$OUT/assets/checksums.txt" --pins-file "$OUT/restact-pins.env"

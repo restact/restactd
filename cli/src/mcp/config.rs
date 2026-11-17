@@ -36,6 +36,24 @@ pub struct ContextDefault {
     pub is_default: bool,
 }
 
+/// Which token a host holds: its own variable, the one global token, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSource {
+    Own,
+    Shared,
+    None,
+}
+
+impl TokenSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Own => "own",
+            Self::Shared => "shared",
+            Self::None => "none (anonymous)",
+        }
+    }
+}
+
 /// One REST:ACT host the bridge talks to. Single-host (`RESTACT_MCP_HOST_URL`, one entry
 /// named `"default"`) is the M0–M3 shape; M4's `RESTACT_MCP_HOSTS` populates real
 /// multiple named entries — the field was already `Vec` so `tools::build_catalog`
@@ -44,13 +62,13 @@ pub struct ContextDefault {
 pub struct HostConfig {
     pub name: String,
     pub url: String,
-    // This host's env-resolved bearer at startup: `RESTACT_MCP_BEARER_<NAME>` if set,
-    // else the global `RESTACT_MCP_BEARER` fallback, else anonymous. This is the
-    // "default" `HostClient::new` is built with — the per-request HTTP
-    // `Authorization` override (see `host::HostClient::with_bearer`) still wins over
-    // this at call time; this field only matters when that override is absent
-    // (always true on stdio, sometimes true on Streamable HTTP).
+    // This host's bearer at startup: `RESTACT_MCP_BEARER_<NAME>` if set, else the global
+    // `RESTACT_MCP_BEARER` (with one host, or when `RESTACT_MCP_SHARED_BEARER` allows it across
+    // several), else anonymous. It is what the bridge sends when it acts for itself: always on
+    // stdio, and on a listener for every multi-host fan-out, where the client's header is dropped.
     pub bearer: Option<String>,
+    /// Where `bearer` came from, recorded by the read that picked it.
+    pub token_source: TokenSource,
     // M5: this host's OpenAPI document location, if configured — `RESTACT_MCP_OPENAPI`
     // in single-host mode, `RESTACT_MCP_OPENAPI_<NAME>` per host in multi-host mode.
     // Deliberately NO global fallback the way `bearer` has one: one OpenAPI document
@@ -145,6 +163,10 @@ pub const ALLOW_NONLOOPBACK_VAR: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 /// local user and process (a strict switch, `parse_switch`).
 pub const ALLOW_SHARED_LISTENER_VAR: &str = "RESTACT_MCP_ALLOW_SHARED_LISTENER";
 
+/// Lets one `RESTACT_MCP_BEARER` reach every host of a multi-host bridge (a strict switch). A
+/// listener also needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`; neither implies the other.
+pub const SHARED_BEARER_VAR: &str = "RESTACT_MCP_SHARED_BEARER";
+
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
 
 /// `RESTACT_MCP_HOSTS` host names must match this alphabet/length (hand-rolled rather
@@ -197,6 +219,7 @@ impl Config {
                     vec![HostConfig {
                         name: "default".to_string(),
                         url,
+                        token_source: if bearer.is_some() { TokenSource::Own } else { TokenSource::None },
                         bearer: bearer.clone(),
                         openapi: get("RESTACT_MCP_OPENAPI"),
                         openapi_var: "RESTACT_MCP_OPENAPI".to_string(),
@@ -307,6 +330,29 @@ impl Config {
             );
         }
 
+        // A global token would silently reach every host that has no token of its own, on stdio
+        // and on a listener alike: the shared-listener ack covers local users, not other hosts.
+        let shared_bearer = match get(SHARED_BEARER_VAR) {
+            None => false,
+            Some(raw) => parse_switch(SHARED_BEARER_VAR, &raw).map_err(anyhow::Error::msg)?,
+        };
+        let lacking: Vec<String> = if multi_host && hosts.len() > 1 && !shared_bearer && bearer.is_some() {
+            hosts
+                .iter()
+                .map(|h| (h, format!("RESTACT_MCP_BEARER_{}", h.name.to_ascii_uppercase())))
+                .filter(|(_, key)| get(key).is_none())
+                .map(|(h, key)| format!("'{}' ({key})", h.name))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let lacking_msg = format!(
+            "RESTACT_MCP_BEARER would be sent to every host in RESTACT_MCP_HOSTS that has \
+             no token of its own, and these have none: {}. Set a per-host token for each, \
+             or set {SHARED_BEARER_VAR}=1 to share the one token across all hosts",
+            lacking.join(", ")
+        );
+
         // A listener, loopback included, is reachable by every local user and process, and a
         // request without its own `Authorization` falls back to the bridge's bearer while the
         // file root gates reads and overwrites as the bridge's uid. Refuse to share either unless
@@ -350,14 +396,19 @@ impl Config {
                     "RESTACT_MCP_LISTEN with {}: a listener, loopback included, is reachable by \
                      every local user and process, and each would act with the bridge's own \
                      authority ({}). Set {ALLOW_SHARED_LISTENER_VAR} to 1 or true to \
-                     acknowledge that, or drop the variable(s)",
+                     acknowledge that, or drop the variable(s){}",
                     shared_listener.join(", "),
-                    what.join(" and ")
+                    what.join(" and "),
+                    if lacking.is_empty() { String::new() } else { format!(". Also: {lacking_msg}") }
                 );
             }
             if !allow_shared_listener {
                 shared_listener.clear();
             }
+        }
+
+        if !lacking.is_empty() {
+            anyhow::bail!("{lacking_msg}");
         }
 
         Ok(Config {
@@ -410,6 +461,15 @@ fn parse_hosts(
                 "RESTACT_MCP_HOSTS entry {position} has an invalid host name; it must match ^[a-zA-Z0-9_-]{{1,32}}$"
             );
         }
+        // A tool name is `<host>--<rest>`. A name with no `--` and no trailing `-` is the text
+        // before the first `--` of every one of its tool names, so no host's prefix can match
+        // another host's tools and a call is routed to exactly one host.
+        if name.ends_with('-') || name.contains("--") {
+            anyhow::bail!(
+                "RESTACT_MCP_HOSTS host '{name}' (entry {position}) must not contain '--' or end \
+                 in '-': tool names are '<host>--<tool>', so it could be mistaken for another host"
+            );
+        }
         if url.is_empty() {
             anyhow::bail!("RESTACT_MCP_HOSTS host '{name}' (entry {position}) has an empty url");
         }
@@ -424,7 +484,12 @@ fn parse_hosts(
         }
 
         let bearer_key = format!("RESTACT_MCP_BEARER_{}", name.to_ascii_uppercase());
-        let bearer = get(&bearer_key).or_else(|| global_bearer.clone());
+        let own = get(&bearer_key);
+        let (bearer, token_source) = match (own, global_bearer) {
+            (Some(own), _) => (Some(own), TokenSource::Own),
+            (None, Some(global)) => (Some(global.clone()), TokenSource::Shared),
+            (None, None) => (None, TokenSource::None),
+        };
         // Deliberately NOT `.or_else(|| get("RESTACT_MCP_OPENAPI"))` — see `HostConfig::
         // openapi`'s doc comment: no global fallback, one doc describes one service.
         let openapi_key = format!("RESTACT_MCP_OPENAPI_{}", name.to_ascii_uppercase());
@@ -433,11 +498,18 @@ fn parse_hosts(
             name: name.to_string(),
             url: url.to_string(),
             bearer,
+            token_source,
             openapi,
             openapi_var: openapi_key,
         });
     }
 
+    // Nothing is shared with a single host, so its global token reads as its own.
+    if let [only] = hosts.as_mut_slice() {
+        if only.token_source == TokenSource::Shared {
+            only.token_source = TokenSource::Own;
+        }
+    }
     if hosts.is_empty() {
         anyhow::bail!("RESTACT_MCP_HOSTS must contain at least one 'name=url' entry");
     }
@@ -838,16 +910,198 @@ mod tests {
         assert!(err.to_string().contains("RESTACT_MCP_HOSTS"));
     }
 
+    // Two or more hosts: the global token is only ever applied to a host that has no token of
+    // its own when the operator acknowledged sharing it; otherwise the bridge refuses to start.
+    const TWO_HOSTS: &str = "alpha=http://a:8080,beta=http://b:8080";
+
     #[test]
-    fn bearer_per_host_override_beats_global_and_falls_back_when_absent() {
+    fn bearer_per_host_override_beats_the_shared_global_and_the_global_fills_the_rest() {
         let config = Config::from_vars(&vars(&[
-            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
             ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
             ("RESTACT_MCP_BEARER", "global-token"),
+            ("RESTACT_MCP_SHARED_BEARER", "1"),
         ]))
         .unwrap();
         assert_eq!(config.hosts[0].bearer.as_deref(), Some("alpha-token"));
         assert_eq!(config.hosts[1].bearer.as_deref(), Some("global-token"));
+    }
+
+    #[test]
+    fn two_hosts_with_a_global_bearer_and_a_host_lacking_its_own_refuse() {
+        let err = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .expect_err("the global token must not silently reach a host with no token of its own");
+        let msg = err.to_string();
+        assert!(msg.contains("beta"), "must name the host: {msg}");
+        assert!(msg.contains("RESTACT_MCP_BEARER_BETA"), "must name the per-host fix: {msg}");
+        assert!(msg.contains("RESTACT_MCP_SHARED_BEARER"), "must name the opt-in fix: {msg}");
+        assert!(!msg.contains("RESTACT_MCP_BEARER_ALPHA"), "alpha has its own token: {msg}");
+        assert!(!msg.contains("global-token") && !msg.contains("alpha-token"), "no token value: {msg}");
+    }
+
+    #[test]
+    fn the_refusal_names_every_host_without_its_own_token() {
+        let msg = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080,beta=http://b:8080,gamma=http://c:8080"),
+            ("RESTACT_MCP_BEARER_BETA", "beta-token"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .expect_err("alpha and gamma have no token of their own")
+        .to_string();
+        assert!(msg.contains("RESTACT_MCP_BEARER_ALPHA"), "{msg}");
+        assert!(msg.contains("RESTACT_MCP_BEARER_GAMMA"), "{msg}");
+        assert!(!msg.contains("RESTACT_MCP_BEARER_BETA"), "{msg}");
+    }
+
+    #[test]
+    fn shared_bearer_off_spellings_still_refuse() {
+        for off in ["0", "false", "off", "no"] {
+            let pairs = vec![
+                ("RESTACT_MCP_HOSTS".to_string(), TWO_HOSTS.to_string()),
+                ("RESTACT_MCP_BEARER".to_string(), "global-token".to_string()),
+                ("RESTACT_MCP_SHARED_BEARER".to_string(), off.to_string()),
+            ];
+            assert!(Config::from_vars(&vars_owned(pairs)).is_err(), "{off}");
+        }
+    }
+
+    #[test]
+    fn shared_bearer_on_spellings_are_accepted_and_give_the_global_token_to_every_host() {
+        for on in ["1", "true", "on", "yes", "TRUE"] {
+            let pairs = vec![
+                ("RESTACT_MCP_HOSTS".to_string(), TWO_HOSTS.to_string()),
+                ("RESTACT_MCP_BEARER".to_string(), "global-token".to_string()),
+                ("RESTACT_MCP_SHARED_BEARER".to_string(), on.to_string()),
+            ];
+            let config = Config::from_vars(&vars_owned(pairs)).unwrap_or_else(|e| panic!("{on}: {e}"));
+            assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"), "{on}");
+            assert_eq!(config.hosts[1].bearer.as_deref(), Some("global-token"), "{on}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_shared_bearer_value_is_an_error_naming_the_variable_and_not_the_value() {
+        // Every host has its own token, so the only possible refusal is the switch parser's.
+        let err = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER", "global-token"),
+            ("RESTACT_MCP_BEARER_ALPHA", "a-token"),
+            ("RESTACT_MCP_BEARER_BETA", "b-token"),
+            ("RESTACT_MCP_SHARED_BEARER", "maybe-sorta"),
+        ]))
+        .expect_err("a non-boolean switch is a startup error");
+        let msg = err.to_string();
+        assert!(msg.contains("RESTACT_MCP_SHARED_BEARER is not a boolean"), "{msg}");
+        assert!(!msg.contains("maybe-sorta"), "{msg}");
+    }
+
+    #[test]
+    fn a_listener_with_the_shared_listener_ack_still_refuses_a_global_token_for_a_tokenless_host() {
+        let base = vec![
+            ("RESTACT_MCP_LISTEN".to_string(), "127.0.0.1:9310".to_string()),
+            ("RESTACT_MCP_ALLOW_SHARED_LISTENER".to_string(), "1".to_string()),
+            ("RESTACT_MCP_HOSTS".to_string(), TWO_HOSTS.to_string()),
+            ("RESTACT_MCP_BEARER".to_string(), "global-token".to_string()),
+            ("RESTACT_MCP_BEARER_ALPHA".to_string(), "alpha-token".to_string()),
+        ];
+        let msg = Config::from_vars(&vars_owned(base.clone()))
+            .expect_err("the shared-listener ack does not share a token across hosts")
+            .to_string();
+        assert!(msg.contains("RESTACT_MCP_BEARER_BETA"), "{msg}");
+        assert!(msg.contains("RESTACT_MCP_SHARED_BEARER"), "{msg}");
+
+        let mut shared = base;
+        shared.push(("RESTACT_MCP_SHARED_BEARER".to_string(), "1".to_string()));
+        let cfg = Config::from_vars(&vars_owned(shared)).unwrap();
+        assert_eq!(cfg.hosts[1].token_source, TokenSource::Shared);
+    }
+
+    #[test]
+    fn a_listener_missing_both_switches_names_both_in_one_error() {
+        let msg = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_LISTEN", "127.0.0.1:9310"),
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER", "g"),
+            ("RESTACT_MCP_BEARER_ALPHA", "ta"),
+        ]))
+        .expect_err("refuses")
+        .to_string();
+        assert!(msg.contains("RESTACT_MCP_ALLOW_SHARED_LISTENER") && msg.contains("RESTACT_MCP_SHARED_BEARER"), "{msg}");
+    }
+
+    #[test]
+    fn one_host_labels_its_global_token_own_by_either_form() {
+        let a = Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", "a=http://a:1"), ("RESTACT_MCP_BEARER", "g")])).unwrap();
+        let b = Config::from_vars(&vars(&[("RESTACT_MCP_HOST_URL", "http://a:1"), ("RESTACT_MCP_BEARER", "g")])).unwrap();
+        assert_eq!(a.hosts[0].token_source, TokenSource::Own);
+        assert_eq!(b.hosts[0].token_source, TokenSource::Own);
+    }
+
+    #[test]
+    fn each_host_records_where_its_token_came_from() {
+        let cfg = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", "a=http://a:1,b=http://b:1,c=http://c:1"),
+            ("RESTACT_MCP_BEARER", "g"),
+            ("RESTACT_MCP_BEARER_A", "ta"),
+            ("RESTACT_MCP_SHARED_BEARER", "1"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.hosts[0].token_source, TokenSource::Own);
+        assert_eq!(cfg.hosts[1].token_source, TokenSource::Shared);
+        let cfg = Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", TWO_HOSTS)])).unwrap();
+        assert_eq!(cfg.hosts[0].token_source, TokenSource::None);
+        let cfg = Config::from_vars(&vars(&[("RESTACT_MCP_HOST_URL", "http://a:1"), ("RESTACT_MCP_BEARER", "g")])).unwrap();
+        assert_eq!(cfg.hosts[0].token_source, TokenSource::Own);
+    }
+
+    #[test]
+    fn host_names_that_make_a_tool_prefix_ambiguous_are_refused() {
+        for (hosts, named) in [
+            ("a=http://a:1,a--b=http://b:1", "a--b"),
+            ("a=http://a:1,a-=http://b:1", "a-"),
+        ] {
+            let msg = Config::from_vars(&vars_owned(vec![("RESTACT_MCP_HOSTS".to_string(), hosts.to_string())]))
+                .expect_err("ambiguous prefix")
+                .to_string();
+            assert!(msg.contains(named) && msg.contains("--"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn every_host_with_its_own_token_is_accepted_beside_a_global_token() {
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
+            ("RESTACT_MCP_BEARER_BETA", "beta-token"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[0].bearer.as_deref(), Some("alpha-token"));
+        assert_eq!(config.hosts[1].bearer.as_deref(), Some("beta-token"));
+    }
+
+    #[test]
+    fn two_hosts_without_any_global_token_are_accepted_and_a_tokenless_host_stays_anonymous() {
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[1].bearer, None);
+    }
+
+    #[test]
+    fn one_named_host_with_a_global_token_never_refuses() {
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"));
     }
 
     #[test]
@@ -1051,6 +1305,15 @@ mod tests {
         Config::from_vars_with_default(&vars_owned(pairs), default)
     }
 
+    fn shared_cfg_owned(extra: Vec<(String, String)>) -> anyhow::Result<Config> {
+        let mut pairs: Vec<(String, String)> = vec![(
+            LISTEN_LOOPBACK.0.to_string(),
+            LISTEN_LOOPBACK.1.to_string(),
+        )];
+        pairs.extend(extra);
+        Config::from_vars_with_default(&vars_owned(pairs), None)
+    }
+
     /// Each way a listener can share its authority: (name, env, context default).
     fn shared_parts() -> Vec<SharedCase> {
         vec![
@@ -1220,6 +1483,22 @@ mod tests {
         .expect_err("global bearer over HOSTS must refuse")
         .to_string();
         assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
+    }
+
+    #[test]
+    fn shared_bearer_does_not_lift_the_listen_refusal_of_a_global_bearer_over_hosts() {
+        for hosts in ["alpha=http://127.0.0.1:8080", "alpha=http://127.0.0.1:8080,beta=http://127.0.0.1:8081"] {
+            let pairs = vec![
+                ("RESTACT_MCP_HOSTS".to_string(), hosts.to_string()),
+                ("RESTACT_MCP_BEARER".to_string(), "tok".to_string()),
+                ("RESTACT_MCP_SHARED_BEARER".to_string(), "1".to_string()),
+            ];
+            let msg = shared_cfg_owned(pairs)
+                .expect_err("LISTEN + global bearer must still refuse")
+                .to_string();
+            assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
+            assert!(msg.contains(SHARED), "{msg}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "doc": "Verdicts on a top-level component import name. `runner` is what the wasm-runner's VALIDATE must answer: `accept` or `disallowed-import`. restactd's own functions are checked against the same entries; a `known_gap` is a reason restactd accepts a name the runner refuses, and is required for such an entry. A host interface added to restactd's HOST_INTERFACES needs an entry here. `refusal_text` is the message restactd gives a disallowed import, `{import}` standing for the offending name. `restactd_deploy: disallowed-import` marks a name restactd's static allowlist accepts but its deploy refuses with the same text (an HTTP-shaped verb's import while the host serves none). `restactd: invalid-component` marks a name that is not a valid component extern name: restactd refuses it while compiling, before its allowlist runs, and the runner's section walk must still answer disallowed-import.",
+  "doc": "Verdicts on a top-level component import name. `runner` is what the wasm-runner's VALIDATE must answer: `accept` or `disallowed-import`. restactd's own functions are checked against the same entries; a `known_gap` is a reason restactd accepts a name the runner refuses, and is required for such an entry. A host interface added to restactd's HOST_INTERFACES needs an entry here. `refusal_text` is the message restactd gives a disallowed import, `{import}` standing for the offending name. `host_rule: http` marks an import the runner accepts and a host refuses or grants by the `http` declaration rule (ADR-0162 H16). `restactd: invalid-component` marks a name that is not a valid component extern name: restactd refuses it while compiling, before its allowlist runs, and the runner's section walk must still answer disallowed-import.",
   "refusal_text": "module imports forbidden interface '{import}'",
   "entries": [
     {
@@ -31,16 +31,18 @@
       "runner": "accept"
     },
     {
+      "import": "restactd:wasm-runner/fuel@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
       "import": "rest-act:plugin/request@0.1.0",
-      "runner": "disallowed-import",
-      "restactd_deploy": "disallowed-import",
-      "known_gap": "restactd's static allowlist accepts it and its deploy refuses it (ADR-0161: the host grants no HTTP-shaped verb imports); the runner serves only the invoke verb worlds."
+      "runner": "accept",
+      "host_rule": "http"
     },
     {
       "import": "rest-act:plugin/response@0.1.0",
-      "runner": "disallowed-import",
-      "restactd_deploy": "disallowed-import",
-      "known_gap": "restactd's static allowlist accepts it and its deploy refuses it (ADR-0161: the host grants no HTTP-shaped verb imports); the runner serves only the invoke verb worlds."
+      "runner": "accept",
+      "host_rule": "http"
     },
     {
       "import": "rest-act:plugin/host",

@@ -782,10 +782,7 @@ fn object_binding_gate_decide(
             Ok(true) => GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
-                detail: format!(
-                    "'{}' may not define or modify a verb on object '{obj}'",
-                    principal.label()
-                ),
+                detail: format!("may not define or modify a verb on object '{obj}'"),
             },
         },
         None => absent_object_decision(binding, obj),
@@ -1526,10 +1523,7 @@ async fn upload_module_inner(
                         StatusCode::FORBIDDEN
                     },
                     code: if who.is_anonymous() { "unauthorized" } else { "forbidden" },
-                    detail: format!(
-                        "'{}' may not replace the verb registered at '{verb}'",
-                        who.label()
-                    ),
+                    detail: format!("may not replace the verb registered at '{verb}'"),
                 });
             }
             // D2: an authorized non-owner replacement is a CODE grant, never an
@@ -1743,9 +1737,15 @@ async fn upload_module_inner(
                         None => e.to_string(),
                     };
                     let e = crate::egress::escape_for_audit(&e).into_owned();
+                    // A governed-creation refusal names no principal, so the line does.
+                    let principal_field = if matches!(err, InvokeError::Forbidden(_)) {
+                        format!(" principal='{}'", crate::egress::escape_field(who.label()))
+                    } else {
+                        String::new()
+                    };
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_MGMT,
-                        "warning: auto-create object '{obj}' failed: {e}"
+                        "warning: auto-create object '{obj}' failed: {e}{principal_field}"
                     );
                     // The backing object could not be materialized: nothing is deployed.
                     return Err(GateOrDeploy::Invoke(err));
@@ -3115,7 +3115,7 @@ fn deny(
         problem(
             StatusCode::FORBIDDEN,
             "forbidden",
-            format!("'{}' may not access '{route}'", p.label()),
+            format!("may not access '{route}'"),
             route,
         )
     })

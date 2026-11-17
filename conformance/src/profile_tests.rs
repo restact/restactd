@@ -404,6 +404,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-MCP-RESPONSE",
     "OPT/HTTPV-REQUEST-ACCESS",
     "OPT/HTTPV-REQUEST-FRAMES",
+    "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS",
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
@@ -887,7 +888,7 @@ fn only_restactd_rows_are_exempt_from_the_heading_rule() {
 
 /// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00` that
 /// states the rule it asserts.
-const HTTP_VERB_ROWS: [(&str, &str); 21] = [
+const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
     ("OPT/HTTPV-CACHING", "Caching and validators"),
@@ -906,6 +907,7 @@ const HTTP_VERB_ROWS: [(&str, &str); 21] = [
     ("OPT/HTTPV-MCP-RESPONSE", "Other entries"),
     ("OPT/HTTPV-REQUEST-ACCESS", "Request access"),
     ("OPT/HTTPV-REQUEST-FRAMES", "Request access"),
+    ("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "The guest contract"),
     ("OPT/HTTPV-SETTER-STICKY", "The guest contract"),
     ("OPT/HTTPV-STATUS-BASELINE", "Status"),
     ("OPT/HTTPV-STATUS-REFUSED", "Status"),

@@ -79,12 +79,12 @@ exec {r} < "$d/in.$n"
 /// The worker executable: the real binary, started with a compile environment of its own. It is never told the
 /// stub: a worker spawns the binary the parent named in its hand-over, so every cell that counts a spawn also
 /// proves a worker does not compile through its own binary.
-fn wrapper_exe(dir: &Path, real: &Path) -> PathBuf {
+fn wrapper_exe(dir: &Path, real: &Path, extra_env: &str) -> PathBuf {
     let exe = dir.join("worker.sh");
     script(
         &exe,
         &format!(
-            "#!/bin/sh\nexport RESTACT_COMPILE_MAX_MEMORY_MB=256 RESTACT_COMPILE_CPU_SECONDS=7 RESTACT_COMPILE_CONCURRENCY=3 RESTACT_COMPILE_ALLOW_UNENFORCED=1\nexec {r} \"$@\"\n",
+            "#!/bin/sh\nexport RESTACT_COMPILE_MAX_MEMORY_MB=256 RESTACT_COMPILE_CPU_SECONDS=7 RESTACT_COMPILE_CONCURRENCY=3 RESTACT_COMPILE_ALLOW_UNENFORCED=1 {extra_env}\nexec {r} \"$@\"\n",
             r = real.display()
         ),
     );
@@ -157,6 +157,11 @@ struct Host {
 
 /// `pool` slots; `wrap` starts the workers through the wrapper script that sets their own compile environment.
 fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
+    boot_with_env(seed, pool, wrap, "")
+}
+
+/// `boot`, with `extra_env` (`NAME=value ...`) added to the wrapper's exports, so it reaches every worker.
+fn boot_with_env(seed: &Seed, pool: usize, wrap: bool, extra_env: &str) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let real = host_bin();
     let stub = stub_exe(dir.path(), &real);
@@ -167,7 +172,7 @@ fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     ));
     inner.set_compile_scheduler(Scheduler::new(pool, PARENT_CPU_SECONDS));
     let mut pe = ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
-    pe.set_exe(if wrap { wrapper_exe(dir.path(), &real) } else { real });
+    pe.set_exe(if wrap { wrapper_exe(dir.path(), &real, extra_env) } else { real });
     Host { pe: Arc::new(pe), dir, cache: seed.cache() }
 }
 
@@ -306,7 +311,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
         inner.set_compile_mode(CompileMode::Child(ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS)));
         inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
         let mut pe = ProcessExecutor::new(inner, Some(data.to_string_lossy().into_owned())).unwrap();
-        pe.set_exe(wrapper_exe(dir.path(), &real));
+        pe.set_exe(wrapper_exe(dir.path(), &real, ""));
         Host { pe: Arc::new(pe), dir, cache: cache.clone() }
     };
     let (a, b) = (mk(&data_a), mk(&data_b));
@@ -389,6 +394,26 @@ fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
         std::fs::read_dir(h.cache.join("v1")).unwrap().flatten().any(|d| d.path().join(format!("{}.cwasm", crate::store::sha256_hex(&b))).is_file()),
         "the child's entry is in the cache"
     );
+}
+
+#[test]
+fn a_slow_cache_write_by_the_leading_worker_still_leaves_one_compile_child() {
+    // The slot may free only once the entry is readable, or the second worker's re-check misses and it compiles again.
+    // The elapsed-time assertion proves the delay seam reached the leading worker.
+    let (r, b) = verb("a", 132);
+    let seed = Seed::new(&[(&r, b)]);
+    let h = boot_with_env(&seed, 1, true, "RESTACT_TEST_COMPILE_STORE_DELAY_MS=400");
+    h.flag("gate.1");
+    let first = h.start(&r);
+    h.child_spawned(1, "the first worker's compile");
+    let second = h.start(&r);
+    h.stays_at(1, 700, "the second worker waits for the slot instead of compiling beside the first");
+    let released = Instant::now();
+    h.flag("go.1");
+    assert!(first.join().unwrap().is_ok(), "the first worker's invocation succeeds");
+    assert!(second.join().unwrap().is_ok(), "the second worker's invocation succeeds");
+    assert!(released.elapsed() >= Duration::from_millis(400), "the delayed write ran: the store seam did not reach the worker");
+    assert_eq!(h.spawned(), 1, "a second child compiled the sha while the first worker's entry was not yet written");
 }
 
 #[test]
