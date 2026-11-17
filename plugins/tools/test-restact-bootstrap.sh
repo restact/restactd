@@ -1042,6 +1042,37 @@ cargo  install --locked --git $U restact
 cargo install restact --locked --git $U
 cargo binstall --git $U restact
 EOF2
+# After the URL only --root <path>, --force and the crate name may follow: cargo lets a
+# trailing --branch/--tag override --rev, so any other flag there installs a moving ref.
+RC="cccccccccccccccccccccccccccccccccccccccc"
+for pr in "" "$RA"; do
+  lab="${pr:+pinned}${pr:-unpinned}"; head_="cargo install --locked${pr:+ --rev $pr} --git $U"
+  line_case "post-branch-$lab" "$pr" fail "$head_ --branch main restact"
+  line_case "post-tag-$lab" "$pr" fail "$head_ --tag v1 restact"
+  line_case "post-rev-$lab" "$pr" fail "$head_ --rev $RC restact"
+  line_case "post-features-$lab" "$pr" fail "$head_ --features x restact"
+  line_case "post-branch-eq-$lab" "$pr" fail "$head_ --branch=main restact"
+  line_case "post-control-$lab" "$pr" pass "$head_ --force --root /c/cargo-install/${pr:-head} restact"
+  # Other spellings of the program word are refused too, never skipped.
+  line_case "exe-$lab" "$pr" fail "cargo.exe install --locked${pr:+ --rev $pr} --git $U restact"
+  # shellcheck disable=SC2016 # the literal text of a shell variable in a doc
+  line_case "var-$lab" "$pr" fail '$CARGO'" install --locked${pr:+ --rev $pr} --git $U restact"
+  # A command ends at the next `cargo`: the other repository's command before it is not ours.
+  line_case "break-$lab" "$pr" pass "cargo install --git https://github.com/other/x thing && $head_ restact"
+  # A span with no `install` word is not an install command.
+  line_case "noinstall-$lab" "$pr" pass "cargo doc --git $U"
+done
+# No install commands at all is a failure of its own, not a pass.
+mkdir -p "$CONS/zero/plugins"
+printf 'Nothing to install here.\n' >"$CONS/zero/plugins/README.md"
+if "$UPDATER" v9.9.9-fixture --check --rev "$RA" --checksums-file "$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt" \
+  --pins-file "$PINS_RA" --docs-dir "$CONS/zero/plugins" >/dev/null 2>"$CONS/zero.err"; then
+  fail "a docs dir with no install commands passed --check"
+elif grep -q 'no cargo install' "$CONS/zero.err"; then
+  pass "a docs dir with no install commands fails --check, saying so"
+else
+  fail "a docs dir with no install commands failed --check for another reason: $(cat "$CONS/zero.err")"
+fi
 # A wrap right after `cargo install`, inline or `>`-quoted, is a command like any other.
 mkdir -p "$CONS/wrap/plugins"
 printf '%s\n' 'Inline: `cargo install' "--locked --rev $RA --git $U restact\`." '' '> Quoted: `cargo install' "> --locked --rev $RA --git $U restactd\`." >"$CONS/wrap/plugins/README.md"

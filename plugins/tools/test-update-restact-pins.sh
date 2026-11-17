@@ -328,6 +328,24 @@ if [ -z "$(tree_problems up4)" ] && [ "$(rev_count up4 "$REV_B")" -ge 5 ] && [ "
 else
   fail "second release: not moved cleanly from $REV to $REV_B: $(tree_problems up4 | head -3) (stderr: $(cat "$TMP/up4.err"))"
 fi
+# A command that carries a flag after the URL (cargo lets --branch override --rev) is not
+# pinned by inserting a --rev: the writer leaves it alone and --check refuses it.
+mk_tree up5
+BR="$TMP/up5/plugins/zz-fixture/BRANCH.md"
+# shellcheck disable=SC2016 # literal backticks in the fixture
+printf '%s\n' 'Moving: `cargo install --locked --git https://github.com/stackumi/restactd --branch main restact`.' >"$BR"
+cp "$BR" "$TMP/up5-branch.orig"
+run_up up5 "$REV" >/dev/null 2>&1 || true
+if cmp -s "$BR" "$TMP/up5-branch.orig" && ! run_up up5 "$REV" --check >/dev/null 2>&1; then
+  rm -f "$BR"
+  if run_up up5 "$REV" --check >/dev/null 2>"$TMP/up5.err"; then
+    pass "a command with --branch after the URL is left unpinned by the writer and refused by --check"
+  else
+    fail "--check refused the tree for more than the --branch line: $(cat "$TMP/up5.err")"
+  fi
+else
+  fail "a command with --branch after the URL was rewritten (now: $(cat "$BR")), or --check accepted it"
+fi
 # An already-pinned line (a rev or an old tag) is repinned, never given a second pin.
 mk_tree up2
 find "$TMP/up2/plugins/restact-client" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +

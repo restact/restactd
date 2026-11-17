@@ -33,7 +33,7 @@ def groups(text):
 
 
 def spans(group):
-    starts = [m.start() for m in re.finditer(r"\bcargo(?=\s)", group)]
+    starts = [m.start() for m in re.finditer(r"(?<![\w-])\$?\{?cargo[\w.]*\}?(?=\s)", group, re.I)]
     for i, s in enumerate(starts):
         end = len(group)
         tick = group.find("`", s)
@@ -67,6 +67,15 @@ def main():
                 bad.append(f"{p}: non-canonical install command: {sp[:140]}")
                 continue
             ext = sp[c.start():]
+            after = sp[c.end():].split()
+            i = 0
+            while i < len(after):
+                t = after[i].rstrip(".,;)")
+                if t == "--root" and i + 1 < len(after):
+                    i += 1
+                elif t not in ("--force", "restact", "restactd") and t.startswith("-"):
+                    bad.append(f"{p}: flag after the URL not allowed ({t}): {sp[:140]}")
+                i += 1
             if "--tag" in ext:
                 bad.append(f"{p}: carries --tag: {sp[:140]}")
             if ext.count("--rev") > 1:
