@@ -5498,4 +5498,133 @@ mod tests {
             }
         }
     }
+
+    // ---- restact#1512 B1: the worker's environment is an allowlist --------------------
+    //
+    // Observed by running the real `worker_command` against `/usr/bin/env`, which prints the
+    // environment the child actually received (`Command::get_envs` cannot show inheritance).
+
+    /// Sets variables on the test process for one test and restores them, serialised so two
+    /// tests never see each other's values.
+    struct ParentEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ParentEnv {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+            Self { saved, _lock }
+        }
+    }
+
+    impl Drop for ParentEnv {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    /// The environment `worker_command` hands a child, as `NAME -> value`.
+    fn env_seen_by_worker(postgres_parent: bool) -> Option<(std::collections::BTreeMap<String, String>, String)> {
+        let env_bin = std::path::PathBuf::from("/usr/bin/env");
+        if !env_bin.exists() {
+            eprintln!("skipped: /usr/bin/env is absent");
+            return None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let data_dir = tmp.path().to_string_lossy().into_owned();
+        // `data_dir: None` is how the parent says "I run the PostgreSQL backend".
+        let mut pe = ProcessExecutor::new(inner, (!postgres_parent).then(|| data_dir.clone())).unwrap();
+        pe.set_exe(env_bin);
+        let out = pe.worker_command().stdin(Stdio::null()).output().expect("run env as the worker");
+        assert!(out.status.success(), "env ran");
+        let seen = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect();
+        Some((seen, data_dir))
+    }
+
+    const SECRET_CANARIES: &[(&str, &str)] = &[
+        ("AWS_SECRET_ACCESS_KEY", "canary-aws"),
+        ("AWS_SESSION_TOKEN", "canary-aws-session"),
+        ("FOO_TOKEN", "canary-foo"),
+        ("OIDC_CLIENT_SECRET", "canary-oidc"),
+        ("GITHUB_TOKEN", "canary-gh"),
+        ("KUBECONFIG", "/canary/kubeconfig"),
+        ("SSH_AUTH_SOCK", "/canary/agent.sock"),
+    ];
+
+    #[test]
+    fn the_worker_environment_is_cleared_of_every_unlisted_variable() {
+        let _env = ParentEnv::set(SECRET_CANARIES);
+        let Some((seen, _)) = env_seen_by_worker(false) else { return };
+        assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: this is the worker command: {:?}", seen.keys().collect::<Vec<_>>());
+        for (k, v) in SECRET_CANARIES {
+            assert!(!seen.contains_key(*k), "{k}={v} reached the worker: the environment must be rebuilt from an allowlist: {:?}", seen.keys().collect::<Vec<_>>());
+        }
+        // A filesystem parent's worker has no business with PostgreSQL settings (restact#255 and #1512).
+        assert!(!seen.keys().any(|k| k.starts_with("PG")), "a filesystem parent's worker carries a PG* variable: {:?}", seen.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings() {
+        let mut vars: Vec<(&'static str, &str)> = SECRET_CANARIES.to_vec();
+        vars.push(("PGSSLROOTCERT", "/canary/root.crt"));
+        vars.push(("PGPASSWORD", "canary-pg"));
+        let _env = ParentEnv::set(&vars);
+        let Some((seen, _)) = env_seen_by_worker(true) else { return };
+        for (k, _) in SECRET_CANARIES {
+            assert!(!seen.contains_key(*k), "{k} reached a PostgreSQL parent's worker: {:?}", seen.keys().collect::<Vec<_>>());
+        }
+        // The worker opens its own connection and the URL may leave these out.
+        assert_eq!(seen.get("PGSSLROOTCERT").map(String::as_str), Some("/canary/root.crt"), "{:?}", seen.keys().collect::<Vec<_>>());
+        assert_eq!(seen.get("PGPASSWORD").map(String::as_str), Some("canary-pg"), "{:?}", seen.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_worker_keeps_what_it_needs_and_nothing_else_is_added() {
+        let _env = ParentEnv::set(&[
+            ("RUST_LOG", "warn"),
+            ("RUST_BACKTRACE", "0"),
+            ("TZ", "UTC"),
+            ("SSL_CERT_FILE", "/canary/ca.pem"),
+            ("SSL_CERT_DIR", "/canary/certs"),
+        ]);
+        let Some((seen, data_dir)) = env_seen_by_worker(false) else { return };
+        for (k, v) in [
+            ("RUST_LOG", "warn"),
+            ("RUST_BACKTRACE", "0"),
+            ("TZ", "UTC"),
+            ("SSL_CERT_FILE", "/canary/ca.pem"),
+            ("SSL_CERT_DIR", "/canary/certs"),
+            ("RESTACT_WORKER", "1"),
+            ("RESTACT_DATA_DIR", data_dir.as_str()),
+        ] {
+            assert_eq!(seen.get(k).map(String::as_str), Some(v), "{k} must reach the worker: {:?}", seen.keys().collect::<Vec<_>>());
+        }
+        // Every hand-over `worker_command` makes explicitly.
+        for k in ["RESTACT_DELEGATION", "RESTACT_ANCESTRY_GUARD", "RESTACT_QUOTA_OBJECTS", "RESTACT_QUOTA_STORAGE_BYTES"] {
+            assert!(seen.contains_key(k), "{k} is handed to the worker explicitly: {:?}", seen.keys().collect::<Vec<_>>());
+        }
+        // The whole environment is the allowlist: nothing else, whatever the host happens to hold.
+        let allowed = |k: &str| {
+            k.starts_with("RESTACT_")
+                || ["RUST_LOG", "RUST_BACKTRACE", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "TRACEPARENT"].contains(&k)
+        };
+        let stray: Vec<_> = seen.keys().filter(|k| !allowed(k)).collect();
+        assert!(stray.is_empty(), "variables outside the allowlist reached the worker: {stray:?}");
+    }
 }

@@ -50,6 +50,7 @@ B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMAN
 B|object-binding|./scripts/object-binding-test.sh
 B|quota|./scripts/quota-test.sh
 B|isolation|./scripts/isolation-test.sh
+B|worker-env|./scripts/worker-env-test.sh
 B|cas|./scripts/cas-test.sh
 B|quota-deploy|./scripts/quota-deploy-test.sh
 B|component-limits|./scripts/component-limits-test.sh
