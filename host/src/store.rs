@@ -8026,13 +8026,17 @@ mod tests {
         let dest_root = tempfile::tempdir().unwrap();
         let dest = dest_root.path().join("snap");
         store.checkpoint(&dest).unwrap();
-        assert!(dest.join("objects.json").exists(), "precondition: the checkpoint was written");
+        let snap = dest.join(STORE_SUBDIR);
+        assert!(snap.join("objects.json").exists(), "precondition: the checkpoint was written");
         assert_eq!(
-            std::fs::read(dest.join(IDENTITY_KEY_ID_FILE)).unwrap(),
+            std::fs::read(snap.join(IDENTITY_KEY_ID_FILE)).unwrap(),
             std::fs::read(dir.path().join(IDENTITY_KEY_ID_FILE)).unwrap(),
             "the checkpoint carries the key id"
         );
-        assert!(!dest.join(IDENTITY_KEY_FILE).exists(), "a checkpoint must not carry the identity key");
+        assert!(
+            !snap.join(IDENTITY_KEY_FILE).exists() && !dest.join(IDENTITY_KEY_FILE).exists(),
+            "a checkpoint must not carry the identity key"
+        );
     }
 
     #[test]
