@@ -164,7 +164,7 @@ const TOUCH_JS: &str = r#"function invoke(i){ obj.set("x","y"); return "ok"; }"#
 /// real binary, `RESTACT_WORKER=1`, a real `WireRequest` on stdin, the stub
 /// endpoint in its OWN environment — rather than through a
 /// `RESTACT_ISOLATION=process` parent, because the parent's spawn
-/// `env_remove`s every OTEL_* variable (defence in depth, D9), which would
+/// starts from an empty environment and an allowlist (defence in depth, D9), which would
 /// make "the worker exported nothing" true for a reason other than the
 /// worker's own D2 check.
 ///

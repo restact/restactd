@@ -521,7 +521,7 @@ The worker's environment is an allowlist (`env_clear`, then the names it reads),
 names reaches it: `OTEL_EXPORTER_OTLP_ENDPOINT`, the three per-signal endpoint spellings,
 `OTEL_EXPORTER_OTLP_HEADERS` and its three per-signal spellings, and `OTEL_SDK_DISABLED`. That is **defence
 in depth**, not the mechanism: the mechanism is D2's `RESTACT_WORKER` gate. The names appear in the code
-only in test-only lists. An inherited `TRACEPARENT` is removed and then re-set (D7, D8).
+only in test-only lists. An inherited `TRACEPARENT` is never passed on; the parent sets its own (D7, D8).
 
 **Honest cost.** On the hardened posture the invocation tree is **one span**: no sub-invocation spans,
 store timings or per-call egress span from inside the child. The child's stderr carries a trace id only

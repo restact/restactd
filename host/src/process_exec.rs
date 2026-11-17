@@ -5692,9 +5692,25 @@ mod tests {
 
     #[test]
     fn no_otel_spelling_the_parent_holds_reaches_a_worker() {
-        // The nine spellings are the OTEL names in WORKER_NEVER; counted so one cannot be dropped from it.
-        let spellings: Vec<(&str, &str)> = WORKER_NEVER.iter().copied().filter(|n| n.starts_with("OTEL")).map(|n| (n, "canary-otel")).collect();
-        assert_eq!(spellings.len(), 9, "ADR-0100 D9 names nine OTEL spellings: {spellings:?}");
+        // Spelled out here, apart from WORKER_NEVER, so a misspelt or dropped entry there fails the test.
+        const NINE: [&str; 9] = [
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+            "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+            "OTEL_SDK_DISABLED",
+        ];
+        for name in NINE {
+            assert!(WORKER_NEVER.contains(&name), "{name} is missing from WORKER_NEVER");
+        }
+        for name in WORKER_INHERITED.iter().chain(WORKER_INHERITED_PG) {
+            assert!(!name.starts_with("OTEL"), "{name} is on an allowlist: a worker must hold no OTEL name");
+        }
+        let spellings: Vec<(&str, &str)> = NINE.iter().map(|n| (*n, "canary-otel")).collect();
         let Some((seen, _)) = env_seen_by_worker(false, &spellings) else { return };
         assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: this is the worker command");
         for (k, _) in &spellings {
@@ -5788,7 +5804,7 @@ mod tests {
             ("RESTACT_DEMO_NATIVE", "1"),
             ("RESTACT_FUTURE_SECRET_TOKEN", "x"),
             ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
-            ("OTEL_SDK_DISABLED", "true"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=x"),
             ("HOME", "/home/x"),
             ("PATH", "/usr/bin"),
             ("USER", "x"),

@@ -871,7 +871,8 @@ fn process_exec_test_only_windows(text: &str) -> Vec<(usize, usize)> {
     let tests = text
         .find("#[cfg(test)]\nmod tests {")
         .expect("process_exec.rs must keep its #[cfg(test)] mod tests");
-    windows.push((tests, text.len()));
+    let tests_end = tests + text[tests..].find("\n}\n").expect("mod tests has no closing brace") + 3;
+    windows.push((tests, tests_end));
     windows
 }
 
@@ -921,13 +922,17 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
 fn adr0100_t6iii_worker_spawn_allowlist_keeps_otel_out() {
     let text = read_src("src/process_exec.rs");
     assert!(
-        text.contains("fn no_otel_spelling_the_parent_holds_reaches_a_worker()"),
+        text.contains("#[test]\n    fn no_otel_spelling_the_parent_holds_reaches_a_worker()"),
         "the process_exec.rs unit test that proves no OTEL spelling reaches a worker is gone"
     );
     let start = text
         .find("fn worker_command_from(")
         .expect("process_exec.rs must keep `worker_command_from`");
-    let body = &text[start..(start + 3000).min(text.len())];
+    let body: String = text[start..(start + 3000).min(text.len())]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         body.contains("env_clear()"),
         "the worker command must start from `env_clear()`; an inherited environment would carry OTEL \
