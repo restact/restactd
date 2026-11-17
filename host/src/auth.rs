@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn token_without_secret_is_rejected() {
-        let t = hs256(r#"{"sub":"alice"}"#);
+        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
         assert!(authenticate(Some(&t), None, 1000).is_err());
     }
 
@@ -796,6 +796,131 @@ mod tests {
         // expired token must NOT validate.
         let t = hs256(r#"{"sub":"alice","exp":100}"#);
         assert!(verify_hs256(&t, SECRET, 0).is_err());
+    }
+
+    // ---- exp is mandatory and the lifetime is capped (restact#1513) ----------------------------
+
+    fn refusal(r: Result<Principal, AuthError>) -> String {
+        format!("{:?}", r.expect_err("token must be refused"))
+    }
+
+    /// A token with no `exp` never expires, so a leaked one is a permanent credential: it is
+    /// refused on every entry point that verifies an HS256 token.
+    #[test]
+    fn a_token_with_no_exp_is_refused_on_every_entry_point() {
+        let msg = refusal(authenticate(Some(&hs256(r#"{"sub":"alice"}"#)), Some(SECRET), 1000));
+        assert!(msg.contains("missing exp"), "{msg}");
+        // Positive control: the same claims with an exp verify, so the refusal above is the exp.
+        assert!(authenticate(Some(&hs256(r#"{"sub":"alice","exp":9999999999}"#)), Some(SECRET), 1000).is_ok());
+
+        let sub = hs256(&format!(r#"{{"sub":"alice","aud":"{SUBTOKEN_AUD}","prefix":"ws/1"}}"#));
+        let msg = refusal(authenticate(Some(&sub), Some(SECRET), 1000));
+        assert!(msg.contains("missing exp"), "an exp-less sub-token: {msg}");
+        let sub_ok = hs256(&format!(r#"{{"sub":"alice","aud":"{SUBTOKEN_AUD}","prefix":"ws/1","exp":9999999999}}"#));
+        assert!(authenticate(Some(&sub_ok), Some(SECRET), 1000).is_ok(), "control: a sub-token with exp");
+
+        let deleg = |exp: &str| {
+            hs256(&format!(
+                r#"{{"sub":"alice","aud":"{DELEGATED_AUD}","act":{{"sub":"bob"}},"grant":"g1"{exp}}}"#
+            ))
+        };
+        let no_exp = deleg("");
+        assert!(verified_delegated_claims(&no_exp, SECRET, 1000).is_none(), "claims of an exp-less delegated token");
+        assert!(!is_verified_delegated(&no_exp, SECRET, 1000), "an exp-less delegated token is not verified");
+        let with_exp = deleg(r#","exp":9999999999"#);
+        assert!(verified_delegated_claims(&with_exp, SECRET, 1000).is_some(), "control: delegated token with exp");
+        assert!(is_verified_delegated(&with_exp, SECRET, 1000), "control: delegated token with exp");
+    }
+
+    /// A null `exp` is the same as an absent one: it must not parse into a token that never expires.
+    #[test]
+    fn a_null_exp_is_refused_like_a_missing_one() {
+        let msg = refusal(authenticate(Some(&hs256(r#"{"sub":"alice","exp":null}"#)), Some(SECRET), 1000));
+        assert!(msg.contains("missing exp"), "{msg}");
+    }
+
+    /// The clock guard now covers every token, since every token has an `exp`.
+    #[test]
+    fn clock_zero_refuses_a_token_with_a_valid_exp() {
+        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
+        let msg = refusal(authenticate(Some(&t), Some(SECRET), 0));
+        assert!(msg.contains("clock unavailable"), "{msg}");
+    }
+
+    #[test]
+    fn nbf_is_honoured_with_one_minute_of_leeway() {
+        let at = |nbf: &str| hs256(&format!(r#"{{"sub":"alice","exp":9999999999,"nbf":{nbf}}}"#));
+        assert!(authenticate(Some(&at("1060")), Some(SECRET), 1000).is_ok(), "nbf = now + 60");
+        let msg = refusal(authenticate(Some(&at("1061")), Some(SECRET), 1000));
+        assert!(msg.contains("nbf"), "nbf = now + 61: {msg}");
+        let msg = refusal(authenticate(Some(&at(r#""soon""#)), Some(SECRET), 1000));
+        assert!(msg.contains("bad claims"), "a non-integer nbf: {msg}");
+    }
+
+    const WEEK: u64 = 604_800;
+
+    #[test]
+    fn the_lifetime_cap_is_inclusive_with_sixty_seconds_of_leeway() {
+        let now = 1000;
+        let at = |life: u64| hs256(&format!(r#"{{"sub":"alice","exp":{}}}"#, now + life));
+        for life in [3600, WEEK, WEEK + 60] {
+            assert!(verify_hs256(&at(life), SECRET, now, Some(WEEK)).is_ok(), "life {life}");
+        }
+        let msg = format!("{:?}", verify_hs256(&at(WEEK + 61), SECRET, now, Some(WEEK)).err().expect("over cap"));
+        assert!(msg.contains("lifetime"), "{msg}");
+        // The cap is a ceiling on the remaining lifetime, so nothing is refused for being short.
+        assert!(verify_hs256(&at(1), SECRET, now, Some(WEEK)).is_ok());
+        // No cap: the same over-cap token is accepted, as is a far-future one.
+        assert!(verify_hs256(&at(WEEK + 61), SECRET, now, None).is_ok());
+        let far = hs256(r#"{"sub":"alice","exp":9999999999}"#);
+        assert!(verify_hs256(&far, SECRET, now, None).is_ok(), "no cap");
+        let msg = format!("{:?}", verify_hs256(&far, SECRET, now, Some(WEEK)).err().expect("far exp"));
+        assert!(msg.contains("lifetime"), "{msg}");
+    }
+
+    /// `exp` near `u64::MAX` must be refused by the cap, not wrap past it.
+    #[test]
+    fn the_lifetime_cap_does_not_overflow() {
+        let t = hs256(&format!(r#"{{"sub":"alice","exp":{}}}"#, u64::MAX));
+        assert!(verify_hs256(&t, SECRET, 1000, Some(WEEK)).is_err());
+        assert!(verify_hs256(&t, SECRET, 1000, Some(u64::MAX)).is_ok(), "a cap that large saturates");
+    }
+
+    /// The cap applies to every token class: a sub-token and a delegated token
+    /// over it are refused with the same rule.
+    #[test]
+    fn the_lifetime_cap_reaches_authenticate_and_the_delegated_entry_points() {
+        let over = |extra: &str| {
+            hs256(&format!(r#"{{"sub":"alice","exp":{}{extra}}}"#, 1000 + WEEK + 61))
+        };
+        assert!(authenticate(Some(&over("")), Some(SECRET), 1000, Some(WEEK)).is_err());
+        assert!(authenticate(Some(&over("")), Some(SECRET), 1000, None).is_ok());
+        let sub = over(&format!(r#","aud":"{SUBTOKEN_AUD}","prefix":"ws/1""#));
+        assert!(authenticate(Some(&sub), Some(SECRET), 1000, Some(WEEK)).is_err(), "an over-cap sub-token");
+        let deleg = over(&format!(r#","aud":"{DELEGATED_AUD}","act":{{"sub":"bob"}},"grant":"g1""#));
+        assert!(verified_delegated_claims(&deleg, SECRET, 1000, Some(WEEK)).is_none());
+        assert!(!is_verified_delegated(&deleg, SECRET, 1000, Some(WEEK)));
+        assert!(verified_delegated_claims(&deleg, SECRET, 1000, None).is_some(), "control: no cap");
+        assert!(is_verified_delegated(&deleg, SECRET, 1000, None), "control: no cap");
+    }
+
+    #[test]
+    fn parse_max_ttl_grammar() {
+        assert_eq!(parse_max_ttl(None), Ok(Some(WEEK)), "unset is the 7-day default");
+        assert_eq!(parse_max_ttl(Some("off")), Ok(None));
+        assert_eq!(parse_max_ttl(Some("0")), Ok(None));
+        assert_eq!(parse_max_ttl(Some(" 3600 ")), Ok(Some(3600)));
+        assert_eq!(parse_max_ttl(Some("86400")), Ok(Some(86_400)));
+        let e = parse_max_ttl(Some("3599")).expect_err("below the floor");
+        assert!(e.contains("3600"), "the floor is named: {e}");
+        assert!(parse_max_ttl(Some("1")).expect_err("below the floor").contains("3600"));
+        for bad in ["", "7d", "-1", "1e6", "3600s", "1 000"] {
+            let e = parse_max_ttl(Some(bad)).expect_err(bad);
+            assert!(e.contains("RESTACT_JWT_MAX_TTL_SECS"), "{bad:?}: {e}");
+        }
+        let huge = "9".repeat(400);
+        let e = parse_max_ttl(Some(&huge)).expect_err("an overflowing digit string");
+        assert!(e.contains("RESTACT_JWT_MAX_TTL_SECS"), "{e}");
     }
 
     #[test]

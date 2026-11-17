@@ -21,7 +21,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SECRET: &str = "cli-mint-test-secret-0123456789abcdef-xyz";
 const OTHER_SECRET: &str = "a-different-secret-0123456789abcdef-qrs";
 
+const CAP: &str = "RESTACT_JWT_MAX_TTL_SECS";
+
 fn mint_env(args: &[&str], secret: Option<&str>) -> Output {
+    mint_env_cap(args, secret, None)
+}
+
+/// As `mint_env`, with `RESTACT_JWT_MAX_TTL_SECS` set to `cap` (unset when `None`).
+fn mint_env_cap(args: &[&str], secret: Option<&str>, cap: Option<&str>) -> Output {
     let d = private_tempdir::private_tempdir();
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.args(["token", "mint"])
@@ -30,6 +37,7 @@ fn mint_env(args: &[&str], secret: Option<&str>) -> Output {
         .env("RESTACT_BIND", "not-an-address")
         .env("RESTACT_DATA_DIR", d.path().join("must-not-exist"))
         .env_remove("RESTACT_JWT_SECRET")
+        .env_remove(CAP)
         .env_remove("RESTACT_TRUSTED_IDENTITY_HEADER")
         .env_remove("RESTACT_TRUSTED_ROLES_HEADER")
         .env_remove("RESTACT_TRUSTED_SCOPES_HEADER")
@@ -37,6 +45,9 @@ fn mint_env(args: &[&str], secret: Option<&str>) -> Output {
         .stdin(Stdio::null());
     if let Some(s) = secret {
         c.env("RESTACT_JWT_SECRET", s);
+    }
+    if let Some(v) = cap {
+        c.env(CAP, v);
     }
     let o = c.output().expect("spawn restactd");
     assert!(
@@ -48,6 +59,32 @@ fn mint_env(args: &[&str], secret: Option<&str>) -> Output {
 
 fn mint(args: &[&str]) -> Output {
     mint_env(args, Some(SECRET))
+}
+
+/// Mint under `RESTACT_JWT_MAX_TTL_SECS=cap`.
+fn mint_cap(args: &[&str], cap: &str) -> Output {
+    mint_env_cap(args, Some(SECRET), Some(cap))
+}
+
+/// A refused mint under `cap` (`None` = the default environment): exit 2, no token on stdout, the
+/// secret absent, and one stderr line, which is returned.
+fn refused_cap(args: &[&str], cap: Option<&str>, what: &str) -> String {
+    let o = mint_env_cap(args, Some(SECRET), cap);
+    assert_eq!(o.status.code(), Some(2), "{what}: exit 2; stdout {:?} stderr {:?}", out(&o), err(&o));
+    assert_eq!(out(&o), "", "{what}: nothing on stdout, so no token to misuse");
+    let e = err(&o);
+    assert_eq!(e.lines().count(), 1, "{what}: one stderr line: {e:?}");
+    assert!(!e.contains(SECRET), "{what}: the secret never appears in output");
+    e
+}
+
+/// A mint that succeeds under `cap`, returning its `exp`, checked against `secs` from now.
+fn minted_exp(args: &[&str], cap: Option<&str>, secs: u64) -> u64 {
+    let b = now();
+    let o = mint_env_cap(args, Some(SECRET), cap);
+    let exp = payload(&token_of(&o))["exp"].as_u64().expect("exp");
+    assert!(exp >= b + secs && exp <= now() + secs, "exp {exp} is {secs} s from now");
+    exp
 }
 
 fn out(o: &Output) -> String {
@@ -138,7 +175,7 @@ fn prints_only_the_token_and_it_is_a_valid_hs256_jwt_for_the_subject() {
 }
 
 #[test]
-fn default_ttl_is_one_hour_and_the_cap_is_thirty_days() {
+fn default_ttl_is_one_hour() {
     let before = now();
     let t = token_of(&mint(&["--sub", "alice"]));
     let after = now();
@@ -149,21 +186,57 @@ fn default_ttl_is_one_hour_and_the_cap_is_thirty_days() {
         before + 3600,
         after + 3600
     );
+    minted_exp(&["--sub", "alice", "--ttl", "90s"], None, 90);
+}
 
-    for ok in ["90s", "5m", "1h", "720h", "2592000s"] {
-        let b = now();
-        let t = token_of(&mint(&["--sub", "alice", "--ttl", ok]));
-        let exp = payload(&t)["exp"].as_u64().unwrap();
-        assert!(exp > b, "--ttl {ok}: exp in the future");
-        assert!(exp <= now() + 2_592_000, "--ttl {ok}: within 30 days");
+/// The server's default lifetime cap is 7 days, so `token mint` refuses what the server would
+/// refuse: a longer token would verify nowhere. The refusal names the variable that raises it.
+#[test]
+fn the_default_environment_caps_the_ttl_at_seven_days() {
+    control_mint_works();
+    for ok in ["7d", "168h", "604800s", "10080m"] {
+        minted_exp(&["--sub", "alice", "--ttl", ok], None, 604_800);
     }
-    let b = now();
-    let t = token_of(&mint(&["--sub", "alice", "--ttl", "90s"]));
-    let exp = payload(&t)["exp"].as_u64().unwrap();
-    assert!(
-        exp >= b + 90 && exp <= now() + 90,
-        "--ttl 90s is honoured: {exp}"
-    );
+    let e = refused_cap(&["--sub", "alice", "--ttl", "604801s"], None, "one second over 7 days");
+    assert!(e.contains(CAP), "the refusal names the variable: {e}");
+    let e = refused_cap(&["--sub", "alice", "--ttl", "8d"], None, "8d");
+    assert!(e.contains(CAP), "{e}");
+}
+
+/// `off` removes the server's cap, leaving the command's own 30-day ceiling.
+#[test]
+fn with_the_cap_off_the_ceiling_is_thirty_days() {
+    for cap in ["off", "0"] {
+        for ok in ["720h", "2592000s", "30d"] {
+            minted_exp(&["--sub", "alice", "--ttl", ok], Some(cap), 2_592_000);
+        }
+        let e = refused_cap(&["--sub", "alice", "--ttl", "2592001s"], Some(cap), "over 30 days with the cap off");
+        assert!(e.contains("30d"), "the refusal names the 30-day ceiling: {e}");
+    }
+}
+
+/// A configured cap below the 30-day ceiling is the ceiling: the default 1h token passes at the
+/// floor, one second more does not. A token is refused rather than clamped, so the caller never
+/// gets a shorter token than the one they asked for.
+#[test]
+fn a_configured_cap_is_the_ceiling() {
+    minted_exp(&["--sub", "alice"], Some("3600"), 3600);
+    let e = refused_cap(&["--sub", "alice", "--ttl", "3601s"], Some("3600"), "one second over a 3600 cap");
+    assert!(e.contains(CAP), "{e}");
+    minted_exp(&["--sub", "alice", "--ttl", "2h"], Some("86400"), 7200);
+    refused_cap(&["--sub", "alice", "--ttl", "25h"], Some("86400"), "over a one-day cap");
+    // A cap above 30 days does not raise the command's own ceiling.
+    refused_cap(&["--sub", "alice", "--ttl", "31d"], Some("99999999"), "over 30 days under a huge cap");
+}
+
+/// The command parses the variable the way the server does: a malformed value refuses, and no
+/// token is printed.
+#[test]
+fn a_malformed_cap_refuses_without_minting() {
+    for bad in ["7d", "", "-1", "1e6", "600", "3599"] {
+        let e = refused_cap(&["--sub", "alice"], Some(bad), &format!("{CAP}={bad:?}"));
+        assert!(e.contains(CAP), "{bad:?}: the refusal names the variable: {e}");
+    }
 }
 
 #[test]
@@ -620,12 +693,36 @@ fn the_host_refuses_the_reserved_subject_the_command_refuses_to_mint() {
 
 #[test]
 fn ttl_accepts_a_day_unit_up_to_thirty_days() {
-    let b = now();
-    let t = token_of(&mint(&["--sub", "alice", "--ttl", "30d"]));
-    let exp = payload(&t)["exp"].as_u64().unwrap();
-    assert!(
-        exp >= b + 2_592_000 && exp <= now() + 2_592_000,
-        "--ttl 30d is 2592000 s: {exp}"
-    );
-    assert_refused(&["--sub", "alice", "--ttl", "31d"], "ttl 31d");
+    // Under `off`, so the server's own 7-day default cap is not the ceiling.
+    minted_exp(&["--sub", "alice", "--ttl", "30d"], Some("off"), 2_592_000);
+    let e = refused_cap(&["--sub", "alice", "--ttl", "31d"], Some("off"), "ttl 31d");
+    assert!(e.contains("30d"), "{e}");
+}
+
+/// A token minted at the default ceiling authenticates on a live host booted with the same
+/// environment: the command and the server agree on the lifetime they allow.
+#[test]
+fn a_token_minted_at_the_default_ceiling_authenticates_on_a_live_host() {
+    let (_h, base) = host();
+    let t = token_of(&mint(&["--sub", "alice", "--ttl", "7d"]));
+    let (st, body) = call("PUT", &format!("{base}/v1/mint/ceiling"), Some(&t), Some(r#"{"v":"1"}"#));
+    assert!(st == 200 || st == 201, "the 7d token is accepted: {st} {body}");
+    // The host refuses what the command refuses: a hand-signed token past the cap plus leeway.
+    let over = hand_token(&json!({"sub": "alice", "exp": now() + 604_800 + 3600}));
+    let (st, body) = call("PUT", &format!("{base}/v1/mint/ceiling"), Some(&over), Some(r#"{"v":"2"}"#));
+    assert_eq!(st, 401, "an over-cap token is refused: {body}");
+    // And one with no exp at all.
+    let none = hand_token(&json!({"sub": "alice"}));
+    let (st, body) = call("PUT", &format!("{base}/v1/mint/ceiling"), Some(&none), Some(r#"{"v":"3"}"#));
+    assert_eq!(st, 401, "an exp-less token is refused: {body}");
+}
+
+/// Sign `claims` with the test secret, bypassing the command's own checks.
+fn hand_token(claims: &Value) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(format!("{hdr}.{p}").as_bytes());
+    format!("{hdr}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
 }

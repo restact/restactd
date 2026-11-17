@@ -679,6 +679,48 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
 anonops_block "in-process"
 anonops_block "process isolation" RESTACT_ISOLATION=process
 
+# restact#1513: an HS256 token must carry `exp`, and its remaining lifetime is capped by
+# RESTACT_JWT_MAX_TTL_SECS (default 7 days, `off` lifts the cap but never the `exp` requirement).
+mint_exp() { # mint_exp <sub> <exp-claim-json-or-empty> -> HS256 JWT; an empty <exp> omits the claim
+  local sub="$1" exp="$2" h p sig
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\"${exp:+,\"exp\":$exp}}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+exp_block() { # exp_block <label> <extra VAR=val ...>
+  local lbl="$1"; shift
+  local now week good over none
+  now=$(date +%s); week=604800
+  good="$(mint_exp expalice $((now + week)))"
+  over="$(mint_exp expalice $((now + week + 3600)))"
+  none="$(mint_exp expalice '')"
+  unset RESTACT_JWT_MAX_TTL_SECS  # the first host must see the default, whatever the caller exported
+  say "HS256 exp is required and the lifetime is capped ($lbl)"
+  start_host_env "$@" || { echo "host did not start for the exp block; see $LOG"; exit 2; }
+  code "[$lbl] a token with exp = now + 7d writes" 201 -X PUT -H "Authorization: Bearer $good" -H 'Content-Type: application/json' -d '{"v":1}' "$B/v1/expblock/doc"
+  code "[$lbl] a token with exp = now + 7d reads" 200 -H "Authorization: Bearer $good" "$B/v1/expblock/doc"
+  code "[$lbl] a token with no exp is refused" 401 -H "Authorization: Bearer $none" "$B/v1/expblock/doc"
+  body "[$lbl] the exp-less refusal names the reason" "missing exp" -H "Authorization: Bearer $none" "$B/v1/expblock/doc"
+  code "[$lbl] a token over the 7d default cap is refused" 401 -H "Authorization: Bearer $over" "$B/v1/expblock/doc"
+  body "[$lbl] the over-cap refusal names the reason" "lifetime" -H "Authorization: Bearer $over" "$B/v1/expblock/doc"
+  code "[$lbl] an exp-less token cannot mint a sub-token" 401 -X POST -H "Authorization: Bearer $none" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/v1/tokens/sub"
+  code "[$lbl] an over-cap token cannot mint a sub-token" 401 -X POST -H "Authorization: Bearer $over" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/v1/tokens/sub"
+  body "[$lbl] a within-cap token mints a sub-token (control)" "token" -X POST -H "Authorization: Bearer $good" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/v1/tokens/sub"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+
+  say "RESTACT_JWT_MAX_TTL_SECS=off lifts the cap, not the exp requirement ($lbl)"
+  start_host_env RESTACT_JWT_MAX_TTL_SECS=off "$@" || { echo "host did not start for the exp block with the cap off; see $LOG"; exit 2; }
+  code "[$lbl] cap off: an over-cap token writes" 201 -X PUT -H "Authorization: Bearer $over" -H 'Content-Type: application/json' -d '{"v":1}' "$B/v1/expblock/doc"
+  code "[$lbl] cap off: a far-future exp reads" 200 -H "Authorization: Bearer $(mint_exp expalice 9999999999)" "$B/v1/expblock/doc"
+  code "[$lbl] cap off: a token with no exp is still refused" 401 -H "Authorization: Bearer $none" "$B/v1/expblock/doc"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+}
+exp_block "in-process"
+exp_block "process isolation" RESTACT_ISOLATION=process
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

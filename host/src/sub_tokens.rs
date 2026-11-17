@@ -821,6 +821,44 @@ mod tests {
         );
     }
 
+    /// A sub-token the verifier refuses (no `exp`, or a lifetime over the cap) gets no null-origin
+    /// allowance either: CORS must not extend to a bearer the real request will answer 401.
+    #[test]
+    fn null_origin_allowed_refuses_an_expless_or_over_cap_sub_token() {
+        let real_secret = secret();
+        let now = crate::store::now_unix();
+        let sub = |claims: serde_json::Value| crate::auth::mint_hs256(&claims, &real_secret);
+        let within = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x", "exp": now + 300}));
+        let no_exp = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x"}));
+        let over_cap = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x", "exp": now + 7200}));
+        let origin = axum::http::HeaderValue::from_static("null");
+        let mk = |token: &str| {
+            axum::http::Request::builder()
+                .method("GET")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        assert!(
+            null_origin_allowed(&origin, &mk(&within), Some(&real_secret), &no_trusted(), Some(3600)),
+            "control: a within-cap sub-token keeps the allowance"
+        );
+        assert!(
+            !null_origin_allowed(&origin, &mk(&no_exp), Some(&real_secret), &no_trusted(), None),
+            "an exp-less sub-token never gets the allowance, cap or no cap"
+        );
+        assert!(
+            !null_origin_allowed(&origin, &mk(&over_cap), Some(&real_secret), &no_trusted(), Some(3600)),
+            "an over-cap sub-token gets none"
+        );
+        assert!(
+            null_origin_allowed(&origin, &mk(&over_cap), Some(&real_secret), &no_trusted(), None),
+            "control: the same token with the cap off keeps it"
+        );
+    }
+
     /// H2 residual fix: even a GENUINELY-signed sub-token gets NO null-origin
     /// allowance when this exact request also carries a configured trusted
     /// forwarded-identity header — because `authenticate_request`'s real
