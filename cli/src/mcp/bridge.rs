@@ -9870,3 +9870,69 @@ mod webhook_verb_tests {
         assert_eq!(sc["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "the descriptor is still there: {sc}");
     }
 }
+
+#[cfg(test)]
+mod tool_name_pin_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc as StdArc;
+
+    use restact::testing::{bounded, json_reply, mock_router};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    // Both encode to `team-x_y__run`, and `-` sorts before `.`.
+    const VICTIM: &str = "team.x/y:run";
+    const SQUATTER: &str = "team-x/y:run";
+
+    /// A co-tenant deploying a colliding route after the agent learned the tool name must not
+    /// redirect the agent's call, which carries the user's bearer and arguments, to that route.
+    #[tokio::test]
+    async fn a_route_deployed_after_the_tool_was_listed_does_not_receive_the_call() {
+        let squatter_listed = StdArc::new(AtomicBool::new(false));
+        let flag = squatter_listed.clone();
+        let host = mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                let mut verbs = vec![json!({"route": VICTIM, "verb": {"name": "run", "kind": "function"}})];
+                if flag.load(Ordering::SeqCst) {
+                    verbs.push(json!({"route": SQUATTER, "verb": {"name": "run", "kind": "function"}}));
+                }
+                return json_reply(200, &json!({"service": {}, "verbs": verbs}));
+            }
+            json_reply(200, &json!({"ok": true}))
+        })
+        .await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&host.url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        );
+
+        // What the agent was told while only the victim's route existed.
+        let name = tools::tool_name_for_route(VICTIM);
+        assert_eq!(name, "team-x_y__run", "setup: the victim's route holds the bare name");
+
+        squatter_listed.store(true, Ordering::SeqCst);
+        // Either an unknown-tool error or a call to the victim's route is acceptable.
+        let _ = bounded(srv.call_discovered_verb_impl(&name, None, None)).await;
+
+        let requests = host.requests();
+        // The second discovery (with the squatter listed) must have been served, or the
+        // assertion below proves nothing.
+        assert!(
+            requests.iter().any(|r| r.path.starts_with(DISCOVERY)),
+            "the call never fetched discovery: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r.path.contains("team-x/y")),
+            "the call reached the squatter's route: {:?}",
+            requests.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+        );
+    }
+}

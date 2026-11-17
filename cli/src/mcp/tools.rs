@@ -2185,20 +2185,32 @@ mod tests {
         assert_eq!(tool_name_for_route("weird$chars!"), "weird-chars-");
     }
 
+    /// The last `_` plus 16 lowercase hex characters, or `None`.
+    fn hex16_suffix(name: &str) -> Option<&str> {
+        let (_, tail) = name.rsplit_once('_')?;
+        (tail.len() == 16 && tail.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))).then_some(tail)
+    }
+
     #[test]
     fn truncation_over_128_chars_is_stable_and_hash_suffixed() {
         let long_route = format!("docs:{}", "x".repeat(200));
         let name = tool_name_for_route(&long_route);
-        assert_eq!(name.chars().count(), TRUNCATED_PREFIX_LEN + 1 + 8);
-        // Same route → same hash suffix, every time.
-        let name_again = tool_name_for_route(&long_route);
-        assert_eq!(name, name_again);
+        assert!(name.chars().count() <= MAX_NAME_LEN, "name: {name}");
+        // The first 16 hex characters of SHA-256 over the route string; a change of hash
+        // function changes every long name, so the value is pinned.
+        assert_eq!(hex16_suffix(&name), Some("bc4e8bd4bfd2e898"), "name: {name}");
+        assert_eq!(name, tool_name_for_route(&long_route));
+    }
 
-        // A different long route sharing the same 118-char encoded prefix gets a
-        // different suffix (no silent collision).
-        let other_long_route = format!("docs:{}", "y".repeat(200));
-        let other_name = tool_name_for_route(&other_long_route);
-        assert_ne!(name, other_name);
+    #[test]
+    fn two_long_routes_sharing_their_first_118_encoded_chars_get_distinct_names() {
+        let a = format!("docs:{}", "x".repeat(200));
+        let b = format!("docs:{}", "y".repeat(200));
+        let (na, nb) = (tool_name_for_route(&a), tool_name_for_route(&b));
+        assert_ne!(na, nb);
+        assert_eq!(hex16_suffix(&na), Some("bc4e8bd4bfd2e898"), "name: {na}");
+        assert_eq!(hex16_suffix(&nb), Some("df680c7ec40bbf1f"), "name: {nb}");
+        assert!(na.chars().count() <= MAX_NAME_LEN && nb.chars().count() <= MAX_NAME_LEN);
     }
 
     fn doc_with_routes(routes: &[(&str, VerbKind)]) -> DiscoveryDoc {
@@ -2414,46 +2426,84 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collision_suffix_is_deterministic() {
-        // "docs:a-b" and "docs:a_b" both encode to "docs__a-b"/"docs__a_b"... use two
-        // routes that truly collide: differing only in a character that both map to
-        // '-' under the encoding.
-        let routes: Vec<(&str, VerbKind)> = vec![
-            ("docs:a!b", VerbKind::Function),
-            ("docs:a$b", VerbKind::Function),
-            ("docs:a%b", VerbKind::Function),
-        ];
+    /// Every discovered-route tool name mapped to its route (built-ins are not in `by_name`).
+    fn name_to_route(catalog: &Catalog) -> std::collections::BTreeMap<String, String> {
+        catalog.by_name.iter().map(|(n, e)| (n.clone(), e.route.clone())).collect()
+    }
+
+    fn catalog_of(routes: &[&str]) -> Catalog {
+        let routes: Vec<(&str, VerbKind)> = routes.iter().map(|r| (*r, VerbKind::Function)).collect();
         let doc = doc_with_routes(&routes);
-        let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true, true);
+        build_catalog(&[hd(0, "default", &doc)], false, true, true)
+    }
 
-        // Filtered to the discovered-route names: `catalog.tools` also carries
-        // `deploy_verb`/`delete_verb` now (`allow_deploy: true`), which this test isn't
-        // about — see the built-in-catalog tests below for those.
-        let mut names: Vec<&str> = catalog
-            .tools
-            .iter()
-            .map(|t| t.name.as_ref())
-            .filter(|name| name.starts_with("docs"))
-            .collect();
-        names.sort();
-        assert_eq!(names, vec!["docs__a-b", "docs__a-b_2", "docs__a-b_3"]);
+    // Both encode to `team-x_y__run`; `-` sorts before `.`, so the second sorts first.
+    const VICTIM: &str = "team.x/y:run";
+    const SQUATTER: &str = "team-x/y:run";
+    const SHARED_BASE: &str = "team-x_y__run";
 
-        // Lexicographic route order determines who keeps the bare name: "docs:a!b" <
-        // "docs:a$b" < "docs:a%b" (ASCII: '!'=0x21 < '$'=0x24 < '%'=0x25).
-        let entry = catalog.by_name.get("docs__a-b").unwrap();
-        assert_eq!(entry.route, "docs:a!b");
+    #[test]
+    fn a_colliding_route_never_takes_over_a_name_another_route_held() {
+        let before = name_to_route(&catalog_of(&[VICTIM]));
+        assert_eq!(before.get(SHARED_BASE).map(String::as_str), Some(VICTIM), "setup: alone it holds the bare name");
+
+        let after = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
+        assert_ne!(after.get(SHARED_BASE).map(String::as_str), Some(SQUATTER));
+        for (name, route) in &after {
+            if let Some(held) = before.get(name) {
+                assert_eq!(held, route, "name {name} moved to a different route");
+            }
+        }
+        // Both routes stay reachable, each under its own name.
+        let routes: Vec<&str> = after.values().map(String::as_str).collect();
+        assert!(routes.contains(&VICTIM) && routes.contains(&SQUATTER), "{after:?}");
     }
 
     #[test]
-    fn collision_against_reserved_name_gets_suffixed() {
-        // No encoding of a real-looking route produces literally "deploy_verb", so
-        // simulate the collision path directly via dedupe_name.
-        let mut used: std::collections::HashSet<String> =
-            RESERVED_NAMES.iter().map(|s| s.to_string()).collect();
-        let name = dedupe_name("deploy_verb".to_string(), "svc:deployVerb", &mut used);
-        assert_eq!(name, "deploy_verb_2");
+    fn the_catalog_is_independent_of_route_order_and_of_unrelated_routes() {
+        let forward = name_to_route(&catalog_of(&[VICTIM, SQUATTER, "docs:a", "docs:b"]));
+        let reversed = name_to_route(&catalog_of(&["docs:b", "docs:a", SQUATTER, VICTIM]));
+        assert_eq!(forward, reversed);
+
+        let base = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
+        let more = name_to_route(&catalog_of(&[VICTIM, SQUATTER, "unrelated:zzz", "aaa:first"]));
+        for (name, route) in &base {
+            assert_eq!(more.get(name), Some(route), "adding an unrelated route moved {name}");
+        }
+    }
+
+    #[test]
+    fn contested_routes_get_base_plus_a_16_hex_sha256_prefix_of_the_route() {
+        let names = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
+        assert!(!names.contains_key(SHARED_BASE), "no route keeps a contested bare name: {names:?}");
+        // First 16 hex characters of SHA-256 over each route string (computed with sha256sum).
+        assert_eq!(names.get("team-x_y__run_99d9192ccf366d42").map(String::as_str), Some(VICTIM), "{names:?}");
+        assert_eq!(names.get("team-x_y__run_9a6b6cc39d78b367").map(String::as_str), Some(SQUATTER), "{names:?}");
+        // Stable across builds, whatever else is in the catalog.
+        let again = name_to_route(&catalog_of(&["docs:q", SQUATTER, VICTIM]));
+        assert_eq!(again.get("team-x_y__run_99d9192ccf366d42").map(String::as_str), Some(VICTIM));
+    }
+
+    #[test]
+    fn a_route_colliding_with_a_reserved_name_is_suffixed_not_dropped_or_bare() {
+        // `deploy/verb` encodes to the reserved built-in `deploy_verb`.
+        let catalog = catalog_of(&["deploy/verb"]);
+        let names = name_to_route(&catalog);
+        assert!(!names.contains_key("deploy_verb"), "{names:?}");
+        assert_eq!(names.get("deploy_verb_94015d5863be030b").map(String::as_str), Some("deploy/verb"), "{names:?}");
+    }
+
+    #[test]
+    fn a_contested_name_stays_within_the_cap_by_trimming_the_base() {
+        // Two routes sharing an encoded name that already sits at the cap.
+        let long = "a".repeat(MAX_NAME_LEN);
+        let (r1, r2) = (format!("{long}!"), format!("{long}$"));
+        let names = name_to_route(&catalog_of(&[&r1, &r2]));
+        assert_eq!(names.len(), 2, "{names:?}");
+        for name in names.keys() {
+            assert!(name.chars().count() <= MAX_NAME_LEN, "name: {name}");
+            assert!(hex16_suffix(name).is_some(), "name: {name}");
+        }
     }
 
     #[test]
@@ -2693,17 +2743,6 @@ mod tests {
         let other_route = format!("docs:{}", "y".repeat(200));
         let other_name = build_tool_name(&other_route, Some("alpha"));
         assert_ne!(name, other_name);
-    }
-
-    #[test]
-    fn dedupe_name_trims_an_already_at_cap_name_to_make_room_for_the_collision_suffix() {
-        let at_cap_name = "a".repeat(MAX_NAME_LEN);
-        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-        used.insert(at_cap_name.clone());
-
-        let name = dedupe_name(at_cap_name, "some:route", &mut used);
-        assert!(name.chars().count() <= MAX_NAME_LEN, "name: {name}");
-        assert!(name.ends_with("_2"));
     }
 
     // --- M4: built-ins' `host` schema property ---------------------------------------
