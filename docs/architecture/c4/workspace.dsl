@@ -434,6 +434,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_wasi_limits = restactd.host.wasm_exec -> restactd.host.wasi_limits "uses" "" "Minor"
         r_webhook_replay_fs_store = restactd.host.webhook_replay_fs -> restactd.host.store "uses" "" "Minor"
         r_webhook_replay_fs_webhook_replay = restactd.host.webhook_replay_fs -> restactd.host.webhook_replay "uses" "" "Minor"
+        r_worker_confine = restactd.host.worker -> restactd.host.confine "uses" "" "Minor"
         r_worker_lib = restactd.host.worker -> restactd.host.lib "uses" "" "Minor"
         cli.core.client -> cli.core.exit "uses"
         cli.core.client -> cli.core.output "uses"

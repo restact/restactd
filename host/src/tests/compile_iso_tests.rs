@@ -126,7 +126,7 @@ impl Seed {
         let data = tmp.path().join("data");
         let cache = tmp.path().join("cc");
         {
-            let store = Arc::new(FsStore::open(&data).unwrap());
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(&data)).unwrap());
             let exec = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&cache))).expect("seed executor");
             for (route, bytes) in verbs {
                 exec.deploy(route, bytes, deploy_opts()).unwrap_or_else(|e| panic!("seed deploy {route}: {e:?}"));
@@ -160,7 +160,7 @@ fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let real = host_bin();
     let stub = stub_exe(dir.path(), &real);
-    let store = Arc::new(FsStore::open(seed.data()).unwrap());
+    let store = Arc::new(FsStore::open(crate::store::fs_store_root(&seed.data())).unwrap());
     let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&seed.cache()))).expect("executor");
     inner.set_compile_mode(CompileMode::Child(
         ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS).deadline(Duration::from_secs(120)),
@@ -272,7 +272,7 @@ fn an_in_process_executor_makes_no_instance_and_an_isolation_parent_does() {
     // The slot files and markers are an isolation mechanism; the in-process scheduler needs none (ADR-0164 D4).
     let (r, b) = verb("a", 102);
     let seed = Seed::new(&[(&r, b)]);
-    let store = Arc::new(FsStore::open(seed.data()).unwrap());
+    let store = Arc::new(FsStore::open(crate::store::fs_store_root(&seed.data())).unwrap());
     let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&seed.cache()))).unwrap();
     inner.set_compile_mode(CompileMode::Child(ChildConfig::new(host_bin())));
     inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
@@ -291,7 +291,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
     let tmp = tempfile::tempdir().unwrap();
     let (data_a, data_b, cache) = (tmp.path().join("da"), tmp.path().join("db"), tmp.path().join("cc"));
     for (data, r, b) in [(&data_a, &ra, &ba), (&data_b, &rb, &bb)] {
-        let store = Arc::new(FsStore::open(data).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(data)).unwrap());
         let exec = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&cache))).unwrap();
         exec.deploy(r, b, deploy_opts()).unwrap();
     }
@@ -301,7 +301,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
     let mk = |data: &Path| {
         let dir = tempfile::tempdir().unwrap();
         let stub = stub_exe(dir.path(), &real);
-        let store = Arc::new(FsStore::open(data).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(data)).unwrap());
         let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&cache))).unwrap();
         inner.set_compile_mode(CompileMode::Child(ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS)));
         inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));

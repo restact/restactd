@@ -710,9 +710,10 @@ iso_compile_rows() {
   [ -n "${ISO:-}" ] || return 0
   say "isolation: a worker's compile of a stored component runs in a compile child under the shared slot files${PGLEG:+ (PostgreSQL)}"
   AUTH=0
-  local pause="$RUN_DIR/ispause${PGLEG:+pg}" pid t=0 tag="ic${PGLEG:+pg}"
-  mkdir -p "$pause"; rm -f "$pause"/*
+  local pause pid t=0 tag="ic${PGLEG:+pg}"
   start_host "$tag" || { bad "isolation compile host did not boot: $(tail -3 "$LOG")"; return; }
+  # Under the cache root, which a confined worker may read: the hook looks for <dir>/arm from inside the worker.
+  pause="$CACHE/ispause${PGLEG:+pg}"; mkdir -p "$pause"; rm -f "$pause"/*
   [ "$(st "$(dep "$DEMO" "$tag:run")")" = 201 ] || { bad "setup deploy of the demo: $(body "$tag:run")"; return; }
   [ -n "$(entry_of "$DEMO")" ] || { bad "the deploy left no cache entry, so the row proves nothing"; return; }
   stop_host

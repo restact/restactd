@@ -100,7 +100,7 @@ fn run(t: &Tier, be: Be, src: &str) -> Option<Answer> {
         }
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("store"));
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
     store.page_token_key(&[7u8; 32]).expect("page-token key");
     let inner = WasmtimeExecutor::new(store).expect("executor");
     inner.register_script_runtime(t.media, &runner).expect("register the runner");

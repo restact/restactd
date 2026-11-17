@@ -1,8 +1,8 @@
 //! The compile child's own Landlock domain (ADR-0177, ADR-0164): after `set_limits` the child restricts itself to
-//! read on its own `/proc/<pid>`, so even in-process mode, where no worker domain exists, an escaped compile cannot
-//! read the server's `environ`. The mode comes from the parent in the request header; the maps check fails closed.
+//! the descriptors it already holds (its request and its memory map), so even in-process mode, where no worker
+//! domain exists, an escaped compile cannot read the server's `environ`. The mode comes from the parent in the request header; the maps check fails closed.
 //!
-//! Names the implementer creates in `crate::compile_child` (declared as stubs so this file compiles):
+//! The names these tests drive in `crate::compile_child`:
 //! - `ChildDomain { Off, BestEffort, Required }` (`Copy`, `Debug`, `PartialEq`) with `byte(self) -> u8` and
 //!   `from_byte(u8) -> Option<Self>`;
 //! - `ChildConfig::domain(self, ChildDomain) -> Self`; `ChildConfig::new` defaults to `BestEffort`, the in-process mode;
@@ -292,4 +292,25 @@ fn the_boot_line_names_the_childs_domain_and_whether_the_kernel_can_apply_it() {
     assert_eq!(describe_domain(ChildDomain::Off, None), "off");
     assert_eq!(describe_domain(ChildDomain::Required, Some(6)), "required (landlock abi 6)");
     assert_eq!(describe_domain(ChildDomain::BestEffort, None), "best-effort (unavailable on this kernel)");
+}
+
+/// A worker's compile child follows the worker's own decision: a confined worker's child must confine, and a worker
+/// told to skip spawns a child that skips.
+#[test]
+fn a_workers_compile_child_follows_the_workers_confinement() {
+    use crate::compile_child::ChildDomain;
+    use crate::confine::{ConfinePlan, PlanInputs, StoreInputs, WireConfinement};
+    use crate::worker::worker_child_domain;
+    let dir = tempfile::tempdir().unwrap();
+    let plan = ConfinePlan::for_worker(&PlanInputs {
+        abi: 6,
+        store: StoreInputs::Fs { root: dir.path().to_path_buf() },
+        compile_cache_root: None,
+        exe: std::env::current_exe().unwrap(),
+        withheld: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(worker_child_domain(&WireConfinement::Apply(plan)), ChildDomain::Required);
+    assert_eq!(worker_child_domain(&WireConfinement::Skip), ChildDomain::Off);
+    assert_eq!(worker_child_domain(&WireConfinement::Undecided), ChildDomain::BestEffort);
 }

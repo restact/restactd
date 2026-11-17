@@ -52,7 +52,7 @@ impl Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn crate::store::Store> = match stored {
             Stored::Mem => Arc::new(MemStore::new()),
-            Stored::Fs => Arc::new(FsStore::open(dir.path()).expect("store")),
+            Stored::Fs => Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store")),
         };
         Self::over(be, store, dir, None, quotas)
     }

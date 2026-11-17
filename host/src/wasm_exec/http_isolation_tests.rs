@@ -143,7 +143,7 @@ impl Rig {
         let pg_url = pg.as_ref().map(|p| p.1.clone());
         let store: Arc<dyn Store> = match pg {
             Some((s, _)) => s,
-            None => Arc::new(FsStore::open_with_caps(dir.path(), None, tune.storage_cap).expect("store")),
+            None => Arc::new(FsStore::open_with_caps(crate::store::fs_store_root(dir.path()), None, tune.storage_cap).expect("store")),
         };
         let fault = tune.fault.then(|| crate::tests::fault_store_tests::FaultStore::new(store.clone()));
         let store: Arc<dyn Store> = match &fault {
@@ -205,7 +205,8 @@ impl Rig {
         let mut v = json!({
             "route": route, "kind": kind, "sha256": sha,
             "fuel": 200_000_000u64, "memory_bytes": 32 * 1024 * 1024, "wall_clock_ms": 5_000,
-            "allowed_calls": calls, "imports": imports, "owner": "alice",
+            "allowed_calls": calls, "action_calls": if kind == "action" { calls.to_vec() } else { Vec::new() },
+            "imports": imports, "owner": "alice",
             "read": ["owner"], "write": ["owner"], "execute": ["owner"],
         });
         if let Some(h) = http {

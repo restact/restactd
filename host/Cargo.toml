@@ -129,6 +129,8 @@ ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip
 ring = "0.17"
 # Spec-correct URL parsing for `redact_url` (ADR-0100 D10); already in the tree, adds no crate.
 url = "2.5.8"
+# General categories for the Content-Disposition file name rule.
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
 # Zeroize-on-drop secret values (ADR-0087); already in the tree, adds no crate.
 zeroize = { version = "1", features = ["serde"] }
@@ -156,10 +158,15 @@ rustix = { version = "1", features = ["fs", "process"] }
 # Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.7"
+# The worker's socket() filter, built as data and installed with seccomp(2); no serde, no JSON policy parsing.
+seccompiler = { version = "=0.5.0", default-features = false }
+# Syscall numbers and socket constants for that filter; already in the tree through seccompiler.
+libc = "0.2"
 
 # The type-walk tests time the walking thread's CPU, which load does not inflate.
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["time"] }
+# `net` builds the socket cells of the confinement probe (ADR-0177); test-only.
+rustix = { version = "1", features = ["time", "net"] }
 
 [dev-dependencies]
 # `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.

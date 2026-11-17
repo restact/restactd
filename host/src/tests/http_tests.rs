@@ -10665,7 +10665,7 @@ async fn deploy_js_llm_grant_follows_connector_availability() {
         assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
         let vi = st.exec.verb_info("g932:act").expect("deployed");
         assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
-        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let d = crate::discovery::verb_descriptor_json(&vi);
         let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
             .as_array()
             .unwrap()
@@ -15293,16 +15293,17 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
     let snap = v["snapshot"].as_str().expect("snapshot name in response");
     assert!(snap.starts_with("checkpoint-"), "{snap}");
 
-    // The snapshot is a valid FsStore root carrying the pre-checkpoint write.
+    // The snapshot's `store/` is a valid FsStore root carrying the pre-checkpoint write.
     let dir = snaps.path().join(snap);
-    assert!(dir.join("state").is_dir(), "state/ copied");
-    assert!(dir.join("format.json").is_file(), "store stamp copied");
+    let store_dir = dir.join(crate::store::STORE_SUBDIR);
+    assert!(store_dir.join("state").is_dir(), "state/ copied");
+    assert!(store_dir.join("format.json").is_file(), "store stamp copied");
     assert!(
         dir.join("CHECKPOINT.json").is_file(),
         "checkpoint metadata stamped"
     );
     use crate::store::Store as _;
-    let restored = crate::store::FsStore::open(&dir).unwrap();
+    let restored = crate::store::FsStore::open(&store_dir).unwrap();
     assert_eq!(
         restored
             .get_attrs("ck/probe")
@@ -31415,7 +31416,7 @@ async fn accessor_advisory_open_host_universe() {
 async fn accessor_advisory_under_process_isolation() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = WasmtimeExecutor::new(store).expect("executor");
     let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
         .expect("process executor");

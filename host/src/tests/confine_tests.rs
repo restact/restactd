@@ -9,7 +9,8 @@
 //! pub struct PlanInputs { pub abi: u32, pub store: StoreInputs, pub compile_cache_root: Option<PathBuf>,
 //!                         pub exe: PathBuf, pub withheld: Vec<PathBuf> }
 //! pub enum StoreInputs { Fs { root: PathBuf }, Pg { port: u16, extra_read: Vec<PathBuf> }, Mem }
-//! pub struct FsGrant { pub path: PathBuf, pub read: bool, pub write: bool, pub exec: bool }
+//! pub struct FsGrant { pub path: PathBuf, pub read: bool, pub write: bool, pub exec: bool, pub optional: bool,
+//!                      pub unix_connect: bool, pub why: &'static str }
 //! pub struct ConfinePlan { pub abi: u32, pub fs: Vec<FsGrant>, pub handles_tcp: bool,
 //!                          pub tcp_connect_ports: Vec<u16>, pub scope_signal: bool, pub scope_abstract_unix: bool }
 //! impl ConfinePlan { pub fn for_worker(&PlanInputs) -> Result<ConfinePlan, PlanError>;
@@ -88,18 +89,20 @@ fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
 }
 
 #[test]
-fn fs_sibling_key_dir_is_not_under_any_grant() {
-    // The post-layout-move shape: the store lives in <data-dir>/store, keys/ is a sibling.
-    let keys = PathBuf::from("/srv/data/keys");
-    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![keys.clone()])).unwrap();
-    assert!(!any_grant_covers(&plan, &keys), "a worker is not granted the key directory");
+fn fs_root_identity_key_files_are_not_under_any_grant() {
+    // The post-layout-move shape: the store lives in <data-dir>/store, the identity key files sit beside it.
+    let key_files = [PathBuf::from("/srv/data/identity.key"), PathBuf::from("/srv/data/identity.key-id")];
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, key_files.to_vec())).unwrap();
+    for k in &key_files {
+        assert!(!any_grant_covers(&plan, k), "a worker cannot read {} from disk", k.display());
+    }
 }
 
 #[test]
 fn fs_parent_only_data_dir_entries_are_not_under_any_grant() {
     // The data-dir entries a worker must never reach once the store root is `<data-dir>/store`.
     let d = Path::new("/srv/data");
-    let parent_only: Vec<PathBuf> = ["keys", "snapshots", "locks/data-dir.lock", "RESTORE-IN-PROGRESS.json"].iter().map(|n| d.join(n)).collect();
+    let parent_only: Vec<PathBuf> = ["identity.key", "identity.key-id", "snapshots", "locks/data-dir.lock", "RESTORE-IN-PROGRESS.json"].iter().map(|n| d.join(n)).collect();
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: d.join("store") }, parent_only.clone())).unwrap();
     for p in &parent_only {
         assert!(!any_grant_covers(&plan, p), "{} must not be granted to a worker", p.display());
@@ -120,10 +123,26 @@ fn d5_refuses_a_secret_beneath_the_fs_root() {
 }
 
 #[test]
-fn d5_refuses_the_old_layout_with_keys_under_the_root() {
-    // Today's layout: root = data dir, so a keys/ directory inside it is reachable and boot must refuse.
-    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec!["/srv/data/keys".into()]));
-    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{r:?}");
+fn d5_refuses_the_old_layout_with_the_identity_key_under_the_root() {
+    // Today's layout: root = data dir, so the identity key files inside it are readable from disk and boot must refuse.
+    for name in ["identity.key", "identity.key-id"] {
+        let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec![Path::new("/srv/data").join(name)]));
+        assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{name}: {r:?}");
+    }
+}
+
+#[test]
+fn the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres() {
+    let fs = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), None, None, "/usr/bin/restactd".into()).unwrap();
+    assert!(matches!(&fs.store, StoreInputs::Fs { root } if root == Path::new("/srv/data/store")), "the worker's grant is the store subdirectory");
+    for name in ["identity.key", "identity.key-id"] {
+        assert!(fs.withheld.contains(&Path::new("/srv/data").join(name)), "{name} is always withheld on Fs, whether or not it exists yet: {:?}", fs.withheld);
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let pg = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), Some("postgres://u@127.0.0.1:5432/d"), None, "/usr/bin/restactd".into()).unwrap();
+        assert!(pg.withheld.iter().all(|p| !p.ends_with("identity.key") && !p.ends_with("identity.key-id")), "the PostgreSQL key is a row, not a file: {:?}", pg.withheld);
+    }
 }
 
 #[test]
@@ -227,7 +246,6 @@ fn a_pg_plan_grants_no_trust_store() {
     }
 }
 
-#[cfg(feature = "postgres")]
 #[test]
 fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
@@ -238,6 +256,23 @@ fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     assert!(with_file.contains(&PathBuf::from("/run/secrets/pgpass")) && !with_file.contains(&PathBuf::from("/home/svc/.pgpass")), "{with_file:?}");
     let trust = crate::boot::pg_extra_read(url, None, env(&[("SSL_CERT_FILE", "/etc/ssl/x.pem"), ("SSL_CERT_DIR", "/etc/ssl/certs")]));
     assert!(trust.iter().all(|p| !p.starts_with("/etc/ssl")), "the bundled roots need no trust-store variable: {trust:?}");
+}
+
+// ---- the boot wiring ----
+
+#[test]
+fn boot_hands_the_workers_a_plan_whose_first_grant_is_the_compile_child_binary() {
+    if kernel_abi().is_none() {
+        eprintln!("SKIP: Landlock is not available on this kernel");
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let exe = PathBuf::from("/usr/bin/restactd-compile-child");
+    let plan = crate::boot::plan_worker_confinement(ConfinementMode::Required, data.path().to_str(), None, None, exe.clone())
+        .expect("plan")
+        .expect("required with Landlock present returns the plan the workers apply");
+    assert_eq!(plan.fs[0].path, exe, "the compile handoff's binary is the first grant, so the child's exec and the grant name one file");
+    assert!(plan.fs[0].read && plan.fs[0].exec && !plan.fs[0].write);
 }
 
 // ---- Mem ----
@@ -290,11 +325,62 @@ fn describe_names_what_stays_open() {
 }
 
 #[test]
-fn describe_shows_the_kernels_own_abi_when_it_is_clamped() {
-    let clamped = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap().describe();
-    assert!(clamped.starts_with("landlock abi 9 (kernel abi 10,"), "{clamped}");
-    let exact = ConfinePlan::for_worker(&inputs(6, StoreInputs::Mem, vec![])).unwrap().describe();
-    assert!(exact.starts_with("landlock abi 6 (fs") && !exact.contains("kernel abi"), "{exact}");
+fn describe_says_or_newer_at_the_crates_cap() {
+    let d = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Mem, vec![])).unwrap().describe();
+    for abi in [9, 10] {
+        let capped = d(abi);
+        assert!(capped.starts_with("landlock abi 9 or newer (fs"), "{capped}");
+        assert!(!capped.contains("kernel abi"), "the crate cannot tell newer kernels apart, so no kernel number is claimed: {capped}");
+    }
+    let exact = d(6);
+    assert!(exact.starts_with("landlock abi 6 (fs") && !exact.contains("or newer"), "{exact}");
+}
+
+#[test]
+fn describe_names_pathname_unix_sockets_as_open_below_abi_9() {
+    let d = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Mem, vec![])).unwrap().describe();
+    assert!(d(8).contains("pathname unix sockets open"), "{}", d(8));
+    assert!(!d(9).contains("pathname unix sockets"), "ABI 9 handles them: {}", d(9));
+}
+
+// ---- the wire and the boot probe's decision ----
+
+#[test]
+fn the_wire_decision_round_trips_and_a_missing_one_is_undecided() {
+    use crate::confine::WireConfinement;
+    let plan = ConfinePlan::for_worker(&inputs(6, StoreInputs::Fs { root: "/srv/data".into() }, vec![])).unwrap();
+    let json = serde_json::to_string(&WireConfinement::Apply(plan.clone())).unwrap();
+    let WireConfinement::Apply(back) = serde_json::from_str(&json).unwrap() else { panic!("not an Apply: {json}") };
+    assert_eq!((back.abi, back.fs.len(), &back.tcp_connect_ports), (plan.abi, plan.fs.len(), &plan.tcp_connect_ports));
+    assert_eq!(back.fs.iter().map(|g| (&g.path, g.read, g.write, g.exec)).collect::<Vec<_>>(), plan.fs.iter().map(|g| (&g.path, g.read, g.write, g.exec)).collect::<Vec<_>>());
+    assert_eq!(serde_json::from_str::<WireConfinement>("\"skip\"").unwrap(), WireConfinement::Skip);
+    assert_eq!(WireConfinement::default(), WireConfinement::Undecided, "a request without a decision must not read as `skip`");
+}
+
+#[test]
+fn a_plan_that_does_not_apply_is_decided_by_the_mode() {
+    use crate::boot::{decide_after_probe, ConfinementDecision};
+    let bad = || Err("the kernel enforced only part of the plan".to_string());
+    assert!(matches!(decide_after_probe(ConfinementMode::Required, 6, bad()), ConfinementDecision::Refuse { text } if text.contains("RESTACT_WORKER_CONFINEMENT")));
+    assert!(matches!(decide_after_probe(ConfinementMode::BestEffort, 6, bad()), ConfinementDecision::Unconfined { warning } if warning.contains("unconfined") && warning.starts_with("warning")));
+    assert_eq!(decide_after_probe(ConfinementMode::Required, 6, Ok(())), ConfinementDecision::Enforce { abi: 6 });
+    assert_eq!(decide_after_probe(ConfinementMode::BestEffort, 6, Ok(())), ConfinementDecision::Enforce { abi: 6 });
+    assert_eq!(decide_after_probe(ConfinementMode::Off, 6, bad()), ConfinementDecision::Off, "off never probes, and never refuses");
+}
+
+#[test]
+fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
+    let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    let pgpass = PathBuf::from("/home/svc/.pgpass");
+    let granted = |url: &str, vars: &'static [(&'static str, &'static str)]| crate::boot::pg_extra_read(url, None, env(vars)).contains(&pgpass);
+    assert!(granted("postgres://u@db/d", &[("HOME", "/home/svc")]), "control: no password anywhere, so sqlx reads the default file");
+    assert!(!granted("postgres://u:pw@db/d", &[("HOME", "/home/svc")]), "a password in the URL is never looked up");
+    assert!(!granted("postgres://u@db/d?password=pw", &[("HOME", "/home/svc")]));
+    assert!(!granted("postgres://u@db/d", &[("HOME", "/home/svc"), ("PGPASSWORD", "pw")]));
+    assert!(!granted("postgres://u@db/d", &[("HOME", "")]), "an empty HOME names no file");
+    assert!(!granted("postgres://u@db/d", &[]), "no HOME names no file");
+    let rel = crate::boot::pg_extra_read("postgres://u@db/d", None, env(&[]));
+    assert!(rel.iter().all(|p| p.is_absolute() && !p.ends_with(".pgpass")), "{rel:?}");
 }
 
 // ---- the real kernel domain ----
@@ -343,14 +429,47 @@ fn probe_child() {
     println!("PROBE-DONE abi={abi}");
 }
 
+/// Kills and reaps its child on drop, so a failed assertion or a hang leaves no process behind.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `cmd` to completion within 30 s, killing and reaping it past that; returns its stdout and stderr.
+fn output_within_deadline(mut cmd: std::process::Command) -> (String, String) {
+    use std::io::Read;
+    let mut child = Reaped(cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("spawn the probe child"));
+    let (out, err) = (child.0.stdout.take().unwrap(), child.0.stderr.take().unwrap());
+    let (otx, orx) = std::sync::mpsc::channel::<String>();
+    let (etx, erx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::BufReader::new(out).read_to_string(&mut s);
+        let _ = otx.send(s);
+    });
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::BufReader::new(err).read_to_string(&mut s);
+        let _ = etx.send(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the probe child did not finish within 30 s");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let recv = |rx: std::sync::mpsc::Receiver<String>| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+    (recv(orx), recv(erx))
+}
+
 fn run_probe(spec: &str) -> std::collections::BTreeMap<String, String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::confine_tests::probe_child", "--nocapture", "--test-threads=1"])
-        .env(PROBE_ENV, spec)
-        .output()
-        .expect("re-exec the test binary");
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(text.contains("PROBE-DONE"), "the probe child did not finish; stdout: {text}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "tests::confine_tests::probe_child", "--nocapture", "--test-threads=1"]).env(PROBE_ENV, spec);
+    let (text, err) = output_within_deadline(cmd);
+    assert!(text.contains("PROBE-DONE"), "the probe child did not finish; stdout: {text}\nstderr: {err}");
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.rsplit(' ').next().unwrap_or(k).to_string(), v.split_whitespace().next().unwrap_or("").to_string())).collect()
 }
 
@@ -374,9 +493,15 @@ fn confined_probe(store: &str) {
     let (db_port, other_port) = (db.local_addr().unwrap().port(), other.local_addr().unwrap().port());
     let r = run_probe(&format!("{}|{}|{db_port}|{other_port}|{store}", data.path().display(), canary.display()));
     // Every probe must be open beforehand, else a denial proves nothing.
-    // `mem` is left out: Yama's ptrace_scope can refuse it before any domain, so its baseline proves nothing either way.
     for k in ["environ", "maps", "fd", "canary", "kill", "tcp_db", "tcp_other", "data_write", "data_read"] {
         assert_eq!(r[&format!("before:{k}")], "allowed", "baseline {k} must be open before the domain");
+    }
+    // `mem` needs ptrace attach, which Yama refuses outside a descendant when ptrace_scope >= 1, before any domain:
+    // its baseline is only meaningful at 0, and the after-check below stays either way.
+    if std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").map_or(true, |v| v.trim() == "0") {
+        assert_eq!(r["before:mem"], "allowed", "baseline mem must be open before the domain");
+    } else {
+        eprintln!("note: Yama ptrace_scope >= 1, so the `mem` cell is weak here (denied before the domain too)");
     }
     for k in ["environ", "maps", "mem", "fd"] {
         assert_eq!(r[&format!("after:{k}")], "denied", "a confined child must not reach the parent's /proc/<ppid>/{k}");
@@ -477,31 +602,230 @@ fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let mut holder = std::process::Command::new(&exe)
-        .args(["--exact", "tests::confine_tests::holder_child", "--nocapture", "--test-threads=1"])
-        .env(HOLD_ENV, "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn the holder");
-    let mut out = std::io::BufReader::new(holder.stdout.take().unwrap());
-    let pid = loop {
-        let mut line = String::new();
-        assert!(out.read_line(&mut line).unwrap() > 0, "the holder exited before it was ready");
-        // libtest prints "test <name> ... " before the test's own output, so the marker is not at the line start.
-        if let Some((_, p)) = line.trim().split_once("HOLD-READY ") {
-            break p.to_string();
+    let mut holder = Reaped(
+        std::process::Command::new(&exe)
+            .args(["--exact", "tests::confine_tests::holder_child", "--nocapture", "--test-threads=1"])
+            .env(HOLD_ENV, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the holder"),
+    );
+    // The holder's stdout is read on a thread so a holder that never announces itself times out instead of hanging.
+    let out = holder.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            // libtest prints "test <name> ... " before the test's own output, so the marker is not at the line start.
+            if let Some((_, p)) = line.trim().split_once("HOLD-READY ") {
+                let _ = tx.send(p.to_string());
+                return;
+            }
         }
-    };
-    let peer = std::process::Command::new(&exe)
-        .args(["--exact", "tests::confine_tests::peer_child", "--nocapture", "--test-threads=1"])
-        .env(PEER_ENV, &pid)
-        .output()
-        .expect("run the peer");
-    drop(holder.stdin.take());
-    let _ = holder.wait();
-    let text = String::from_utf8_lossy(&peer.stdout).to_string();
-    assert!(text.contains("PROBE-DONE"), "the peer did not finish; stdout: {text}\nstderr: {}", String::from_utf8_lossy(&peer.stderr));
+    });
+    let pid = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the holder announced its pid within 15 s");
+    let mut peer = Reaped(
+        std::process::Command::new(&exe)
+            .args(["--exact", "tests::confine_tests::peer_child", "--nocapture", "--test-threads=1"])
+            .env(PEER_ENV, &pid)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run the peer"),
+    );
+    let peer_out = peer.0.stdout.take().unwrap();
+    let peer_err = peer.0.stderr.take().unwrap();
+    let (otx, orx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::BufReader::new(peer_out), &mut s);
+        let _ = otx.send(s);
+    });
+    let (etx, erx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::BufReader::new(peer_err), &mut s);
+        let _ = etx.send(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while peer.0.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the peer did not finish within 30 s");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let text = orx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+    let err = erx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+    assert!(text.contains("PROBE-DONE"), "the peer did not finish; stdout: {text}\nstderr: {err}");
     assert!(text.contains("peer:before=allowed"), "baseline: an unconfined process reads the holder's environ; {text}");
     assert!(text.contains("peer:after=denied"), "a process in its own domain must not read a sibling domain's environ; {text}");
+}
+
+// ---- the socket filter (seccomp) ----
+//
+// `ConfinePlan::apply` installs the filter after the Landlock domain, its rules chosen by the plan's store kind: an
+// Fs (or Mem) worker may create no AF_INET/AF_INET6 socket; a PG worker may create TCP and UDP sockets, AF_UNIX
+// sockets and whatever name resolution needs, and nothing else. A refusal is EACCES or EPERM, never a kill.
+//
+// `io_uring_setup` is not probed here: rustix declares it `unsafe` and the workspace forbids `unsafe`, so the
+// refusal of the three io_uring calls is left to the implementer's own rule-table test.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod socket_filter {
+    use super::*;
+    use rustix::net::{AddressFamily, Protocol, SocketFlags, SocketType};
+    use std::collections::BTreeMap;
+
+    const SOCK_ENV: &str = "RESTACT_CONFINE_SOCK_PROBE";
+    const EPERM: i32 = 1;
+    const EACCES: i32 = 13;
+
+    /// `(name, family, type, protocol, flags)`; protocol 0 is the family's default.
+    type Cell = (&'static str, u16, u32, u32, bool);
+
+    const CELLS: &[Cell] = &[
+        ("inet_tcp", 2, 1, 0, false),
+        ("inet_tcp_ipproto_tcp", 2, 1, 6, false),
+        ("inet6_tcp", 10, 1, 0, false),
+        ("inet_udp", 2, 2, 0, false),
+        ("inet_udp_ipproto_udp", 2, 2, 17, false),
+        ("inet6_udp", 10, 2, 0, false),
+        ("unix_stream", 1, 1, 0, false),
+        ("unix_dgram", 1, 2, 0, false),
+        ("inet_tcp_nonblock_cloexec", 2, 1, 0, true),
+        ("inet_mptcp", 2, 1, 262, false),
+        ("inet6_mptcp", 10, 1, 262, false),
+        ("inet_mptcp_nonblock_cloexec", 2, 1, 262, true),
+        ("inet_sctp", 2, 1, 132, false),
+        ("inet_sctp_seqpacket", 2, 5, 132, false),
+        ("inet_stream_with_udp_protocol", 2, 1, 17, false),
+        ("inet_dgram_with_tcp_protocol", 2, 2, 6, false),
+        ("inet_raw", 2, 3, 1, false),
+        ("packet", 17, 3, 768, false),
+        ("netlink_audit", 16, 3, 9, false),
+        ("vsock", 40, 1, 0, false),
+        ("alg", 38, 5, 0, false),
+    ];
+
+    fn try_socket(c: &Cell) -> String {
+        let proto = std::num::NonZeroU32::new(c.3).map(Protocol::from_raw);
+        let flags = if c.4 { SocketFlags::NONBLOCK | SocketFlags::CLOEXEC } else { SocketFlags::empty() };
+        match rustix::net::socket_with(AddressFamily::from_raw(c.1), SocketType::from_raw(c.2), flags, proto) {
+            Ok(_) => "ok".into(),
+            Err(e) if e.raw_os_error() == EACCES || e.raw_os_error() == EPERM => "denied".into(),
+            Err(e) => format!("errno{}", e.raw_os_error()),
+        }
+    }
+
+    fn status_field(name: &str) -> String {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        s.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string()).unwrap_or_else(|| "?".into())
+    }
+
+    /// Child half: the same cells before and after the real plan is applied, one `tag:name=class` line each.
+    #[test]
+    fn socket_probe_child() {
+        let Ok(store) = std::env::var(SOCK_ENV) else { return };
+        let abi = kernel_abi().expect("the parent only spawns a probe when Landlock is present");
+        let data = tempfile::tempdir().unwrap();
+        let report = |tag: &str| {
+            for c in CELLS {
+                println!("{tag}:{}={}", c.0, try_socket(c));
+            }
+            println!("{tag}:seccomp={}", status_field("Seccomp:"));
+            println!("{tag}:no_new_privs={}", status_field("NoNewPrivs:"));
+            let resolved = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 80)).map(|mut a| a.next().is_some()).unwrap_or(false);
+            println!("{tag}:resolve_localhost={}", if resolved { "ok" } else { "failed" });
+        };
+        report("before");
+        let store = if store == "fs" { StoreInputs::Fs { root: data.path().to_path_buf() } } else { StoreInputs::Pg { port: 5432, extra_read: vec![] } };
+        ConfinePlan::for_worker(&PlanInputs { abi, store, compile_cache_root: None, exe: std::env::current_exe().unwrap(), withheld: vec![] })
+            .expect("plan")
+            .apply()
+            .expect("apply the real plan and its socket filter");
+        report("after");
+        println!("PROBE-DONE");
+    }
+
+    fn run_socket_probe(store: &str) -> Option<BTreeMap<String, String>> {
+        if kernel_abi().is_none() {
+            eprintln!("SKIP: Landlock is not available on this kernel");
+            return None;
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "tests::confine_tests::socket_filter::socket_probe_child", "--nocapture", "--test-threads=1"]).env(SOCK_ENV, store);
+        let (text, err) = super::output_within_deadline(cmd);
+        assert!(text.contains("PROBE-DONE"), "the socket probe child did not finish; stdout: {text}\nstderr: {err}");
+        Some(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.rsplit(' ').next().unwrap_or(k).to_string(), v.trim().to_string())).collect())
+    }
+
+    fn assert_denied(r: &BTreeMap<String, String>, names: &[&str], why: &str) {
+        for n in names {
+            assert_eq!(r[&format!("after:{n}")], "denied", "{why}: socket cell `{n}` must be refused with EACCES or EPERM (before: {})", r[&format!("before:{n}")]);
+        }
+    }
+
+    /// An allowed cell is checked only where the sandbox itself offers it (IPv6 may be off), so a refusal is the
+    /// filter's.
+    fn assert_allowed(r: &BTreeMap<String, String>, names: &[&str], why: &str) {
+        for n in names {
+            if r[&format!("before:{n}")] != "ok" {
+                eprintln!("note: `{n}` is not creatable even before the filter here ({}); not asserted", r[&format!("before:{n}")]);
+                continue;
+            }
+            assert_eq!(r[&format!("after:{n}")], "ok", "{why}: socket cell `{n}` must stay creatable");
+        }
+    }
+
+    #[test]
+    fn the_filter_is_installed_after_the_plan_applies() {
+        for store in ["fs", "pg"] {
+            let Some(r) = run_socket_probe(store) else { return };
+            assert_eq!(r["before:seccomp"], "0", "baseline: no filter before the plan ({store})");
+            assert_eq!(r["after:seccomp"], "2", "{store}: a seccomp filter is installed (mode 2) once the plan is applied");
+            assert_eq!(r["after:no_new_privs"], "1", "{store}: the filter needs no_new_privs");
+        }
+    }
+
+    #[test]
+    fn an_fs_worker_may_create_no_inet_socket_of_any_kind() {
+        let Some(r) = run_socket_probe("fs") else { return };
+        for n in ["inet_tcp", "inet_udp"] {
+            if r[&format!("before:{n}")] != "ok" {
+                eprintln!("note: `{n}` is not creatable even before the filter here; its refusal below is the sandbox's");
+            }
+        }
+        assert_denied(
+            &r,
+            &["inet_tcp", "inet_tcp_ipproto_tcp", "inet6_tcp", "inet_udp", "inet_udp_ipproto_udp", "inet6_udp", "inet_tcp_nonblock_cloexec"],
+            "an Fs worker has no network, UDP included",
+        );
+        assert_denied(&r, &["inet_mptcp", "inet6_mptcp", "inet_mptcp_nonblock_cloexec", "inet_sctp", "inet_sctp_seqpacket"], "MPTCP and SCTP are not covered by Landlock's TCP rules");
+    }
+
+    #[test]
+    fn a_pg_worker_keeps_tcp_udp_and_unix_sockets() {
+        let Some(r) = run_socket_probe("pg") else { return };
+        assert_allowed(
+            &r,
+            &["inet_tcp", "inet_tcp_ipproto_tcp", "inet6_tcp", "inet_udp", "inet_udp_ipproto_udp", "inet6_udp", "unix_stream", "unix_dgram", "inet_tcp_nonblock_cloexec"],
+            "a PG worker reaches the database and DNS",
+        );
+    }
+
+    #[test]
+    fn a_pg_worker_is_refused_every_other_protocol_and_family() {
+        let Some(r) = run_socket_probe("pg") else { return };
+        assert_denied(&r, &["inet_mptcp", "inet6_mptcp", "inet_mptcp_nonblock_cloexec", "inet_sctp", "inet_sctp_seqpacket"], "MPTCP and SCTP slip past Landlock");
+        assert_denied(&r, &["inet_stream_with_udp_protocol", "inet_dgram_with_tcp_protocol"], "a protocol that does not match the socket type is not TCP or UDP");
+        // Raw and packet sockets are also refused by the kernel to an unprivileged process, so these two only
+        // pin that the filter does not turn the refusal into something else.
+        assert_denied(&r, &["inet_raw", "packet", "netlink_audit", "vsock", "alg"], "other families and raw sockets");
+    }
+
+    /// Whether glibc's `getaddrinfo` needs a netlink socket is measured here: a PG worker must still resolve
+    /// `localhost`, so if it does the filter admits `AF_NETLINK`/`NETLINK_ROUTE` (and only that).
+    #[test]
+    fn a_pg_worker_still_resolves_localhost() {
+        let Some(r) = run_socket_probe("pg") else { return };
+        assert_eq!(r["before:resolve_localhost"], "ok", "baseline: this sandbox resolves localhost");
+        assert_eq!(r["after:resolve_localhost"], "ok", "the filter must leave name resolution working");
+    }
 }
