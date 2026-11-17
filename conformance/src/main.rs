@@ -4435,6 +4435,38 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         httpv_status(&httpv_act(c, "httpv-sticky:act", &ops, &[])?, 201, "a later set-status replaces an earlier one")
     });
 
+    // A verb in a source-only language deployed without `http=true` holds neither `request` nor `response`: a call
+    // of either ends the invocation as `500` `trap`. Skips where the token or a JavaScript tier is absent.
+    let has_source = r.features.contains("source-languages");
+    r.run_cond("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", |c| {
+        if !has_token || !has_source {
+            return Ok(Some(format!("'{HTTPV_TOKEN}' or 'source-languages' is not advertised")));
+        }
+        let hs = [("content-type", "text/javascript")];
+        let route = format!("{}:run", httpv_fresh_key("nohttp").replace('-', ""));
+        let deploy = |src: &str| c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000"), &hs, Some(src.as_bytes()));
+        let up = deploy("function invoke(i){ return 'RAN_OK ' + request.method(); }")?;
+        if up.status == 415 {
+            return Ok(Some("no JavaScript tier".to_string()));
+        }
+        status(&up, 201).map_err(|e| format!("deploying the script verb: {e}"))?;
+        let run = || c.send("POST", &format!("/v1/{route}"), &[("content-type", "application/json")], Some(b"{}"));
+        let r1 = run()?;
+        vnd_problem(&r1, 500, "trap").map_err(|e| format!("request.method() in a verb without http=true: {e}"))?;
+        if r1.body.contains("RAN_OK") {
+            return Err(format!("the verb completed: {}", truncate(&r1.body)));
+        }
+        // A catch does not save the invocation.
+        status(&deploy("function invoke(i){ try { request.method(); } catch (e) { return 'RAN_OK'; } return 'RAN_OK'; }")?, 201)?;
+        let r2 = run()?;
+        vnd_problem(&r2, 500, "trap").map_err(|e| format!("a caught request.method(): {e}"))?;
+        // Control: the same verb without the call answers.
+        status(&deploy("function invoke(i){ return 'RAN_OK'; }")?, 201)?;
+        let r3 = run()?;
+        status(&r3, 200).map_err(|e| format!("control: {e}"))?;
+        Ok(None)
+    });
+
     // Deployment parameters: each rule that names the parameter, deploying nothing on a refusal.
     r.run("OPT/HTTPV-DEPLOY-PARAMS", tok, |c| {
         let refused = |params: &str, name: &str| -> Result<(), String> {

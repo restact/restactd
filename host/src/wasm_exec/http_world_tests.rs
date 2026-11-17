@@ -216,11 +216,11 @@ fn wit_http_declares_exactly_the_four_approved_worlds() {
     assert_eq!(std::fs::read(&packaged).expect("host/wit/http.wit exists"), text.as_bytes(), "host/wit is a copy of wit/");
 }
 
-/// A script verb that never deployed with `http=true` may not set a response: the setter answers
-/// a sticky `500 invalid-verb-response`, even if the script swallows the first error. Needs the
-/// built JavaScript runner's `response` global.
+/// A script verb that never deployed with `http=true` holds neither global: its setter call ends the
+/// invocation as `500 trap`, even if the script catches the error. Needs the built JavaScript runner's
+/// `response` global.
 #[test]
-fn a_non_http_script_verb_calling_a_setter_gets_a_sticky_500() {
+fn a_non_http_script_verb_calling_a_setter_traps() {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
@@ -232,10 +232,10 @@ fn a_non_http_script_verb_calling_a_setter_gets_a_sticky_500() {
     o.source_media_type = "text/javascript".to_string();
     o.limits = Limits { wall_clock_ms: 30_000, ..Limits::default() };
     let src = r#"function invoke(i){ try { response.setStatus(201); } catch (e) {} return "ok"; }"#;
-    exec.deploy_source("http:stickyProbe", src.as_bytes(), o).expect("deploy");
+    exec.deploy_source("http:trapProbe", src.as_bytes(), o).expect("deploy");
     let alice = Principal { subject: Some("alice".into()), ..Default::default() };
-    let err = exec.invoke("http:stickyProbe", Some(VerbKind::Action), &alice, Vec::new()).expect_err("the setter refusal is sticky");
+    let err = exec.invoke("http:trapProbe", Some(VerbKind::Action), &alice, Vec::new()).expect_err("the setter call ends the invocation");
     let (status, code, message) = crate::http_util::invoke_error_parts(err);
     assert_eq!(status.as_u16(), 500, "{code}: {message}");
-    assert_eq!(code, "invalid-verb-response", "{message}");
+    assert_eq!(code, "trap", "{message}");
 }
