@@ -279,12 +279,24 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
 /// Assert a host on `dir` is REFUSED (exit 1), and return its stderr. A host that boots is the
 /// failure these tests exist to catch: there is no lock yet.
 fn expect_refused(dir: &Path, env: &[(&str, &str)], what: &str) -> String {
+    expect_refused_with(dir, env, what, String::new)
+}
+
+/// [`expect_refused`], with `context` appended to the failure when the second host boots, so the
+/// caller can say what it knows about the holders it expected.
+fn expect_refused_with(
+    dir: &Path,
+    env: &[(&str, &str)],
+    what: &str,
+    context: impl FnOnce() -> String,
+) -> String {
     match spawn(Some(dir), None, env) {
         Outcome::Booted(h) => panic!(
-            "{what}: a second host BOOTED on {} (pid {}); expected exit 1 with a fatal line. stdout:\n{}",
+            "{what}: a second host BOOTED on {} (pid {}); expected exit 1 with a fatal line. stdout:\n{}\n{}",
             dir.display(),
             h.pid(),
-            h.stdout()
+            h.stdout(),
+            context()
         ),
         Outcome::Exited { status, stderr } => {
             assert_eq!(status.code(), Some(1), "{what}: expected exit 1, got {status}; stderr:\n{stderr}");
@@ -609,15 +621,32 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
         std::thread::sleep(Duration::from_millis(20));
     };
     a.crash_and_wait();
+    let killed_at = Instant::now();
     assert!(
         is_alive(spinner),
         "precondition: the spinning worker {spinner} must outlive the SIGKILLed parent"
     );
 
-    expect_refused(
+    expect_refused_with(
         d.path(),
         &env,
         "second host while a worker of the dead parent still runs",
+        || {
+            // The workers inherit the first host's stderr, so what a worker wrote as it died is there.
+            let procs: Vec<String> = std::iter::once(spinner)
+                .chain(workers.iter().copied().filter(|&w| w != spinner))
+                .map(|p| match ppid_and_state(p) {
+                    Some((pp, st)) => format!("{p}: state {st}, ppid {pp}"),
+                    None => format!("{p}: gone from /proc"),
+                })
+                .collect();
+            format!(
+                "{:?} after the kill; spinner and workers: [{}]\nfirst host stderr:\n{}",
+                killed_at.elapsed(),
+                procs.join("; "),
+                a.stderr()
+            )
+        },
     );
 
     let deadline = Instant::now() + Duration::from_secs(60);
