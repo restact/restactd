@@ -469,7 +469,7 @@ matrix "isolation"
 typed_query_matrix "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
-KEYFILE="$DATA/page-token.key"
+KEYFILE="$DATA/store/page-token.key"
 ITOK="$(curl -gs "$B/v1?pageSize=1" | pagetok_of)"
 urlsafe "[worker] a listing token to carry across the key removal" "$ITOK"
 rm -f "$KEYFILE"   # -f: the file does not exist before the fix
