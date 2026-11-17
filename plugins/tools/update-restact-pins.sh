@@ -220,6 +220,12 @@ pin_install_lines() {
       st = tk[gi + 1]; sub(/["\047;.,)]+$/, "", st)
       if (st != URL) return sp
       for (k = 2; k <= gi + 1; k++) if (sa[k] != " " && sa[k] !~ /^[ \t]*\n[> \t]*$/) return sp
+      # cargo lets a later --branch or --tag override --rev: pin only what the reader allows after the URL.
+      for (k = gi + 2; k <= n; k++) {
+        st = tk[k]; sub(/[;.,)]+$/, "", st)
+        if (st == "--root") k++
+        else if (st != "--force" && st != "restact" && st != "restactd") return sp
+      }
       out = ""
       for (k = 1; k <= n; k++) {
         if (drop[k]) continue
@@ -229,14 +235,13 @@ pin_install_lines() {
       }
       return out tail
     }
-    function flush(   ns, pos, i, j, e, t, starts, res, prev, nxt) {
+    function flush(   ns, pos, i, j, e, t, starts, res, prev, gl) {
       if (g == "") return
-      ns = 0; pos = 1
-      while ((j = index(substr(g, pos), "cargo")) > 0) {
-        j += pos - 1
-        prev = (j > 1) ? substr(g, j - 1, 1) : ""; nxt = substr(g, j + 5, 1)
-        if (prev !~ /[A-Za-z0-9_]/ && nxt ~ /[ \t\n]/) starts[++ns] = j
-        pos = j + 5
+      ns = 0; pos = 1; gl = tolower(g)
+      while (pos <= length(gl) && match(substr(gl, pos), /\$?\{?cargo[a-z0-9_.]*\}?[ \t\n]/)) {
+        j = pos + RSTART - 1
+        prev = (j > 1) ? substr(g, j - 1, 1) : ""
+        if (prev !~ /[A-Za-z0-9_-]/) { starts[++ns] = j; pos = j + RLENGTH } else pos = j + 1
       }
       res = ""; pos = 1
       for (i = 1; i <= ns; i++) {
