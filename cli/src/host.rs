@@ -657,9 +657,9 @@ impl HostClient {
     /// [&produces=<media>]` — deploy a NEW route (management surface bridging
     /// `deploy_verb`; draft §Addressing). `verb` is REST:ACT's own query parameter name
     /// for the target route (distinct from `VerbDescriptor.name`). Query values can
-    /// contain `:`/`/` (the route) or `/` (media types), so these go through reqwest's
-    /// `.query()` — which percent-encodes via `serde_urlencoded` — rather than raw
-    /// string interpolation, same posture as `list_objects`'s `pageToken`. The
+    /// contain `:`/`/` (the route) or `/` (media types), so they are percent-encoded rather
+    /// than interpolated, same posture as `list_objects`'s `pageToken`; `calls` is appended
+    /// with each entry encoded on its own and the entries joined by a raw `,` (ADR-0043). The
     /// `Content-Type` header carries `language` too (matching `put_code` and
     /// `scripts/lib.sh deploy_js`'s existing convention) even though the host reads the
     /// media type from `lang=`, so the request stays truthful about its own body.
