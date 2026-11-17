@@ -95,7 +95,7 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    run an unverified binary.
 3. A no-release-yet tag, an unsupported platform, or a failed download
    falls back to `cargo install --locked --git
-   https://github.com/stackumi/restactd`, so the build uses the committed
+   https://github.com/stackumi/restactd restact`, so the build uses the committed
    `Cargo.lock` rather than resolving dependencies afresh. It builds the
    commit the release tag points at (`RESTACT_MCP_RELEASE_REV`), else the
    tag, else `HEAD` before the first release, into
@@ -119,7 +119,8 @@ arm64 prebuilt). Build once ahead of time instead of during the first MCP
 connect:
 
 ```sh
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/head restact
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+cargo install --locked --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/head restact
 ```
 
 Before the first release this builds HEAD into the `head` cache dir; the release
@@ -146,9 +147,11 @@ is refreshed by hand after each release, not automatically:
    `git ls-remote`, never a local tag; `--rev <commit>` sets it) and one
    sha256 per target. It also pins the install commands in `plugins/**/*.md`
    (the skills and this file) by commit: each gets `--rev <commit>` right after
-   `--locked`, loses any tag pin, and has a `--root` under the `head` cache dir
-   or the previous commit's moved to this commit's, because a tag can move and a
-   commit cannot.
+   `--locked`, and a `--root` under the `head` cache dir or the previous
+   commit's moves to this commit's, because a tag can move and a commit cannot.
+   Each install command sits alone in its own code span or fenced line, in the
+   canonical form; the updater pins only a command it reads exactly, and
+   `--check` refuses any other.
    `--check` verifies the pins file against a checksums.txt and those
    commands against the commit, without writing (used by the fixture test
    below). `make plugins-check` fails when the commands and the pins file

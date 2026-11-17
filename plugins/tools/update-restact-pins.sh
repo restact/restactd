@@ -190,72 +190,12 @@ resolve_rev() {
   printf '%s' "$sha"
 }
 
-# pin_install_lines <rev> <file> — pins each canonical install command of ours to
-# `--rev <rev>` (dropping any --tag or old --rev) and its --root to cargo-install/<rev>.
-# It rewrites only what it fully reads; anything odd is left for --check to refuse.
+# pin_install_lines <rev> <file> — pins each canonical install command in the file to
+# `--rev <rev>` and its --root to cargo-install/<rev>; anything else is left for --check.
 pin_install_lines() {
   local rev="$1" file="$2" out
   out="$(mktemp "${TMPDIR:-/tmp}/update-restact-pins-doc.XXXXXX")"
-  awk -v rev="$rev" '
-    BEGIN { URL = "https://github.com/stackumi/restactd" }
-    # sp is one span from cargo to the next backtick, cargo or blank line; wraps and `>`
-    # prefixes between tokens are kept.
-    function rewrite(sp,   rest, sep, n, k, tk, sa, tail, st, gi, locked, drop, out, ok) {
-      rest = sp; n = 0
-      while (1) {
-        sep = ""
-        if (match(rest, /^([ \t]*\n[> \t]*|[ \t]+)/)) { sep = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1) }
-        if (!match(rest, /^[^ \t\n]+/)) { tail = sep rest; break }
-        n++; sa[n] = sep; tk[n] = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
-      }
-      if (n < 4 || tk[1] != "cargo" || tk[2] != "install") return sp
-      gi = 0; locked = 0
-      for (k = 3; k <= n; k++) {
-        if (tk[k] == "--locked") { if (locked) return sp; locked = 1; drop[k] = 0 }
-        else if (tk[k] == "--tag" || tk[k] == "--rev") { if (k == n) return sp; drop[k] = 1; drop[k + 1] = 1; k++ }
-        else if (tk[k] == "--git") { gi = k; break }
-        else return sp
-      }
-      if (!gi || !locked || gi == n) return sp
-      st = tk[gi + 1]; sub(/["\047;.,)]+$/, "", st)
-      if (st != URL) return sp
-      for (k = 2; k <= gi + 1; k++) if (sa[k] != " " && sa[k] !~ /^[ \t]*\n[> \t]*$/) return sp
-      # cargo lets a later --branch or --tag override --rev: pin only what the reader allows after the URL.
-      for (k = gi + 2; k <= n; k++) {
-        st = tk[k]; sub(/[;.,)]+$/, "", st)
-        if (st == "--root") k++
-        else if (st != "--force" && st != "restact" && st != "restactd") return sp
-      }
-      out = ""
-      for (k = 1; k <= n; k++) {
-        if (drop[k]) continue
-        gsub(/cargo-install\/([0-9a-f]+|head)/, "cargo-install/" rev, tk[k])
-        out = out sa[k] tk[k]
-        if (tk[k] == "--locked") out = out " --rev " rev
-      }
-      return out tail
-    }
-    function flush(   ns, pos, i, j, e, t, starts, res, prev, gl) {
-      if (g == "") return
-      ns = 0; pos = 1; gl = tolower(g)
-      while (pos <= length(gl) && match(substr(gl, pos), /\$?\{?cargo[a-z0-9_.]*\}?[ \t\n]/)) {
-        j = pos + RSTART - 1
-        prev = (j > 1) ? substr(g, j - 1, 1) : ""
-        if (prev !~ /[A-Za-z0-9_-]/) { starts[++ns] = j; pos = j + RLENGTH } else pos = j + 1
-      }
-      res = ""; pos = 1
-      for (i = 1; i <= ns; i++) {
-        e = length(g) + 1
-        t = index(substr(g, starts[i]), "`"); if (t) e = starts[i] + t - 1
-        if (i < ns && starts[i + 1] < e) e = starts[i + 1]
-        res = res substr(g, pos, starts[i] - pos) rewrite(substr(g, starts[i], e - starts[i])); pos = e
-      }
-      printf "%s\n", res substr(g, pos)
-      g = ""
-    }
-    { b = $0; sub(/^[> \t]+/, "", b); sub(/[ \t]+$/, "", b)
-      if (b == "") { flush(); print } else g = (g == "") ? $0 : g "\n" $0 }
-    END { flush() }' "$file" >"$out"
+  _install_scan rewrite "$rev" "$file" >"$out"
   if ! cmp -s "$out" "$file"; then cat "$out" >"$file"; fi
   rm -f "$out"
 }
