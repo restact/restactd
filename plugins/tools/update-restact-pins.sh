@@ -19,15 +19,12 @@
 #                               (default: asked of GitHub, via gh or git
 #                               ls-remote); the bootstrap's source build pins it
 #
-#     --docs-dir <dir>         the plugin docs whose `cargo install --git` lines
-#                               follow the rev (default: plugins/ of this
-#                               checkout, but only when --pins-file is not
-#                               given, so a fixture run never touches them)
+#     --docs-dir <dir>         the docs whose install commands follow the rev
+#                               (default: plugins/, but only without --pins-file,
+#                               so a fixture run never touches them)
 #
-# Write mode also pins every `cargo install ... --git
-# https://github.com/stackumi/restactd ...` command in the docs by commit: `--rev
-# <rev>` right after `--locked` (a tag can move, so any --tag is removed) and a
-# --root of cargo-install/<rev>. --check reports a command that does not match.
+# Write mode also pins our install commands in the docs by commit (--rev after
+# --locked, --root under cargo-install/<rev>); --check refuses any that differ.
 #
 # Fetch order (unless --checksums-file is given): `gh release download <tag>
 # --pattern checksums.txt`, falling back to a plain curl of the release's
@@ -193,41 +190,67 @@ resolve_rev() {
   printf '%s' "$sha"
 }
 
-# pin_install_lines <rev> <file> — gives each install command install_commands finds
-# `--rev <rev>` right after `--locked` (dropping any --tag or old --rev) and moves its
-# --root to cargo-install/<rev>; the rest of the file is copied through.
+# pin_install_lines <rev> <file> — pins each canonical install command of ours to
+# `--rev <rev>` (dropping any --tag or old --rev) and its --root to cargo-install/<rev>.
+# It rewrites only what it fully reads; anything odd is left for --check to refuse.
 pin_install_lines() {
   local rev="$1" file="$2" out
   out="$(mktemp "${TMPDIR:-/tmp}/update-restact-pins-doc.XXXXXX")"
   awk -v rev="$rev" '
-    # The span from "cargo install " to the crate name or closing backtick, within one
-    # paragraph; wraps and `>` prefixes are kept. Unchanged unless our URL is inside it.
-    function rewrite(p,   rest, out, sep, tok, st, closed, dropnext, url) {
-      rest = p; out = ""; dropnext = 0; url = 0
+    BEGIN { URL = "https://github.com/stackumi/restactd" }
+    # sp is one span from cargo to the next backtick, cargo or blank line; wraps and `>`
+    # prefixes between tokens are kept.
+    function rewrite(sp,   rest, sep, n, k, tk, sa, tail, st, gi, locked, drop, out, ok) {
+      rest = sp; n = 0
       while (1) {
         sep = ""
-        if (match(rest, /^([ \t]+|\n[> \t]*)/)) { sep = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1) }
-        if (!match(rest, /^[^ \t\n]+/)) return url ? out sep rest : p
-        tok = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
-        st = tok; gsub(/[`;.,)]+$/, "", st); closed = (tok ~ /`/)
-        if (st == "https://github.com/stackumi/restactd") url = 1
-        if (dropnext) dropnext = 0
-        else if (st == "--tag" || st == "--rev") dropnext = 1
-        else {
-          gsub(/cargo-install\/(head|[0-9a-f]{40})/, "cargo-install/" rev, tok)
-          out = out sep tok
-          if (tok == "--locked") out = out " --rev " rev
-        }
-        if (closed || st == "restact" || st == "restactd") return url ? out rest : p
+        if (match(rest, /^([ \t]*\n[> \t]*|[ \t]+)/)) { sep = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1) }
+        if (!match(rest, /^[^ \t\n]+/)) { tail = sep rest; break }
+        n++; sa[n] = sep; tk[n] = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
       }
+      if (n < 4 || tk[1] != "cargo" || tk[2] != "install") return sp
+      gi = 0; locked = 0
+      for (k = 3; k <= n; k++) {
+        if (tk[k] == "--locked") { if (locked) return sp; locked = 1; drop[k] = 0 }
+        else if (tk[k] == "--tag" || tk[k] == "--rev") { if (k == n) return sp; drop[k] = 1; drop[k + 1] = 1; k++ }
+        else if (tk[k] == "--git") { gi = k; break }
+        else return sp
+      }
+      if (!gi || !locked || gi == n) return sp
+      st = tk[gi + 1]; sub(/["\047;.,)]+$/, "", st)
+      if (st != URL) return sp
+      for (k = 2; k <= gi + 1; k++) if (sa[k] != " " && sa[k] !~ /^[ \t]*\n[> \t]*$/) return sp
+      out = ""
+      for (k = 1; k <= n; k++) {
+        if (drop[k]) continue
+        gsub(/cargo-install\/([0-9a-f]+|head)/, "cargo-install/" rev, tk[k])
+        out = out sa[k] tk[k]
+        if (tk[k] == "--locked") out = out " --rev " rev
+      }
+      return out tail
     }
-    { buf = buf $0 "\n" }
-    END {
-      n = split(buf, parts, "cargo install ")
-      res = parts[1]
-      for (i = 2; i <= n; i++) res = res "cargo install " rewrite(parts[i])
-      printf "%s", res
-    }' "$file" >"$out"
+    function flush(   ns, pos, i, j, e, t, starts, res, prev, nxt) {
+      if (g == "") return
+      ns = 0; pos = 1
+      while ((j = index(substr(g, pos), "cargo")) > 0) {
+        j += pos - 1
+        prev = (j > 1) ? substr(g, j - 1, 1) : ""; nxt = substr(g, j + 5, 1)
+        if (prev !~ /[A-Za-z0-9_]/ && nxt ~ /[ \t\n]/) starts[++ns] = j
+        pos = j + 5
+      }
+      res = ""; pos = 1
+      for (i = 1; i <= ns; i++) {
+        e = length(g) + 1
+        t = index(substr(g, starts[i]), "`"); if (t) e = starts[i] + t - 1
+        if (i < ns && starts[i + 1] < e) e = starts[i + 1]
+        res = res substr(g, pos, starts[i] - pos) rewrite(substr(g, starts[i], e - starts[i])); pos = e
+      }
+      printf "%s\n", res substr(g, pos)
+      g = ""
+    }
+    { b = $0; sub(/^[> \t]+/, "", b); sub(/[ \t]+$/, "", b)
+      if (b == "") { flush(); print } else g = (g == "") ? $0 : g "\n" $0 }
+    END { flush() }' "$file" >"$out"
   if ! cmp -s "$out" "$file"; then cat "$out" >"$file"; fi
   rm -f "$out"
 }

@@ -174,8 +174,11 @@ cargo_fallback() {
     exit 1
   fi
   if [ "$key" = head ]; then
-    printf '%s %s\n' "$(built_commit "$root" || echo unknown)" "$(date -u +%Y-%m-%d)" >"$(head_stamp "$root").tmp" \
-      && mv -f "$(head_stamp "$root").tmp" "$(head_stamp "$root")"
+    # A stamp that cannot be written only costs the date; the notice falls back to cargo's metadata.
+    if ! { printf '%s %s\n' "$(built_commit "$root" || echo unknown)" "$(date -u +%Y-%m-%d)" >"$(head_stamp "$root").tmp" \
+      && mv -f "$(head_stamp "$root").tmp" "$(head_stamp "$root")"; }; then
+      log "could not record the HEAD build stamp under $root"
+    fi
     warn_unpinned_head "$root"
   fi
   exec "$bin" ${ARGS[@]+"${ARGS[@]}"}

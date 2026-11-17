@@ -63,7 +63,7 @@ neither document answers.
 > it a token in `RESTACT_TOKEN` (never on the command line). If `restact` is not
 > on `PATH`, install it with `cargo install --locked --git
 > https://github.com/stackumi/restactd restact`; the plugin's MCP bootstrap
-> caches the same release under `~/.cache/restact/restact/`.
+> caches the same build under `~/.cache/restact/restact/`.
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,

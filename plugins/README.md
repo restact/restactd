@@ -122,11 +122,10 @@ connect:
 CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install/head restact
 ```
 
-That is the build before the first release. The release ritual rewrites it: once
-`restact-pins.env` names a release, the command carries
-`--rev <RESTACT_MCP_RELEASE_REV>` and installs into the cache dir named for that
-commit, where the bootstrap looks for the pinned build. The bootstrap picks the
-binary up from that directory, so no override is needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
+Before the first release this builds HEAD into the `head` cache dir; the release
+ritual moves it to `--rev <RESTACT_MCP_RELEASE_REV>` and the cache dir named for
+that commit, where the bootstrap looks for the pinned build. The bootstrap picks
+the binary up from that directory, so no override is needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
 
 ## Release ritual (restact binaries)
 
@@ -147,8 +146,9 @@ is refreshed by hand after each release, not automatically:
    `git ls-remote`, never a local tag; `--rev <commit>` sets it) and one
    sha256 per target. It also pins the install commands in `plugins/**/*.md`
    (the skills and this file) by commit: each gets `--rev <commit>` right after
-   `--locked`, loses any tag pin, and has a `--root` under the `head` cache
-   dir moved to the commit's, because a tag can move and a commit cannot.
+   `--locked`, loses any tag pin, and has a `--root` under the `head` cache dir
+   or the previous commit's moved to this commit's, because a tag can move and a
+   commit cannot.
    `--check` verifies the pins file against a checksums.txt and those
    commands against the commit, without writing (used by the fixture test
    below). `make plugins-check` fails when the commands and the pins file
