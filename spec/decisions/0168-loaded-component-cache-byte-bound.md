@@ -242,8 +242,9 @@ key, a writer could put code of its choosing, and reload compiles, on the regist
 
 **D5 — Entries no route references are dropped.** A delete of the last route using a sha, a code replace or rollback
 that moves the last such route away, and a resync on a multi-node PostgreSQL host that removes or re-points it, each
-drop that sha's entry and leave a ghost. The registry keeps a count of routes per sha and reports the shas that reach
-zero. A sha with neither entry nor ghost here was never loaded in this process and is left alone. Pinned entries are
+drop that sha's entry and leave a ghost. The registry reports the shas no uploaded route references any more; it scans
+its entries for each removed sha, a cost linear in the routes, which the removal's own walk of every entry already pays
+once. A sha with neither entry nor ghost here was never loaded in this process and is left alone. Pinned entries are
 never dropped this way. The reset drops every unpinned entry and every ghost, and keeps the pinned runners and their
 accounting; in process, the reseeded built-in verbs warm the cache again through their deploys; under isolation the parent never warmed uploads.
 
@@ -464,7 +465,7 @@ is no interim version that evicts without them.
   "the content-addressed `InstancePre`/wasmtime compile caches" surviving becomes the runners and the disk cache
   surviving.
 - ADR-0164's scheduler gains a second kind of item, which sits in several FIFOs at once.
-- The registry keeps a route count per sha, maintained on every insert and removal path.
+- The registry scans for the shas a removal leaves unreferenced, on every insert-replace and removal path.
 - A worker's cache can now evict within a large tree, which costs that tree disk opens.
 - A process's loaded-component memory is the bound, plus the pinned runners, plus what running calls still hold after
   eviction: at most one copy of each component on a running stack while its `Weak` is kept. The operator's performance
