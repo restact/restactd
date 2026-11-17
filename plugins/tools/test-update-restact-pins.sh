@@ -224,7 +224,7 @@ fi
 mk_tree() { # <name> -> $TMP/<name>/ holding plugins/tools/<updater>, every plugins/**/*.md and an empty pins file
   local t="$TMP/$1"
   mkdir -p "$t/plugins/tools" "$t/plugins/restact-client/mcp"
-  cp "$UPDATER" "$t/plugins/tools/"
+  cp "$UPDATER" "$REPO_ROOT/plugins/tools/lib-install-lines.sh" "$t/plugins/tools/"
   (cd "$REPO_ROOT" && git ls-files 'plugins/*.md' | while IFS= read -r f; do mkdir -p "$t/$(dirname "$f")"; cp "$f" "$t/$f"; done)
   cp "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env" "$t/plugins/restact-client/mcp/"
 }

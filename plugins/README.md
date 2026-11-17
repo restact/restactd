@@ -123,8 +123,9 @@ CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git https://github.co
 ```
 
 That is the build before the first release. Once `restact-pins.env` names a
-release, use `--rev <RESTACT_MCP_RELEASE_REV>` and the root
-`.../cargo-install/<RESTACT_MCP_RELEASE_REV>` instead. The bootstrap picks the
+release, the command carries `--tag <tag>` (the release ritual adds it); use
+`<RESTACT_MCP_RELEASE_REV>` in place of `head` in the root, and the
+bootstrap runs it as the pinned build. The bootstrap picks the
 binary up from that directory, so no override is needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
 
 ## Release ritual (restact binaries)
@@ -144,16 +145,22 @@ is refreshed by hand after each release, not automatically:
    `curl` of the public download URL) and rewrites `restact-pins.env` with
    the tag, the commit it points at on GitHub (asked of the API via `gh`, else
    `git ls-remote`, never a local tag; `--rev <commit>` sets it) and one
-   sha256 per target. `--check` verifies the pins file against
+   sha256 per target. It also gives every `cargo install --locked --git
+   https://github.com/stackumi/restactd ...` line in `plugins/**/*.md` a
+   `--tag <tag>` right after `--locked` (an existing `--tag` is replaced), so
+   the install commands the skills hand to a reader build the release the
+   pins name. `--check` verifies the pins file and those lines against
    a checksums.txt without writing (used by the fixture test below).
+   `make plugins-check` fails when the lines and the pins file disagree.
 3. Review the diff (a real sha change per target, the new tag, and
    `RESTACT_MCP_RELEASE_REV` the commit the tag points at) and commit it.
 
 **Pre-first-release posture:** `restact-pins.env` ships with
 `RESTACT_MCP_RELEASE_TAG=""`, `RESTACT_MCP_RELEASE_REV=""` and every `SHA256_*`
 empty — the bootstrap script reads an empty tag as "no release yet" and always
-falls back to `cargo install --locked --git` (HEAD) until step 2 above has run
-at least once.
+builds HEAD from source until step 2 above has run at least once. That build
+is never reused silently: each launch prints a stderr line naming it unpinned,
+with the commit and the build date, and how to rebuild.
 
 The updater itself is covered by a network-free fixture test
 (`plugins/tools/test-update-restact-pins.sh`, driven off
