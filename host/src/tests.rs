@@ -37,6 +37,8 @@ pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
+pub(crate) mod object_read_shares_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;
@@ -140,6 +142,8 @@ pub(crate) mod delegation_advert_tests;
 pub(crate) mod delegation_client_subject_tests;
 #[cfg(test)]
 pub(crate) mod fault_store_tests;
+#[cfg(test)]
+pub(crate) mod blocking_offload_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -238,6 +242,10 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// A declared call's kind is recorded at the caller's write; the `calls` parse.
+#[cfg(test)]
+pub(crate) mod call_edge_kind_tests;
+
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
 pub(crate) mod http_verb_js_tests;
@@ -321,3 +329,6 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+/// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
+#[cfg(test)]
+pub(crate) mod read_limiter_tests;

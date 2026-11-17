@@ -798,8 +798,8 @@ fn sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_
 // site never escapes ANY part of `check_creation_gate`'s own message text
 // (only the OUTER `'{obj}'` quoting), and `wasm_exec.rs`'s targeted replace
 // only matches the CALLER's own (longer) path, never the ANCESTOR anchor
-// path `check_creation_gate`'s anchor branch prints, nor `principal.
-// label()`. Both must instead escape the WHOLE rendered `{e}` once.
+// path `check_creation_gate`'s anchor branch prints. Both must instead escape
+// the WHOLE rendered `{e}` once.
 // ═════════════════════════════════════════════════════════════════════════
 
 /// `management.rs:668`, B-2(a): the NO-ANCHOR branch of
@@ -850,9 +850,9 @@ fn sec_b2_auto_create_governed_creation_denial_scrubs_the_whole_error_line() {
 
 /// B-2(b): the ANCHOR branch of `check_creation_gate` -- a real marked
 /// anchor exists (alice's own `$policy`), and a DIFFERENT principal (bob) is
-/// denied under it. The denial's text names the ANCESTOR anchor path and
-/// `principal.label()` ("bob"). The creation is refused at the call, so the
-/// text reaches bob only in the JSON problem body and no record carries it.
+/// denied under it. The denial's text names the ANCESTOR anchor path, never
+/// bob. The creation is refused at the call, so the text reaches bob only in
+/// the JSON problem body and no record carries it.
 #[test]
 fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_and_unlogged() {
     let Some(runner) = js_runner() else { return };

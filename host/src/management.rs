@@ -35,7 +35,10 @@ pub(crate) struct UploadParams {
     /// Output media type the invocation response should carry (e.g. `text/html`).
     /// Absent → the default `application/octet-stream` (ADR-0023).
     produces: Option<String>,
-    /// Comma-separated verb ids this module may call (declared call graph).
+    /// Comma-separated verb ids this module may call (declared call graph). Never read: the list is
+    /// split before it is decoded, so `declared_call_entries` reads the raw query. The field keeps the
+    /// name known to the extractor, which refuses a repeat.
+    #[allow(dead_code)]
     calls: Option<String>,
     fuel: Option<u64>,
     mem_mb: Option<usize>,
@@ -159,11 +162,50 @@ const MAX_DECLARED_CALLS: usize = 256;
 /// The longest `produces` value, in bytes as received (query-decoded).
 pub(crate) const MAX_PRODUCES_BYTES: usize = 256;
 
+/// The declared call entries as supplied: the raw `calls` value split on a literal `,` BEFORE any
+/// decoding, then each piece decoded (strict UTF-8, `+` as a space) and trimmed, empty ones dropped
+/// (ADR-0043). A `,` inside a route therefore travels as `%2C`. `Err(())` is invalid UTF-8.
+fn declared_call_entries(raw_query: Option<&str>) -> Result<Vec<String>, ()> {
+    let Some(raw_query) = raw_query else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for pair in raw_query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next().unwrap_or("").replace('+', " ");
+        if percent_encoding::percent_decode_str(&key).decode_utf8_lossy() != "calls" {
+            continue;
+        }
+        for piece in parts.next().unwrap_or("").split(',') {
+            let plus_decoded = piece.replace('+', " ");
+            let decoded = percent_encoding::percent_decode_str(&plus_decoded).decode_utf8().map_err(|_| ())?;
+            let e = decoded.trim();
+            if !e.is_empty() {
+                out.push(e.to_string());
+            }
+        }
+        break;
+    }
+    Ok(out)
+}
+
+/// A declared entry in the one spelling a discovery entry writes: the `/a/:x` alias joined as a route's
+/// is, then the object path without empty segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name.
+/// A `*:` pattern (`*/:x` joins to `*:x`) and an entry with no `:` are otherwise left as written; `{x}` is
+/// kept, since on a concrete entry it names an object (ADR-0043).
+pub(crate) fn canonical_call_entry(e: &str) -> String {
+    let e = &*crate::registry::join_verb_alias(e);
+    if e.starts_with('*') || !e.contains(':') {
+        return e.to_string();
+    }
+    let (path, verb) = crate::wasm_exec::split_route(e);
+    let path: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    format!("{}:{verb}", path.join("/"))
+}
+
 /// Bound the deploy-time `calls` entries and `produces` value; never truncates.
-fn declared_bounds_problem(state: &AppState, p: &UploadParams) -> Option<Response> {
+fn declared_bounds_problem(state: &AppState, p: &UploadParams, calls: &[String]) -> Option<Response> {
     let max = state.max_route_bytes;
     let mut count = 0usize;
-    for e in p.calls.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for e in calls {
         count += 1;
         if e.len() > max {
             return Some(problem(StatusCode::BAD_REQUEST, "invalid-input", format!("calls entry exceeds {max} bytes (got {})", e.len()), &p.verb));
@@ -740,10 +782,7 @@ fn object_binding_gate_decide(
             Ok(true) => GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
-                detail: format!(
-                    "'{}' may not define or modify a verb on object '{obj}'",
-                    principal.label()
-                ),
+                detail: format!("may not define or modify a verb on object '{obj}'"),
             },
         },
         None => absent_object_decision(binding, obj),
@@ -1104,7 +1143,10 @@ async fn upload_module_inner(
     if let Some(resp) = route_too_long(&state, &p.verb) {
         return resp;
     }
-    if let Some(resp) = declared_bounds_problem(&state, &p) {
+    let Ok(call_entries) = declared_call_entries(raw_query.as_deref()) else {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", "calls is not valid UTF-8".to_string(), &p.verb);
+    };
+    if let Some(resp) = declared_bounds_problem(&state, &p, &call_entries) {
         return resp;
     }
     if body.len() > MAX_MODULE_BYTES {
@@ -1142,14 +1184,7 @@ async fn upload_module_inner(
         wall_clock_ms: p.wall_ms.unwrap_or(d.wall_clock_ms),
     }
     .clamped_to(&verb_limit_ceiling());
-    let allowed_calls: HashSet<String> = p
-        .calls
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| crate::registry::join_verb_alias(s).into_owned())
-        .collect();
+    let allowed_calls: HashSet<String> = call_entries.iter().map(|e| canonical_call_entry(e)).collect();
     let kind = parse_kind(p.kind.as_deref());
     // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec`
     // is strict (`public` | `owner`, anything else 400) and sets `execute` only.
@@ -1488,10 +1523,7 @@ async fn upload_module_inner(
                         StatusCode::FORBIDDEN
                     },
                     code: if who.is_anonymous() { "unauthorized" } else { "forbidden" },
-                    detail: format!(
-                        "'{}' may not replace the verb registered at '{verb}'",
-                        who.label()
-                    ),
+                    detail: format!("may not replace the verb registered at '{verb}'"),
                 });
             }
             // D2: an authorized non-owner replacement is a CODE grant, never an
@@ -1705,9 +1737,15 @@ async fn upload_module_inner(
                         None => e.to_string(),
                     };
                     let e = crate::egress::escape_for_audit(&e).into_owned();
+                    // A governed-creation refusal names no principal, so the line does.
+                    let principal_field = if matches!(err, InvokeError::Forbidden(_)) {
+                        format!(" principal='{}'", crate::egress::escape_field(who.label()))
+                    } else {
+                        String::new()
+                    };
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_MGMT,
-                        "warning: auto-create object '{obj}' failed: {e}"
+                        "warning: auto-create object '{obj}' failed: {e}{principal_field}"
                     );
                     // The backing object could not be materialized: nothing is deployed.
                     return Err(GateOrDeploy::Invoke(err));
@@ -2774,7 +2812,7 @@ fn property_op_locked(
             }
             match state.exec.verb_info(route) {
                 Some(info) => {
-                    let mut verb = verb_descriptor_json(state, &info);
+                    let mut verb = verb_descriptor_json(&info);
                     // ADR-0109 D6 c: the stamp's visible trace -- the ACTOR only,
                     // never the grant id (D10's rule); omitted when unstamped.
                     if let Some(st) = &info.elevated {
@@ -3077,7 +3115,7 @@ fn deny(
         problem(
             StatusCode::FORBIDDEN,
             "forbidden",
-            format!("'{}' may not access '{route}'", p.label()),
+            format!("may not access '{route}'"),
             route,
         )
     })
@@ -3687,3 +3725,15 @@ mod skipped_prepare_tests {
     }
 }
 
+#[cfg(test)]
+mod call_entry_tests {
+    use super::canonical_call_entry;
+
+    /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
+    #[test]
+    fn call_entries_join_the_verb_alias() {
+        for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
+            assert_eq!(canonical_call_entry(raw), want, "{raw:?}");
+        }
+    }
+}

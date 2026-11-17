@@ -63,8 +63,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
-  and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
-  bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
+  and **lend** the frame's unburned fuel to the shared pool at each compose call (`refund_fuel`) and
+  reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
+  ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
@@ -81,7 +82,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
   `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at` and `event.publish`
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
-  `GET` root yields a side-effect-free, cacheable tree). Deploy additionally rejects a function that
+  `GET` root yields a side-effect-free, cacheable tree). Each edge's kind is recorded at the record write
+  (`DeploymentRecord.action_calls`; a deploy, code replacement or rollback records it, policy/props/reown/restore keep it), and a call
+  over an edge recorded as a function whose target is now an action is refused too; an exact edge beats a `*:` pattern (ADR-0043). Deploy additionally rejects a function that
   declares a call to a currently-deployed action (`400 invalid-call-graph`, `validate_function_call_edges`)
   so a function's advertised call graph stays function-only. The declared call list may include
   **`*:<verbName>` patterns** (ADR-0043, feature `compose-patterns`: dynamic dispatch to any object's
@@ -144,7 +147,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
   RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 11 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
-  injectable seam, run off-reactor via `spawn_blocking`).
+  injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
   **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
   Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
   decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so

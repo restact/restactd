@@ -8,15 +8,17 @@ import { monotonicClock, wallClock } from '@bytecodealliance/preview2-shim/clock
 import { preopens, types } from '@bytecodealliance/preview2-shim/filesystem';
 import { error, poll, streams } from '@bytecodealliance/preview2-shim/io';
 import { insecure, insecureSeed, random } from '@bytecodealliance/preview2-shim/random';
-import * as compose from './imports/compose.js';
+import * as fuel from './imports/fuel.js';
 import * as host from './imports/host.js';
 import * as stubs from './imports/unstubbed.js';
+export { parseEnvelope } from './envelope.mjs';
 
 export const here = dirname(fileURLToPath(import.meta.url));
 
 export const imports = {
-  'rest-act:plugin/compose': compose, 'rest-act:plugin/host': host, 'rest-act:plugin/event': stubs.event,
+  'restactd:wasm-runner/fuel': fuel, 'rest-act:plugin/host': host, 'rest-act:plugin/event': stubs.event,
   'rest-act:plugin/identity': stubs.identity, 'rest-act:plugin/llm': stubs.llm, 'rest-act:plugin/object': stubs.object,
+  'rest-act:plugin/request': stubs.request, 'rest-act:plugin/response': stubs.response,
   'wasi:cli/environment': environment, 'wasi:cli/exit': exit, 'wasi:cli/stderr': stderr, 'wasi:cli/stdin': stdin, 'wasi:cli/stdout': stdout,
   'wasi:cli/terminal-input': terminalInput, 'wasi:cli/terminal-output': terminalOutput, 'wasi:cli/terminal-stderr': terminalStderr,
   'wasi:cli/terminal-stdin': terminalStdin, 'wasi:cli/terminal-stdout': terminalStdout,
@@ -68,14 +70,4 @@ export function runScript(artifact, { sha256, fuel = 10_000_000_000n, memory = 6
   new DataView(h.buffer).setBigUint64(44, BigInt(memory), true);
   h.set(artifact, 52);
   return h;
-}
-
-/** Parses VALIDATE's answer: version, sha256, import count, imports, artifact. */
-export function parseEnvelope(b) {
-  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  let at = 1 + 32;
-  const n = dv.getUint32(at, true);
-  at += 4;
-  for (let i = 0; i < n; i++) at += 2 + dv.getUint16(at, true);
-  return { sha256: b.subarray(1, 33), artifact: b.subarray(at) };
 }

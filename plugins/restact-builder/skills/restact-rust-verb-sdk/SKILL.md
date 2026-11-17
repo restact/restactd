@@ -118,7 +118,8 @@ A new verb is born owner-only (feature `verb-private-default`, ADR-0108); `&exec
 anyone invoke it, so add it for any verb other users must call.
 
 A composing verb must declare every call edge at deploy (`&calls=docs:wordCount`); an
-undeclared edge is `403` at invoke. The `restact-publish-verbs` skill (restact-client
+undeclared edge is `403` at invoke, and each edge's kind is recorded at deploy (redeploy a
+caller after a callee changes kind). The `restact-publish-verbs` skill (restact-client
 plugin, if installed) has a deploy helper; otherwise use raw curl as above.
 
 ## Failure modes

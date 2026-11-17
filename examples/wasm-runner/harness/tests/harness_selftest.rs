@@ -67,20 +67,39 @@ fn compiles_as_a_component(bytes: &[u8]) {
     wasmtime::component::Component::new(&e, bytes).expect("padded component compiles");
 }
 
-#[test]
-fn envelope_round_trips_and_the_run_header_has_its_documented_size() {
-    let mut b = vec![ENVELOPE_VERSION];
+fn envelope_bytes(version: u8, imports: &[&str], functions: Option<&[&str]>) -> Vec<u8> {
+    let mut b = vec![version];
     b.extend_from_slice(&[7u8; 32]);
-    b.extend_from_slice(&2u32.to_le_bytes());
-    for n in ["a:b/c@1.0.0", "wasi:cli/exit"] {
-        b.extend_from_slice(&(n.len() as u16).to_le_bytes());
-        b.extend_from_slice(n.as_bytes());
+    for list in std::iter::once(imports).chain(functions) {
+        b.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        for n in list {
+            b.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            b.extend_from_slice(n.as_bytes());
+        }
     }
     b.extend_from_slice(b"ARTIFACT");
+    b
+}
+
+#[test]
+fn envelope_round_trips_and_the_run_header_has_its_documented_size() {
+    let b = envelope_bytes(2, &["a:b/c@1.0.0", "wasi:cli/exit"], Some(&["a:b/c@1.0.0#f", "wasi:cli/exit#exit"]));
     let e = Envelope::parse(&b).unwrap();
     assert_eq!(e.imports, ["a:b/c@1.0.0", "wasi:cli/exit"]);
+    assert_eq!(e.functions, ["a:b/c@1.0.0#f", "wasi:cli/exit#exit"]);
     assert_eq!(e.artifact, b"ARTIFACT");
     assert_eq!(RunHeader::new(b"x", 1, 65536).encode().len(), frame::HEADER_LEN);
+}
+
+#[test]
+fn the_envelope_version_is_two() {
+    assert_eq!(ENVELOPE_VERSION, 2);
+}
+
+#[test]
+fn a_version_one_envelope_is_refused_with_the_version_message() {
+    let v1 = envelope_bytes(1, &["a:b/c@1.0.0"], None);
+    assert_eq!(Envelope::parse(&v1).unwrap_err(), "envelope version 1, expected 2");
 }
 
 #[test]
@@ -118,9 +137,7 @@ fn direct_mode_policy_gives_the_vector_verdict_for_every_entry() {
         let accepted = ours.result.is_ok();
         let gap = e.get("known_gap").is_some();
         // A known gap is a name restactd accepts and the runner refuses.
-        // A name restactd's deploy refuses despite its static allowlist is refused here too.
-        let deploy_refused = e.get("restactd_deploy").and_then(|v| v.as_str()) == Some("disallowed-import");
-        let want = e["runner"] == "accept" || (gap && !deploy_refused);
+        let want = e["runner"] == "accept" || gap;
         assert_eq!(accepted, want, "{name}: direct mode answered {:?}", ours.result.as_ref().err());
         if !accepted {
             assert_eq!(ours.err().message, frame::disallowed_import_message(name), "{name}");

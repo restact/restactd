@@ -133,6 +133,12 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.get-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
+        // A source-language verb deployed without `http=true` ends the invocation on any call of these.
+        "rest-act:plugin/request.method": trappable,
+        "rest-act:plugin/request.header": trappable,
+        "rest-act:plugin/response.set-status": trappable,
+        "rest-act:plugin/response.set-header": trappable,
+        "rest-act:plugin/response.set-content-type": trappable,
     },
 });
 
@@ -683,7 +689,7 @@ impl ExecCtx {
                 return Err(e.into());
             }
         };
-        let (component, pending) = match lazy.compile(&bytes, deadline) {
+        let (component, pending, lease) = match lazy.compile(&bytes, deadline) {
             Ok(x) => x,
             Err(f) => {
                 lead.finish(Shared::of_failure(&f));
@@ -701,8 +707,11 @@ impl ExecCtx {
         });
         // Written after the cache lock is free and the followers are released (ADR-0172 D9).
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+            crate::compile_cache::store_delay_pause();
             pending.store(disk);
         }
+        // Freed only now: the next worker to take the slot must find the entry on disk.
+        drop(lease);
         built
     }
 
@@ -1039,10 +1048,16 @@ pub(crate) fn fire_hook(
         // audit`: closes the newline vector, leaves spaces alone since
         // nothing follows this field).
         let e_str = e.to_string();
+        // A refusal's text names no principal, so the line names the registrant.
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_)) {
+            format!(" registrant='{}'", crate::egress::escape_field(&owner))
+        } else {
+            String::new()
+        };
         let e = crate::egress::escape_for_audit(&e_str);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-            "[hook {route}] not fired: {e}"
+            "[hook {route}] not fired: {e}{registrant_field}"
         );
     }
 }
@@ -1226,6 +1241,8 @@ struct HostState {
     call_stack: Arc<CallStack>,
     /// What THIS verb is permitted to call.
     allowed_calls: HashSet<String>,
+    /// The declared edges recorded as action calls; the rest of `allowed_calls` are function calls (ADR-0043).
+    action_calls: HashSet<String>,
     /// This verb's own id — the CONCRETE route this frame was invoked on
     /// (e.g. `ws/x:noisy` for a caller-invented `{id}` segment `x`). Used for
     /// cycle detection and error messages; NEVER for the guest-log line or
@@ -1350,6 +1367,12 @@ struct ObjData {
     inherited: BTreeMap<String, (String, serde_json::Value)>,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
+}
+
+/// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
+/// leaves nothing (ADR-0127 D5).
+fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
+    overlay.keys().any(|k| wrote.contains(k))
 }
 
 /// One foreign object's buffered state (ADR-0046).
@@ -1544,17 +1567,17 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // plane; a no-op without a governing anchor.
                     if !fresh.contains_key("$owner") {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
-                            // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
-                            // B-2(b)): `d.object_path` is the CALLER's written
+                            // ADR-0100 D10: `d.object_path` is the CALLER's written
                             // path (directly, or via a guest-composed route)
                             // -- can carry a raw newline, and it appears
                             // TWICE here: once quoted, and again inside
                             // `check_creation_gate`'s own error text -- whose
                             // ANCHOR branch also names the (different,
-                            // ancestor) governing prefix and the denied
-                            // principal's label, neither of them named by
-                            // `d.object_path` at all, so a targeted replace
-                            // of just that one value can never scrub them.
+                            // ancestor) governing prefix, which `d.object_path`
+                            // never names, so a targeted replace of just that
+                            // one value can never scrub it. The refusal text
+                            // names no principal, so the line carries the
+                            // denied principal as its own field.
                             // Escape the WHOLE rendered `e` once instead
                             // (`escape_for_audit`) -- this is a NEW, local
                             // copy of the text for THIS printed line only;
@@ -1563,17 +1586,18 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                             // path's live HTTP 403 `detail` byte-identically.
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
                             let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                            let who = crate::egress::escape_field(principal.label());
                             if created {
                                 tracing::warn!(
                                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e}) principal='{who}'",
                                     object_path_esc
                                 );
                             } else {
                                 // restact#375: an existing ownerless object, not a creation.
                                 tracing::warn!(
                                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e})",
+                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e}) principal='{who}'",
                                     object_path_esc
                                 );
                             }
@@ -2033,7 +2057,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
-                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, principal, &authz)
+                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
                     .and_then(|()| ctx.check_creation_gate(op, &merged, principal, incoming.contains_key("$policy")))
                     // An unresolvable policy is a store fault, answered before the grant rules in the
                     // JSON core's order and returned as such rather than as a discarded write.
@@ -2081,8 +2105,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     if matches!(&e, InvokeError::Unavailable(_)) {
                         return Err(e);
                     }
-                    // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
-                    // B-2(b)): `p.key` echoes TWICE here (once quoted, once
+                    // ADR-0100 D10: `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
                     // `check_object_write`'s error, which can carry a
                     // guest's own foreign `setAt` property name -- neither
@@ -2094,9 +2117,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     // reaches a live HTTP 403 `detail` byte-identically.
                     let key_esc = crate::egress::escape_field(&p.key);
                     let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                    let who = crate::egress::escape_field(principal.label());
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
+                        "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e}) principal='{who}'",
                         key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
@@ -2228,7 +2252,7 @@ fn bound_creation_admission(ctx: &ExecCtx, principal: &Principal, d: &mut ObjDat
     let verdict = match &d.ancestry_checked {
         Some(v) => v.clone(),
         None => {
-            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+            let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
             let v = match ctx.admit_creation_pending(
                 &d.object_path,
                 principal,
@@ -2271,7 +2295,8 @@ impl WasiView for HostState {
 /// implemented. wasmtime can call them with no matching `*_growing` approval (an overflowing table64
 /// delta, a memory growth the engine refuses before asking), so backing out "the last approved grow" would let a guest
 /// drain the tally. Failing closed costs nothing legitimate: pool slots are at least the ceiling, and
-/// an approved grow fails only past the guest's own declared maximum.
+/// a memory grow past the guest's own declared maximum is refused in `memory_growing` before it is
+/// charged, so an approved grow cannot fail for that reason (ADR-0171 D10).
 #[derive(Default)]
 struct LimitTally {
     mem: usize,
@@ -2283,8 +2308,14 @@ impl wasmtime::ResourceLimiter for HostState {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        // The engine would refuse this grow anyway and the guest's allocator would then abort, which
+        // classifies as a trap, not a memory limit. Refusing it here also keeps it off the tally.
+        if maximum.is_some_and(|m| desired > m) {
+            self.oom = true;
+            return Ok(false);
+        }
         // Memories never shrink, so `desired >= current`; the initial allocation arrives with
         // `current == 0`. Saturating so a hostile size cannot wrap the sum.
         let delta = desired.saturating_sub(current);
@@ -2564,6 +2595,13 @@ impl HostState {
         // Runs-as-caller: the composed verb is checked against the SAME caller,
         // and its authority is attenuated by THIS verb's effective set. The caller's
         // kind is threaded so a `function` can never compose an `action` (C2).
+        // An exact declared edge decides; with none, a `*:` pattern admitted the call, which is an action
+        // call (ADR-0043).
+        let edge_kind = if self.allowed_calls.contains(&verb) && !self.action_calls.contains(&verb) {
+            VerbKind::Function
+        } else {
+            VerbKind::Action
+        };
         let core_result = invoke_core(
             &self.ctx,
             &verb,
@@ -2579,6 +2617,7 @@ impl HostState {
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
+                edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
             },
         );
@@ -2794,7 +2833,7 @@ impl HostState {
         // confused deputy.
         // The bound object's buffered create is not in the owner's count yet; the call-time
         // count check adds it.
-        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
         self.ctx
             .object_set_at(&path, &name, value, &self.principal, pending)
             .map_err(object_write_error_to_ie)
@@ -2918,7 +2957,7 @@ impl HostState {
         let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
         ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
         // The delegation paths are reserved on every server, as for `set-at`.
-        data::write_stateless_refusal(&ctx.registry, &target, &self.principal, &crate::store::Attrs::new())
+        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
             .map_err(invoke_error_to_ie)?;
         let sha = crate::store::sha256_hex(&data);
         if bound {
@@ -2929,7 +2968,7 @@ impl HostState {
             // Default (`conditional`) level: the foreign write runs as the caller and commits
             // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
             // object's buffered create is not in the owner's count yet; the count check adds it.
-            let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
+            let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
             let cs = &self.call_stack;
             ctx.object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending, &|o| cs.inflight_of(o, &target))
                 .map_err(object_write_error_to_ie)?;
@@ -2946,7 +2985,7 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+        let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
         ctx.blob_write_gate(path, &self.principal, &d.stored_instance, None, true, staged, data.len() as u64, &inflight)
@@ -2984,9 +3023,9 @@ impl HostState {
         let pending_creates = d
             .foreign
             .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
             .count() as u64
-            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
+            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
         if !d.foreign.contains_key(path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -3101,7 +3140,7 @@ impl HostState {
         {
             let mut probe = BTreeMap::new();
             probe.insert(name.clone(), value.clone());
-            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &probe) {
+            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &probe) {
                 return Err(invoke_error_to_ie(e));
             }
         }
@@ -3114,9 +3153,9 @@ impl HostState {
         let pending_creates = d
             .foreign
             .iter()
-            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && leaves_set(&b.wrote, &b.attrs))
             .count() as u64
-            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
+            + u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs));
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -3267,7 +3306,7 @@ impl HostState {
         let ctx = self.ctx.clone();
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), serde_json::Value::from(String::new()));
-        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &incoming) {
+        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &incoming) {
             return Err(invoke_error_to_ie(e));
         }
         let d = match self.data.as_mut() {
@@ -3305,7 +3344,7 @@ impl HostState {
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
         // D1 step 4: an object stored in the invocation's view (the snapshot plus its writes).
-        if buf.stored.is_empty() && buf.wrote.is_empty() {
+        if buf.stored.is_empty() && !leaves_set(&buf.wrote, &buf.attrs) {
             return Err(ie("not-found", "object not found".into()));
         }
         // D1 step 5: the authority a `set-at` of the name needs. A non-reader is answered as at
@@ -3349,6 +3388,11 @@ impl HostState {
         }
         buf.attrs.remove(&name);
         buf.wrote.insert(name);
+        // A cancelled pending create is not counted, so its cached admission (the owner-count
+        // decision) is re-run when it is created again (ADR-0127 D5).
+        if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
+            buf.ancestry_admitted = false;
+        }
         Ok(())
     }
 }
@@ -3475,7 +3519,7 @@ impl rest_act::plugin::object::Host for HostState {
                 self.ctx.registry.resolve_property(&d.object_path, &name),
                 Some((p, _, p_def)) if p.scope == PropScope::Shared && p_def == d.def_path
             );
-            let in_view = !d.stored_instance.is_empty() || !d.wrote_instance.is_empty();
+            let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
             if !own_shared && !in_view {
                 return Err(ie("not-found", "object not found".into()));
             }
@@ -3533,6 +3577,10 @@ impl rest_act::plugin::object::Host for HostState {
                 // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
                 d.instance_attrs.remove(&name);
                 d.wrote_instance.insert(name);
+                // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
+                if d.pending_create && !leaves_set(&d.wrote_instance, &d.instance_attrs) {
+                    d.ancestry_checked = None;
+                }
                 Ok(())
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
@@ -3901,14 +3949,16 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
     None
 }
 
-/// `request` for every frame (ADR-0161 D6, D12): `method()` is the frame's method (the entry's at an
+/// `request` for every frame but a non-HTTP script frame, which traps (ADR-0161 D6, D12): `method()` is the frame's method (the entry's at an
 /// `invoke_http` root, else its kind's) and `header()` reads a declared name from the pairs the frame was handed.
 impl rest_act::plugin::request::Host for HostState {
-    fn method(&mut self) -> String {
-        self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string())
+    fn method(&mut self) -> wasmtime::Result<String> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::Method)?;
+        Ok(self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string()))
     }
-    fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
-        self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d))
+    fn header(&mut self, name: String) -> wasmtime::Result<std::result::Result<Option<String>, InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::RequestHeader)?;
+        Ok(self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d)))
     }
 }
 
@@ -3917,19 +3967,50 @@ impl HostState {
         let kind = self.kind;
         self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind))
     }
+
+    /// A script runner imports `request` and `response` for every verb, so only the frame's own
+    /// declaration counts: a frame that runs a script and is not an `http=true` frame traps on any
+    /// call (draft HTTP Verbs). Keyed on the script, so a frame with no HTTP state fails closed.
+    fn script_http_guard(&self, call: crate::http_verb::frame::HttpCall) -> wasmtime::Result<()> {
+        if self.script_heap.is_none() || self.http.as_ref().is_some_and(|h| h.is_http()) {
+            return Ok(());
+        }
+        let spelling = self.http.as_ref().map_or(crate::http_verb::frame::Spelling::JavaScript, |h| h.spelling());
+        Err(wasmtime::Error::new(HttpGlobalTrap(format!(
+            "{} is available only to a verb deployed with http=true",
+            spelling.call(call)
+        ))))
+    }
 }
 
+/// The trap a non-HTTP script verb's `request`/`response` call ends the invocation with; its
+/// message is the `500 trap` detail (ADR-0161 D6).
+#[derive(Debug)]
+struct HttpGlobalTrap(String);
+
+impl std::fmt::Display for HttpGlobalTrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HttpGlobalTrap {}
+
 /// The setters check each call against the deployed record and keep the first refusal for the
-/// frame (ADR-0161 D9, D11); a verb not deployed with `http=true` has no rules, so every call is refused.
+/// frame (ADR-0161 D9, D11); a Wasm verb not deployed with `http=true` has no rules, so every call is
+/// refused, and a script verb in that state traps.
 impl rest_act::plugin::response::Host for HostState {
-    fn set_status(&mut self, status: u16) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_status(status).map_err(|d| ie("invalid-verb-response", d))
+    fn set_status(&mut self, status: u16) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::SetStatus)?;
+        Ok(self.http_frame().call_set_status(status).map_err(|d| ie("invalid-verb-response", d)))
     }
-    fn set_header(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_header(&name, &value).map_err(|d| ie("invalid-verb-response", d))
+    fn set_header(&mut self, name: String, value: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::SetHeader)?;
+        Ok(self.http_frame().call_set_header(&name, &value).map_err(|d| ie("invalid-verb-response", d)))
     }
-    fn set_content_type(&mut self, value: String) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d))
+    fn set_content_type(&mut self, value: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::SetContentType)?;
+        Ok(self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d)))
     }
 }
 
@@ -4279,6 +4360,9 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
     match err.downcast::<StoreFaultTrap>() {
         Ok(StoreFaultTrap(e)) => return e,
         Err(back) => err = back,
+    }
+    if let Some(e) = err.downcast_ref::<HttpGlobalTrap>() {
+        return InvokeError::Trap(e.to_string());
     }
     if let Some(e) = err.downcast_ref::<PageTokenError>() {
         return match e {
@@ -4650,12 +4734,21 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
 /// capability set — which flows DOWN the tree as an intersection so a descendant
 /// never exceeds an ancestor — and its kind. A `function` caller may not reach an
 /// `action` (C2); the request root has no caller, so `kind` is `None` there.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CallerCtx {
     caps: CapSet,
     kind: Option<VerbKind>,
+    /// The edge that admitted this call, `None` for a root (ADR-0043).
+    edge: Option<CallEdge>,
     /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
     under_http: bool,
+}
+
+/// The declared edge a composed call travels, with the route of the verb that declared it.
+#[derive(Clone)]
+struct CallEdge {
+    kind: VerbKind,
+    caller: String,
 }
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
@@ -4806,6 +4899,17 @@ fn invoke_core_resolved(
         )));
     }
 
+    // An edge recorded as a function call refuses a target that is an action now, until the caller is
+    // written again (ADR-0043); after C5 and before the execute policy.
+    if let Some(edge) = &caller.edge {
+        if edge.kind == VerbKind::Function && dv.kind == VerbKind::Action {
+            return Err(InvokeError::FunctionSideEffect(format!(
+                "'{route}' is an action, but '{}' recorded this call as a function call when its record was last written; write '{}' again to record the edge's current kind",
+                edge.caller, edge.caller
+            )));
+        }
+    }
+
     // D7 is decided here, on the record that runs, so a callee redeployed as an action between a
     // caller's read and this one cannot run beneath an HTTP frame.
     if caller.under_http && dv.kind == VerbKind::Action {
@@ -4829,7 +4933,7 @@ fn invoke_core_resolved(
         return Err(if principal.is_anonymous() {
             InvokeError::Unauthorized
         } else {
-            InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
+            InvokeError::Forbidden(format!("may not execute '{route}'"))
         });
     }
 
@@ -5032,6 +5136,7 @@ fn invoke_core_resolved(
                 delegation_refusal: delegation_refusal.clone(),
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
+                action_calls: dv.action_calls.clone(),
                 verb: route.to_string(),
                 // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
                 // pattern, never the caller's concrete route — from
@@ -5224,6 +5329,40 @@ fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
 }
 
 #[cfg(test)]
+mod leaves_set_tests {
+    use super::leaves_set;
+    use crate::store::Attrs;
+    use std::collections::HashSet;
+
+    fn names(n: &[&str]) -> HashSet<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_tombstone_alone_leaves_nothing_set() {
+        assert!(!leaves_set(&names(&["n"]), &Attrs::new()));
+        assert!(!leaves_set(&HashSet::new(), &Attrs::new()));
+    }
+
+    #[test]
+    fn a_property_left_set_keeps_the_path_in_view() {
+        let mut a = Attrs::new();
+        a.insert("m".into(), serde_json::json!(1));
+        assert!(leaves_set(&names(&["n", "m"]), &a));
+    }
+
+    #[test]
+    fn a_binary_value_keeps_a_cancelled_path_in_view() {
+        let mut a = Attrs::new();
+        for k in super::data::BLOB_REF_KEYS {
+            a.insert((*k).to_string(), serde_json::json!("x"));
+        }
+        let wrote: HashSet<String> = super::data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()).chain(["n".to_string()]).collect();
+        assert!(leaves_set(&wrote, &a));
+    }
+}
+
+#[cfg(test)]
 mod worker_deadline_tests {
     use super::deadline_passed;
     use std::time::{Duration, Instant};
@@ -5285,6 +5424,9 @@ fn try_load_object_snapshot(
     // DIFFERENT keys; no lock is held across the guest run.
     let mut inherited = BTreeMap::new();
     let mut inherit_checked = HashSet::new();
+    // One memo for the loop, opened after the object's own read, so every memoised ancestor was read
+    // after it; within the loop a memo hit must be newer than the record it judges. Closes before return.
+    let _memo = data::AncestorMemoScope::open();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {
@@ -5405,6 +5547,7 @@ fn invoke_native(
         delegation_refusal: delegation_refusal.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
+        action_calls: dv.action_calls.clone(),
         verb: route.to_string(),
         // ADR-0100 D6 fix round (B1/B2): the host-minted deployed pattern,
         // never the caller's concrete route. Native verbs never call
@@ -6169,6 +6312,7 @@ fn run_tree(
     let root = CallerCtx {
         caps: CapSet::all(),
         kind: None,
+        edge: None,
         under_http: false,
     };
     let result = invoke_core_resolved(
@@ -6688,6 +6832,7 @@ mod llm_call_site_tests {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
             route_pattern: "ws/1/verbs/caller".to_string(),
             kind,
@@ -6897,6 +7042,7 @@ mod script_blob_read_tests {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "ws/1/verbs/reader".to_string(),
             route_pattern: "ws/1/verbs/reader".to_string(),
             kind,
