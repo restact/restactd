@@ -68,6 +68,13 @@ impl ReadLimiter {
         Ok(ReadPermit { _slot: slot, _permit: permit })
     }
 
+    /// A node permit only, whoever the caller is. For reads an anonymous sender starts by design (a webhook
+    /// delivery's pre-signature reads), where a share would let anonymous listings starve deliveries.
+    #[allow(clippy::result_large_err)] // the refusal is the response the handler returns as is
+    pub(crate) async fn acquire_node_only(&self, instance: &str) -> Result<ReadPermit, Response> {
+        self.acquire(false, instance).await
+    }
+
     /// `(node permits free, share slots free)`.
     #[cfg(test)]
     pub(crate) fn available(&self) -> (usize, usize) {
@@ -83,15 +90,18 @@ fn parse_count(var: &str, raw: &str) -> Result<Option<usize>, String> {
     if v == "off" {
         return Ok(None);
     }
-    let n = (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| v.parse::<usize>().ok())
-        .flatten()
-        .filter(|n| *n <= Semaphore::MAX_PERMITS);
-    match n {
-        Some(n) => Ok((n > 0).then_some(n)),
-        None => Err(format!(
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
             "{var}='{}' is not a whole number of reads, `0` or `off`; refusing to start",
             crate::egress::escape_field(raw)
+        ));
+    }
+    match v.parse::<usize>().ok().filter(|n| *n <= Semaphore::MAX_PERMITS) {
+        Some(n) => Ok((n > 0).then_some(n)),
+        None => Err(format!(
+            "{var}='{}' is too large (the most is {}), `0` or `off`; refusing to start",
+            crate::egress::escape_field(raw),
+            Semaphore::MAX_PERMITS
         )),
     }
 }

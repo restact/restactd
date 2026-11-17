@@ -301,7 +301,7 @@ pub(crate) struct AppState {
     /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
     /// ADR-0175: the bound on concurrent blocking store reads (listings, `?meta`, discovery, `/openapi.json`,
-    /// `:verb` property reads, the facet's list tools).
+    /// `:verb` property reads, event subscribes, a webhook delivery's pre-signature reads, the facet's list tools).
     pub(crate) read_limiter: std::sync::Arc<crate::read_limiter::ReadLimiter>,
     /// The per-node byte budget for buffered request bodies (ADR-0165); `None` is off.
     pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,

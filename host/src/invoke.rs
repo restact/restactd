@@ -111,16 +111,6 @@ where
     .await
 }
 
-/// Run `f` on the blocking pool with no permit at all, carrying the span and dispatch. For a store or
-/// transport read that no limiter covers, so it still stays off a runtime worker.
-pub(crate) async fn run_blocking_uncounted<F, R>(f: F) -> Result<R, tokio::task::JoinError>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    hop_holding((), f).await
-}
-
 /// [`run_blocking_read`], handing the permit back with the result so one permit can cover several
 /// consecutive hops of one request. A dropped request still leaves the permit with the running read.
 pub(crate) async fn run_blocking_read_keeping<F, R>(
@@ -1041,28 +1031,32 @@ async fn webhook_pipeline(
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
     let defining = state.exec.resolve_defining_route(route);
     v::check_route(route, defining.as_deref()).map_err(refuse)?;
+    // The steps that read the store before the signature is verified share one node permit: any anonymous
+    // sender can start them, so a full limiter refuses here, before either read (ADR-0175). No anonymous
+    // share, since senders are anonymous by design and a share would let listings starve deliveries.
+    let read_permit = state.read_limiter.acquire_node_only(route).await.map_err(Box::new)?;
     // Step 3: the real caller's execute check; the verb itself then runs as anonymous. `ExecutorReaders` is the
     // ReadersResolver, so a `readers:` matcher resolves here as at every other execute gate.
     // `readers:` matchers read the store and this runs before the signature check, so it stays off the reactor.
     let allowed = {
         let (state, route, principal) = (state.clone(), route.to_string(), principal.clone());
-        run_with_permit(InflightPermit(None), move || {
+        run_blocking_read_keeping(read_permit, move || {
             let readers = crate::executors::ExecutorReaders(state.exec.as_ref());
             state.exec.verb_policy(&route).is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers))
         })
         .await
     };
-    match allowed {
-        Ok(true) => {}
-        Ok(false) => {
-            let e = if principal.is_anonymous() {
-                InvokeError::Unauthorized
-            } else {
-                InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
-            };
-            return Err(Box::new(invoke_error_to_problem(route, e)));
-        }
+    let (allowed, read_permit) = match allowed {
+        Ok(r) => r,
         Err(j) => return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("execute check failed: {j}"), route))),
+    };
+    if !allowed {
+        let e = if principal.is_anonymous() {
+            InvokeError::Unauthorized
+        } else {
+            InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
+        };
+        return Err(Box::new(invoke_error_to_problem(route, e)));
     }
     let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme).ok_or_else(|| refuse(v::unavailable("not-bound")))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -1070,7 +1064,7 @@ async fn webhook_pipeline(
     // The reference read is a store call, so it runs off the reactor (ADR-0100 D4 carries the span across).
     let reference = {
         let (state, decl, route, owner) = (state.clone(), decl.clone(), route.to_string(), owner.to_string());
-        run_with_permit(InflightPermit(None), move || {
+        run_blocking_read(read_permit, move || {
             v::check_reference(state.secrets_mount.as_deref(), &decl, &route, &owner, |r| {
                 state.exec.object_get(r, &crate::wasm_exec::registrant_principal(&owner))
             })

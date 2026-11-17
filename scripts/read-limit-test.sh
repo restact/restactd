@@ -3,7 +3,8 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # The blocking-read limiter (ADR-0175): RESTACT_MAX_BLOCKING_READS and RESTACT_MAX_BLOCKING_READS_ANONYMOUS.
-# A covered read (listing, ?meta, discovery, /openapi.json, :verb property reads, the facet's list tools) takes a
+# A covered read (listing, ?meta, discovery, /openapi.json, :verb property reads, event subscribes, a webhook delivery's
+# pre-signature reads, the facet's list tools) takes a
 # read permit before it hops to the blocking pool and the blocking task keeps it until the read ends, so a request
 # that disconnects does not free capacity for the next one. A debug-build hook, RESTACT_TEST_READ_PAUSE_DIR, parks a
 # read inside the permit: it parks once <dir>/arm exists, writes <dir>/reached, and waits for <dir>/release.

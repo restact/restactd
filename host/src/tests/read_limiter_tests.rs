@@ -2,7 +2,7 @@
 //! pool and the blocking task keeps it until the read ends, so a dropped request cannot start reads
 //! faster than they finish. The limiter lives in the parent, above the `Executor` seam, so the
 //! process-isolation backend is covered by `scripts/read-limit-test.sh`.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::ok_expect)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -125,7 +125,7 @@ async fn tool(st: &Arc<AppState>, name: &str, arguments: Value) -> Value {
 
 /// Take a permit the way a covered read does, as a non-anonymous caller.
 async fn hold(st: &Arc<AppState>) -> crate::read_limiter::ReadPermit {
-    st.read_limiter.acquire(false, "").await.ok().expect("the test's own permit")
+    st.read_limiter.acquire(false, "").await.expect("the test's own permit")
 }
 
 fn assert_busy(r: &Resp, elapsed: Duration, what: &str) {
@@ -232,7 +232,7 @@ fn p3_share_follows_the_limit_but_is_still_checked() {
 #[tokio::test]
 async fn l1_a_full_node_answers_503_after_the_wait() {
     let lim = ReadLimiter::new(Some(1), None, WAIT);
-    let _held = lim.acquire(false, "").await.ok().expect("first permit");
+    let _held = lim.acquire(false, "").await.expect("first permit");
     let t = Instant::now();
     let resp = lim.acquire(false, "/v1/x").await.err().expect("the node is full");
     let elapsed = t.elapsed();
@@ -249,7 +249,7 @@ async fn l1_a_full_node_answers_503_after_the_wait() {
 #[tokio::test]
 async fn l2_a_full_share_refuses_at_once_and_leaves_authenticated_callers_alone() {
     let lim = ReadLimiter::new(Some(2), Some(1), Duration::from_secs(5));
-    let _anon = lim.acquire(true, "").await.ok().expect("the share's one slot");
+    let _anon = lim.acquire(true, "").await.expect("the share's one slot");
     let t = Instant::now();
     let resp = lim.acquire(true, "").await.err().expect("the share is full");
     assert!(t.elapsed() < Duration::from_secs(1), "an anonymous refusal never waits: {:?}", t.elapsed());
@@ -263,7 +263,7 @@ async fn l2_a_full_share_refuses_at_once_and_leaves_authenticated_callers_alone(
 #[tokio::test]
 async fn l3_an_abandoned_anonymous_wait_returns_its_share_slot() {
     let lim = Arc::new(ReadLimiter::new(Some(1), Some(1), Duration::from_secs(10)));
-    let held = lim.acquire(false, "").await.ok().expect("the node's one permit");
+    let held = lim.acquire(false, "").await.expect("the node's one permit");
     assert_eq!(lim.available(), (0, 1));
     let l2 = lim.clone();
     let waiter = tokio::spawn(async move { l2.acquire(true, "").await.is_ok() });
@@ -280,7 +280,7 @@ async fn l4_off_never_refuses() {
     for lim in [ReadLimiter::off(), ReadLimiter::new(None, Some(5), WAIT)] {
         let mut held = Vec::new();
         for i in 0..200 {
-            held.push(lim.acquire(i % 2 == 0, "").await.ok().expect("off never refuses"));
+            held.push(lim.acquire(i % 2 == 0, "").await.expect("off never refuses"));
         }
     }
 }
@@ -578,7 +578,7 @@ async fn s19_a_full_anonymous_share_answers_facet_list_verbs_429() {
     facet_share_cell("list_verbs").await;
 }
 
-// ---- the issue's cells -------------------------------------------------------------------------
+// ---- parked reads: a full limiter refuses, a dropped request keeps its permit, a waiter takes nothing ----
 
 #[tokio::test]
 async fn d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on() {

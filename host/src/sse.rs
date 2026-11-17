@@ -252,8 +252,8 @@ pub(crate) async fn sse_subscribe(
     use axum::response::sse::{KeepAlive, Sse};
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
-    // The read permit of the gate, kept across the floor read below (ADR-0175); a host topic has none.
-    let mut read_permit: Option<crate::read_limiter::ReadPermit> = None;
+    // The read permit, kept across every blocking hop of the subscribe below (ADR-0175).
+    let read_permit: crate::read_limiter::ReadPermit;
     if crate::wasm_exec::is_host_topic(topic) {
         // The host-reserved `@host/…` namespace (ADR-0048): no backing object,
         // so the read-ACL gate cannot apply — consume-only lifecycle
@@ -267,6 +267,12 @@ pub(crate) async fn sse_subscribe(
                 topic,
             );
         }
+        // The head and floor reads below park a thread on a shared-store transport, so a host topic takes
+        // a permit too, after the 401 so an unauthenticated caller learns nothing of how busy the node is.
+        read_permit = match state.acquire_read(principal, topic).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
     } else {
         // One read and one walk decide both the answer and whether it was a store fault, so a
         // fault is a 503 and never the denial's 404. The read parks its thread on PostgreSQL, so it runs
@@ -278,7 +284,7 @@ pub(crate) async fn sse_subscribe(
         let (exec, who, t) = (state.exec.clone(), principal.clone(), topic.to_string());
         let verdict = match crate::invoke::run_blocking_read_keeping(permit, move || exec.object_directly_readable_checked(&t, &who)).await {
             Ok((v, p)) => {
-                read_permit = Some(p);
+                read_permit = p;
                 v
             }
             Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe gate task failed: {j}"), topic),
@@ -339,26 +345,11 @@ pub(crate) async fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     // The snapshot reads the shared log's head (and its replay) on a cross-node transport, so it takes the
-    // gate's permit onto the blocking pool and gets it back for the floor read (ADR-0175).
-    let live = match read_permit.take() {
-        Some(permit) => {
-            let (bus, t) = (state.event_bus.clone(), topic.to_string());
-            match crate::invoke::run_blocking_read_keeping(permit, move || bus.subscribe_live(&t, after)).await {
-                Ok((live, p)) => {
-                    read_permit = Some(p);
-                    live
-                }
-                Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe task failed: {j}"), topic),
-            }
-        }
-        // A host topic has no object and takes no read permit, but its snapshot reads the same transport.
-        None => {
-            let (bus, t) = (state.event_bus.clone(), topic.to_string());
-            match crate::invoke::run_blocking_uncounted(move || bus.subscribe_live(&t, after)).await {
-                Ok(live) => live,
-                Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe task failed: {j}"), topic),
-            }
-        }
+    // permit onto the blocking pool and gets it back for the later reads (ADR-0175).
+    let (bus, t) = (state.event_bus.clone(), topic.to_string());
+    let (live, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || bus.subscribe_live(&t, after)).await {
+        Ok(r) => r,
+        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe task failed: {j}"), topic),
     };
     let Ok(crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head, pre_head }) = live else {
         return head_unavailable_problem(topic);
@@ -367,16 +358,12 @@ pub(crate) async fn sse_subscribe(
     // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
     // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
     // snapshot, so a change racing the subscribe can only withhold more.
-    // The floor read is a store read too, so it takes the gate's permit onto the blocking pool.
-    let floor = match read_permit {
-        Some(permit) => {
-            let (exec, t) = (state.exec.clone(), topic.to_string());
-            match crate::invoke::run_blocking_read(permit, move || exec.replay_floor(&t)).await {
-                Ok(f) => f,
-                Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe floor task failed: {j}"), topic),
-            }
-        }
-        None => state.exec.replay_floor(topic),
+    // The floor read is a store read too, so it takes the permit onto the blocking pool. A `?scope=subtree`
+    // stream's own head read follows, under the same permit, which then returns.
+    let (exec, t) = (state.exec.clone(), topic.to_string());
+    let (floor, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || exec.replay_floor(&t)).await {
+        Ok(r) => r,
+        Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe floor task failed: {j}"), topic),
     };
     let floor = match floor {
         Ok(f) => f,
@@ -497,7 +484,12 @@ pub(crate) async fn sse_subscribe(
     type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
     let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> =
         if subtree_scope && !crate::wasm_exec::is_host_topic(topic) {
-            let Ok((subtree_rx, subtree_head)) = state.event_bus.subscribe_subtree_live(topic) else {
+            let (bus, t) = (state.event_bus.clone(), topic.to_string());
+            let sub = match crate::invoke::run_blocking_read(read_permit, move || bus.subscribe_subtree_live(&t)).await {
+                Ok(r) => r,
+                Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe task failed: {j}"), topic),
+            };
+            let Ok((subtree_rx, subtree_head)) = sub else {
                 return head_unavailable_problem(topic);
             };
             let subtree_bus = state.event_bus.clone();
