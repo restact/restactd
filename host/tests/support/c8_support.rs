@@ -58,7 +58,8 @@ fn b64(bytes: &[u8]) -> String {
 
 fn mint_with(secret: &[u8], sub: &str) -> String {
     let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = b64(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#).as_bytes());
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = b64(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#).as_bytes());
     let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
     mac.update(format!("{h}.{p}").as_bytes());
     let sig = b64(&mac.finalize().into_bytes());

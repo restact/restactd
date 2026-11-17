@@ -106,7 +106,7 @@ nodes_ready() {
 ports_free() {
   local i
   for i in $(seq 1 50); do
-    [ -z "$(test_host_listeners "$PORT_A")$(test_host_listeners "$PORT_B")" ] && return 0
+    test_host_port_in_use "$PORT_A" || test_host_port_in_use "$PORT_B" || return 0
     sleep 0.1
   done
   return 1
@@ -181,10 +181,10 @@ pg_sql() { # one SQL statement -> stdout, unaligned
 }
 mint() { # $1 = subject -> HS256 JWT signed with $SECRET
   python3 - "$1" "$SECRET" <<'PY'
-import hmac,hashlib,base64,json,sys
+import hmac,hashlib,base64,json,sys,time
 b=lambda x: base64.urlsafe_b64encode(x).rstrip(b'=').decode()
 h=b(json.dumps({"alg":"HS256","typ":"JWT"},separators=(',',':')).encode())
-p=b(json.dumps({"sub":sys.argv[1]},separators=(',',':')).encode())
+p=b(json.dumps({"sub":sys.argv[1],"exp":int(time.time())+86400},separators=(',',':')).encode())
 s=b(hmac.new(sys.argv[2].encode(),(h+'.'+p).encode(),hashlib.sha256).digest())
 print(f"{h}.{p}.{s}")
 PY

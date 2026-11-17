@@ -25,6 +25,10 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "mcp_bearer_per_host"
+required-features = ["mcp"]
+
+[[test]]
 name = "mcp_debug_log_leak"
 required-features = ["mcp"]
 

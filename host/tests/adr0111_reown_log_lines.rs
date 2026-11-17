@@ -60,7 +60,7 @@ const FORGED_PATH_ESC: &str = "things/x\\x0afatal\\x20c7sforged";
 
 fn mint_hs256(sub: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": 9_999_999_999u64}).to_string());
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400}).to_string());
     let signing_input = format!("{header}.{payload}");
     let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET.as_bytes()).expect("hmac key");
     mac.update(signing_input.as_bytes());

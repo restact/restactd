@@ -343,20 +343,41 @@ async fn a_caught_refusal_is_still_a_500() {
     });
 }
 
-/// A setter called from a verb deployed without `http=true` is refused, naming the call and the
-/// declaration it needs. Negative: the verb's own `invoke` still runs normally without the call.
+/// Any call of `request` or `response` from a verb deployed without `http=true` ends the invocation as a trap,
+/// caught or not. Control: the same verb without the call runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_setter_in_a_non_http_verb_is_refused_naming_http_true() {
-    let src = "def invoke(i):\n    response.set_status(201)\n    return 'x'\n";
-    each_backend!("t13s", "kind=action", src, |st, route, be| {
-        let d = match st.exec.invoke(&route, None, &alice(), Vec::new()) {
-            Err(InvokeError::Refused { code, detail }) => {
-                assert_eq!(code, "invalid-verb-response", "[{be}] {detail}");
-                detail
-            }
-            other => panic!("[{be}] expected a refusal, got {other:?}"),
-        };
-        assert!(d.contains("response.set_status") && d.contains("http=true"), "[{be}] {d}");
+async fn a_global_call_in_a_non_http_verb_traps() {
+    let calls = [
+        "request.method()",
+        "request.header('x-a')",
+        "response.set_status(201)",
+        "response.set_header('Content-Language', 'en')",
+        "response.set_content_type('text/plain')",
+    ];
+    for (n, call) in calls.iter().enumerate() {
+        let plain = format!("def invoke(i):\n    {call}\n    return 'RAN_OK'\n");
+        let caught = format!("def invoke(i):\n    try:\n        {call}\n    except Exception:\n        return 'RAN_OK'\n    return 'RAN_OK'\n");
+        for (label, src) in [("plain", plain), ("caught", caught)] {
+            each_backend!(&format!("t13s{n}{}", &label[..1]), "kind=action", &src, |st, route, be| {
+                match st.exec.invoke(&route, None, &alice(), Vec::new()) {
+                    Err(InvokeError::Trap(m)) => {
+                        let name = call.split('(').next().unwrap_or(call);
+                        assert!(!m.contains("RAN_OK"), "[{be}] {call} ({label}): {m}");
+                        assert!(m.contains(name) && m.contains("http=true") && !m.contains("backtrace"), "[{be}] {call} ({label}): {m}");
+                    }
+                    other => panic!("[{be}] {call} ({label}): expected a trap, got {other:?}"),
+                }
+            });
+        }
+    }
+}
+
+/// Control: a verb that never touches either global runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_http_verb_that_touches_neither_global_still_runs() {
+    each_backend!("t13s9", "kind=action", "def invoke(i):\n    return 'RAN_OK'\n", |st, route, be| {
+        let out = st.exec.invoke(&route, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] {e:?}"));
+        assert_eq!(String::from_utf8_lossy(&out), "RAN_OK", "[{be}]");
     });
 }
 
@@ -379,17 +400,6 @@ async fn request_header_refuses_an_undeclared_name() {
         let e = run(&st, &route, "POST", "").expect_err("an undeclared header name is refused");
         let s = format!("{e:?}");
         assert!(s.contains("invalid-input") && s.contains("request_headers"), "[{be}] {s}");
-    });
-}
-
-/// In mode `0x01` (a verb that is not an HTTP verb) `request.method()` is the synthetic request's
-/// method.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_request_global_in_a_non_http_verb() {
-    let src = "def invoke(i):\n    return request.method()\n";
-    each_backend!("t13v", "kind=action", src, |st, route, be| {
-        let out = st.exec.invoke(&route, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] {e:?}"));
-        assert_eq!(String::from_utf8_lossy(&out), "POST", "[{be}] an action's synthetic method");
     });
 }
 
@@ -501,17 +511,6 @@ async fn a_declared_request_header_the_request_lacks_reads_none() {
     });
 }
 
-/// In a verb that is not an HTTP verb, `request.header` refuses every name, naming the call and `http=true`.
-#[tokio::test(flavor = "multi_thread")]
-async fn request_header_in_a_non_http_verb_names_the_call_and_http_true() {
-    let src = "def invoke(i):\n    return str(request.header('x-a'))\n";
-    each_backend!("t15b", "kind=action", src, |st, route, be| {
-        let e = st.exec.invoke(&route, None, &alice(), Vec::new()).expect_err("request.header refuses every name here");
-        let s = format!("{e:?}");
-        assert!(s.contains("invalid-input") && s.contains("request.header") && s.contains("http=true"), "[{be}] {s}");
-    });
-}
-
 async fn post_headers(st: &Arc<AppState>, route: &str, headers: &[(&str, &str)]) -> Out {
     let mut b = Request::builder()
         .method("POST")
@@ -564,6 +563,38 @@ async fn a_composed_child_declaring_the_same_name_reads_none_in_python() {
         assert!(o.text.contains("p=alpha"), "[{be}] control: {}", o.text);
         let tail = o.text.split(";c=").nth(1).unwrap_or_else(|| panic!("[{be}] {}", o.text));
         assert!(tail.contains("None") && !tail.contains("alpha"), "[{be}] the child reads none: {}", o.text);
+    }
+}
+
+/// The callee frame's own declaration decides: a plain function composed from an HTTP root traps on its own
+/// `request.method()`, while an HTTP function composed from a plain root reads its own method.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_callee_frames_own_declaration_decides_the_trap_in_python() {
+    for backend in backends() {
+        let be = backend.name;
+        let Some(py) = py_runner() else { return };
+        let st = open(backend.store.clone(), &py);
+        let u = uniq("t15g").replace('-', "");
+        let (plain, root) = (format!("{u}c:run"), format!("{u}p:run"));
+        deploy(&st, &plain, "kind=function", "def invoke(i):\n    return request.method()\n").await;
+        let src = format!("def handle(i):\n    return {{'body': 'c=' + compose('{plain}', '')}}\n");
+        deploy(&st, &root, &format!("{HTTP_ACTION}&calls={plain}"), &src).await;
+        match run(&st, &root, "POST", "") {
+            // The callee's trap reaches the root's runner as a guest-visible error with code `trap`.
+            Err(InvokeError::Trap(m)) => assert!(m.contains("request.method") && m.contains("http=true"), "[{be}] {m}"),
+            Err(InvokeError::Guest { code, message: m }) => {
+                assert_eq!(code, "trap", "[{be}] {m}");
+                assert!(m.contains("request.method") && m.contains("http=true"), "[{be}] {m}")
+            }
+            other => panic!("[{be}] a plain callee's method() must trap the tree, got {other:?}"),
+        }
+
+        let (http_kid, plain_root) = (format!("{u}k:run"), format!("{u}r:run"));
+        deploy(&st, &http_kid, HTTP_FUNCTION, "def handle(i):\n    return {'body': request.method()}\n").await;
+        let src = format!("def invoke(i):\n    return 'c=' + compose('{http_kid}', '')\n");
+        deploy(&st, &plain_root, &format!("kind=action&calls={http_kid}"), &src).await;
+        let out = st.exec.invoke(&plain_root, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] control: {e:?}"));
+        assert!(String::from_utf8_lossy(&out).contains("c=GET"), "[{be}] control: {}", String::from_utf8_lossy(&out));
     }
 }
 

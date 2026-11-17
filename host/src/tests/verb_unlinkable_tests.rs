@@ -501,7 +501,9 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
 #[test]
 fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation() {
     const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
-    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9999999999u64}), SECRET.as_bytes());
+    // A real host with the default 7-day lifetime cap: `exp` must sit within it.
+    let exp = crate::store::now_unix() + 86_400;
+    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), SECRET.as_bytes());
     let case = &cases()[0];
     let route = format!("{}:probe", tag());
     let dir = seeded_dir(|fs| seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]})));

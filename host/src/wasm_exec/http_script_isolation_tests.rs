@@ -41,6 +41,20 @@ struct Tier {
     returned_replaces: &'static str,
     undefined_keeps: &'static str,
     both: &'static str,
+    /// A plain verb's `invoke` that makes one call: `@@` is replaced with the call expression.
+    plain: &'static str,
+    /// The same, with the call inside the language's own catch.
+    plain_caught: &'static str,
+    /// The call expressions: the method, a header read and each setter.
+    calls: [&'static str; 5],
+    /// A plain verb that writes `disc/<n>` and then calls `request.method()`; `@P` is the path.
+    write_then_call: &'static str,
+    /// The same write without the call.
+    write_only: &'static str,
+    /// A plain verb answering what `disc/<n>` holds, `none` when it is absent.
+    read: &'static str,
+    /// A plain verb that never touches either global.
+    untouched: &'static str,
 }
 
 const JS: Tier = Tier {
@@ -54,6 +68,13 @@ const JS: Tier = Tier {
     returned_replaces: "function handle(i){ response.setStatus(202); return {status: 201}; }",
     undefined_keeps: "function handle(i){ response.setStatus(202); return {status: undefined}; }",
     both: "function invoke(i){ return 'invoke-ran'; }\nfunction handle(i){ return {body: 'handle-ran'}; }",
+    plain: "function invoke(i){ @@; return 'ran'; }",
+    plain_caught: "function invoke(i){ try { @@; } catch (e) { return 'caught'; } return 'ran'; }",
+    calls: ["request.method()", "request.header('x-a')", "response.setStatus(201)", "response.setHeader('Content-Language', 'en')", "response.setContentType('text/plain')"],
+    write_then_call: "function invoke(i){ obj.setAt('@P', 'k', 'v'); request.method(); return 'ran'; }",
+    write_only: "function invoke(i){ obj.setAt('@P', 'k', 'v'); return 'ran'; }",
+    read: "function invoke(i){ try { var v = obj.getAt('@P', 'k'); return v === undefined || v === null ? 'none' : String(v); } catch (e) { return 'none'; } }",
+    untouched: "function invoke(i){ return 'ran'; }",
 };
 
 const PY: Tier = Tier {
@@ -67,6 +88,13 @@ const PY: Tier = Tier {
     returned_replaces: "def handle(i):\n    response.set_status(202)\n    return {'status': 201}\n",
     undefined_keeps: "def handle(i):\n    response.set_status(202)\n    return {'status': None}\n",
     both: "def invoke(i):\n    return 'invoke-ran'\ndef handle(i):\n    return {'body': 'handle-ran'}\n",
+    plain: "def invoke(i):\n    @@\n    return 'ran'\n",
+    plain_caught: "def invoke(i):\n    try:\n        @@\n    except Exception:\n        return 'caught'\n    return 'ran'\n",
+    calls: ["request.method()", "request.header('x-a')", "response.set_status(201)", "response.set_header('Content-Language', 'en')", "response.set_content_type('text/plain')"],
+    write_then_call: "def invoke(i):\n    obj.set_at('@P', 'k', 'v')\n    request.method()\n    return 'ran'\n",
+    write_only: "def invoke(i):\n    obj.set_at('@P', 'k', 'v')\n    return 'ran'\n",
+    read: "def invoke(i):\n    try:\n        v = obj.get_at('@P', 'k')\n        return 'none' if v is None else str(v)\n    except Exception:\n        return 'none'\n",
+    untouched: "def invoke(i):\n    return 'ran'\n",
 };
 
 /// What a caller sees: the outcome's parts, or the problem the edge would serve.
@@ -90,8 +118,9 @@ fn answer(r: Result<HttpOutcome, InvokeError>) -> Answer {
     }
 }
 
-/// Deploy `src` as an HTTP action on `be` and invoke it once. `None` when the runner is not built.
-fn run(t: &Tier, be: Be, src: &str) -> Option<Answer> {
+/// An executor for `t` on `be` over a fresh filesystem store; `None` when the runner is not built. `atomic`
+/// is the consistency level, which the worker inherits.
+fn rig(t: &Tier, be: Be, atomic: bool) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
     let runner = match std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(t.runner_rel)) {
         Ok(b) => b,
         Err(_) => {
@@ -102,7 +131,8 @@ fn run(t: &Tier, be: Be, src: &str) -> Option<Answer> {
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
     store.page_token_key(&[7u8; 32]).expect("page-token key");
-    let inner = WasmtimeExecutor::new(store).expect("executor");
+    let mut inner = WasmtimeExecutor::new(store).expect("executor");
+    inner.set_atomic_invocation(atomic);
     inner.register_script_runtime(t.media, &runner).expect("register the runner");
     let exec: Arc<dyn Executor> = match be {
         Be::InProc => Arc::new(inner),
@@ -114,16 +144,21 @@ fn run(t: &Tier, be: Be, src: &str) -> Option<Answer> {
         }
     };
     exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([crate::http_verb::TOKEN_HANDLERS.to_string()])));
+    Some((exec, dir))
+}
+
+/// Deploy `src` as an action on `exec`: an HTTP verb when `http`, a plain one otherwise. `data` grants `object`.
+fn deploy(exec: &Arc<dyn Executor>, t: &Tier, be: Be, src: &str, http: bool, data: bool) -> String {
     let route = format!("scr{}:run", NEXT.fetch_add(1, Ordering::SeqCst));
     let opts = DeployOptions {
-        http: Some(HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }),
+        http: http.then(|| HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }),
         kind: VerbKind::Action,
         limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
         allowed_calls: Default::default(),
         source_media_type: t.media.to_string(),
         policy: Policy::default_for("alice"),
         grant_compose: false,
-        grant_data: false,
+        grant_data: data,
         grant_event: false,
         grant_llm: false,
         produces: None,
@@ -137,7 +172,25 @@ fn run(t: &Tier, be: Be, src: &str) -> Option<Answer> {
         stamp: Default::default(),
     };
     exec.deploy_source(&route, src.as_bytes(), opts).unwrap_or_else(|e| panic!("[{}/{be:?}] deploy: {e:?}", t.name));
+    route
+}
+
+/// Deploy `src` as an HTTP action on `be` and invoke it once. `None` when the runner is not built.
+fn run(t: &Tier, be: Be, src: &str) -> Option<Answer> {
+    let (exec, _dir) = rig(t, be, false)?;
+    let route = deploy(&exec, t, be, src, true, false);
     Some(answer(exec.invoke_http(&route, Some(VerbKind::Action), &who(), Vec::new(), entry("POST"))))
+}
+
+/// Invoke a deployed plain verb once, as the edge would answer it: the output text, or the problem.
+fn call_plain(exec: &Arc<dyn Executor>, route: &str) -> Result<String, (u16, String, String)> {
+    match exec.invoke(route, Some(VerbKind::Action), &who(), Vec::new()) {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) => {
+            let (s, c, d, _) = super::http_isolation_tests::served(e);
+            Err((s, c, d))
+        }
+    }
 }
 
 /// Both backends' answers for `src`; the in-process one is returned first. `None` when the runner is missing.
@@ -218,4 +271,91 @@ fn a_js_bad_return_and_a_caught_refusal_are_the_same_500_under_isolation() {
 #[test]
 fn a_js_returned_status_replaces_and_an_undefined_one_keeps_the_setters_under_isolation() {
     replace_and_keep(&JS);
+}
+
+// ---- a script verb that is not an HTTP verb holds neither global ----
+
+/// Both backends, the same problem each: any call of either global in a plain verb ends the invocation as `500 trap`.
+fn plain_trap(t: &Tier, route_src: &str) {
+    for be in [Be::InProc, Be::Proc] {
+        let Some((exec, _dir)) = rig(t, be, false) else { return };
+        let route = deploy(&exec, t, be, route_src, false, false);
+        let r = call_plain(&exec, &route);
+        let (s, c, d) = r.as_ref().expect_err(&format!("[{}/{be:?}] the call must end the invocation, got {r:?}", t.name)).clone();
+        assert_eq!((s, c.as_str()), (500, "trap"), "[{}/{be:?}] {route_src}: {d}", t.name);
+        // The detail names the call as the verb's language spells it, and the declaration it needs.
+        let spelled = t.calls.iter().map(|c| c.split('(').next().unwrap_or(c)).find(|n| route_src.contains(n)).expect("a known call");
+        assert!(d.contains(spelled) && d.contains("http=true") && !d.contains("backtrace"), "[{}/{be:?}] {spelled}: {d}", t.name);
+    }
+}
+
+/// `method()`, `header(name)` and each setter in a plain verb are `500 trap`, caught or not, on both backends.
+/// Kills: a plain frame that still answers the synthetic request or refuses with `invalid-verb-response`.
+fn every_call_traps_in_a_plain_verb(t: &Tier) {
+    for call in t.calls {
+        plain_trap(t, &t.plain.replace("@@", call));
+        plain_trap(t, &t.plain_caught.replace("@@", call));
+    }
+}
+
+/// A trap discards the frame's writes; the control (no global call) commits them, so the cell sees the write path work.
+/// Kills: a trap that leaves an earlier `object.set-at` committed.
+fn a_trap_discards_the_frames_writes(t: &Tier) {
+    for be in [Be::InProc, Be::Proc] {
+        let Some((exec, _dir)) = rig(t, be, true) else { return };
+        let reader = deploy(&exec, t, be, &t.read.replace("@P", "disc/r"), false, true);
+        let trapper = deploy(&exec, t, be, &t.write_then_call.replace("@P", "disc/r"), false, true);
+        let (s, c, _) = call_plain(&exec, &trapper).expect_err("the verb traps");
+        assert_eq!((s, c.as_str()), (500, "trap"), "[{}/{be:?}]", t.name);
+        assert_eq!(call_plain(&exec, &reader).as_deref(), Ok("none"), "[{}/{be:?}] the trapped frame's write is discarded", t.name);
+
+        let writer = deploy(&exec, t, be, &t.write_only.replace("@P", "disc/w"), false, true);
+        assert_eq!(call_plain(&exec, &writer).as_deref(), Ok("ran"), "[{}/{be:?}] control: the same write without the call commits", t.name);
+        let wreader = deploy(&exec, t, be, &t.read.replace("@P", "disc/w"), false, true);
+        assert_eq!(call_plain(&exec, &wreader).as_deref(), Ok("v"), "[{}/{be:?}] control: the write is readable", t.name);
+    }
+}
+
+/// Controls: a plain verb that never touches the globals answers 200, and an `http=true` verb's `method()` and
+/// setters still work, on both backends.
+fn plain_without_calls_and_http_with_calls_still_work(t: &Tier) {
+    for be in [Be::InProc, Be::Proc] {
+        let Some((exec, _dir)) = rig(t, be, false) else { return };
+        let route = deploy(&exec, t, be, t.untouched, false, false);
+        assert_eq!(call_plain(&exec, &route).as_deref(), Ok("ran"), "[{}/{be:?}] a plain verb that touches no global", t.name);
+    }
+    let src = if t.media == "text/javascript" {
+        "function handle(i){ response.setStatus(201); return {body: request.method()}; }"
+    } else {
+        "def handle(i):\n    response.set_status(201)\n    return {'body': request.method()}\n"
+    };
+    let Some((a, p)) = both(t, src) else { return };
+    let want: Answer = Ok((201, Vec::new(), None, "POST".into()));
+    assert_eq!(a, want, "[{}/in-process] an http=true verb keeps both globals", t.name);
+    assert_eq!(p, want, "[{}/process]", t.name);
+}
+
+#[test]
+fn a_py_plain_verbs_global_calls_trap_on_both_backends() {
+    every_call_traps_in_a_plain_verb(&PY);
+}
+#[test]
+fn a_js_plain_verbs_global_calls_trap_on_both_backends() {
+    every_call_traps_in_a_plain_verb(&JS);
+}
+#[test]
+fn a_py_trap_in_a_plain_verb_discards_its_writes() {
+    a_trap_discards_the_frames_writes(&PY);
+}
+#[test]
+fn a_js_trap_in_a_plain_verb_discards_its_writes() {
+    a_trap_discards_the_frames_writes(&JS);
+}
+#[test]
+fn py_controls_a_plain_verb_without_calls_and_an_http_verb_with_them() {
+    plain_without_calls_and_http_with_calls_still_work(&PY);
+}
+#[test]
+fn js_controls_a_plain_verb_without_calls_and_an_http_verb_with_them() {
+    plain_without_calls_and_http_with_calls_still_work(&JS);
 }

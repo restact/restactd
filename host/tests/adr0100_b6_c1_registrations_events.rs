@@ -1186,7 +1186,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "[{} {} -> {}] firing failed: {e}",
+        fragment: "[{} {} -> {}] firing failed: {e}{registrant}",
         level: "error",
         // Rule 8: guest-authored text (a verb's own thrown error, via
         // `InvokeError`'s Display) — targets the guest-text literal,
@@ -1365,7 +1365,8 @@ fn mint_hs256(secret: &str, sub: &str) -> String {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#));
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#));
     let mut mac = <Hmac<Sha256>>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))

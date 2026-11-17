@@ -13,7 +13,14 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 
 - `test_host_kill_port [port [comm-glob [signal]]]` stops **only** a `restactd*` process (command basename)
   listening on that port; anything else is reported and left alone. Suites never kill by binary
-  path (it takes out every host on the machine, other sessions' included).
+  path (it takes out every host on the machine, other sessions' included). A host under
+  `RESTACT_ISOLATION=process` is non-dumpable, so lsof cannot see it: a suite kills the pid it
+  started, and `test_host_adopt PID [port]` records it so this function stops it too. A hidden host
+  with no registered pid is reported and left alone, never guessed at from its parentage.
+  `test_host_kill_locked` stops one through `$RESTACT_DATA_DIR/locks/data-dir.lock`, only when
+  `/proc/locks` shows the recorded pid holding that file's flock; that is what `make kill` falls back
+  to. `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills
+  any `restactd` left in that group.
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
   that is not a restactd, instead of the suite waiting out its healthz timeout against it.
 - On macOS the helper defaults `RESTACT_WORKER_CONFINEMENT=off` (there is no Landlock; the isolation default `required` would refuse to start). An explicit value wins.
@@ -27,7 +34,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap
   calls `run_dir_finish "$rc"` after the host stops. It is removed on success and kept, with its path printed,
   on failure, an interrupt or a timeout. `make check-suite-run-dirs` rejects a fixed `/tmp` path.
-- `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`.
+- `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`. For an isolating host, which lsof cannot see, also pass `RESTACT_DATA_DIR`: the pid comes from the directory's lock, and is signalled only when the port is still bound and the process is a restactd.
 - `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and `m12-listen.sh` needs `HTTP_PORT` (18081); each reaps a stale `restact mcp` bridge there.
 
 ## Setup & build

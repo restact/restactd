@@ -185,6 +185,9 @@ fn print_test_probe() {
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
+    // Non-dumpable before anything is read, stdin included (ADR-0178).
+    boot::apply_worker_dumpable()?;
+
     // The ancestor-creation guard's switch comes from the parent only; a worker without it is a
     // broken spawn and refuses to start (stderr only: stdout carries the response).
     let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())
@@ -255,6 +258,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             install_worker_compile(&mut exec, root, c, worker_child_domain(&req.confinement)).map_err(|m| anyhow::anyhow!(m))?;
         }
         exec.set_ancestry_guard(ancestry_guard);
+        // The worker holds neither the egress nor the secrets settings; the parent's resolved values are
+        // the only source, so a verb's writes meet the same born-governed and mount rules as in process.
+        exec.adopt_worker_hand_over(req.egress_connector_prefix.clone(), req.secrets_mount_pattern.clone());
         if let Some(ms) = req.deadline_unix_ms {
             exec.set_compile_cache_deadline(ms);
         }

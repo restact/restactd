@@ -24,7 +24,7 @@ WR_HARNESS_MANIFEST := examples/wasm-runner/harness/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -62,7 +62,7 @@ build-wasm-runner: ## Build the wasm-runner pair (compiler + runtime components,
 
 .PHONY: test-wasm-runner
 test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both feature sets, then the harness against the built pair
-	EXAMPLES="demo word-count netizen" ./scripts/build-examples.sh
+	EXAMPLES="demo word-count netizen http-probe" ./scripts/build-examples.sh
 	cargo test --locked --manifest-path $(WR_MANIFEST)
 	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
 	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)
@@ -92,8 +92,8 @@ run-release: ## Run the host (release) on :8080, with the built-in site and the 
 	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
-kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
-	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
+kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
+	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"; test_host_kill_locked "$$p"
 
 ##@ Test / lint / CI gates
 .PHONY: test
@@ -500,6 +500,10 @@ compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and C
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
 
+.PHONY: worker-env-test
+worker-env-test: ## The isolation worker's environment is rebuilt from an allowlist
+	./scripts/worker-env-test.sh
+
 .PHONY: object-binding-test
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
@@ -556,6 +560,10 @@ transport-test: build ## Host allowlist + cross-origin checks + non-loopback bin
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
 
+.PHONY: identity-scrub-test
+identity-scrub-test: build ## Refusal details a verb can read name no principal: JS and Python probes plus the data-plane bodies, both backends
+	./scripts/identity-scrub-test.sh
+
 .PHONY: replay-floor-test
 replay-floor-test: build ## Event replay stops at an authorization change: policy, ancestor policy (changed or deleted) and reown (online and offline), the gap rule, durable restart, both backends (ADR-0158)
 	./scripts/replay-floor-test.sh
@@ -590,6 +598,10 @@ connection-limit-test: build ## Connection bounds: open-connection cap (reset at
 .PHONY: body-budget-test
 body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
 	./scripts/body-budget-test.sh
+
+.PHONY: read-limit-test
+read-limit-test: build ## Blocking-read limiter (RESTACT_MAX_BLOCKING_READS): 503 when full, the permit outlives a dropped client, the anonymous share (429), off switch, boot lines and refusals, both backends
+	./scripts/read-limit-test.sh
 
 .PHONY: response-budget-test
 response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIGHT_RESPONSE_BYTES): 503 for a safe response that does not fit, unsafe waits, SSE replay charged, off switch, boot refusal, both backends
@@ -629,7 +641,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m14-http-verbs.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m15-bearer-per-host.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 

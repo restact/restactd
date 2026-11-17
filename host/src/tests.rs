@@ -37,6 +37,8 @@ pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
+pub(crate) mod object_read_shares_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;
@@ -334,3 +336,10 @@ pub(crate) mod spans_tests;
 /// The worker confinement plan (ADR-0177): the pure ruleset plan, and a re-exec'd probe child under the real kernel domain.
 #[cfg(test)]
 pub(crate) mod confine_tests;
+/// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
+#[cfg(test)]
+pub(crate) mod read_limiter_tests;
+
+/// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
+#[cfg(test)]
+pub(crate) mod frames_tests;

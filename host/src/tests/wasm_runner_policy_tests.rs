@@ -198,20 +198,23 @@ fn marked_entries_are_refused_by_restactd_as_invalid_names() {
     }
 }
 
-/// The vector's `restactd_deploy` marker names exactly the imports restactd's deploy refuses on its own
-/// (the HTTP interfaces, which the host grants to no verb), so the harness's direct mode may expect a
-/// refusal there and nowhere else.
+/// The vector's `host_rule` marker names exactly the imports restactd grants by the `http` declaration rule
+/// (`is_http_import`), and the runner accepts every one of them: the rule is the host's, not the runner's.
 #[test]
-fn the_deploy_marker_names_exactly_the_imports_restactd_deploys_refuse() {
+fn the_http_marker_names_exactly_restactds_http_imports() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/wasm-runner/tests/import-policy.json");
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut marked = 0;
     for e in doc["entries"].as_array().unwrap() {
         let name = e["import"].as_str().unwrap();
-        let marker = e.get("restactd_deploy");
-        assert!(
-            marker.is_none() || marker.and_then(Value::as_str) == Some("disallowed-import"),
-            "{name}: restactd_deploy must be absent or the string \"disallowed-import\""
-        );
-        assert_eq!(marker.is_some(), crate::wasm_exec::is_http_import(name), "{name}: the marker and restactd's deploy rule disagree");
+        let marker = e.get("host_rule");
+        assert!(marker.is_none() || marker.and_then(Value::as_str) == Some("http"), "{name}: host_rule must be absent or the string \"http\"");
+        assert_eq!(marker.is_some(), crate::wasm_exec::is_http_import(name), "{name}: the marker and restactd's HTTP import rule disagree");
+        if marker.is_some() {
+            marked += 1;
+            assert_eq!(e["runner"], "accept", "{name}: the runner must accept an import a host grants by the http rule");
+            assert!(e.get("known_gap").is_none(), "{name}: an http-rule import is no known gap");
+        }
     }
+    assert!(marked >= 2, "the vector lost its http-rule entries");
 }

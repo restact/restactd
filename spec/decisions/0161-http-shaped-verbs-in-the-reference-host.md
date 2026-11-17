@@ -17,7 +17,7 @@ Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D
 until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
 pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
-kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -177,10 +177,13 @@ Several of the draft's rules meet the engine as it stands:
     that imports either without `http=true` is refused `400 invalid-input` naming `http`. While the
     token is off, the import is refused as one the host does not grant.
   - **Script verbs.** A script verb's runner imports both interfaces (D16), so for a script verb only
-    the declaration counts. A setter called from a frame whose verb is not an HTTP verb is a sticky
-    `invalid-verb-response`, and `request.header` returns `invalid-input` for every name. Each
-    detail names the call actually made and the declaration it needs, for example
-    "response.setStatus is available only to a verb deployed with http=true".
+    the declaration counts. In a script verb deployed without `http=true`, any call of `request` or
+    `response`, `method()` included, ends the invocation `500` `trap` at the host boundary (draft
+    HTTP Verbs, "Verb code"). The frame's own verb decides: a non-HTTP callee composed from an HTTP
+    root traps, an HTTP callee composed from a plain root does not. The trap discards the frame's
+    buffered writes. The message names the call and the declaration it needs, for example
+    "request.method is available only to a verb deployed with http=true". While the
+    `verb-http-handler` token is off, every script verb is in that state.
 - **D7 — An HTTP verb composes functions only, in this version.**
   - **At deployment.** `http=true` together with a declared call to a deployed action, or with a
     `*:` pattern, is refused `400 invalid-call-graph`.
@@ -410,7 +413,7 @@ Several of the draft's rules meet the engine as it stands:
     this rule.
   - **The globals.** Both modes expose `request.method()`, `request.header()`, and
     `response.setStatus()`, `setHeader()` and `setContentType()` (Python: `set_status` and so on),
-    through the host's rules. A script's own top-level `const response` or `let request` shadows the
+    through the host's rules; in mode `0x01` any call ends the invocation (D6). A script's own top-level `const response` or `let request` shadows the
     global in either mode, as a Python assignment does.
 
 ### Webhook verification
@@ -908,11 +911,13 @@ Several of the draft's rules meet the engine as it stands:
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
   token, so a lost claim aborts the commit.
 - **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user
-  on the same store, so a sandbox escape can read the parent's environment and 0600 files, commit
-  any writes, and still be answered 500. Verifying in the parent gives both backends one behaviour
+  on the same store, so a sandbox escape can read the server user's 0600 files (and, on PostgreSQL, the
+  database URL), commit any writes, and still be answered 500. The parent and every worker are
+  non-dumpable under process isolation, so an escape reads neither the parent's environment nor its
+  memory (ADR-0178). Verifying in the parent gives both backends one behaviour
   and keeps the key out of the worker, but contains no escape (ADR-0119's threat bound). A follow-up
   narrows what a worker holds: no `RESTACT_SECRETS_TOKEN_FILE` (the mount pattern comes in
-  `WireRequest`), `PR_SET_DUMPABLE` 0 in the parent, a review of the compile-cache key it hands the
+  `WireRequest`), a review of the compile-cache key it hands the
   worker, and uid, landlock or seccomp separation weighed.
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
   publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's

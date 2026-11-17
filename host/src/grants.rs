@@ -1048,7 +1048,7 @@ enum Bearer {
 /// signature and expiry, then `aud`.
 async fn classify_bearer(state: &Arc<AppState>, token: &str) -> Bearer {
     if let Some(secret) = state.jwt_secret.as_deref() {
-        if crate::auth::is_verified_delegated(token, secret, now_unix()) {
+        if crate::auth::is_verified_delegated(token, secret, now_unix(), state.jwt_max_ttl) {
             return Bearer::Confined(None);
         }
     }

@@ -37,8 +37,8 @@
 #   mcp      cli/**, examples/js-runner/** (scripts/lib/** is already in the common set).
 #   wasm_runner  the wasm-runner job (the pair's tests): examples/wasm-runner/**, wit/**, rust-toolchain.toml,
 #            scripts/build-wasm-runner.sh, scripts/build-examples.sh, Makefile and .github/workflows/ci.yml; the host files the harness parses or builds (host/src/wasm_exec/lifecycle.rs,
-#            host/src/wasm_exec/component_count.rs, host/src/wasi_limits.rs); and its three fixture verbs (examples/demo, word-count, netizen). Unlike the four
-#            above, the rest of the common set does not trigger it. The host's Wasmtime pin is not a trigger: the
+#            host/src/wasm_exec/component_count.rs, host/src/wasi_limits.rs); and its four fixture verbs (examples/demo, word-count, netizen, http-probe). Unlike the otel,
+#            postgres, plugins_e2e and mcp jobs above, the rest of the common set does not trigger it. The host's Wasmtime pin is not a trigger: the
 #            lockstep in scripts/release/wasm-runner-test.sh (the `static` job's release-static) holds it.
 # Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
 # ~30 core host files use the facade, so that would trigger otel on nearly every host PR):
@@ -59,7 +59,7 @@ while IFS= read -r p || [ -n "$p" ]; do
       core
       case "$p" in Makefile|rust-toolchain.toml|wit/*|.github/workflows/ci.yml) wasm=true ;; esac
       continue ;;
-    examples/wasm-runner/*|examples/demo/*|examples/word-count/*|examples/netizen/*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasm_exec/component_count.rs|host/src/wasi_limits.rs) wasm=true ;;
+    examples/wasm-runner/*|examples/demo/*|examples/word-count/*|examples/netizen/*|examples/http-probe/*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasm_exec/component_count.rs|host/src/wasi_limits.rs) wasm=true ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
     host/src/openapi_doc.rs|host/src/discovery.rs|host/src/registrations.rs) plugins=true; mcp=true ;;

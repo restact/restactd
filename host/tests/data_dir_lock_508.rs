@@ -507,12 +507,12 @@ fn fd_holders(path: &Path) -> Vec<String> {
     out
 }
 
-/// Whether any thread of `pid` is running or runnable (state R).
-fn has_running_thread(pid: u32) -> bool {
+/// Whether a thread of `pid` other than its main one is running or runnable (state R).
+fn has_running_extra_thread(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return false;
     };
-    tasks.flatten().any(|t| {
+    tasks.flatten().filter(|t| t.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) != Some(pid)).any(|t| {
         std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| {
             s.rsplit_once(')')
                 .and_then(|(_, rest)| rest.trim_start().chars().next())
@@ -553,7 +553,7 @@ fn host_with_a_spinning_worker(d: &Path, runner: &Path) -> (Host, Vec<u32>) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let w = children_of(a.pid());
-        if w.iter().any(|&p| has_running_thread(p)) {
+        if w.iter().any(|&p| has_running_extra_thread(p)) {
             return (a, w);
         }
         assert!(Instant::now() < deadline, "no worker child of {} appeared; stderr:\n{}", a.pid(), a.stderr());

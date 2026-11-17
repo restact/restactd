@@ -30,11 +30,17 @@ class Stderr {
 const stderr = new Stderr();
 
 const imports = {
-  'rest-act:plugin/compose': { invoke: (verb, input) => new TextEncoder().encode(`called:${verb}:${new TextDecoder().decode(input)}`) },
+  // Per-frame form: all the lent fuel comes back, and settle has no ledger to tell.
+  'restactd:wasm-runner/fuel': {
+    compose: (verb, input, lent) => ({ reply: { tag: 'ok', val: new TextEncoder().encode(`called:${verb}:${new TextDecoder().decode(input)}`) }, back: lent }),
+    settle: () => {},
+  },
   'rest-act:plugin/host': { log: () => {} },
   'rest-act:plugin/event': family('event', ['publish']),
   'rest-act:plugin/identity': family('identity', ['actor', 'claim', 'groups', 'invoker', 'isAnonymous', 'roles', 'scopes', 'subject']),
   'rest-act:plugin/llm': family('llm', ['complete']),
+  'rest-act:plugin/request': family('request', ['header', 'method']),
+  'rest-act:plugin/response': family('response', ['setContentType', 'setHeader', 'setStatus']),
   'rest-act:plugin/object': family('object', ['get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'remove', 'removeAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'shape', 'shapeAt']),
   'wasi:cli/environment': { getEnvironment: () => [] },
   'wasi:cli/exit': { exit: (s) => { throw new Error(`exit ${JSON.stringify(s)}`); } },
