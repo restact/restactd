@@ -431,6 +431,153 @@ async fn s12_subscribe_answers_503_when_the_read_limiter_is_full() {
     assert_eq!(subscribe(&st, "/v1/doc").await.status, StatusCode::OK);
 }
 
+/// [`subscribe`] as `who`; a refusal's body is read, an opened stream is dropped unread.
+async fn subscribe_as(st: &Arc<AppState>, uri: &str, who: Option<&str>) -> Resp {
+    let mut b = Request::builder().method("GET").uri(uri).header(header::HOST, "localhost").header(header::ACCEPT, "text/event-stream");
+    if let Some(w) = who {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {}", mint(w)));
+    }
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+    if resp.status() == StatusCode::OK {
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        drop(resp);
+        return Resp { status, headers, body: String::new() };
+    }
+    read_resp(resp).await
+}
+
+/// A transport that records, per head read, the thread it ran on and how many node read permits were free.
+struct HeadProbe {
+    limiter: Arc<ReadLimiter>,
+    seen: std::sync::Mutex<Vec<(std::thread::ThreadId, usize)>>,
+}
+
+impl HeadProbe {
+    fn install(st: &Arc<AppState>) -> Arc<HeadProbe> {
+        let probe = Arc::new(HeadProbe { limiter: st.read_limiter.clone(), seen: Default::default() });
+        st.event_bus.set_transport(probe.clone());
+        probe
+    }
+    fn seen(&self) -> Vec<(std::thread::ThreadId, usize)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl crate::events::EventTransport for HeadProbe {
+    fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+        0
+    }
+    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+        (Vec::new(), 0)
+    }
+    fn try_head(&self) -> Option<u64> {
+        self.seen.lock().unwrap().push((std::thread::current().id(), self.limiter.available().0));
+        Some(0)
+    }
+    fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+        false
+    }
+    fn replay_mark(&self) -> Option<(String, u64)> {
+        None
+    }
+}
+
+/// A head read parks its thread on PostgreSQL, so each runs on the blocking pool while the subscribe holds
+/// its read permit: the stream's own head and the `?scope=subtree` stream's.
+fn assert_head_reads(probe: &HeadProbe, want: usize, what: &str) {
+    let rt = std::thread::current().id();
+    let seen = probe.seen();
+    assert_eq!(seen.len(), want, "{what}: the transport's head reads were not all seen: {seen:?}");
+    assert!(seen.iter().all(|(t, _)| *t != rt), "{what}: a head read ran on the runtime thread: {seen:?}");
+    assert!(seen.iter().all(|(_, free)| *free == 0), "{what}: a head read ran without the subscribe's read permit: {seen:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit() {
+    let (st, _store) = built(false, 1, None, WAIT);
+    let probe = HeadProbe::install(&st);
+    assert_eq!(subscribe(&st, "/v1/doc").await.status, StatusCode::OK);
+    assert_head_reads(&probe, 1, "object topic");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_permit() {
+    let (st, _store) = built(false, 1, None, WAIT);
+    let probe = HeadProbe::install(&st);
+    assert_eq!(subscribe(&st, "/v1/doc?scope=subtree").await.status, StatusCode::OK);
+    assert_head_reads(&probe, 2, "subtree scope");
+    until("the permit to return", || st.read_limiter.available().0 == 1).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_is_full() {
+    let (st, _store) = built(false, 1, None, WAIT);
+    let probe = HeadProbe::install(&st);
+    let held = hold(&st).await;
+    let t = Instant::now();
+    let r = subscribe_as(&st, "/v1/doc?scope=subtree", None).await;
+    assert_busy(&r, t.elapsed(), "a subtree subscribe");
+    assert!(probe.seen().is_empty(), "a refused subscribe read the log head: {:?}", probe.seen());
+    drop(held);
+    assert_eq!(subscribe(&st, "/v1/doc?scope=subtree").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check() {
+    let (st, _store) = built(true, 1, None, WAIT);
+    let free = subscribe_as(&st, "/v1/@host/probe", Some("alice")).await;
+    assert_eq!(free.status, StatusCode::OK, "a host-topic subscribe with a free permit");
+    until("the host-topic subscribe's permit to return", || st.read_limiter.available().0 == 1).await;
+    let held = hold(&st).await;
+    let t = Instant::now();
+    let r = subscribe_as(&st, "/v1/@host/probe", Some("alice")).await;
+    assert_busy(&r, t.elapsed(), "a host-topic subscribe");
+    // The 401 comes first: an unauthenticated caller learns nothing about how busy the node is.
+    let t = Instant::now();
+    let anon = subscribe_as(&st, "/v1/@host/probe", None).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", anon.body);
+    assert!(t.elapsed() < Duration::from_millis(40), "the 401 waited for a read permit: {:?}", t.elapsed());
+    assert_eq!(st.read_limiter.available().0, 0, "the refusals took no permit");
+    drop(held);
+}
+
+#[tokio::test]
+async fn s17_a_full_anonymous_share_answers_an_event_subscribe_429() {
+    let (st, _store) = built(true, 2, Some(1), Duration::from_secs(10));
+    let Ok(share) = st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
+    let t = Instant::now();
+    let r = subscribe_as(&st, "/v1/doc", None).await;
+    assert!(t.elapsed() < Duration::from_secs(5), "refused at once, not after the wait: {:?}", t.elapsed());
+    assert_quota(&r, "an anonymous subscribe");
+    assert_eq!(subscribe_as(&st, "/v1/doc", Some("alice")).await.status, StatusCode::OK, "an authenticated subscribe is spared");
+    drop(share);
+}
+
+async fn facet_share_cell(name: &str) {
+    let (st, _store) = built(true, 2, Some(1), Duration::from_secs(10));
+    let Ok(share) = st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
+    let t = Instant::now();
+    let v = tool(&st, name, json!({})).await;
+    assert!(t.elapsed() < Duration::from_secs(5), "{name}: refused at once, not after the wait: {:?}", t.elapsed());
+    assert_eq!(v["result"]["isError"], json!(true), "{name}: {v}");
+    assert_eq!(v["result"]["structuredContent"]["status"], json!(429), "{name}: {v}");
+    assert_eq!(v["result"]["structuredContent"]["restact_code"], json!("quota"), "{name}: {v}");
+    drop(share);
+}
+
+#[tokio::test]
+async fn s18_a_full_anonymous_share_answers_facet_list_objects_429() {
+    facet_share_cell("list_objects").await;
+}
+
+#[tokio::test]
+async fn s19_a_full_anonymous_share_answers_facet_list_verbs_429() {
+    facet_share_cell("list_verbs").await;
+}
+
 // ---- the issue's cells -------------------------------------------------------------------------
 
 #[tokio::test]
@@ -487,14 +634,15 @@ async fn d3_a_request_dropped_while_waiting_holds_and_reads_nothing() {
 
 #[tokio::test]
 async fn a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers() {
-    let (st, store) = built(true, 2, Some(1), Duration::from_secs(1));
+    // A wait far longer than the bound below, so a refusal that waited fails the bound on any loaded machine.
+    let (st, store) = built(true, 2, Some(1), Duration::from_secs(10));
     let park = park_next_query(&store);
     let st2 = st.clone();
     let parked = tokio::spawn(async move { send(&st2, "GET", "/v1", None).await });
     park.wait_reached().await;
     let t = Instant::now();
     let r = send(&st, "GET", "/v1", None).await;
-    assert!(t.elapsed() < Duration::from_millis(500), "refused at once, not after the wait: {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5), "refused at once, not after the wait: {:?}", t.elapsed());
     assert_quota(&r, "a second anonymous listing");
     assert_eq!(send(&st, "GET", "/v1", Some("alice")).await.status, StatusCode::OK, "an authenticated listing still runs");
     park.release();

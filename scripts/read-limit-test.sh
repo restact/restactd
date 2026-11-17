@@ -163,7 +163,9 @@ matrix() {
   [ "$(curl -s -o /dev/null -w '%{http_code}' "$B/readyz")" = 200 ] && ok "B3 /readyz answers" || bad "B3 /readyz did not answer 200"
 
   say "[$label] B4 a killed client does not return the permit"
-  kill "$LAST_BG" 2>/dev/null; pkill -P "$LAST_BG" 2>/dev/null; sleep 0.5
+  # curl is the subshell's child: kill it first, since once the subshell is gone `pkill -P` finds nothing and curl lives on.
+  pkill -P "$LAST_BG" 2>/dev/null; kill "$LAST_BG" 2>/dev/null; sleep 0.5
+  pgrep -f "curl .*$B/v1\$" >/dev/null && bad "B4 the dropped client's curl is still running" || ok "B4 the client is really gone"
   g="$(get /v1)"; [ "$(f1 "$g")" = 503 ] && ok "B4 after the client is gone the permit is still held (503)" || bad "B4 wanted 503 after the kill, got: $g"
   release
   got=
