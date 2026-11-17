@@ -9371,13 +9371,14 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 //
 // AUTHZ/DELEG-ACTOR is gated on `identity-actor` (a server advertises it only alongside
 // `delegated-tokens`, D12). A JS verb reads `caller.actor()` and reports `{s, a}`:
-// `actor()` returns bob in a direct call, a composition hop, a switched frame, a hook fired by
-// a delegated write, a firing of a registration made under delegation, and a stamped verb
-// invoked by bob's OWN bearer; it returns none under bob's own bearer elsewhere, under alice's
-// own, and anonymous. (The asynchronous-operation leg is covered by the host's own tests: the
-// draft makes it "where supported" and the suite has no portable way to detect support.)
-// Run with `RESTACT_CONFORMANCE_REQUIRE_FEATURES=identity-actor` to make "not advertised" a
-// FAIL, so a case written ahead of its implementation cannot pass by skipping.
+// `actor()` returns the actor (`delegated` unless the host discloses, then bob) in a direct call,
+// a composition hop, a switched frame, a hook fired by a delegated write, a firing of a
+// registration made under delegation, and a stamped verb invoked by bob's OWN bearer; it returns
+// none under bob's own bearer elsewhere, under alice's own, and anonymous. (The
+// asynchronous-operation leg is covered by the host's own tests: the draft makes it "where
+// supported" and the suite has no portable way to detect support.) Run with
+// `RESTACT_CONFORMANCE_REQUIRE_FEATURES=identity-actor` to make "not advertised" a FAIL, so a
+// case written ahead of its implementation cannot pass by skipping.
 
 const ACTOR_PROBE_SRC: &[u8] = br#"function invoke(i){ var r = JSON.stringify({s: caller.subject() || null, a: caller.actor() || null}); return r; }"#;
 
@@ -9487,7 +9488,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
                 stored(&any(c).send("PUT", &format!("/v1/{coll}/dg"), &hj, Some(br#"{"v":"1"}"#))?)?;
                 if !poll_body(c, ah, &mark, &actor_reading(Some("bob")).unwrap_or_default(), 15)? {
-                    return Err(format!("the hook fired by a delegated write never reported actor=bob; last: {}", seen_of(c)));
+                    return Err(format!("the hook fired by a delegated write never reported the delegated actor; last: {}", seen_of(c)));
                 }
                 want(&seen_of(c), Some("alice"), Some("bob"), "a hook fired by a delegated write")?;
             }
