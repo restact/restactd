@@ -147,7 +147,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
   RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 11 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
-  injectable seam, run off-reactor via `spawn_blocking`).
+  injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
   **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
   Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
   decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so

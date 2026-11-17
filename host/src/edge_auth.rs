@@ -18,8 +18,8 @@ use crate::*;
 /// authenticates (and a genuinely-bad token then yields a 401 there or via the
 /// no-secret path — a present-but-invalid token never silently becomes anonymous).
 ///
-/// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
-/// reactor via `spawn_blocking`.
+/// `async` because the OIDC step may wait on a JWKS fetch, which it does without blocking the
+/// reactor or holding a blocking-pool thread.
 /// ADR-0100 D4: records onto whatever `restact.auth` span is already
 /// CURRENT, rather than minting its own — this function is shared by every
 /// authenticated call site. The span itself is
@@ -139,10 +139,22 @@ pub(crate) async fn authenticate_request_inner(
         if let Some(token) = verifier.extract_bearer(headers) {
             let verifier = verifier.clone();
             let now = store::now_unix();
-            // The verify is sync + may block on a JWKS fetch — run it off the
-            // async reactor.
-            match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
+            // A key the host lacks waits on the async side for the fetch already running, so it holds
+            // no blocking thread and stops when the request does.
+            match verifier.verify_async(token, now).await {
                 Ok(Ok(p)) => return reserve_subject(state, p, "oidc", D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
+                // The host cannot decide the token yet: never a fall-through to HS256 or anonymous, and
+                // no log line per request (the access log records the 503).
+                Ok(Err(oidc::OidcError::KeysBusy)) => {
+                    let mut resp = problem(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        "the server is fetching its identity provider's keys; retry later".into(),
+                        "",
+                    );
+                    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+                    return Err(resp);
+                }
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
