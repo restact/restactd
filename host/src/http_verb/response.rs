@@ -174,10 +174,8 @@ fn is_attr_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b)
 }
 
-/// A character a file name may not hold: control, format, unassigned, private-use, line or paragraph
-/// separator, or a space separator other than U+0020. A format character can make a name display as
-/// another (a right-to-left override turns `fdp.exe` around); Cn also covers what this Unicode version
-/// leaves unassigned, so a newer format character is refused rather than passed.
+/// A format character can make a name look like another (a right-to-left override turns `fdp.exe`
+/// around); Cn makes a host on an older Unicode table refuse a newer character instead of passing it.
 fn is_refused_name_char(c: char) -> bool {
     use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
     match c.general_category() {

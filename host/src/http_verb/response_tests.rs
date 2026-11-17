@@ -275,6 +275,7 @@ fn disposition_refuses_forbidden_filename_characters() {
         "attachment; filename*=UTF-8''a%00b",
         "attachment; filename*=UTF-8''a%0Ab",
         "attachment; filename*=UTF-8''a%7Fb",
+        "attachment; filename*=UTF-8''a%C2%9Bb",
     ] {
         refused(rebuild_content_disposition(bad));
     }
