@@ -588,3 +588,170 @@ fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
     assert!(text.contains("peer:before=allowed"), "baseline: an unconfined process reads the holder's environ; {text}");
     assert!(text.contains("peer:after=denied"), "a process in its own domain must not read a sibling domain's environ; {text}");
 }
+
+// ---- the socket filter (seccomp) ----
+//
+// `ConfinePlan::apply` installs the filter after the Landlock domain, its rules chosen by the plan's store kind: an
+// Fs (or Mem) worker may create no AF_INET/AF_INET6 socket; a PG worker may create TCP and UDP sockets, AF_UNIX
+// sockets and whatever name resolution needs, and nothing else. A refusal is EACCES or EPERM, never a kill.
+//
+// `io_uring_setup` is not probed here: rustix declares it `unsafe` and the workspace forbids `unsafe`, so the
+// refusal of the three io_uring calls is left to the implementer's own rule-table test.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod socket_filter {
+    use super::*;
+    use rustix::net::{AddressFamily, Protocol, SocketFlags, SocketType};
+    use std::collections::BTreeMap;
+
+    const SOCK_ENV: &str = "RESTACT_CONFINE_SOCK_PROBE";
+    const EPERM: i32 = 1;
+    const EACCES: i32 = 13;
+
+    /// `(name, family, type, protocol, flags)`; protocol 0 is the family's default.
+    type Cell = (&'static str, u16, u32, u32, bool);
+
+    const CELLS: &[Cell] = &[
+        ("inet_tcp", 2, 1, 0, false),
+        ("inet_tcp_ipproto_tcp", 2, 1, 6, false),
+        ("inet6_tcp", 10, 1, 0, false),
+        ("inet_udp", 2, 2, 0, false),
+        ("inet_udp_ipproto_udp", 2, 2, 17, false),
+        ("inet6_udp", 10, 2, 0, false),
+        ("unix_stream", 1, 1, 0, false),
+        ("unix_dgram", 1, 2, 0, false),
+        ("inet_tcp_nonblock_cloexec", 2, 1, 0, true),
+        ("inet_mptcp", 2, 1, 262, false),
+        ("inet6_mptcp", 10, 1, 262, false),
+        ("inet_mptcp_nonblock_cloexec", 2, 1, 262, true),
+        ("inet_sctp", 2, 1, 132, false),
+        ("inet_sctp_seqpacket", 2, 5, 132, false),
+        ("inet_stream_with_udp_protocol", 2, 1, 17, false),
+        ("inet_dgram_with_tcp_protocol", 2, 2, 6, false),
+        ("inet_raw", 2, 3, 1, false),
+        ("packet", 17, 3, 768, false),
+        ("netlink_audit", 16, 3, 9, false),
+        ("vsock", 40, 1, 0, false),
+        ("alg", 38, 5, 0, false),
+    ];
+
+    fn try_socket(c: &Cell) -> String {
+        let proto = std::num::NonZeroU32::new(c.3).map(Protocol::from_raw);
+        let flags = if c.4 { SocketFlags::NONBLOCK | SocketFlags::CLOEXEC } else { SocketFlags::empty() };
+        match rustix::net::socket_with(AddressFamily::from_raw(c.1), SocketType::from_raw(c.2), flags, proto) {
+            Ok(_) => "ok".into(),
+            Err(e) if e.raw_os_error() == EACCES || e.raw_os_error() == EPERM => "denied".into(),
+            Err(e) => format!("errno{}", e.raw_os_error()),
+        }
+    }
+
+    fn status_field(name: &str) -> String {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        s.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string()).unwrap_or_else(|| "?".into())
+    }
+
+    /// Child half: the same cells before and after the real plan is applied, one `tag:name=class` line each.
+    #[test]
+    fn socket_probe_child() {
+        let Ok(store) = std::env::var(SOCK_ENV) else { return };
+        let abi = kernel_abi().expect("the parent only spawns a probe when Landlock is present");
+        let data = tempfile::tempdir().unwrap();
+        let report = |tag: &str| {
+            for c in CELLS {
+                println!("{tag}:{}={}", c.0, try_socket(c));
+            }
+            println!("{tag}:seccomp={}", status_field("Seccomp:"));
+            println!("{tag}:no_new_privs={}", status_field("NoNewPrivs:"));
+            let resolved = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 80)).map(|mut a| a.next().is_some()).unwrap_or(false);
+            println!("{tag}:resolve_localhost={}", if resolved { "ok" } else { "failed" });
+        };
+        report("before");
+        let store = if store == "fs" { StoreInputs::Fs { root: data.path().to_path_buf() } } else { StoreInputs::Pg { port: 5432, extra_read: vec![] } };
+        ConfinePlan::for_worker(&PlanInputs { abi, store, compile_cache_root: None, exe: std::env::current_exe().unwrap(), withheld: vec![] })
+            .expect("plan")
+            .apply()
+            .expect("apply the real plan and its socket filter");
+        report("after");
+        println!("PROBE-DONE");
+    }
+
+    fn run_socket_probe(store: &str) -> Option<BTreeMap<String, String>> {
+        if kernel_abi().is_none() {
+            eprintln!("SKIP: Landlock is not available on this kernel");
+            return None;
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "tests::confine_tests::socket_filter::socket_probe_child", "--nocapture", "--test-threads=1"]).env(SOCK_ENV, store);
+        let (text, err) = super::output_within_deadline(cmd);
+        assert!(text.contains("PROBE-DONE"), "the socket probe child did not finish; stdout: {text}\nstderr: {err}");
+        Some(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.rsplit(' ').next().unwrap_or(k).to_string(), v.trim().to_string())).collect())
+    }
+
+    fn assert_denied(r: &BTreeMap<String, String>, names: &[&str], why: &str) {
+        for n in names {
+            assert_eq!(r[&format!("after:{n}")], "denied", "{why}: socket cell `{n}` must be refused with EACCES or EPERM (before: {})", r[&format!("before:{n}")]);
+        }
+    }
+
+    /// An allowed cell is checked only where the sandbox itself offers it (IPv6 may be off), so a refusal is the
+    /// filter's.
+    fn assert_allowed(r: &BTreeMap<String, String>, names: &[&str], why: &str) {
+        for n in names {
+            if r[&format!("before:{n}")] != "ok" {
+                eprintln!("note: `{n}` is not creatable even before the filter here ({}); not asserted", r[&format!("before:{n}")]);
+                continue;
+            }
+            assert_eq!(r[&format!("after:{n}")], "ok", "{why}: socket cell `{n}` must stay creatable");
+        }
+    }
+
+    #[test]
+    fn the_filter_is_installed_after_the_plan_applies() {
+        for store in ["fs", "pg"] {
+            let Some(r) = run_socket_probe(store) else { return };
+            assert_eq!(r["before:seccomp"], "0", "baseline: no filter before the plan ({store})");
+            assert_eq!(r["after:seccomp"], "2", "{store}: a seccomp filter is installed (mode 2) once the plan is applied");
+            assert_eq!(r["after:no_new_privs"], "1", "{store}: the filter needs no_new_privs");
+        }
+    }
+
+    #[test]
+    fn an_fs_worker_may_create_no_inet_socket_of_any_kind() {
+        let Some(r) = run_socket_probe("fs") else { return };
+        assert_allowed(&r, &["inet_tcp", "inet_udp"], "baseline");
+        assert_denied(
+            &r,
+            &["inet_tcp", "inet_tcp_ipproto_tcp", "inet6_tcp", "inet_udp", "inet_udp_ipproto_udp", "inet6_udp", "inet_tcp_nonblock_cloexec"],
+            "an Fs worker has no network, UDP included",
+        );
+        assert_denied(&r, &["inet_mptcp", "inet6_mptcp", "inet_mptcp_nonblock_cloexec", "inet_sctp", "inet_sctp_seqpacket"], "MPTCP and SCTP are not covered by Landlock's TCP rules");
+    }
+
+    #[test]
+    fn a_pg_worker_keeps_tcp_udp_and_unix_sockets() {
+        let Some(r) = run_socket_probe("pg") else { return };
+        assert_allowed(
+            &r,
+            &["inet_tcp", "inet_tcp_ipproto_tcp", "inet6_tcp", "inet_udp", "inet_udp_ipproto_udp", "inet6_udp", "unix_stream", "unix_dgram", "inet_tcp_nonblock_cloexec"],
+            "a PG worker reaches the database and DNS",
+        );
+    }
+
+    #[test]
+    fn a_pg_worker_is_refused_every_other_protocol_and_family() {
+        let Some(r) = run_socket_probe("pg") else { return };
+        assert_denied(&r, &["inet_mptcp", "inet6_mptcp", "inet_mptcp_nonblock_cloexec", "inet_sctp", "inet_sctp_seqpacket"], "MPTCP and SCTP slip past Landlock");
+        assert_denied(&r, &["inet_stream_with_udp_protocol", "inet_dgram_with_tcp_protocol"], "a protocol that does not match the socket type is not TCP or UDP");
+        // Raw and packet sockets are also refused by the kernel to an unprivileged process, so these two only
+        // pin that the filter does not turn the refusal into something else.
+        assert_denied(&r, &["inet_raw", "packet", "netlink_audit", "vsock", "alg"], "other families and raw sockets");
+    }
+
+    /// Whether glibc's `getaddrinfo` needs a netlink socket is measured here: a PG worker must still resolve
+    /// `localhost`, so if it does the filter admits `AF_NETLINK`/`NETLINK_ROUTE` (and only that).
+    #[test]
+    fn a_pg_worker_still_resolves_localhost() {
+        let Some(r) = run_socket_probe("pg") else { return };
+        assert_eq!(r["before:resolve_localhost"], "ok", "baseline: this sandbox resolves localhost");
+        assert_eq!(r["after:resolve_localhost"], "ok", "the filter must leave name resolution working");
+    }
+}

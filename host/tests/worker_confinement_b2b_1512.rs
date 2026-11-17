@@ -293,3 +293,33 @@ fn a_confined_worker_carries_the_compile_childs_oom_score_adj() {
     let lines = h.probe_lines_at_least(3);
     assert_eq!(fact(&lines, "oom_score_adj="), "1000", "{lines:?}");
 }
+
+/// The socket filter is on in a real worker (seccomp mode 2) and off when confinement is `off`.
+#[test]
+fn a_confined_worker_runs_under_the_socket_filter() {
+    let Some(runner) = prerequisites() else { return };
+    let mode_of = |mode: &str| -> String {
+        let d = private_tempdir::private_tempdir();
+        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, "/dev/null")]);
+        assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+        assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+        fact(&h.probe_lines_at_least(3), "seccomp=")
+    };
+    assert_eq!(mode_of("off"), "0", "control: an unconfined worker has no filter (and the seam is live)");
+    assert_eq!(mode_of("required"), "2", "a confined worker has the socket filter installed");
+}
+
+/// With the filter unavailable, `best-effort` still applies Landlock: the worker serves, reads no canary, and has no filter.
+#[test]
+fn best_effort_without_the_filter_still_confines_the_filesystem() {
+    let Some(runner) = prerequisites() else { return };
+    let (_cd, canary) = canary_in_its_own_dir();
+    let d = private_tempdir::private_tempdir();
+    let probe = canary.display().to_string();
+    let h = boot(d.path(), &runner, &[(VAR, "best-effort"), (SEAM, "seccomp"), (PROBE, &probe)]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.probe_lines_at_least(3);
+    assert_eq!(fact(&lines, "seccomp="), "0", "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("read ") && l.ends_with(": denied")), "Landlock still applies: {lines:?}");
+}

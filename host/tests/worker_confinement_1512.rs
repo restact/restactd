@@ -204,3 +204,44 @@ fn off_skips_the_boot_probe_and_in_process_never_runs_it() {
     let (_h, _) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), PROBE_APPLY_FAILS]);
     let (_h2, _) = start(&[PROBE_APPLY_FAILS]);
 }
+
+// ---- the socket filter must install ----
+//
+// `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=seccomp` leaves Landlock working and makes the seccomp socket filter fail to
+// install, as on an architecture seccompiler does not cover or under a profile that refuses `seccomp(2)`. It reaches
+// the boot probe and every worker. Debug builds only; it is a value of the existing seam, not a new variable.
+const SECCOMP_UNAVAILABLE: (&str, &str) = ("RESTACT_TEST_CONFINEMENT_UNAVAILABLE", "seccomp");
+
+#[test]
+fn required_refuses_when_the_socket_filter_cannot_install() {
+    if !landlock_here() {
+        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        return;
+    }
+    refuses(&[("RESTACT_ISOLATION", "process"), (VAR, "required"), SECCOMP_UNAVAILABLE], "seccomp");
+    refuses(&[("RESTACT_ISOLATION", "process"), SECCOMP_UNAVAILABLE], VAR);
+}
+
+#[test]
+fn best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it() {
+    if !landlock_here() {
+        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        return;
+    }
+    let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), SECCOMP_UNAVAILABLE]);
+    let warned = log.lines().any(|l| l.to_lowercase().contains("warning") && l.to_lowercase().contains("seccomp"));
+    assert!(warned, "best-effort names the missing socket filter in a warning; log: {log}");
+    let (_h2, log2) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), SECCOMP_UNAVAILABLE]);
+    assert!(!log2.to_lowercase().contains("seccomp"), "off never probes the filter; log: {log2}");
+}
+
+#[test]
+fn a_filter_that_installs_is_named_on_the_boot_line() {
+    if !landlock_here() {
+        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        return;
+    }
+    let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "required")]);
+    let line = log.lines().find(|l| l.contains("landlock abi")).unwrap_or_else(|| panic!("no boot line; log: {log}"));
+    assert!(line.to_lowercase().contains("seccomp"), "the boot line says the socket filter is on, so the network claim reads exactly: {line}");
+}

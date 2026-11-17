@@ -159,7 +159,8 @@ landlock = "=0.4.7"
 
 # The type-walk tests time the walking thread's CPU, which load does not inflate.
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["time"] }
+# `net` builds the socket cells of the confinement probe (ADR-0177); test-only.
+rustix = { version = "1", features = ["time", "net"] }
 
 [dev-dependencies]
 # `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.
