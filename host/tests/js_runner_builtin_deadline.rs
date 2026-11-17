@@ -758,6 +758,8 @@ hot_cases! {
     // GetSubstitution: each unterminated `$<` scans to the end of the replacement; each match expands the replacement.
     substitution_unterminated_named_group => "var r = '$<'.repeat(200000); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
     substitution_per_match_output => "var s = 'a'.repeat(3000), r = '$1'.repeat(200000); for (;;) { s.replace(/a(b)?/g, r); }";
+    // Not pinned by a cell: the debit of a `$`-less stretch (it sits at the ceiling by the constants' figures, so no cell
+    // separates it), and the chunk poll of a copy that widens (the heap leaves under 10M fuel of one).
     // A pattern with no `$` for millions of characters, and `$<` with a `>` far off or none: scans, charged by what they read.
     substitution_no_dollar_long => "var r = 'y'.repeat(1 << 21); for (;;) { 'x'.replace(/x/, r); }";
     substitution_unterminated_named_group_long_scan => "var r = '$<' + 'a'.repeat(1 << 21); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
@@ -799,6 +801,36 @@ hot_cases! {
     regexp_escape_long => "var s = 'a'.repeat(1 << 21); for (;;) { RegExp.escape(s); }";
 }
 
+// Native consumers of built-in iterators: every step is polled, whatever the iterator walks. A fast array's length can
+// exceed what it holds, and the typed array, string, Map and Set iterators are bounded only by the heap.
+hot_cases! {
+    iterator_includes_holey_fast_array => "for (;;) { var a = []; a.length = 2 ** 32 - 1; a.keys().includes(-1); }";
+    iterator_includes_new_array_values => "for (;;) { new Array(2 ** 32 - 1).values().includes(1); }";
+    iterator_includes_arguments => "for (;;) { (function () { arguments.length = 2 ** 32 - 1; return Array.prototype.keys.call(arguments).includes(-1); })(); }";
+    iterator_sum_precise_holey_fast_array => "for (;;) { var a = []; a.length = 2 ** 32 - 1; Math.sumPrecise(a.keys()); }";
+    set_is_disjoint_from_holey_fast_array_keys => "var a = []; a.length = 2 ** 32 - 1; var o = { size: 1, has() { return false; }, keys() { return a.keys(); } }; for (;;) { new Set(['x', 'y']).isDisjointFrom(o); }";
+    iterator_includes_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { u.values().includes(1); }";
+    iterator_includes_string => "var s = 'a'.repeat(1 << 22); for (;;) { s[Symbol.iterator]().includes('b'); }";
+    iterator_includes_fast_array => "var a = new Array(1 << 16).fill(0); for (;;) { a.values().includes(1); }";
+    iterator_sum_precise_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { Math.sumPrecise(u.values()); }";
+}
+
+// A pattern of thousands of back-references to a capture of 33 to 64 bytes: each that matches is a step. (A capture of 32
+// bytes or less costs about what a few literals do and is not charged; a chain of them is the straight-line residual.)
+hot_cases! {
+    regexp_short_back_references => "var re = new RegExp('(a{64})' + '\\\\1'.repeat(20000)), s = 'a'.repeat(64 * 20001); for (;;) { re.test(s); }";
+}
+
+// Sites the cells above did not separate from their mutants: a lookup charge the extensible target hides from the scan
+// charge, and the member poll of an object that holds every key listed.
+hot_cases! {
+    proxy_own_keys_lookup_of_extensible_target => "var t = JSON.parse('{\"k' + Object.keys(Array(13000).fill(0)).join('\":0,\"k') + '\":0}'); var p = new Proxy(t, { ownKeys: () => [] }); for (;;) { Reflect.ownKeys(p); }";
+    json_stringify_property_list_members => "var k = Object.keys(Array(300).fill(0)), m = {}; for (var i = 0; i < k.length; i++) m[k[i]] = i; var o = Array(3000).fill(m); for (;;) { JSON.stringify(o, k); }";
+    // Object.keys charges the value it builds for each key, for every object (the object is parsed: inserting that many
+    // properties one at a time leaves a gap of its own).
+    object_keys_of_a_large_object => "var o = JSON.parse('{\"k' + Object.keys(Array(13000).fill(0)).join('\":0,\"k') + '\":0}'); for (;;) { Object.keys(o); }";
+}
+
 hot_cases! {
     // The pattern is compiled once, outside the loop: `source` walks it on every read.
     regexp_source_long_in_a_loop => "var re = new RegExp('a/'.repeat(1 << 13)); for (;;) { re.source; }";
@@ -837,9 +869,15 @@ reentrancy_cases! {
     // The array iterator reads the array-like's length at each step, so a hook can end the walk the builtin is in.
     reentrancy_iterator_step => "(function () { globalThis.o = { length: 2 ** 53 - 1 }; return Array.prototype.keys.call(o); })()", "o.length = 0", "v.includes(-1)";
     reentrancy_json_sparse_replacer_array => "new Array(300000000)", "v.length = 0", "JSON.stringify({}, v)";
-    reentrancy_proxy_own_keys => "(function () { globalThis.k = Object.keys(Array(10000).fill(0)); return new Proxy({}, { ownKeys: () => k }); })()", "k.length = 0", "Reflect.ownKeys(v)";
+    reentrancy_proxy_own_keys => "(function () { var k = []; for (var i = 0; i < 4000; i++) k.push('' + i); globalThis.k = k; return new Proxy({}, { ownKeys: () => k }); })()", "k.length = 0", "Reflect.ownKeys(v)";
     reentrancy_regexp_replace_delete => big!(15), "void 0", "v.replace(/a(?:a{0,4000}b)?/g, '')";
     reentrancy_regexp_back_reference => big!(14), "void 0", "/(a*)\\1b/.test(v)";
+    reentrancy_regexp_short_back_references => concat!("(function () { globalThis.re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s; return s; })()"), "void 0", "re.test(v)";
+    // A native consumer of a built-in iterator, bare and under a catch that must not run.
+    reentrancy_iterator_holey_fast_array => "(function () { globalThis.a = []; a.length = 2 ** 32 - 1; return a.keys(); })()", "a.length = 0", "v.includes(-1)";
+    reentrancy_iterator_holey_fast_array_caught => "(function () { globalThis.a = []; a.length = 2 ** 32 - 1; return a.keys(); })()", "a.length = 0", "try { v.includes(-1); } catch (e) { log('cb'); }";
+    reentrancy_iterator_arguments => "(function () { globalThis.o = (function () { arguments.length = 2 ** 32 - 1; return arguments; })(); return Array.prototype.keys.call(o); })()", "o.length = 0", "v.includes(-1)";
+    reentrancy_iterator_typed_array => "new Uint8Array(1 << 22).values()", "void 0", "v.includes(1)";
     // One 4 MiB call can stay under the cap at a coarse calibration; a loop of them trips it anywhere in D3's window.
     reentrancy_typedarray_fill => "new Uint8Array(1 << 22)", "v.buffer.transfer()", "for (var j = 0; j < 100; j++) v.fill(7)";
     reentrancy_typedarray_copywithin => "new Uint8Array(1 << 22)", "v.buffer.transfer()", "for (var j = 0; j < 100; j++) v.copyWithin(0, 1)";
@@ -852,9 +890,13 @@ reentrancy_cases! {
 fn the_sweep_victims_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
     for (name, build) in [
+        ("holey fast array iterator", "(function () { globalThis.a = []; a.length = 2 ** 32 - 1; return a.keys(); })()"),
+        ("arguments iterator", "(function () { globalThis.o = (function () { arguments.length = 2 ** 32 - 1; return arguments; })(); return Array.prototype.keys.call(o); })()"),
+        ("short back-reference pattern", "(function () { globalThis.re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s; return s; })()"),
+        ("4 MiB typed array iterator", "new Uint8Array(1 << 22).values()"),
         ("array-like iterator", "(function () { globalThis.o = { length: 2 ** 53 - 1 }; return Array.prototype.keys.call(o); })()"),
         ("sparse replacer array", "new Array(300000000)"),
-        ("proxy over distinct keys", "(function () { globalThis.k = Object.keys(Array(10000).fill(0)); return new Proxy({}, { ownKeys: () => k }); })()"),
+        ("proxy over distinct keys", "(function () { var k = []; for (var i = 0; i < 4000; i++) k.push('' + i); globalThis.k = k; return new Proxy({}, { ownKeys: () => k }); })()"),
         ("2**15 string", big!(15)),
         ("2**14 string", big!(14)),
         ("4 MiB typed array", "new Uint8Array(1 << 22)"),

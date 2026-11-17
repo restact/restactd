@@ -150,6 +150,7 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("regexp_split", &format!("var s = 'ab'.repeat({n} / 2);"), "s.split(/b/)"),
         c("regexp_scan", &s, "/b/.test(s)"),
         c("regexp_back_reference", &s, "/(a*)\\1b/.test(s.slice(0, 64))"),
+        c("regexp_back_reference_medium", "var s = 'a'.repeat(40 * 21);", "/^(a{40})\\1{20}$/.test(s)"),
         c("regexp_back_reference_long", &format!("var s = 'a'.repeat({m}) + 'a'.repeat({m});", m = n.min(3000)), "/^(a+)\\1$/.test(s)"),
         // GetSubstitution
         c("substitution_tokens", &format!("var r = 'item $1, '.repeat({n} / 9);"), "'x'.replace(/(x)/, r)"),
@@ -159,6 +160,9 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         // JSON.stringify's replacer list
         c("json_replacer_array", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), o = {{ k1: 1 }};", m = n.min(3000)), "JSON.stringify(o, k)"),
         c("json_object_keys", &format!("var o = {{}}; for (var i = 0; i < {n}; i++) o['k' + i] = i;"), "JSON.stringify(o)"),
+        // the per-key value Object.keys and Reflect.ownKeys build, charged for every object
+        c("object_keys", &format!("var o = {{}}; for (var i = 0; i < {n}; i++) o['k' + i] = i;"), "Object.keys(o)"),
+        c("reflect_own_keys", &format!("var o = {{}}; for (var i = 0; i < {n}; i++) o['k' + i] = i;"), "Reflect.ownKeys(o)"),
         // Proxy ownKeys (quadratic checks, so a smaller size)
         c("proxy_own_keys", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), p = new Proxy({{}}, {{ ownKeys: () => k }});", m = n.min(2000)), "Reflect.ownKeys(p)"),
         c("proxy_own_keys_non_extensible", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), t = {{}}; k.forEach(n => t[n] = 1); Object.preventExtensions(t); var p = new Proxy(t, {{ ownKeys: () => k }});", m = n.min(1000)), "Reflect.ownKeys(p)"),
