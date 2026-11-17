@@ -38,7 +38,7 @@ given, overrides `execute` only); change anything else with `PUT …/policy`. Ol
 policy on an owner re-upload, so re-apply it there.
 
 **Create-only** (feature `verb-conditional-requests`): add `-H 'If-None-Match: *'` to deploy only if
-the route is free. An existing verb at that route (an empty segment is refused `400`; `{x}` = `{id}`, as for
+the route is free. An existing verb at that route (an empty segment is refused `400`; `{x}` = `{id}` and `a/:x` = `a:x`, as for
 replacement) gives `412 precondition-failed` and nothing changes, or the replacement's `401`/`403`
 if you could not have replaced it; of concurrent create-only deploys at most one wins (on PostgreSQL across all nodes, via a cluster-wide
 lock; a failed re-read of the route answers `503` and writes nothing).
