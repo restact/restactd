@@ -935,7 +935,7 @@ impl WasmtimeExecutor {
 
             // Refusals independent of stored state come first, so they answer alike
             // for an existing slot and an absent path.
-            write_stateless_refusal(&self.ctx.registry, object_path, principal, &other)?;
+            write_stateless_refusal(&self.ctx.registry, object_path, &other)?;
 
             let mut probe = other.clone();
             probe.insert("version".to_string(), serde_json::Value::from(String::new()));
@@ -1870,7 +1870,7 @@ impl ExecCtx {
         // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
         // Refusals independent of stored state come first, so they answer alike
         // for an existing unreadable object and an absent path.
-        write_stateless_refusal(&self.registry, object_path, principal, &with_removals(incoming, removals, false))?;
+        write_stateless_refusal(&self.registry, object_path, &with_removals(incoming, removals, false))?;
         let mut fresh = self
             .store
             .get_attrs(object_path)
@@ -2416,7 +2416,7 @@ impl ExecCtx {
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
-        write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
+        write_stateless_refusal(&self.registry, path, &BTreeMap::new())?;
         let caller = principal.label().to_string();
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
@@ -4870,7 +4870,6 @@ type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<
 pub(crate) fn write_stateless_refusal(
     registry: &Registry,
     object_path: &str,
-    _principal: &Principal,
     incoming: &crate::store::Attrs,
 ) -> std::result::Result<(), InvokeError> {
     // restact#257 / ADR-0109 D12: the delegation paths are reserved on every server.
@@ -4938,7 +4937,7 @@ pub(crate) fn check_object_write(
 ) -> std::result::Result<(), InvokeError> {
     let WriteFlags { policy_write_authorized, pending_create } = flags;
     let caller = principal.label();
-    write_stateless_refusal(registry, object_path, principal, incoming)?;
+    write_stateless_refusal(registry, object_path, incoming)?;
     let object_owner = current.str_of("$owner").map(String::from);
     // `effective.allows_write(principal)` does
     // NOT depend on `name` — cached after the FIRST property that needs it,
