@@ -3435,8 +3435,8 @@ impl ExecCtx {
         // mediation-owned (a write-granted verb could otherwise desync the
         // reference from the backend). Checked here (not just at the data
         // plane) so a verb-tier foreign write is refused identically whether it
-        // runs in-process or inside a RESTACT_ISOLATION=process worker (both
-        // read the SAME `secrets_mount_pattern`, inherited via env).
+        // runs in-process or inside a RESTACT_ISOLATION=process worker (a worker
+        // is handed the parent's resolved `secrets_mount_pattern`).
         if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
         {
             return Err(InvokeError::Forbidden(format!(

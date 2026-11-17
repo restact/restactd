@@ -500,6 +500,10 @@ compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and C
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
 
+.PHONY: worker-env-test
+worker-env-test: ## The isolation worker's environment is rebuilt from an allowlist
+	./scripts/worker-env-test.sh
+
 .PHONY: object-binding-test
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
