@@ -4709,6 +4709,16 @@ pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 pub(crate) const FORMAT_FILE: &str = "format.json";
 pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
 
+/// The data-dir subdirectory holding the filesystem store: the only data-dir path an isolation worker opens.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const STORE_SUBDIR: &str = "store";
+
+/// The store root of the data directory `data_dir`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fs_store_root(data_dir: &Path) -> PathBuf {
+    data_dir.to_path_buf() // TDD stub: returns the old root until the layout moves
+}
+
 /// The store artifacts of a filesystem root, and nothing else: what a snapshot carries, what
 /// `wipe_all` empties and what `restactd restore` replaces (ADR-0125 D3). Everything else in a data
 /// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
