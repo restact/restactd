@@ -71,7 +71,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - A response's media type and its security headers come from the definition that produced it. A definition deployed after the run no longer changes the `Content-Type`, the hardening headers or the presentation read-set header, in-process or under process isolation. A replayed idempotent action is served with the type its first response had.
 - An `llm` completion made by a verb deployed to run as its owner is gated by, and counted against, the egress quota of the real caller rather than the owner.
 - `restact mcp` returns a successful host body byte-exact, chosen by its media type: JSON is structured content with the body unchanged as text, other UTF-8 text stays text, and anything else is base64 of the exact bytes (an image or audio block, or an embedded blob; `resources/read` returns blob contents). A binary body no longer loses its invalid bytes to U+FFFD inside a `{"$raw": ...}` wrapper, and JSON that repeats a member name is returned as text only.
-- A verb that grows its memory past a maximum its own module declares answers `507` `memory-limit`, not `500` `trap`, and the refused growth no longer counts against the verb's `mem_mb`.
+- A verb that traps after growing its memory past a maximum its own module declares answers `507` `memory-limit`, not `500` `trap`, and the refused growth no longer counts against the verb's `mem_mb`.
 
 ### Security
 

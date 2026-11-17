@@ -10,9 +10,8 @@ summary: >-
 # ADR-0171 — A per-call heap cap in the JS runner's frame
 
 **Status.** Accepted 2026-11-12, a coordinator design under Chris Byrd's standing approval of the scope of #1428.
-**Amended** on 2026-11-17: D9 and D10, and the sentences in D6, Alternatives considered, Consequences,
-Channel reach and Residual risk that depend on them (restactd#1238), pending a maintainer's approval on
-restactd#1238.
+D9 and D10 were added on 2026-11-17, with the sentences in D6, Alternatives considered, Consequences, Channel
+reach and Residual risk that depend on them, pending a maintainer's approval on restactd#1238.
 **Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder that runs the
 runner in a worker pool, so one instance serves many verbs, and cannot honour a deploy's memory limit below the
 runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
@@ -86,7 +85,7 @@ verb on a shared instance has to travel with the call.
   per-store tally.** Without it the limiter approved the grow, the engine refused it, the guest's allocator
   aborted and the call answered `500` `trap`. Now the refusal is `OutOfMemory` (`507` `memory-limit`), as for a
   grow past `mem_mb` (the draft's Resource Limits section), and the refused pages no longer count against
-  the tally. It applies to every guest that declares a maximum, not only the JS runner. A script verb whose
+  the tally. It applies to every guest that declares a maximum, not only the JS runner. A JavaScript verb whose
   `mem_mb` exceeds 160 MiB reaches the runner's maximum before its own limit.
 
 ## Alternatives considered
@@ -123,8 +122,9 @@ verb on a shared instance has to travel with the call.
 
 ## Channel reach
 
-The frame is internal to the runner and its embedders. D10 changes one HTTP status: a trap after a grow past
-the guest's declared maximum is `507` `memory-limit`, not `500` `trap`. The bridge relays the host's code, and
+The frame is internal to the runner and its embedders. D10 changes two HTTP statuses, both to `507`
+`memory-limit`: a trap after a grow past a guest's declared maximum (was `500` `trap`), and a composed input of
+about 79 MiB or more to a JavaScript child with a `mem_mb` above 160 MiB (was `422` `script-error`). The bridge relays the host's code, and
 discovery and the OpenAPI document are unchanged. The `mem_mb` note is in the JavaScript guide, the
 troubleshooting `507` row and the publish-options cheat-sheet.
 

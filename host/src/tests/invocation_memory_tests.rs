@@ -351,3 +351,11 @@ fn a_refused_growth_past_a_declared_maximum_is_not_charged() {
     ]);
     assert_ok("refusal-uncharged", &wasm, 4 * MIB);
 }
+
+/// Declaring a maximum does not lift the verb's own limit: a grow far under the declared maximum but
+/// past `mem_mb` is still refused.
+#[test]
+fn a_declared_maximum_above_the_limit_does_not_lift_it() {
+    let wasm = memories_verb(&[Mem { init: 1, max: Some(1000), grow: 600, trap_on_refusal: true }]);
+    assert_oom("declared-max-above-limit", &wasm, 32 * MIB);
+}
