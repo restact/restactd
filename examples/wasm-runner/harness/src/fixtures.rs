@@ -31,6 +31,11 @@ pub fn netizen() -> Vec<u8> {
     example("examples/netizen/target/wasm32-wasip2/release/netizen.wasm")
 }
 
+/// The HTTP verb `examples/http-probe` (ADR-0161): it imports `request` and `response`.
+pub fn http_probe() -> Vec<u8> {
+    example("examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm")
+}
+
 /// The probe verb, built with plain cargo for wasm32-wasip2 on first use.
 pub fn probe() -> Vec<u8> {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();

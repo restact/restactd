@@ -567,6 +567,34 @@ async fn stock_recognises_delegated_tokens_when_advertised() {
     }
 }
 
+/// A delegated token that carries a real grant but no `exp` is refused `401`: the exchange always
+/// sets one, so the host never issued it, and dropping `exp` must not buy an unbounded credential.
+/// The real token is the positive control, so the refusal is the missing claim and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_token_without_exp_is_401_even_with_a_real_grant() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    for b in backends() {
+        let n = b.name;
+        let st = on(&b.store);
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let obj = mine(&st, &token(&alice)).await;
+        let uri = format!("/v1/{obj}");
+        let (_gid, dt) = deleg(&st, &token(&alice), &bob, json!({})).await;
+        let real = send(stock(&st), "GET", &uri, Some(&dt), None).await;
+        assert_eq!(real.status, StatusCode::OK, "[{n}] control: the exchanged token: {}", real.text);
+
+        let payload = URL_SAFE_NO_PAD.decode(dt.split('.').nth(1).expect("payload")).expect("base64");
+        let mut claims: Value = serde_json::from_slice(&payload).expect("claims");
+        assert!(claims.get("exp").is_some(), "[{n}] the exchange sets exp");
+        claims.as_object_mut().expect("object").remove("exp");
+        let stripped = crate::auth::mint_hs256(&claims, SECRET);
+        let r = send(stock(&st), "GET", &uri, Some(&stripped), None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
+        assert!(r.text.contains("missing exp"), "[{n}] the reason is named: {}", r.text);
+    }
+}
+
 /// D12 off / no signing: every delegation route answers `404` on the stock host
 /// (all methods, with and without credentials) and authentication refuses a
 /// delegated token `401`, even one correctly signed over a live, exchanged grant

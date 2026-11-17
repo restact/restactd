@@ -143,7 +143,7 @@ fn http(port: u16, method: &str, path: &str, bearer: Option<&str>, ctype: &str, 
 
 fn bearer(sub: &str) -> String {
     let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": 9_999_999_999u64}).to_string());
+    let p = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400}).to_string());
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret().as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))

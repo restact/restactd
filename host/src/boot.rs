@@ -45,6 +45,23 @@ pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathB
         })
 }
 
+/// A checkpoint directory under `<data-dir>/store/` is refused at boot: it would hold snapshots inside
+/// the tree an isolation worker is granted, and a copy would include itself (#1512).
+pub(crate) fn refuse_checkpoint_dir_under_store(data_dir: &str, checkpoint_dir: &std::path::Path) -> Result<(), BootError> {
+    let data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| std::path::PathBuf::from(data_dir));
+    if !crate::store::under_store_root(&crate::store::resolve_loose(checkpoint_dir), &data) {
+        return Ok(());
+    }
+    let msg = format!(
+        "RESTACT_CHECKPOINT_DIR {} lies inside the store directory of RESTACT_DATA_DIR {}; choose a directory outside {}/",
+        datadir_lock::one_line(&checkpoint_dir.display().to_string()),
+        datadir_lock::one_line(data_dir),
+        crate::store::STORE_SUBDIR
+    );
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+    Err(BootError::refused(msg))
+}
+
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
 /// backends over one `PgBackend` (requires the `postgres` feature; a binary built
@@ -112,8 +129,12 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
     let cross_process = env_wants_cross_process_locks(data_dir);
     let data_dir_lock = data_dir.map(|dir| lock_data_dir(dir, cross_process)).transpose()?.flatten();
     let store: Arc<dyn Store> = match data_dir {
-        Some(dir) => match FsStore::open_with_caps(dir, object_cap, storage_cap) {
+        Some(dir) => match refuse_old_layout(dir)
+            .map(|()| FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap))?
+        {
             Ok(s) => {
+                // The replay log is a parent-only file at the data-directory root; a live checkpoint carries it.
+                let s = s.with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG));
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
                 // The counts are derived: a crash or a killed worker can leave one too high, and
@@ -166,6 +187,18 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
         listeners: None,
         data_dir_lock,
     })
+}
+
+/// A data directory holding the store's files at its top level, not under `store/`, is refused: never
+/// migrated, never opened beside (#1512).
+fn refuse_old_layout(dir: &str) -> Result<(), BootError> {
+    match crate::store::old_layout_refusal(std::path::Path::new(dir)) {
+        Some(msg) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+            Err(BootError::refused(msg))
+        }
+        None => Ok(()),
+    }
 }
 
 /// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
@@ -278,7 +311,7 @@ fn fatal_random_source(e: &dyn std::fmt::Display) -> BootError {
     BootError::refused(e)
 }
 
-/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// The fatal pair for a missing or invalid `store/locks/stripe.key` under process isolation; the
 /// remedy is the file's, not the isolation setting (ADR-0072).
 fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(
@@ -334,7 +367,7 @@ pub(crate) fn select_fs_coordinator(
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,
-                        "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)"
+                        "coordinator: cross-process advisory locks at {dir}/store/locks (process isolation over a filesystem store)"
                     );
                     Ok(Arc::new(c))
                 }
@@ -652,6 +685,13 @@ pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     Ok(secret.map(String::into_bytes))
 }
 
+/// `RESTACT_JWT_MAX_TTL_SECS`, parsed once at boot, with or without a secret so a typo refuses
+/// start before a secret is added. Not an authentication variable: it is absent from
+/// [`AUTH_ENV`], so setting it alone never satisfies the unauthenticated-bind check.
+pub(crate) fn check_jwt_max_ttl_env() -> Result<Option<u64>, String> {
+    auth::parse_max_ttl(env_set(auth::MAX_TTL_VAR)?.as_deref())
+}
+
 /// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
 /// only for explicit loopback (so the dev/test harness can serve JWKS locally
 /// without TLS). A remote plaintext URL is refused — the JWKS is the trust root.
@@ -875,7 +915,7 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
 }

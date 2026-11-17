@@ -2,8 +2,9 @@
 //!
 //! - [`artifact`]: where the components are loaded from.
 //! - [`frame`]: the frame and envelope byte layouts.
-//! - [`doubles`]: deterministic stand-ins for the six host interfaces, with a call trace.
+//! - [`doubles`]: deterministic stand-ins for the eight host interfaces, with a call trace.
 //! - [`pair`]: the compiler and runtime builds, driven one frame at a time.
+//! - [`tree`]: a composition tree's fuel ledger and the driver that runs a tree through the pair.
 //! - [`direct`]: a verb run natively in restactd's engine shape, the reference for parity.
 //! - [`validate_trap`]: the host's answer when a VALIDATE traps instead of returning a frame.
 //! - [`pulley`]: native pulley32 cross-compilation, for artifacts the runner did not make.
@@ -24,6 +25,7 @@ pub mod fixtures;
 pub mod frame;
 pub mod pair;
 pub mod pulley;
+pub mod tree;
 pub mod validate_trap;
 pub mod wasi_fixtures;
 

@@ -352,6 +352,19 @@ pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
     resp
 }
 
+/// 503 `unavailable` + `Retry-After`: every blocking-read permit is taken and the wait ran out (ADR-0175).
+/// The detail names no number.
+pub(crate) fn reads_saturated_problem(instance: &str) -> Response {
+    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "too many reads in progress; retry later".to_string(), instance);
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+/// The anonymous share of blocking-read permits is full: 429 `quota`, refused without waiting (ADR-0175).
+pub(crate) fn anonymous_reads_full_problem() -> Response {
+    anonymous_share_problem("too many reads from unauthenticated callers are in progress; retry later")
+}
+
 /// The per-node request-body budget is full: 503 `unavailable` + `Retry-After`, nothing was done.
 pub(crate) fn body_budget_full_problem() -> Response {
     let mut resp = problem(

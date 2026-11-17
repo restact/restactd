@@ -143,7 +143,7 @@ impl Rig {
         let pg_url = pg.as_ref().map(|p| p.1.clone());
         let store: Arc<dyn Store> = match pg {
             Some((s, _)) => s,
-            None => Arc::new(FsStore::open_with_caps(dir.path(), None, tune.storage_cap).expect("store")),
+            None => Arc::new(FsStore::open_with_caps(crate::store::fs_store_root(dir.path()), None, tune.storage_cap).expect("store")),
         };
         let fault = tune.fault.then(|| crate::tests::fault_store_tests::FaultStore::new(store.clone()));
         let store: Arc<dyn Store> = match &fault {

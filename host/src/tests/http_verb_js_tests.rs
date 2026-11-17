@@ -96,6 +96,13 @@ async fn get(st: &Arc<AppState>, tok: &str, route: &str, extra: &[(&str, &str)])
     send(st, "GET", &format!("/v1/{route}"), tok, "application/json", Vec::new(), extra).await
 }
 
+/// A call of `request` or `response` in a verb that is not an HTTP verb ends the invocation as `500 trap`.
+fn assert_trap(o: &Out, label: &str) {
+    assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "{label}: {}", o.text);
+    assert!(o.text.contains("\"trap\"") || o.text.contains("/trap"), "{label}: the problem code is trap: {}", o.text);
+    assert!(!o.text.contains("RAN_OK"), "{label}: the verb must not complete: {}", o.text);
+}
+
 fn assert_refused(o: &Out, label: &str) {
     assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "{label}: {}", o.text);
     assert!(o.text.contains("invalid-verb-response"), "{label}: {}", o.text);
@@ -192,24 +199,38 @@ cell!(a_refused_header_setter_names_its_call, |st, tok, be| {
     assert!(o.header("set-cookie").is_none(), "[{be}] the refused cookie is never sent: {:?}", o.headers);
 });
 
-cell!(a_setter_in_a_non_http_verb_is_refused_naming_http_true, |st, tok, be| {
-    for (call, script) in [
-        ("response.setStatus", "response.setStatus(200)"),
-        ("response.setHeader", "response.setHeader('Location', '/x')"),
-        ("response.setContentType", "response.setContentType('text/plain')"),
-    ] {
-        let route = deploy(&st, &tok, "action", "", &format!("function invoke(i){{ {script}; return 'ran'; }}"), "t12s").await;
-        let o = post(&st, &tok, &route, &[]).await;
-        assert_refused(&o, &format!("[{be}] {call}"));
-        assert!(o.text.contains("http=true"), "[{be}] {call} names the missing declaration: {}", o.text);
-        assert!(o.text.contains(call), "[{be}] {call} names the call: {}", o.text);
-        assert!(!o.text.contains("ran"), "[{be}] {call}: the verb must not complete: {}", o.text);
+cell!(a_global_call_in_a_non_http_verb_traps, |st, tok, be| {
+    let calls = [
+        "request.method()",
+        "request.header('x-a')",
+        "response.setStatus(200)",
+        "response.setHeader('Location', '/x')",
+        "response.setContentType('text/plain')",
+    ];
+    for call in calls {
+        // A call, and a call the script catches: either way the invocation ends.
+        let plain = format!("function invoke(i){{ {call}; return 'RAN_OK'; }}");
+        let caught = format!("function invoke(i){{ try {{ {call}; }} catch (e) {{ return 'RAN_OK'; }} return 'RAN_OK'; }}");
+        for (label, src) in [("plain", plain), ("caught", caught)] {
+            let route = deploy(&st, &tok, "action", "", &src, "t12s").await;
+            let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+            assert_trap(&o, &format!("[{be}] {call} ({label}, action)"));
+            let name = call.split('(').next().unwrap_or(call);
+            assert!(o.text.contains(name) && o.text.contains("http=true") && !o.text.contains("backtrace"), "[{be}] {call}: the detail names the call and http=true: {}", o.text);
+            let route = deploy(&st, &tok, "function", "", &src, "t12s").await;
+            let o = get(&st, &tok, &route, &[("x-a", "alpha")]).await;
+            assert_trap(&o, &format!("[{be}] {call} ({label}, function)"));
+            assert!(!o.text.contains("alpha"), "[{be}] {call}: no request header value leaks: {}", o.text);
+        }
     }
-    // A plain verb that catches the refusal is still refused: the refusal is sticky there too.
-    let src = "function invoke(i){ try { response.setStatus(200); } catch (e) {} return 'ran'; }";
-    let route = deploy(&st, &tok, "action", "", src, "t12c").await;
+});
+
+// The control: a plain verb that never touches either global is unaffected.
+cell!(a_non_http_verb_that_touches_neither_global_still_answers_200, |st, tok, be| {
+    let route = deploy(&st, &tok, "action", "", "function invoke(i){ return 'RAN_OK'; }", "t12u").await;
     let o = post(&st, &tok, &route, &[]).await;
-    assert_refused(&o, &format!("[{be}] caught in a plain verb"));
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("RAN_OK"), "[{be}] {}", o.text);
 });
 
 cell!(a_returned_key_outside_the_three_is_refused_naming_it, |st, tok, be| {
@@ -368,18 +389,6 @@ cell!(request_method_is_the_root_frames_method_in_an_http_verb, |st, tok, be| {
     assert!(o.text.contains("m=GET"), "[{be}] function: {}", o.text);
 });
 
-cell!(request_method_works_in_a_non_http_verb_and_header_names_the_declaration, |st, tok, be| {
-    let src = "function invoke(i){ var m = request.method(); try { request.header('x-a'); } catch (e) { return m + '|' + e.message; } return m + '|no-error'; }";
-    let route = deploy(&st, &tok, "action", "", src, "t12n").await;
-    let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
-    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
-    assert!(o.text.contains("POST|") && o.text.contains("request_headers"), "[{be}] {}", o.text);
-    assert!(!o.text.contains("alpha") && !o.text.contains("no-error"), "[{be}] a plain verb reads no request header: {}", o.text);
-    let route = deploy(&st, &tok, "function", "", src, "t12n").await;
-    let o = get(&st, &tok, &route, &[]).await;
-    assert!(o.text.contains("GET|"), "[{be}] {}", o.text);
-});
-
 cell!(request_method_and_header_work_in_an_http_verb, |st, tok, be| {
     let q = "&request_headers=x-a";
     let handle = "function handle(i){ return {body: request.method() + '|' + request.header('X-A')}; }";
@@ -415,13 +424,24 @@ cell!(an_escaped_request_header_error_answers_422_naming_the_declaration, |st, t
     assert!(o.text.contains("request_headers") && !o.text.contains("unreached") && !o.text.contains("nope"), "[{be}] {}", o.text);
 });
 
-// A verb that is not an HTTP verb declares nothing: every name is the error, naming the call and `http=true`.
-cell!(request_header_in_a_non_http_verb_names_the_call_and_http_true, |st, tok, be| {
-    let src = "function invoke(i){ try { request.header('x-a'); } catch (e) { return String(e.message); } return 'no-error'; }";
-    let route = deploy(&st, &tok, "action", "", src, "t15n").await;
-    let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
-    assert!(o.text.contains("request.header") && o.text.contains("http=true") && o.text.contains("request_headers"), "[{be}] {}", o.text);
-    assert!(!o.text.contains("alpha") && !o.text.contains("no-error"), "[{be}] {}", o.text);
+// The callee frame's own declaration decides: a plain function composed from an HTTP verb traps on its own
+// `request.method()`, and a plain verb composing an HTTP function traps on its own call while the callee's work.
+cell!(the_callee_frames_own_declaration_decides_the_trap, |st, tok, be| {
+    let plain_kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t12k").await;
+    let root_src = format!("function handle(i){{ return {{body: 'c=' + compose('{plain_kid}', '')}}; }}");
+    let root = http_action(&st, &tok, &format!("&calls={plain_kid}"), &root_src).await;
+    let o = post(&st, &tok, &root, &[]).await;
+    assert_trap(&o, &format!("[{be}] a plain callee's method()"));
+    assert!(!o.text.contains("c=GET") && !o.text.contains("c=POST"), "[{be}] the callee did not answer a method: {}", o.text);
+
+    let http_kid = http_function(&st, &tok, "", "function handle(i){ return {body: request.method()}; }").await;
+    let ok_root = deploy(&st, &tok, "action", &format!("&calls={http_kid}"), &format!("function invoke(i){{ return 'c=' + compose('{http_kid}', ''); }}"), "t12r").await;
+    let o = post(&st, &tok, &ok_root, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] control: a plain root composing an HTTP function that reads its own method: {}", o.text);
+    assert!(o.text.contains("c=GET"), "[{be}] control: {}", o.text);
+    let bad_root = deploy(&st, &tok, "action", &format!("&calls={http_kid}"), &format!("function invoke(i){{ var c = compose('{http_kid}', ''); return 'RAN_OK ' + request.method(); }}"), "t12q").await;
+    let o = post(&st, &tok, &bad_root, &[]).await;
+    assert_trap(&o, &format!("[{be}] the plain root's own call"));
 });
 
 // The control for the composition and hook cells: the root frame of the route entry reads the value.

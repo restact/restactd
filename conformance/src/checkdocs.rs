@@ -372,6 +372,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-MCP-RESPONSE" HttpVerbs "Other entries";
     "OPT/HTTPV-REQUEST-ACCESS" HttpVerbs "Request access";
     "OPT/HTTPV-REQUEST-FRAMES" HttpVerbs "Request access";
+    "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS" HttpVerbs "The guest contract";
     "OPT/HTTPV-SETTER-STICKY" HttpVerbs "The guest contract";
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";

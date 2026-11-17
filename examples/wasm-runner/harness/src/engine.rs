@@ -11,7 +11,7 @@ use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::{OutputStream, Pollable, StreamError};
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use crate::bindings::{rest_act::plugin, PluginObjectComposeEventLlmPre};
+use crate::bindings::{rest_act::plugin, runner, PluginObjectComposeEventLlmHttpHandlerPre};
 use crate::doubles::{Doubles, Trace};
 
 /// restactd's engine shape (`wasm_exec/lifecycle.rs`): the component model, fuel and epoch
@@ -270,6 +270,11 @@ pub fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
     plugin::event::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     plugin::identity::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     plugin::llm::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    // The runtime build imports `fuel` where a verb imports `compose`; a linker that offers both
+    // serves either build, and a verb component can never name `fuel`.
+    runner::restactd::wasm_runner::fuel::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::request::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::response::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     Ok(l)
 }
 
@@ -356,7 +361,12 @@ pub struct Called {
     pub denied: bool,
     pub peak: usize,
     pub trap: Option<wasmtime::Error>,
+    /// The store's fuel when the call ended; `None` when the store had no fuel set.
+    pub fuel_left: Option<u64>,
 }
+
+/// Extra linker bindings for one call, applied after the standard ones.
+pub type LinkHook = std::sync::Arc<dyn Fn(&mut Linker<State>) -> wasmtime::Result<()> + Send + Sync>;
 
 /// Run one frame. With `classify`, the store gets restactd's handle caps and a trap is mapped as
 /// restactd maps it: a limiter denial first, then fuel, then any other trap.
@@ -387,12 +397,29 @@ pub fn invoke_called(
     classify: bool,
     capture: Option<usize>,
 ) -> Called {
+    invoke_hooked(engine, component, input, env, doubles, memory, fuel, classify, capture, None)
+}
+
+/// `invoke_called` with extra linker bindings, e.g. a compose that lends fuel.
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_hooked(
+    engine: &Engine,
+    component: &wasmtime::component::Component,
+    input: &[u8],
+    env: &Env,
+    doubles: Doubles,
+    memory: usize,
+    fuel: Option<u64>,
+    classify: bool,
+    capture: Option<usize>,
+    hook: Option<LinkHook>,
+) -> Called {
     // The guest stack must fit the thread's: run on one sized for the largest stack tests ask for.
     let (engine, component, input) = (engine.clone(), component.clone(), input.to_vec());
     let env = *env;
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || invoke_here(&engine, &component, &input, &env, doubles, memory, fuel, classify, capture.map(Capture::new)))
+        .spawn(move || invoke_here(&engine, &component, &input, &env, doubles, memory, fuel, classify, capture.map(Capture::new), hook))
         .expect("spawn")
         .join()
         .expect("the call thread panicked")
@@ -409,6 +436,7 @@ fn invoke_here(
     fuel: Option<u64>,
     classify: bool,
     capture: Option<Capture>,
+    hook: Option<LinkHook>,
 ) -> Called {
     let setup = |m: String| Called {
         reply: Reply { result: Err(Inv { code: OUTER_SETUP.into(), message: m }), trace: Trace::default() },
@@ -416,11 +444,17 @@ fn invoke_here(
         denied: false,
         peak: 0,
         trap: None,
+        fuel_left: None,
     };
-    let linker = match linker(engine) {
+    let mut linker = match linker(engine) {
         Ok(l) => l,
         Err(e) => return setup(format!("{e:#}")),
     };
+    if let Some(h) = &hook {
+        if let Err(e) = h(&mut linker) {
+            return setup(format!("{e:#}"));
+        }
+    }
     let mut store = Store::new(
         engine,
         State {
@@ -444,11 +478,12 @@ fn invoke_here(
     }
     let pre = linker
         .instantiate_pre(component)
-        .and_then(PluginObjectComposeEventLlmPre::new);
+        .and_then(PluginObjectComposeEventLlmHttpHandlerPre::new);
     let run = pre.and_then(|pre| {
         let inst = pre.instantiate(&mut store)?;
         inst.call_invoke(&mut store, &input.to_vec())
     });
+    let fuel_left = fuel.and_then(|_| store.get_fuel().ok());
     let trace = std::mem::take(&mut store.data_mut().doubles.trace);
     let (denied, peak) = (store.data().caps.denied, store.data().caps.peak);
     let mut trap = None;
@@ -466,7 +501,7 @@ fn invoke_here(
             Err(inv)
         }
     };
-    Called { reply: Reply { result, trace }, stderr: capture.map(|c| c.contents()).unwrap_or_default(), denied, peak, trap }
+    Called { reply: Reply { result, trace }, stderr: capture.map(|c| c.contents()).unwrap_or_default(), denied, peak, trap, fuel_left }
 }
 
 /// Instantiate once and call `invoke` with each input in turn on that one instance. Only a test of
@@ -493,7 +528,7 @@ pub fn invoke_many(
             );
             store.limiter(|s| &mut s.caps);
             store.set_epoch_deadline(deadline_secs());
-            let inst = match linker.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmPre::new).and_then(|p| p.instantiate(&mut store)) {
+            let inst = match linker.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmHttpHandlerPre::new).and_then(|p| p.instantiate(&mut store)) {
                 Ok(i) => i,
                 Err(e) => return setup(format!("{e:#}")),
             };
@@ -516,7 +551,7 @@ fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
         return Inv::new("memory-limit", "memory limit exceeded");
     }
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
-        return Inv::new("cpu-budget", "cpu budget exhausted");
+        return Inv::new("cpu-budget", "CPU budget exhausted");
     }
     // The wasm stack is bounded guest memory, so restactd answers unbounded recursion memory-limit.
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::StackOverflow)) {

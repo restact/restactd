@@ -89,7 +89,7 @@ pub struct Scheduler {
 }
 
 /// A slot. Its drop frees the slot and grants the next waiter; whoever owns the compile holds it until the
-/// child is reaped and the hand-off is done.
+/// child is reaped and the cache entry is written.
 pub struct Lease {
     sched: Arc<Scheduler>,
     /// Dropped after the in-process count is released.
