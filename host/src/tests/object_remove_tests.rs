@@ -768,10 +768,12 @@ async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_p
             fx.seed(&home, json!({"k":"0"})).await;
             let a = fx.run("bob", "run", &tomb, "set n 1\nrm n\nget n");
             let c = fx.run("bob", "run", &untouched, "get n");
+            assert_eq!(&a[..2], ["ok", "ok"], "[{n}] {a:?}");
             assert_eq!(a[2], c[0], "[{n}] get n: {a:?} vs {c:?}");
             if atomic {
                 let a = fx.run("bob", "run", &tomb, &format!("setat {home}x n 1\nrmat {home}x n\ngetat {home}x n"));
                 let c = fx.run("bob", "run", &untouched, &format!("getat {home}y n"));
+                assert_eq!(&a[..2], ["ok", "ok"], "[{n}] {a:?}");
                 assert_eq!(a[2], c[0], "[{n}] get-at n: {a:?} vs {c:?}");
             }
         }
