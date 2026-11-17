@@ -1,7 +1,7 @@
 ---
 status: proposed
 summary: >-
-  Listings, ?meta, discovery, /openapi.json, :verb property reads and the /mcp facet's list tools take a read
+  Listings, ?meta, discovery, /openapi.json, :verb property reads, the event subscribe read gate and the /mcp facet's list tools take a read
   permit before their blocking store read and keep it until the read ends, even when the request is dropped.
   RESTACT_MAX_BLOCKING_READS, 64 per node; a 1 s wait, then 503. Under authentication anonymous callers share
   half, 429 when full.
@@ -63,11 +63,16 @@ early after too many ancestor reads) does not limit how many reads run at once.
    - `GET /openapi.json`;
    - `GET` and `HEAD` on `/v1/<obj>:<verb>/<property>` for `code`, `policy`, `meta`, `props` and `history`. These have
      the same shape as the others, and `code` returns a whole module, often to anyone with read access to the verb;
-   - the facet's `list_objects` and `list_verbs`.
+   - the facet's `list_objects` and `list_verbs`;
+   - the read gate of an SSE subscribe to an object topic (`GET /v1/<obj>` with `Accept: text/event-stream`). The
+     gate's read, the live subscription and the replay-floor read are held under one permit, taken once before the
+     gate and released when the floor read returns, not when the stream ends. A host topic (`@host/...`) has no
+     object to gate and takes none.
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
    listing, delegation and sub-tokens at the facet), immediately before the hop. The data-plane `GET` of one object
-   and the facet's `get_object` keep their wasm permit. Invocations keep theirs. The management writes keep what they
+   and the facet's `get_object` keep their wasm permit. An open event stream holds no permit after its replay floor
+   is read. Invocations keep theirs. The management writes keep what they
    have: a wasm permit for the three that validate a source (ADR-0123), none for the rest, and all of them are refused
    to an anonymous caller once authentication is configured. The `/readyz` ping takes no permit, since one ping at a
    time serves every concurrent probe.
@@ -173,15 +178,19 @@ The HTTP API gains the `503` and, under authentication, the anonymous `429` on t
 prints them as it prints any problem. The `restact mcp` bridge reads discovery and lists objects through the HTTP API
 with the operator's token, so under authentication it is never anonymous and meets only the node limit, and a `503`
 reaches its agent as a tool error. The `/mcp` facet returns both refusals as structured tool errors and stops a
-cancelled read tool before it takes capacity. The configuration, operations and error-code docs and the `plugins/`
+cancelled read tool before it takes capacity. A subscribe to an object topic is a covered read at its gate, so it gets
+the same two answers before the stream opens. The configuration, operations and error-code docs and the `plugins/`
 cheat-sheets for host configuration and error codes carry the variables and the two answers.
 
 ## Residual risk
 
 - Authenticated callers can still fill a node's read permits. Where an identity is cheap (an identity provider with
   open sign-up) this protects little more than it does against anonymous callers. With the access log on, the
-  listing, `?meta` and facet reads name their caller; discovery, `/openapi.json` and the `:verb/<property>` reads
+  listing, `?meta`, subscribe and facet reads name their caller; discovery, `/openapi.json` and the `:verb/<property>` reads
   leave no access line.
+- A subscribe holds its permit through the gate, the live subscription and the replay-floor read only. Once the
+  stream is open the permit is back, so the number of open streams is bounded by the subscription caps, not by this
+  limiter.
 - A read cannot be stopped once it has started. A flood of slow reads keeps the limit full for up to one read's length
   after it stops (the statement timeout on PostgreSQL), and the covered surfaces answer `503` for that long. Other
   routes are not affected.
