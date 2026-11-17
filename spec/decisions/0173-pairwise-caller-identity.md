@@ -145,7 +145,8 @@ cannot see each other's bootstrap rows without also seeing the key.
 
 A restore of a snapshot taken before the store had a key id, beside a live key, lands in the key-present, key-id-absent row:
 the next boot adopts the data under that key. That is acceptable because only data from before pairwise identity can lack
-an id, and such data holds no identifier the key could contradict.
+an id in a snapshot `checkpoint` wrote, and such data holds no identifier the key could contradict. A hand copy that
+leaves `store/identity.key-id` out lands in the same row, which is why the storage guide says to keep it.
 
 A key file that fails a check refuses boot in every row, disclosing or not, as a bad `page-token.key` does. Each refusal
 is `fatal:` on the boot target with `BootError::refused`, and names its case and its remedy:
@@ -173,7 +174,7 @@ key, or over none, and says that every identifier changes. It does not repair a 
 or type): the existing key is read first, so that is refused with exit `1`, and the operator fixes it (`chmod`) or
 removes it first.
 
-**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key and `store/identity.key-id` beside it on every
+**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key and its id (`store/identity.key-id`) on every
 store, as it keeps the page-token key. A checkpoint carries the
 key id but not the key. `restactd restore` installs the snapshot's key id with the other artifacts, leaves the live key
 in place, and accepts a data directory that holds only `identity.key` (one more entry in ADR-0125 D3 step 2's list), so

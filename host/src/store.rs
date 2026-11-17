@@ -4817,7 +4817,7 @@ pub(crate) const FORMAT_FILE: &str = "format.json";
 pub(crate) const STORE_FORMAT: &str = "restact-fsstore/2";
 
 /// The data-dir subdirectory holding the filesystem store: the only data-dir path an isolation worker opens.
-/// Anything only the parent uses (the data-dir lock, the webhook replay log) stays beside it (#1512).
+/// Anything only the parent uses (the data-dir lock, the webhook replay log, the identity key) stays beside it (#1512).
 pub(crate) const STORE_SUBDIR: &str = "store";
 
 /// The store root of the data directory `data_dir`.
@@ -8044,6 +8044,7 @@ mod tests {
         assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_a());
         store.put_identity_key(&key_b(), true).unwrap();
         assert!(!root.join(IDENTITY_KEY_FILE).exists(), "replace keeps it out of store/ too");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b());
 
         let bare = tempfile::tempdir().unwrap();
         let bare_store = FsStore::open(bare.path()).unwrap();

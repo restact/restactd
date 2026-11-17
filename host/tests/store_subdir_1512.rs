@@ -2,9 +2,9 @@
 //! worker can be granted that one directory and nothing else of the data dir. Black-box: the real
 //! `restactd` binary, as a server and as the one-shot checkpoint/restore commands.
 //!
-//! Everything but `locks/data-dir.lock` and the parent-only `webhook-replay.log` and `identity.key` belongs under
-//! `store/`; the format stamp is `restact-fsstore/2`; a root-level `format.json` is the old layout and
-//! is refused, not migrated. Needs the word-count Wasm example (`RESTACT_REQUIRE_DEMO=1` turns a
+//! Everything but `locks/data-dir.lock`, the parent-only `webhook-replay.log` and the parent-only
+//! `identity.key` belongs under `store/`; the format stamp is `restact-fsstore/2`; a root-level
+//! `format.json` is the old layout and is refused, not migrated. Needs the word-count Wasm example (`RESTACT_REQUIRE_DEMO=1` turns a
 //! missing one into a failure). Run: `cargo test -p restactd --test store_subdir_1512`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 

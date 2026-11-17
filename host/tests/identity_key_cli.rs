@@ -78,7 +78,7 @@ fn identity_key_create_exits_0_and_creates_a_0600_key_and_its_id_without_printin
     let key = key_of(t.path());
     assert_eq!(key.len(), 32);
     assert_eq!(std::fs::metadata(t.path().join("identity.key")).unwrap().mode() & 0o777, 0o600);
-    assert!(!id_of(t.path()).is_empty(), "the key id is recorded beside it");
+    assert!(!id_of(t.path()).is_empty(), "the key id is recorded in the store");
     assert_no_key(&o, &key);
 }
 
