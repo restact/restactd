@@ -48380,7 +48380,7 @@ static no_inline int js_subst_find_far(JSContext *ctx, JSString *p, int from, in
 /* A pattern of up to JS_POLL_SUBST_SCAN characters is scanned for `$` without a poll (about 2M fuel at most); a longer one
    goes a window at a time. Every JS_POLL_SUBST_TOKENS tokens the pattern scanned and the output written since the last
    poll are charged and the handler is polled, and the end of the call charges the rest when the pattern is 256
-   characters or more or a token was read since the last poll. A token costs the pristine loop plus one decrement; a copied value is charged once it is
+   characters or more or a token was read since the last poll (n is kept below its start for either). A token costs the pristine loop plus one decrement; a copied value is charged once it is
    copied, and one copy is at most the heap. */
 static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
                                            int argc, JSValueConst *argv)
@@ -48422,8 +48422,11 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
     len = rp->len;
     i = 0;
     to = len;
-    if (unlikely(len > JS_POLL_SUBST_SCAN))
-        to = JS_POLL_APPEND_CHUNK;
+    if (unlikely(len >= 256)) {
+        n = JS_POLL_SUBST_TOKENS - 1; /* so that the end of the call charges and polls */
+        if (len > JS_POLL_SUBST_SCAN)
+            to = JS_POLL_APPEND_CHUNK;
+    }
     for(;;) {
         j = string_indexof_char_to(rp, '$', i, to);
         if (unlikely(j < 0)) {
@@ -48443,7 +48446,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
         if (j + 1 >= len)
             break;
         if (unlikely(--n == 0)) {
-            n = JS_POLL_SUBST_TOKENS;
+            n = JS_POLL_SUBST_TOKENS - 1;
             if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS + ((j - mark_i) >> JS_POLL_SCAN_SHIFT) +
                                      ((b->len - mark_len) >> (JS_POLL_SCAN_SHIFT + (b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT)))))
                 goto exception;
@@ -48519,7 +48522,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
         }
         i = j;
     }
-    if (unlikely(len >= 256 || n != JS_POLL_SUBST_TOKENS)) {
+    if (unlikely(n != JS_POLL_SUBST_TOKENS)) {
         /* a short pattern with no token is a few thousand fuel at most; the tail is charged by the append, so the output
            charged here is what came before it */
         if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS - n + ((len - mark_i) >> JS_POLL_SCAN_SHIFT) +

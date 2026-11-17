@@ -764,6 +764,7 @@ hot_cases! {
     substitution_unterminated_named_group_scan_in_a_loop => "var r = '$<' + 'a'.repeat(100000); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
     substitution_unterminated_named_group_short_pattern => "var r = '$<'.repeat(60000); for (;;) { 'x'.replace(/(?<a>x)/, r); }";
     // Tokens far apart, and tokens that cost more than the rest: the pattern read and the name lookups are charged.
+    substitution_text_in_a_loop => "var r = 'y'.repeat(100000); for (;;) { 'x'.replace(/x/, r); }";
     substitution_text_before_a_token_in_a_loop => "var r = 'y'.repeat(3000) + '$$'; for (;;) { 'x'.replace(/x/, r); }";
     substitution_sparse_tokens => "var r = ('y'.repeat(300) + '$1').repeat(400); for (;;) { 'x'.replace(/(x)/, r); }";
     substitution_sparse_tokens_long_pattern => "var r = ('y'.repeat(5000) + '$1').repeat(60); for (;;) { 'x'.replace(/(x)/, r); }";

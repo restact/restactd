@@ -25,11 +25,11 @@ copy is at most the heap. A stop frees the buffer, as the failure exits do.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 87 ++++++++++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 83 insertions(+), 4 deletions(-)
+ quickjs.c | 90 ++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 86 insertions(+), 4 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 5a1ba26..5fb2e71 100644
+index 5a1ba26..54c0705 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8820,6 +8820,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -75,7 +75,7 @@ index 5a1ba26..5fb2e71 100644
 +/* A pattern of up to JS_POLL_SUBST_SCAN characters is scanned for `$` without a poll (about 2M fuel at most); a longer one
 +   goes a window at a time. Every JS_POLL_SUBST_TOKENS tokens the pattern scanned and the output written since the last
 +   poll are charged and the handler is polled, and the end of the call charges the rest when the pattern is 256
-+   characters or more or a token was read since the last poll. A token costs the pristine loop plus one decrement; a copied value is charged once it is
++   characters or more or a token was read since the last poll (n is kept below its start for either). A token costs the pristine loop plus one decrement; a copied value is charged once it is
 +   copied, and one copy is at most the heap. */
  static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
                                             int argc, JSValueConst *argv)
@@ -88,13 +88,16 @@ index 5a1ba26..5fb2e71 100644
  
      matched = argv[0];
      str = argv[1];
-@@ -48373,10 +48408,35 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+@@ -48373,10 +48408,38 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
  
      len = rp->len;
      i = 0;
 +    to = len;
-+    if (unlikely(len > JS_POLL_SUBST_SCAN))
-+        to = JS_POLL_APPEND_CHUNK;
++    if (unlikely(len >= 256)) {
++        n = JS_POLL_SUBST_TOKENS - 1; /* so that the end of the call charges and polls */
++        if (len > JS_POLL_SUBST_SCAN)
++            to = JS_POLL_APPEND_CHUNK;
++    }
      for(;;) {
 -        j = string_indexof_char(rp, '$', i);
 -        if (j < 0 || j + 1 >= len)
@@ -116,7 +119,7 @@ index 5a1ba26..5fb2e71 100644
 +        if (j + 1 >= len)
              break;
 +        if (unlikely(--n == 0)) {
-+            n = JS_POLL_SUBST_TOKENS;
++            n = JS_POLL_SUBST_TOKENS - 1;
 +            if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS + ((j - mark_i) >> JS_POLL_SCAN_SHIFT) +
 +                                     ((b->len - mark_len) >> (JS_POLL_SCAN_SHIFT + (b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT)))))
 +                goto exception;
@@ -126,7 +129,7 @@ index 5a1ba26..5fb2e71 100644
          string_buffer_concat(b, rp, i, j);
          j0 = j++;
          c = string_get(rp, j++);
-@@ -48416,9 +48476,19 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+@@ -48416,9 +48479,19 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
                  goto norep;
              }
          } else if (c == '<' && !JS_IsUndefined(namedCaptures)) {
@@ -147,12 +150,12 @@ index 5a1ba26..5fb2e71 100644
              name = js_sub_string(ctx, rp, j, k);
              if (JS_IsException(name))
                  goto exception;
-@@ -48436,7 +48506,16 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+@@ -48436,7 +48509,16 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
          }
          i = j;
      }
 -    string_buffer_concat(b, rp, i, rp->len);
-+    if (unlikely(len >= 256 || n != JS_POLL_SUBST_TOKENS)) {
++    if (unlikely(n != JS_POLL_SUBST_TOKENS)) {
 +        /* a short pattern with no token is a few thousand fuel at most; the tail is charged by the append, so the output
 +           charged here is what came before it */
 +        if (js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS - n + ((len - mark_i) >> JS_POLL_SCAN_SHIFT) +
