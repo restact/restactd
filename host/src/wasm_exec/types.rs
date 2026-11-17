@@ -381,6 +381,14 @@ impl ScriptGrants {
     }
 }
 
+/// How a deploy decides the kinds of a verb's declared call edges (ADR-0043).
+pub(crate) enum EdgeKinds {
+    /// A write that carries code or declarations: resolve each edge now.
+    Record,
+    /// A write that restates the stored verb (a policy write): carry the stored action edges forward.
+    Keep(std::collections::HashSet<String>),
+}
+
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
 /// one struct so the `Executor` seam stays stable as new deploy-time knobs are
 /// added (capability grants, output media type, …) — a positional-arg signature

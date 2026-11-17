@@ -126,8 +126,9 @@ only reach capabilities its WIT world *imports*.
 A `plugin-compose` verb may invoke another verb via `compose.invoke` (by route id, resolving up
 the tree). The host mediates every edge, deny-by-default:
 
-1. **Declared call graph** — every callable edge is declared at deploy time (`?calls=a,b`);
-   undeclared edges are refused before execution and the graph is statically auditable.
+1. **Declared call graph** — every callable edge is declared at deploy time (`?calls=a,b`) and its kind is
+   recorded when the caller is written; undeclared edges are refused before execution, a function-kind edge whose
+   target became an action is refused until the caller is written again, and the graph is statically auditable.
 2. **Authority attenuates, never escalates** — the callee runs with a *subset* of the caller's
    authority (consistent with runs-as-caller).
 3. **One shared budget** — the entire call tree debits a single resource pool (the primary
