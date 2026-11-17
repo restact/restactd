@@ -43,7 +43,7 @@ script resolves a `restact` binary.
 
 **Cold start:** the first launch on a machine with no pinned release
 available for its platform (or before the project's first `v*` release) falls
-back to `cargo install --locked --git`. A first build compiles restact and its dependencies from source and can take
+back to a source build. A first build compiles restact and its dependencies and can take
 **several minutes**, so build ahead of time (see "Intel Macs" in
 [`../README.md`](../README.md)); the bootstrap reuses a binary installed into its cache, and
 `RESTACT_MCP_BOOTSTRAP_BIN` is only for a binary you built somewhere else.

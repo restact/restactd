@@ -287,6 +287,23 @@ impl std::fmt::Display for DiscoveryHttpFailure {
 
 impl std::error::Error for DiscoveryHttpFailure {}
 
+/// The `calls` query value: each entry percent-encoded on its own (an inner `,` becomes `%2C`)
+/// and the entries joined by a raw `,`, which is how the host splits the list (ADR-0043).
+pub fn encode_calls<I, S>(entries: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = String::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&crate::cmdargs::query_component(entry.as_ref()));
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct HostClient {
     base_url: String,
@@ -640,9 +657,9 @@ impl HostClient {
     /// [&produces=<media>]` — deploy a NEW route (management surface bridging
     /// `deploy_verb`; draft §Addressing). `verb` is REST:ACT's own query parameter name
     /// for the target route (distinct from `VerbDescriptor.name`). Query values can
-    /// contain `:`/`/` (the route) or `/` (media types), so these go through reqwest's
-    /// `.query()` — which percent-encodes via `serde_urlencoded` — rather than raw
-    /// string interpolation, same posture as `list_objects`'s `pageToken`. The
+    /// contain `:`/`/` (the route) or `/` (media types), so they are percent-encoded rather
+    /// than interpolated, same posture as `list_objects`'s `pageToken`; `calls` is appended
+    /// with each entry encoded on its own and the entries joined by a raw `,` (ADR-0043). The
     /// `Content-Type` header carries `language` too (matching `put_code` and
     /// `scripts/lib.sh deploy_js`'s existing convention) even though the host reads the
     /// media type from `lang=`, so the request stays truthful about its own body.
@@ -658,31 +675,37 @@ impl HostClient {
         produces: Option<&str>,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/modules", self.base_url);
-        let mut params: Vec<(&str, &str)> =
-            vec![("verb", route), ("kind", kind), ("lang", language)];
+        let mut params: Vec<(String, String)> = vec![
+            ("verb".into(), route.into()),
+            ("kind".into(), kind.into()),
+            ("lang".into(), language.into()),
+        ];
         if let Some(calls) = calls {
-            params.push(("calls", calls));
+            params.push(("calls".into(), encode_calls(calls.split(','))));
         }
         if let Some(produces) = produces {
-            params.push(("produces", produces));
+            params.push(("produces".into(), produces.into()));
         }
         let request = self
             .client
-            .post(&url)
-            .query(&params)
+            .post(self.module_url(&params)?)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
     }
 
     /// The `POST /v1/modules` URL with `params` as its query, built once so the length check
-    /// and the request use the same bytes.
+    /// and the request use the same bytes. A `calls` value is already `encode_calls` output and is
+    /// appended as is: the host splits it on a raw comma before it decodes (ADR-0043).
     fn module_url(&self, params: &[(String, String)]) -> anyhow::Result<reqwest::Url> {
-        Ok(reqwest::Url::parse_with_params(
-            &format!("{}/v1/modules", self.base_url),
-            params,
-        )?)
+        let (calls, rest): (Vec<_>, Vec<_>) = params.iter().partition(|(k, _)| k == "calls");
+        let mut url =
+            reqwest::Url::parse_with_params(&format!("{}/v1/modules", self.base_url), rest)?;
+        if let Some((_, calls)) = calls.last() {
+            let q = url.query().map_or(String::new(), |q| format!("{q}&"));
+            url.set_query(Some(&format!("{q}calls={calls}")));
+        }
+        Ok(url)
     }
 
     /// `POST {base}/v1/modules?<params>` with an explicit query (the deploy), which
@@ -1827,7 +1850,8 @@ mod tests {
             .await
             .unwrap();
         let captured = handle.await.unwrap();
-        assert!(captured.path.contains("calls=demo%3Agreet%2Cdemo%3Awave"));
+        // Each entry is encoded and the entries join on a raw comma: the host splits before it decodes.
+        assert!(captured.path.contains("calls=demo%3Agreet,demo%3Awave"), "{}", captured.path);
         assert!(captured.path.contains("produces=text%2Fplain"));
     }
 
