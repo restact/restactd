@@ -35,6 +35,8 @@ RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
 
 Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
 
+A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid you started, or through its data directory's lock, which names the pid (`RESTACT_DATA_DIR=<dir> make kill`, with `RESTACT_BIND` set if the port is not 8080). `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
+
 ### Refuses to start on a non-loopback address
 
 ```text

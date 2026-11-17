@@ -35,6 +35,8 @@ It costs a process spawn and an engine start for every invocation, because there
 
 It also leaves things exposed. The worker opens the same store with the same credentials, runs as the same operating-system user and has no syscall filtering. A Wasmtime escape inside a worker is cut off from other invocations' memory, but not from the store, the database credentials or anything else that user can read.
 
+On Linux the serving process marks itself non-dumpable at boot, so a same-user worker cannot read its `/proc/<pid>/environ` or memory (`RESTACT_PARENT_DUMPABLE` turns that off). That closes the parent's environment, such as the HS256 key, but nothing else: a worker can still read every file the server's user can, including 0600 key files and the data directory, and on PostgreSQL it inherits `RESTACT_DATABASE_URL`. Closing those needs the worker to run as a different user, or under a filesystem and syscall filter.
+
 Use it when untrusted tenants share the host, and skip it when the verbs come from people you trust and latency matters more.
 
 ## Default ceilings

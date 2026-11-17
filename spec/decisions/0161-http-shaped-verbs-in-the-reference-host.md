@@ -912,8 +912,10 @@ Several of the draft's rules meet the engine as it stands:
   any writes, and still be answered 500. Verifying in the parent gives both backends one behaviour
   and keeps the key out of the worker, but contains no escape (ADR-0119's threat bound). A follow-up
   narrows what a worker holds: no `RESTACT_SECRETS_TOKEN_FILE` (the mount pattern comes in
-  `WireRequest`), `PR_SET_DUMPABLE` 0 in the parent, a review of the compile-cache key it hands the
-  worker, and uid, landlock or seccomp separation weighed.
+  `WireRequest`), a review of the compile-cache key it hands the
+  worker, and uid, landlock or seccomp separation weighed. The parent is now non-dumpable on Linux
+  under process isolation (`RESTACT_PARENT_DUMPABLE=1` opts out), so a worker cannot read its
+  environment or memory; the 0600 files and the PostgreSQL URL stay readable to it.
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
   publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's
   calls times the hooks each delivery fires (D20). A subscription also drops deliveries inside its min-gap, after the sender has had
