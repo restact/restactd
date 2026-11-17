@@ -262,6 +262,8 @@ Several of the draft's rules meet the engine as it stands:
     fields, their value characters and the 8192-byte total; `Content-Disposition`, parsed and
     rebuilt; the two `Cache-Control` directives; `Content-Language` tags; the `Location` grammar;
     the declared content types.
+  - **An empty file name is no name (stackumi/restact#149).** An empty `filename` or `filename*` sends none, a
+    non-empty `filename*` wins over `filename`, and a name the server does not send is still checked.
   - **Checks on the whole response:** `204` has no body; `Location` comes only with `201`, `302` or
     `303`; `302` and `303` need a `Location`; `202` never has one.
   - **The `Location` sent.** The server checks the bytes it will send, never the verb's text. It
