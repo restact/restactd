@@ -177,13 +177,15 @@ if [ "$MODE" = --tag ]; then
   else
     # The bootstrap sources this file: the last assignment wins and a CR or trailing bytes join the value. Accept only
     # the shape that source and this parse read the same way: each name once, as NAME="value", plus blanks and comments.
-    ! grep -q "$(printf '\r')" "$PINS" || die "the plugin pins file holds a carriage return; $FIX"
+    # NUL hides lines from grep, and only space and tab are blanks to bash ([[:space:]] also takes VT and FF).
+    [ "$(wc -c <"$PINS")" = "$(tr -d '\000' <"$PINS" | wc -c)" ] || die "the plugin pins file holds a NUL byte; $FIX"
+    ! grep -aq "$(printf '\r')" "$PINS" || die "the plugin pins file holds a carriage return; $FIX"
     for V in $PIN_NAMES; do
-      N="$(grep -cE "^[[:space:]]*(export[[:space:]]+)?$V\+?=" "$PINS")"
+      N="$(grep -acE "^[[:blank:]]*(export[[:blank:]]+)?$V\+?=" "$PINS")"
       [ "$N" = 1 ] || die "the plugin pins $V must appear on exactly one line (found $N); $FIX"
-      grep -qE "^$V=\"[^\"]*\"([[:space:]]+#.*)?\$" "$PINS" || die "the plugin pins $V is malformed (want $V=\"value\"); $FIX"
+      grep -aqE "^$V=\"[^\"]*\"([[:blank:]]+#.*)?\$" "$PINS" || die "the plugin pins $V is malformed (want $V=\"value\"); $FIX"
     done
-    BADLINE="$(grep -nvE "^[[:space:]]*(#.*)?\$|^($(printf '%s' "$PIN_NAMES" | tr ' ' '|'))=\"[^\"]*\"([[:space:]]+#.*)?\$" "$PINS" | head -n 1 | cut -d: -f1)"
+    BADLINE="$(grep -anvE "^[[:blank:]]*(#.*)?\$|^($(printf '%s' "$PIN_NAMES" | tr ' ' '|'))=\"[^\"]*\"([[:blank:]]+#.*)?\$" "$PINS" | head -n 1 | cut -d: -f1)"
     [ -z "$BADLINE" ] || die "the plugin pins file has an unexpected line $BADLINE (only the five assignments, blanks and comments)"
     pin() { sed -n "s/^$1=\"\([^\"]*\)\".*\$/\1/p" "$PINS"; } # NAME -> its quoted value; the file is never sourced
     PTAG="$(pin RESTACT_MCP_RELEASE_TAG)"
@@ -194,7 +196,7 @@ if [ "$MODE" = --tag ]; then
       [ -z "$ALLV" ] || die "the plugin pins are filled but no other v* tag exists to name; empty them before the first release"
     else
       [ -n "$PTAG" ] || die "the plugin pins are empty but an earlier release exists ($(printf '%s' "$OTHERS" | tr '\n' ' ')); $FIX"
-      case "$PTAG" in *[![:print:]]*) die "the plugin pins tag is not printable text; $FIX" ;; esac
+      [[ "$PTAG" =~ ^v[0-9A-Za-z.+-]+$ ]] || die "the plugin pins tag is not a plain v* tag name (v, then letters, digits, . + -); $FIX"
       printf '%s\n' "$OTHERS" | grep -qxF -- "$PTAG" \
         || die "the plugin pins name tag '$PTAG', which is not an earlier v* tag in this checkout (the tag being released, $ARG, never counts); $FIX"
       PCOMMIT="$(git -C "$ROOT" rev-parse --verify -q "refs/tags/$PTAG^{commit}")" || die "cannot resolve the plugin pins tag $PTAG to a commit"

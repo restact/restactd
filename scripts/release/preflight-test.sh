@@ -422,10 +422,10 @@ expect_ok "pins: pins naming the older of two earlier tags, consistent, pass" "$
 R="$(pr_repo pg-modes v0.0.9)"
 expect_ok "pins: --dispatch-version with an earlier tag and empty pins is unchanged" "$R" --dispatch-version 0.1.0 -- 0.1.0 false
 expect_nightly "pins: --nightly with an earlier tag and empty pins is unchanged" "$R" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
-# 12. the pins file is data, never sourced: a command substitution as the tag value is only a tag that names nothing
+# 12. the pins file is data, never sourced: a command substitution as the tag value is not a plain tag name
 R="$(pr_repo pg-data v0.0.9)"; MARK="$TMP/pins-marker"
 fx_pins "$R" "\$(touch $MARK)" "$(pr_commit "$R" v0.0.9)" "$H64a" "$H64b" "$H64c"
-expect_refused "pins: a command substitution as the tag is refused, naming it as no earlier v* tag" "$R" 'pins.*not an earlier' --tag v0.1.0
+expect_refused "pins: a command substitution as the tag is refused as not a plain tag name" "$R" 'pins.*not a plain' --tag v0.1.0
 if [ ! -e "$MARK" ]; then ok "pins: the substitution in the tag never ran"; else bad "pins: the pins file was sourced (the marker exists)"; fi
 # the bootstrap sources the file, so anything but the five assignments, blank lines and comments is refused unread
 pr_edit() { # pr_edit REPO SED_EXPR : edit the committed pins file in place, then commit, push and fetch
@@ -456,6 +456,30 @@ expect_refused "pins: an unquoted digest is refused as malformed" "$R" 'SHA256_A
 R="$(pr_repo pg-quote-tag v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
 pr_edit "$R" "s|^RESTACT_MCP_RELEASE_TAG=.*|RESTACT_MCP_RELEASE_TAG=''|"
 expect_refused "pins: a single-quoted empty tag is malformed, not reported as empty" "$R" 'RESTACT_MCP_RELEASE_TAG.*malformed' --tag v0.1.0
+# 13b. bytes bash would not parse as the guard does: NUL hides a stray line from grep, VT and FF are not blanks to bash
+R="$(pr_repo pg-nul v0.0.9)"; MARK="$TMP/pins-marker3"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+( cd "$R" && printf '# a\0b\ntouch %s\n' "$MARK" >> "$FX_PINS_REL" && git add -A && "${GIT_T[@]}" commit -qm nul && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_refused "pins: a NUL byte in the pins file is refused" "$R" 'pins.*NUL' --tag v0.1.0
+if [ ! -e "$MARK" ]; then ok "pins: the NUL file's stray line never ran"; else bad "pins: the NUL file's stray line ran (the marker exists)"; fi
+for ws in v f; do
+  R="$(pr_repo "pg-ws-$ws" v0.0.9)"; pr_pins "$R" v0.0.9 "$H64a" "$H64b" "$H64c"
+  pr_edit "$R" "s|^\(SHA256_AARCH64_APPLE_DARWIN=\"[0-9a-f]*\"\).*|\1\\$ws# ; touch $MARK|"
+  expect_refused "pins: [\\$ws] before a trailing comment is refused" "$R" 'SHA256_AARCH64_APPLE_DARWIN.*malformed' --tag v0.1.0
+  pr_edit "$R" "s|^\(SHA256_AARCH64_APPLE_DARWIN=\"[0-9a-f]*\"\).*|\1|"
+  ( cd "$R" && printf "\\$ws# ; touch %s\n" "$MARK" >> "$FX_PINS_REL" && git add -A && "${GIT_T[@]}" commit -qm ws && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+  expect_refused "pins: a line led by [\\$ws] and a comment is refused" "$R" 'pins.*unexpected' --tag v0.1.0
+done
+if [ ! -e "$MARK" ]; then ok "pins: neither the VT nor the FF line ran"; else bad "pins: a VT or FF line ran (the marker exists)"; fi
+# the real committed file, UTF-8 header and trailing comments untouched
+put_real() { cp "$HERE/../../plugins/restact-client/mcp/restact-pins.env" "$1/$FX_PINS_REL"; ( cd "$1" && git add -A && "${GIT_T[@]}" commit -qm real && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1; }
+R="$(fx_repo "$TMP" pg-real-first 0.1.0 final)"; put_real "$R"
+expect_ok "pins: the real committed pins file passes on the first v* tag" "$R" --tag v0.1.0 -- 0.1.0 false
+R="$(pr_repo pg-real-later v0.0.9)"; put_real "$R"
+expect_refused "pins: the real committed pins file, still empty, is refused once an earlier tag exists" "$R" 'pins.*update-restact-pins' --tag v0.1.0
+# the tag value is restricted before it is used: git allows $ and backticks in tag names
+# shellcheck disable=SC2016 # the dollar sign is the point: git allows it in a tag name
+R="$(pr_repo pg-dollar 'v0.0.9$x')"; fx_pins "$R" 'v0.0.9$x' "$(pr_commit "$R" 'v0.0.9$x')" "$H64a" "$H64b" "$H64c"
+expect_refused "pins: an existing tag whose name holds a dollar sign is refused as a pins tag" "$R" 'pins.*not a plain' --tag v0.1.0
 # 14. an ESC byte in the tag is refused and never echoed
 R="$(pr_repo pg-esc v0.0.9)"; ESC="$(printf '\033')"
 fx_pins "$R" "v0.0.8${ESC}[31m" "$(pr_commit "$R" v0.0.9)" "$H64a" "$H64b" "$H64c"

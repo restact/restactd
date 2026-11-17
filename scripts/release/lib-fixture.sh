@@ -5,7 +5,7 @@
 #   fx_changelog_file PATH KIND      write a fixture CHANGELOG.md of one KIND (see below)
 #   fx_repo TMP NAME WS_VERSION KIND a work repo + bare origin, on `main`, pushed and fetched;
 #                                    prints the work repo's path
-#   fx_pins_file PATH TAG REV X A D  write a restact-pins.env of the real file's shape (values verbatim)
+#   fx_pins_file PATH TAG REV X A D  write a restact-pins.env: a short header and the five assignments (values verbatim)
 #   fx_pins REPO TAG REV X A D       fx_pins_file into REPO's tree, committed, pushed and fetched
 #
 # KINDs of CHANGELOG:
