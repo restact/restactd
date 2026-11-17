@@ -11,8 +11,8 @@ The pair is in the `restactd-runners` tarball (see [Install](../start/install.md
 | File | What it is | When a host loads it |
 |---|---|---|
 | `wasm_compiler.wasm` | Wasmtime with Cranelift and Pulley. Handles frame mode `0x02` (VALIDATE) only. Its world is `plugin`. | When a verb is deployed. |
-| `wasm_runner.wasm` | Wasmtime's runtime and Pulley, no Cranelift. Handles frame mode `0x01` (RUN) only. Its world is `plugin-object-compose-event-llm`. | On every invocation. |
-| `wasm-runner.json` | Build facts: the Wasmtime version, both feature sets, the engine config, the frame versions, the limit ceilings (including each build's declared maximum linear memory), the runner codes, and the `validate_trap` mapping of H14: the stderr markers, the capture size, and the code, status and text of each answer. | When pinning, and when computing cache keys. |
+| `wasm_runner.wasm` | Wasmtime's runtime and Pulley, no Cranelift. Handles frame mode `0x01` (RUN) only. Its world is `restactd:wasm-runner/runner`. | On every invocation. |
+| `wasm-runner.json` | Build facts: the Wasmtime version, both feature sets, the engine config, the frame versions, the worlds, the limit ceilings (including each build's declared maximum linear memory), the runner codes, and the `validate_trap` mapping of H14: the stderr markers, the capture size, and the code, status and text of each answer. | When pinning, and when computing cache keys. |
 | `SHA256SUMS` | The sha256 of the other three files. | When pinning. |
 
 Each build answers `internal` ("unsupported frame mode") to the other's mode. The two wasm file names are fixed: jco names the core modules it generates after them, so a rename breaks every consumer.
@@ -83,6 +83,8 @@ memory                       u64 LE bytes, in [64 KiB, 512 MiB]
 artifact                     the rest of the script
 ```
 
+The fuel field is the frame's grant from the host's fuel ledger (see [Sharing fuel across a composition tree](#sharing-fuel-across-a-composition-tree)). It is never more than the verb's own fuel, and for a frame deep in a tree it is often less. The header's layout and version do not change with it.
+
 The runner refuses a short header, an unknown version, a reserved byte that is not zero, and a fuel or memory value outside its range. Each refusal answers `internal` with fixed text.
 
 ### The two frames share nothing
@@ -91,14 +93,31 @@ The envelope holds the hash, the import list, the function list and the artifact
 
 ### The runtime build's imports
 
-The runtime build imports the six host interfaces and forwards each call to them, as the caller:
+The runtime build's world, `restactd:wasm-runner/runner`, is defined in `examples/wasm-runner/wit-runner/`. It imports five of the host interfaces and forwards each call to them, as the caller:
 
 ```text
-rest-act:plugin/host@0.1.0       rest-act:plugin/compose@0.1.0    rest-act:plugin/object@0.1.0
-rest-act:plugin/event@0.1.0      rest-act:plugin/llm@0.1.0        rest-act:plugin/identity@0.1.0
+rest-act:plugin/host@0.1.0       rest-act:plugin/object@0.1.0     rest-act:plugin/event@0.1.0
+rest-act:plugin/llm@0.1.0        rest-act:plugin/identity@0.1.0
 ```
 
-Its other imports are `rest-act:plugin/types@0.1.0` and the `wasi:` interfaces at version `0.2.12` that the Rust standard library needs: `io/poll`, `io/error`, `io/streams`, `clocks/monotonic-clock`, `clocks/wall-clock`, `random/random`, `random/insecure`, `random/insecure-seed`, `cli/environment`, `cli/exit`, `cli/stdin`, `cli/stdout`, `cli/stderr`, the `cli/terminal-*` interfaces, `filesystem/types` and `filesystem/preopens`. A host must provide every one of them when it instantiates the runtime build: the Rust standard library links them all, though the runner calls only the clock, random and poll interfaces. `wasm_compiler.wasm` imports only `types` and `wasi:` interfaces. The authoritative list for a given build is `wasm-tools component wit <file>`.
+In place of `rest-act:plugin/compose@0.1.0` it imports one interface of its own, `restactd:wasm-runner/fuel@0.1.0`. The verb still imports and calls the standard `compose`, and the runner answers that call through `fuel`:
+
+```wit
+interface fuel {
+    record metered {
+        reply: result<payload, invocation-error>,
+        back: u64,       // the fuel the calling frame resumes with, never more than `lent`
+    }
+    compose: func(verb: string, input: payload, lent: u64) -> metered;
+    settle: func(left: u64);
+}
+```
+
+`compose` is the verb's `compose.invoke` with the calling frame's remaining fuel, `lent`, handed to the tree. The runner has already set the frame's own store to zero fuel, so the verb is suspended and the fuel is counted once. `reply` is what `compose.invoke` answers, and `back` is the fuel the frame continues with. `settle` is the last import call of a RUN: the fuel the frame did not use. The `reply` sits in a record with `back` so that `back` survives an error reply. A verb cannot import `fuel`, because the import allowlist refuses every interface outside `rest-act:plugin` and the permitted `wasi:` ones, both when it is deployed and again on every RUN.
+
+A host must bind `fuel` to instantiate the runtime build at all, and Wasmtime or jco refuses an instance that lacks it. What the host does with the two functions is [the ledger](#sharing-fuel-across-a-composition-tree).
+
+Its other imports are `rest-act:plugin/types@0.1.0` and the `wasi:` interfaces at version `0.2.12` that the Rust standard library needs: `io/poll`, `io/error`, `io/streams`, `clocks/monotonic-clock`, `clocks/wall-clock`, `random/random`, `random/insecure`, `random/insecure-seed`, `cli/environment`, `cli/exit`, `cli/stdin`, `cli/stdout`, `cli/stderr`, the `cli/terminal-*` interfaces, `filesystem/types` and `filesystem/preopens`. A host must provide every one of them, and `fuel`, when it instantiates the runtime build: the Rust standard library links them all, though the runner calls only the clock, random and poll interfaces. `wasm_compiler.wasm` imports only `types` and `wasi:` interfaces. The authoritative list for a given build is `wasm-tools component wit <file>`.
 
 The verb inside the runner sees an inert WASI. It has no environment, no arguments and no preopened directories. Standard input is at end-of-file, and standard output and error are discarded under write caps. Clocks are floored to 1 ms. Random bytes are forwarded to the host and capped at 64 KiB per call. Clock waits go to the host's poll. A call to `exit` traps.
 
@@ -125,7 +144,10 @@ A test vector of import names, `examples/wasm-runner/tests/import-policy.json`, 
 3. If Wasmtime refuses the artifact for an incompatible version, feature set or setting, it answers `internal` "artifact incompatible with this runner". Running out of memory while loading answers `internal` "out of memory while loading the artifact".
 4. It re-checks the loaded component's imports against the allowlist. A refused import answers `internal` "artifact integrity check failed".
 5. It builds a fresh store, sets fuel and the memory cap from the header, and instantiates the verb against the forwarding linker.
-6. It calls `invoke` with the input and classifies the outcome.
+6. It calls `invoke` with the input. Each time the verb calls `compose`, the runner lends the store's fuel through `fuel.compose` and resumes with the fuel the host gives back, at most what it lent.
+7. It reports what is left of the store's fuel with `fuel.settle`, once, and then classifies the outcome.
+
+The settle in step 7 happens on every path once the store exists: a verb that returned, one that returned an error, one that ran out of fuel (the store then holds 0), one that trapped or hit a limit, and an instantiation that failed after the store was built. Before the store exists (a malformed header, a hash mismatch, an incompatible artifact) nothing ran and there is no settle; the host charges the whole grant.
 
 Every RUN hashes the artifact, next to the deserialize, on the runner's own copy of the bytes. The hash runs outside inner fuel, so it costs wall-clock time that fuel does not count. The host's CPU deadline covers it. There is no cache of a verified result and no flag to skip the hash, so a header can never reach the deserialize unverified.
 
@@ -138,7 +160,7 @@ The store limits mirror restactd's: 1000 component instances and 1000 core insta
 | `internal` | The frame or a header is malformed, the mode belongs to the other build, VALIDATE has input, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. VALIDATE also answers it when an import name is so long that its function entry (`<import name>#<function>`) or the name itself exceeds 65,535 bytes, which the envelope's 16-bit length cannot carry, and when the import list and Wasmtime's component type disagree. |
 | `invalid-component` | The component is over 10 MiB, is over the compiled-unit count or the 2048-instance cap, is not a valid component, exceeds restactd's pool limits, does not implement the verb world, or needs more memory to compile than the compiler build's 1024 MiB maximum (the message is `compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)`, restactd's own). |
 | `disallowed-import` | The component imports an interface restactd refuses, or one the runtime build's world does not provide. The message is `module imports forbidden interface '<name>'`. |
-| `cpu-budget` | The inner verb ran out of fuel. |
+| `cpu-budget` | The inner verb ran out of fuel, which for a verb that composes includes the share of the tree's fuel it still held after its children spent theirs. |
 | `memory-limit` | The inner verb's memory or table growth was refused, or the wasm stack overflowed. A refused growth outranks fuel, so a verb that exceeds its memory and then loops answers `memory-limit`. |
 | `trap` | The inner verb trapped for any other reason. |
 | `invalid-input` | The inner verb returned `cpu-budget`, `memory-limit`, `trap` or `internal` that no forwarded import handed it in this frame. The message is `the verb raised '<code>', a code only the host may raise: <message>`. |
@@ -166,17 +188,61 @@ A host that runs the wasm-runner follows these rules. MUST and SHOULD carry thei
 - **H2.** The host MUST key cached artifacts on the component's sha256 and on a value that fixes both builds: their two sha256s, or the sha256 of the release's `SHA256SUMS`. It records the artifact's sha256 with the verb, written only from the paired compiler's VALIDATE result.
 - **H3.** The host MUST pass that recorded hash as the run header's expected hash, never a hash computed from the bytes being loaded. It MAY also verify the hash before sending the frame.
 - **H4.** The host MUST use a fresh runner instance for each RUN and a fresh compiler instance for each VALIDATE, never shared across invocations or principals.
-- **H5.** The host MUST bind the runner's imports by the verb's recorded grants, run every forwarded call as the caller, and deny a withheld capability at its own boundary, as for an interpreted verb.
+- **H5.** The host MUST bind the runner's imports by the verb's recorded grants, run every forwarded call as the caller, and deny a withheld capability at its own boundary, as for an interpreted verb. That includes the verb's compose through `fuel.compose`. `fuel.settle` carries no authority and is always bound.
 - **H6.** The host MUST bound the compiler and runner instances with a CPU deadline where it can preempt them (its own deadline or the platform's CPU limit). Where it cannot, it MUST also cap both instances' memory, through the builds' declared maximums (1024 MiB for the compiler, 2112 MiB for the runner) or a lower platform limit, and SHOULD refuse components above a size cap, for time (H12). A size cap alone does not bound VALIDATE's memory. The host SHOULD set inner fuel below its CPU deadline, using the published calibration. Untrusted Wasm verbs belong on a host that can preempt.
 - **H7.** The host SHOULD treat `cpu-budget`, `memory-limit`, `trap` and `internal` returned by a wasm-runner frame as attested by the runner, and pass every other code through its own reserved-code gate.
 - **H8.** The host MUST derive grants from the VALIDATE import list after its own state checks.
 - **H15.** The host MUST refuse with `disallowed-import` a component whose function list names a separately tokened method the host does not implement, matching each entry's interface with its `@version` stripped, across every entry.
 - **H9.** The host MUST pin both components by sha256 from the release, directly or through the sha256 of `SHA256SUMS`, check them at load, and never patch them.
 - **H10.** On a re-pin, the host misses the cache and recompiles from the component. A rewrite of the recorded hash that is conditional on the component hash is idempotent, because compiles are deterministic.
-- **H11.** The host MUST build the header only from its configuration and the verb record.
+- **H11.** The host MUST build the header only from its configuration, the verb record and the tree's fuel ledger (H16). The header's fuel is never more than the verb record's.
 - **H12.** The host SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the published compile times and its own deadline. The size cap does not bound VALIDATE's memory. A host whose memory budget is below the compiler's declared maximum also sets the cap from the published peaks, so that ordinary components are refused at the cap and not stopped by the platform's limit.
 - **H13.** The host SHOULD give a verb that requests no memory restactd's default of 32 MiB, so the verb behaves the same on both. The ceiling is the host's choice, up to the header's 512 MiB.
 - **H14.** The host SHOULD capture the compiler instance's `wasi:cli/stderr` for each VALIDATE, keeping at least the first 4 KiB and never failing a write. When the instance traps, it answers `invalid-component` with restactd's text at its default ceiling when the capture holds one of the out-of-memory markers that `wasm-runner.json` lists; `internal` with "the host could not compile the component" for any other trap, and for every trap when it captures nothing; and `internal` for either, when it is recompiling a stored component (H10). A deadline or a platform kill of the instance is the host's own outcome, not this rule's. Only the compiler's own code writes a marker, since VALIDATE never runs the component, and either answer refuses it.
+- **H16.** The host MUST keep one fuel ledger per composition tree, as described in [the next section](#sharing-fuel-across-a-composition-tree): the pool starts at the root verb's fuel; each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 answers `429` `cpu-budget` without a frame; `fuel.compose` returns at most the lent fuel to the pool and gives back at most that amount; `fuel.settle` returns at most what the frame holds; and a frame that does not settle stays charged. A host MAY instead run in per-frame mode.
+- **H17.** The host MAY advertise `maxComputeUnits` only where H16's ledger meters every frame of every tree, in fuel. A host in per-frame mode, or one whose trees also run frames metered in another unit, advertises none (the draft's composition rule 3).
+
+## Sharing fuel across a composition tree
+
+A verb that composes runs its callees inside the same budget. The runner cannot track that: every RUN is a fresh instance, so a parent and its child never share memory, and they may run in different workers. The host keeps the count, next to the tree's deadline and call stack, and the runner only meters its own frame and reports it through `fuel`.
+
+The ledger holds a pool, `pool`, and for each frame F the fuel it holds, `held(F)`. A frame holds fuel from its grant until it lends it or settles. The tree runs one frame at a time, because a caller makes no progress while its callee runs. A host follows these steps:
+
+1. **Tree start.** `pool` is the root verb's fuel, B.
+2. **Frame start**, for the root or a child. The grant is `min(pool, the verb's fuel)`. If it is 0, the host answers `429` `cpu-budget` and sends no frame. Otherwise `pool` drops by the grant, `held(F)` is the grant, and the header's fuel is the grant.
+3. **`fuel.compose(verb, input, lent)` from frame F.** This is the verb's compose, so it gets compose's checks (the grant, the call graph, depth, fan-out, the function-to-action rule and the deadline).
+   1. Let `l = min(lent, held(F))`. Add `l` to `pool` and set `held(F)` to 0.
+   2. Run the checks. If one refuses, skip the child and reply with the refusal.
+   3. Run the child as a frame, from step 2 through its own settle.
+   4. Let `back = min(pool, l)`. Subtract it from `pool`, set `held(F)` to it, and return `{reply, back}`.
+4. **`fuel.settle(left)` from frame F.** Add `min(left, held(F))` to `pool` and set `held(F)` to 0.
+5. **A frame that ends without settling** (the runner trapped outside the verb, the worker was killed, the deadline passed) keeps its fuel charged.
+6. **Tree end.** The tree consumed `B - pool`. A root that ends in `cpu-budget` answers `429`.
+
+`pool + the sum of held + consumed` is B at every step, so the tree never consumes more than B, and no frame runs on more than its grant. The child's cap is `min(pool, its verb's fuel)`, and `pool` includes what its parent just lent, so a subtree draws on whatever is left of the tree's budget. This is the same accounting restactd applies to its own Wasm verbs.
+
+For example, with B = 1000 and 1000 as both verbs' fuel:
+
+| Step | pool | held(root) | held(child) |
+|---|---|---|---|
+| Root grant of 1000 | 0 | 1000 | |
+| Root burns 300, composes, lends 700 | 700 | 0 | |
+| Child grant is `min(700, 1000)` = 700 | 0 | 0 | 700 |
+| Child burns 200 and settles 500 | 500 | 0 | 0 |
+| `back` is `min(500, 700)` = 500 | 0 | 500 | |
+| Root burns 100 and settles 400 | 400 | 0 | |
+
+The tree consumed 600: 300, 200 and 100. The root resumed with the 700 it lent minus the 200 its child used. The same tree with B = 1.5K, where the root burns K, composes a child that burns K, and then burns K again, runs out of fuel: the child's grant is 0.5K, and whichever frame reaches the end of the pool answers `cpu-budget`, so the call answers `429`.
+
+If a verb passes a child's `cpu-budget` up as its own reply, the runner notes it as handed by a forwarded import, so it is not rewritten to `invalid-input` (see [Errors](#errors)).
+
+### Per-frame mode
+
+A host may answer `fuel.compose` by giving the child its verb's own fuel, returning `back` equal to `lent`, and ignoring `settle`. Each frame then runs on a fresh budget and a tree can spend more than its root's fuel. Such a host does not apply the shared-budget rule, and it MUST NOT advertise `maxComputeUnits` (H17).
+
+### Trees with frames in another unit
+
+A host whose trees also contain frames metered in something other than Wasmtime fuel, such as interrupt ticks for a script verb, has no single unit for the pool. Until it defines an exchange rate between the units, it stays in per-frame mode wherever such a frame can join a tree.
 
 ## What Tier 2 means
 
@@ -412,4 +478,4 @@ Compiling the same component with the same compiler gives the same artifact byte
 
 ## Version policy
 
-The runner's Wasmtime moves in lockstep with the host's, and a release test fails when they differ. A Wasmtime bump changes both wasm files and so invalidates every cached artifact. A consumer that re-pins recompiles from the uploaded component. The same holds when `wasm-runner.json` changes and the pin is the sha256 of `SHA256SUMS`.
+The runner's Wasmtime moves in lockstep with the host's, and a release test fails when they differ. A Wasmtime bump changes both wasm files and so invalidates every cached artifact. A consumer that re-pins recompiles from the uploaded component. The same holds when `wasm-runner.json` changes and the pin is the sha256 of `SHA256SUMS`. A change to the runtime build's imports also changes the pair's sha256s, so the calibration is measured again.

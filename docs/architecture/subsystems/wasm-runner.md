@@ -12,6 +12,8 @@ sources:
   - path: host/src/wasm_exec/component_count.rs
   - path: examples/wasm-runner/src/limits.rs
   - path: examples/wasm-runner/src/forward.rs
+  - path: examples/wasm-runner/src/fuel.rs
+  - path: examples/wasm-runner/wit-runner/fuel.wit
   - path: examples/wasm-runner/src/codes.rs
   - path: examples/wasm-runner/src/platform.rs
   - path: examples/wasm-runner/wasm-runner.json
@@ -29,7 +31,7 @@ sources:
 | compiler | `compiler` (default): Cranelift and Pulley | VALIDATE `0x02` | `compile::validate` |
 | runtime | none: runtime and Pulley | RUN `0x01` | `run::run` |
 
-`lib.rs` parses the ADR-0024 outer frame (`frame.rs`) and dispatches on the mode. Each build compiles only its own arm, so the compiler has no deserialize and no forwarding, and the runtime build has no Cranelift. The mode of the other build answers `internal`. The two builds target different worlds: the compiler the minimal `plugin` world, the runtime build `plugin-object-compose-event-llm`.
+`lib.rs` parses the ADR-0024 outer frame (`frame.rs`) and dispatches on the mode. Each build compiles only its own arm, so the compiler has no deserialize and no forwarding, and the runtime build has no Cranelift. The mode of the other build answers `internal`. The two builds target different worlds: the compiler the minimal `plugin` world, the runtime build `restactd:wasm-runner/runner`, which is the same imports minus `compose` plus the runner-private `fuel` interface (`wit-runner/fuel.wit`).
 
 ## VALIDATE
 
@@ -37,7 +39,11 @@ sources:
 
 ## RUN
 
-`run.rs` parses the run header, loads the artifact through `artifact.rs`, applies the store limits from `limits.rs`, instantiates against the forwarding linker (`forward.rs` sends the six host interfaces to the runner's own imports) plus the inert WASI in `wasi/`, calls `invoke`, and classifies the outcome with `codes.rs`. Fuel exhaustion is `cpu-budget`, a refused growth `memory-limit`, any other trap `trap`. A verb that returns one of the runner's own codes without a forwarded import having handed it that pair gets `invalid-input`.
+`run.rs` parses the run header, loads the artifact through `artifact.rs`, applies the store limits from `limits.rs`, instantiates against the forwarding linker (`forward.rs` sends `host`, `object`, `event`, `llm` and `identity` to the runner's own imports) plus the inert WASI in `wasi/`, and calls `invoke`. The verb's `compose` is bound by hand in `fuel.rs`: it lends the store's whole fuel to the host through `fuel.compose`, zeroes the store, and resumes with the fuel the host gives back, clamped to what it lent. Once the store exists, `run.rs` ends every path with one `fuel.settle` of what the store has left, and then classifies the outcome with `codes.rs`. Fuel exhaustion is `cpu-budget`, a refused growth `memory-limit`, any other trap `trap`. A verb that returns one of the runner's own codes without a forwarded import having handed it that pair gets `invalid-input`.
+
+## The fuel ledger
+
+The runner meters only its own frame. The tree's count, the pool and what each frame holds, lives in the host, because every RUN is a fresh instance and a parent and child never share one. `fuel.rs` and `wit-runner/fuel.wit` are the runner's half of that contract: the lend and settle calls and the clamps on the way back. The host's half, the algorithm and its invariant, is in the reference page, and `harness/src/tree.rs` is an executable copy of it that the harness tests run the runner against. A host can run in per-frame mode, answering `fuel.compose` with a fresh budget and ignoring `settle`, but then it advertises no `maxComputeUnits`.
 
 ## The unsafe boundary
 
