@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [22, 47, 119, 164]
 summary: >-
   Each process keeps at most RESTACT_LOADED_COMPONENTS_MAX_BYTES (512 MiB) of loaded components, each charged twice
@@ -9,7 +9,7 @@ summary: >-
 
 # ADR-0168 — The loaded-component cache has a byte bound
 
-**Status.** Proposed 2026-11-17 for restactd#1393. Christopher Byrd approved the design questions on 2026-11-12: the
+**Status.** Accepted 2026-11-17 by Nathan Byrd, for restactd#1393. Christopher Byrd approved the design questions on 2026-11-12: the
 bound, its floor and default; reload compiles taking a deploy-class turn; fair shares with borrowing; this ADR rather
 than a fold into ADR-0164; the compile-time ceiling on the charge (the 128 MiB figure stays); and the census in the
 sealed entry (the amendment to ADR-0119 D4). **Feature token:** none. **Driven by:** restactd#1393. **Depends on:**
