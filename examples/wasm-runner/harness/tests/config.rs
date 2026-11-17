@@ -139,7 +139,7 @@ fn the_json_names_envelope_version_two() {
 }
 
 #[test]
-fn the_recorded_frame_modes_and_worlds_are_the_http_handler_runner() {
+fn the_recorded_frame_modes_and_worlds_match_the_runner() {
     let j = json();
     assert_eq!(j["frame"]["mode_run"], frame::MODE_RUN);
     assert_eq!(j["frame"]["mode_validate"], frame::MODE_VALIDATE);

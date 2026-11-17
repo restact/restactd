@@ -221,11 +221,9 @@ mod tests {
     }
 
     #[test]
-    fn the_http_mode_and_the_two_worlds_are_recorded_in_wasm_runner_json() {
+    fn the_http_mode_is_recorded_in_wasm_runner_json() {
         let j = json();
         assert_eq!(j["frame"]["mode_http"], frame::MODE_HTTP, "0x03 is the script runners' FRAME_HTTP");
-        assert_eq!(j["worlds"]["runner"], "restactd:wasm-runner/runner");
-        assert_eq!(j["worlds"]["compiler"], "plugin");
     }
 
     #[test]

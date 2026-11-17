@@ -169,11 +169,13 @@ fn limits_in_an_http_frame_answer_like_restactd() {
 fn a_plain_run_of_an_http_artifact_is_internal_naming_the_import_and_calls_nothing() {
     let env = http_probe();
     let first = env.imports.iter().find(|n| *n == REQUEST || *n == RESPONSE).expect("http-probe imports an http interface");
-    let r = Pair::get().run_envelope(&env, FUEL, MEMORY, FULL.as_bytes(), request());
+    let (r, seen) = settled(|d| Pair::get().run_envelope(&env, FUEL, MEMORY, FULL.as_bytes(), d), request());
     let e = r.err();
     assert_eq!(e.code, "internal", "{e:?}");
     assert_eq!(e.message, format!("the artifact imports '{first}', which runs only in an HTTP frame (mode 0x03)"));
     assert!(r.trace.lines().is_empty(), "no import may be called in a plain RUN: {:?}", r.trace);
+    // The refusal comes before the store, and a frame without a store never settles (ADR-0162 D6).
+    assert!(seen.is_empty(), "a refused plain RUN settled {seen:?}");
 }
 
 #[test]
