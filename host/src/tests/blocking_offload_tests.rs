@@ -153,3 +153,80 @@ async fn openapi_reads_the_store_off_the_runtime_thread() {
     assert!(v["paths"].is_object(), "{v}");
     assert_off_runtime(&store, std::thread::current().id(), "openapi", |op, p| op == "get_attrs" && p == "acl");
 }
+
+/// A secrets backend that holds nothing: the pipeline refuses before it needs a key.
+struct NoSecrets;
+
+impl crate::secrets::SecretsBackend for NoSecrets {
+    fn put(&self, _: &str, _: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+        Err(std::io::Error::other("read-only"))
+    }
+    fn meta(&self, _: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+        Ok(None)
+    }
+    fn delete(&self, _: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(None)
+    }
+    fn ping(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn label(&self) -> &'static str {
+        "empty (blocking offload tests)"
+    }
+}
+
+/// The webhook pipeline's execute check runs before the signature check, so an anonymous unsigned
+/// POST reaches it; a `readers:` matcher there must read the store off the runtime thread.
+#[tokio::test(flavor = "current_thread")]
+async fn webhook_execute_policy_reads_the_store_off_the_runtime_thread() {
+    let store = FaultStore::new(Arc::new(MemStore::new()) as Arc<dyn Store>);
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let alice = registrant_principal("alice");
+    exec.object_put("acl", &alice, std::collections::BTreeMap::from([("k".to_string(), Value::from("v"))]), None).expect("seed acl object");
+    let opts = DeployOptions {
+        http: Some(crate::http_verb::HttpDecl {
+            verify: Some(crate::http_verb::VerifyDecl { scheme: "github".into(), secret: "ws/1/secrets/k".into(), accepted_by: "alice".into() }),
+            ..Default::default()
+        }),
+        kind: VerbKind::Action,
+        limits: Limits::default(),
+        allowed_calls: HashSet::new(),
+        source_media_type: "application/wasm".to_string(),
+        policy: Policy {
+            owner: "alice".into(),
+            read: vec![Subject::parse_verb("owner")],
+            // Deploy demands `public`; `readers:acl` listed first is evaluated before it admits the caller.
+            execute: vec![Subject::parse_verb("readers:acl"), Subject::parse_verb("public")],
+            write: vec![Subject::parse_verb("owner")],
+        },
+        grant_compose: false,
+        grant_data: false,
+        grant_event: false,
+        grant_llm: false,
+        produces: None,
+        description: None,
+        requires: Vec::new(),
+        schemas: Default::default(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        paused: false,
+        deployed_by: None,
+        stamp: Default::default(),
+    };
+    exec.deploy("hook:recv", &crate::tests::link_at_deploy_tests::verb_component(""), opts).expect("deploy hook:recv");
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], true));
+    st.webhook_keys = Some(crate::http_verb::webhook::keys::KeyCache::new(Arc::new(NoSecrets), Arc::new(crate::quota::InstantClock)));
+    let st = Arc::new(st);
+    assert!(crate::invoke::verify_gate(&st, "hook:recv").is_some(), "setup: the verb is verify-gated");
+
+    store.record_reads();
+    let req = Request::builder().method("POST").uri("/v1/hook:recv").header(header::HOST, "localhost").body(Body::empty()).unwrap();
+    let (status, v) = send(&st, req).await;
+    assert!(!status.is_server_error(), "{status} {v}");
+    assert_off_runtime(&store, std::thread::current().id(), "webhook execute policy", |op, p| op == "get_attrs" && p == "acl");
+}
