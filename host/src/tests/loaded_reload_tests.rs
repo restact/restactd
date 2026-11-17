@@ -37,6 +37,8 @@ use crate::wasm_exec::loaded_cache_tests::{charge_of, probe};
 use crate::wasm_exec::{DeployOptions, Limits, WasmtimeExecutor};
 
 const CPU_SECONDS: u32 = 2;
+/// The stub child's CPU limit; its wall backstop (2 * cpu + 1) must outlast the longest park a cell holds it in.
+const CHILD_CPU_SECONDS: u32 = 5;
 const BUSY: &str = "the host is busy compiling; retry later";
 
 // ------------------------------------------------------------------------------------------ rig
@@ -90,7 +92,7 @@ struct Cold {
 fn cold(store: Arc<dyn Store>, cache: Option<CompileCacheConfig>, bound: u64, fuel_cap: Option<u64>) -> Cold {
     let dir = tempfile::tempdir().unwrap();
     let mut exec = WasmtimeExecutor::new_with_loaded_bound(store, cache, bound).expect("executor");
-    let child = ChildConfig::new(stub_exe(dir.path())).memory_mb(128).cpu_seconds(CPU_SECONDS).deadline(Duration::from_secs(120));
+    let child = ChildConfig::new(stub_exe(dir.path())).memory_mb(128).cpu_seconds(CHILD_CPU_SECONDS).deadline(Duration::from_secs(120));
     exec.set_compile_mode(CompileMode::Child(child));
     let sched = Scheduler::new(1, CPU_SECONDS);
     exec.set_compile_scheduler(sched.clone());
@@ -335,9 +337,13 @@ impl Storm {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w5_a_key_cycling_its_verbs_does_not_starve_another_keys_deploy() {
     let s = storm(501).await;
-    let n = s.h.spawned();
-    assert!(n > 3, "the storm is running: A's reloads compile in the child ({n} so far)");
+    assert!(s.h.spawned() > 3, "the storm is running: A's reloads compile in the child");
+    // Holding the one slot freezes A's compiles, so the count read once B is queued is exact.
+    let slot = s.h.sched.acquire("sub:holder", None).await.expect("the one slot");
     let deploy = s.h.start_deploy("bob", &route("b"), s.b.clone(), Duration::from_secs(12));
+    nap(500).await;
+    let n = s.h.spawned();
+    drop(slot);
     let outcome = tokio::time::timeout(Duration::from_secs(10), deploy).await;
     let (b, h_) = (s.b.clone(), s.h.exec.clone());
     let cold_host = s.end().await;
