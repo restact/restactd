@@ -33,7 +33,7 @@ fn mint(sub: &str) -> String {
 /// A host over a recording store, with `doc` and `acl` objects and a deployed `gate:run` verb (owner
 /// alice). `authed` configures HS256; otherwise the host is open. The read limiter has `limit` permits
 /// and `share` anonymous slots.
-fn built(authed: bool, limit: usize, share: Option<usize>, wait: Duration) -> (Arc<AppState>, Arc<FaultStore>) {
+pub(crate) fn built(authed: bool, limit: usize, share: Option<usize>, wait: Duration) -> (Arc<AppState>, Arc<FaultStore>) {
     let store = FaultStore::new(Arc::new(MemStore::new()) as Arc<dyn Store>);
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let alice = registrant_principal("alice");

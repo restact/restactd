@@ -64,6 +64,19 @@ pub(crate) async fn acquire_wasm_permit(
     Some(InflightPermit(permit))
 }
 
+/// Take an in-flight wasm permit, waiting without a bound, unless `ct` is cancelled first. `None` means
+/// cancelled with no permit taken.
+pub(crate) async fn acquire_wasm_permit_cancellable(
+    limiter: &Arc<tokio::sync::Semaphore>,
+    ct: &tokio_util::sync::CancellationToken,
+) -> Option<InflightPermit> {
+    tokio::select! {
+        biased;
+        _ = ct.cancelled() => None,
+        p = acquire_wasm_permit(limiter, None) => p,
+    }
+}
+
 /// Take an in-flight wasm permit without waiting; `None` means the host is saturated.
 pub(crate) fn try_acquire_wasm_permit(limiter: &Arc<tokio::sync::Semaphore>) -> Option<InflightPermit> {
     let permit = limiter.clone().try_acquire_owned().ok()?;
