@@ -241,6 +241,23 @@ async fn a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeh
     assert_eq!(allowed(&st, &route), strs(&[&format!("{ns}/{{x}}:go")]));
 }
 
+/// A pattern in the alias spelling `*/:x` is the pattern `*:x`: a function declaring it is refused, and an
+/// action records and keeps it as `*:x`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pattern_in_the_alias_spelling_is_the_pattern() {
+    let st = open(Arc::new(crate::store::MemStore::new()), None);
+    let tok = token("alice");
+    let ns = ns();
+    let r = deploy(&st, &tok, &format!("verb={ns}:f&kind=function&calls=*/:x")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(r.json["restact_code"], "invalid-call-graph", "{}", r.text);
+    let route = format!("{ns}:a");
+    let r = deploy(&st, &tok, &format!("verb={route}&kind=action&calls=*/:x")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(allowed(&st, &route), strs(&["*:x"]));
+    assert_eq!(action_calls(&st, &route), strs(&["*:x"]));
+}
+
 // ---- B. recording -----------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]

@@ -187,9 +187,10 @@ fn declared_call_entries(raw_query: Option<&str>) -> Result<Vec<String>, ()> {
     Ok(out)
 }
 
-/// A declared entry in the one spelling a discovery entry writes: the object path without empty
-/// segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name. A `*:` pattern and an entry with no
-/// `:` are left as written; `{x}` is kept, since on a concrete entry it names an object (ADR-0043).
+/// A declared entry in the one spelling a discovery entry writes: the `/a/:x` alias joined as a route's
+/// is, then the object path without empty segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name.
+/// A `*:` pattern (`*/:x` joins to `*:x`) and an entry with no `:` are otherwise left as written; `{x}` is
+/// kept, since on a concrete entry it names an object (ADR-0043).
 pub(crate) fn canonical_call_entry(e: &str) -> String {
     let e = &*crate::registry::join_verb_alias(e);
     if e.starts_with('*') || !e.contains(':') {
@@ -3724,13 +3725,11 @@ mod skipped_prepare_tests {
     }
 }
 
-
 #[cfg(test)]
 mod call_entry_tests {
     use super::canonical_call_entry;
 
-    /// A declared entry takes the same alias spelling a route does, so `a/:x` and `*/:x` match the
-    /// `a:x` and `*:x` a discovery entry writes.
+    /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
     #[test]
     fn call_entries_join_the_verb_alias() {
         for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
