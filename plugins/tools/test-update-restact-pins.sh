@@ -13,9 +13,9 @@ FIXTURE="$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt"
 TAG="v9.9.9-fixture"
 REV="0123456789abcdef0123456789abcdef01234567"
 
-# shellcheck source=lib-install-lines.sh
+# shellcheck source=testlib-install-rules.sh
 # shellcheck source-path=SCRIPTDIR
-. "$REPO_ROOT/plugins/tools/lib-install-lines.sh"
+. "$REPO_ROOT/plugins/tools/testlib-install-rules.sh"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-update-restact-pins.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -218,65 +218,106 @@ else
   fail "--rev main: wrong failure: $(cat "$TMP/badrev.err")"
 fi
 
-# --- 12. the install lines in the plugin docs follow the tag ---------------------
+# --- 12. the install lines in the plugin docs follow the rev ----------------------
 # The updater finds its tree from its own location, so it runs from a scratch copy of the
-# plugin docs: the real files are never touched.
-mk_tree() { # <name> -> $TMP/<name>/ holding plugins/tools/<updater>, every plugins/**/*.md and an empty pins file
-  local t="$TMP/$1"
-  mkdir -p "$t/plugins/tools" "$t/plugins/restact-client/mcp"
-  cp "$UPDATER" "$REPO_ROOT/plugins/tools/lib-install-lines.sh" "$t/plugins/tools/"
-  (cd "$REPO_ROOT" && git ls-files 'plugins/*.md' | while IFS= read -r f; do mkdir -p "$t/$(dirname "$f")"; cp "$f" "$t/$f"; done)
+# plugin docs: the real files are never touched. A command is pinned by commit, never tag.
+REV_B="fedcba9876543210fedcba9876543210fedcba98"
+# norm: the docs with every pin removed, so a tree that already carries one compares equal
+# to one that does not.
+norm() { sed -E 's/ --(rev|tag) [^ ]+//g; s#cargo-install/[0-9a-f]{40}#cargo-install/head#g' "$@"; }
+mk_tree() { # <name> -> $TMP/<name>/: the updater, every plugins/**/*.md (pins stripped) and the pins file
+  local t="$TMP/$1" f
+  mkdir -p "$t/plugins/tools" "$t/plugins/restact-client/mcp" "$t/plugins/zz-fixture"
+  cp "$UPDATER" "$REPO_ROOT"/plugins/tools/lib-*.sh "$t/plugins/tools/"
+  while IFS= read -r f; do
+    mkdir -p "$t/$(dirname "$f")"; norm "$REPO_ROOT/$f" >"$t/$f"
+  done < <(cd "$REPO_ROOT" && git ls-files 'plugins/*.md')
   cp "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env" "$t/plugins/restact-client/mcp/"
+  # Prose naming the command with no repository, and another repository's command next to
+  # our URL: neither is ours to rewrite or to flag.
+  {
+    # shellcheck disable=SC2016 # literal backticks in the fixture
+    echo 'Prose: falls back to `cargo install --locked --git` until a release is pinned.'
+    # shellcheck disable=SC2016
+    echo 'Other: `cargo install --locked --git https://github.com/other/x thing` (ours: https://github.com/stackumi/restactd).'
+  } >"$t/plugins/zz-fixture/FIXTURE.md"
 }
-tree_problems() { install_line_problems "$TMP/$1/plugins" "$TMP/$1/plugins/restact-client/mcp/restact-pins.env"; }
+tree_problems() { ti_problems "$TMP/$1/plugins" "$TMP/$1/plugins/restact-client/mcp/restact-pins.env"; }
+rev_count() { find "$TMP/$1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--rev $2"; }
+run_up() { # <tree> <rev> [extra args]
+  local t="$1" r="$2"; shift 2
+  "$TMP/$t/plugins/tools/update-restact-pins.sh" "$TAG" --rev "$r" --checksums-file "$FIXTURE" "$@"
+}
 mk_tree up1
-UP1="$TMP/up1/plugins/tools/update-restact-pins.sh"
-"$UP1" "$TAG" --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>"$TMP/up1.err" || true
-if [ -z "$(tree_problems up1)" ] && [ "$(find "$TMP/up1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--tag $TAG")" -ge 5 ] \
-  && [ "$(grep -c "^RESTACT_MCP_RELEASE_TAG=\"$TAG\"" "$TMP/up1/plugins/restact-client/mcp/restact-pins.env")" = 1 ]; then
-  pass "write mode: every cargo install line in the docs is pinned to --tag $TAG"
+cp "$TMP/up1/plugins/zz-fixture/FIXTURE.md" "$TMP/up1-fixture.orig"
+run_up up1 "$REV" >/dev/null 2>"$TMP/up1.err" || true
+if [ -z "$(tree_problems up1)" ] && [ "$(rev_count up1 "$REV")" -ge 5 ] \
+  && ! find "$TMP/up1/plugins" -name '*.md' -exec grep -l -- '--tag' {} + >/dev/null; then
+  pass "write mode: every cargo install line in the docs is pinned to --rev <rev>, none to a tag"
 else
-  fail "write mode: the docs' install lines are not all pinned to --tag $TAG after the run: $(tree_problems up1 | head -3) (stderr: $(cat "$TMP/up1.err"))"
+  fail "write mode: install lines not all pinned to --rev $REV: $(tree_problems up1 | head -3) (stderr: $(cat "$TMP/up1.err"))"
 fi
-# Only the install lines change: removing the added flag restores each doc byte for byte.
 same=1
 while IFS= read -r f; do
   rel="${f#"$TMP/up1/"}"
-  if ! diff -q <(sed "s/ --tag $TAG//g" "$f") "$REPO_ROOT/$rel" >/dev/null; then same=0; echo "changed beyond the install lines: $rel" >&2; fi
+  [ "$rel" != plugins/zz-fixture/FIXTURE.md ] || continue
+  if ! diff -q <(norm "$f") <(norm "$REPO_ROOT/$rel") >/dev/null; then same=0; echo "changed beyond the install lines: $rel" >&2; fi
 done < <(find "$TMP/up1/plugins" -name '*.md' | sort)
-if [ "$same" = 1 ] && [ "$(find "$TMP/up1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--tag $TAG")" -ge 1 ]; then
-  pass "write mode: the docs differ from the originals only by the added --tag"
+if [ "$same" = 1 ] && [ "$(rev_count up1 "$REV")" -ge 1 ]; then
+  pass "write mode: the docs differ from the originals only by the pins"
 else
   fail "write mode: the docs were not rewritten, or changed beyond the install lines"
 fi
+if [ "$(grep -c 'cargo-install/head' "$TMP/up1/plugins/README.md")" -eq 0 ] && grep -q "cargo-install/$REV " "$TMP/up1/plugins/README.md"; then
+  pass "write mode: the README --root block moves to cargo-install/<rev>"
+else
+  fail "write mode: the README --root block still names cargo-install/head under a pin"
+fi
+if cmp -s "$TMP/up1/plugins/zz-fixture/FIXTURE.md" "$TMP/up1-fixture.orig"; then
+  pass "write mode: URL-less prose and another repository's command are left untouched"
+else
+  fail "write mode: rewrote prose with no URL or another repository's command: $(cat "$TMP/up1/plugins/zz-fixture/FIXTURE.md")"
+fi
 mkdir -p "$TMP/up1-snap" && cp -r "$TMP/up1/plugins" "$TMP/up1-snap/"
-"$UP1" "$TAG" --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>&1 || true
-if diff -r "$TMP/up1-snap/plugins" "$TMP/up1/plugins" >/dev/null && [ -n "$(find "$TMP/up1/plugins" -name '*.md' -exec grep -l -- "--tag $TAG" {} +)" ]; then
+run_up up1 "$REV" >/dev/null 2>&1 || true
+if diff -r "$TMP/up1-snap/plugins" "$TMP/up1/plugins" >/dev/null && [ "$(rev_count up1 "$REV")" -ge 5 ]; then
   pass "write mode: a second run changes nothing"
 else
   fail "write mode: a second run changed files, or the first never pinned them"
 fi
-if "$UP1" "$TAG" --check --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>"$TMP/up1c.err"; then
+if run_up up1 "$REV" --check >/dev/null 2>"$TMP/up1c.err"; then
   pass "--check passes after the rewrite"
 else
   fail "--check failed after the rewrite: $(cat "$TMP/up1c.err")"
 fi
-# An already-tagged line is retagged, not given a second --tag.
+# The second release: a tree that already carries rev A is moved to rev B, and only the rev changes.
+mk_tree up4
+run_up up4 "$REV" >/dev/null 2>&1 || true
+mkdir -p "$TMP/up4-snap" && cp -r "$TMP/up4/plugins" "$TMP/up4-snap/"
+run_up up4 "$REV_B" >/dev/null 2>"$TMP/up4.err" || true
+SNAPCAT="$(cd "$TMP/up4-snap" && find plugins -name '*.md' | sort | xargs cat | sed "s/$REV/$REV_B/g")"
+NOWCAT="$(cd "$TMP/up4" && find plugins -name '*.md' | sort | xargs cat)"
+if [ -z "$(tree_problems up4)" ] && [ "$(rev_count up4 "$REV_B")" -ge 5 ] && [ "$(rev_count up4 "$REV")" -eq 0 ] && [ "$SNAPCAT" = "$NOWCAT" ]; then
+  pass "second release: a tree pinned to rev A moves to rev B and only the rev changes"
+else
+  fail "second release: not moved cleanly from $REV to $REV_B: $(tree_problems up4 | head -3) (stderr: $(cat "$TMP/up4.err"))"
+fi
+# An already-pinned line (a rev or an old tag) is repinned, never given a second pin.
 mk_tree up2
-find "$TMP/up2/plugins" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
-"$TMP/up2/plugins/tools/update-restact-pins.sh" "$TAG" --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>&1 || true
+find "$TMP/up2/plugins/restact-client" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
+run_up up2 "$REV" >/dev/null 2>&1 || true
 if [ -z "$(tree_problems up2)" ] && ! find "$TMP/up2/plugins" -name '*.md' -exec grep -l -- 'v0.0.1' {} + >/dev/null; then
-  pass "write mode: an existing --tag is replaced, never doubled"
+  pass "write mode: an existing --tag is replaced by the --rev, never doubled"
 else
   fail "write mode: an existing --tag was not replaced cleanly: $(tree_problems up2 | head -3)"
 fi
-# Pins already current but a line unpinned (or stale): --check must name it and fail.
+# Pins already current but the docs unpinned: --check must name the lines and fail.
 mk_tree up3
 cp "$TMP/up1/plugins/restact-client/mcp/restact-pins.env" "$TMP/up3/plugins/restact-client/mcp/"
-if "$TMP/up3/plugins/tools/update-restact-pins.sh" "$TAG" --check --rev "$REV" --checksums-file "$FIXTURE" >/dev/null 2>"$TMP/up3.err"; then
+if run_up up3 "$REV" --check >/dev/null 2>"$TMP/up3.err"; then
   fail "--check passed with current pins but unpinned install lines in the docs"
-elif grep -q -- '--tag' "$TMP/up3.err"; then
-  pass "--check fails, naming --tag, when a docs install line does not match"
+elif grep -q -- '--rev' "$TMP/up3.err"; then
+  pass "--check fails, naming --rev, when a docs install line does not match"
 else
   fail "--check failed for the wrong reason: $(cat "$TMP/up3.err")"
 fi

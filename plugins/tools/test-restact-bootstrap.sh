@@ -18,9 +18,9 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BOOTSTRAP_SRC="$REPO_ROOT/plugins/restact-client/mcp/restact-bootstrap.sh"
-# shellcheck source=lib-install-lines.sh
+# shellcheck source=testlib-install-rules.sh
 # shellcheck source-path=SCRIPTDIR
-. "$REPO_ROOT/plugins/tools/lib-install-lines.sh"
+. "$REPO_ROOT/plugins/tools/testlib-install-rules.sh"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-restact-bootstrap.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -117,18 +117,6 @@ fi
 exit 0
 STUB
 chmod +x "$STUBBIN/gh"
-
-# git: only `ls-remote <url> HEAD` is answered (the commit a source build would take), from
-# $FAKE_HEAD_SHA; anything else fails, so a bootstrap that shells out to git for more is noticed.
-cat >"$STUBBIN/git" <<'STUB'
-#!/usr/bin/env bash
-if [ "$1" = ls-remote ] && [ -n "${FAKE_HEAD_SHA:-}" ]; then
-  printf '%s\tHEAD\n' "$FAKE_HEAD_SHA"
-  exit 0
-fi
-exit 128
-STUB
-chmod +x "$STUBBIN/git"
 
 # cargo: never builds anything real. Records every invocation to $CARGO_LOG;
 # on success (the default) it drops a fake `restact` executable at
@@ -327,16 +315,40 @@ if [ "$(grep -c '^cargo install' "$CARGO_LOG2B")" = 1 ] && grep -q 'reusing prev
 else
   fail "unpinned HEAD: expected one cargo install and a reuse on launch 2, got: $(cat "$CARGO_LOG2B"); $(cat "$TMP/s2b-2.err")"
 fi
+# Losing the stamp must not lose the commit: cargo's own install metadata still names it.
+head_root="$(find "$CACHE2B" -type d -path '*/cargo-install/head' | head -n 1)"
+for loss in deleted emptied; do
+  while IFS= read -r f; do
+    if [ "$loss" = deleted ]; then rm -f "$f"; else : >"$f"; fi
+  done < <(find "$head_root" -maxdepth 1 -type f ! -name '.crates*' ! -path "$head_root/bin/*")
+  out2b="$(env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE2B" \
+    CARGO_LOG="$CARGO_LOG2B" FAKE_HEAD_SHA="$HEADSHA" FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+    "$S2B" mcp 2>"$TMP/s2b-$loss.err")"
+  warn="$(grep -iE '^restact-bootstrap:.*unpinned' "$TMP/s2b-$loss.err" || true)"
+  if [ "$out2b" = "cargo-fallback-restact-ran mcp" ] && [ -n "$warn" ] && grep -qF "$HEADSHA" <<<"$warn" && ! grep -qiE 'commit unknown' <<<"$warn"; then
+    pass "unpinned HEAD with the stamp $loss: the warning still names the commit, read from cargo's install metadata"
+  else
+    fail "unpinned HEAD with the stamp $loss: expected the commit $HEADSHA in the warning, not 'unknown', got: $(cat "$TMP/s2b-$loss.err")"
+  fi
+done
 # A pinned build is the reader's choice of release, not a surprise: no warning there.
 S2C="$(scratch_bootstrap s2c-pinned-quiet)"
 write_pins "$(dirname "$S2C")" "v1.2.3" "abababababababababababababababababababababababababababababababab" "$REV_PINNED"
-env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$(fresh_cache_home s2c-pinned-quiet)" \
-  CARGO_LOG="$TMP/s2c-cargo.log" CURL_SHOULD_FAIL=1 GH_SHOULD_FAIL=1 FAKE_HEAD_SHA="$HEADSHA" \
-  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S2C" mcp >/dev/null 2>"$TMP/s2c.err"
-if grep -qi 'unpinned' "$TMP/s2c.err"; then
-  fail "a pinned source build must not warn about unpinned HEAD, stderr: $(cat "$TMP/s2c.err")"
+CACHE2C="$(fresh_cache_home s2c-pinned-quiet)"
+for launch in 1 2; do
+  env -i TMPDIR="$TMP" PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE2C" \
+    CARGO_LOG="$TMP/s2c-cargo.log" CURL_SHOULD_FAIL=1 GH_SHOULD_FAIL=1 FAKE_HEAD_SHA="$HEADSHA" \
+    FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S2C" mcp >/dev/null 2>"$TMP/s2c-$launch.err"
+  if grep -qi 'unpinned' "$TMP/s2c-$launch.err"; then
+    fail "pinned source build launch $launch must not warn about unpinned HEAD, stderr: $(cat "$TMP/s2c-$launch.err")"
+  else
+    pass "pinned source build launch $launch prints no unpinned-HEAD warning"
+  fi
+done
+if [ "$(grep -c '^cargo install' "$TMP/s2c-cargo.log")" -eq 1 ] && grep -q 'reusing previously' "$TMP/s2c-2.err"; then
+  pass "pinned source build: launch 2 reused the cached build (and stayed quiet)"
 else
-  pass "a pinned source build prints no unpinned-HEAD warning"
+  fail "pinned source build: expected one cargo install and a reuse on launch 2, got: $(cat "$TMP/s2c-cargo.log"); $(cat "$TMP/s2c-2.err")"
 fi
 
 # ============================================================================
@@ -925,47 +937,70 @@ done
 # pinned, and no --tag/--rev before (there is no tag to name yet).
 # ============================================================================
 CONS="$TMP/consistency"
-mk_docs() { # <name> <tag-in-docs or ""> -> a doc tree under $CONS/<name>/plugins
-  local d="$CONS/$1/plugins" t=""
-  [ -z "$2" ] || t=" --tag $2"
+RA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+RB="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+mk_docs() { # <name> <rev-in-docs or ""> [root-key] -> a doc tree under $CONS/<name>/plugins
+  local d="$CONS/$1/plugins" r="" key="${3:-${2:-head}}"
+  [ -z "$2" ] || r=" --rev $2"
   mkdir -p "$d/a/skills/x"
   {
-    echo "Install it with \`cargo install --locked$t --git https://github.com/stackumi/restactd restact\`; done."
-    echo '> If missing, install it with `cargo install --locked'"$t"' --git'
+    echo "Install it with \`cargo install --locked$r --git https://github.com/stackumi/restactd restact\`; done."
+    echo '> If missing, install it with `cargo install --locked'"$r"' --git'
     echo '> https://github.com/stackumi/restactd restactd`; the bootstrap reuses it.'
     # shellcheck disable=SC2016 # literal backticks in the fixture
     echo 'Prose that names `cargo install --locked --git` with no repository is not a command.'
+    # shellcheck disable=SC2016
+    echo 'Another project: `cargo install --git https://github.com/other/x` (ours is at https://github.com/stackumi/restactd).'
   } >"$d/a/skills/x/SKILL.md"
-  printf '%s\n' '```sh' "cargo install --locked$t --git https://github.com/stackumi/restactd --root /x restact" '```' >"$d/README.md"
+  printf '%s\n' '```sh' "cargo install --locked$r --git https://github.com/stackumi/restactd --root /c/cargo-install/$key restact" '```' >"$d/README.md"
 }
-consistency_case() { # <name> <pins-tag> <docs-tag> <expect: pass|fail>
-  mk_docs "$1" "$3"
-  write_pins "$CONS/$1" "$2"
-  local out; out="$(install_line_problems "$CONS/$1/plugins" "$CONS/$1/restact-pins.env")"
+consistency_case() { # <name> <pins-rev> <docs-rev> <expect: pass|fail> [root-key]
+  mk_docs "$1" "$3" "${5:-}"
+  write_pins "$CONS/$1" "${2:+v1.2.3}" "" "$2"
+  local out got; out="$(ti_problems "$CONS/$1/plugins" "$CONS/$1/restact-pins.env")"
   if [ -z "$out" ]; then got=pass; else got=fail; fi
   if [ "$got" = "$4" ]; then
-    pass "install-line consistency: pins '${2:-<empty>}' with docs '${3:-<unpinned>}' -> $4"
+    pass "install-line consistency: pins rev '${2:-<empty>}' with docs '${3:-<unpinned>}' ${5:+(root $5) }-> $4"
   else
-    fail "install-line consistency: pins '${2:-<empty>}' with docs '${3:-<unpinned>}' expected $4, got $got: $out"
+    fail "install-line consistency: pins rev '${2:-<empty>}' with docs '${3:-<unpinned>}' ${5:+(root $5) }expected $4, got $got: $out"
   fi
 }
-consistency_case c-match v1.2.3 v1.2.3 pass
+consistency_case c-match "$RA" "$RA" pass
 consistency_case c-empty-both "" "" pass
-consistency_case c-pinned-unpinned-lines v1.2.3 "" fail
-consistency_case c-wrong-tag v1.2.3 v1.2.2 fail
-consistency_case c-empty-pins-pinned-line "" v1.2.3 fail
-if [ "$(install_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md" | wc -l)" = 2 ]; then
-  pass "install-line consistency: a wrapped, quoted command counts and prose naming cargo install does not"
+consistency_case c-pinned-unpinned-lines "$RA" "" fail
+consistency_case c-wrong-rev "$RA" "$RB" fail
+consistency_case c-empty-pins-pinned-line "" "$RA" fail
+consistency_case c-pinned-root-head "$RA" "$RA" fail head
+consistency_case c-empty-root-rev "" "" fail "$RA"
+# A tag is a mutable ref: a --tag never satisfies the rule, whatever the pins say.
+mk_docs c-tag "$RA"
+sed -i "s/--rev $RA/--tag v1.2.3/" "$CONS/c-tag/plugins/README.md"
+write_pins "$CONS/c-tag" v1.2.3 "" "$RA"
+if [ -n "$(ti_problems "$CONS/c-tag/plugins" "$CONS/c-tag/restact-pins.env")" ]; then
+  pass "install-line consistency: a --tag in place of the pinned --rev fails"
 else
-  fail "install-line consistency: expected 2 commands in the fixture skill, got $(install_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md")"
+  fail "install-line consistency: a --tag line passed against a pinned rev"
+fi
+if [ "$(ti_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md" | wc -l)" -eq 2 ]; then
+  pass "install-line consistency: a wrapped quoted command counts; prose with no URL and another repository's command do not"
+else
+  fail "install-line consistency: expected 2 commands in the fixture skill, got: $(ti_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md")"
 fi
 
-# The committed tree: its docs agree with its committed pins file.
-REAL_PROBLEMS="$(install_line_problems "$REPO_ROOT/plugins" "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env")"
+# The committed tree: its docs agree with its committed pins file, and the floor of real
+# install commands holds (3 skill lines, the README --root block and the README fallback
+# command; a docs line that only describes the command counts too, so a floor of 5).
+REAL_PROBLEMS="$(ti_problems "$REPO_ROOT/plugins" "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env")"
 if [ -z "$REAL_PROBLEMS" ]; then
   pass "the plugin docs' cargo install lines agree with the committed pins file"
 else
   fail "plugin docs disagree with the committed pins file: $REAL_PROBLEMS"
+fi
+REAL_COUNT="$(ti_count "$REPO_ROOT/plugins")"
+if [ "$REAL_COUNT" -ge 5 ]; then
+  pass "the plugin docs carry at least 5 cargo install commands of ours ($REAL_COUNT found)"
+else
+  fail "expected at least 5 cargo install commands in the plugin docs, found $REAL_COUNT"
 fi
 
 if [ "$FAILURES" -gt 0 ]; then
