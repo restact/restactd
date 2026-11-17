@@ -24,8 +24,13 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     };
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
+    // ADR-0175: the read permit is taken here and moves into the blocking task.
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
     let (st, pr) = (state.clone(), principal.clone());
-    let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(move || {
+    let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
         visible_descriptors(&st, &pr)
             .iter()
             .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&st, vi) }))

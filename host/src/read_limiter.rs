@@ -1,0 +1,123 @@
+//! A bound on concurrent blocking store reads (ADR-0175). A covered read takes a [`ReadPermit`] in async
+//! context before it hops to the blocking pool, and the blocking task keeps it until the read returns, so
+//! a client that disconnects cannot start reads faster than they finish. The limiter is per-node memory in
+//! the parent process, above the `Executor` seam; a worker never sees it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::response::Response;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(crate) const LIMIT_VAR: &str = "RESTACT_MAX_BLOCKING_READS";
+pub(crate) const SHARE_VAR: &str = "RESTACT_MAX_BLOCKING_READS_ANONYMOUS";
+pub(crate) const DEFAULT_LIMIT: usize = 64;
+/// How long a read waits for a node permit before the `503`.
+pub(crate) const READ_WAIT: Duration = Duration::from_secs(1);
+
+pub(crate) struct ReadLimiter {
+    /// `None`: the limit is off.
+    permits: Option<Arc<Semaphore>>,
+    /// `None`: no anonymous share.
+    share: Option<Arc<Semaphore>>,
+    wait: Duration,
+}
+
+/// Both slots a covered read holds. Constructible only through [`ReadLimiter::acquire`], and moved into
+/// the blocking closure so a dropped request cannot return either early.
+pub(crate) struct ReadPermit {
+    _slot: Option<OwnedSemaphorePermit>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl ReadLimiter {
+    #[cfg(test)]
+    pub(crate) fn off() -> Self {
+        Self::new(None, None, READ_WAIT)
+    }
+
+    pub(crate) fn new(limit: Option<usize>, share: Option<usize>, wait: Duration) -> Self {
+        Self {
+            permits: limit.map(|n| Arc::new(Semaphore::new(n))),
+            // With no limit there is no share to protect.
+            share: limit.and(share).map(|n| Arc::new(Semaphore::new(n))),
+            wait,
+        }
+    }
+
+    /// `anonymous` is `AppState::is_anonymous_under_auth` of the authenticated principal; `instance` is
+    /// the problem's instance string. An anonymous caller takes a share slot without waiting (`429`), then
+    /// every caller waits at most the configured time for a node permit (`503`). The share slot is dropped
+    /// with the future if the wait is abandoned.
+    #[allow(clippy::result_large_err)] // the refusal is the response the handler returns as is
+    pub(crate) async fn acquire(&self, anonymous: bool, instance: &str) -> Result<ReadPermit, Response> {
+        let slot = match (&self.share, anonymous) {
+            (Some(share), true) => match share.clone().try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(_) => return Err(crate::http_util::anonymous_reads_full_problem()),
+            },
+            _ => None,
+        };
+        let permit = match &self.permits {
+            Some(permits) => match tokio::time::timeout(self.wait, permits.clone().acquire_owned()).await {
+                Ok(Ok(p)) => Some(p),
+                _ => return Err(crate::http_util::reads_saturated_problem(instance)),
+            },
+            None => None,
+        };
+        Ok(ReadPermit { _slot: slot, _permit: permit })
+    }
+
+    /// `(node permits free, share slots free)`.
+    #[cfg(test)]
+    pub(crate) fn available(&self) -> (usize, usize) {
+        let free = |s: &Option<Arc<Semaphore>>| s.as_ref().map_or(0, |s| s.available_permits());
+        (free(&self.permits), free(&self.share))
+    }
+}
+
+/// Parse one limit variable: `off` or any number of zeros is `None`, a whole number up to Tokio's permit
+/// ceiling is `Some`. Anything else refuses boot naming the variable and the escaped value.
+fn parse_count(var: &str, raw: &str) -> Result<Option<usize>, String> {
+    let v = raw.trim();
+    if v == "off" {
+        return Ok(None);
+    }
+    let n = (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| v.parse::<usize>().ok())
+        .flatten()
+        .filter(|n| *n <= Semaphore::MAX_PERMITS);
+    match n {
+        Some(n) => Ok((n > 0).then_some(n)),
+        None => Err(format!(
+            "{var}='{}' is not a whole number of reads, `0` or `off`; refusing to start",
+            crate::egress::escape_field(raw)
+        )),
+    }
+}
+
+/// `RESTACT_MAX_BLOCKING_READS`: unset is the default.
+pub(crate) fn parse_limit(raw: Option<&str>) -> Result<Option<usize>, String> {
+    match raw {
+        None => Ok(Some(DEFAULT_LIMIT)),
+        Some(raw) => parse_count(LIMIT_VAR, raw),
+    }
+}
+
+/// `RESTACT_MAX_BLOCKING_READS_ANONYMOUS`: unset is half the limit (at least 1). With the limit off the
+/// share is off whatever the variable says, but the variable is still checked.
+pub(crate) fn parse_share(raw: Option<&str>, limit: Option<usize>) -> Result<Option<usize>, String> {
+    let share = match raw {
+        None => limit.map(|n| (n / 2).max(1)),
+        Some(raw) => parse_count(SHARE_VAR, raw)?,
+    };
+    Ok(limit.and(share))
+}
+
+/// The two variables, parsed for the server boot (the worker never reads them).
+pub(crate) fn from_env() -> Result<(Option<usize>, Option<usize>), String> {
+    let get = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    let limit = parse_limit(get(LIMIT_VAR).as_deref())?;
+    let share = parse_share(get(SHARE_VAR).as_deref(), limit)?;
+    Ok((limit, share))
+}

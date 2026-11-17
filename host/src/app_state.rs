@@ -300,6 +300,9 @@ pub(crate) struct AppState {
     pub(crate) webhook_keys: Option<std::sync::Arc<crate::http_verb::webhook::keys::KeyCache>>,
     /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
+    /// ADR-0175: the bound on concurrent blocking store reads (listings, `?meta`, discovery, `/openapi.json`,
+    /// `:verb` property reads, the facet's list tools).
+    pub(crate) read_limiter: std::sync::Arc<crate::read_limiter::ReadLimiter>,
     /// The per-node byte budget for buffered request bodies (ADR-0165); `None` is off.
     pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
     /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
@@ -341,6 +344,17 @@ impl AppState {
     /// treat it as having no identity of its own.
     pub(crate) fn is_anonymous_under_auth(&self, principal: &crate::Principal) -> bool {
         principal.is_anonymous() && self.auth_configured()
+    }
+
+    /// Take a blocking-read permit for the authenticated `principal` (ADR-0175). The anonymous class is
+    /// decided here and nowhere else, from the principal and never from a header.
+    #[allow(clippy::result_large_err)] // the refusal is the response the handler returns as is
+    pub(crate) async fn acquire_read(
+        &self,
+        principal: &crate::Principal,
+        instance: &str,
+    ) -> Result<crate::read_limiter::ReadPermit, axum::response::Response> {
+        self.read_limiter.acquire(self.is_anonymous_under_auth(principal), instance).await
     }
 }
 

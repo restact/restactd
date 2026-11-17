@@ -30,6 +30,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     management = component "management" "The management plane: verb upload + verb-property CRUD." "Rust module" "Component"
                     object_list = component "object_list" "The object-listing endpoint (GET /v1) and its query refinement." "Rust module" "Component"
                     principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
+                    read_limiter = component "read_limiter" "A bound on concurrent blocking store reads." "Rust module" "Component"
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
                     replay_floor = component "replay_floor" "The authorization floor of event replay: a mark recorded with every change to the authority that governs…" "Rust module" "Component"
                     response_budget = component "response_budget" "A per-node byte budget for response bodies the node holds while a client reads slowly." "Rust module" "Component"
@@ -601,6 +602,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.management
             include restactd.host.object_list
             include restactd.host.principal_inflight
+            include restactd.host.read_limiter
             include restactd.host.registrations
             include restactd.host.replay_floor
             include restactd.host.response_budget

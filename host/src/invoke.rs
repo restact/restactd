@@ -83,16 +83,68 @@ where
     run_with_permit(permit, f).await
 }
 
-/// Run a store-reading closure on the blocking pool with no wasm permit, carrying the span and
-/// dispatch across the hop. Store calls park their thread on PostgreSQL, so they must not run on
-/// a runtime worker.
-pub(crate) async fn run_blocking_read<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+/// Run a covered store read on the blocking pool, holding its read permit until the read returns
+/// (ADR-0175). The permit moves into the blocking task, so a request dropped after the hop leaves it with
+/// the running read. Store calls park their thread on PostgreSQL, so they must not run on a runtime worker.
+pub(crate) async fn run_blocking_read<F, R>(permit: crate::read_limiter::ReadPermit, f: F) -> Result<R, tokio::task::JoinError>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    run_with_permit(InflightPermit(None), f).await
+    hop_holding(permit, move || {
+        read_pause();
+        f()
+    })
+    .await
 }
+
+/// Run `f` on the blocking pool with no permit at all, carrying the span and dispatch. For a store or
+/// transport read that no limiter covers, so it still stays off a runtime worker.
+pub(crate) async fn run_blocking_uncounted<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    hop_holding((), f).await
+}
+
+/// [`run_blocking_read`], handing the permit back with the result so one permit can cover several
+/// consecutive hops of one request. A dropped request still leaves the permit with the running read.
+pub(crate) async fn run_blocking_read_keeping<F, R>(
+    permit: crate::read_limiter::ReadPermit,
+    f: F,
+) -> Result<(R, crate::read_limiter::ReadPermit), tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    hop_holding((), move || {
+        read_pause();
+        let r = f();
+        (r, permit)
+    })
+    .await
+}
+
+/// Debug builds only: a script-driven pause inside a covered read while it holds its permit, so a black-box
+/// suite can fill the limiter. It parks only once `<dir>/arm` exists; then it writes `<dir>/reached` and
+/// waits (20 ms polls, at most 60 s) for `<dir>/release`. Absent from a release build.
+#[cfg(debug_assertions)]
+fn read_pause() {
+    let Some(dir) = std::env::var_os("RESTACT_TEST_READ_PAUSE_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    if !dir.join("arm").exists() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("reached"), b"");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !dir.join("release").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn read_pause() {}
 
 /// Run `f` on the blocking pool holding an already-acquired permit (released when it ends).
 pub(crate) async fn run_with_permit<F, R>(
@@ -100,6 +152,16 @@ pub(crate) async fn run_with_permit<F, R>(
     f: F,
 ) -> Result<R, tokio::task::JoinError>
 where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    hop_holding(permit, f).await
+}
+
+/// The blocking hop, with `guard` held inside the closure until `f` ends.
+async fn hop_holding<G, F, R>(guard: G, f: F) -> Result<R, tokio::task::JoinError>
+where
+    G: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
@@ -121,7 +183,7 @@ where
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
             let _entered = span.enter();
-            let _permit = permit; // held until the wasm completes
+            let _guard = guard; // held until the closure completes
             f()
         })
     })
@@ -971,7 +1033,7 @@ async fn webhook_pipeline(
     // `readers:` matchers read the store and this runs before the signature check, so it stays off the reactor.
     let allowed = {
         let (state, route, principal) = (state.clone(), route.to_string(), principal.clone());
-        run_blocking_read(move || {
+        run_with_permit(InflightPermit(None), move || {
             let readers = crate::executors::ExecutorReaders(state.exec.as_ref());
             state.exec.verb_policy(&route).is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers))
         })

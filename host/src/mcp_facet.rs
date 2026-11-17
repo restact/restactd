@@ -658,7 +658,7 @@ impl RestactMcpServer {
                     .map(|d| d.0);
                 self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
             }
-            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal).await),
+            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers)).await),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
             GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers)).await),
             other => Err(McpError::invalid_params(
@@ -759,9 +759,14 @@ impl RestactMcpServer {
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }
 
-    async fn list_verbs(&self, principal: &Principal) -> CallToolResult {
+    async fn list_verbs(&self, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
+        // ADR-0175: the read permit moves into the blocking task; a refusal is a structured tool error.
+        let permit = match self.state.acquire_read(principal, "").await {
+            Ok(p) => p,
+            Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/.well-known/restact")).await,
+        };
         let (st, pr) = (self.state.clone(), principal.clone());
-        let verbs: Vec<Value> = match crate::invoke::run_blocking_read(move || {
+        let verbs: Vec<Value> = match crate::invoke::run_blocking_read(permit, move || {
             crate::discovery::visible_descriptors(&st, &pr)
                 .iter()
                 .map(|vi| {
@@ -807,8 +812,12 @@ impl RestactMcpServer {
             Some(i) => prefix.split_at(i + 1),
             None => ("", prefix.as_str()),
         };
+        let permit = match self.state.acquire_read(principal, "").await {
+            Ok(p) => p,
+            Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/v1")).await,
+        };
         let (st, pr, head_owned) = (self.state.clone(), principal.clone(), head.to_string());
-        let resp = crate::invoke::run_blocking_read(move || {
+        let resp = crate::invoke::run_blocking_read(permit, move || {
             list_objects_op(
                 &st,
                 &pr,

@@ -2,7 +2,7 @@
 //! pool and the blocking task keeps it until the read ends, so a dropped request cannot start reads
 //! faster than they finish. The limiter lives in the parent, above the `Executor` seam, so the
 //! process-isolation backend is covered by `scripts/read-limit-test.sh`.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::ok_expect)]
 
 use std::collections::HashSet;
 use std::sync::mpsc;
