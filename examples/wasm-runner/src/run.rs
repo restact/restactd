@@ -8,13 +8,15 @@ use crate::codes::{self, err, Failure, Handed, CPU_BUDGET, INTERNAL, MEMORY_LIMI
 use crate::config;
 use crate::frame;
 use crate::forward::ForwardHost;
+use crate::fuel;
+use crate::inner::rest_act::plugin;
 use crate::inner::PluginObjectComposeEventLlm;
 use crate::limits::Limiter;
 use crate::wasi::{self, InertWasi, MAX_HANDLES};
 
 pub struct RunState {
     limiter: Limiter,
-    host: ForwardHost,
+    pub(crate) host: ForwardHost,
     wasi: InertWasi,
 }
 
@@ -41,29 +43,57 @@ pub fn run(mut frame: Vec<u8>, input_at: usize) -> Result<Vec<u8>, Failure> {
     let header = frame::parse_run_header(&frame[frame::OUTER_PREFIX..input_at])?;
     let engine = config::engine()?;
     let component = artifact::load_artifact(&engine, &header.expected_sha256, header.artifact)?;
-    let (fuel, memory) = (header.fuel, header.memory);
+    let (grant, memory) = (header.fuel, header.memory);
     // Wasmtime holds its own copy of the artifact now, so the script part can go.
     frame.drain(..input_at);
     let input = frame;
 
     let max_memory = usize::try_from(memory).map_err(|_| err(INTERNAL, "memory cap does not fit this platform"))?;
     let mut store = Store::new(&engine, RunState { limiter: Limiter::new(max_memory), host: ForwardHost { handed: Handed::default() }, wasi: InertWasi::new() });
+    // From here a store exists, so every path ends in one settle: the host charges the grant of a frame
+    // that never settles, and what the frame did not use is how it gives the rest back.
+    let outcome = execute(&mut store, &engine, &component, &input, grant).map_err(|e| match e {
+        Stop::Setup(e) => internal(e),
+        Stop::Failed(f) => f,
+    });
+    fuel::settle(store.get_fuel().unwrap_or(0));
+    outcome
+}
+
+enum Stop {
+    Setup(wasmtime::Error),
+    Failed(Failure),
+}
+
+// The generated `call_invoke` takes the payload as `&Vec<u8>`.
+#[allow(clippy::ptr_arg)]
+fn execute(store: &mut Store<RunState>, engine: &wasmtime::Engine, component: &wasmtime::component::Component, input: &Vec<u8>, grant: u64) -> Result<Vec<u8>, Stop> {
     store.limiter(|s| &mut s.limiter);
     // One live handle is the store's own, so the cap leaves the guest MAX_HANDLES - 1.
     store.set_max_component_handles(MAX_HANDLES - 1);
-    store.set_fuel(fuel).map_err(internal)?;
+    store.set_fuel(grant).map_err(Stop::Setup)?;
 
-    let mut linker = Linker::<RunState>::new(&engine);
-    PluginObjectComposeEventLlm::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, |s: &mut RunState| &mut s.host).map_err(internal)?;
-    wasi::add_to_linker(&mut linker, |s: &mut RunState| &mut s.wasi).map_err(internal)?;
+    // One interface at a time: `compose` is the runner's own (it lends the store's fuel to the tree),
+    // and the rest forward to the runner's imports of the same name.
+    let mut linker = Linker::<RunState>::new(engine);
+    fn host(s: &mut RunState) -> &mut ForwardHost {
+        &mut s.host
+    }
+    plugin::host::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, host).map_err(Stop::Setup)?;
+    plugin::object::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, host).map_err(Stop::Setup)?;
+    plugin::identity::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, host).map_err(Stop::Setup)?;
+    plugin::event::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, host).map_err(Stop::Setup)?;
+    plugin::llm::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, host).map_err(Stop::Setup)?;
+    fuel::link_compose(&mut linker).map_err(Stop::Setup)?;
+    wasi::add_to_linker(&mut linker, |s: &mut RunState| &mut s.wasi).map_err(Stop::Setup)?;
 
-    let verb = match PluginObjectComposeEventLlm::instantiate(&mut store, &component, &linker) {
+    let verb = match PluginObjectComposeEventLlm::instantiate(&mut *store, component, &linker) {
         Ok(v) => v,
-        Err(e) => return Err(classify(&store.data().limiter, &e)),
+        Err(e) => return Err(Stop::Failed(classify(&store.data().limiter, &e))),
     };
-    match verb.call_invoke(&mut store, &input) {
+    match verb.call_invoke(&mut *store, input) {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) => Err(codes::gate(&store.data().host.handed, e.code, e.message)),
-        Err(e) => Err(classify(&store.data().limiter, &e)),
+        Ok(Err(e)) => Err(Stop::Failed(codes::gate(&store.data().host.handed, e.code, e.message))),
+        Err(e) => Err(Stop::Failed(classify(&store.data().limiter, &e))),
     }
 }

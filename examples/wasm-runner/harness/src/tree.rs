@@ -200,8 +200,7 @@ impl Outcome {
 
 /// A tree of verbs run through the runner pair, with a ledger standing behind its imports.
 ///
-/// The runner's compose binding answers both ways a runner can ask: today's `compose.invoke`
-/// (the child gets its verb's own fuel, nothing is lent) and `fuel.compose` (the ledger).
+/// The runner's `fuel.compose` is answered by the ledger.
 #[derive(Clone)]
 pub struct Tree {
     routes: Routes,
@@ -274,11 +273,10 @@ impl Tree {
     }
 
     fn doubles(&self, frame: FrameId) -> Doubles {
-        let (a, b, c) = (self.clone(), self.clone(), self.clone());
+        let (a, b) = (self.clone(), self.clone());
         Doubles::default()
-            .with_compose(move |verb, input| a.compose_fresh(verb, input))
-            .with_metered(move |verb, input, lent| b.fuel_compose(frame, verb, input, lent))
-            .with_settle(move |left| c.ledger().settle(frame, left))
+            .with_metered(move |verb, input, lent| a.fuel_compose(frame, verb, input, lent))
+            .with_settle(move |left| b.ledger().settle(frame, left))
     }
 
     fn checked(&self, verb: &str) -> Result<Route, Failure> {
@@ -290,14 +288,6 @@ impl Tree {
 
     fn answer(reply: crate::engine::Reply) -> Result<Vec<u8>, Failure> {
         reply.result.map_err(|e| (e.code, e.message))
-    }
-
-    /// Today's `compose.invoke`: the child is fuelled by its own verb, whatever the tree has left.
-    pub fn compose_fresh(&self, verb: &str, input: &[u8]) -> Result<Vec<u8>, Failure> {
-        let route = self.checked(verb)?;
-        let started = self.ledger().start_fresh(verb, route.fuel);
-        let (frame, grant) = started.ok_or_else(|| ("cpu-budget".to_string(), "no fuel".to_string()))?;
-        Self::answer(self.run_granted(frame, grant, &route, input))
     }
 
     /// `fuel.compose` from `caller`, which has `lent` to spend on the child: H16 step 3.

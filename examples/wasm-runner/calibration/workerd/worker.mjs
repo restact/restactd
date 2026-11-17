@@ -30,7 +30,11 @@ class Stderr {
 const stderr = new Stderr();
 
 const imports = {
-  'rest-act:plugin/compose': { invoke: (verb, input) => new TextEncoder().encode(`called:${verb}:${new TextDecoder().decode(input)}`) },
+  // Per-frame form: all the lent fuel comes back, and settle has no ledger to tell.
+  'restactd:wasm-runner/fuel': {
+    compose: (verb, input, lent) => ({ reply: { tag: 'ok', val: new TextEncoder().encode(`called:${verb}:${new TextDecoder().decode(input)}`) }, back: lent }),
+    settle: () => {},
+  },
   'rest-act:plugin/host': { log: () => {} },
   'rest-act:plugin/event': family('event', ['publish']),
   'rest-act:plugin/identity': family('identity', ['actor', 'claim', 'groups', 'invoker', 'isAnonymous', 'roles', 'scopes', 'subject']),
