@@ -1283,10 +1283,11 @@ impl BridgeServer {
             .map_err(|(err, _)| err)
     }
 
-    /// `call_discovered_verb_impl`, with the error's second half true when listen streams were
-    /// just told to re-read the tool list: the name is the plain encoding of a route that is now
-    /// listed under a hashed name. Any other unknown name says nothing about the list, so it
-    /// wakes nothing. `call_tool` tells the 2025-11-25 session on the same flag.
+    /// `call_discovered_verb_impl`, with the error's second half true when the name is the plain
+    /// encoding of a route that is now listed under a hashed name: the caller's tool list is
+    /// stale. Any other unknown name says nothing about the list, so it notifies nobody.
+    /// `call_tool` tells the caller's 2025-11-25 session on the flag; the listen streams are
+    /// woken here, rate limited.
     async fn call_discovered_verb_flagged(
         &self,
         name: &str,
@@ -1307,14 +1308,17 @@ impl BridgeServer {
             Err(result) => return Ok(result),
         };
         let Some(entry) = catalog.by_name.get(name).cloned() else {
-            // The plain name of a route that has since become contested was listed before and
-            // is not now: the client's list is stale. A junk name is not, and the wake is
-            // limited because any caller can make this miss.
+            // The plain name of a route that is listed hashed is a stale name for this caller's
+            // own session, which is always told. The shared listen streams are woken at most
+            // once a second, because any caller can make this miss.
             let stale = catalog.is_plain_name_of_a_contested_route(
                 name,
                 &self.host_names,
                 self.multi_host(),
-            ) && self.listeners.notify_tools_list_changed_limited();
+            );
+            if stale {
+                self.listeners.notify_tools_list_changed_limited();
+            }
             return Err((
                 McpError::invalid_params(
                     format!(
@@ -1642,7 +1646,6 @@ impl ServerHandler for BridgeServer {
             Ok(result) => Ok(result.into()),
             Err((err, stale_list)) => {
                 if stale_list {
-                    // The listener streams were told by the flagged call.
                     self.notify_peer_tools_changed(&context, name).await;
                 }
                 Err(err)
@@ -10027,7 +10030,11 @@ mod tool_name_pin_tests {
     #[tokio::test]
     async fn the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second() {
         let host = host_listing(&[VICTIM, SQUATTER]).await;
-        let srv = server_for(&host.url);
+        // A window no test outlasts: the second wake is refused whatever the machine's speed.
+        let srv = server_for(&host.url)
+            .with_listeners(std::sync::Arc::new(crate::mcp::listen::Listeners::with_wake_window(
+                std::time::Duration::from_secs(3600),
+            )));
         let mut slot = srv.listeners.acquire().expect("slot");
         let bare = tools::tool_name_for_route(VICTIM);
         let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
@@ -10039,5 +10046,23 @@ mod tool_name_pin_tests {
         let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
         assert!(result.is_err());
         assert!(tokio::time::timeout(QUIET, slot.changed()).await.is_err(), "the wake was not rate limited");
+    }
+
+    /// The caller's own session is told on every stale-name call, whatever the limiter does to
+    /// the shared listen streams. The peer notification needs a `RequestContext`, so this checks
+    /// the flag `call_tool` sends it on.
+    #[tokio::test]
+    async fn every_stale_name_call_flags_the_callers_own_session_inside_the_wake_window() {
+        let host = host_listing(&[VICTIM, SQUATTER]).await;
+        let srv = server_for(&host.url).with_listeners(std::sync::Arc::new(
+            crate::mcp::listen::Listeners::with_wake_window(std::time::Duration::from_secs(3600)),
+        ));
+        let bare = tools::tool_name_for_route(VICTIM);
+        for _ in 0..2 {
+            let flagged = bounded(srv.call_discovered_verb_flagged(&bare, None, None)).await;
+            assert!(matches!(flagged, Err((_, true))), "the session was not flagged");
+        }
+        let junk = bounded(srv.call_discovered_verb_flagged("no_such_tool_anywhere", None, None)).await;
+        assert!(matches!(junk, Err((_, false))));
     }
 }

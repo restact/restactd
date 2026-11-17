@@ -360,7 +360,7 @@ pub async fn deploy_impl(
     }
 
     // The name `tools/list` will show, which is not the plain encoding when another route shares it.
-    let tool_name = tools::listed_tool_name(&doc, host_name, &route, multi_host).unwrap_or_default();
+    let tool_name = tools::listed_tool_name(&doc, host_name, &route, multi_host);
     let kind = match args.kind {
         VerbKind::Function => "function",
         VerbKind::Action => "action",
@@ -482,7 +482,7 @@ pub async fn deploy_impl(
             };
             let result = deploy_success_result(
                 &route,
-                &tool_name,
+                tool_name.as_deref(),
                 body,
                 created,
                 &warnings,
@@ -1021,7 +1021,7 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 
 fn deploy_success_result(
     route: &str,
-    tool_name: &str,
+    tool_name: Option<&str>,
     mut host_body: Value,
     created: bool,
     warnings: &[String],
@@ -1035,13 +1035,20 @@ fn deploy_success_result(
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
     // A verify-gated verb is no tool and takes no unsigned call, so there is no recipe to give.
-    let text = if gated {
+    let text = if let (false, None) = (gated, tool_name) {
+        // The name tied with another route's, so no tool is listed for this one.
+        format!(
+            "Deployed '{route}' to the REST:ACT host. No MCP tool is listed for it (its name \
+             is claimed by another route); call it with the invoke_verb tool and route '{route}'."
+        )
+    } else if gated {
         format!(
             "Deployed '{route}' to the REST:ACT host. It is reachable by {} only: a call \
              without a valid signature is refused at the host, so it is not an MCP tool.",
             tools::SIGNED_DELIVERIES_ONLY
         )
     } else {
+        let tool_name = tool_name.unwrap_or_default();
         format!(
             "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
              '{tool_name}' once tools/list_changed has been picked up — or immediately \
@@ -1061,7 +1068,10 @@ fn deploy_success_result(
     if let Some(v) = host_body.pointer_mut("/http/verify").and_then(Value::as_object_mut) {
         v.retain(|k, _| k == "scheme");
     }
-    let mut structured = json!({"route": route, "tool": tool_name, "created": created});
+    let mut structured = json!({"route": route, "created": created});
+    if let (false, Some(tool_name), Some(o)) = (gated, tool_name, structured.as_object_mut()) {
+        o.insert("tool".to_string(), json!(tool_name));
+    }
     if gated {
         // A verb no tool serves names no tool (the exception to D9).
         if let Some(o) = structured.as_object_mut() {
@@ -1772,6 +1782,27 @@ mod tests {
         let captured = handle.await.unwrap();
         assert_eq!(captured[0].method, "DELETE");
         assert_eq!(captured[0].path, "/v1/demo:shout/code");
+    }
+
+    #[tokio::test]
+    async fn delete_without_discovery_names_no_tool() {
+        let (url, _handle) = mock_sequence(vec![
+            (204, String::new(), b""),
+            (500, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeleteArgs { object: "demo".to_string(), verb: "shout".to_string() };
+        let (result, changed) = delete_impl(&host.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "demo:shout");
+        assert!(structured.get("tool").is_none(), "{structured}");
+        let text = format!("{:?}", result.content);
+        assert!(!text.contains("MCP tool") && !text.contains("demo__shout"), "{text}");
     }
 
     #[tokio::test]

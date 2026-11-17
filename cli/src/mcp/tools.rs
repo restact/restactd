@@ -104,7 +104,7 @@ fn ends_in_hash_suffix(name: &str) -> bool {
 
 /// One route to name: its host, route, and whether it gets a tool at all (a verify-gated
 /// verb does not).
-pub struct NameEntry<'a> {
+struct NameEntry<'a> {
     pub host_name: &'a str,
     pub route: &'a str,
     pub listed: bool,
@@ -157,7 +157,7 @@ fn assign_names(
             let name = contested_name(plain, &hash(e.route, host_of(e, multi_host)));
             if name != *plain {
                 eprintln!(
-                    "restact mcp: tool name collision for route '{}': '{}' is shared, listing it as '{}'",
+                    "restact mcp: tool name collision for route '{}': '{}' cannot be listed as is, listing it as '{}'",
                     restact::output::sanitize_line(e.route),
                     restact::output::sanitize_line(plain),
                     restact::output::sanitize_line(&name)
@@ -298,7 +298,7 @@ pub struct Catalog {
 
 impl Catalog {
     /// Whether `name` is the plain encoding of a route this catalog lists under a hashed name:
-    /// a name the caller's tool list once showed that no longer works.
+    /// a name a caller may have learned while the route held it alone, which no longer works.
     pub fn is_plain_name_of_a_contested_route(
         &self,
         name: &str,

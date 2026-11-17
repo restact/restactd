@@ -61,7 +61,9 @@ no longer holds it is an unknown tool. When the name is the plain encoding of a 
 listed under a hashed name, a `tools/call` naming it also sends `notifications/tools/list_changed`
 (at most once a second) so the client re-lists; any other unknown name sends nothing. The final name
 is kept within 128 characters by trimming the encoded part, never the hash. `deploy_verb` and
-`delete_verb` announce the name `tools/list` shows, by the same rule.
+`delete_verb` announce the name `tools/list` shows, by the same rule. Host names can make
+prefixed names ambiguous (host `a` with route `b--x:y` and host `a--b` with route `x:y`), and forge
+may then announce a name that is not listed; that fails as an unknown tool and never reaches another route.
 
 Names longer than 128 characters (deep object paths, long verb names) are truncated to leave room
 for `_` and the same 16-hex SHA-256 value, keeping the
