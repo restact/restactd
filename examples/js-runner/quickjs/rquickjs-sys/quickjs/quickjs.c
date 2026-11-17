@@ -8848,7 +8848,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_SWAP         11 /* an element moved by reverse: a swap is two */
 /* Text builtins are charged by the characters they read, and the ones they write beyond that: */
 #define JS_POLL_FUEL_TRIM           47 /* a white space skipped by trimStart or trimEnd */
-#define JS_POLL_TRIM_FAST            7 /* white space skipped before trim charges (under JS_POLL_FUEL_MIN) */
+#define JS_POLL_TRIM_FAST           10 /* white space whose charge is JS_POLL_FUEL_MIN or more */
 #define JS_POLL_FUEL_CASE          150 /* a character case-converted into an 8-bit result */
 #define JS_POLL_FUEL_CASE_WIDE     485 /* the same into a wide one */
 #define JS_POLL_FUEL_WELLFORMED     26 /* a wide character checked by isWellFormed */
@@ -48177,22 +48177,29 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
         return str; // by definition well-formed
 
     // TODO(bnoordhuis) don't clone when input is well-formed
-    q = js_alloc_string(ctx, p->len, 1);
-    if (!q) {
+    if (p->len <= (JS_INTERRUPT_POLL_INTERVAL << 4)) {
+        ret = js_new_string16_len(ctx, str16(p), p->len);
         JS_FreeValue(ctx, str);
-        return JS_EXCEPTION;
-    }
-    ret = JS_MKPTR(JS_TAG_STRING, q);
-    for (i = 0, n = p->len; i < n; i = end) {
-        end = n - i > (JS_INTERRUPT_POLL_INTERVAL << 4) ? i + (JS_INTERRUPT_POLL_INTERVAL << 4) : n;
-        memcpy(str16(q) + i, str16(p) + i, (end - i) * 2);
-        if (js_poll_work(ctx, (int64_t)(end - i) * 2 * JS_POLL_FUEL_COPY)) {
-            JS_FreeValue(ctx, ret);
+        if (JS_IsException(ret))
+            return JS_EXCEPTION;
+    } else {
+        q = js_alloc_string(ctx, p->len, 1);
+        if (!q) {
             JS_FreeValue(ctx, str);
             return JS_EXCEPTION;
         }
+        ret = JS_MKPTR(JS_TAG_STRING, q);
+        for (i = 0, n = p->len; i < n; i = end) {
+            end = n - i > (JS_INTERRUPT_POLL_INTERVAL << 4) ? i + (JS_INTERRUPT_POLL_INTERVAL << 4) : n;
+            memcpy(str16(q) + i, str16(p) + i, (end - i) * 2);
+            if (js_poll_work(ctx, (int64_t)(end - i) * 2 * JS_POLL_FUEL_COPY)) {
+                JS_FreeValue(ctx, ret);
+                JS_FreeValue(ctx, str);
+                return JS_EXCEPTION;
+            }
+        }
+        JS_FreeValue(ctx, str);
     }
-    JS_FreeValue(ctx, str);
 
     p = JS_VALUE_GET_STRING(ret);
     i = 0;
@@ -49177,7 +49184,7 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int magic)
 {
     JSValue str, ret;
-    int a, b, len;
+    int a, b, lim, len;
     JSString *p;
 
     str = JS_ToStringCheckObject(ctx, this_val);
@@ -49186,19 +49193,25 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(str);
     a = 0;
     b = len = p->len;
+    lim = len > JS_INTERRUPT_POLL_INTERVAL ? JS_INTERRUPT_POLL_INTERVAL : len;
     if (magic & 1) {
-        while (a < len && lre_is_space(string_get(p, a))) {
+        while (a < lim && lre_is_space(string_get(p, a)))
             a++;
-            if (unlikely(a == JS_POLL_TRIM_FAST) && (a = js_string_trim_run(ctx, p, a, len, 1)) < 0)
-                goto fail;
-        }
     }
     if (magic & 2) {
-        while (b > a && lre_is_space(string_get(p, b - 1))) {
+        lim = b - a > JS_INTERRUPT_POLL_INTERVAL ? b - JS_INTERRUPT_POLL_INTERVAL : a;
+        while (b != lim && lre_is_space(string_get(p, b - 1)))
             b--;
-            if (unlikely(len - b == JS_POLL_TRIM_FAST) && (b = js_string_trim_run(ctx, p, b, a, -1)) < 0)
-                goto fail;
-        }
+    }
+    /* The white space of the two chunks (at most 4,096) is charged once, and under JS_POLL_TRIM_FAST of it not at all
+       (as js_poll_work would not); a run that fills a chunk goes on in js_string_trim_run, which charges it by chunks. */
+    if (unlikely(a + len - b >= JS_POLL_TRIM_FAST)) {
+        if (js_poll_small(ctx, ((a + len - b) * JS_POLL_FUEL_TRIM + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT))
+            goto fail;
+        if (a == JS_INTERRUPT_POLL_INTERVAL && a < b && (a = js_string_trim_run(ctx, p, a, b, 1)) < 0)
+            goto fail;
+        if (len - b == JS_INTERRUPT_POLL_INTERVAL && b > a && (b = js_string_trim_run(ctx, p, b, a, -1)) < 0)
+            goto fail;
     }
     ret = js_sub_string(ctx, p, a, b);
     JS_FreeValue(ctx, str);
