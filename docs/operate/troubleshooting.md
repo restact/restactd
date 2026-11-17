@@ -65,7 +65,7 @@ The directory is not writable by the server's user, or its `deployments.json`, `
 fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
 ```
 
-Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or point this host at its own directory. Under Docker, Kubernetes or systemd a restart policy retries until the old process has exited. A host killed with `SIGKILL` under `RESTACT_ISOLATION=process` leaves its workers holding the lock until they finish. See [Filesystem](storage.md#filesystem).
+Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or point this host at its own directory. Under Docker, Kubernetes or systemd a restart policy retries until the old process has exited. A host killed with `SIGKILL` under `RESTACT_ISOLATION=process` takes its workers with it on Linux, so the directory is free again within seconds. See [Filesystem](storage.md#filesystem).
 
 If the lock file itself cannot be opened (wrong permissions, or a directory or symlink where the file should be), the host exits 1 with `fatal: cannot open RESTACT_DATA_DIR=<dir>`. It does not serve unlocked. Only a filesystem whose `flock` fails makes the host warn that the lock is not held, and then serve; under `RESTACT_ISOLATION=process` the cross-process lock probe refuses that filesystem and the host exits 1.
 

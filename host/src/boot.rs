@@ -198,7 +198,7 @@ fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> BootError
 /// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
 /// standing in `locks` is refused through the coordinator's own fatal pair; any other failure to create
 /// it is the cannot-open pair. Parent-only: a worker
-/// never calls this and inherits the descriptor instead.
+/// never calls this and holds no descriptor for the lock.
 fn lock_data_dir(dir: &str, cross_process: bool) -> Result<Option<Arc<datadir_lock::DataDirLock>>, BootError> {
     let path = std::path::Path::new(dir);
     let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
@@ -245,9 +245,6 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Result<Option<Arc<datadir_lo
         )));
     }
     let Some(lock) = held else { return Ok(None) };
-    if cross_process {
-        lock.inherit_across_exec();
-    }
     Ok(Some(Arc::new(lock)))
 }
 
@@ -822,19 +819,12 @@ pub(crate) fn decide_confinement(mode: confine::ConfinementMode, abi: Option<u32
     }
 }
 
-/// The kernel's Landlock ABI. Debug builds only: `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=1` reports it absent, so a
-/// black-box suite can reach the refusal on a kernel that has it. A release build never reads the variable, since an
-/// environment variable must not be able to switch a safety control off.
-#[cfg(debug_assertions)]
+/// The kernel's Landlock ABI. In a debug build `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=1` reports it absent (see
+/// [`confine::test_seam`]), so a black-box suite can reach the refusal on a kernel that has it.
 fn probe_landlock() -> Option<u32> {
-    if std::env::var("RESTACT_TEST_CONFINEMENT_UNAVAILABLE").is_ok_and(|v| v == "1") {
+    if confine::test_seam() == Some(confine::TestSeam::KernelAbsent) {
         return None;
     }
-    confine::kernel_abi()
-}
-
-#[cfg(not(debug_assertions))]
-fn probe_landlock() -> Option<u32> {
     confine::kernel_abi()
 }
 
@@ -883,8 +873,13 @@ fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
 }
 
 /// What sqlx reads at connect time: the socket the URL names, the URL's TLS file parameters and the libpq
-/// variables. TLS verifies against bundled roots, so there is no system trust store to list; sqlx's password
-/// lookup falls back to `$HOME/.pgpass` when `PGPASSFILE` is not set. `env` is the variable lookup, injected for tests.
+/// variables. TLS verifies against bundled roots, so there is no system trust store to list.
+///
+/// sqlx looks a password up in `$HOME/.pgpass` only when neither the URL nor `PGPASSWORD` carries one, and in
+/// `$PGPASSFILE` when that is set. The default file is granted only in that first case. A set `PGPASSFILE` is the
+/// only password file a worker reads: sqlx falling back to `~/.pgpass` when it holds no matching entry is denied, so
+/// the file `PGPASSFILE` names must hold the entry, and a worker is never granted every database's passwords.
+/// `env` is the variable lookup, injected for tests.
 #[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
 pub(crate) fn pg_extra_read(url: &str, socket: Option<&std::path::Path>, env: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
     let mut extra_read: Vec<std::path::PathBuf> = Vec::new();
@@ -904,18 +899,21 @@ pub(crate) fn pg_extra_read(url: &str, socket: Option<&std::path::Path>, env: im
             extra_read.push(v.into());
         }
     }
-    if env("PGPASSFILE").is_none() {
-        if let Some(home) = env("HOME") {
+    let url_password = url::Url::parse(url).is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
+    if env("PGPASSFILE").is_none() && env("PGPASSWORD").is_none() && !url_password {
+        // An unset or empty HOME names no file: joining onto it would grant the working directory's `.pgpass`.
+        if let Some(home) = env("HOME").filter(|h| !h.is_empty()) {
             extra_read.push(std::path::Path::new(&home).join(".pgpass"));
         }
     }
     extra_read.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect()
 }
 
-/// Under process isolation, decide whether the workers will be confined and say so.
+/// Under process isolation, decide whether the workers will be confined.
 /// Builds the plan from the real configuration, refuses when a secret lies beneath a grant, probes the kernel and
-/// applies the mode. `compile_child_exe` is the resolved compile-child binary. Returns the plan the worker will apply, when confinement is on. The parent never restricts
-/// itself here; the worker does, in its own process.
+/// applies the mode. `compile_child_exe` is the resolved compile-child binary. Returns the plan the workers will
+/// apply when the kernel offers Landlock; [`confirm_worker_confinement`] then proves it applies. The parent never
+/// restricts itself; each worker does, in its own process.
 pub(crate) fn plan_worker_confinement(
     mode: confine::ConfinementMode,
     data_dir: Option<&str>,
@@ -960,6 +958,44 @@ pub(crate) fn plan_worker_confinement(
     match decide_confinement(mode, abi) {
         ConfinementDecision::Off => Ok(None),
         ConfinementDecision::Refuse { text } => Err(refuse(text)),
+        ConfinementDecision::Unconfined { warning } => {
+            tracing::warn!(target: TARGET, "{warning}");
+            Ok(None)
+        }
+        ConfinementDecision::Enforce { .. } => Ok(Some(plan)),
+    }
+}
+
+/// What boot does with the result of applying the real plan in a child (I5). Pure so the modes are pinned without a
+/// kernel: a plan that does not apply is the same fail-closed refusal as a kernel without Landlock under `required`,
+/// and the same warning with unconfined workers under `best-effort`.
+pub(crate) fn decide_after_probe(mode: confine::ConfinementMode, abi: u32, probed: Result<(), String>) -> ConfinementDecision {
+    use confine::{ConfinementMode, VARIABLE};
+    match (mode, probed) {
+        (ConfinementMode::Off, _) => ConfinementDecision::Off,
+        (_, Ok(())) => ConfinementDecision::Enforce { abi },
+        (ConfinementMode::BestEffort, Err(why)) => ConfinementDecision::Unconfined {
+            warning: format!("warning: worker confinement unavailable: {why}; {VARIABLE}=best-effort runs the workers unconfined"),
+        },
+        (ConfinementMode::Required, Err(why)) => ConfinementDecision::Refuse {
+            text: format!("worker confinement unavailable: {why}; {VARIABLE}=required refuses to start without it; set {VARIABLE}=best-effort or off to run the workers unconfined"),
+        },
+    }
+}
+
+/// Prove the plan applies on this kernel by applying it in a child of this binary, which must report it fully
+/// enforced with `no_new_privs` (a kernel can report Landlock and still refuse the ruleset). Returns the plan the
+/// workers apply, or `None` when `best-effort` found it does not apply. Says what is on in the boot line.
+pub(crate) fn confirm_worker_confinement(mode: confine::ConfinementMode, plan: Option<confine::ConfinePlan>) -> Result<Option<confine::ConfinePlan>, BootError> {
+    const TARGET: &str = telemetry::facade::TARGET_BOOT;
+    let Some(plan) = plan else { return Ok(None) };
+    let probed = std::env::current_exe().map_err(|e| format!("cannot find this binary to run the boot probe: {e}")).and_then(|exe| confine::probe_apply(&exe, &plan));
+    match decide_after_probe(mode, plan.abi, probed) {
+        ConfinementDecision::Off => Ok(None),
+        ConfinementDecision::Refuse { text } => {
+            tracing::error!(target: TARGET, "fatal: {text}");
+            Err(BootError::refused(text))
+        }
         ConfinementDecision::Unconfined { warning } => {
             tracing::warn!(target: TARGET, "{warning}");
             Ok(None)

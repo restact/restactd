@@ -473,6 +473,17 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
         crate::compile_child::child_main();
     }
+    // The confinement boot probe (ADR-0177) is this binary re-executed to apply a plan and report; like the
+    // compile child it runs before anything can start a thread.
+    if std::env::var_os(crate::confine::PROBE_MARKER).is_some() {
+        crate::confine::probe_child_main();
+    }
+    // A worker dies with the server that spawned it, so none outlives it and writes the store after a new
+    // server took the directory (ADR-0125 D1). First thing: the kernel's kill follows the parent from here on,
+    // and the worker checks it is still the same parent once its request names it (`worker.rs`).
+    if std::env::var_os("RESTACT_WORKER").is_some() {
+        crate::confine::die_with_parent();
+    }
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.
     let _ = install_layout::layout();

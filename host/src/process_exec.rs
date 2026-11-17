@@ -95,6 +95,15 @@ pub struct WireRequest {
     /// record the parent resolved. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_entry: Option<WireHttpEntry>,
+    /// The spawning parent's pid. The worker asks the kernel to kill it with the parent and then checks this
+    /// is still its parent, which closes the window where the parent died before the request was read. Absent
+    /// (0) never matches, so such a worker exits.
+    #[serde(default)]
+    pub parent_pid: u32,
+    /// ADR-0177: the boot's confinement decision, resolved once. The worker applies the plan before it builds
+    /// anything else, and refuses a request that carries no decision.
+    #[serde(default)]
+    pub confinement: crate::confine::WireConfinement,
 }
 
 /// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
@@ -529,6 +538,8 @@ pub struct ProcessExecutor {
     stdout_limit: usize,
     /// The most lifecycle-event bytes one reply may carry.
     lifecycle_limit: usize,
+    /// What every worker does with its confinement plan (ADR-0177); decided once at boot.
+    confinement: crate::confine::WireConfinement,
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -573,7 +584,14 @@ impl ProcessExecutor {
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
+            confinement: crate::confine::WireConfinement::Skip,
         })
+    }
+
+    /// The plan each worker applies to itself, or `None` to run workers unconfined (mode `off`, or `best-effort`
+    /// on a kernel that cannot apply it). Boot decides; a worker never re-decides.
+    pub(crate) fn set_confinement(&mut self, plan: Option<crate::confine::ConfinePlan>) {
+        self.confinement = plan.map_or(crate::confine::WireConfinement::Skip, crate::confine::WireConfinement::Apply);
     }
 
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
@@ -700,6 +718,14 @@ impl ProcessExecutor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        // Debug builds only: the confinement test seams reach the worker even when an environment allowlist
+        // narrows what it inherits. A release build reads neither variable, so neither is passed.
+        #[cfg(debug_assertions)]
+        for k in [crate::confine::TEST_SEAM_VAR, crate::worker::TEST_PROBE_VAR] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
         // The filesystem store dir, when there is one. On the PostgreSQL backend
         // (ADR-0050 Phase 8) it is `None` and the worker INHERITS `RESTACT_DATABASE_URL`
         // (deliberately not removed above), reaching the verbs through the shared DB.
@@ -785,6 +811,8 @@ impl ProcessExecutor {
                 request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
             }),
             http_entry: http.as_deref().map(|r| r.wire.clone()),
+            parent_pid: std::process::id(),
+            confinement: self.confinement.clone(),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -1954,6 +1982,8 @@ mod tests {
             replay_epoch: None,
             compile: None,
             http_entry: None,
+            parent_pid: 0,
+            confinement: Default::default(),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -2761,6 +2791,7 @@ mod tests {
         pe.deploy("pw:echo", &demo, opts()).expect("deploy");
         let mut req = serde_json::json!({
             "root": "pw:echo", "input_b64": b64(b"echo hi"), "principal": null, "required": null,
+            "parent_pid": std::process::id(), "confinement": "skip",
         });
         let run = |req: &serde_json::Value| -> WireResponse {
             let mut child = pe.worker_command().spawn().expect("spawn worker");

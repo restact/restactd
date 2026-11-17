@@ -81,6 +81,91 @@ pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (r, ctx.unknown_outcome())
 }
 
+/// The debug-only seam that makes a worker describe itself on stderr right after it applied (or skipped) its
+/// confinement: `<path>[:<path>...]`, each path read and reported, `PARENT_ENVIRON` standing for
+/// `/proc/<ppid>/environ`. A release build never reads it.
+#[cfg(debug_assertions)]
+pub(crate) const TEST_PROBE_VAR: &str = "RESTACT_TEST_WORKER_PROBE";
+
+/// Why a worker will not run its request unconfined or orphaned. Every refusal is written to stderr (stdout carries
+/// only the response) and ends the worker before it reads a verb or opens the store.
+fn refuse_worker(msg: String) -> anyhow::Error {
+    eprintln!("{msg}");
+    anyhow::Error::from(crate::BootError::refused(msg))
+}
+
+/// How many threads this process has, from the kernel's task list.
+#[cfg(target_os = "linux")]
+fn thread_count() -> std::io::Result<usize> {
+    Ok(std::fs::read_dir("/proc/self/task")?.count())
+}
+
+/// The first thing a worker does with its parsed request (ADR-0177, ADR-0125 D1), before any thread, runtime or
+/// store exists:
+///
+/// 1. The process that spawned it must still be alive. `PR_SET_PDEATHSIG` was set at start; this closes
+///    the window where the parent died before that, so no worker outlives the server and writes after a new server
+///    took the directory. The signal follows the parent's *spawning thread*: the parent spawns from the thread that
+///    serves the request and waits for the worker (kill, then reap, on every early exit), so a worker that ever
+///    outlives that thread dies with it, which is what is wanted.
+/// 2. It writes `oom_score_adj` 1000, as the compile child does: a worker is the disposable process the OOM killer
+///    should take first, and `/proc` is read-only once the domain applies.
+/// 3. It applies the plan the parent resolved. Under `Apply` a plan that cannot be applied is a refusal, never an
+///    unconfined run: `best-effort` decides at boot, not per worker.
+fn confine_worker(req: &process_exec::WireRequest) -> anyhow::Result<()> {
+    use crate::confine::WireConfinement;
+    #[cfg(target_os = "linux")]
+    if !crate::confine::spawner_alive(req.parent_pid) {
+        return Err(refuse_worker("worker: the server that spawned this worker has exited".to_string()));
+    }
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::write("/proc/self/oom_score_adj", b"1000");
+    match &req.confinement {
+        WireConfinement::Undecided => {
+            return Err(refuse_worker(format!("worker: the request carries no confinement decision; {} must be handed over by the server", crate::confine::VARIABLE)));
+        }
+        WireConfinement::Skip => {}
+        WireConfinement::Apply(plan) => {
+            let fail = |why: String| refuse_worker(format!("worker: refusing to serve unconfined ({}): {why}", crate::confine::VARIABLE));
+            // A sibling thread keeps no domain, so the plan is applied only while this is the one thread.
+            #[cfg(target_os = "linux")]
+            match thread_count() {
+                Ok(1) => {}
+                Ok(n) => return Err(fail(format!("{n} threads are running; the confinement applies only to a single-threaded process"))),
+                Err(e) => return Err(fail(format!("cannot count the threads: {e}"))),
+            }
+            if crate::confine::test_seam() == Some(crate::confine::TestSeam::WorkerApply) {
+                return Err(fail("the apply was made to fail (test seam)".to_string()));
+            }
+            plan.apply().map_err(fail)?;
+        }
+    }
+    #[cfg(debug_assertions)]
+    print_test_probe();
+    Ok(())
+}
+
+/// The debug-only self-description behind [`TEST_PROBE_VAR`]: one `worker confinement probe: ` line per fact.
+#[cfg(debug_assertions)]
+fn print_test_probe() {
+    let Some(paths) = std::env::var_os(TEST_PROBE_VAR) else { return };
+    const P: &str = "worker confinement probe:";
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string()).unwrap_or_else(|| "?".into());
+    eprintln!("{P} threads={}", field("Threads:"));
+    eprintln!("{P} oom_score_adj={}", std::fs::read_to_string("/proc/self/oom_score_adj").map(|s| s.trim().to_string()).unwrap_or_else(|_| "?".into()));
+    eprintln!("{P} seccomp={}", field("Seccomp:"));
+    for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
+        let target = if path == "PARENT_ENVIRON" {
+            format!("/proc/{}/environ", crate::confine::parent_pid().unwrap_or(0))
+        } else {
+            path.to_string()
+        };
+        let allowed = std::fs::File::open(&target).and_then(|mut f| std::io::Read::read(&mut f, &mut [0u8; 1])).is_ok();
+        eprintln!("{P} read {path}: {}", if allowed { "allowed" } else { "denied" });
+    }
+}
+
 /// Worker process (ADR-0019): read one request from stdin, run it in this
 /// process against the shared durable store, write the response to stdout
 /// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
@@ -122,6 +207,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     let mut buf = zeroize::Zeroizing::new(Vec::new());
     std::io::stdin().read_to_end(&mut buf)?;
     let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
+    confine_worker(&req)?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
     // wasmtime-wasi's sync shims `block_on` internally (e.g. a guest panic writing to
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the

@@ -113,9 +113,6 @@ struct Host {
 }
 
 impl Host {
-    fn pid(&self) -> u32 {
-        self.child.id()
-    }
     fn stderr(&self) -> String {
         text(&self.stderr)
     }

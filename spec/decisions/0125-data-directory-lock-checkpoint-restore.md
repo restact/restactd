@@ -10,6 +10,7 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+Amended 2026-11-17 (worker confinement, restactd#1512 and #1579): D1's workers no longer inherit the lock descriptor; they die with the server.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
 
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
@@ -62,10 +63,14 @@ stripe files.
   `AlreadyExists` or `NotADirectory`) exits through the coordinator's own fatal pair (ADR-0072), in
   its words. Any other failure to create `locks`, such as a permissions error, is the
   cannot-open-data-dir pair with its "fix the directory's permissions" advice, in both modes.
-- Workers keep the lock held. The parent clears close-on-exec on the lock's descriptor (a safe
-  `rustix` call), so every worker inherits it. A `flock` belongs to the open file description, so
-  it is released only when the parent and every worker have exited. The worker never touches the
-  descriptor.
+- Workers do not hold the lock. The descriptor stays close-on-exec, so a worker has no handle on
+  it: Landlock does not mediate an open descriptor, and an escaped worker holding one could
+  `flock(LOCK_UN)` it or rewrite the holder text. Each worker instead dies with the server: it sets
+  `PR_SET_PDEATHSIG` to `SIGKILL` first thing and exits if its parent is no longer the process that
+  spawned it, so no writer outlives the server that holds the directory (Linux; elsewhere a worker
+  ends at its wall deadline). A worker is spawned from the thread that serves the request and that
+  thread waits for it, so the signal never fires early. A killed server therefore frees the
+  directory within seconds, not after the longest verb budget.
 - The holder writes one JSON line into the file:
   `{"holder":H,"pid":N,"since":<unix>,"build":"<version line>"}`. A server writes `starting` when
   it locks, `server` only once it is listening, and `stopping` from the start of shutdown. An
@@ -98,7 +103,7 @@ code, or send a live checkpoint's request to the `RESTACT_BIND` address while no
 there. Forging it takes write access to the data directory, which already lets that user rewrite
 every owner, grant and deployment in the store.
 
-Only the parent takes the lock and every worker inherits it, so the in-process and
+Only the parent takes the lock and no worker holds it, so the in-process and
 `RESTACT_ISOLATION=process` executors hold it the same way. An embedder's binary takes it too,
 because it lives in `open_backends`.
 

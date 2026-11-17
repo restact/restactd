@@ -9,7 +9,8 @@
 //! pub struct PlanInputs { pub abi: u32, pub store: StoreInputs, pub compile_cache_root: Option<PathBuf>,
 //!                         pub exe: PathBuf, pub withheld: Vec<PathBuf> }
 //! pub enum StoreInputs { Fs { root: PathBuf }, Pg { port: u16, extra_read: Vec<PathBuf> }, Mem }
-//! pub struct FsGrant { pub path: PathBuf, pub read: bool, pub write: bool, pub exec: bool }
+//! pub struct FsGrant { pub path: PathBuf, pub read: bool, pub write: bool, pub exec: bool, pub optional: bool,
+//!                      pub unix_connect: bool, pub why: &'static str }
 //! pub struct ConfinePlan { pub abi: u32, pub fs: Vec<FsGrant>, pub handles_tcp: bool,
 //!                          pub tcp_connect_ports: Vec<u16>, pub scope_signal: bool, pub scope_abstract_unix: bool }
 //! impl ConfinePlan { pub fn for_worker(&PlanInputs) -> Result<ConfinePlan, PlanError>;
@@ -306,11 +307,62 @@ fn describe_names_what_stays_open() {
 }
 
 #[test]
-fn describe_shows_the_kernels_own_abi_when_it_is_clamped() {
-    let clamped = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap().describe();
-    assert!(clamped.starts_with("landlock abi 9 (kernel abi 10,"), "{clamped}");
-    let exact = ConfinePlan::for_worker(&inputs(6, StoreInputs::Mem, vec![])).unwrap().describe();
-    assert!(exact.starts_with("landlock abi 6 (fs") && !exact.contains("kernel abi"), "{exact}");
+fn describe_says_or_newer_at_the_crates_cap() {
+    let d = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Mem, vec![])).unwrap().describe();
+    for abi in [9, 10] {
+        let capped = d(abi);
+        assert!(capped.starts_with("landlock abi 9 or newer (fs"), "{capped}");
+        assert!(!capped.contains("kernel abi"), "the crate cannot tell newer kernels apart, so no kernel number is claimed: {capped}");
+    }
+    let exact = d(6);
+    assert!(exact.starts_with("landlock abi 6 (fs") && !exact.contains("or newer"), "{exact}");
+}
+
+#[test]
+fn describe_names_pathname_unix_sockets_as_open_below_abi_9() {
+    let d = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Mem, vec![])).unwrap().describe();
+    assert!(d(8).contains("pathname unix sockets open"), "{}", d(8));
+    assert!(!d(9).contains("pathname unix sockets"), "ABI 9 handles them: {}", d(9));
+}
+
+// ---- the wire and the boot probe's decision ----
+
+#[test]
+fn the_wire_decision_round_trips_and_a_missing_one_is_undecided() {
+    use crate::confine::WireConfinement;
+    let plan = ConfinePlan::for_worker(&inputs(6, StoreInputs::Fs { root: "/srv/data".into() }, vec![])).unwrap();
+    let json = serde_json::to_string(&WireConfinement::Apply(plan.clone())).unwrap();
+    let WireConfinement::Apply(back) = serde_json::from_str(&json).unwrap() else { panic!("not an Apply: {json}") };
+    assert_eq!((back.abi, back.fs.len(), &back.tcp_connect_ports), (plan.abi, plan.fs.len(), &plan.tcp_connect_ports));
+    assert_eq!(back.fs.iter().map(|g| (&g.path, g.read, g.write, g.exec)).collect::<Vec<_>>(), plan.fs.iter().map(|g| (&g.path, g.read, g.write, g.exec)).collect::<Vec<_>>());
+    assert_eq!(serde_json::from_str::<WireConfinement>("\"skip\"").unwrap(), WireConfinement::Skip);
+    assert_eq!(WireConfinement::default(), WireConfinement::Undecided, "a request without a decision must not read as `skip`");
+}
+
+#[test]
+fn a_plan_that_does_not_apply_is_decided_by_the_mode() {
+    use crate::boot::{decide_after_probe, ConfinementDecision};
+    let bad = || Err("the kernel enforced only part of the plan".to_string());
+    assert!(matches!(decide_after_probe(ConfinementMode::Required, 6, bad()), ConfinementDecision::Refuse { text } if text.contains("RESTACT_WORKER_CONFINEMENT")));
+    assert!(matches!(decide_after_probe(ConfinementMode::BestEffort, 6, bad()), ConfinementDecision::Unconfined { warning } if warning.contains("unconfined") && warning.starts_with("warning")));
+    assert_eq!(decide_after_probe(ConfinementMode::Required, 6, Ok(())), ConfinementDecision::Enforce { abi: 6 });
+    assert_eq!(decide_after_probe(ConfinementMode::BestEffort, 6, Ok(())), ConfinementDecision::Enforce { abi: 6 });
+    assert_eq!(decide_after_probe(ConfinementMode::Off, 6, bad()), ConfinementDecision::Off, "off never probes, and never refuses");
+}
+
+#[test]
+fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
+    let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    let pgpass = PathBuf::from("/home/svc/.pgpass");
+    let granted = |url: &str, vars: &'static [(&'static str, &'static str)]| crate::boot::pg_extra_read(url, None, env(vars)).contains(&pgpass);
+    assert!(granted("postgres://u@db/d", &[("HOME", "/home/svc")]), "control: no password anywhere, so sqlx reads the default file");
+    assert!(!granted("postgres://u:pw@db/d", &[("HOME", "/home/svc")]), "a password in the URL is never looked up");
+    assert!(!granted("postgres://u@db/d?password=pw", &[("HOME", "/home/svc")]));
+    assert!(!granted("postgres://u@db/d", &[("HOME", "/home/svc"), ("PGPASSWORD", "pw")]));
+    assert!(!granted("postgres://u@db/d", &[("HOME", "")]), "an empty HOME names no file");
+    assert!(!granted("postgres://u@db/d", &[]), "no HOME names no file");
+    let rel = crate::boot::pg_extra_read("postgres://u@db/d", None, env(&[]));
+    assert!(rel.iter().all(|p| p.is_absolute() && !p.ends_with(".pgpass")), "{rel:?}");
 }
 
 // ---- the real kernel domain ----

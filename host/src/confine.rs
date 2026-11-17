@@ -9,6 +9,7 @@
 //! The plan only ever lists rights the probed kernel ABI has, so `required` is "the whole plan is
 //! enforced" and the boot line can name exactly what is on.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 /// The variable that selects the mode.
@@ -77,7 +78,7 @@ pub struct PlanInputs {
 }
 
 /// One filesystem grant. A grant on a directory covers everything beneath it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsGrant {
     pub path: PathBuf,
     pub read: bool,
@@ -87,12 +88,13 @@ pub struct FsGrant {
     pub optional: bool,
     /// Connecting to a pathname UNIX socket beneath the path (a PostgreSQL socket directory), ABI 9+.
     pub unix_connect: bool,
-    /// Why the worker needs it.
+    /// Why the worker needs it. Not sent to the worker, which never prints it.
+    #[serde(skip)]
     pub why: &'static str,
 }
 
 /// The ruleset the worker applies to itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfinePlan {
     pub abi: u32,
     pub fs: Vec<FsGrant>,
@@ -159,8 +161,8 @@ impl ConfinePlan {
         }
         let mut fs: Vec<FsGrant> = Vec::new();
 
-        // The compile child is exec'd from this resolved path, which the apply opens in the worker, so a binary
-        // replaced on disk after boot is the one the grant lands on; no second path is needed.
+        // The compile child re-execs this resolved path, and the worker opens the grant when it restricts itself,
+        // so one path names both the exec and the right to it.
         fs.push(grant(&i.exe, true, false, true, false, "the compile child re-execs this binary"));
         // ld.so, libc and any library the child or a lazy `dlopen` loads; Landlock checks Execute on the
         // interpreter and on the binary at exec time. `/lib` and `/lib64` are symlinks on merged-usr hosts.
@@ -228,8 +230,7 @@ impl ConfinePlan {
         })
     }
 
-    /// The rights that are on and what stays open, for the boot line. Names only rights this ABI has; the kernel's
-    /// own number is shown when the crate cannot express it.
+    /// The rights that are on and what stays open, for the boot line. Names only rights this ABI has.
     pub fn describe(&self) -> String {
         let mut rights = vec!["fs"];
         let a = self.abi.min(CRATE_MAX_ABI);
@@ -260,8 +261,12 @@ impl ConfinePlan {
         if !self.scope_signal {
             open.push("signals and abstract unix sockets unscoped");
         }
-        let kernel = if self.abi > a { format!("kernel abi {}, ", self.abi) } else { String::new() };
-        format!("landlock abi {a} ({kernel}{}; {})", rights.join(", "), open.join(", "))
+        if a < 9 {
+            open.push("pathname unix sockets open");
+        }
+        // The crate cannot tell a newer kernel apart, so the cap reads as "or newer" and no kernel number is shown.
+        let abi = if a >= CRATE_MAX_ABI { format!("{a} or newer") } else { a.to_string() };
+        format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", "))
     }
 
     /// One line per grant with its reason, for a debug log.
@@ -325,14 +330,12 @@ fn resolve(p: &Path) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{ConfinePlan, FsGrant, CRATE_MAX_ABI};
+    use super::{ApplyStatus, ConfinePlan, FsGrant, CRATE_MAX_ABI};
     use landlock::{
         make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
         RulesetError, RulesetStatus, Scope, ABI,
     };
 
-    // The helpers and `apply` have no caller until the worker applies its plan; tests exercise them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by `apply`, which the worker wires in later"))]
     fn crate_abi(n: u32) -> ABI {
         ABI::from(n.min(CRATE_MAX_ABI) as i32)
     }
@@ -356,7 +359,6 @@ mod imp {
         probes.iter().take_while(|(_, ok)| ok().is_ok()).last().map(|(n, _)| *n)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by `apply`, which the worker wires in later"))]
     fn access_for(g: &FsGrant, abi: ABI, is_dir: bool) -> BitFlags<AccessFs> {
         let mut a = BitFlags::empty();
         if g.read {
@@ -390,8 +392,20 @@ mod imp {
         /// caller must be single-threaded (a sibling thread keeps no domain). Everything in the plan is
         /// required: a right the kernel lacks, or a rule that cannot be added, is an error and nothing is
         /// half-applied beyond the ruleset the kernel already holds.
-        #[cfg_attr(not(test), expect(dead_code, reason = "the worker applies its plan once it is wired in"))]
         pub fn apply(&self) -> Result<(), String> {
+            let status = self.apply_reporting()?;
+            if !status.fully_enforced || !status.no_new_privs {
+                return Err(format!(
+                    "worker confinement: the kernel enforced only part of the plan (fully enforced: {}, no_new_privs: {})",
+                    status.fully_enforced, status.no_new_privs
+                ));
+            }
+            Ok(())
+        }
+
+        /// [`Self::apply`] without the verdict: restricts the calling thread and says what the kernel enforced,
+        /// so the boot probe can report both facts it is asked for.
+        pub fn apply_reporting(&self) -> Result<ApplyStatus, String> {
             let abi = crate_abi(self.abi);
             let err = |what: &str, e: &dyn std::fmt::Display| format!("worker confinement: {what}: {e}");
             let mut rs = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
@@ -428,17 +442,14 @@ mod imp {
                 }
             }
             let status = created.restrict_self().map_err(|e| err("restricting this thread", &e))?;
-            if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
-                return Err(format!("worker confinement: the kernel enforced only part of the plan ({:?}, no_new_privs={})", status.ruleset, status.no_new_privs));
-            }
-            Ok(())
+            Ok(ApplyStatus { fully_enforced: status.ruleset == RulesetStatus::FullyEnforced, no_new_privs: status.no_new_privs })
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::ConfinePlan;
+    use super::{ApplyStatus, ConfinePlan};
 
     /// Landlock is Linux-only.
     pub fn kernel_abi() -> Option<u32> {
@@ -446,11 +457,215 @@ mod imp {
     }
 
     impl ConfinePlan {
-        #[cfg_attr(not(test), expect(dead_code, reason = "the worker applies its plan once it is wired in"))]
         pub fn apply(&self) -> Result<(), String> {
+            self.apply_reporting().map(drop)
+        }
+
+        pub fn apply_reporting(&self) -> Result<ApplyStatus, String> {
             Err("worker confinement: Landlock is available on Linux only".to_string())
         }
     }
 }
 
 pub use imp::kernel_abi;
+
+/// What the kernel enforced after [`ConfinePlan::apply_reporting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyStatus {
+    /// Every right in the plan is enforced (nothing was dropped for want of kernel support).
+    pub fully_enforced: bool,
+    /// `no_new_privs` is set, which the domain needs to hold.
+    pub no_new_privs: bool,
+}
+
+/// What the parent tells a worker to do with the plan: the boot decision, resolved once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireConfinement {
+    /// A request that carries no decision. A worker refuses it, so a missing field never means "unconfined".
+    #[default]
+    Undecided,
+    /// Confinement is off, or boot found it unavailable under `best-effort`.
+    Skip,
+    /// Restrict yourself to this plan before doing anything else.
+    Apply(ConfinePlan),
+}
+
+// ---- debug-only test seams ----
+
+/// The one variable the debug seam reads (a value of it, never a new variable).
+#[cfg(debug_assertions)]
+pub(crate) const TEST_SEAM_VAR: &str = "RESTACT_TEST_CONFINEMENT_UNAVAILABLE";
+
+/// Which part of the confinement a debug build makes unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub(crate) enum TestSeam {
+    /// The kernel reports no Landlock at all.
+    KernelAbsent,
+    /// The boot probe child cannot apply the plan.
+    ProbeApply,
+    /// A worker cannot apply its plan.
+    WorkerApply,
+    /// The socket filter cannot install (read by the filter's own wiring).
+    Seccomp,
+}
+
+/// The seam's value, in debug builds only: a release build never reads the variable, since an environment
+/// variable must not be able to switch a safety control off.
+#[cfg(debug_assertions)]
+pub(crate) fn test_seam() -> Option<TestSeam> {
+    match std::env::var(TEST_SEAM_VAR).ok()?.as_str() {
+        "1" => Some(TestSeam::KernelAbsent),
+        "probe-apply" => Some(TestSeam::ProbeApply),
+        "worker-apply" => Some(TestSeam::WorkerApply),
+        "seccomp" => Some(TestSeam::Seccomp),
+        _ => None,
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn test_seam() -> Option<TestSeam> {
+    None
+}
+
+// ---- dying with the parent ----
+
+/// Ask the kernel to `SIGKILL` this process when its parent dies (Linux; a no-op elsewhere). The signal follows
+/// the parent's *spawning thread*, so a caller that needs it to hold keeps that thread alive for the child's life.
+pub(crate) fn die_with_parent() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
+    }
+}
+
+/// This process's parent, `None` where the platform gives none (non-Linux) or it cannot be read.
+pub(crate) fn parent_pid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::getppid().map(|p| p.as_raw_nonzero().get() as u32)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Whether `pid` still names a live process, or is this process's parent. A worker started through a wrapper
+/// (the test seam for a stand-in worker binary) has the wrapper as its parent, not the server that wrote the pid.
+pub(crate) fn spawner_alive(pid: u32) -> bool {
+    if parent_pid() == Some(pid) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(p) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else { return false };
+        // EPERM still means the process exists.
+        !matches!(rustix::process::test_kill_process(p), Err(e) if e != rustix::io::Errno::PERM)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+// ---- the boot probe ----
+
+/// Set on the boot probe child: this binary re-executed to apply the real plan and report, so a kernel that
+/// reports Landlock but refuses the ruleset (a seccomp profile that admits one syscall and not the next) is
+/// caught at boot and not on the first request.
+pub(crate) const PROBE_MARKER: &str = "RESTACT_CONFINE_PROBE_CHILD";
+
+/// How long the boot probe may take before it is killed and counted as a failure.
+const PROBE_WALL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The probe child's entry. It never returns; stdout carries the one report line and nothing else.
+pub(crate) fn probe_child_main() -> ! {
+    use std::io::{Read, Write};
+    // The parent kills the child at its deadline; this covers a parent that dies first.
+    die_with_parent();
+    let outcome = (|| -> Result<ApplyStatus, String> {
+        let mut raw = Vec::new();
+        std::io::stdin().read_to_end(&mut raw).map_err(|e| format!("reading the plan: {e}"))?;
+        let plan: ConfinePlan = serde_json::from_slice(&raw).map_err(|e| format!("the plan is not valid: {e}"))?;
+        if test_seam() == Some(TestSeam::ProbeApply) {
+            return Err("worker confinement: the boot probe's apply was made to fail (test seam)".to_string());
+        }
+        plan.apply_reporting()
+    })();
+    match outcome {
+        Ok(st) => {
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "confinement-probe: fully_enforced={} no_new_privs={}", st.fully_enforced, st.no_new_privs);
+            let _ = out.flush();
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// Apply the real plan in a child of `exe` and require the kernel to report it fully enforced with
+/// `no_new_privs`. The text of an `Err` is for the boot line.
+pub(crate) fn probe_apply(exe: &Path, plan: &ConfinePlan) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let json = serde_json::to_vec(plan).map_err(|e| format!("cannot encode the plan for the boot probe: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    // Nothing of the host's environment reaches the probe (it parses a plan, not a request).
+    cmd.env_clear().env(PROBE_MARKER, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os(TEST_SEAM_VAR) {
+        cmd.env(TEST_SEAM_VAR, v);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start the boot probe ({}): {e}", exe.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A write error means the child already exited; its status below says why.
+        let _ = stdin.write_all(&json);
+    }
+    // Bounded reads on threads so a full pipe cannot stall the deadline loop.
+    let drain = |s: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(s) = s {
+                let _ = s.take(8192).read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let end = std::time::Instant::now() + PROBE_WALL;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) if std::time::Instant::now() >= end => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("the boot probe did not finish in {} s", PROBE_WALL.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("waiting for the boot probe: {e}"));
+            }
+        }
+    };
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    let status = status?;
+    let why = err.trim();
+    if !status.success() {
+        return Err(if why.is_empty() { format!("the boot probe failed ({status})") } else { why.to_string() });
+    }
+    let line = out.lines().find_map(|l| l.strip_prefix("confinement-probe: ")).ok_or_else(|| "the boot probe gave no report".to_string())?;
+    if line.contains("fully_enforced=true") && line.contains("no_new_privs=true") {
+        Ok(())
+    } else {
+        Err(format!("the kernel enforced only part of the plan ({line})"))
+    }
+}
