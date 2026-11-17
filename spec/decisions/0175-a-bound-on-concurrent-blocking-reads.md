@@ -1,11 +1,10 @@
 ---
 status: proposed
 summary: >-
-  Listings, ?meta, discovery, /openapi.json, :verb property reads, event subscribes, a webhook delivery's
-  pre-signature reads and the /mcp facet's list tools take a read
-  permit before their blocking store read and keep it until the read ends, even when the request is dropped.
-  RESTACT_MAX_BLOCKING_READS, 64 per node; a 1 s wait, then 503. Under authentication anonymous callers share
-  half, 429 when full.
+  Listings, ?meta, discovery, /openapi.json, :verb property reads, event subscribes, a webhook's pre-signature
+  reads and the /mcp facet's list tools take a read permit before their blocking store read and keep it until the
+  read ends, even if the request is dropped. RESTACT_MAX_BLOCKING_READS, 64 per node; a 1 s wait, then 503. Under
+  authentication anonymous callers share half, 429 when full.
 ---
 # ADR-0175 — A bound on concurrent blocking store reads
 
