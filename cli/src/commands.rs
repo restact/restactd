@@ -424,7 +424,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     if body.len() as u64 > cx.max_bytes {
         return Err(too_big(&a.file, body.len()));
     }
-    // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
+    // application/wasm is REQUIRED of every server (stackumi/restact registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
     if source || a.create_only || has_schema || has_http_flags {
