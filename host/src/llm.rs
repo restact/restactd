@@ -818,7 +818,7 @@ fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse
 /// D9's audit record, on the host's standard logging surface (stderr) — never
 /// the prompt, never the completion. A distinct line prefix (`llm-audit:`)
 /// from the untyped connector's `egress-audit:` (both greppable
-/// independently); `escape_field` guards the same forging concern (R4).
+/// independently); `escape_field` guards the same forging concern.
 fn audit(
     connector: &str,
     principal: &Principal,
@@ -853,11 +853,9 @@ fn audit_line(
         Ok(r) => ("ok".to_string(), r.status.to_string()),
         Err(e) => (e.code.to_string(), "-".to_string()),
     };
-    // Every caller-influenced field goes through `escape_field`, which also escapes space, tab
-    // and backslash, so none can open a forged token ahead of a later field. Only a value
-    // holding one of those or a control byte prints differently from `escape_for_audit`: the
-    // refusal lines (connector path, anonymous, sub-token) for a connector, a guest's model,
-    // a subject, an owner-written budget root.
+    // Each field a caller, a guest or a record owner chooses goes through `escape_field`, which
+    // escapes space, tab and backslash as well as controls, so none can open a forged token
+    // ahead of a later field.
     format!(
         "llm-audit: connector={} principal={} provider={ANTHROPIC_MESSAGES_V1} model={} \
          budget={} seq={} outcome={result} status={status} ts={}",
@@ -2938,10 +2936,8 @@ mod tests {
             complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
         });
         result.expect("the call completes against the oddly named budget");
-        let tokens = audit_fields(&line);
-        let count = |k: &str| tokens.iter().filter(|t| t.starts_with(k)).count();
-        assert_eq!(count("seq="), 1, "one seq= token: {line}");
-        assert_eq!(count("outcome="), 1, "one outcome= token: {line}");
+        assert_eq!(token_count(&line, "seq="), 1, "one seq= token: {line}");
+        assert_eq!(token_count(&line, "outcome="), 1, "one outcome= token: {line}");
         assert!(
             line.contains(r" budget=ws/1/b\x20seq=9\x20outcome=ok seq=1 outcome=ok "),
             "the path appears escaped, then the real fields: {line}"
@@ -2961,9 +2957,7 @@ mod tests {
         });
         let err = result.expect_err("a connector path with a space is refused");
         assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{err}");
-        let tokens = audit_fields(&line);
-        let count = |k: &str| tokens.iter().filter(|t| t.starts_with(k)).count();
-        assert_eq!(count("principal="), 1, "one principal= token: {line}");
+        assert_eq!(token_count(&line, "principal="), 1, "one principal= token: {line}");
         assert!(
             line.contains(r" connector=ws/1/c\x20principal=x principal=alice "),
             "the connector appears escaped: {line}"

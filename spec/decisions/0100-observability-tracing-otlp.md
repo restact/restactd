@@ -578,8 +578,8 @@ failure.
 
 **Residuals.** The line carries the concrete path and subject in plain text on stderr, by design. The
 invocation extension makes the access log the **unsampled per-route record** D5's overflow fold relies
-on, so with `RESTACT_ACCESS_LOG_INVOCATIONS` off that control is not armed. `egress-audit:`/`llm-audit:`
-still interpolate `principal.label()` raw while `secrets-audit:` escapes it (see Context).
+on, so with `RESTACT_ACCESS_LOG_INVOCATIONS` off that control is not armed. `egress-audit:`, `llm-audit:`
+and `secrets-audit:` all escape `principal.label()` as a field.
 
 ### D11 — Surfacing a trace id to a user: `Server-Timing: trace`, phase 3, errors only
 

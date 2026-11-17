@@ -1698,8 +1698,9 @@ fn audit_line(
     // `req.method` is escaped too, for the same reason (a `#[non_exhaustive]`
     // `pub` field any embedder's own route could set from body-sourced text,
     // not only this host's demo route's query-string extraction) even though
-    // the review scoped its pin to the connector case. `principal.label()`,
-    // `dest` and the codes are all host-derived and need no escaping.
+    // the review scoped its pin to the connector case. `principal.label()` is escaped as a
+    // field because a subject may hold a space and precedes later fields; `dest` and the
+    // codes are host-derived and need no escaping.
     let connector = escape_for_audit(connector);
     let method = escape_for_audit(&req.method);
     let path_and_query = escape_for_audit(&req.path_and_query);
@@ -1707,7 +1708,7 @@ fn audit_line(
         "egress-audit: connector={} principal={} method={} target={}{} secrets={refs} \
          outcome={result} status={status} bytes_in={} bytes_out={} wall_ms={} ts={}",
         connector,
-        principal.label(),
+        escape_field(principal.label()),
         method,
         dest,
         path_and_query,
@@ -6248,6 +6249,30 @@ mod tests {
         );
         assert!(line.contains("outcome=egress-blocked-address"), "{line}");
         assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
+    }
+
+    /// A subject may hold a space (an HS256 subject is exempt from the external-subject
+    /// rules), and `principal=` precedes `method=`..`ts=`: it must not open a second token.
+    #[test]
+    fn a_space_in_the_principal_cannot_forge_a_later_audit_field() {
+        let odd = Principal { subject: Some("al method=PUT outcome=ok status=200".into()), ..Default::default() };
+        let r = MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+        let line = audit_line(
+            "ws/1/connectors/api",
+            &odd,
+            &r,
+            &[],
+            None,
+            &Err(EgressError::new(EGRESS_DENIED, "x")),
+        );
+        for key in ["principal=", "method=", "outcome=", "status="] {
+            let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
+            assert_eq!(n, 1, "one {key} token: {line}");
+        }
+        assert!(
+            line.contains(r" principal=al\x20method=PUT\x20outcome=ok\x20status=200 method=GET "),
+            "the principal appears escaped: {line}"
+        );
     }
 
     #[test]
