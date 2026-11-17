@@ -153,7 +153,9 @@ impl LazyCompiler {
     }
 
     /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
-    /// child produced comes back unwritten so the caller stores it after dropping its own locks.
+    /// child produced comes back unwritten so the caller stores it after dropping its own locks. The caller holds
+    /// the returned lease until the entry is stored: freed earlier, a worker waiting on the slot misses the entry
+    /// and compiles the sha again.
     pub(crate) fn compile(
         &self,
         bytes: &[u8],
