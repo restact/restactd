@@ -1150,6 +1150,20 @@ pub(crate) fn deploy_handoff_pause() {
 #[cfg(not(debug_assertions))]
 pub(crate) fn deploy_handoff_pause() {}
 
+/// Debug builds only: a delay before a leader's cache entry is written, so a black-box suite can widen the window
+/// between the slot's release and the entry's appearance. The worker reads it from its environment; it is absent
+/// from a release build, so no deployment's environment can slow a cache write.
+#[cfg(debug_assertions)]
+pub(crate) fn store_delay_pause() {
+    let ms = std::env::var("RESTACT_TEST_COMPILE_STORE_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn store_delay_pause() {}
+
 // ------------------------------------------------------------------------------- test seams
 
 /// Where the bound's write path can be made to fail (ADR-0172 D9).

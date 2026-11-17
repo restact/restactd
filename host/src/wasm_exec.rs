@@ -701,6 +701,7 @@ impl ExecCtx {
         });
         // Written after the cache lock is free and the followers are released (ADR-0172 D9).
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+            crate::compile_cache::store_delay_pause();
             pending.store(disk);
         }
         built
