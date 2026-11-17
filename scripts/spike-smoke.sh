@@ -712,31 +712,22 @@ if [ -f "$RUNNER" ]; then
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
   check_code_any "js deep recursion bounded -> 507" "507" --max-time 10 "$B/v1/jr:rec?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
-  # A JS HEAP BOMB is contained and the host survives it. Until now nothing
-  # asserted this for the SCRIPT tier at all — the "memory bomb denied -> 507"
-  # check above is the hand-written *wasm* demo verb.
-  #
-  # Read what this does and does NOT pin, because the difference was measured, not
-  # assumed (rquickjs 0.13.0 / quickjs-ng 0.16.x bump, 2026-09-15):
-  #   * It DOES pin that an unbounded JS allocation fails as a CATCHABLE
-  #     `Error: out of memory` -> 422 script-error, not a host trap or a crash,
-  #     and that the host keeps serving afterwards.
-  #   * It does NOT pin `new_runtime`'s 24 MiB `rt.set_memory_limit`. That cap is
-  #     MASKED by the host's outer ~32 MiB wasm memory ceiling: a runner built with
-  #     the cap raised to 1 GiB was measured to behave IDENTICALLY on every axis
-  #     tried (largest Uint8Array total that succeeds: 28 MiB either way; first
-  #     failure 32 MiB -> the same 422 `out of memory` either way). So no cheap
-  #     black-box check can distinguish the engine cap from the wasm ceiling, and
-  #     one that claimed to would be vacuous. The engine cap remains worthwhile
-  #     defense-in-depth (it is what makes the failure a catchable JS error rather
-  #     than a wasm trap for allocation shapes the accounting does reach), but its
-  #     guard is the resolved-feature-set review in examples/js-runner/Cargo.toml
-  #     — `rust-alloc`/`allocator` must stay off — not this check.
+  # A JS heap bomb is contained and the host survives it: an unbounded allocation is a catchable
+  # `out of memory` -> 422 script-error, not a host trap. The catching bomb below pins the engine's
+  # own 24 MiB cap: the host's wasm limiter alone would let it reach about 30 chunks at the default
+  # memory and all 64 at mem_mb=128.
   check_code "deploy jm:heap (unbounded allocation)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "UNBOUNDED-"+a.length; }' "$M?verb=jm:heap&kind=function&lang=text/javascript&$WALL"
   check_code "js heap bomb contained -> 422"         422 --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "js heap bomb is a catchable OOM"       "out of memory" --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "js heap bomb surfaces as script-error" "script-error"  --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
+  HEAPCAP='function invoke(i){ var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} return "HEAPCAP-"+a.length+"-"; }'
+  check_code "deploy jm:cap (catching bomb)"         201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jm:cap128 (catching bomb, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
+  for v in jm:cap jm:cap128; do
+    n=$(curl -s --max-time 30 "$B/v1/$v?input=x" | sed -n 's/.*HEAPCAP-\([0-9]*\)-.*/\1/p')
+    if [ -n "$n" ] && [ "$n" -ge 16 ] && [ "$n" -lt 24 ]; then ok "js engine heap cap stops the bomb at $v ($n MiB)"; else bad "js engine heap cap at $v (got '${n:-none}' MiB, want 16..23)"; fi
+  done
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
   BIGJS="$RUN_DIR/big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
