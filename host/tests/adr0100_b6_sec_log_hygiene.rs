@@ -899,7 +899,7 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
 /// too (a `chmod` fixture would not) -- so the write is refused and nothing
 /// lands.
 fn block_the_object_index(data_dir: &Path) {
-    let oj = data_dir.join("objects.json");
+    let oj = data_dir.join("store").join("objects.json");
     if oj.exists() {
         std::fs::remove_file(&oj).expect("remove objects.json");
     }
@@ -912,7 +912,7 @@ fn block_the_object_index(data_dir: &Path) {
 fn blocked_index_fault(data_dir: &Path) -> String {
     format!(
         "{} cannot be read (Is a directory (os error #)); the file was left untouched",
-        data_dir.join("objects.json").display()
+        data_dir.join("store").join("objects.json").display()
     )
 }
 
@@ -958,7 +958,7 @@ fn sec_p1_persist_failed_ordinary_path_byte_identical() {
 /// A state file for `path` holding `content` (the host names state files by
 /// the path's sha256).
 fn write_state_file(data_dir: &Path, path: &str, content: &[u8]) {
-    let state = data_dir.join("state");
+    let state = data_dir.join("store").join("state");
     std::fs::create_dir_all(&state).expect("mkdir state");
     std::fs::write(
         state.join(format!("{}.json", sha256_hex(path.as_bytes()))),
@@ -1381,7 +1381,7 @@ fn store_with_forged_route(runner: &Path) -> (tempfile::TempDir, String) {
         );
     }
     let man: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir.path().join("deployments.json")).expect("read deployments.json"),
+        &std::fs::read(dir.path().join("store").join("deployments.json")).expect("read deployments.json"),
     )
     .expect("deployments.json is JSON");
     let sha = man
@@ -1409,7 +1409,7 @@ fn restart_over(dir: &Path, runner: &Path, stem: &str) -> String {
 fn sec_p1_f1_blob_missing_route_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let (dir, sha) = store_with_forged_route(&runner);
-    std::fs::remove_file(dir.path().join("blobs").join(format!("{sha}.wasm")))
+    std::fs::remove_file(dir.path().join("store").join("blobs").join(format!("{sha}.wasm")))
         .expect("delete the blob");
     let stderr = restart_over(
         dir.path(),
@@ -1430,7 +1430,7 @@ fn sec_p1_f1_blob_read_failed_route_is_one_escaped_record() {
     let (dir, sha) = store_with_forged_route(&runner);
     const CORRUPT: &[u8] = b"c7s-corrupt";
     std::fs::write(
-        dir.path().join("blobs").join(format!("{sha}.wasm")),
+        dir.path().join("store").join("blobs").join(format!("{sha}.wasm")),
         CORRUPT,
     )
     .expect("corrupt the blob");
@@ -1454,11 +1454,11 @@ fn sec_p1_f1_index_record_skip_route_is_one_escaped_record() {
     const NOT_A_COMPONENT: &[u8] = b"c7s-not-a-component";
     let h = sha256_hex(NOT_A_COMPONENT);
     std::fs::write(
-        dir.path().join("blobs").join(format!("{h}.wasm")),
+        dir.path().join("store").join("blobs").join(format!("{h}.wasm")),
         NOT_A_COMPONENT,
     )
     .expect("write blob");
-    let man_path = dir.path().join("deployments.json");
+    let man_path = dir.path().join("store").join("deployments.json");
     let mut man: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&man_path).expect("read")).expect("json");
     let rec = man
@@ -2687,14 +2687,14 @@ const STORED_NUMBER_SENTINEL: &str = "8675309424242";
 /// shape).
 fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
     let dir = private_tempdir::private_tempdir();
-    std::fs::create_dir_all(dir.path().join("blobs")).expect("mkdir blobs");
+    std::fs::create_dir_all(dir.path().join("store").join("blobs")).expect("mkdir blobs");
     std::fs::write(
-        dir.path().join("format.json"),
-        br#"{"format":"restact-fsstore/1"}"#,
+        dir.path().join("store").join("format.json"),
+        br#"{"format":"restact-fsstore/2"}"#,
     )
     .expect("format.json");
     std::fs::write(
-        dir.path().join("objects.json"),
+        dir.path().join("store").join("objects.json"),
         serde_json::to_vec(&[path]).expect("json"),
     )
     .expect("objects.json");
@@ -2880,7 +2880,7 @@ fn auto_create_ok_but_hook_store_fault_is_still_logged_once() {
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
         ("RESTACT_OBJECT_BINDING", "auto-create"),
     ]);
-    let state = host.data_dir.join("state");
+    let state = host.data_dir.join("store").join("state");
     std::fs::create_dir_all(state.join(format!("{}.json", sha256_hex(b"vault/1")))).expect("blocker dir");
     assert_eq!(
         host.deploy_js(
@@ -2913,7 +2913,7 @@ fn hook_body_store_fault_fixture_logs_outside_the_auto_create_capture() {
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
         ("RESTACT_OBJECT_BINDING", "implicit"),
     ]);
-    let state = host.data_dir.join("state");
+    let state = host.data_dir.join("store").join("state");
     std::fs::create_dir_all(state.join(format!("{}.json", sha256_hex(b"vault/1")))).expect("blocker dir");
     assert_eq!(
         host.deploy_js(

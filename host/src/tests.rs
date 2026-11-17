@@ -65,6 +65,8 @@ pub(crate) mod typed_values_tests;
 #[cfg(test)]
 pub(crate) mod store_checkpoint_tests;
 #[cfg(test)]
+pub(crate) mod store_subdir_tests;
+#[cfg(test)]
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;

@@ -1068,7 +1068,7 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
             true => {
                 fx.st.store.checkpoint(dir.path()).expect("checkpoint");
                 let carried = match n {
-                    "fs" => crate::store::FsStore::open(dir.path()).expect("open the snapshot").get_attrs(&key).expect("read").contains_key(FLOOR),
+                    "fs" => crate::store::FsStore::open(dir.path().join(crate::store::STORE_SUBDIR)).expect("open the snapshot").get_attrs(&key).expect("read").contains_key(FLOOR),
                     _ => std::fs::read_to_string(dir.path().join("memstore.json")).expect("dump").contains(&key),
                 };
                 assert!(carried, "[{n}] a checkpoint carries the tombstone");

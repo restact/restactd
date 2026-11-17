@@ -321,12 +321,12 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   refused "[$p] after a restart alice is still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
   # The counts file is rebuilt at boot when it is missing or wrong.
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-  [ -f "$OBJ_DATA/object-counts.json" ] && ok "[$p] control: the host keeps a counts file" || bad "[$p] no object-counts.json in the data directory"
-  rm -f "$OBJ_DATA/object-counts.json"
+  [ -f "$OBJ_DATA/store/object-counts.json" ] && ok "[$p] control: the host keeps a counts file" || bad "[$p] no object-counts.json in the data directory"
+  rm -f "$OBJ_DATA/store/object-counts.json"
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   refused "[$p] with the counts file deleted, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-  printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/object-counts.json"
+  printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/store/object-counts.json"
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   refused "[$p] with wrong counts on disk, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
 
@@ -413,7 +413,7 @@ storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
   obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   sq_refused "[$p] after a restart alice still holds 60 bytes" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-  printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/object-counts.json"
+  printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/store/object-counts.json"
   obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   sq_refused "[$p] with wrong counts on disk, still held" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
 

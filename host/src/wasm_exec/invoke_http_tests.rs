@@ -208,12 +208,12 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     use crate::process_exec::ProcessExecutor;
     let dir = tempfile::tempdir().expect("tempdir");
     // The worker reads the same directory, so the parent's registry must persist to it.
-    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("store"));
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
     let mut inner = WasmtimeExecutor::new(store).expect("executor");
     inner.set_quotas(None, Some(1));
     let quotas = inner.ctx.quotas.clone();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
-    crate::store::FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+    crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     let host_bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
     pe.set_exe(host_bin);
     let opts = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
