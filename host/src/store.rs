@@ -3207,7 +3207,7 @@ impl FsStore {
         // manifest would surface the manifest refusal's remediation ("restore
         // deployments from a backup, or move the file aside") for a directory
         // that was never restact's to begin with; ADR-0048's own text ("this
-        // host reads restact-fsstore/1") is the one an operator actually
+        // host reads restact-fsstore/2") is the one an operator actually
         // needs there. Adopting a MISSING stamp IS a write, so that half stays
         // below, alongside the other post-tripwire side effects (`create_dir_all`
         // and the stamp write itself) — this half alone must never run before
@@ -7014,7 +7014,7 @@ mod tests {
             &fs::read_to_string(dir.path().join("format.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(v["format"], "restact-fsstore/1");
+        assert_eq!(v["format"], "restact-fsstore/2");
         assert!(v["createdAt"].as_u64().is_some(), "stamp records creation time");
         let _again = FsStore::open(dir.path()).unwrap(); // reload accepts its own stamp
     }
@@ -7035,7 +7035,7 @@ mod tests {
     /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
     /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
     /// refusal and wording ("declares format … this host reads
-    /// restact-fsstore/1") — not the manifest tripwire's, whose remediation
+    /// restact-fsstore/2") — not the manifest tripwire's, whose remediation
     /// ("restore deployments from a backup, or move the file aside") makes no
     /// sense for a store this host never owned. Side-effect-free either way:
     /// the dir listing must be unchanged (M-2's own guarantee still holds).
@@ -7055,7 +7055,7 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(
-            msg.contains("declares format") && msg.contains("restact-fsstore/1"),
+            msg.contains("declares format") && msg.contains("restact-fsstore/2"),
             "expected ADR-0048's foreign-format wording, got: {msg}"
         );
         assert!(

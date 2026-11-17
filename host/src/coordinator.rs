@@ -798,7 +798,7 @@ mod tests {
     #[test]
     fn a_short_seed_file_is_refused_by_server_and_worker_and_left_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(LOCK_SUBDIR)).unwrap();
+        std::fs::create_dir_all(stripe_locks_dir(dir.path())).unwrap();
         let path = FileLockCoordinator::stripe_seed_path(dir.path());
         {
             use std::os::unix::fs::OpenOptionsExt;

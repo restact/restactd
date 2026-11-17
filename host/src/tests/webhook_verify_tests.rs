@@ -163,7 +163,7 @@ impl Rig {
     fn open(o: Opts) -> Option<Rig> {
         let js = runner()?;
         let dir = tempfile::tempdir().expect("tempdir");
-        let fs: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("store"));
+        let fs: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
         let fault = o.fault.then(|| FaultStore::new(fs.clone()));
         let store: Arc<dyn Store> = match &fault {
             Some(f) => f.clone(),
