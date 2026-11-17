@@ -81,6 +81,25 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
 #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, ($3::text IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) = 'anonymous' OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
+/// The parent of a key: the key minus its last `/segment` (NULL for a key with no `/`). The index of
+/// migration 0021 is built on this exact text, and the planner matches an expression index only on
+/// identical text, so the migration and the page query below must not drift from it.
+macro_rules! children_parent_expr {
+    () => {
+        "CASE WHEN strpos(object_path, '/') > 0 THEN left(object_path, length(object_path) - strpos(reverse(object_path), '/')) END"
+    };
+}
+
+/// One page of the direct children of a parent: `$1` = the parent, `$2` = the lower bound (exclusive,
+/// never below `parent/`, which also drops a stored `parent/` key), `$3` = the page size. The partial
+/// predicate is repeated so the planner can prove migration 0021's index applies; it also holds the
+/// 1,024-byte path cap every store applies. The index supplies the order, so there is no Sort.
+pub(super) const CHILDREN_PAGE_SQL: &str = concat!(
+    "SELECT object_path FROM object_attrs WHERE (",
+    children_parent_expr!(),
+    ") = $1 AND octet_length(object_path) <= 1024 AND object_path ~>~ $2 ORDER BY object_path USING ~<~ LIMIT $3"
+);
+
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BindValue {
@@ -1049,6 +1068,37 @@ impl Store for PgStore {
                 Some((_, true, path, owner)) => Probe::Foreign { path, owner },
                 Some(_) => Probe::BoundReached,
             })
+        })
+    }
+
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        if parent.is_empty() || limit == 0 || has_nul(parent) || after.is_some_and(has_nul) {
+            return Ok((Vec::new(), None));
+        }
+        let pool = self.backend.pool();
+        let parent = parent.to_string();
+        let floor = format!("{parent}/");
+        // Byte order is the contract, and Rust's `str` order is bytewise like the `~>~` bound.
+        let lower = match after {
+            Some(a) if a > floor.as_str() => a.to_string(),
+            _ => floor,
+        };
+        let n = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.backend.block(async move {
+            let rows: Vec<String> = sqlx::query_scalar(CHILDREN_PAGE_SQL)
+                .bind(&parent)
+                .bind(&lower)
+                .bind(n)
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)?;
+            let resume = if rows.len() as i64 >= n { rows.last().cloned() } else { None };
+            Ok((rows, resume))
         })
     }
 
