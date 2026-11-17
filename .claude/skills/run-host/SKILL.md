@@ -13,10 +13,11 @@ taken — `lsof -iTCP:9180 -sTCP:LISTEN` first.
 
 ```sh
 cargo build -p restactd                       # or: make build
-RESTACT_BIND=127.0.0.1:9180 RESTACT_BUILTIN_SITE=1 \
-  ./target/debug/restactd >"$SCRATCHPAD/host-9180.log" 2>&1 &
-echo $! >"$SCRATCHPAD/host-9180.pid"          # the pid to stop it by; see Stop
+RESTACT_BIND=127.0.0.1:9180 RESTACT_BUILTIN_SITE=1 sh -c \
+  "echo \$\$ >$SCRATCHPAD/host-9180.pid; exec ./target/debug/restactd" >"$SCRATCHPAD/host-9180.log" 2>&1
 ```
+
+The `sh -c ... exec` records the host's own pid, the one to stop it by (see Stop).
 
 Run the second command as a **background** Bash command so it survives across steps (the harness
 notifies when it exits). Put the log in your scratchpad, not the repo. Common additions:
