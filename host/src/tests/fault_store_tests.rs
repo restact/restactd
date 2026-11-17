@@ -78,6 +78,7 @@ pub(crate) struct FaultStore {
     get_log: Mutex<Vec<String>>,
     /// `(op, path, thread)` of every `get_attrs` and `query` while recording is on.
     reads: Mutex<Option<Vec<ReadRecord>>>,
+    park_children: Mutex<Option<Arc<Park>>>,
     list_calls: AtomicUsize,
     children_calls: AtomicUsize,
     query_calls: AtomicUsize,
@@ -85,7 +86,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()), get_log: Mutex::new(Vec::new()), reads: Mutex::new(None), list_calls: AtomicUsize::new(0), children_calls: AtomicUsize::new(0), query_calls: AtomicUsize::new(0) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()), get_log: Mutex::new(Vec::new()), reads: Mutex::new(None), park_children: Mutex::new(None), list_calls: AtomicUsize::new(0), children_calls: AtomicUsize::new(0), query_calls: AtomicUsize::new(0) })
     }
     /// Arm (restact#1167): the next `deployment(route)` read of exactly `route` signals the receiver
     /// (after the read), proving a code path ran.
@@ -171,6 +172,13 @@ impl FaultStore {
     pub(crate) fn park_next_get_attrs(&self, path: &str) -> Arc<Park> {
         let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
         *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
+    }
+    /// Arm: the NEXT `object_children` call parks before it reaches the inner store, until the returned
+    /// handle is released (30 s backstop).
+    pub(crate) fn park_next_object_children(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_children.lock().unwrap() = Some(p.clone());
         p
     }
     /// Disarm every path, `query` and `put_deployment`.
@@ -381,6 +389,13 @@ impl Store for FaultStore {
     }
     fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> {
         self.children_calls.fetch_add(1, Ordering::SeqCst);
+        let parked = self.park_children.lock().unwrap().take();
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
         if self.fail_list.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected object_children failure"));

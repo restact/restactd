@@ -53,6 +53,13 @@ fn exec_over(fault: &Arc<FaultStore>) -> WasmtimeExecutor {
     WasmtimeExecutor::new(fault.clone()).expect("executor")
 }
 
+/// With policy inheritance on, a record without a `$policy` is resolved by reading its ancestors.
+fn exec_inheriting(fault: &Arc<FaultStore>) -> WasmtimeExecutor {
+    let mut e = WasmtimeExecutor::new(fault.clone()).expect("executor");
+    e.set_policy_inheritance(true);
+    e
+}
+
 struct Counts {
     list: usize,
     query: usize,
@@ -185,39 +192,133 @@ fn shape_cost_past_its_deadline_reads_nothing() {
     }
 }
 
+/// Run `shape` of `p` as alice with a deadline 500 ms out; once `park` is reached, sleep past the deadline
+/// and release it. Returns the result and every `get_attrs` path in order.
+fn run_held(
+    name: &str,
+    exec: &Arc<WasmtimeExecutor>,
+    fault: &Arc<FaultStore>,
+    p: &str,
+    park: &Arc<crate::tests::fault_store_tests::Park>,
+    what: &str,
+) -> (Result<usize, InvokeError>, Vec<String>) {
+    // Generous against a slow store: the test sleeps past it anyway once the call is held.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (e, pp) = (exec.clone(), p.to_string());
+    std::thread::spawn(move || {
+        let r = e.ctx().object_shape_checked_until(&pp, &who("alice"), Some(deadline)).map(|s| s.children.len());
+        let _ = tx.send(r);
+    });
+    assert!(park.wait_reached(Duration::from_secs(15)), "{name}: {what} was never reached, so nothing was held");
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
+    park.release();
+    let r = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{name}: shape did not return"));
+    (r, fault.get_attrs_log())
+}
+
+fn seed_children(b: &crate::tests::grants_tests::Backend, p: &str, n: usize) {
+    let mut rows = vec![(p.to_string(), attrs("alice", PUBLIC_READ))];
+    for i in 0..n {
+        rows.push((format!("{p}/c{i:05}"), attrs("alice", PUBLIC_READ)));
+    }
+    seed_all(&b.store, rows);
+}
+
+/// As [`seed_children`], with no `$policy` of their own: resolving one walks its ancestors' records (under `exec_inheriting`),
+/// so a read after the held one shows the deadline check did not fire.
+fn seed_children_without_policy(b: &crate::tests::grants_tests::Backend, p: &str, n: usize) {
+    let bare = || {
+        let mut a = attrs("alice", PUBLIC_READ);
+        a.remove("$policy");
+        a
+    };
+    let mut rows = vec![(p.to_string(), bare())];
+    for i in 0..n {
+        rows.push((format!("{p}/c{i:05}"), bare()));
+    }
+    seed_all(&b.store, rows);
+}
+
+/// Nothing is read after the last read of `held`.
+fn assert_no_read_after(name: &str, log: &[String], held: &str) {
+    let at = log.iter().rposition(|k| k == held).unwrap_or_else(|| panic!("{name}: {held} was never read"));
+    assert!(log[at + 1..].is_empty(), "{name}: reads after the deadline passed in {held}: {:?}", &log[at + 1..]);
+}
+
 /// A call held inside one read stops at the next check once its deadline passes: the children after
 /// the held one are never read, and the rest of the listing is never fetched.
 #[test]
 fn shape_cost_stops_at_the_deadline_between_children() {
     for b in backends() {
-        let t = tag("she");
-        let p = format!("{t}/p");
+        let p = format!("{}/p", tag("she"));
+        let fault = FaultStore::new(b.store.clone());
+        let exec = Arc::new(exec_over(&fault));
+        seed_children(&b, &p, 600);
+        // An early child keeps the property free of how long the reads before it take.
+        let held = format!("{p}/c00003");
+        let park = fault.park_next_get_attrs(&held);
+        let (r, log) = run_held(b.name, &exec, &fault, &p, &park, &held);
+        assert!(matches!(r, Err(InvokeError::Timeout)), "{}: want Err(Timeout), got {r:?}", b.name);
+        let after_held: Vec<&String> = log.iter().filter(|k| k.starts_with(&format!("{p}/c")) && **k > held).collect();
+        assert!(after_held.is_empty(), "{}: children read after the deadline: {after_held:?}", b.name);
+        assert!(fault.object_children_calls() <= 1, "{}: {} children pages fetched", b.name, fault.object_children_calls());
+    }
+}
+
+/// The check after the object's own record is read: no ancestor read follows the held read of `p`.
+#[test]
+fn shape_cost_stops_after_the_properties_read() {
+    for b in backends() {
+        let p = format!("{}/p", tag("shp"));
+        let fault = FaultStore::new(b.store.clone());
+        let exec = Arc::new(exec_inheriting(&fault));
+        seed_children_without_policy(&b, &p, 5);
+        let park = fault.park_next_get_attrs(&p);
+        let (r, log) = run_held(b.name, &exec, &fault, &p, &park, &p);
+        assert!(matches!(r, Err(InvokeError::Timeout)), "{}: want Err(Timeout), got {r:?}", b.name);
+        assert_no_read_after(b.name, &log, &p);
+        assert_eq!(fault.object_children_calls(), 0, "{}: no children page past the deadline", b.name);
+    }
+}
+
+/// The check before a child is evaluated: with the last of five children held, no ancestor read of
+/// the first child's evaluation follows it.
+#[test]
+fn shape_cost_stops_before_evaluating_a_child() {
+    for b in backends() {
+        let p = format!("{}/p", tag("shv"));
+        let fault = FaultStore::new(b.store.clone());
+        let exec = Arc::new(exec_inheriting(&fault));
+        seed_children_without_policy(&b, &p, 5);
+        let held = format!("{p}/c00004");
+        let park = fault.park_next_get_attrs(&held);
+        let (r, log) = run_held(b.name, &exec, &fault, &p, &park, &held);
+        assert!(matches!(r, Err(InvokeError::Timeout)), "{}: want Err(Timeout), got {r:?}", b.name);
+        assert_no_read_after(b.name, &log, &held);
+    }
+}
+
+/// The check at the top of the page loop: a parent whose children segments hold only descendants
+/// gets empty pages that say to continue, so no child check runs between pages. Held in the first
+/// page, the call must not fetch a second one or read the child that sorts after the subtrees.
+#[test]
+fn shape_cost_stops_between_empty_pages() {
+    // The page step budget is a Mem/Fs property; PostgreSQL has no empty continuing page.
+    for b in backends().into_iter().filter(|b| b.name != "postgres") {
+        let p = format!("{}/p", tag("shg"));
         let fault = FaultStore::new(b.store.clone());
         let exec = Arc::new(exec_over(&fault));
         let mut rows = vec![(p.clone(), attrs("alice", PUBLIC_READ))];
-        for i in 0..600 {
-            rows.push((format!("{p}/c{i:05}"), attrs("alice", PUBLIC_READ)));
+        for i in 0..1_100 {
+            rows.push((format!("{p}/d{i:04}/x"), attrs("alice", PUBLIC_READ)));
         }
+        rows.push((format!("{p}/zz"), attrs("alice", PUBLIC_READ)));
         seed_all(&b.store, rows);
-
-        let held = format!("{p}/c00100");
-        let park = fault.park_next_get_attrs(&held);
-        // Generous against a slow store: the test sleeps past it anyway once the read is held.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (e, pp) = (exec.clone(), p.clone());
-        std::thread::spawn(move || {
-            let r = e.ctx().object_shape_checked_until(&pp, &who("alice"), Some(deadline)).map(|s| s.children.len());
-            let _ = tx.send(r);
-        });
-        assert!(park.wait_reached(Duration::from_secs(15)), "{}: the read of {held} was never reached, so nothing was held", b.name);
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
-        park.release();
-        let r = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{}: shape did not return", b.name));
+        let park = fault.park_next_object_children();
+        let (r, log) = run_held(b.name, &exec, &fault, &p, &park, "the first children page");
         assert!(matches!(r, Err(InvokeError::Timeout)), "{}: want Err(Timeout), got {r:?}", b.name);
-
-        let after_held: Vec<String> = fault.get_attrs_log().into_iter().filter(|k| k.starts_with(&format!("{p}/c")) && *k > held).collect();
-        assert!(after_held.is_empty(), "{}: children read after the deadline: {after_held:?}", b.name);
-        assert!(fault.object_children_calls() <= 1, "{}: {} children pages fetched", b.name, fault.object_children_calls());
+        assert_eq!(fault.object_children_calls(), 1, "{}: a second page was fetched past the deadline", b.name);
+        assert!(!log.contains(&format!("{p}/zz")), "{}: the child after the subtrees was read", b.name);
     }
 }

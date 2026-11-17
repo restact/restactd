@@ -1,7 +1,7 @@
 //! The bound on the children one `shape`/`shape-at` call examines (objects draft, "Object Data
 //! Access"): at most 10,000 direct children in path order, counted before the readability check,
-//! so the work is bounded whatever the principal may read. The order and the cap sit above the
-//! `Store` trait, so every store returns the same children.
+//! so the work is bounded whatever the principal may read. Each store lists children in byte order
+//! (`Store::object_children`) and the cap applies above it, so every store returns the same children.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
