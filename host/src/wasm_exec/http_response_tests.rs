@@ -392,9 +392,9 @@ fn an_empty_file_name_through_the_setter_sends_the_type_alone() {
     let r = http_action(&e, "pb/hv");
     let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), body("x")]));
     assert_eq!(o.status, 200);
-    assert_eq!(header(&o, "content-disposition").as_deref(), Some("attachment"));
+    assert_eq!(header(&o, "content-disposition"), Some("attachment"));
     let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), hdr("content-language", "en")]));
-    assert_eq!(header(&o, "content-language").as_deref(), Some("en"), "a later setter call still works");
+    assert_eq!(header(&o, "content-language"), Some("en"), "a later setter call still works");
 }
 
 // ---- content type ----
