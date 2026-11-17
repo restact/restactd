@@ -44,6 +44,7 @@ A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
 A|sdk-http-world|./scripts/sdk-http-world-test.sh
 A|http-verb-edge|./scripts/http-verb-edge-test.sh
 A|identity-scrub|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/identity-scrub-test.sh
+C|parent-dumpable|./scripts/parent-dumpable-test.sh
 
 # --- lane B: spinners and host boots ------------------------------------------------------------
 B|body-budget|./scripts/body-budget-test.sh

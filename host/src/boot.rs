@@ -593,6 +593,54 @@ pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+pub(crate) const PARENT_DUMPABLE: &str = "RESTACT_PARENT_DUMPABLE";
+
+/// The serving parent turns itself non-dumpable under `RESTACT_ISOLATION=process`, before any worker or
+/// compile child exists; `RESTACT_PARENT_DUMPABLE` set to a true value opts the host and its workers out
+/// (ADR-0178). A bad value refuses boot in both modes.
+pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
+    let keep_dumpable = env_switch(PARENT_DUMPABLE).map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })?;
+    if std::env::var("RESTACT_ISOLATION").as_deref() != Ok("process") {
+        return Ok(());
+    }
+    if keep_dumpable {
+        #[cfg(target_os = "linux")]
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: {PARENT_DUMPABLE} is set to a true value, so this process and its workers stay dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
+        );
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("could not mark the process non-dumpable under RESTACT_ISOLATION=process: {e}; set {PARENT_DUMPABLE}=1 to run dumpable");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
+/// The worker-side hand-over of `RESTACT_PARENT_DUMPABLE`: the parent sets it on a worker only when it opted out.
+pub(crate) const WORKER_DUMPABLE: &str = "RESTACT_WORKER_DUMPABLE";
+
+/// A worker is non-dumpable before it reads its request, unless the parent handed over `WORKER_DUMPABLE=1`
+/// (ADR-0178). Failure goes to stderr only: stdout carries just the response.
+pub(crate) fn apply_worker_dumpable() -> Result<(), BootError> {
+    if std::env::var(WORKER_DUMPABLE).as_deref() == Ok("1") {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("worker could not mark itself non-dumpable: {e}");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
 /// Read a boolean switch env var: unset is false, a bad value is an `Err`.
 pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
     env_set(key)?.map_or(Ok(false), |v| parse_switch(key, &v))

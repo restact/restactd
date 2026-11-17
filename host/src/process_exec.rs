@@ -697,9 +697,15 @@ impl ProcessExecutor {
             .env_remove("RESTACT_COMPILE_CPU_SECONDS")
             .env_remove("RESTACT_COMPILE_CONCURRENCY")
             .env_remove("RESTACT_COMPILE_ALLOW_UNENFORCED")
+            // ADR-0178: a worker is non-dumpable unless the parent's own debugging opt-out says otherwise;
+            // an inherited value is never trusted.
+            .env_remove(crate::boot::WORKER_DUMPABLE)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        if crate::boot::env_switch(crate::boot::PARENT_DUMPABLE).unwrap_or(false) {
+            cmd.env(crate::boot::WORKER_DUMPABLE, "1");
+        }
         // The filesystem store dir, when there is one. On the PostgreSQL backend
         // (ADR-0050 Phase 8) it is `None` and the worker INHERITS `RESTACT_DATABASE_URL`
         // (deliberately not removed above), reaching the verbs through the shared DB.

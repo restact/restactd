@@ -42,7 +42,10 @@ execution. Two implementations exist, and **every observable behavior must hold 
   requires another token until it has one), and the parent sends that set to the worker in
   `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
-  paragraph of [http-verbs](http-verbs.md). Embedder
+  paragraph of [http-verbs](http-verbs.md).
+  A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and
+  refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
+  on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
