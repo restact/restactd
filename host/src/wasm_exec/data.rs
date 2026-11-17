@@ -4625,10 +4625,10 @@ thread_local! {
 /// Opens the ancestor memo for a read-only operation unless an outer one is open, and drops it on exit.
 /// Never held across a write, a thread, a request or a store batch: a record memoised before a row was
 /// fetched must not judge that row. The guard lives inside one synchronous read call.
-struct AncestorMemoScope(bool);
+pub(super) struct AncestorMemoScope(bool);
 
 impl AncestorMemoScope {
-    fn open() -> Self {
+    pub(super) fn open() -> Self {
         AncestorMemoScope(ANCESTOR_MEMO.with(|m| {
             let mut m = m.borrow_mut();
             if m.is_some() {
@@ -7406,6 +7406,175 @@ mod tests {
             !shape.children.iter().any(|c| c.as_str() >= "ws/p/c256"),
             "bob listed second-chunk children under an anchor narrowed to owner-only: {} of them",
             shape.children.iter().filter(|c| c.as_str() >= "ws/p/c256").count()
+        );
+    }
+
+    // ---- the invocation snapshot's inherit loop shares one ancestor memo ----
+
+    /// A verb declaring `n` unset-by-default `inherit` properties `p0..`, public to read.
+    fn snapshot_dv(n: usize) -> DeployedVerb {
+        let props = (0..n)
+            .map(|i| inh_def(&format!("p{i}"), vec![Subject::Public], vec![Subject::Public]))
+            .collect();
+        verb_with("alice", props)
+    }
+
+    /// Seed `leaf` and every strict ancestor of it, so each ancestor read finds a record.
+    fn seed_chain(exec: &WasmtimeExecutor, leaf: &str) {
+        for a in ancestor_paths(leaf) {
+            seed(exec, &a, "alice", &[("body", "x")]);
+        }
+        seed(exec, leaf, "alice", &[("body", "x")]);
+    }
+
+    /// One snapshot reads each ancestor once however many declared `inherit` properties are unset.
+    #[test]
+    fn snapshot_reads_each_ancestor_once_however_many_inherit_properties_are_unset() {
+        const D: usize = 64;
+        const P: usize = 16;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", P);
+        let path = deep_path("t/", D, "leaf");
+        seed_chain(&exec, &path);
+        let dv = snapshot_dv(P);
+        let before = mem.read_calls();
+        let d = super::try_load_object_snapshot(&exec.ctx, &path, &path, &dv, &alice()).expect("snapshot");
+        let reads = mem.read_calls() - before;
+        assert!(d.inherited.is_empty(), "nothing holds any property: {:?}", d.inherited);
+        assert_eq!(d.inherit_checked.len(), P, "control: every declared property was resolved as inherit");
+        assert!(reads <= D + 20, "{reads} store reads for one snapshot at depth {D} with {P} unset inherit properties");
+    }
+
+    /// The memo ends with the snapshot: a later invocation judges the ancestor as stored then.
+    #[test]
+    fn snapshot_sees_an_ancestor_narrowed_or_emptied_since_the_previous_snapshot() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert("h", "decl", verb_with("alice", vec![inh_def("pub", vec![Subject::Public], vec![Subject::Public])]));
+        let dv = verb_with("alice", vec![inh_def("pub", vec![Subject::Public], vec![Subject::Public])]);
+        put_protected(&exec, "h", "alice", r#"{"read":["public"]}"#, &[("pub", "OPEN")]);
+        put_protected(&exec, "h/c", "bob", r#"{"read":["public"]}"#, &[("x", "1")]);
+        let snap = |who: &Principal| super::load_object_snapshot(&exec.ctx, "h/c", "h/{id}", &dv, who).inherited;
+        // Two principals in a row, as a compose chain's snapshots are: both see the open value.
+        assert_eq!(snap(&alice()).get("pub").map(|v| v.0.as_str()), Some("h"), "control: alice inherits");
+        assert_eq!(snap(&bob()).get("pub").map(|v| v.0.as_str()), Some("h"), "control: bob inherits");
+        put_protected(&exec, "h", "alice", r#"{"read":["owner"]}"#, &[("pub", "OPEN")]);
+        assert!(snap(&bob()).is_empty(), "the holder's narrowed $policy.read must refuse bob on the next snapshot");
+        assert_eq!(snap(&alice()).get("pub").map(|v| v.0.as_str()), Some("h"), "the owner still inherits");
+        put_protected(&exec, "h", "alice", r#"{"read":["public"]}"#, &[]);
+        assert!(snap(&alice()).is_empty(), "a removed held value must not be served from an earlier snapshot");
+    }
+
+    /// No memo stays open on the thread after a snapshot, whether it returned or faulted on an ancestor.
+    #[test]
+    fn snapshot_leaves_no_ancestor_memo_open_on_return_or_fault() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 3);
+        let path = deep_path("t/", 4, "leaf");
+        seed_chain(&exec, &path);
+        let dv = snapshot_dv(3);
+        let probe = |label: &str| {
+            let a = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+            let mut changed = (*a).clone();
+            changed.insert("probe".into(), serde_json::Value::from(label.to_string()));
+            mem.put_attrs("t", &changed).expect("change the ancestor");
+            let b = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+            assert_eq!(
+                b.get("probe").and_then(|v| v.as_str()),
+                Some(label),
+                "{label}: a memo is still open on the thread, a plain read would see the change"
+            );
+            assert_eq!(super::ancestor_memo_misses(), 0, "{label}: misses are only counted inside a scope");
+        };
+        super::try_load_object_snapshot(&exec.ctx, &path, &path, &dv, &alice()).expect("snapshot");
+        probe("after-ok");
+        fs.fail_get_attrs("t/s/s");
+        let err = super::try_load_object_snapshot(&exec.ctx, &path, &path, &dv, &alice());
+        assert!(err.is_err(), "control: the ancestor fault fails the snapshot");
+        probe("after-fault");
+    }
+
+    /// A secrets-mount slot S is read before the anchor G above it, as an unmemoised walk reads it, so a
+    /// fault on S fails closed. When G is reached S turns unreadable: a snapshot that had read S reuses it.
+    #[test]
+    fn snapshot_reads_a_mount_slot_before_the_anchor_above_it() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        let props = vec![
+            inh_def("value", vec![Subject::Public], vec![Subject::Public]),
+            inh_def("p", vec![Subject::Public], vec![Subject::Public]),
+        ];
+        exec.ctx.registry.insert("ws", "decl", verb_with("alice", props.clone()));
+        let dv = verb_with("alice", props);
+        let slot = "ws/w1/secrets/k";
+        let bound = "ws/w1/secrets/k/c";
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, slot, "alice", &[("p", "P")]);
+        seed(&exec, bound, "alice", &[("body", "x")]);
+        let park = fs.park_next_get_attrs("ws");
+        let got = std::thread::scope(|s| {
+            let h = s.spawn(|| super::try_load_object_snapshot(&exec.ctx, bound, bound, &dv, &alice()));
+            assert!(park.wait_reached(std::time::Duration::from_secs(20)), "the snapshot never read the anchor, so the cell proves nothing");
+            fs.fail_get_attrs(slot);
+            park.release();
+            h.join().expect("snapshot thread")
+        });
+        let d = got.expect("the slot was read before the anchor, so its later read is the snapshot's own memo");
+        assert_eq!(d.inherited.get("p").map(|v| v.0.as_str()), Some(slot), "control: p is inherited from the slot");
+    }
+
+    /// The inherited values a snapshot reports over a mixed ancestry: held at several depths, one holder
+    /// refused by its `$policy`, one member refused by the declaration's ACL.
+    #[test]
+    fn snapshot_reports_the_same_inherited_values_over_a_mixed_ancestry() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let own = || vec![Subject::Owner];
+        let props = vec![
+            inh_def("a", vec![Subject::Public], own()),
+            inh_def("b", vec![Subject::Public], own()),
+            inh_def("c", own(), own()),
+            inh_def("d", vec![Subject::Public], own()),
+            inh_def("e", vec![Subject::Public], own()),
+        ];
+        exec.ctx.registry.insert("m", "decl", verb_with("alice", props.clone()));
+        let dv = verb_with("alice", props);
+        let open = r#"{"read":["public"]}"#;
+        put_protected(&exec, "m", "alice", open, &[("a", "Am"), ("b", "Bm")]);
+        put_protected(&exec, "m/x", "alice", open, &[("c", "Cx")]);
+        put_protected(&exec, "m/x/y", "alice", r#"{"read":["owner"]}"#, &[("b", "By"), ("d", "Dy")]);
+        put_protected(&exec, "m/x/y/z", "bob", open, &[("body", "1")]);
+        let held = |who: &Principal| -> BTreeMap<String, (String, String)> {
+            super::load_object_snapshot(&exec.ctx, "m/x/y/z", "m/{id}", &dv, who)
+                .inherited
+                .into_iter()
+                .map(|(k, (holder, v))| (k, (holder, v.as_str().unwrap_or_default().to_string())))
+                .collect()
+        };
+        let pair = |h: &str, v: &str| (h.to_string(), v.to_string());
+        // bob: b skips the owner-only holder m/x/y for m; c is refused by the declaration's owner ACL at m/x;
+        // d sits on the owner-only holder with nothing farther; e is held nowhere.
+        assert_eq!(
+            held(&bob()),
+            BTreeMap::from([("a".to_string(), pair("m", "Am")), ("b".to_string(), pair("m", "Bm"))])
+        );
+        assert_eq!(
+            held(&alice()),
+            BTreeMap::from([
+                ("a".to_string(), pair("m", "Am")),
+                ("b".to_string(), pair("m/x/y", "By")),
+                ("c".to_string(), pair("m/x", "Cx")),
+                ("d".to_string(), pair("m/x/y", "Dy")),
+            ])
         );
     }
 
