@@ -180,11 +180,11 @@ class Caller:
         ...
 
     def actor(self, /) -> Optional[str]:
-        """The subject acting on behalf of the caller under delegation, or None."""
+        """`"delegated"` under delegation when the host does not disclose real identifiers, the acting subject on one that does, or None when no delegation applies."""
         ...
 
     def subject_kind(self, /) -> str:
-        """`"real"` or `"pairwise"`: the form of the subject, invoker and actor this verb reads."""
+        """`"real"` or `"pairwise"`: the form of the subject and invoker this verb reads."""
         ...
 
     def invoker(self, /) -> Optional[str]:

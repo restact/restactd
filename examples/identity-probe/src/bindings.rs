@@ -549,8 +549,9 @@ pub mod rest_act {
             /// delegation, whoever triggered it. None under the actor's own bearer
             /// elsewhere. Discloses the actor id only (a principal actor's subject, or
             /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
-            /// grant. Returned in the same form as `subject()`. Advertised as the
-            /// `identity-actor` feature.
+            /// grant. On a host that does not disclose real identifiers the value is the
+            /// string `delegated` and identifies no actor; on an `identity-real` host it
+            /// is the actor's identifier. Advertised as the `identity-actor` feature.
             pub fn actor() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]

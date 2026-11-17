@@ -209,9 +209,9 @@ interface RestactCaller {
   claim(name: string): string | undefined;
   /** The principal the whole call tree runs for. Undefined unless the verb was deployed with the invoker grant. */
   invoker(): string | undefined;
-  /** The id of the delegated actor, or undefined when no delegation applies. */
+  /** `"delegated"` when a delegation bounds the call and the host does not disclose real identifiers, the actor's id on one that does, or undefined when no delegation applies. */
   actor(): string | undefined;
-  /** Whether `subject()` and the invoker and actor ids are the caller's real ones or pairwise ones (one id per verb owner, shared by all of that owner's verbs). */
+  /** Whether `subject()` and the invoker id are the caller's real ones or pairwise ones (one id per verb owner, shared by all of that owner's verbs). */
   subjectKind(): "real" | "pairwise";
 }
 

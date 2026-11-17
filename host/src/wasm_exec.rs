@@ -137,7 +137,6 @@ wasmtime::component::bindgen!({
         // answering the real value (ADR-0173).
         "rest-act:plugin/identity.subject": trappable,
         "rest-act:plugin/identity.invoker": trappable,
-        "rest-act:plugin/identity.actor": trappable,
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
@@ -2438,8 +2437,8 @@ impl HostState {
     }
 }
 
-// identity.*: the ambient view of the runs-as principal. subject/invoker/actor are pairwise over the frame's
-// verb owner unless the host discloses, and claims are allow-listed (ADR-0173 D4, D5).
+// identity.*: the ambient view of the runs-as principal. subject/invoker are pairwise over the frame's
+// verb owner unless the host discloses, actor() reads `delegated`, and claims are allow-listed (ADR-0173 D4, D5).
 impl rest_act::plugin::identity::Host for HostState {
     fn subject(&mut self) -> wasmtime::Result<Option<String>> {
         self.visible_subject(&self.principal.subject)
@@ -2479,9 +2478,12 @@ impl rest_act::plugin::identity::Host for HostState {
     // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
     // refusal, and a forgotten flag would read `none`, the same answer as "not
     // delegated"). Reads this frame's record (`HostState.actor`, re-scoped per
-    // frame by `invoke_core`); never re-derives it.
-    fn actor(&mut self) -> wasmtime::Result<Option<String>> {
-        self.visible_subject(&self.actor)
+    // frame by `invoke_core`); never re-derives it. A host that does not disclose
+    // answers the fixed string `delegated`, never a pairwise form, so it needs no
+    // identity key and cannot trap for want of one (ADR-0173).
+    fn actor(&mut self) -> Option<String> {
+        let real = self.actor.as_ref()?;
+        Some(if self.ctx.identity.disclose_real { real.clone() } else { "delegated".to_string() })
     }
     fn subject_kind(&mut self) -> rest_act::plugin::identity::SubjectForm {
         use rest_act::plugin::identity::SubjectForm;
