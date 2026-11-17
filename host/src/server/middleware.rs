@@ -181,6 +181,7 @@ pub(crate) fn cors_layer(
     cors_origins: &origin_guard::CorsOrigins,
     jwt_secret: Option<Vec<u8>>,
     trusted_headers: auth::TrustedHeaders,
+    jwt_max_ttl: Option<u64>,
 ) -> Option<tower_http::cors::CorsLayer> {
     use axum::http::header::{
         AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION,
@@ -215,7 +216,7 @@ pub(crate) fn cors_layer(
         let trusted = trusted_headers.clone();
         AllowOrigin::predicate(move |origin_hdr, parts| {
             configured.iter().any(|o| o == origin_hdr)
-                || sub_tokens::null_origin_allowed(origin_hdr, parts, secret.as_deref(), &trusted)
+                || sub_tokens::null_origin_allowed(origin_hdr, parts, secret.as_deref(), &trusted, jwt_max_ttl)
         })
     };
 
@@ -280,19 +281,19 @@ mod cors_tests {
 
         // 1. Unset → no layer.
         val = None;
-        assert!(cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
+        assert!(cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).is_none(), "unset env var → CORS off");
 
         // 2. Empty → still no layer.
         val = Some("  ".to_string());
         assert!(
-            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).is_none(),
+            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
         val = Some("http://localhost:8090".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("set env var → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -332,7 +333,7 @@ mod cors_tests {
 
         // 4. `*` → wildcard allow-origin.
         val = Some("*".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted()).expect("`*` → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).expect("`*` → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -367,7 +368,7 @@ mod cors_tests {
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
         val = Some("http://localhost:8090".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), no_trusted(), None).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -552,7 +553,7 @@ mod cors_tests {
             subject_header: Some("x-forwarded-user".into()),
             ..Default::default()
         };
-        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
+        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted, None).expect("set env var → CORS on");
         let app2 = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer2);
@@ -606,6 +607,7 @@ mod cors_tests {
             &origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
             None,
             auth::TrustedHeaders::default(),
+            None,
         )
         .expect("CORS on");
         let app = axum::Router::new()

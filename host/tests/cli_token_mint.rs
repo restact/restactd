@@ -61,11 +61,6 @@ fn mint(args: &[&str]) -> Output {
     mint_env(args, Some(SECRET))
 }
 
-/// Mint under `RESTACT_JWT_MAX_TTL_SECS=cap`.
-fn mint_cap(args: &[&str], cap: &str) -> Output {
-    mint_env_cap(args, Some(SECRET), Some(cap))
-}
-
 /// A refused mint under `cap` (`None` = the default environment): exit 2, no token on stdout, the
 /// secret absent, and one stderr line, which is returned.
 fn refused_cap(args: &[&str], cap: Option<&str>, what: &str) -> String {

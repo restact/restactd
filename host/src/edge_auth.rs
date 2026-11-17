@@ -187,13 +187,13 @@ pub(crate) async fn authenticate_request_inner(
     // the ordinary path, which refuses the delegated audience `401`.
     if delegation_recognised() {
         if let (Some(tok), Some(secret)) = (token, state.jwt_secret.as_deref()) {
-            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix()) {
+            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix(), state.jwt_max_ttl) {
                 let (p, d) = delegated_principal(state, dc).await?;
                 return Ok((p, mechanism, Some(d)));
             }
         }
     }
-    match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
+    match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix(), state.jwt_max_ttl) {
         Ok(p) => reserve_subject(state, p, "hs256", D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
@@ -396,12 +396,12 @@ pub(crate) async fn budget_class(state: &AppState, headers: &HeaderMap) -> Optio
     let secret = state.jwt_secret.as_deref();
     if delegation_recognised() {
         if let (Some(tok), Some(secret)) = (token, secret) {
-            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix()) {
+            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix(), state.jwt_max_ttl) {
                 return budget_class_delegated(dc);
             }
         }
     }
-    let p = auth::authenticate(token, secret, store::now_unix()).ok()?;
+    let p = auth::authenticate(token, secret, store::now_unix(), state.jwt_max_ttl).ok()?;
     budget_class_subject(state, p, "hs256")
 }
 

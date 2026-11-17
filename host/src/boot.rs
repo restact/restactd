@@ -604,6 +604,13 @@ pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     Ok(secret.map(String::into_bytes))
 }
 
+/// `RESTACT_JWT_MAX_TTL_SECS`, parsed once at boot, with or without a secret so a typo refuses
+/// start before a secret is added. Not an authentication variable: it is absent from
+/// [`AUTH_ENV`], so setting it alone never satisfies the unauthenticated-bind check.
+pub(crate) fn check_jwt_max_ttl_env() -> Result<Option<u64>, String> {
+    auth::parse_max_ttl(env_set(auth::MAX_TTL_VAR)?.as_deref())
+}
+
 /// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
 /// only for explicit loopback (so the dev/test harness can serve JWKS locally
 /// without TLS). A remote plaintext URL is refused — the JWKS is the trust root.

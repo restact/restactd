@@ -222,7 +222,7 @@ fn is_delegated_without_grant_check(st: &AppState, h: &HeaderMap) -> bool {
     st.jwt_secret.is_some()
         && !trusted_wins
         && crate::edge_auth::bearer_token(h)
-            .and_then(|t| crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix()))
+            .and_then(|t| crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix(), None))
             .is_some_and(|c| c.sub.is_some_and(|s| s != "anonymous") && c.act_sub.is_some() && c.grant.is_some())
 }
 
@@ -265,7 +265,7 @@ async fn k10_the_classifier_never_outranks_the_chain() {
                     },
                     Err(_) if rec && is_delegated_without_grant_check(&st, &h) => {
                         let c = crate::edge_auth::bearer_token(&h)
-                            .and_then(|t| crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix()))
+                            .and_then(|t| crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix(), None))
                             .expect("a verified delegated token");
                         assert_eq!(who(&class), Some((c.sub.expect("sub"), c.act_sub)), "{what}: the documented divergence is the token's own subject and actor");
                         divergences += 1;
