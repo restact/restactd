@@ -22,6 +22,7 @@ Verb bindings: **entity** (`docs/{id}:wordCount` matches `docs/42:wordCount`),
 **collection** (`docs:bulkImport`), **unbound** (`/v1/:bulkImport`). Invocation
 resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 `docs`, then the root, and runs the first match — bound to the original target.
+`/v1/docs/:wordCount` is the same route as `/v1/docs:wordCount` (rewritten first, everywhere a route is named).
 
 ## Invocation plane
 

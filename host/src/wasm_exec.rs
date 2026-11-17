@@ -222,6 +222,8 @@ pub(crate) struct ExecCtx {
     compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
+    /// An isolation worker remembers refusals as files its siblings share (ADR-0164 D4).
+    lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
     /// Boot's compiles may use the child's compile threads; a request's never do.
@@ -589,8 +591,8 @@ impl ExecCtx {
         }
     }
 
-    /// The first-use compile in this process, under the cache lock. Isolation workers and executors built
-    /// without a compile child take it.
+    /// The first-use compile in this process, under the cache lock. Only executors built without a compile
+    /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
@@ -632,7 +634,10 @@ impl ExecCtx {
             engine: self.engine.clone(),
             cache: self.compile_cache.clone(),
             sched: self.compile_sched.clone()?,
-            negative: self.lazy_negative.clone(),
+            negative: match &self.lazy_markers {
+                Some(m) => crate::compile_cache::lazy::Negative::Files(m.clone()),
+                None => crate::compile_cache::lazy::Negative::Memory(self.lazy_negative.clone()),
+            },
             #[cfg(test)]
             seams: Some(self.seams.clone()),
         })
@@ -752,11 +757,21 @@ pub(crate) fn with_request_deadline<R>(deadline: Option<std::time::Instant>, f: 
     f()
 }
 
+/// When the request on this thread ends, if the timeout layer set one.
+pub(crate) fn request_deadline() -> Option<std::time::Instant> {
+    REQUEST_DEADLINE.with(std::cell::Cell::get)
+}
+
 /// The earlier of the request's deadline and the running tree's, if either is known. A composed call's
 /// compile ends at the root's; a hook or schedule firing has only its tree's.
 fn lazy_deadline() -> Option<std::time::Instant> {
     let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
     let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    // A worker's own deadline ends the compile too, so it is cut as a deadline and not killed with the worker.
+    let tree = match (tree, WORKER_DEADLINE.get().copied()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     match (request, tree) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -2517,6 +2532,7 @@ impl HostState {
                 format!("verb '{}' is not granted the compose capability", self.verb),
             ));
         }
+        let verb = crate::registry::join_verb_alias(&verb).into_owned();
         // Declared call graph (deny-by-default): an exact route, or a declared
         // `*:<verbName>` pattern admitting any object path (ADR-0043).
         if !call_allowed(&self.allowed_calls, &verb) {
@@ -5714,10 +5730,24 @@ impl WasmtimeExecutor {
         self.ctx.compile_mode = mode;
     }
 
+    /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
+    pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
+        self.ctx.lazy_markers = Some(markers);
+    }
+
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
+    /// The limits, pool and compile-child binary an isolation parent hands its workers: memory MiB, CPU seconds,
+    /// artifact cap, slots and executable.
+    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize, std::path::PathBuf)> {
+        let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
+        let slots = self.ctx.compile_sched.as_ref()?.slots();
+        let (mem, cpu, cap) = cfg.limits();
+        Some((mem, cpu, cap, slots, cfg.exe().to_path_buf()))
+    }
+
     /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
     pub(crate) fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };

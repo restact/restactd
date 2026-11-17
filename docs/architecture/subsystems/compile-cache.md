@@ -8,6 +8,11 @@ sources:
   - path: host/src/compile_cache/lazy.rs
   - path: host/src/compile_cache/charge.rs
   - path: host/src/compile_cache/bound.rs
+  - path: host/src/compile_cache/slots.rs
+  - path: host/src/compile_cache/markers.rs
+  - path: host/src/compile_cache/instance.rs
+  - path: host/src/worker.rs
+  - path: host/src/process_exec.rs
   - path: host/cwasm/src/lib.rs
   - path: host/src/wasm_exec/lifecycle.rs
   - path: host/src/wasm_exec/component_count.rs
@@ -40,7 +45,9 @@ An executor built directly compiles in-process; `CompileMode::Child` is the seam
 parent runs the child twice in probe mode (`boot::decide_compile_probe`): a loose probe must commit memory, a
 tight one must be refused it, and the fingerprints must match.
 
-**A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha and the others wait for it up to their own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. A refusal is remembered in a lazy negative cache apart from the deploy one: refused and memory for ten minutes, cpu for a minute after two in a row. The entry is written after the executor's cache is updated and the followers are released.
+**A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha and the others wait for it up to their own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. A refusal is remembered in a lazy negative cache apart from the deploy one (`lazy::Negative`: `Memory` in an executor of its own, `Files` for an isolation worker): refused and memory for ten minutes, cpu for a minute after two in a row, and a cpu refusal never replaces a live refused or memory one. The entry is written after the executor's cache is updated and the followers are released.
+
+**Isolation workers.** Under `RESTACT_ISOLATION=process` the parent makes an instance (`compile_cache/instance.rs`): `slots/<id>/` and `refused/<id>/` under the cache root, kept alive by an exclusive `flock` on `slots/<id>/alive` and swept at the next boot once the owner has exited (an `alive` file that cannot be opened is skipped, never swept). An unusable root refuses boot (ADR-0164 amendment). The parent's `Scheduler::with_slot_files` gives each `Lease` a lock on one of `slots/<id>/compile-<i>.lock` (`compile_cache/slots.rs`), so a worker's compile and the parent's draw from one pool. Each request hands the worker a `WireCompile` (limits, pool size, instance id, the compile-child binary the parent resolved, the request deadline); `worker.rs` installs the child mode, a `SlotFiles` pool and `markers::Markers` over `refused/<id>/`, and refuses a hand-over it cannot install rather than compiling in its own process. A worker's first-use compile stops at the earlier of the request's and its own deadline.
 
 **Admission and charge.** A component upload resolves in `DeployCompiler::resolve` before it takes a wasm permit:
 free refusals first, then the cache hit, the negative cache and a slot from the scheduler. A slot is a lease

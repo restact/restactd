@@ -241,6 +241,7 @@ impl WasmtimeExecutor {
             compile_sched: None,
             compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
             lazy_negative: Arc::new(Mutex::new(crate::compile_cache::sched::LazyNegativeCache::new())),
+            lazy_markers: None,
             lazy_flights: Arc::new(crate::compile_cache::lazy::Flights::default()),
             compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -857,6 +858,11 @@ impl WasmtimeExecutor {
     /// The cache root and key to hand a process-isolation worker over its stdin (ADR-0119 D3).
     pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, zeroize::Zeroizing<String>)> {
         self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
+    }
+
+    /// The compile-cache root, when the disk cache is on.
+    pub(crate) fn compile_cache_root(&self) -> Option<std::path::PathBuf> {
+        self.ctx.compile_cache.as_ref().map(|c| c.config().root().to_path_buf())
     }
 
     /// What a worker enforces with the parent: the cap, the pinned runners and whether the parent's

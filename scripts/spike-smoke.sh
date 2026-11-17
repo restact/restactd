@@ -430,6 +430,16 @@ check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/
 # Unbound verb at the service root (/:verb).
 check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing&$WALL"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
+# `/a/:x` is the route `/a:x` (restactd#1482): the same verb, bound or {id}-bound, and a second `:verb` is 501.
+check_body "alias /a/:x invokes a:x"          "ok"        -X GET  --data-binary 'echo ok' "$B/v1/docs/:ping"
+check_body "alias on an {id}-bound route"     "bound-ok"  -X GET  --data-binary 'echo bound-ok' "$B/v1/docs/42/:wc"
+check_code "alias /a/:x/meta = a:x/meta"      200         -X GET  "$B/v1/docs/:ping/meta"
+check_code "second :verb after a verb -> 501"       501 -X GET  "$B/v1/docs:ping/:y"
+check_code "second :verb via the alias -> 501"      501 -X GET  "$B/v1/docs/:ping/:y"
+check_code "second :verb after a property -> 501"   501 -X GET  "$B/v1/docs:ping/meta/:y"
+check_code "two verbs in one segment -> 501"        501 -X POST "$B/v1/docs:ping:y"
+check_code "second :verb on PUT -> 501"             501 -X PUT  -H "$JA" --data-binary '{}' "$B/v1/docs:ping/:y"
+check_body "second :verb names unsupported-feature" "unsupported-feature" -X GET "$B/v1/docs/:ping/:y"
 
 say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
 # This host is anonymous-open, so the principal is anonymous: a reader is admitted

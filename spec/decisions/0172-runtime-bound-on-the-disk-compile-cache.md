@@ -310,6 +310,7 @@ Amended 2026-11-13 (restactd#1386): with a compile child installed, a lazy miss 
   load from disk. Under isolation that is its next request.
 - On a filesystem without working `flock` the cache is read-only: nothing new is cached, and under isolation every new sha
   compiles on each request, as with the cache off. The operator moves `RESTACT_COMPILE_CACHE_DIR` to a local filesystem.
+  (Under isolation an unusable root now refuses boot instead; see ADR-0164's 2026-11-15 amendment.)
 - Each fingerprint directory gains one file and one subdirectory, a worker's stdin request gains three internal fields,
   and the boot order changes: the pass runs after the bootstrap, and sticky pins keep a replaced runner's old entry until
   restart.
