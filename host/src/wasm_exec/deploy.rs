@@ -667,6 +667,7 @@ impl WasmtimeExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // the persisted-code inputs and the edge mode are one commit
     fn commit_wasm(
         &self,
         route: &str,
