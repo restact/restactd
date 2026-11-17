@@ -451,6 +451,8 @@ fn a_worker_compiles_under_the_limits_and_pool_it_was_handed_not_its_own_environ
     h.child_spawned(1, "the first worker's compile");
     let req = h.request(1);
     assert_eq!(&req[..6], b"RACC2\n", "the stub got a compile request");
+    // The harness's workers are told to skip confinement, so their child must carry Off, not the in-process default.
+    assert_eq!(req[72], crate::compile_child::ChildDomain::Off.byte(), "the worker's child takes the worker's confinement");
     let mem = u64::from_le_bytes(req[7..15].try_into().unwrap());
     let cpu = u32::from_le_bytes(req[15..19].try_into().unwrap());
     assert_eq!(mem, PARENT_MEMORY_MB << 20, "the child's memory ceiling is the parent's 512 MiB, not the worker's environment's 256");

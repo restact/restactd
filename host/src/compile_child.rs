@@ -683,7 +683,7 @@ impl ChildConfig {
     }
 }
 
-/// The compile child's own Landlock domain (ADR-0177): read on its own `/proc/<pid>` and nothing else, so even
+/// The compile child's own Landlock domain (ADR-0177): no path at all, only the descriptors it already holds, so even
 /// in-process, where no worker domain exists, an escaped compile cannot read the server's `/proc/<ppid>/environ`.
 /// Carried in the request header, never the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1175,8 +1175,9 @@ fn run_child() -> Result<(), i32> {
     let mut stdin = std::io::stdin().lock();
     let h = read_header(&mut stdin).ok_or(EXIT_BAD_REQUEST)?;
     let (baseline, oom) = set_limits(&h)?;
-    // Still single-threaded: a domain covers only the calling thread and the threads it creates afterwards.
+    // The map is opened first: once the domain is on, no path opens, and the maps check re-reads this descriptor.
     let maps = open_maps();
+    // Still single-threaded: a domain covers only the calling thread and the threads it creates afterwards.
     apply_domain(&h)?;
     let wall = u64::from(h.wall_ms);
     std::thread::Builder::new()

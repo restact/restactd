@@ -57,22 +57,22 @@ fn instant_of_unix_ms(ms: u64) -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_millis(ms.saturating_sub(now_ms))
 }
 
-/// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
-/// handed over and never the worker's own environment, inside the parent instance's slot files, spawning the
-/// binary the parent resolved. A hand-over the worker cannot install is refused: compiling in this process
-/// would skip the memory cap.
 /// The compile child's domain follows the worker's own decision (ADR-0177): a confined worker's child must confine
 /// too, and a worker the parent told to skip spawns a child that skips. `Undecided` never reaches here (the worker
-/// refused it), so it keeps the child's in-process default.
+/// refused it); were it to, the child confines rather than run open.
 pub(crate) fn worker_child_domain(c: &crate::confine::WireConfinement) -> compile_child::ChildDomain {
     use crate::confine::WireConfinement;
     match c {
         WireConfinement::Apply(_) => compile_child::ChildDomain::Required,
         WireConfinement::Skip => compile_child::ChildDomain::Off,
-        WireConfinement::Undecided => compile_child::ChildDomain::BestEffort,
+        WireConfinement::Undecided => compile_child::ChildDomain::Required,
     }
 }
 
+/// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
+/// handed over and never the worker's own environment, inside the parent instance's slot files, spawning the
+/// binary the parent resolved. A hand-over the worker cannot install is refused: compiling in this process
+/// would skip the memory cap.
 fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile, domain: compile_child::ChildDomain) -> Result<(), String> {
     let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else {
         return Err("compile hand-over names no valid instance".into());

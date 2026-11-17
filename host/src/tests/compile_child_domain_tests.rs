@@ -169,7 +169,7 @@ fn a_best_effort_domain_that_cannot_apply_compiles_normally() {
 /// (the maps check re-reads that descriptor; `VmData` is read before the domain).
 #[cfg(debug_assertions)]
 #[test]
-fn the_in_process_child_cannot_read_the_parents_environ_but_reads_its_own_proc() {
+fn the_in_process_child_reaches_only_the_map_it_already_holds() {
     if !landlock() {
         return;
     }
@@ -182,7 +182,7 @@ fn the_in_process_child_cannot_read_the_parents_environ_but_reads_its_own_proc()
 /// Under isolation: a `ChildConfig` built the way `install_worker_compile` builds it, with `required`.
 #[cfg(debug_assertions)]
 #[test]
-fn the_isolation_child_cannot_read_the_parents_environ_but_reads_its_own_proc() {
+fn the_isolation_child_reaches_only_the_map_it_already_holds() {
     if !landlock() {
         return;
     }
@@ -197,6 +197,7 @@ fn the_isolation_child_cannot_read_the_parents_environ_but_reads_its_own_proc() 
 fn with_the_domain_off_the_parents_environ_is_readable() {
     let r = report(cfg().domain(ChildDomain::Off));
     assert!(r.contains("environ=allowed"), "the probe's read must be open before any domain: {r}");
+    assert!(r.contains("status=allowed"), "the probe's path read under /proc must be open before any domain: {r}");
 }
 
 /// Already true today; it guards the implementation against confining the child out of its own compile.
@@ -312,5 +313,5 @@ fn a_workers_compile_child_follows_the_workers_confinement() {
     .unwrap();
     assert_eq!(worker_child_domain(&WireConfinement::Apply(plan)), ChildDomain::Required);
     assert_eq!(worker_child_domain(&WireConfinement::Skip), ChildDomain::Off);
-    assert_eq!(worker_child_domain(&WireConfinement::Undecided), ChildDomain::BestEffort);
+    assert_eq!(worker_child_domain(&WireConfinement::Undecided), ChildDomain::Required);
 }
