@@ -91,7 +91,7 @@ workerd's, can stop a runaway instance.
 
 - The order is: the size cap (10 MiB); the compiled-unit count and instance cap; a top-level parse; restactd's import allowlist
   (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`), applied before any compile; a compile; a typed world
-  check against the superset world; serialize; hash.
+  check against the superset world; the imported-function list read from Wasmtime's type; serialize; hash.
 - The refusals are restactd's: `invalid-component` and `disallowed-import`.
 - VALIDATE refuses restactd's compiled-unit count at its default (50,000) and the 2048 flattened-instance cap,
   after the size cap and before compiling, from the same source file as restactd, by the maintainers' ruling

@@ -1,5 +1,5 @@
 //! `FRAME_VALIDATE`, in order: size, restactd's compiled-unit count and instance cap, section walk, import
-//! allowlist (before any compile), compile, restactd's pool limits (`pool_parity.rs`), world check, then serialize and hash.
+//! allowlist (before any compile), compile, restactd's pool limits (`pool_parity.rs`), world check, the imported-function list, then serialize and hash.
 use sha2::{Digest, Sha256};
 use wasmtime::component::{Component, types::ComponentItem};
 
