@@ -1328,6 +1328,31 @@ impl ExecCtx {
         principal: &Principal,
         max_scan: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.query_objects_bounded(
+            plane, prefix, order_by, descending, predicate, limit, token, principal, max_scan, MAX_QUERY_ANCESTOR_READS,
+        )
+    }
+
+    /// [`query_objects_capped`](Self::query_objects_capped) with an explicit bound on the ancestor store
+    /// reads one call may spend (a parameter so a test needs no 20k reads). Past it the page ends like the
+    /// scan cap does: short, with a cursor at the last examined row.
+    #[allow(clippy::too_many_arguments)]
+    fn query_objects_bounded(
+        &self,
+        plane: TokenPlane,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        max_scan: usize,
+        max_ancestor_reads: usize,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        // One memo for the whole scan: rows under a shared prefix read each shared ancestor once.
+        let _memo = AncestorMemoScope::open();
+        let reads_at_start = ancestor_memo_misses();
         // The log lines name the plane, never the (caller- or guest-chosen) prefix.
         let plane_label = match plane {
             TokenPlane::Listing => "listing",
@@ -1428,7 +1453,9 @@ impl ExecCtx {
                 // restact#458: every row the store hands back spends the scan cap and
                 // advances the resume point, addressable or not (a prefix scan over
                 // host-reserved rows must not walk them for free).
-                if scanned >= max_scan {
+                if scanned >= max_scan
+                    || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
+                {
                     capped = true;
                     break 'fetch;
                 }
@@ -1592,6 +1619,22 @@ impl ExecCtx {
     /// `Err` is a store fault on any ancestor record or on its governing policy
     /// (`Unavailable`): the walk never continues past it to a farther holder, whose
     /// value would be the wrong answer rather than a fallback.
+    /// A strict ancestor's raw attrs, read once per open [`AncestorMemoScope`] (a plain store read when
+    /// none is open). Faults are never memoised, so they fail closed on every call as before.
+    fn ancestor_attrs(&self, path: &str) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
+        if let Some(hit) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned())) {
+            return Ok(hit);
+        }
+        let fresh = std::rc::Rc::new(self.store.get_attrs(path)?);
+        ANCESTOR_MEMO.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.misses += 1;
+                m.attrs.insert(path.to_string(), fresh.clone());
+            }
+        });
+        Ok(fresh)
+    }
+
     pub(crate) fn inherited_holder_value(
         &self,
         object_path: &str,
@@ -1603,13 +1646,14 @@ impl ExecCtx {
             if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
                 continue;
             }
-            match self.store.get_attrs(&ancestor) {
+            match self.ancestor_attrs(&ancestor) {
                 Ok(attrs) => {
+                    let attrs = &*attrs;
                     let Some(v) = attrs.get(&decl.name) else { continue };
-                    if !self.object_read_allowed_checked(&ancestor, &attrs, principal)? {
+                    if !self.object_read_allowed_checked(&ancestor, attrs, principal)? {
                         continue;
                     }
-                    let h_owner = acl_owner_of(&attrs, None);
+                    let h_owner = acl_owner_of(attrs, None);
                     // Condition 2: `prop:x` in the child's declaration resolves only
                     // against members of `H` that `principal` can read on `H`, so a
                     // declaration chosen at the child is no oracle on hidden members.
@@ -1617,7 +1661,7 @@ impl ExecCtx {
                     for s in &decl.acl.read {
                         if let Subject::Prop(x) = s {
                             if let Some(xv) = attrs.get(x) {
-                                if self.member_read_permitted(&ancestor, &attrs, &h_owner, x, principal) {
+                                if self.member_read_permitted(&ancestor, attrs, &h_owner, x, principal) {
                                     ctx.insert(x.clone(), xv.clone());
                                 }
                             }
@@ -1627,7 +1671,7 @@ impl ExecCtx {
                         continue;
                     }
                     // Condition 3: a normal direct read of `H`.
-                    if !self.member_read_permitted(&ancestor, &attrs, &h_owner, &decl.name, principal) {
+                    if !self.member_read_permitted(&ancestor, attrs, &h_owner, &decl.name, principal) {
                         continue;
                     }
                     return Ok(Some((ancestor, v.clone())));
@@ -1676,6 +1720,8 @@ impl ExecCtx {
         if attrs.is_empty() {
             return Ok(None);
         }
+        // Ancestor records are shared by the policy and value-inheritance walks below.
+        let _memo = AncestorMemoScope::open();
         // Object-level read gate (ADR-0031 baseline, ADR-0062 resolution): the
         // effective `$policy.read` — the object's own, else the nearest marked
         // ancestor anchor's, else the global default — gates the WHOLE object,
@@ -3713,8 +3759,9 @@ impl ExecCtx {
             return Ok(None);
         }
         for anc in ancestor_paths(object_path) {
-            let a_attrs = self.store.get_attrs(&anc).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
-            visit(&anc, &a_attrs);
+            let a_attrs = self.ancestor_attrs(&anc).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
+            let a_attrs = &*a_attrs;
+            visit(&anc, a_attrs);
             if let Some(raw) = a_attrs.get("$policy") {
                 // A present but malformed `$policy` is "cannot complete the
                 // evaluation", never "not an anchor". Fixed text: no record content.
@@ -3731,7 +3778,7 @@ impl ExecCtx {
                     if a_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
                         return Err(AnchorWalkError::Malformed("an ancestor's stored $owner is malformed"));
                     }
-                    return Ok(Some((anc, a_attrs)));
+                    return Ok(Some((anc, a_attrs.clone())));
                 }
                 // Unmarked ancestor policy → governs only itself; keep walking.
             }
@@ -4539,6 +4586,50 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
         Some(_) => crate::store::UNMATCHABLE_OWNER.to_string(),
         None => creator.unwrap_or("anonymous").to_string(),
     }
+}
+
+/// Most ancestor store reads one listing page may spend before it ends short with a cursor, like the
+/// scan cap. The memo shares reads between rows with common ancestors; this bounds rows that share none.
+const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
+
+#[derive(Default)]
+struct AncestorMemo {
+    attrs: std::collections::HashMap<String, std::rc::Rc<crate::store::Attrs>>,
+    misses: usize,
+}
+
+thread_local! {
+    /// Raw ancestor records of the one read-only operation running on this thread; `None` outside one.
+    static ANCESTOR_MEMO: std::cell::RefCell<Option<AncestorMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the ancestor memo for a read-only operation unless an outer one is open, and drops it on exit.
+/// Never held across a write, a thread or a request: the guard lives inside one synchronous read call.
+struct AncestorMemoScope(bool);
+
+impl AncestorMemoScope {
+    fn open() -> Self {
+        AncestorMemoScope(ANCESTOR_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.is_some() {
+                return false;
+            }
+            *m = Some(AncestorMemo::default());
+            true
+        }))
+    }
+}
+
+impl Drop for AncestorMemoScope {
+    fn drop(&mut self) {
+        if self.0 {
+            ANCESTOR_MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
+}
+
+fn ancestor_memo_misses() -> usize {
+    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.misses))
 }
 
 /// One captured `store_fault`: the fully rendered (escaped) stderr record, the bare io cause, and
