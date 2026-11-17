@@ -839,8 +839,11 @@ fn a_non_empty_filename_star_wins_over_an_empty_filename() {
 #[test]
 fn a_name_the_server_does_not_send_is_still_checked() {
     for bad in [
+        // A bad name beside an empty one.
         "attachment; filename*=UTF-8''; filename=\"a/b\"",
+        // A bad name beside an empty one.
         "attachment; filename=\"\"; filename*=UTF-8''a%2Fb",
+        // The only unsent name: filename* wins, so the bad filename is never sent.
         "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt",
     ] {
         refused(rebuild_content_disposition(bad));

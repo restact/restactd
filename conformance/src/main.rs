@@ -4680,10 +4680,16 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             httpv_refused(&r, what)?;
         }
         // An empty file name is no name: it is dropped, never refused, and a non-empty `filename*` still wins.
-        for v in ["attachment; filename=\"\"", "attachment; filename*=UTF-8''", "attachment; filename*=UTF-8'en'", "inline; filename=\"\""] {
+        for v in [
+            "attachment; filename=\"\"",
+            "attachment; filename*=UTF-8''",
+            "attachment; filename*=UTF-8'en'",
+            "attachment; filename=\"\"; filename*=UTF-8''",
+            "inline; filename=\"\"",
+        ] {
             let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
             httpv_status(&r, 200, &format!("an empty file name {v:?}"))?;
-            let cd = r.header_values("content-disposition").join(", ");
+            let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
             if !cd.starts_with(v.split(';').next().unwrap_or("")) || cd.contains("filename") {
                 return Err(format!("an empty file name {v:?} was not dropped: {cd:?}"));
             }
@@ -4691,13 +4697,18 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let v = "attachment; filename=\"\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf";
         let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
         httpv_status(&r, 200, "an empty filename beside a filename*")?;
-        let cd = r.header_values("content-disposition").join(", ");
-        if !cd.contains("r%C3%A9sum%C3%A9.pdf") {
+        let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
+        if !cd.contains("r%c3%a9sum%c3%a9.pdf") {
             return Err(format!("the non-empty filename* did not win over an empty filename: {cd:?}"));
         }
-        // A name the server would not send is still checked.
-        let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", "attachment; filename*=UTF-8''; filename=\"a/b\""), body]), &[])?;
-        httpv_refused(&r, "a bad name beside an empty filename*")?;
+        // A bad name is refused even when it is not the one sent.
+        for (what, v) in [
+            ("a bad filename beside an empty filename*", "attachment; filename*=UTF-8''; filename=\"a/b\""),
+            ("a bad name the server does not send is still checked", "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt"),
+        ] {
+            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            httpv_refused(&r, what)?;
+        }
         // Cache-Control: a function's, and only no-store and must-revalidate.
         let ops = serde_json::json!([httpv_set_header("Cache-Control", "no-store, must-revalidate"), body]);
         let r = httpv_fn(c, "httpv-hd:fn", &ops, &[])?;
