@@ -7448,8 +7448,7 @@ mod tests {
         seed(exec, leaf, "alice", &[("body", "x")]);
     }
 
-    /// One snapshot reads each ancestor once however many declared `inherit` properties are unset,
-    /// and the stripe locks are held for that whole walk.
+    /// One snapshot reads each ancestor once however many declared `inherit` properties are unset.
     #[test]
     fn snapshot_reads_each_ancestor_once_however_many_inherit_properties_are_unset() {
         const D: usize = 64;
