@@ -370,10 +370,7 @@ pub(crate) async fn mint_sub_token(
         return problem(
             StatusCode::FORBIDDEN,
             "forbidden",
-            format!(
-                "'{}' may not read '{prefix}'; a sub-token cannot be minted for it",
-                principal.label()
-            ),
+            format!("may not read '{prefix}'; a sub-token cannot be minted for it"),
             ROUTE,
         );
     }

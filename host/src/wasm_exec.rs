@@ -4828,7 +4828,7 @@ fn invoke_core_resolved(
         return Err(if principal.is_anonymous() {
             InvokeError::Unauthorized
         } else {
-            InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
+            InvokeError::Forbidden(format!("may not execute '{route}'"))
         });
     }
 

@@ -2601,7 +2601,7 @@ async fn policy_span_records_deny_reason_policy_for_an_auto_create_deploy_onto_a
 }
 
 /// The object-level WRITE gate (`data.rs:1241`,
-/// "'{caller}' may not write '{path}'") mints a restact.policy span too —
+/// "may not write '{path}'") mints a restact.policy span too —
 /// every deny-reason pin above only ever drove a READ gate (or the
 /// object-binding deploy gate).
 #[tokio::test]

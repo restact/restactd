@@ -259,6 +259,7 @@ matrix() {
   hit "PUT fw/1"                 403 "${M[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/v1/fw/1"
   hit "PUT blob fw/1"            403 "${M[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'x' "$B/v1/fw/1"
   hit "DELETE fw/1"              403 "${M[@]}" -X DELETE "$B/v1/fw/1"
+  hit "PUT fw/1 with \$owner"     403 "${M[@]}" -X PUT "${J[@]}" --data '{"$owner":"x"}' "$B/v1/fw/1"
   hit "PUT gv/new (governed)"    403 "${M[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/v1/gv/new"
   hit "PUT dd/1 doc (prop ACL)" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"doc":"x"}' "$B/v1/dd/1"
 

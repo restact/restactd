@@ -622,7 +622,7 @@ async fn create_registration(
         let mut resp = problem(
             StatusCode::TOO_MANY_REQUESTS,
             "quota",
-            format!("'{owner}' already holds {cap} {noun}; delete one first"),
+            format!("the per-owner cap of {cap} {noun} is reached; delete one first"),
             noun,
         );
         resp.headers_mut().remove(axum::http::header::RETRY_AFTER);
