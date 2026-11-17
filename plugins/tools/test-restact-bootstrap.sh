@@ -325,8 +325,8 @@ for loss in deleted emptied; do
     CARGO_LOG="$CARGO_LOG2B" FAKE_HEAD_SHA="$HEADSHA" FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
     "$S2B" mcp 2>"$TMP/s2b-$loss.err")"
   warn="$(grep -iE '^restact-bootstrap:.*unpinned' "$TMP/s2b-$loss.err" || true)"
-  if [ "$out2b" = "cargo-fallback-restact-ran mcp" ] && [ -n "$warn" ] && grep -qF "$HEADSHA" <<<"$warn" && ! grep -qiE 'commit unknown' <<<"$warn"; then
-    pass "unpinned HEAD with the stamp $loss: the warning still names the commit, read from cargo's install metadata"
+  if [ "$out2b" = "cargo-fallback-restact-ran mcp" ] && [ -n "$warn" ] && grep -qF "$HEADSHA" <<<"$warn" && ! grep -qiE 'commit unknown' <<<"$warn" && grep -qE '[0-9]{4}-[0-9]{2}-[0-9]{2}' <<<"$warn"; then
+    pass "unpinned HEAD with the stamp $loss: the warning still names the commit (from cargo's install metadata) and a build date"
   else
     fail "unpinned HEAD with the stamp $loss: expected the commit $HEADSHA in the warning, not 'unknown', got: $(cat "$TMP/s2b-$loss.err")"
   fi
@@ -937,54 +937,120 @@ done
 # pinned, and no --tag/--rev before (there is no tag to name yet).
 # ============================================================================
 CONS="$TMP/consistency"
+UPDATER="$REPO_ROOT/plugins/tools/update-restact-pins.sh"
+# shellcheck source=lib-install-lines.sh
+# shellcheck source-path=SCRIPTDIR
+. "$REPO_ROOT/plugins/tools/lib-install-lines.sh"   # the production reader, run on every case below
 RA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 RB="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+U="https://github.com/stackumi/restactd"
+mkdir -p "$CONS"
+# The pins file the updater itself renders for rev RA, so --check judges only the docs.
+PINS_RA="$CONS/pins-RA.env"
+"$UPDATER" v9.9.9-fixture --rev "$RA" --checksums-file "$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt" --pins-file "$PINS_RA" >/dev/null
+
+# verdict <name> <pins-rev> — runs the oracle, the production reader and (pinned) the
+# production --check on $CONS/<name>/plugins; prints "pass" or "fail" for each, space separated.
+verdicts() {
+  local d="$CONS/$1/plugins" pins o pr cl="-"
+  if [ -n "$2" ]; then pins="$PINS_RA"; else pins="$CONS/$1/restact-pins.env"; write_pins "$CONS/$1" ""; fi
+  [ -z "$(ti_problems "$d" "$pins")" ] && o=pass || o=fail
+  [ -z "$(install_line_problems "$d" "$pins")" ] && pr=pass || pr=fail
+  if [ -n "$2" ]; then
+    if "$UPDATER" v9.9.9-fixture --check --rev "$2" --checksums-file "$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt" \
+      --pins-file "$pins" --docs-dir "$d" >/dev/null 2>&1; then cl=pass; else cl=fail; fi
+  fi
+  echo "$o $pr $cl"
+}
+check_case() { # <name> <pins-rev> <expect: pass|fail> <label>
+  local v o pr cl; v="$(verdicts "$1" "$2")"; read -r o pr cl <<<"$v"
+  if [ "$o" = "$3" ] && [ "$pr" = "$3" ] && { [ "$cl" = - ] || [ "$cl" = "$3" ]; }; then
+    pass "install-line consistency ($4): $3 by the oracle, the production reader and --check"
+  else
+    fail "install-line consistency ($4): expected $3; oracle=$o production-reader=$pr production-check=$cl"
+  fi
+}
 mk_docs() { # <name> <rev-in-docs or ""> [root-key] -> a doc tree under $CONS/<name>/plugins
   local d="$CONS/$1/plugins" r="" key="${3:-${2:-head}}"
   [ -z "$2" ] || r=" --rev $2"
   mkdir -p "$d/a/skills/x"
   {
-    echo "Install it with \`cargo install --locked$r --git https://github.com/stackumi/restactd restact\`; done."
+    echo "Install it with \`cargo install --locked$r --git $U restact\`; done."
     echo '> If missing, install it with `cargo install --locked'"$r"' --git'
-    echo '> https://github.com/stackumi/restactd restactd`; the bootstrap reuses it.'
+    echo "> $U restactd\`; the bootstrap reuses it."
     # shellcheck disable=SC2016 # literal backticks in the fixture
     echo 'Prose that names `cargo install --locked --git` with no repository is not a command.'
-    # shellcheck disable=SC2016
-    echo 'Another project: `cargo install --git https://github.com/other/x` (ours is at https://github.com/stackumi/restactd).'
+    echo "Another project: \`cargo install --git https://github.com/other/x\` (ours is at $U)."
   } >"$d/a/skills/x/SKILL.md"
-  printf '%s\n' '```sh' "cargo install --locked$r --git https://github.com/stackumi/restactd --root /c/cargo-install/$key restact" '```' >"$d/README.md"
+  printf '%s\n' '```sh' "cargo install --locked$r --git $U --root /c/cargo-install/$key restact" '```' >"$d/README.md"
 }
-consistency_case() { # <name> <pins-rev> <docs-rev> <expect: pass|fail> [root-key]
+doc_case() { # <name> <pins-rev> <docs-rev> <expect> [root-key]
   mk_docs "$1" "$3" "${5:-}"
-  write_pins "$CONS/$1" "${2:+v1.2.3}" "" "$2"
-  local out got; out="$(ti_problems "$CONS/$1/plugins" "$CONS/$1/restact-pins.env")"
-  if [ -z "$out" ]; then got=pass; else got=fail; fi
-  if [ "$got" = "$4" ]; then
-    pass "install-line consistency: pins rev '${2:-<empty>}' with docs '${3:-<unpinned>}' ${5:+(root $5) }-> $4"
-  else
-    fail "install-line consistency: pins rev '${2:-<empty>}' with docs '${3:-<unpinned>}' ${5:+(root $5) }expected $4, got $got: $out"
-  fi
+  check_case "$1" "$2" "$4" "pins rev '${2:-<empty>}', docs '${3:-<unpinned>}'${5:+, root $5}"
 }
-consistency_case c-match "$RA" "$RA" pass
-consistency_case c-empty-both "" "" pass
-consistency_case c-pinned-unpinned-lines "$RA" "" fail
-consistency_case c-wrong-rev "$RA" "$RB" fail
-consistency_case c-empty-pins-pinned-line "" "$RA" fail
-consistency_case c-pinned-root-head "$RA" "$RA" fail head
-consistency_case c-empty-root-rev "" "" fail "$RA"
-# A tag is a mutable ref: a --tag never satisfies the rule, whatever the pins say.
-mk_docs c-tag "$RA"
-sed -i "s/--rev $RA/--tag v1.2.3/" "$CONS/c-tag/plugins/README.md"
-write_pins "$CONS/c-tag" v1.2.3 "" "$RA"
-if [ -n "$(ti_problems "$CONS/c-tag/plugins" "$CONS/c-tag/restact-pins.env")" ]; then
-  pass "install-line consistency: a --tag in place of the pinned --rev fails"
+doc_case c-match "$RA" "$RA" pass
+doc_case c-empty-both "" "" pass
+doc_case c-pinned-unpinned-lines "$RA" "" fail
+doc_case c-wrong-rev "$RA" "$RB" fail
+doc_case c-empty-pins-pinned-line "" "$RA" fail
+doc_case c-pinned-root-head "$RA" "$RA" fail head
+doc_case c-empty-root-rev "" "" fail "$RA"
+
+# line_case <name> <pins-rev> <expect> <command text>: one good command (matching the pins) beside the one under test.
+line_case() {
+  local d="$CONS/$1/plugins" good="cargo install --locked --git $U restact"
+  [ -z "$2" ] || good="cargo install --locked --rev $2 --git $U restact"
+  mkdir -p "$d"
+  printf 'Good: `%s`.\n\nUnder test: `%s`.\n' "$good" "$4" >"$d/README.md"
+  check_case "$1" "$2" "$3" "$4"
+}
+# Each rule of the checker has a case that only it can fail.
+line_case r-base "$RA" pass "cargo install --locked --rev $RA --git $U restact"
+line_case r-no-locked "$RA" fail "cargo install --rev $RA --git $U restact"
+line_case r-no-locked-unpinned "" fail "cargo install --git $U restact"
+line_case r-tag-beside-rev "$RA" fail "cargo install --locked --rev $RA --tag v1.2.3 --git $U restact"
+line_case r-tag-unpinned "" fail "cargo install --locked --tag v1.2.3 --git $U restact"
+line_case r-tag-only "$RA" fail "cargo install --locked --tag v1.2.3 --git $U restact"
+line_case r-two-revs "$RA" fail "cargo install --locked --rev $RA --rev $RA --git $U restact"
+line_case r-rev-after-git "$RA" fail "cargo install --locked --git $U --rev $RA restact"
+line_case r-rev-empty-pins "" fail "cargo install --locked --rev $RA --git $U restact"
+line_case r-root-other "$RA" fail "cargo install --locked --rev $RA --git $U --root /c/cargo-install/zzz restact"
+line_case r-root-head-pinned "$RA" fail "cargo install --locked --rev $RA --git $U --root /c/cargo-install/head restact"
+line_case r-root-rev-empty "" fail "cargo install --locked --git $U --root /c/cargo-install/$RA restact"
+line_case r-root-ok "$RA" pass "cargo install --locked --rev $RA --git $U --root /c/cargo-install/$RA restact"
+# An odd spelling of our install command is refused, never skipped: a reader that does not
+# recognise it would leave an unpinned command green.
+n=0
+while IFS= read -r odd; do
+  n=$((n + 1))
+  for pr in "" "$RA"; do
+    line_case "odd-$n-${pr:+pinned}${pr:-unpinned}" "$pr" fail "$odd"
+  done
+done <<EOF2
+cargo install --locked --git $U.git restact
+cargo install --locked --git $U/ restact
+cargo install --locked --git=$U restact
+cargo install --locked --git "$U" restact
+cargo install --locked --git HTTPS://GITHUB.COM/Stackumi/restactd restact
+cargo install --locked --git https://www.github.com/stackumi/restactd restact
+cargo install --locked --git http://github.com/stackumi/restactd restact
+cargo install --locked --git ssh://git@github.com/stackumi/restactd restact
+cargo install --locked --git git@github.com:stackumi/restactd.git restact
+cargo +stable install --locked --git $U restact
+cargo  install --locked --git $U restact
+cargo install restact --locked --git $U
+cargo binstall --git $U restact
+EOF2
+# A wrap right after `cargo install`, inline or `>`-quoted, is a command like any other.
+mkdir -p "$CONS/wrap/plugins"
+printf '%s\n' 'Inline: `cargo install' "--locked --rev $RA --git $U restact\`." '' '> Quoted: `cargo install' "> --locked --rev $RA --git $U restactd\`." >"$CONS/wrap/plugins/README.md"
+check_case wrap "$RA" pass "wrapped right after cargo install, inline and quoted"
+printf '%s\n' 'Inline: `cargo install' "--locked --git $U restact\`." >"$CONS/wrap/plugins/README.md"
+check_case wrap "$RA" fail "an unpinned command wrapped right after cargo install"
+if [ "$(ti_count "$CONS/c-match/plugins")" -eq 3 ] && [ "$(install_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md" | wc -l)" -eq 2 ]; then
+  pass "install-line consistency: the readers agree on the fixture (prose with no URL and another repository's command do not count)"
 else
-  fail "install-line consistency: a --tag line passed against a pinned rev"
-fi
-if [ "$(ti_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md" | wc -l)" -eq 2 ]; then
-  pass "install-line consistency: a wrapped quoted command counts; prose with no URL and another repository's command do not"
-else
-  fail "install-line consistency: expected 2 commands in the fixture skill, got: $(ti_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md")"
+  fail "install-line consistency: reader counts differ on the fixture: oracle $(ti_count "$CONS/c-match/plugins"), production $(install_commands "$CONS/c-match/plugins/a/skills/x/SKILL.md" | wc -l) for the skill"
 fi
 
 # The committed tree: its docs agree with its committed pins file, and the floor of real
@@ -995,6 +1061,11 @@ if [ -z "$REAL_PROBLEMS" ]; then
   pass "the plugin docs' cargo install lines agree with the committed pins file"
 else
   fail "plugin docs disagree with the committed pins file: $REAL_PROBLEMS"
+fi
+if [ -z "$(install_line_problems "$REPO_ROOT/plugins" "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env")" ]; then
+  pass "the production reader accepts the committed docs too"
+else
+  fail "the production reader rejects the committed docs: $(install_line_problems "$REPO_ROOT/plugins" "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env")"
 fi
 REAL_COUNT="$(ti_count "$REPO_ROOT/plugins")"
 if [ "$REAL_COUNT" -ge 5 ]; then

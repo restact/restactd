@@ -221,6 +221,7 @@ fi
 # --- 12. the install lines in the plugin docs follow the rev ----------------------
 # The updater finds its tree from its own location, so it runs from a scratch copy of the
 # plugin docs: the real files are never touched. A command is pinned by commit, never tag.
+OLD_REV="9999999999999999999999999999999999999999"
 REV_B="fedcba9876543210fedcba9876543210fedcba98"
 # norm: the docs with every pin removed, so a tree that already carries one compares equal
 # to one that does not.
@@ -240,7 +241,17 @@ mk_tree() { # <name> -> $TMP/<name>/: the updater, every plugins/**/*.md (pins s
     echo 'Prose: falls back to `cargo install --locked --git` until a release is pinned.'
     # shellcheck disable=SC2016
     echo 'Other: `cargo install --locked --git https://github.com/other/x thing` (ours: https://github.com/stackumi/restactd).'
+    # A command's span ends at a blank line: this prose is not the command the next paragraph names.
+    printf '\n%s\n\n%s\n' 'Build it with cargo install --locked --git' 'https://github.com/stackumi/restactd restact is the repository.'
   } >"$t/plugins/zz-fixture/FIXTURE.md"
+  # Wrapped right after `cargo install`, inline and `>`-quoted: still commands, still pinned.
+  {
+    printf '%s\n' 'Inline: `cargo install' '--locked --git https://github.com/stackumi/restactd restact`.' '' \
+      '> Quoted: `cargo install' '> --locked --git https://github.com/stackumi/restactd restactd`.'
+  } >"$t/plugins/zz-fixture/WRAP.md"
+  # Already pinned to an older rev, with a --root under it: both move to the new rev.
+  printf '%s\n' '```sh' \
+    "cargo install --locked --rev $OLD_REV --git https://github.com/stackumi/restactd --root /c/cargo-install/$OLD_REV restact" '```' >"$t/plugins/zz-fixture/ROOT.md"
 }
 tree_problems() { ti_problems "$TMP/$1/plugins" "$TMP/$1/plugins/restact-client/mcp/restact-pins.env"; }
 rev_count() { find "$TMP/$1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--rev $2"; }
@@ -260,7 +271,7 @@ fi
 same=1
 while IFS= read -r f; do
   rel="${f#"$TMP/up1/"}"
-  [ "$rel" != plugins/zz-fixture/FIXTURE.md ] || continue
+  case "$rel" in plugins/zz-fixture/*) continue ;; esac
   if ! diff -q <(norm "$f") <(norm "$REPO_ROOT/$rel") >/dev/null; then same=0; echo "changed beyond the install lines: $rel" >&2; fi
 done < <(find "$TMP/up1/plugins" -name '*.md' | sort)
 if [ "$same" = 1 ] && [ "$(rev_count up1 "$REV")" -ge 1 ]; then
@@ -277,6 +288,21 @@ if cmp -s "$TMP/up1/plugins/zz-fixture/FIXTURE.md" "$TMP/up1-fixture.orig"; then
   pass "write mode: URL-less prose and another repository's command are left untouched"
 else
   fail "write mode: rewrote prose with no URL or another repository's command: $(cat "$TMP/up1/plugins/zz-fixture/FIXTURE.md")"
+fi
+if [ "$(grep -c -- "--rev $REV" "$TMP/up1/plugins/zz-fixture/WRAP.md")" -eq 2 ]; then
+  pass "write mode: commands wrapped right after cargo install (inline and quoted) are pinned"
+else
+  fail "write mode: wrapped commands not pinned to $REV: $(cat "$TMP/up1/plugins/zz-fixture/WRAP.md")"
+fi
+if grep -q "cargo-install/$REV restact" "$TMP/up1/plugins/zz-fixture/ROOT.md" && ! grep -q "$OLD_REV" "$TMP/up1/plugins/zz-fixture/ROOT.md"; then
+  pass "write mode: a command pinned to an older rev, and its --root, move to the new rev"
+else
+  fail "write mode: the older rev or its --root survived: $(cat "$TMP/up1/plugins/zz-fixture/ROOT.md")"
+fi
+if run_up up1 "$REV" --check >/dev/null 2>"$TMP/up1k.err"; then
+  pass "--check accepts the rewritten tree, prose split from its URL by a blank line included"
+else
+  fail "--check rejects the rewritten tree: $(grep -v '^ok' "$TMP/up1k.err" | head -5)"
 fi
 mkdir -p "$TMP/up1-snap" && cp -r "$TMP/up1/plugins" "$TMP/up1-snap/"
 run_up up1 "$REV" >/dev/null 2>&1 || true
@@ -306,10 +332,10 @@ fi
 mk_tree up2
 find "$TMP/up2/plugins/restact-client" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
 run_up up2 "$REV" >/dev/null 2>&1 || true
-if [ -z "$(tree_problems up2)" ] && ! find "$TMP/up2/plugins" -name '*.md' -exec grep -l -- 'v0.0.1' {} + >/dev/null; then
+if [ -z "$(tree_problems up2 | grep -v zz-fixture/WRAP)" ] && ! find "$TMP/up2/plugins" -name '*.md' -exec grep -l -- 'v0.0.1' {} + >/dev/null; then
   pass "write mode: an existing --tag is replaced by the --rev, never doubled"
 else
-  fail "write mode: an existing --tag was not replaced cleanly: $(tree_problems up2 | head -3)"
+  fail "write mode: an existing --tag was not replaced cleanly: $(tree_problems up2 | grep -v zz-fixture/WRAP | head -3)"
 fi
 # Pins already current but the docs unpinned: --check must name the lines and fail.
 mk_tree up3
