@@ -1350,7 +1350,8 @@ impl ExecCtx {
         max_scan: usize,
         max_ancestor_reads: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
-        // One memo for the whole scan: rows under a shared prefix read each shared ancestor once.
+        // One memo for the whole scan: rows under a shared prefix share an ancestor read while it is still
+        // fresh for the record they judge (see `AncestorMemo`).
         let _memo = AncestorMemoScope::open();
         let reads_at_start = ancestor_memo_misses();
         // The log lines name the plane, never the (caller- or guest-chosen) prefix.
@@ -1615,22 +1616,25 @@ impl ExecCtx {
         }
     }
 
-    /// A strict ancestor's raw attrs, read once per open [`AncestorMemoScope`] (a plain store read when
-    /// none is open). Faults are never memoised, so they fail closed on every call as before.
-    ///
-    /// A miss also drops every memoised ancestor of `path`: they were read before `path`, and a
-    /// record read now must be judged by its governing ancestors as they stand now, as an unmemoised
-    /// walk (nearest first) would judge it.
-    fn ancestor_attrs(&self, path: &str) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
-        if let Some(hit) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned())) {
-            return Ok(hit);
+    /// A strict ancestor's raw attrs: a memo hit only when it was read after the record the walk has
+    /// judged so far (`floor`, the stamp of that record), else a fresh store read, so each ancestor is
+    /// read after the record it judges as in an unmemoised nearest-first walk (see [`AncestorMemo`]).
+    /// A plain store read when no [`AncestorMemoScope`] is open. Faults are never memoised, so they fail
+    /// closed on every call.
+    fn ancestor_attrs(&self, path: &str, floor: &mut u64) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
+        if let Some((stamp, hit)) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned())) {
+            if stamp > *floor {
+                *floor = stamp;
+                return Ok(hit);
+            }
         }
         let fresh = std::rc::Rc::new(self.store.get_attrs(path)?);
         ANCESTOR_MEMO.with(|m| {
             if let Some(m) = m.borrow_mut().as_mut() {
                 m.misses += 1;
-                m.attrs.retain(|k, _| !is_strict_ancestor(k, path));
-                m.attrs.insert(path.to_string(), fresh.clone());
+                m.next += 1;
+                m.attrs.insert(path.to_string(), (m.next, fresh.clone()));
+                *floor = m.next;
             }
         });
         Ok(fresh)
@@ -1654,10 +1658,11 @@ impl ExecCtx {
         decl: &PropertyDef,
         principal: &Principal,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
+        let mut floor = ancestor_memo_stamp(object_path);
         for ancestor in ancestor_paths(object_path) {
             // Read before the mount skip, as an unmemoised walk does, so a fault on the
             // slot fails closed and the slot's read refreshes the anchors above it.
-            match self.ancestor_attrs(&ancestor) {
+            match self.ancestor_attrs(&ancestor, &mut floor) {
                 Ok(attrs) => {
                     // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
                     if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
@@ -3780,8 +3785,9 @@ impl ExecCtx {
         if !self.policy_inheritance {
             return Ok(None);
         }
+        let mut floor = ancestor_memo_stamp(object_path);
         for anc in ancestor_paths(object_path) {
-            let a_attrs = self.ancestor_attrs(&anc).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
+            let a_attrs = self.ancestor_attrs(&anc, &mut floor).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
             let a_attrs = &*a_attrs;
             visit(&anc, a_attrs);
             if let Some(raw) = a_attrs.get("$policy") {
@@ -4618,16 +4624,18 @@ const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
 
-/// Whether `anc` is a strict ancestor path of `path` (a whole-segment prefix).
-fn is_strict_ancestor(anc: &str, path: &str) -> bool {
-    path.len() > anc.len() && path.starts_with(anc) && path.as_bytes()[anc.len()] == b'/'
-}
-
-/// The memo's soundness rule: a memoised record is only ever used to judge records read before it.
-/// A fresh read of `path` therefore evicts the memoised ancestors of `path` (see `ancestor_attrs`).
+/// The memo's soundness rule: a memoised record may judge only records read before it, as in an
+/// unmemoised nearest-first walk, which reads every governing ancestor after the record it judges.
+/// Each entry carries a stamp from `next`, a counter that only grows, so freshness is one comparison and
+/// no scan: a walk keeps a floor (the stamp of the record judged so far, 0 for a record read outside the
+/// memo) and uses a cached ancestor only when its stamp is above it, else reads it again and restamps it.
+/// A row fetched by a store batch, or a record read directly, predates every memo entry because the memo
+/// is cleared per batch and per chunk (and opened after such reads), so its walk starts at floor 0.
+/// See [`AncestorMemoScope`].
 #[derive(Default)]
 struct AncestorMemo {
-    attrs: std::collections::HashMap<String, std::rc::Rc<crate::store::Attrs>>,
+    attrs: std::collections::HashMap<String, (u64, std::rc::Rc<crate::store::Attrs>)>,
+    next: u64,
     misses: usize,
 }
 
@@ -4669,6 +4677,12 @@ fn ancestor_memo_clear() {
             m.attrs.clear();
         }
     });
+}
+
+/// The memo's stamp for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
+/// before every memo entry, so any cached ancestor is fresh for it.
+fn ancestor_memo_stamp(path: &str) -> u64 {
+    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).map(|(stamp, _)| *stamp)).unwrap_or(0))
 }
 
 fn ancestor_memo_misses() -> usize {
@@ -7185,6 +7199,69 @@ mod tests {
             memoised.is_none(),
             "bob read ws/g/k/c under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
         );
+    }
+
+    /// Siblings under one parent share the parent and the anchor above it: each is read once, because
+    /// each cached record was read after the sibling it judges (the rows came from a batch, before the memo).
+    #[test]
+    fn siblings_under_one_parent_read_the_shared_parent_and_anchor_once() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        declare_inherit_props(&exec, "ws/", 1);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/p", "alice", &[("note", "n")]);
+        let rows = ["ws/p/a", "ws/p/b", "ws/p/c"];
+        for r in rows {
+            seed(&exec, r, "alice", &[("note", "n")]);
+        }
+        let attrs: Vec<_> = rows.iter().map(|r| exec.ctx.store.get_attrs(r).expect("attrs")).collect();
+
+        let before = fs.get_attrs_log().len();
+        let scope = AncestorMemoScope::open();
+        for (r, a) in rows.iter().zip(&attrs) {
+            let got = exec.ctx.read_object_from_attrs_held(r, a, &bob()).expect("no fault");
+            assert!(got.is_some(), "{r} is readable under the public anchor");
+        }
+        drop(scope);
+        let log = fs.get_attrs_log()[before..].to_vec();
+        let count = |p: &str| log.iter().filter(|x| *x == p).count();
+        assert_eq!((count("ws/p"), count("ws")), (1, 1), "shared parent and anchor read once each: {log:?}");
+    }
+
+    /// Two nested rows `t/x1/x2/rA/leaf` and `t/x1/x2/rB/leaf` under no anchor, one inheritable property.
+    /// Row A: the policy walk reads rA, x2, x1, t (4 reads); the inherit walk hits all four. Row B: its
+    /// policy walk reads rB fresh, and x2, x1 and t were memoised before rB, so each is read again
+    /// after it (4 reads); the inherit walk then hits all four. Eight reads in all; a memo that let the
+    /// earlier x2, x1 and t judge rB would read five.
+    #[test]
+    fn nested_rows_reread_a_shared_ancestor_after_a_nearer_record() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        declare_inherit_props(&exec, "t/", 1);
+        let rows = ["t/x1/x2/rA/leaf", "t/x1/x2/rB/leaf"];
+        for r in rows {
+            seed(&exec, r, "alice", &[("note", "n")]);
+        }
+        let attrs: Vec<_> = rows.iter().map(|r| exec.ctx.store.get_attrs(r).expect("attrs")).collect();
+
+        let before = fs.get_attrs_log().len();
+        let scope = AncestorMemoScope::open();
+        for (r, a) in rows.iter().zip(&attrs) {
+            let got = exec.ctx.read_object_from_attrs_held(r, a, &bob()).expect("no fault");
+            assert!(got.is_some(), "{r} is readable with no policy anywhere");
+        }
+        drop(scope);
+        let log = fs.get_attrs_log()[before..].to_vec();
+        assert_eq!(log.len(), 8, "four ancestors per row, none judged by an earlier row's read: {log:?}");
+        let count = |p: &str| log.iter().filter(|x| *x == p).count();
+        assert_eq!((count("t/x1/x2/rA"), count("t/x1/x2/rB")), (1, 1), "each row's parent is read once: {log:?}");
+        assert_eq!((count("t/x1/x2"), count("t/x1"), count("t")), (2, 2, 2), "each shared ancestor is read once per row: {log:?}");
     }
 
     /// An explicit small read bound ends the page short with a cursor; the pages together are the
