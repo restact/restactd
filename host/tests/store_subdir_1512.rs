@@ -290,7 +290,8 @@ fn assert_layout(d: &Path, isolated: bool) {
     let stray: Vec<&String> = all
         .iter()
         .filter(|p| {
-            !(p.starts_with("store/") || p.as_str() == "store/" || p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock" || p.as_str() == "webhook-replay.log")
+            // `pre-restore-<ts>/` is the replaced directory a restore keeps for the operator (ADR-0125 D3).
+            !(p.starts_with("pre-restore-") || p.starts_with("store/") || p.as_str() == "store/" || p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock" || p.as_str() == "webhook-replay.log")
         })
         .collect();
     assert!(stray.is_empty(), "files outside store/ (only locks/data-dir.lock and webhook-replay.log may be): {stray:?}\nall: {all:?}");
