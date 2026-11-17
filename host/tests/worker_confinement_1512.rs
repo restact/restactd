@@ -116,6 +116,12 @@ fn a_junk_value_refuses_to_start_in_process_too() {
     refuses(&[(VAR, "banana")], VAR);
 }
 
+/// The workers' confinement line. The compile ceiling line also names a Landlock ABI, for the compile
+/// child's own domain, which is confined independently of the workers.
+fn worker_line(log: &str) -> Option<&str> {
+    log.lines().find(|l| l.contains("landlock abi") && !l.starts_with("compile ceiling"))
+}
+
 #[test]
 fn required_under_process_isolation_boots_and_the_boot_line_lists_the_rights() {
     if !landlock_here() {
@@ -138,7 +144,7 @@ fn the_default_under_process_isolation_is_required() {
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process")]);
-    let line = log.lines().find(|l| l.contains("landlock abi")).unwrap_or_else(|| panic!("the default confines and says so; log: {log}"));
+    let line = worker_line(&log).unwrap_or_else(|| panic!("the default confines and says so; log: {log}"));
     assert!(line.trim_end().ends_with("=required)"), "the default mode is `required`: {line}");
 }
 
@@ -196,7 +202,7 @@ fn best_effort_warns_and_boots_unconfined_when_the_boot_probe_cannot_apply() {
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), PROBE_APPLY_FAILS]);
     let l = log.to_lowercase();
     assert!(l.contains("warning") && l.contains("unconfined"), "best-effort says the workers run unconfined; log: {log}");
-    assert!(!log.contains("landlock abi"), "no boot line claims rights that did not apply; log: {log}");
+    assert!(worker_line(&log).is_none(), "no worker boot line claims rights that did not apply; log: {log}");
 }
 
 #[test]
@@ -231,7 +237,7 @@ fn best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it() {
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), SECCOMP_UNAVAILABLE]);
     let warned = log.lines().any(|l| l.to_lowercase().contains("warning") && l.to_lowercase().contains("seccomp"));
     assert!(warned, "best-effort names the missing socket filter in a warning; log: {log}");
-    let line = log.lines().find(|l| l.contains("landlock abi")).unwrap_or_else(|| panic!("the fallback still prints its boot line; log: {log}"));
+    let line = worker_line(&log).unwrap_or_else(|| panic!("the fallback still prints its boot line; log: {log}"));
     assert!(line.contains("udp open") && !line.contains("seccomp"), "without the filter UDP really is open, and the line says so: {line}");
     let (_h2, log2) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), SECCOMP_UNAVAILABLE]);
     assert!(!log2.to_lowercase().contains("seccomp"), "off never probes the filter; log: {log2}");
@@ -244,6 +250,6 @@ fn a_filter_that_installs_is_named_on_the_boot_line() {
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "required")]);
-    let line = log.lines().find(|l| l.contains("landlock abi")).unwrap_or_else(|| panic!("no boot line; log: {log}"));
+    let line = worker_line(&log).unwrap_or_else(|| panic!("no boot line; log: {log}"));
     assert!(line.to_lowercase().contains("seccomp"), "the boot line says the socket filter is on, so the network claim reads exactly: {line}");
 }
