@@ -332,7 +332,7 @@ fi
 mk_tree up2
 find "$TMP/up2/plugins/restact-client" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
 run_up up2 "$REV" >/dev/null 2>&1 || true
-if [ -z "$(tree_problems up2 | grep -v zz-fixture/WRAP)" ] && ! find "$TMP/up2/plugins" -name '*.md' -exec grep -l -- 'v0.0.1' {} + >/dev/null; then
+if ! tree_problems up2 | grep -v zz-fixture/WRAP | grep -q . && ! find "$TMP/up2/plugins" -name '*.md' -exec grep -l -- 'v0.0.1' {} + >/dev/null; then
   pass "write mode: an existing --tag is replaced by the --rev, never doubled"
 else
   fail "write mode: an existing --tag was not replaced cleanly: $(tree_problems up2 | grep -v zz-fixture/WRAP | head -3)"

@@ -1001,6 +1001,7 @@ line_case() {
   local d="$CONS/$1/plugins" good="cargo install --locked --git $U restact"
   [ -z "$2" ] || good="cargo install --locked --rev $2 --git $U restact"
   mkdir -p "$d"
+  # shellcheck disable=SC2016 # the backticks are Markdown, not a command substitution
   printf 'Good: `%s`.\n\nUnder test: `%s`.\n' "$good" "$4" >"$d/README.md"
   check_case "$1" "$2" "$3" "$4"
 }
