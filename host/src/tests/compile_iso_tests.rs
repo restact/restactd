@@ -450,7 +450,7 @@ fn a_worker_compiles_under_the_limits_and_pool_it_was_handed_not_its_own_environ
     assert!(h.invoke(&vs[0].0).is_ok());
     h.child_spawned(1, "the first worker's compile");
     let req = h.request(1);
-    assert_eq!(&req[..6], b"RACC1\n", "the stub got a compile request");
+    assert_eq!(&req[..6], b"RACC2\n", "the stub got a compile request");
     let mem = u64::from_le_bytes(req[7..15].try_into().unwrap());
     let cpu = u32::from_le_bytes(req[15..19].try_into().unwrap());
     assert_eq!(mem, PARENT_MEMORY_MB << 20, "the child's memory ceiling is the parent's 512 MiB, not the worker's environment's 256");

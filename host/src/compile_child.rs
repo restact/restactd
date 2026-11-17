@@ -33,7 +33,7 @@ pub(crate) const CHILD_MARKER: &str = "RESTACT_COMPILE_CHILD";
 pub(crate) const PARALLEL_THREADS: &str = "4";
 /// A sealed entry is `header (8) + tag (32) + artifact`.
 const ENTRY_OVERHEAD: u64 = 40;
-const REQUEST_MAGIC: &[u8; 6] = b"RACC1\n";
+const REQUEST_MAGIC: &[u8; 6] = b"RACC2\n";
 const RESPONSE_MAGIC: &[u8; 6] = b"RACR1\n";
 const MIB: u64 = 1 << 20;
 /// The child's main-thread stack, and the compile thread's.
@@ -54,6 +54,8 @@ const EXIT_PANIC: i32 = 6;
 pub(crate) const EXIT_MAPPING: i32 = 7;
 /// The domain is `required` and the child could not apply it (ADR-0177).
 pub(crate) const EXIT_CONFINEMENT: i32 = 8;
+/// The child could not read its own memory map, so the uncounted-mapping check could not run.
+pub(crate) const EXIT_MAPS_UNREADABLE: i32 = 9;
 const EXIT_BAD_REQUEST: i32 = 1;
 
 const KIND_OK: u8 = 1;
@@ -652,6 +654,10 @@ impl ChildConfig {
         self.count_limit.map_or(0, |n| n as u64)
     }
 
+    pub(crate) fn domain_mode(&self) -> ChildDomain {
+        self.domain
+    }
+
     pub(crate) fn exe(&self) -> &std::path::Path {
         &self.exe
     }
@@ -709,9 +715,24 @@ impl ChildDomain {
     }
 }
 
+/// The child's domain for the boot line, so an operator sees when an in-process child runs unconfined: its mode and
+/// whether this kernel can apply it.
+pub(crate) fn describe_domain(d: ChildDomain, abi: Option<u32>) -> String {
+    let name = match d {
+        ChildDomain::Off => return "off".to_string(),
+        ChildDomain::BestEffort => "best-effort",
+        ChildDomain::Required => "required",
+    };
+    match abi {
+        Some(n) => format!("{name} (landlock abi {n})"),
+        None => format!("{name} (unavailable on this kernel)"),
+    }
+}
+
 /// `RESTACT_WORKER_CONFINEMENT` to the child's mode. Under isolation the child follows the variable, and an
-/// unset or unrecognised one is `required` (boot refuses a junk value before it gets here). In-process there is
-/// no worker to refuse on, so the child is best-effort and only an explicit `off` turns it off.
+/// unset or unrecognised one is `required` (a junk value is refused at boot, a little after the host builds its own
+/// child config). In-process there is no worker to refuse on, so the child is best-effort and only an explicit
+/// `off` turns it off.
 pub(crate) fn child_domain(process_isolation: bool, variable: Option<&str>) -> ChildDomain {
     match (process_isolation, variable) {
         (_, Some("off")) => ChildDomain::Off,
@@ -1114,11 +1135,24 @@ fn seam(value: &str) -> bool {
     seam_value().is_some_and(|v| v == value)
 }
 
-/// Restrict this process to reading its own `/proc/<pid>` (ADR-0177). That is all a compile needs after the
-/// request is read: `vm_data_kib` and the maps check read `/proc/self`; the frame goes to the open stdout; threads,
-/// memory and `getrandom` need no path. Whatever else the compile probes for (`available_parallelism`'s cgroup
-/// files) degrades to a default. `Required` makes a failure fatal; `BestEffort` compiles unconfined, as a kernel
-/// without Landlock must still serve a development host.
+/// The child's own memory map, opened before the domain so the uncounted-mapping check can re-read it afterwards:
+/// Landlock mediates an `open`, not a `read`, and a descriptor names `/proc/self` as it is now (no pid to get wrong
+/// in a pid namespace, no inode to evict). A failure is kept and surfaces as a refusal when the check runs.
+#[cfg(target_os = "linux")]
+fn open_maps() -> std::io::Result<std::fs::File> {
+    std::fs::File::open("/proc/self/maps")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_maps() -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Restrict this process to the descriptors it already holds (ADR-0177): after the request is read the compile
+/// needs no path. stdio and the maps descriptor are open, `vm_data_kib` ran in `set_limits`, and threads, memory
+/// and `getrandom` need no file. Whatever else the compile probes for (`available_parallelism`'s cgroup files)
+/// degrades to a default. `Required` makes a failure fatal; `BestEffort` compiles unconfined, as a kernel without
+/// Landlock must still serve a development host.
 fn apply_domain(h: &Header) -> Result<(), i32> {
     if h.domain == ChildDomain::Off {
         return Ok(());
@@ -1126,7 +1160,7 @@ fn apply_domain(h: &Header) -> Result<(), i32> {
     let applied = if seam("apply-fail") {
         Err("compile child confinement: forced to fail by the test seam".to_string())
     } else {
-        crate::confine::restrict_to_read_beneath(Path::new(&format!("/proc/{}", std::process::id())))
+        crate::confine::restrict_to_open_files()
     };
     match applied {
         Err(e) if h.domain == ChildDomain::Required => {
@@ -1142,6 +1176,7 @@ fn run_child() -> Result<(), i32> {
     let h = read_header(&mut stdin).ok_or(EXIT_BAD_REQUEST)?;
     let (baseline, oom) = set_limits(&h)?;
     // Still single-threaded: a domain covers only the calling thread and the threads it creates afterwards.
+    let maps = open_maps();
     apply_domain(&h)?;
     let wall = u64::from(h.wall_ms);
     std::thread::Builder::new()
@@ -1167,19 +1202,19 @@ fn run_child() -> Result<(), i32> {
     // A spawned thread with an explicit stack: its stack is counted, the main thread's is not.
     let worker = std::thread::Builder::new()
         .stack_size(STACK_BYTES as usize)
-        .spawn(move || compile_and_reply(&h, &bytes))
+        .spawn(move || compile_and_reply(&h, &bytes, maps))
         .map_err(|_| EXIT_BAD_REQUEST)?;
     worker.join().unwrap_or(Err(EXIT_PANIC))
 }
 
-fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
+fn compile_and_reply(h: &Header, bytes: &[u8], maps: std::io::Result<std::fs::File>) -> Result<(), i32> {
     // Not locked across the compile: the panic hook writes to stdout from whichever thread panics.
     let mut out = std::io::stdout();
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
     // `report-proc` or `report-proc:<port>` (which also tries a loopback TCP connect to that port).
     if let Some(rest) = seam_value().as_deref().and_then(|v| v.strip_prefix("report-proc")) {
         let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-        write_refused(&mut out, Refusal::Engine, &proc_report(h.ppid, port)).map_err(io)?;
+        write_refused(&mut out, Refusal::Engine, &proc_report(h.ppid, port, maps)).map_err(io)?;
         return out.flush().map_err(io);
     }
     if h.count_limit != 0 {
@@ -1215,40 +1250,51 @@ fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
         write_refused(&mut out, Refusal::Artifact, "").map_err(io)?;
         return out.flush().map_err(io);
     }
-    // A maps file the child cannot read is a refusal, never a pass: an artifact whose memory could not be
-    // checked must not ship, and a confined child that lost the file would otherwise skip the check silently.
+    // A map the child cannot read is a refusal, never a pass: an artifact whose memory could not be checked must not
+    // ship, and a confined child that lost the file would otherwise skip the check silently.
     #[cfg(target_os = "linux")]
     {
-        let mut maps = match std::fs::read_to_string("/proc/self/maps") {
-            Ok(m) if !seam("maps-unreadable") => m,
-            Ok(_) => {
-                eprintln!("compile child could not read /proc/self/maps (test seam)");
-                return Err(EXIT_MAPPING);
-            }
+        let read = if seam("maps-unreadable") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { read_maps(maps) };
+        let mut text = match read {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
-                eprintln!("compile child could not read /proc/self/maps: {e}");
-                return Err(EXIT_MAPPING);
+                eprintln!("compile child could not read its memory map: {e}");
+                return Err(EXIT_MAPS_UNREADABLE);
             }
         };
         if seam("maps-uncounted") {
-            maps.push_str("\n7f0000000000-7f0000001000 rw-s 00000000 00:00 0\n");
+            text.push_str("\n7f0000000000-7f0000001000 rw-s 00000000 00:00 0\n");
         }
-        if let Some(line) = uncounted_mapping(&maps) {
+        if let Some(line) = uncounted_mapping(&text) {
             eprintln!("compile used an uncounted mapping: {line}");
             return Err(EXIT_MAPPING);
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = maps;
     write_ok_header(&mut out, sealed.len() as u64).map_err(io)?;
     out.write_all(&sealed).map_err(io)?;
     out.flush().map_err(io)
 }
 
-/// What the child can still read and reach, for the debug-only `report-proc` seam.
-fn proc_report(ppid: u32, tcp_port: Option<u16>) -> String {
+/// The map's bytes, re-read from the start of the held descriptor. The kernel prints file paths raw, so the text is
+/// not necessarily UTF-8; the caller decodes lossily.
+fn read_maps(maps: std::io::Result<std::fs::File>) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = maps?;
+    f.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// What the child can still read and reach, for the debug-only `report-proc` seam. The map is read through the held
+/// descriptor, as the check does; the other two are path reads, which the domain closes.
+fn proc_report(ppid: u32, tcp_port: Option<u16>, maps: std::io::Result<std::fs::File>) -> String {
     if !cfg!(debug_assertions) {
         return String::new();
     }
-    let state = |r: std::io::Result<Vec<u8>>| if r.is_ok() { "allowed" } else { "denied" };
+    let state = |ok: bool| if ok { "allowed" } else { "denied" };
     // `tcp=denied` only when the kernel refused with EACCES; a closed port is ECONNREFUSED, which still means the
     // domain let the attempt through.
     let tcp = tcp_port
@@ -1259,9 +1305,9 @@ fn proc_report(ppid: u32, tcp_port: Option<u16>) -> String {
         .unwrap_or("");
     format!(
         "environ={} maps={} status={}{tcp}",
-        state(std::fs::read(format!("/proc/{ppid}/environ"))),
-        state(std::fs::read("/proc/self/maps")),
-        state(std::fs::read("/proc/self/status")),
+        state(std::fs::read(format!("/proc/{ppid}/environ")).is_ok()),
+        state(read_maps(maps).is_ok_and(|b| !b.is_empty())),
+        state(std::fs::read("/proc/self/status").is_ok()),
     )
 }
 

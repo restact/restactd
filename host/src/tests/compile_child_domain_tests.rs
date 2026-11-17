@@ -33,7 +33,7 @@ use wasmtime::component::Component;
 use crate::compile_cache::{load_component_with, MAX_ENTRY_BYTES};
 use crate::compile_child::{
     child_domain, compile_request, drive, ChildConfig, ChildDomain, Class, CompileFailure, CompileMode, DriveOptions, CHILD_MARKER,
-    EXIT_CONFINEMENT, EXIT_MAPPING,
+    describe_domain, EXIT_CONFINEMENT, EXIT_MAPPING, EXIT_MAPS_UNREADABLE,
 };
 use crate::confine;
 use crate::store::MemStore;
@@ -151,7 +151,7 @@ fn a_required_domain_that_cannot_apply_is_fatal_with_its_own_code() {
     let f = failure(compile(cfg().domain(ChildDomain::Required).test_seam("apply-fail")));
     assert_eq!(f.class, Class::Crash, "a fatal confinement failure is a failed compile: {f:?}");
     assert_eq!(exit_code(&f), EXIT_CONFINEMENT, "{f:?}");
-    assert!(![0, 1, 3, 4, 5, 6, EXIT_MAPPING].contains(&EXIT_CONFINEMENT), "the code is distinct from every other child exit");
+    assert!(![0, 1, 3, 4, 5, 6, EXIT_MAPPING, EXIT_MAPS_UNREADABLE].contains(&EXIT_CONFINEMENT), "the code is distinct from every other child exit");
 }
 
 /// `best-effort` skips a domain it cannot apply and compiles normally; so does the in-process default.
@@ -164,8 +164,9 @@ fn a_best_effort_domain_that_cannot_apply_compiles_normally() {
 
 // ------------------------------------------------------ C: the parent's environ
 
-/// In-process: the child is spawned the way the server spawns it, with the default mode. It still loses the
-/// parent's `/proc/<ppid>/environ`, and keeps its own maps and status (the maps check and the probe's `VmData` need them).
+/// In-process: the child is spawned the way the server spawns it, with the default mode. It loses the parent's
+/// `/proc/<ppid>/environ` and every path under its own `/proc`, and keeps the memory map it opened before the domain
+/// (the maps check re-reads that descriptor; `VmData` is read before the domain).
 #[cfg(debug_assertions)]
 #[test]
 fn the_in_process_child_cannot_read_the_parents_environ_but_reads_its_own_proc() {
@@ -174,7 +175,8 @@ fn the_in_process_child_cannot_read_the_parents_environ_but_reads_its_own_proc()
     }
     let r = report(cfg());
     assert!(r.contains("environ=denied"), "the child's domain must close the parent's environ: {r}");
-    assert!(r.contains("maps=allowed") && r.contains("status=allowed"), "the child keeps its own /proc/<pid>: {r}");
+    assert!(r.contains("maps=allowed"), "the child re-reads the map it opened before the domain: {r}");
+    assert!(r.contains("status=denied"), "the domain grants no path under /proc: {r}");
 }
 
 /// Under isolation: a `ChildConfig` built the way `install_worker_compile` builds it, with `required`.
@@ -186,7 +188,7 @@ fn the_isolation_child_cannot_read_the_parents_environ_but_reads_its_own_proc() 
     }
     let r = report(cfg().memory_mb(1024).cpu_seconds(30).artifact_cap(MAX_ENTRY_BYTES).domain(ChildDomain::Required));
     assert!(r.contains("environ=denied"), "{r}");
-    assert!(r.contains("maps=allowed") && r.contains("status=allowed"), "{r}");
+    assert!(r.contains("maps=allowed") && r.contains("status=denied"), "{r}");
 }
 
 /// The baseline that makes the denials above mean something: with the domain off the same read succeeds.
@@ -222,15 +224,16 @@ fn an_uncounted_mapping_is_still_refused_under_the_domain() {
     }
 }
 
-/// A read error on `/proc/self/maps` is a refusal, never a silent pass: a confined child that cannot read it must
-/// not ship an artifact whose memory it could not check. The domain is off, so the refusal is the check's own.
+/// A read error on the memory map is a refusal, never a silent pass: a confined child that cannot read it must not
+/// ship an artifact whose memory it could not check. The seam injects the error into the read result, so the
+/// production error arm decides, and its exit code is its own: not the mapping's, not the confinement's.
 #[cfg(debug_assertions)]
 #[test]
 fn a_maps_read_failure_is_a_refusal() {
     let f = failure(compile(cfg().domain(ChildDomain::Off).test_seam("maps-unreadable")));
     assert_eq!(f.class, Class::Crash, "an unreadable maps file refuses the compile: {f:?}");
-    let code = exit_code(&f);
-    assert!(code >= 7 && code != EXIT_CONFINEMENT, "the refusal is the mapping exit or a dedicated code, got {code}");
+    assert_eq!(exit_code(&f), EXIT_MAPS_UNREADABLE, "{f:?}");
+    assert!(![EXIT_MAPPING, EXIT_CONFINEMENT].contains(&EXIT_MAPS_UNREADABLE), "the three codes are distinct");
 }
 
 // ------------------------------------------------------------- TCP and the wiring
@@ -259,18 +262,20 @@ fn the_child_cannot_connect_over_tcp_under_the_domain() {
     }
 }
 
-/// The host's own compile child takes its mode from the same two variables boot parses, in-process too: an explicit
-/// `off` is honoured, and `required` never becomes fatal without isolation.
+/// The `ChildConfig` the host builds takes its mode from the same two variables boot parses, in-process too: an
+/// explicit `off` is honoured, and `required` never becomes fatal without isolation. The test builds the config
+/// through the function `install_compile_ceiling` uses, so dropping its `.domain(..)` fails it.
 #[test]
-fn the_hosts_compile_child_takes_its_mode_from_the_environment() {
-    use crate::server::serve::compile_child_domain;
+fn the_hosts_compile_child_config_carries_its_mode_from_the_environment() {
+    use crate::server::serve::host_child_config;
     use ChildDomain::{BestEffort, Off, Required};
     let with = |iso: Option<&'static str>, var: Option<&'static str>| {
-        compile_child_domain(move |k| match k {
+        host_child_config(std::path::PathBuf::from("restactd"), 1024, 30, move |k| match k {
             "RESTACT_ISOLATION" => iso.map(String::from),
             k if k == confine::VARIABLE => var.map(String::from),
             _ => None,
         })
+        .domain_mode()
     };
     assert_eq!(with(None, None), BestEffort);
     assert_eq!(with(None, Some("off")), Off);
@@ -278,4 +283,13 @@ fn the_hosts_compile_child_takes_its_mode_from_the_environment() {
     assert_eq!(with(Some("process"), None), Required);
     assert_eq!(with(Some("process"), Some("best-effort")), BestEffort);
     assert_eq!(with(Some("process"), Some("off")), Off);
+}
+
+/// The boot line names the child's mode and whether this kernel can apply it.
+#[test]
+fn the_boot_line_names_the_childs_domain_and_whether_the_kernel_can_apply_it() {
+    assert_eq!(describe_domain(ChildDomain::Off, Some(6)), "off");
+    assert_eq!(describe_domain(ChildDomain::Off, None), "off");
+    assert_eq!(describe_domain(ChildDomain::Required, Some(6)), "required (landlock abi 6)");
+    assert_eq!(describe_domain(ChildDomain::BestEffort, None), "best-effort (unavailable on this kernel)");
 }
