@@ -7,6 +7,8 @@ summary: >-
 
 **Amended by [ADR-0164](0164-compile-child-process-ceiling.md) (2026-11-11):** the reset takes a compile slot after its quiesce and before its wipe, answers `503 unavailable` having changed nothing when none comes in time, and is exempt from the request timeout.
 
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** the reset drops every unpinned loaded component and every ghost; the registered script runners stay loaded and the disk compile cache survives, so "the `InstancePre` caches survive" below no longer holds for uploads, which their deploys warm again.
+
 ## Context
 
 A long-lived demo or reference host accumulates tenant state across sessions: uploaded verbs and

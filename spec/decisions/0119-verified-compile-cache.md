@@ -16,6 +16,8 @@ summary: >-
 Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change accepted on
 2026-10-17. It closes the known gap ADR-0016 records about wasmtime's cache.
 
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** D4's entry carries the component's census as length-prefixed data behind a new header (`RACWCC2`), under the tag, and the label is `restact-compile-cache-v2`; an entry in the old format is a rejected entry and recompiles (D5). `deserialize_verified` is unchanged.
+
 ## Context
 
 - A process-isolation worker (ADR-0019) is a fresh process. Without a disk cache it compiles every

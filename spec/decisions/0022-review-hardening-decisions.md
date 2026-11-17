@@ -7,6 +7,8 @@ summary: >-
 ---
 # ADR-0022 — Structural hardening invariants
 
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** item 8's lazy compile keeps its priority only for a component's first use in a process; a reload after eviction takes a deploy-class turn.
+
 ## Context
 
 Several security, robustness and performance properties of the host are enforced by structure
