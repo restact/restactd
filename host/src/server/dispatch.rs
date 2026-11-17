@@ -147,6 +147,8 @@ async fn handle_v1_inner(
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     body: Bytes,
 ) -> Response {
+    // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
+    let path = crate::registry::join_verb_alias(&path).into_owned();
     // An object path with a `.` or `..` segment is not addressable: refused before any other
     // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
     // the path. A `:verb` request is judged on the object part only.
