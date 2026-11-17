@@ -113,17 +113,18 @@ fn the_first_refusal_is_kept_and_a_later_one_does_not_replace_it() {
 
 /// A refusal names the call as the caller spelled it: kebab-case in a component's WIT, camelCase in
 /// JavaScript, snake_case in Python. `request.header` reads the same in all three.
-fn spellings() -> [(Spelling, [&'static str; 4]); 3] {
+fn spellings() -> [(Spelling, [&'static str; 5]); 3] {
     [
-        (Spelling::Component, ["response.set-status", "response.set-header", "response.set-content-type", "request.header"]),
-        (Spelling::JavaScript, ["response.setStatus", "response.setHeader", "response.setContentType", "request.header"]),
-        (Spelling::Python, ["response.set_status", "response.set_header", "response.set_content_type", "request.header"]),
+        (Spelling::Component, ["request.method", "response.set-status", "response.set-header", "response.set-content-type", "request.header"]),
+        (Spelling::JavaScript, ["request.method", "response.setStatus", "response.setHeader", "response.setContentType", "request.header"]),
+        (Spelling::Python, ["request.method", "response.set_status", "response.set_header", "response.set_content_type", "request.header"]),
     ]
 }
 
 #[test]
 fn each_callers_spelling_of_every_call_is_the_one_it_wrote() {
-    for (sp, [status, header, ctype, req]) in spellings() {
+    for (sp, [method, status, header, ctype, req]) in spellings() {
+        assert_eq!(sp.call(HttpCall::Method), method, "{sp:?}");
         assert_eq!(sp.call(HttpCall::SetStatus), status, "{sp:?}");
         assert_eq!(sp.call(HttpCall::SetHeader), header, "{sp:?}");
         assert_eq!(sp.call(HttpCall::SetContentType), ctype, "{sp:?}");
@@ -137,8 +138,8 @@ fn each_callers_spelling_of_every_call_is_the_one_it_wrote() {
 fn a_setter_refusal_detail_names_the_callers_spelling() {
     use crate::http_verb::response::RedirectGrant;
     let rules = || FrameRules { kind: VerbKind::Action, verb_name: None, grant: RedirectGrant::None, listed_origins: Vec::new(), declared_types: Vec::new(), request_headers: Vec::new() };
-    for (sp, [status, header, ctype, _]) in spellings() {
-        let others: Vec<&str> = spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[..3].to_vec()).collect();
+    for (sp, [_, status, header, ctype, _]) in spellings() {
+        let others: Vec<&str> = spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[1..4].to_vec()).collect();
 
         // No declaration: every setter is refused naming the declaration it needs.
         let mut f = HttpFrame::synthetic(VerbKind::Action).with_spelling(sp);
