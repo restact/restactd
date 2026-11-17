@@ -73,7 +73,7 @@ const JS: Tier = Tier {
     calls: ["request.method()", "request.header('x-a')", "response.setStatus(201)", "response.setHeader('Content-Language', 'en')", "response.setContentType('text/plain')"],
     write_then_call: "function invoke(i){ obj.setAt('@P', 'k', 'v'); request.method(); return 'ran'; }",
     write_only: "function invoke(i){ obj.setAt('@P', 'k', 'v'); return 'ran'; }",
-    read: "function invoke(i){ try { return String(obj.getAt('@P', 'k')); } catch (e) { return 'none'; } }",
+    read: "function invoke(i){ try { var v = obj.getAt('@P', 'k'); return v === undefined || v === null ? 'none' : String(v); } catch (e) { return 'none'; } }",
     untouched: "function invoke(i){ return 'ran'; }",
 };
 
@@ -93,7 +93,7 @@ const PY: Tier = Tier {
     calls: ["request.method()", "request.header('x-a')", "response.set_status(201)", "response.set_header('Content-Language', 'en')", "response.set_content_type('text/plain')"],
     write_then_call: "def invoke(i):\n    obj.set_at('@P', 'k', 'v')\n    request.method()\n    return 'ran'\n",
     write_only: "def invoke(i):\n    obj.set_at('@P', 'k', 'v')\n    return 'ran'\n",
-    read: "def invoke(i):\n    try:\n        return str(obj.get_at('@P', 'k'))\n    except Exception:\n        return 'none'\n",
+    read: "def invoke(i):\n    try:\n        v = obj.get_at('@P', 'k')\n        return 'none' if v is None else str(v)\n    except Exception:\n        return 'none'\n",
     untouched: "def invoke(i):\n    return 'ran'\n",
 };
 

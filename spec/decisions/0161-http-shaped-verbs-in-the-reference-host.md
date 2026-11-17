@@ -177,10 +177,12 @@ Several of the draft's rules meet the engine as it stands:
     that imports either without `http=true` is refused `400 invalid-input` naming `http`. While the
     token is off, the import is refused as one the host does not grant.
   - **Script verbs.** A script verb's runner imports both interfaces (D16), so for a script verb only
-    the declaration counts. A setter called from a frame whose verb is not an HTTP verb is a sticky
-    `invalid-verb-response`, and `request.header` returns `invalid-input` for every name. Each
-    detail names the call actually made and the declaration it needs, for example
-    "response.setStatus is available only to a verb deployed with http=true".
+    the declaration counts. In a script verb deployed without `http=true`, any call of `request` or
+    `response`, `method()` included, ends the invocation `500` `trap` at the host boundary (draft
+    HTTP Verbs, "Verb code"). The frame's own verb decides: a non-HTTP callee composed from an HTTP
+    root traps, an HTTP callee composed from a plain root does not. The trap discards the frame's
+    buffered writes. The message names the call and the declaration it needs, for example
+    "request.method is available only to a verb deployed with http=true".
 - **D7 — An HTTP verb composes functions only, in this version.**
   - **At deployment.** `http=true` together with a declared call to a deployed action, or with a
     `*:` pattern, is refused `400 invalid-call-graph`.
@@ -408,7 +410,7 @@ Several of the draft's rules meet the engine as it stands:
   - **Mode `0x01`.** The runner never looks for `handle`, so an existing script with a function of
     that name keeps working. The guides, `restact.d.ts` and `restact.pyi` document `handle` and
     this rule.
-  - **The globals.** Both modes expose `request.method()`, `request.header()`, and
+  - **The globals.** Both modes expose (to an `http=true` verb) `request.method()`, `request.header()`, and
     `response.setStatus()`, `setHeader()` and `setContentType()` (Python: `set_status` and so on),
     through the host's rules. A script's own top-level `const response` or `let request` shadows the
     global in either mode, as a Python assignment does.

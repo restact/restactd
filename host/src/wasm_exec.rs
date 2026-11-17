@@ -133,6 +133,12 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.get-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
+        // A source-language verb deployed without `http=true` ends the invocation on any call of these.
+        "rest-act:plugin/request.method": trappable,
+        "rest-act:plugin/request.header": trappable,
+        "rest-act:plugin/response.set-status": trappable,
+        "rest-act:plugin/response.set-header": trappable,
+        "rest-act:plugin/response.set-content-type": trappable,
     },
 });
 
@@ -3903,11 +3909,13 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
 /// `request` for every frame (ADR-0161 D6, D12): `method()` is the frame's method (the entry's at an
 /// `invoke_http` root, else its kind's) and `header()` reads a declared name from the pairs the frame was handed.
 impl rest_act::plugin::request::Host for HostState {
-    fn method(&mut self) -> String {
-        self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string())
+    fn method(&mut self) -> wasmtime::Result<String> {
+        self.script_http_guard("request.method")?;
+        Ok(self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string()))
     }
-    fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
-        self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d))
+    fn header(&mut self, name: String) -> wasmtime::Result<std::result::Result<Option<String>, InvocationError>> {
+        self.script_http_guard("request.header")?;
+        Ok(self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d)))
     }
 }
 
@@ -3916,19 +3924,35 @@ impl HostState {
         let kind = self.kind;
         self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind))
     }
+
+    /// A script runner imports `request` and `response` for every verb, so only the frame's own
+    /// declaration counts: without `http=true` any call ends the invocation (draft HTTP Verbs).
+    fn script_http_guard(&self, call: &str) -> wasmtime::Result<()> {
+        use crate::http_verb::frame::Spelling;
+        match self.http.as_ref() {
+            Some(h) if !h.is_http() && h.spelling() != Spelling::Component => Err(wasmtime::Error::msg(format!(
+                "{call} is available only to a verb deployed with http=true"
+            ))),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The setters check each call against the deployed record and keep the first refusal for the
-/// frame (ADR-0161 D9, D11); a verb not deployed with `http=true` has no rules, so every call is refused.
+/// frame (ADR-0161 D9, D11); a Wasm verb not deployed with `http=true` has no rules, so every call is
+/// refused, and a script verb in that state traps.
 impl rest_act::plugin::response::Host for HostState {
-    fn set_status(&mut self, status: u16) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_status(status).map_err(|d| ie("invalid-verb-response", d))
+    fn set_status(&mut self, status: u16) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard("response.set_status")?;
+        Ok(self.http_frame().call_set_status(status).map_err(|d| ie("invalid-verb-response", d)))
     }
-    fn set_header(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_header(&name, &value).map_err(|d| ie("invalid-verb-response", d))
+    fn set_header(&mut self, name: String, value: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard("response.set_header")?;
+        Ok(self.http_frame().call_set_header(&name, &value).map_err(|d| ie("invalid-verb-response", d)))
     }
-    fn set_content_type(&mut self, value: String) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d))
+    fn set_content_type(&mut self, value: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard("response.set_content_type")?;
+        Ok(self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d)))
     }
 }
 

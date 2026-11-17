@@ -237,12 +237,12 @@ class Request:
 
     def header(self, name: str, /) -> Optional[str]:
         """A request header the verb declared in `request_headers`, matched case-insensitively, or None
-        when the request lacks it. An undeclared name, or any call in a verb not deployed with
-        `http=true`, raises."""
+        when the request lacks it. An undeclared name raises. In a verb not deployed with
+        `http=true`, any call of `request` or `response`, `method()` included, ends the call as a 500 `trap`."""
         ...
 
 class Response:
-    """The verb's own HTTP response. Only a verb deployed with `http=true` may use it; the host
+    """The verb's own HTTP response. Only a verb deployed with `http=true` may use it (any call otherwise ends the call as a 500 `trap`); the host
     refuses a status, header or content type the verb may not answer, and a refusal is final."""
 
     def set_status(self, status: int, /) -> None:

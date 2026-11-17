@@ -580,11 +580,12 @@ A code replacement and a rollback keep the declaration; a profile deployment sta
 
 ### Read the request
 
-The request body is the verb's input, as for any verb. Two more reads exist, in every tier:
+The request body is the verb's input, as for any verb. Two more reads exist:
 
 - `request.method()` is the method of the request that started this frame: `GET` for a function, `POST` for an
   action, or the data-plane method (`PUT`, `PATCH`, `DELETE`) when the verb is an accessor. A frame that no
-  request started, such as a composed call or a hook, sees `GET` or `POST` by its kind.
+  request started, such as a composed call or a hook, sees `GET` or `POST` by its kind. In a JavaScript or
+  Python verb deployed without `http=true`, calling it ends the call `500` `trap`.
 - `request.header(name)` is the value of a header field the verb declared in `request_headers`, or none when the
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
@@ -630,7 +631,7 @@ A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` 
 
 Any other key (for example `statusCode`) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
-`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call `request.header` or a setter; elsewhere a setter fails the call `500` `invalid-verb-response`. The globals are `request.method()`,
+`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
 `sdk/python/restact.pyi`. `handle` runs synchronously: do not make it `async`.

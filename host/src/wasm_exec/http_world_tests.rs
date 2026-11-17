@@ -172,15 +172,15 @@ fn request_method_is_the_kinds_and_header_refuses_every_name_boundedly() {
     use super::rest_act::plugin::request::Host as _;
     let (_store, exec) = super::store_read_fault_tests::setup_on(Arc::new(MemStore::new()));
     let mut st = super::store_read_fault_tests::frame(&exec, "alice");
-    assert_eq!(st.method(), "POST");
+    assert_eq!(st.method().expect("method"), "POST");
     st.kind = VerbKind::Function;
-    assert_eq!(st.method(), "GET");
-    let e = st.header("x-api-key".into()).expect_err("every name is refused");
+    assert_eq!(st.method().expect("method"), "GET");
+    let e = st.header("x-api-key".into()).expect("no trap").expect_err("every name is refused");
     assert_eq!(e.code, "invalid-input");
     assert!(e.message.contains("x-api-key") && e.message.contains("request_headers"), "{}", e.message);
     // 64 is not a multiple of 3, so the cut must back off to a char boundary.
     let long = "€".repeat(3 * 1024);
-    let e = st.header(long).expect_err("refused");
+    let e = st.header(long).expect("no trap").expect_err("refused");
     assert!(e.message.len() < 400, "the echoed name is bounded: {} bytes", e.message.len());
     assert!(e.message.contains(&"€".repeat(21)) && !e.message.contains(&"€".repeat(22)), "cut at 63 bytes: {}", e.message);
 }

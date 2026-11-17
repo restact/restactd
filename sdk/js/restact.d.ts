@@ -219,7 +219,7 @@ interface Console {
 }
 declare var console: Console;
 
-/** The request that started this call. A call that no HTTP request started sees a synthetic one. */
+/** The request that started this call. A call that no HTTP request started sees a synthetic one. In a verb not deployed with http=true, any call of request or response, method() included, ends the call as a 500 trap. */
 declare const request: {
   /** The method of the request, such as "GET" or "POST". */
   method(): string;
@@ -227,7 +227,7 @@ declare const request: {
   header(name: string): string | null;
 };
 
-/** The verb's own HTTP response. Only a verb deployed with http=true may set it; a setter the host refuses throws and fails the call. */
+/** The verb's own HTTP response. Only a verb deployed with http=true may set it (any call otherwise ends the call as a 500 trap); a setter the host refuses throws and fails the call. */
 declare const response: {
   /** Set the response status. A value that is not an integer from 0 to 65535 throws a TypeError, which the script may catch; the host refuses any other status outside its rules, and that refusal fails the call. */
   setStatus(status: number): void;

@@ -429,7 +429,7 @@ cell!(the_callee_frames_own_declaration_decides_the_trap, |st, tok, be| {
     let root_src = format!("function handle(i){{ return {{body: 'c=' + compose('{plain_kid}', '')}}; }}");
     let root = http_action(&st, &tok, &format!("&calls={plain_kid}"), &root_src).await;
     let o = post(&st, &tok, &root, &[]).await;
-    assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "[{be}] a plain callee's method() traps: {}", o.text);
+    assert_trap(&o, &format!("[{be}] a plain callee's method()"));
     assert!(!o.text.contains("c=GET") && !o.text.contains("c=POST"), "[{be}] the callee did not answer a method: {}", o.text);
 
     let http_kid = http_function(&st, &tok, "", "function handle(i){ return {body: request.method()}; }").await;
