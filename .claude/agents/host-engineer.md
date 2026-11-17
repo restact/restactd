@@ -2,6 +2,7 @@
 name: host-engineer
 description: Implements Rust changes in the restact workspace — the reference host (host/src/, host/tests/), the conformance runner (conformance/), the guest side (wit/, sdk/, examples/ incl. the js-runner/py-runner TCBs), and the scripts/Makefile wiring that builds them. Dispatch to make test-engineer's failing tests pass for any host, capability, executor, store, auth/policy, discovery or SDK change. Not for the `restact mcp` bridge (mcp-engineer) or docs-only work (docs-keeper).
 model: sonnet
+effort: high
 maxTurns: 400
 ---
 
