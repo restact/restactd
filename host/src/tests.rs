@@ -327,3 +327,6 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+
+#[cfg(test)]
+pub(crate) mod store_children_tests;
