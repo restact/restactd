@@ -24,14 +24,12 @@ for frame mode `0x03`, in which the runtime build runs an HTTP verb (ADR-0161), 
 Consequences and Residual risk that depend on them (requested by Nathan Byrd in restactd#1494 and
 restactd#1498; approved by Christopher Byrd, 2026-11-17).
 
-**Proposed amendment, pending a maintainer's approval (2026-11-17, requested by Nathan Byrd in
-restactd#1503).** D1, D2, D6, D7 and the host contract's H5 and H11 change, and H18 and H19 are new,
-so a host keeps one fuel budget for a composition tree. H19 is part of the proposal: a host may
-advertise `maxComputeUnits` only while it runs the H18 ledger and every frame that can join the tree
-draws from that one pool in one unit. The Alternatives, Consequences and Residual risk entries and
-the References change with them. The text below includes the proposal. It is not in force until a
-maintainer approves it, and on approval this paragraph becomes "Amended on <date> by <maintainer>".
-The header's version stays 1 and the standard WIT is untouched.
+**Amended** on 2026-11-17: D1, D2, D6, D7 and the host contract's H5 and H11, with H18 and H19 new,
+so a host keeps one fuel budget for a composition tree. H19: a host may advertise `maxComputeUnits` only
+while it runs the H18 ledger and every frame that can join the tree draws from that one pool in one unit.
+The Alternatives, Consequences, Residual risk and References change with them; the header's version stays
+1 and the standard WIT is untouched (requested by Nathan Byrd in restactd#1503; approved by Christopher
+Byrd, 2026-11-17).
 
 ## Context
 
