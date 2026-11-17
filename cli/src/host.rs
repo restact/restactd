@@ -1827,7 +1827,8 @@ mod tests {
             .await
             .unwrap();
         let captured = handle.await.unwrap();
-        assert!(captured.path.contains("calls=demo%3Agreet%2Cdemo%3Awave"));
+        // Each entry is encoded and the entries join on a raw comma: the host splits before it decodes.
+        assert!(captured.path.contains("calls=demo%3Agreet,demo%3Awave"), "{}", captured.path);
         assert!(captured.path.contains("produces=text%2Fplain"));
     }
 

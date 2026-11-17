@@ -1250,10 +1250,36 @@ mod tests {
         assert!(captured[2].path.contains("verb=demo%3Ashout"));
         assert!(captured[2].path.contains("kind=action"));
         assert!(captured[2].path.contains("lang=text%2Fjavascript"));
-        assert!(captured[2]
-            .path
-            .contains("calls=demo%3Agreet%2Cdemo%3Awave"));
+        assert!(
+            captured[2].path.contains("calls=demo%3Agreet,demo%3Awave"),
+            "{}",
+            captured[2].path
+        );
         assert!(captured[2].path.contains("produces=text%2Fplain"));
+    }
+
+    #[tokio::test]
+    async fn a_calls_entry_holding_a_comma_is_sent_as_a_percent_encoded_comma() {
+        let (url, handle) = mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_EMPTY.as_bytes()),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
+            (201, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Action,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            calls: Some(vec!["w,z:fn".to_string(), "demo:wave".to_string()]),
+            ..Default::default()
+        };
+        deploy_impl(&host.with_bearer(None), args, "default", false).await.unwrap();
+        let captured = handle.await.unwrap();
+        // The inner comma is `%2C`; only the separator between entries is raw.
+        assert!(captured[2].path.contains("calls=w%2Cz%3Afn,demo%3Awave"), "{}", captured[2].path);
     }
 
     #[tokio::test]
