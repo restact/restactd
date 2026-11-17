@@ -90,7 +90,7 @@ fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
 
 #[test]
 fn fs_root_identity_key_files_are_not_under_any_grant() {
-    // The post-layout-move shape: the store lives in <data-dir>/store, the identity key files sit beside it.
+    // The store lives in <data-dir>/store and the identity key files sit beside it, outside every grant.
     let key_files = [PathBuf::from("/srv/data/identity.key"), PathBuf::from("/srv/data/identity.key-id")];
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, key_files.to_vec())).unwrap();
     for k in &key_files {
@@ -124,7 +124,7 @@ fn d5_refuses_a_secret_beneath_the_fs_root() {
 
 #[test]
 fn d5_refuses_the_old_layout_with_the_identity_key_under_the_root() {
-    // Today's layout: root = data dir, so the identity key files inside it are readable from disk and boot must refuse.
+    // A store root that is the data directory itself puts the identity key files under the grant, so boot must refuse.
     for name in ["identity.key", "identity.key-id"] {
         let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec![Path::new("/srv/data").join(name)]));
         assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{name}: {r:?}");
@@ -314,14 +314,30 @@ fn describe_names_the_enabled_rights_and_only_those() {
 
 #[test]
 fn describe_names_what_stays_open() {
-    let d = |abi, store| ConfinePlan::for_worker(&inputs(abi, store, vec![])).unwrap().describe();
-    let d1 = d(1, StoreInputs::Mem);
+    let plan = |abi, store| ConfinePlan::for_worker(&inputs(abi, store, vec![])).unwrap();
+    // Without the socket filter the network residuals are Landlock's alone.
+    let d1 = plan(1, StoreInputs::Mem).without_socket_filter().describe();
     assert!(d1.contains("udp open") && d1.contains("tcp open"), "below ABI 4 TCP is open: {d1}");
-    let fs6 = d(6, StoreInputs::Mem);
+    let fs6 = plan(6, StoreInputs::Mem).without_socket_filter().describe();
     assert!(fs6.contains("udp open") && !fs6.contains("tcp open") && !fs6.contains("per-port"), "an Fs/Mem worker has no TCP at ABI 6: {fs6}");
-    let pg6 = d(6, StoreInputs::Pg { port: 5432, extra_read: vec![] });
-    assert!(pg6.contains("tcp per-port, any address"), "a PG worker's port is not bound to an address: {pg6}");
+    let pg6 = plan(6, StoreInputs::Pg { port: 5432, extra_read: vec![] }).describe();
+    assert!(pg6.contains("tcp per-port, any address") && pg6.contains("udp open"), "a PG worker's port is not bound to an address: {pg6}");
     assert!(d1.contains("unscoped") && !fs6.contains("unscoped"), "ABI below 6 does not scope signals: {d1} / {fs6}");
+}
+
+#[test]
+fn a_filtered_fs_or_mem_line_claims_no_network_reach_and_never_ends_in_an_empty_list() {
+    for abi in [1, 6, 9] {
+        for store in [StoreInputs::Mem, StoreInputs::Fs { root: "/srv/data/store".into() }] {
+            let l = ConfinePlan::for_worker(&inputs(abi, store, vec![])).unwrap().describe();
+            assert!(l.contains("no sockets"), "abi {abi}: {l}");
+            assert!(!l.contains("udp open") && !l.contains("tcp open") && !l.contains("per-port"), "the filter refuses every socket, so the line names no network reach (abi {abi}): {l}");
+            assert!(!l.contains("; )") && !l.contains("()"), "an empty residual list leaves no empty half (abi {abi}): {l}");
+        }
+    }
+    let l9 = ConfinePlan::for_worker(&inputs(9, StoreInputs::Mem, vec![])).unwrap().describe();
+    let landlock = l9.split("; seccomp").next().unwrap();
+    assert!(landlock.starts_with("landlock abi 9 or newer (fs") && landlock.ends_with(')') && !landlock.contains(';'), "ABI 9 leaves nothing open for a socketless worker: {l9}");
 }
 
 #[test]
@@ -341,6 +357,18 @@ fn describe_names_pathname_unix_sockets_as_open_below_abi_9() {
     let d = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Mem, vec![])).unwrap().describe();
     assert!(d(8).contains("pathname unix sockets open"), "{}", d(8));
     assert!(!d(9).contains("pathname unix sockets"), "ABI 9 handles them: {}", d(9));
+}
+
+// ---- the spawner check ----
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_whose_recorded_parent_is_not_its_parent_refuses() {
+    let parent = crate::confine::parent_pid().expect("a parent");
+    assert!(crate::confine::spawner_alive(parent), "the recorded spawner is the parent");
+    // A live process that is not the parent, such as this one, does not count: only the parent proves the server lives.
+    assert!(!crate::confine::spawner_alive(std::process::id()), "a live pid that is not the parent is refused");
+    assert!(!crate::confine::spawner_alive(parent.wrapping_add(1_000_003)), "a pid that is not the parent is refused");
 }
 
 // ---- the wire and the boot probe's decision ----
@@ -787,9 +815,11 @@ mod socket_filter {
     #[test]
     fn an_fs_worker_may_create_no_inet_socket_of_any_kind() {
         let Some(r) = run_socket_probe("fs") else { return };
+        // The denials below prove the filter only where the sandbox itself still offers the sockets.
         for n in ["inet_tcp", "inet_udp"] {
             if r[&format!("before:{n}")] != "ok" {
-                eprintln!("note: `{n}` is not creatable even before the filter here; its refusal below is the sandbox's");
+                eprintln!("SKIP: `{n}` is not creatable even before the filter here ({}), so a refusal would prove nothing", r[&format!("before:{n}")]);
+                return;
             }
         }
         assert_denied(

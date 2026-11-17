@@ -584,12 +584,13 @@ impl ProcessExecutor {
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
-            confinement: crate::confine::WireConfinement::Skip,
+            confinement: crate::confine::WireConfinement::Undecided,
         })
     }
 
     /// The plan each worker applies to itself, or `None` to run workers unconfined (mode `off`, or `best-effort`
-    /// on a kernel that cannot apply it). Boot decides; a worker never re-decides.
+    /// on a kernel that cannot apply it). Boot decides; a worker never re-decides. Until this is called the executor
+    /// hands over no decision and its workers refuse, so a forgotten call fails closed.
     pub(crate) fn set_confinement(&mut self, plan: Option<crate::confine::ConfinePlan>) {
         self.confinement = plan.map_or(crate::confine::WireConfinement::Skip, crate::confine::WireConfinement::Apply);
     }
@@ -2125,6 +2126,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(data)).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(host);
         Some(pe)
     }
@@ -2219,7 +2221,8 @@ mod tests {
         let cfg = cc_tiny_cfg(dir.path());
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         // The default key is the 32 bytes in <root>/key.
         let key = std::fs::read(cfg.root().join("key")).unwrap();
         assert_eq!(key.len(), 32);
@@ -2260,7 +2263,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         assert_eq!(pe.worker_command().get_args().count(), 0, "worker takes no argv (restact#478)");
     }
 
@@ -2284,7 +2288,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         assert_eq!(
             database_url_in(&pe.worker_command()),
             Some(None),
@@ -2299,7 +2304,8 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         // `data_dir: None` is how the parent says "I run the PostgreSQL backend".
-        let pe = ProcessExecutor::new(inner, None).unwrap();
+        let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_confinement(None);
         assert!(
             !matches!(database_url_in(&pe.worker_command()), Some(None)),
             "a PostgreSQL parent's worker reaches the verbs through the shared database: \
@@ -2419,8 +2425,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
             .unwrap();
+        pe.set_confinement(None);
         Some((pe, dir))
     }
 
@@ -2655,6 +2662,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(host);
         Some((pe, dir))
     }
@@ -2680,6 +2688,33 @@ mod tests {
         pe.set_advertised_features(Arc::new(std::collections::BTreeSet::from(["event-subscriptions".to_string()])));
         let r = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new());
         assert!(!format!("{r:?}").contains("unsupported-feature"), "{r:?}");
+    }
+
+    /// An executor nobody told about confinement hands its workers no decision, and a worker refuses that rather
+    /// than run unconfined.
+    #[test]
+    fn a_worker_of_an_executor_without_a_confinement_decision_refuses() {
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        pe.deploy("pw:undecided", &demo, opts()).expect("deploy");
+        let anon = Principal::anonymous();
+        let refused = pe.invoke("pw:undecided", Some(VerbKind::Action), &anon, b"echo hi".to_vec());
+        assert!(refused.is_err(), "a worker with no confinement decision must not run the verb: {refused:?}");
+        // Control: the same executor, told to skip, runs it.
+        pe.set_confinement(None);
+        let out = pe.invoke("pw:undecided", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
+        assert!(String::from_utf8_lossy(&out).contains("hi"));
     }
 
     #[test]
@@ -2752,6 +2787,7 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(host);
         let anon = Principal::anonymous();
 
@@ -3060,6 +3096,7 @@ mod tests {
         }
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(host);
         pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
         let src = r#"function invoke(i) {
@@ -3121,6 +3158,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(host);
         pe.deploy("pw:reap", &demo, opts()).expect("deploy");
 
@@ -3199,6 +3237,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(host);
         let mut o = opts();
         o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
@@ -3393,6 +3432,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(std::path::PathBuf::from("/bin/echo"));
 
         let workers = capture_worker_span(|| {
@@ -3434,6 +3474,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(std::path::PathBuf::from("/bin/echo"));
 
         // > the pipe's 64 KiB capacity — guarantees the write blocks (or is
@@ -3481,6 +3522,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         let nonexistent = dir.path().join("no-such-restactd-binary");
         assert!(!nonexistent.exists(), "fixture bug: path must not exist");
         pe.set_exe(nonexistent);
@@ -3511,6 +3553,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
 
         // A minimal self-terminating "worker": the kernel execs it directly
         // off its shebang line (`Command::new` passes no args), and it dies
@@ -4134,6 +4177,7 @@ mod tests {
             let mut pe =
                 ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
                     .unwrap();
+            pe.set_confinement(None);
             pe.deploy("wrk:notag", &demo, opts()).expect("deploy");
 
             // A minimal "worker" that speaks the wire protocol (valid,
@@ -4200,6 +4244,7 @@ mod tests {
         inner.set_quotas(Some(500), None); // one 1000-fuel hook run is over the cap
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
 
         let mut hook_opts = opts();
@@ -4226,7 +4271,8 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(None, Some(0));
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         let err = pe
             .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
             .expect_err("a zero calls cap refuses before dispatch");
@@ -4292,6 +4338,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
         (pe, dir)
     }
@@ -4472,6 +4519,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
         (pe, dir, started, go, store)
     }
@@ -4769,6 +4817,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
         let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
 
         let peer_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -4832,6 +4881,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
         let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
 
         let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
@@ -4898,6 +4948,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
         let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
 
         let mut holder = rt.block_on(crate::pg::test_support::raw_connect(&scratch_url)).expect("holder connection");
@@ -5142,6 +5193,7 @@ mod tests {
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // far below the verb's fuel limit
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script.clone());
         pe.set_stdout_limit(4 * 1024);
         let write_script = |body: &str| {
@@ -5232,6 +5284,7 @@ mod tests {
         inner.set_quotas(Some(500), None);
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
 
         // The peer's record goes straight into the store, behind this node's registry.
@@ -5509,7 +5562,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(tmp.path())).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+        pe.set_confinement(None);
         let cmd = pe.worker_command();
         let envs: Vec<_> = cmd.get_envs().collect();
         for name in [

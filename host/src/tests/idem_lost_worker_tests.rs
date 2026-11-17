@@ -49,6 +49,7 @@ impl Host {
         let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+        pe.set_confinement(None);
         crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
         pe.set_exe(exe(dir.path()));
         pe.set_worker_timeout_ms(kill_ms);
@@ -143,8 +144,8 @@ async fn a_worker_lost_with_no_reply_leaves_the_key_accepted_and_a_resend_never_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_killed_after_its_commit_leaves_the_key_accepted_and_a_resend_never_reruns() {
     let (Some(wasm), real) = (guest(OPS), real_worker()) else { return };
-    // The real worker runs and commits; its reply is discarded and the process then outlives the kill.
-    let body = format!("echo x >> '{{count}}'\n'{}' \"$@\" > /dev/null\nexec sleep 120", real.display());
+    // The real worker runs and commits; its reply is discarded, so the parent never sees one.
+    let body = format!("echo x >> '{{count}}'\nexec '{}' \"$@\" > /dev/null", real.display());
     let h = Host::isolated(3_000, |d| script(d, "commit-then-lost.sh", &body));
     deploy(&h.st, "cw/{id}:probe", 30_000, &wasm).await;
 

@@ -31418,8 +31418,9 @@ async fn accessor_advisory_under_process_isolation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = WasmtimeExecutor::new(store).expect("executor");
-    let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
         .expect("process executor");
+    pe.set_confinement(None);
     let st = mk_state(Arc::new(pe), Some(TEST_SECRET.to_vec()), Default::default());
     let (alice, _) = alice_bob();
     let a = Some(alice.as_str());
@@ -31442,7 +31443,9 @@ mod route_executor_quota {
     /// the parent, so only the delegation to the in-process executor is under test.
     fn route_for(exec: WasmtimeExecutor, requester: crate::auth::Principal, process: bool) -> crate::RouteExecutor {
         let exec: Arc<dyn crate::executors::Executor> = if process {
-            Arc::new(crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor"))
+            let mut pe = crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor");
+            pe.set_confinement(None);
+            Arc::new(pe)
         } else {
             Arc::new(exec)
         };

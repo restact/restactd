@@ -3057,6 +3057,7 @@ mod tests {
         let bus = inner.event_bus();
         bus.set_transport(pg.event_transport.clone());
         let mut pe = crate::process_exec::ProcessExecutor::new(inner, None).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(script);
         let pe = Arc::new(pe);
         let fx = crate::tests::replay_floor_tests::Fx::over(pg.store.clone(), pe.clone(), bus, false);

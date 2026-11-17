@@ -1,9 +1,10 @@
 //! The worker's `socket()` filter (ADR-0177): the part of the network Landlock's TCP rules do not reach.
 //!
 //! Landlock handles TCP `connect` only, so a confined worker could still open UDP, MPTCP, SCTP, raw and packet
-//! sockets. This seccomp filter refuses those at creation. It is built as data (a rule table), compiled by
-//! `seccompiler` to a classic BPF program and installed after the Landlock domain, in the same single-threaded
-//! window. A refusal returns `EACCES`; nothing is killed. Every syscall the table does not name is allowed.
+//! sockets. This seccomp filter refuses those at creation, and refuses `socketpair` for every family but
+//! `AF_UNIX`. It is built as data (a rule table), compiled by `seccompiler` to a classic BPF program and installed
+//! after the Landlock domain, in the same single-threaded window. A refusal returns `EACCES`; nothing is killed.
+//! Every syscall the table does not name is allowed.
 //!
 //! `io_uring` is refused outright: `IORING_OP_SOCKET` creates a socket without a `socket()` call, so leaving it
 //! open would bypass the rules below.
@@ -62,6 +63,9 @@ pub(super) fn rule_table(kind: SocketFilter) -> Result<Rules, String> {
         SocketFilter::Database => database_socket_denials()?,
     };
     table.insert(libc::SYS_socket, denials);
+    // `socketpair` reaches the same family `create()` paths (and module autoload) as `socket`; std, tokio and mio only
+    // ever pair `AF_UNIX`, so any other family is refused for both kinds.
+    table.insert(libc::SYS_socketpair, vec![rule(vec![cond(0, SeccompCmpOp::Ne, libc::AF_UNIX as u64)?])?]);
     for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
         table.insert(nr, Vec::new());
     }
@@ -178,10 +182,29 @@ mod tests {
     fn a_syscall_the_table_does_not_name_is_allowed_and_a_foreign_arch_is_killed() {
         for kind in [SocketFilter::NoSockets, SocketFilter::Database] {
             let prog = program(kind).unwrap();
-            for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_openat, libc::SYS_connect, libc::SYS_socketpair] {
+            for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_openat, libc::SYS_connect] {
                 assert_eq!(eval(&prog, ARCH, nr, [0; 3]), ALLOW, "{kind:?}: syscall {nr}");
             }
             assert_eq!(eval(&prog, 3, libc::SYS_read, [0; 3]), libc::SECCOMP_RET_KILL_PROCESS, "{kind:?}: another ABI is not trusted");
+        }
+    }
+
+    fn socketpair(kind: SocketFilter, domain: i32, ty: u64, proto: i32) -> u32 {
+        eval(&program(kind).unwrap(), ARCH, libc::SYS_socketpair, [domain as i64 as u64, ty, proto as i64 as u64])
+    }
+
+    #[test]
+    fn socketpair_is_allowed_for_unix_only_and_for_both_kinds() {
+        for kind in [SocketFilter::NoSockets, SocketFilter::Database] {
+            for flags in [0, NONBLOCK | CLOEXEC] {
+                for ty in [libc::SOCK_STREAM as u64, libc::SOCK_DGRAM as u64, libc::SOCK_SEQPACKET as u64] {
+                    assert_eq!(socketpair(kind, libc::AF_UNIX, ty | flags, 0), ALLOW, "{kind:?}: a unix pair of type {ty}|{flags:#o}");
+                }
+            }
+            for domain in [libc::AF_UNSPEC, libc::AF_INET, libc::AF_INET6, libc::AF_TIPC, libc::AF_RDS, libc::AF_NETLINK, libc::AF_VSOCK, libc::AF_PACKET] {
+                assert_eq!(socketpair(kind, domain, libc::SOCK_STREAM as u64, 0), REFUSED, "{kind:?}: family {domain} is refused");
+            }
+            assert_eq!(socketpair(kind, libc::AF_INET, 6, libc::IPPROTO_SCTP), REFUSED, "{kind:?}: an SCTP pair");
         }
     }
 
@@ -237,6 +260,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_stream_and_datagram_inet_sockets_with_their_own_protocols_pass_for_every_type_and_flag_set() {
+        let protos = [0, libc::IPPROTO_TCP, libc::IPPROTO_UDP, libc::IPPROTO_SCTP, 262, 255];
+        for domain in [libc::AF_INET, libc::AF_INET6] {
+            for ty in 0..=15u64 {
+                for flags in [0, NONBLOCK, CLOEXEC, NONBLOCK | CLOEXEC] {
+                    for proto in protos {
+                        let want_allowed = match ty {
+                            1 => proto == 0 || proto == libc::IPPROTO_TCP,
+                            2 => proto == 0 || proto == libc::IPPROTO_UDP,
+                            _ => false,
+                        };
+                        let want = if want_allowed { ALLOW } else { REFUSED };
+                        let what = format!("domain {domain} type {ty}|{flags:#o} protocol {proto}");
+                        assert_eq!(socket(SocketFilter::Database, domain, ty | flags, proto), want, "database: {what}");
+                        assert_eq!(socket(SocketFilter::NoSockets, domain, ty | flags, proto), REFUSED, "no sockets: {what}");
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_x32_numbering_of_socket_follows_the_same_rules() {
@@ -244,6 +289,9 @@ mod tests {
         let socket32 = |domain: i32, ty: u64, proto: i32| eval(&prog, ARCH, libc::SYS_socket | X32_BIT, [domain as u64, ty, proto as u64]);
         assert_eq!(socket32(libc::AF_INET, 1, 262), REFUSED);
         assert_eq!(socket32(libc::AF_INET, 1, 0), ALLOW);
+        let pair32 = |domain: i32| eval(&prog, ARCH, libc::SYS_socketpair | X32_BIT, [domain as u64, 1, 0]);
+        assert_eq!(pair32(libc::AF_UNIX), ALLOW);
+        assert_eq!(pair32(libc::AF_TIPC), REFUSED);
         let none = program(SocketFilter::NoSockets).unwrap();
         assert_eq!(eval(&none, ARCH, libc::SYS_socket | X32_BIT, [libc::AF_INET as u64, 1, 0]), REFUSED);
     }

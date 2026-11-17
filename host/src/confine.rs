@@ -287,11 +287,16 @@ impl ConfinePlan {
             rights.push("resolve-unix");
         }
         // What the domain does not cover, so the boot line is not read as more than it is.
-        let mut open = vec!["udp open"];
-        if !self.handles_tcp {
-            open.push("tcp open");
-        } else if !self.tcp_connect_ports.is_empty() {
-            open.push("tcp per-port, any address");
+        // The socket filter refuses every `socket()` of a `NoSockets` plan, so UDP and TCP reach are named only
+        // where the filter does not cover them: a database worker, or a plan whose filter could not install.
+        let mut open = Vec::new();
+        if self.socket_filter != Some(SocketFilter::NoSockets) {
+            open.push("udp open");
+            if !self.handles_tcp {
+                open.push("tcp open");
+            } else if !self.tcp_connect_ports.is_empty() {
+                open.push("tcp per-port, any address");
+            }
         }
         if !self.scope_signal {
             open.push("signals and abstract unix sockets unscoped");
@@ -301,7 +306,7 @@ impl ConfinePlan {
         }
         // The crate cannot tell a newer kernel apart, so the cap reads as "or newer" and no kernel number is shown.
         let abi = if a >= CRATE_MAX_ABI { format!("{a} or newer") } else { a.to_string() };
-        let landlock = format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", "));
+        let landlock = if open.is_empty() { format!("landlock abi {abi} ({})", rights.join(", ")) } else { format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", ")) };
         match self.socket_filter {
             Some(f) => format!("{landlock}; seccomp socket filter ({}, no MPTCP, SCTP or io_uring)", f.summary()),
             None => landlock,
@@ -597,22 +602,11 @@ pub(crate) fn parent_pid() -> Option<u32> {
     }
 }
 
-/// Whether `pid` still names a live process, or is this process's parent. A worker started through a wrapper
-/// (the test seam for a stand-in worker binary) has the wrapper as its parent, not the server that wrote the pid.
+/// Whether `pid`, the server that wrote the request, is still this worker's parent. Once the server dies the worker
+/// is reparented, so only an exact match proves the server is alive: a liveness probe of the recorded pid would
+/// accept a zombie or a reused pid, and the worker would outlive the server it must not outlive.
 pub(crate) fn spawner_alive(pid: u32) -> bool {
-    if parent_pid() == Some(pid) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Some(p) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else { return false };
-        // EPERM still means the process exists.
-        !matches!(rustix::process::test_kill_process(p), Err(e) if e != rustix::io::Errno::PERM)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    parent_pid() == Some(pid)
 }
 
 // ---- the boot probe ----

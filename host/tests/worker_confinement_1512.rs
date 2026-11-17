@@ -127,7 +127,7 @@ fn required_under_process_isolation_boots_and_the_boot_line_lists_the_rights() {
     let l = line.to_lowercase();
     assert!(l.contains("landlock") && l.contains("abi"), "the boot line names the mechanism and the ABI: {line}");
     assert!(l.contains("tcp") && l.contains("signal"), "the boot line lists the enabled rights (ABI 6+ here): {line}");
-    assert!(l.contains("udp open"), "the boot line names what stays open: {line}");
+    assert!(l.contains("no sockets") && !l.contains("udp open"), "a filesystem host's workers can open no socket, so the line names no network reach: {line}");
     assert!(line.trim_end().ends_with("=required)"), "the boot line ends with the mode: {line}");
 }
 
@@ -231,6 +231,8 @@ fn best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it() {
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), SECCOMP_UNAVAILABLE]);
     let warned = log.lines().any(|l| l.to_lowercase().contains("warning") && l.to_lowercase().contains("seccomp"));
     assert!(warned, "best-effort names the missing socket filter in a warning; log: {log}");
+    let line = log.lines().find(|l| l.contains("landlock abi")).unwrap_or_else(|| panic!("the fallback still prints its boot line; log: {log}"));
+    assert!(line.contains("udp open") && !line.contains("seccomp"), "without the filter UDP really is open, and the line says so: {line}");
     let (_h2, log2) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), SECCOMP_UNAVAILABLE]);
     assert!(!log2.to_lowercase().contains("seccomp"), "off never probes the filter; log: {log2}");
 }

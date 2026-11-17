@@ -162,6 +162,7 @@ impl W {
             Some(dir.path().to_str().expect("utf8").to_string()),
         )
         .expect("process executor");
+        pe.set_confinement(None);
         pe.set_exe(host);
         let st =
             crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());

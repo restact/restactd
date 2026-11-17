@@ -167,6 +167,7 @@ fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     ));
     inner.set_compile_scheduler(Scheduler::new(pool, PARENT_CPU_SECONDS));
     let mut pe = ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
+    pe.set_confinement(None);
     pe.set_exe(if wrap { wrapper_exe(dir.path(), &real) } else { real });
     Host { pe: Arc::new(pe), dir, cache: seed.cache() }
 }
@@ -306,6 +307,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
         inner.set_compile_mode(CompileMode::Child(ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS)));
         inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
         let mut pe = ProcessExecutor::new(inner, Some(data.to_string_lossy().into_owned())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(wrapper_exe(dir.path(), &real));
         Host { pe: Arc::new(pe), dir, cache: cache.clone() }
     };
