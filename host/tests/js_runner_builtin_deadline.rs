@@ -947,7 +947,7 @@ reentrancy_cases! {
     reentrancy_proxy_own_keys => "(function () { var k = []; for (var i = 0; i < 4000; i++) k.push('' + i); globalThis.k = k; return new Proxy({}, { ownKeys: () => k }); })()", "k.length = 0", "Reflect.ownKeys(v)";
     reentrancy_regexp_replace_delete => big!(15), "void 0", "v.replace(/a(?:a{0,4000}b)?/g, '')";
     reentrancy_regexp_back_reference => big!(14), "void 0", "/(a*)\\1b/.test(v)";
-    reentrancy_regexp_short_back_references => concat!("(function () { globalThis.re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s; return s; })()"), "void 0", "re.test(v)";
+    reentrancy_regexp_short_back_references => "(function () { globalThis.re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s; return s; })()", "void 0", "re.test(v)";
     // A native consumer of a built-in iterator, bare and under a catch that must not run.
     reentrancy_iterator_holey_fast_array => "(function () { globalThis.a = []; a.length = 2 ** 32 - 1; return a.keys(); })()", "a.length = 0", "v.includes(-1)";
     reentrancy_iterator_holey_fast_array_caught => "(function () { globalThis.a = []; a.length = 2 ** 32 - 1; return a.keys(); })()", "a.length = 0", "try { v.includes(-1); } catch (e) { log('cb'); }";

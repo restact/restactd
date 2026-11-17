@@ -12,8 +12,9 @@ character, and never reached the handler: a 4 MiB string was 100 to
 3,000M fuel between two reads of the clock, and a loop of calls earned
 one unit per call.
 
-Each loop now runs a chunk of 2,048 characters at a time and charges
-it, with the helper typed arrays use, in fuel as measured on
+Each loop now runs a chunk at a time (2,048 characters; 512 for
+RegExp.escape and the final-sigma scans) and charges it, with the
+helper typed arrays use, in fuel as measured on
 wasm32-wasip2. The charge is by the characters read and, where the
 cost depends on it, by the class of the character, taken from a
 branch the loop already makes: the output it wrote beyond the input
