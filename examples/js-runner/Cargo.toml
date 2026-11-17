@@ -17,10 +17,9 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # see the committed Cargo.lock) and its surface minimal. `default = ["std"]` is
 # all we want. DO NOT enable `rust-alloc`/`allocator`: they move QuickJS onto the
 # Rust allocator and silently NO-OP `Runtime::set_memory_limit`, which is
-# load-bearing defense-in-depth here (see `new_runtime` in lib.rs). Reviewing
-# THIS LINE is the only guard on that: measured 2026-09-15, a runner built with
-# the cap raised to 1 GiB behaves identically end-to-end (the host's outer ~32 MiB
-# wasm ceiling masks it), so no black-box test can catch the cap going away. The
+# load-bearing: the host's outer wasm limiter is larger, so only this cap makes an
+# allocation failure a catchable JS error. The native heap-cap test in src/heap_cap_tests.rs
+# and the heap-cap check in scripts/spike-smoke.sh fail if the cap goes away. The
 # resolved feature set must stay exactly `std` — check it with
 # `cargo tree -e features --target wasm32-wasip2` on every bump.
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
