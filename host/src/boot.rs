@@ -885,7 +885,7 @@ fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
 /// What sqlx reads at connect time: the socket the URL names, the URL's TLS file parameters and the libpq
 /// variables. TLS verifies against bundled roots, so there is no system trust store to list; sqlx's password
 /// lookup falls back to `$HOME/.pgpass` when `PGPASSFILE` is not set. `env` is the variable lookup, injected for tests.
-#[cfg(feature = "postgres")]
+#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
 pub(crate) fn pg_extra_read(url: &str, socket: Option<&std::path::Path>, env: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
     let mut extra_read: Vec<std::path::PathBuf> = Vec::new();
     if let Some(sock) = socket {

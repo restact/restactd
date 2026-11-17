@@ -227,7 +227,6 @@ fn a_pg_plan_grants_no_trust_store() {
     }
 }
 
-#[cfg(feature = "postgres")]
 #[test]
 fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
@@ -238,6 +237,23 @@ fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     assert!(with_file.contains(&PathBuf::from("/run/secrets/pgpass")) && !with_file.contains(&PathBuf::from("/home/svc/.pgpass")), "{with_file:?}");
     let trust = crate::boot::pg_extra_read(url, None, env(&[("SSL_CERT_FILE", "/etc/ssl/x.pem"), ("SSL_CERT_DIR", "/etc/ssl/certs")]));
     assert!(trust.iter().all(|p| !p.starts_with("/etc/ssl")), "the bundled roots need no trust-store variable: {trust:?}");
+}
+
+// ---- the boot wiring ----
+
+#[test]
+fn boot_hands_the_workers_a_plan_whose_first_grant_is_the_compile_child_binary() {
+    if kernel_abi().is_none() {
+        eprintln!("SKIP: Landlock is not available on this kernel");
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let exe = PathBuf::from("/usr/bin/restactd-compile-child");
+    let plan = crate::boot::plan_worker_confinement(ConfinementMode::Required, data.path().to_str(), None, None, exe.clone())
+        .expect("plan")
+        .expect("required with Landlock present returns the plan the workers apply");
+    assert_eq!(plan.fs[0].path, exe, "the compile handoff's binary is the first grant, so the child's exec and the grant name one file");
+    assert!(plan.fs[0].read && plan.fs[0].exec && !plan.fs[0].write);
 }
 
 // ---- Mem ----
@@ -343,14 +359,47 @@ fn probe_child() {
     println!("PROBE-DONE abi={abi}");
 }
 
+/// Kills and reaps its child on drop, so a failed assertion or a hang leaves no process behind.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `cmd` to completion within 30 s, killing and reaping it past that; returns its stdout and stderr.
+fn output_within_deadline(mut cmd: std::process::Command) -> (String, String) {
+    use std::io::Read;
+    let mut child = Reaped(cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("spawn the probe child"));
+    let (out, err) = (child.0.stdout.take().unwrap(), child.0.stderr.take().unwrap());
+    let (otx, orx) = std::sync::mpsc::channel::<String>();
+    let (etx, erx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::BufReader::new(out).read_to_string(&mut s);
+        let _ = otx.send(s);
+    });
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::BufReader::new(err).read_to_string(&mut s);
+        let _ = etx.send(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the probe child did not finish within 30 s");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let recv = |rx: std::sync::mpsc::Receiver<String>| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+    (recv(orx), recv(erx))
+}
+
 fn run_probe(spec: &str) -> std::collections::BTreeMap<String, String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::confine_tests::probe_child", "--nocapture", "--test-threads=1"])
-        .env(PROBE_ENV, spec)
-        .output()
-        .expect("re-exec the test binary");
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(text.contains("PROBE-DONE"), "the probe child did not finish; stdout: {text}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "tests::confine_tests::probe_child", "--nocapture", "--test-threads=1"]).env(PROBE_ENV, spec);
+    let (text, err) = output_within_deadline(cmd);
+    assert!(text.contains("PROBE-DONE"), "the probe child did not finish; stdout: {text}\nstderr: {err}");
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.rsplit(' ').next().unwrap_or(k).to_string(), v.split_whitespace().next().unwrap_or("").to_string())).collect()
 }
 
@@ -374,9 +423,15 @@ fn confined_probe(store: &str) {
     let (db_port, other_port) = (db.local_addr().unwrap().port(), other.local_addr().unwrap().port());
     let r = run_probe(&format!("{}|{}|{db_port}|{other_port}|{store}", data.path().display(), canary.display()));
     // Every probe must be open beforehand, else a denial proves nothing.
-    // `mem` is left out: Yama's ptrace_scope can refuse it before any domain, so its baseline proves nothing either way.
     for k in ["environ", "maps", "fd", "canary", "kill", "tcp_db", "tcp_other", "data_write", "data_read"] {
         assert_eq!(r[&format!("before:{k}")], "allowed", "baseline {k} must be open before the domain");
+    }
+    // `mem` needs ptrace attach, which Yama refuses outside a descendant when ptrace_scope >= 1, before any domain:
+    // its baseline is only meaningful at 0, and the after-check below stays either way.
+    if std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").map_or(true, |v| v.trim() == "0") {
+        assert_eq!(r["before:mem"], "allowed", "baseline mem must be open before the domain");
+    } else {
+        eprintln!("note: Yama ptrace_scope >= 1, so the `mem` cell is weak here (denied before the domain too)");
     }
     for k in ["environ", "maps", "mem", "fd"] {
         assert_eq!(r[&format!("after:{k}")], "denied", "a confined child must not reach the parent's /proc/<ppid>/{k}");
@@ -477,31 +532,59 @@ fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let mut holder = std::process::Command::new(&exe)
-        .args(["--exact", "tests::confine_tests::holder_child", "--nocapture", "--test-threads=1"])
-        .env(HOLD_ENV, "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn the holder");
-    let mut out = std::io::BufReader::new(holder.stdout.take().unwrap());
-    let pid = loop {
-        let mut line = String::new();
-        assert!(out.read_line(&mut line).unwrap() > 0, "the holder exited before it was ready");
-        // libtest prints "test <name> ... " before the test's own output, so the marker is not at the line start.
-        if let Some((_, p)) = line.trim().split_once("HOLD-READY ") {
-            break p.to_string();
+    let mut holder = Reaped(
+        std::process::Command::new(&exe)
+            .args(["--exact", "tests::confine_tests::holder_child", "--nocapture", "--test-threads=1"])
+            .env(HOLD_ENV, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the holder"),
+    );
+    // The holder's stdout is read on a thread so a holder that never announces itself times out instead of hanging.
+    let out = holder.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            // libtest prints "test <name> ... " before the test's own output, so the marker is not at the line start.
+            if let Some((_, p)) = line.trim().split_once("HOLD-READY ") {
+                let _ = tx.send(p.to_string());
+                return;
+            }
         }
-    };
-    let peer = std::process::Command::new(&exe)
-        .args(["--exact", "tests::confine_tests::peer_child", "--nocapture", "--test-threads=1"])
-        .env(PEER_ENV, &pid)
-        .output()
-        .expect("run the peer");
-    drop(holder.stdin.take());
-    let _ = holder.wait();
-    let text = String::from_utf8_lossy(&peer.stdout).to_string();
-    assert!(text.contains("PROBE-DONE"), "the peer did not finish; stdout: {text}\nstderr: {}", String::from_utf8_lossy(&peer.stderr));
+    });
+    let pid = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the holder announced its pid within 15 s");
+    let mut peer = Reaped(
+        std::process::Command::new(&exe)
+            .args(["--exact", "tests::confine_tests::peer_child", "--nocapture", "--test-threads=1"])
+            .env(PEER_ENV, &pid)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run the peer"),
+    );
+    let peer_out = peer.0.stdout.take().unwrap();
+    let peer_err = peer.0.stderr.take().unwrap();
+    let (otx, orx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::BufReader::new(peer_out), &mut s);
+        let _ = otx.send(s);
+    });
+    let (etx, erx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::BufReader::new(peer_err), &mut s);
+        let _ = etx.send(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while peer.0.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "the peer did not finish within 30 s");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let text = orx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+    let err = erx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+    assert!(text.contains("PROBE-DONE"), "the peer did not finish; stdout: {text}\nstderr: {err}");
     assert!(text.contains("peer:before=allowed"), "baseline: an unconfined process reads the holder's environ; {text}");
     assert!(text.contains("peer:after=denied"), "a process in its own domain must not read a sibling domain's environ; {text}");
 }
