@@ -280,8 +280,8 @@ run_instructions_round() {
 run_ancestor_claim_round() {
   say "M7 — put_object above another principal's object: a tool error carrying the 409 ancestor-claim refusal"
   local ALICE_AG BOB_AG
-  ALICE_AG=$(mint '{"sub":"alice","exp":9999999999}')
-  BOB_AG=$(mint '{"sub":"bob","exp":9999999999}')
+  ALICE_AG=$(mint_sub alice)
+  BOB_AG=$(mint_sub bob)
 
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
 
