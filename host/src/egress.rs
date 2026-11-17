@@ -1550,9 +1550,9 @@ fn audit(
 ///
 /// Callers today: [`audit_line`] below (the original caller — `connector`,
 /// `method`, `path_and_query`, none of them followed by another field this
-/// escaper needs to protect from), `llm.rs`'s `llm-audit:` line (`connector`, the requested
-/// model and the budget path; `principal` is interpolated raw, a caller that predates
-/// ADR-0100), and ADR-0100's guest
+/// escaper needs to protect from), `llm.rs`'s `llm-audit:` line (the requested
+/// model only; its `connector` and `budget` use [`escape_field`], and `principal` is
+/// interpolated raw, a caller that predates ADR-0100), and ADR-0100's guest
 /// `host.log` line's MESSAGE field (`wasm_exec.rs`) — the one ADR-0100 field
 /// still on this escaper, because it is that line's last, free-form field.
 /// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `server/access_log.rs`,

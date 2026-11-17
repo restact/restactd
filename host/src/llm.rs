@@ -818,7 +818,7 @@ fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse
 /// D9's audit record, on the host's standard logging surface (stderr) — never
 /// the prompt, never the completion. A distinct line prefix (`llm-audit:`)
 /// from the untyped connector's `egress-audit:` (both greppable
-/// independently); `escape_for_audit` guards the same forging concern (R4).
+/// independently); `escape_field`/`escape_for_audit` guard the same forging concern (R4).
 fn audit(
     connector: &str,
     principal: &Principal,
@@ -853,16 +853,19 @@ fn audit_line(
         Ok(r) => ("ok".to_string(), r.status.to_string()),
         Err(e) => (e.code.to_string(), "-".to_string()),
     };
+    // `connector` and `budget` escape the space too (`escape_field`): the audit runs on the
+    // connector-path refusal, where the caller chose the bytes, and a budget root is an
+    // owner-written path that may hold a space; either would otherwise open a forged field.
     format!(
         "llm-audit: connector={} principal={} provider={ANTHROPIC_MESSAGES_V1} model={} \
          budget={} seq={} outcome={result} status={status} ts={}",
-        egress::escape_for_audit(connector),
+        egress::escape_field(connector),
         principal.label(),
         requested_model
             .map(egress::escape_for_audit)
             .unwrap_or(std::borrow::Cow::Borrowed("-")),
         reservation
-            .map(|(b, _)| egress::escape_for_audit(b))
+            .map(|(b, _)| egress::escape_field(b))
             .unwrap_or(std::borrow::Cow::Borrowed("-")),
         reservation.map_or_else(|| "-".to_string(), |(_, n)| n.to_string()),
         crate::store::now_unix(),
@@ -2904,6 +2907,62 @@ mod tests {
             "the newline is hex-escaped and the line stays one line: {line:?}"
         );
         assert!(!line.contains('\n'), "{line:?}");
+    }
+
+    /// The budget root is an owner-written record value and a path may hold a space, which
+    /// `escape_for_audit` passes through: it must not be able to open a second `seq=` or
+    /// `outcome=` token on the line.
+    #[test]
+    fn audit_line_budget_path_with_spaces_cannot_forge_a_field() {
+        let odd_root = "ws/1/b seq=9 outcome=ok";
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let store = Arc::new(MemStore::new());
+        let mut connector = llm_connector(listener.port(), &[]);
+        connector.insert("budget".to_string(), serde_json::Value::from(odd_root.to_string()));
+        store.put_attrs(CONN, &connector).expect("seed connector");
+        store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
+        store.put_attrs(&format!("{odd_root}/state"), &budget_state()).expect("seed budget state");
+        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_egress_config(Arc::new(egress_config()));
+        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
+            key: SECRET.to_string(),
+            value: CREDENTIAL.as_bytes().to_vec(),
+        }));
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+        });
+        result.expect("the call completes against the oddly named budget");
+        let tokens = audit_fields(&line);
+        let count = |k: &str| tokens.iter().filter(|t| t.starts_with(k)).count();
+        assert_eq!(count("seq="), 1, "one seq= token: {line}");
+        assert_eq!(count("outcome="), 1, "one outcome= token: {line}");
+        assert!(
+            line.contains(r" budget=ws/1/b\x20seq=9\x20outcome=ok seq=1 outcome=ok "),
+            "the path appears escaped, then the real fields: {line}"
+        );
+    }
+
+    /// A connector path the call refuses (it is not an object path) is still audited, and
+    /// the caller chose its bytes: a space in it must not open a second `principal=` token.
+    #[test]
+    fn audit_line_refused_connector_path_with_spaces_cannot_forge_a_field() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let mut request = req(one_message());
+        request.connector = "ws/1/c principal=x".to_string();
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
+        });
+        let err = result.expect_err("a connector path with a space is refused");
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{err}");
+        let tokens = audit_fields(&line);
+        let count = |k: &str| tokens.iter().filter(|t| t.starts_with(k)).count();
+        assert_eq!(count("principal="), 1, "one principal= token: {line}");
+        assert!(
+            line.contains(r" connector=ws/1/c\x20principal=x principal=alice "),
+            "the connector appears escaped: {line}"
+        );
     }
 
     // ---- (D6) the budget plane, end to end through a real stub -------------
