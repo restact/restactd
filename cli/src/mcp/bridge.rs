@@ -585,19 +585,21 @@ impl BridgeServer {
         tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates())
     }
 
-    /// The hosts a dynamic tool name can belong to: the one whose `<name>--` prefix it
-    /// carries (more than one when a host name is itself a prefix of another's), or the
-    /// only host in single-host mode. Empty when no host owns the name.
+    /// The host a dynamic tool name belongs to: the one whose `<name>--` prefix it carries, or
+    /// the only host in single-host mode. Config refuses host names that overlap, so at most
+    /// one matches; if several ever did, none is returned rather than sending a token to all.
     fn hosts_for_tool_name(&self, tool: &str) -> Vec<usize> {
         if !self.multi_host() {
             return (0..self.hosts.len()).collect();
         }
-        self.host_names
+        let found: Vec<usize> = self
+            .host_names
             .iter()
             .enumerate()
             .filter(|(_, name)| tool.starts_with(&format!("{name}--")))
             .map(|(idx, _)| idx)
-            .collect()
+            .collect();
+        if found.len() > 1 { Vec::new() } else { found }
     }
 
     /// `host.discover()`, mapped to an `McpError` on failure — the discovery call

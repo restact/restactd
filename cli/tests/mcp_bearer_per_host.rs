@@ -223,23 +223,14 @@ impl Client {
         let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{},
             "clientInfo":{"name":"bearer-test","version":"0"}}});
-        // The port accepts before the service answers, so retry until a session id appears.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let (head, _) = c.post(&init, false);
-            let sid = head.lines().find_map(|l| {
+        let (head, _) = c.post(&init, false);
+        c.sid = head
+            .lines()
+            .find_map(|l| {
                 let (k, v) = l.split_once(':')?;
                 k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
-            });
-            match sid {
-                Some(sid) => {
-                    c.sid = sid;
-                    break;
-                }
-                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-                None => panic!("no session id in {head}"),
-            }
-        }
+            })
+            .unwrap_or_else(|| panic!("no session id in {head}"));
         c.post(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}), true);
         c
     }
@@ -494,4 +485,22 @@ fn startup_says_which_source_each_hosts_token_comes_from_and_never_a_value() {
         let all = lines.join("\n");
         assert!(!all.contains("alpha-secret") && !all.contains("global-secret"), "token value on stderr: {all}");
     }
+}
+
+#[test]
+fn token_source_lines_print_before_startup_discovery_can_fail() {
+    let _serial = serial();
+    let mut bridge = Bridge::spawn(
+        &[
+            ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1,beta=http://127.0.0.1:1"),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-secret"),
+            ("RESTACT_MCP_OPENAPI_ALPHA", "/nonexistent/x.json"),
+        ],
+        Stdio::piped(),
+    );
+    assert!(bridge.exits_nonzero_within(20), "{:?}", bridge.stderr_lines());
+    std::thread::sleep(Duration::from_millis(200));
+    let lines = bridge.stderr_lines();
+    assert!(token_line(&lines, "alpha").is_some_and(|l| l.contains("own")), "{lines:?}");
+    assert!(token_line(&lines, "beta").is_some_and(|l| l.contains("none")), "{lines:?}");
 }
