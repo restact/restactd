@@ -4436,36 +4436,61 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     });
 
     // A verb in a source-only language deployed without `http=true` holds neither `request` nor `response`: a call
-    // of either ends the invocation as `500` `trap`. Skips where the token or a JavaScript tier is absent.
+    // of any function of either ends the invocation as `500` `trap`. Skips where no source language is advertised.
     let has_source = r.features.contains("source-languages");
-    r.run_cond("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", |c| {
-        if !has_token || !has_source {
-            return Ok(Some(format!("'{HTTPV_TOKEN}' or 'source-languages' is not advertised")));
-        }
-        let hs = [("content-type", "text/javascript")];
+    let nohttp = |c: &Client| -> Result<(), String> {
         let route = format!("{}:run", httpv_fresh_key("nohttp").replace('-', ""));
-        let deploy = |src: &str| c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000"), &hs, Some(src.as_bytes()));
-        let up = deploy("function invoke(i){ return 'RAN_OK ' + request.method(); }")?;
-        if up.status == 415 {
-            return Ok(Some("no JavaScript tier".to_string()));
+        // JavaScript when the host has that tier, else Python; `source-languages` means one of them exists.
+        let langs: [(&str, [&str; 4]); 2] = [
+            (
+                "text/javascript",
+                [
+                    "function invoke(i){ return 'RAN_OK ' + request.method(); }",
+                    "function invoke(i){ response.setStatus(201); return 'RAN_OK'; }",
+                    "function invoke(i){ try { request.method(); } catch (e) { return 'RAN_OK'; } return 'RAN_OK'; }",
+                    "function invoke(i){ return 'RAN_OK'; }",
+                ],
+            ),
+            (
+                "text/x-python",
+                [
+                    "def invoke(i):\n    return 'RAN_OK ' + request.method()\n",
+                    "def invoke(i):\n    response.set_status(201)\n    return 'RAN_OK'\n",
+                    "def invoke(i):\n    try:\n        request.method()\n    except Exception:\n        return 'RAN_OK'\n    return 'RAN_OK'\n",
+                    "def invoke(i):\n    return 'RAN_OK'\n",
+                ],
+            ),
+        ];
+        for (lang, [method, setter, caught, control]) in langs {
+            let hs = [("content-type", lang)];
+            let deploy = |src: &str| c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&wall_ms=30000"), &hs, Some(src.as_bytes()));
+            let up = deploy(method)?;
+            if up.status == 415 {
+                continue;
+            }
+            status(&up, 201).map_err(|e| format!("deploying the {lang} verb: {e}"))?;
+            let run = || c.send("POST", &format!("/v1/{route}"), &[("content-type", "application/json")], Some(b"{}"));
+            let r1 = run()?;
+            vnd_problem(&r1, 500, "trap").map_err(|e| format!("{lang} request.method() in a verb without http=true: {e}"))?;
+            if r1.body.contains("RAN_OK") {
+                return Err(format!("the verb completed: {}", truncate(&r1.body)));
+            }
+            status(&deploy(setter)?, 201)?;
+            vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a response setter: {e}"))?;
+            // A catch does not save the invocation.
+            status(&deploy(caught)?, 201)?;
+            vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a caught request.method(): {e}"))?;
+            // Control: the same verb without a call answers.
+            status(&deploy(control)?, 201)?;
+            return status(&run()?, 200).map_err(|e| format!("{lang} control: {e}"));
         }
-        status(&up, 201).map_err(|e| format!("deploying the script verb: {e}"))?;
-        let run = || c.send("POST", &format!("/v1/{route}"), &[("content-type", "application/json")], Some(b"{}"));
-        let r1 = run()?;
-        vnd_problem(&r1, 500, "trap").map_err(|e| format!("request.method() in a verb without http=true: {e}"))?;
-        if r1.body.contains("RAN_OK") {
-            return Err(format!("the verb completed: {}", truncate(&r1.body)));
-        }
-        // A catch does not save the invocation.
-        status(&deploy("function invoke(i){ try { request.method(); } catch (e) { return 'RAN_OK'; } return 'RAN_OK'; }")?, 201)?;
-        let r2 = run()?;
-        vnd_problem(&r2, 500, "trap").map_err(|e| format!("a caught request.method(): {e}"))?;
-        // Control: the same verb without the call answers.
-        status(&deploy("function invoke(i){ return 'RAN_OK'; }")?, 201)?;
-        let r3 = run()?;
-        status(&r3, 200).map_err(|e| format!("control: {e}"))?;
-        Ok(None)
-    });
+        Err("the host advertises source-languages but accepts neither JavaScript nor Python".to_string())
+    };
+    if has_source {
+        r.run("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", tok, nohttp);
+    } else {
+        r.skip("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "'source-languages' is not advertised");
+    }
 
     // Deployment parameters: each rule that names the parameter, deploying nothing on a refusal.
     r.run("OPT/HTTPV-DEPLOY-PARAMS", tok, |c| {

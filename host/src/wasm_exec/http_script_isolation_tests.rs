@@ -282,6 +282,9 @@ fn plain_trap(t: &Tier, route_src: &str) {
         let r = call_plain(&exec, &route);
         let (s, c, d) = r.as_ref().expect_err(&format!("[{}/{be:?}] the call must end the invocation, got {r:?}", t.name)).clone();
         assert_eq!((s, c.as_str()), (500, "trap"), "[{}/{be:?}] {route_src}: {d}", t.name);
+        // The detail names the call as the verb's language spells it, and the declaration it needs.
+        let spelled = t.calls.iter().map(|c| c.split('(').next().unwrap_or(c)).find(|n| route_src.contains(n)).expect("a known call");
+        assert!(d.contains(spelled) && d.contains("http=true") && !d.contains("backtrace"), "[{}/{be:?}] {spelled}: {d}", t.name);
     }
 }
 

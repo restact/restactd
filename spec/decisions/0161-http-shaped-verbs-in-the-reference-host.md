@@ -17,7 +17,7 @@ Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D
 until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
 pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
-kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling, by the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -182,7 +182,8 @@ Several of the draft's rules meet the engine as it stands:
     HTTP Verbs, "Verb code"). The frame's own verb decides: a non-HTTP callee composed from an HTTP
     root traps, an HTTP callee composed from a plain root does not. The trap discards the frame's
     buffered writes. The message names the call and the declaration it needs, for example
-    "request.method is available only to a verb deployed with http=true".
+    "request.method is available only to a verb deployed with http=true". While the
+    `verb-http-handler` token is off, every script verb is in that state.
 - **D7 — An HTTP verb composes functions only, in this version.**
   - **At deployment.** `http=true` together with a declared call to a deployed action, or with a
     `*:` pattern, is refused `400 invalid-call-graph`.
@@ -410,9 +411,9 @@ Several of the draft's rules meet the engine as it stands:
   - **Mode `0x01`.** The runner never looks for `handle`, so an existing script with a function of
     that name keeps working. The guides, `restact.d.ts` and `restact.pyi` document `handle` and
     this rule.
-  - **The globals.** Both modes expose (to an `http=true` verb) `request.method()`, `request.header()`, and
+  - **The globals.** Both modes expose `request.method()`, `request.header()`, and
     `response.setStatus()`, `setHeader()` and `setContentType()` (Python: `set_status` and so on),
-    through the host's rules. A script's own top-level `const response` or `let request` shadows the
+    through the host's rules; in mode `0x01` any call ends the invocation (D6). A script's own top-level `const response` or `let request` shadows the
     global in either mode, as a Python assignment does.
 
 ### Webhook verification

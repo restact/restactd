@@ -232,7 +232,8 @@ class Request:
     """The request that started this run (ADR-0161)."""
 
     def method(self, /) -> str:
-        """The HTTP method. A call that did not come from an HTTP request reports a synthetic one."""
+        """The HTTP method. A call that did not come from an HTTP request reports a synthetic one.
+        In a verb not deployed with `http=true`, the call ends the call as a 500 `trap`."""
         ...
 
     def header(self, name: str, /) -> Optional[str]:

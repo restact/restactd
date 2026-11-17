@@ -360,7 +360,11 @@ async fn a_global_call_in_a_non_http_verb_traps() {
         for (label, src) in [("plain", plain), ("caught", caught)] {
             each_backend!(&format!("t13s{n}{}", &label[..1]), "kind=action", &src, |st, route, be| {
                 match st.exec.invoke(&route, None, &alice(), Vec::new()) {
-                    Err(InvokeError::Trap(m)) => assert!(!m.contains("RAN_OK"), "[{be}] {call} ({label}): {m}"),
+                    Err(InvokeError::Trap(m)) => {
+                        let name = call.split('(').next().unwrap_or(call);
+                        assert!(!m.contains("RAN_OK"), "[{be}] {call} ({label}): {m}");
+                        assert!(m.contains(name) && m.contains("http=true") && !m.contains("backtrace"), "[{be}] {call} ({label}): {m}");
+                    }
                     other => panic!("[{be}] {call} ({label}): expected a trap, got {other:?}"),
                 }
             });
@@ -559,6 +563,36 @@ async fn a_composed_child_declaring_the_same_name_reads_none_in_python() {
         assert!(o.text.contains("p=alpha"), "[{be}] control: {}", o.text);
         let tail = o.text.split(";c=").nth(1).unwrap_or_else(|| panic!("[{be}] {}", o.text));
         assert!(tail.contains("None") && !tail.contains("alpha"), "[{be}] the child reads none: {}", o.text);
+    }
+}
+
+/// The callee frame's own declaration decides: a plain function composed from an HTTP root traps on its own
+/// `request.method()`, while an HTTP function composed from a plain root reads its own method.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_callee_frames_own_declaration_decides_the_trap_in_python() {
+    for backend in backends() {
+        let be = backend.name;
+        let Some(py) = py_runner() else { return };
+        let st = open(backend.store.clone(), &py);
+        let u = uniq("t15g").replace('-', "");
+        let (plain, root) = (format!("{u}c:run"), format!("{u}p:run"));
+        deploy(&st, &plain, "kind=function", "def invoke(i):\n    return request.method()\n").await;
+        let src = format!("def handle(i):\n    return {{'body': 'c=' + compose('{plain}', '')}}\n");
+        deploy(&st, &root, &format!("{HTTP_ACTION}&calls={plain}"), &src).await;
+        match run(&st, &root, "POST", "") {
+            // The callee's trap reaches the root's runner as a guest-visible error with code `trap`.
+            Err(InvokeError::Trap(m)) | Err(InvokeError::Guest { code: _, message: m }) => {
+                assert!(m.contains("request.method") && m.contains("http=true"), "[{be}] {m}")
+            }
+            other => panic!("[{be}] a plain callee's method() must trap the tree, got {other:?}"),
+        }
+
+        let (http_kid, plain_root) = (format!("{u}k:run"), format!("{u}r:run"));
+        deploy(&st, &http_kid, HTTP_FUNCTION, "def handle(i):\n    return {'body': request.method()}\n").await;
+        let src = format!("def invoke(i):\n    return 'c=' + compose('{http_kid}', '')\n");
+        deploy(&st, &plain_root, &format!("kind=action&calls={http_kid}"), &src).await;
+        let out = st.exec.invoke(&plain_root, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] control: {e:?}"));
+        assert!(String::from_utf8_lossy(&out).contains("c=GET"), "[{be}] control: {}", String::from_utf8_lossy(&out));
     }
 }
 
