@@ -208,6 +208,8 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   there is one canonical spelling per key. Only a differently named wildcard still arrives
   (`a/b/{x}:v` and `a/b/{id}:v`): the host treats any `{name}` segment as the one wildcard, and
   canonicalizes it identically for create-only and for replacement.
+  *Amended 2026-11-17 (restactd#1482):* the `/a/:x` spelling of `a:x` also arrives: it is rewritten to `a:x` first, ahead
+  of both comparisons, so it is not a second key. A trailing `/` or empty segment elsewhere (`a//:x`) stays refused.
 - **It is atomic.** Of two or more concurrent create-only requests for the same key, at most one
   succeeds, and the others receive `412`. The server decides existence and creates the verb in
   one step. That closes the `GET`-then-`POST` race between create-only callers. A *plain* `POST`
