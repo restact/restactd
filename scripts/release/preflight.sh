@@ -20,6 +20,12 @@
 # Checks: the version is well formed; bump-version.sh --check passes; the CHANGELOG has a non-empty
 # section; the checked-out commit is an ancestor of origin/main. A TAG run is strict: the version equals
 # the workspace version, and the section is `## [X.Y.Z]` for a final, `## [Unreleased]` for a candidate.
+# A TAG run also guards the restact-client plugin pins (plugins/restact-client/mcp/restact-pins.env). They name a
+# published release, so they land in a commit after that release's tag; empty pins in a later release would ship a
+# bootstrap that builds unpinned HEAD. So once any other v* tag exists in the checkout (an rc counts, nightly-* does
+# not), the pins must name one of those tags, carry its commit (not the annotated tag object) as the rev, and hold
+# three 64-hex digests; the first v* tag may carry empty pins. The file is read as data, never sourced. The fix is
+# `plugins/tools/update-restact-pins.sh <earlier tag>`, committed before tagging.
 # A DISPATCH run is a rehearsal: only the semver shape is checked (no workspace match), and the notes
 # come from `## [X.Y.Z]` when that is non-empty and else from `## [Unreleased]`. It only reads; it
 # never edits the tree.
@@ -158,5 +164,28 @@ printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-emp
 
 git -C "$ROOT" rev-parse --verify -q origin/main >/dev/null || die "origin/main is not fetched; cannot check that the commit is on main"
 git -C "$ROOT" merge-base --is-ancestor HEAD origin/main || die "the tagged commit is not an ancestor of origin/main"
+
+if [ "$MODE" = --tag ]; then
+  # An empty list is the first release. The tag being released is never "earlier", even when it already exists.
+  OTHERS="$(git -C "$ROOT" tag -l 'v*' | grep -vxF -- "$ARG")"
+  if [ -n "$OTHERS" ]; then
+    PINS="$ROOT/plugins/restact-client/mcp/restact-pins.env"
+    FIX="run plugins/tools/update-restact-pins.sh <earlier tag> and commit before tagging"
+    [ -f "$PINS" ] || die "the plugin pins file plugins/restact-client/mcp/restact-pins.env is missing; $FIX"
+    pin() { sed -n "s/^$1=\"\([^\"]*\)\".*\$/\1/p" "$PINS" | head -n 1; } # NAME -> its quoted value; the file is never sourced
+    PTAG="$(pin RESTACT_MCP_RELEASE_TAG)"
+    PREV="$(pin RESTACT_MCP_RELEASE_REV)"
+    [ -n "$PTAG" ] || die "the plugin pins are empty but an earlier release exists ($(printf '%s' "$OTHERS" | tr '\n' ' ')); $FIX"
+    case "$PTAG" in *[![:print:]]*) die "the plugin pins tag is not printable text; $FIX" ;; esac
+    printf '%s\n' "$OTHERS" | grep -qxF -- "$PTAG" \
+      || die "the plugin pins name tag '$PTAG', which is not an earlier v* tag in this checkout (the tag being released, $ARG, never counts); $FIX"
+    PCOMMIT="$(git -C "$ROOT" rev-parse --verify -q "refs/tags/$PTAG^{commit}")" || die "cannot resolve the plugin pins tag $PTAG to a commit"
+    [[ "$PREV" =~ ^[0-9a-f]{40}$ ]] || die "the plugin pins rev is not 40 lowercase hex; $FIX"
+    [ "$PREV" = "$PCOMMIT" ] || die "the plugin pins rev does not match the commit of tag $PTAG (want $PCOMMIT, the commit, not the annotated tag object); $FIX"
+    for V in SHA256_X86_64_UNKNOWN_LINUX_GNU SHA256_AARCH64_UNKNOWN_LINUX_GNU SHA256_AARCH64_APPLE_DARWIN; do
+      [[ "$(pin "$V")" =~ ^[0-9a-f]{64}$ ]] || die "the plugin pins $V is not 64 lowercase hex; $FIX"
+    done
+  fi
+fi
 
 printf 'version=%s\nprerelease=%s\n' "$VERSION" "$PRE"
