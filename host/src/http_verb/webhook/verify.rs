@@ -109,7 +109,7 @@ pub(crate) fn check_reference(
     let Some(record) = read(reference) else { return Err(unavailable("secret-denied")) };
     let listed: Listed = crate::http_verb::verify_deploy::listed(&record).unwrap_or_default();
     let route = crate::registry::canonical_route(route);
-    if !listed.iter().any(|(r, o)| *r == route && o == owner) {
+    if !listed.iter().any(|(r, o)| crate::registry::canonical_route(r) == route && o == owner) {
         return Err(unavailable("not-bound"));
     }
     Ok(())
