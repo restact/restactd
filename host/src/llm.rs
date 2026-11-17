@@ -1926,62 +1926,14 @@ mod tests {
     /// caught by the equality check below).
     #[test]
     fn llm_audit_line_survives_the_default_filter_and_the_real_formatter_byte_for_byte() {
-        #[derive(Clone)]
-        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
-        impl Write for CaptureWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("buf mutex").extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        use tracing_subscriber::layer::SubscriberExt as _;
-        use tracing_subscriber::EnvFilter;
-
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let make_writer = {
-            let buf = buf.clone();
-            move || CaptureWriter(buf.clone())
-        };
-        let filter = EnvFilter::try_new(crate::telemetry::DEFAULT_LOG_FILTER)
-            .expect("DEFAULT_LOG_FILTER must parse");
-        let layer = tracing_subscriber::fmt::layer()
-            .event_format(crate::telemetry::StderrFormat { json: false })
-            .with_writer(make_writer);
-        let subscriber = tracing_subscriber::registry().with(filter).with(layer);
-
-        let ok = Ok(MediatedResponse {
-            status: 200,
-            headers: vec![],
-            body: b"{}".to_vec(),
-            truncated: false,
-            metering: Default::default(),
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
         });
-        // restact#888: another thread that reaches the `audit` callsite first can
-        // cache `Interest::never` for the whole process; keep the registry in
-        // many-dispatcher mode and rebuild the cache inside the scope.
-        crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            audit(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
-        });
-
-        let text = String::from_utf8(buf.lock().expect("buf mutex").clone()).expect("utf8");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(
-            lines.len(),
-            1,
-            "expected exactly one captured line under the default filter; got:\n{text:?}"
-        );
-        let line = lines[0];
-        // R2-B1(b) (review B6-c34.md): mask ONLY the `ts=` value's digits —
-        // `rsplit_once` keeps everything after the digit run (if any) in
-        // `ts_tail` instead of silently discarding it the way a bare
-        // `rfind("ts=")` + prefix-slice would, and the all-digits assertion
-        // fails loudly if that tail is anything but a bare timestamp.
+        result.expect("the call completes");
+        // R2-B1(b) (review B6-c34.md): mask ONLY the `ts=` value's digits; `rsplit_once`
+        // keeps a byte appended after the digit run in `ts_tail`, so it is not masked away.
         let (head, ts_tail) = line
             .rsplit_once(" ts=")
             .unwrap_or_else(|| panic!("expected \" ts=\" in the captured line: {line:?}"));
@@ -1995,7 +1947,7 @@ mod tests {
             masked,
             format!(
                 "llm-audit: connector={CONN} principal=alice provider=anthropic-messages/v1 \
-                 model=claude-3-5-sonnet outcome=ok status=200 ts=<TS>"
+                 model=- budget={BUDGET} seq=1 outcome=ok status=200 ts=<TS>"
             ),
             "the llm-audit: line must survive the default RESTACT_LOG filter and the real \
              stderr formatter byte-for-byte (ts masked); got: {line:?}"
@@ -2747,6 +2699,185 @@ mod tests {
         let mut r = req(one_message());
         r.messages[0].role = "assistant".to_string();
         assert!(build_anthropic_request("m", &r, MAX_OUTPUT_TOKENS).is_ok());
+    }
+
+    // ---- the `llm-audit:` line names the budget and the reservation seq ----
+
+    /// Runs `f` with the DEFAULT `RESTACT_LOG` filter and the REAL stderr formatter
+    /// installed for this thread, and returns `f`'s result with the single `llm-audit:`
+    /// line it wrote. Driving a whole `complete` call keeps these tests independent of
+    /// how the line is assembled internally.
+    fn capture_audit_line<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("buf mutex").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::EnvFilter;
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let make_writer = {
+            let buf = buf.clone();
+            move || CaptureWriter(buf.clone())
+        };
+        let filter = EnvFilter::try_new(crate::telemetry::DEFAULT_LOG_FILTER)
+            .expect("DEFAULT_LOG_FILTER must parse");
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(crate::telemetry::StderrFormat { json: false })
+            .with_writer(make_writer);
+        let subscriber = tracing_subscriber::registry().with(filter).with(layer);
+        // restact#888: keep the callsite registry in many-dispatcher mode so another
+        // thread cannot cache `Interest::never` for the audit callsite.
+        crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+        let out = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+        let text = String::from_utf8(buf.lock().expect("buf mutex").clone()).expect("utf8");
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("llm-audit: ")).collect();
+        assert_eq!(lines.len(), 1, "exactly one llm-audit line per call; captured: {text:?}");
+        (out, lines[0].to_string())
+    }
+
+    /// The whitespace-separated `key=value` tokens of an audit line, in order.
+    fn audit_fields(line: &str) -> Vec<&str> {
+        line.split(' ').skip(1).collect()
+    }
+
+    /// A budgeted, completed call names the budget root and the seq of the ledger row it
+    /// wrote, so an operator joins `<budget>/ledger/<seq>` to the line that carries the
+    /// real principal. Two calls prove the seq is the call's own, not a constant.
+    #[test]
+    fn audit_line_names_the_budget_and_the_seq_of_the_ledger_row_the_call_wrote() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        for expected_seq in 1..=2u128 {
+            let (result, line) = capture_audit_line(|| {
+                complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+            });
+            result.expect("the call completes");
+            assert_eq!(listener.requests().len() as u128, expected_seq, "the call reached the stub");
+            let row = budget_row(&exec, expected_seq);
+            assert_eq!(row.str_of("principal"), Some("bob"), "the row the line must join to");
+            assert!(line.contains(&format!(" budget={BUDGET} ")), "{line}");
+            assert!(line.contains(&format!(" seq={expected_seq} ")), "{line}");
+            // The new fields are additive: the existing ones keep their names and order,
+            // and `ts=` stays last.
+            let names: Vec<&str> =
+                audit_fields(&line).iter().map(|t| t.split('=').next().unwrap_or("")).collect();
+            let pos = |n: &str| names.iter().position(|x| *x == n).unwrap_or(usize::MAX);
+            assert!(
+                pos("connector") < pos("principal")
+                    && pos("principal") < pos("provider")
+                    && pos("provider") < pos("model")
+                    && pos("model") < pos("outcome")
+                    && pos("outcome") < pos("status")
+                    && pos("status") < pos("ts"),
+                "existing fields keep their order: {line}"
+            );
+            // The new fields sit between `model=` and `outcome=`.
+            assert!(
+                pos("model") < pos("budget") && pos("budget") < pos("seq") && pos("seq") < pos("outcome"),
+                "budget= and seq= sit between model= and outcome=: {line}"
+            );
+            assert_eq!(names.last(), Some(&"ts"), "ts= stays last: {line}");
+            assert_eq!(line.lines().count(), 1, "one line: {line:?}");
+            assert!(!line.contains(CREDENTIAL), "{line}");
+        }
+    }
+
+    /// A call that reserved and then failed before the first byte was sent (the secret
+    /// does not resolve) RELEASES its reservation; the line is still written and still
+    /// names the budget and the released reservation's seq.
+    #[test]
+    fn audit_line_names_the_budget_and_seq_of_a_reservation_released_before_send() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        // The connector names a secret the backend does not hold, so resolution fails
+        // AFTER the reservation was taken.
+        let exec = executor_with(listener.port(), &[("secretRefs", r#"["ws/1/secrets/absent"]"#)]);
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+        });
+        let err = result.expect_err("an unresolvable secret refuses");
+        assert!(listener.requests().is_empty(), "nothing reached the network: {err}");
+        // The intercept fired: a reservation existed and was released, so a ledger row
+        // is there for the line to join to.
+        let row = budget_row(&exec, 1);
+        assert_eq!(row.str_of("principal"), Some("bob"), "the released reservation's row");
+        assert!(line.contains(&format!(" budget={BUDGET} ")), "{line}");
+        assert!(line.contains(" seq=1 "), "{line}");
+        assert!(line.contains(&format!(" outcome={} ", err.code)), "{line}");
+    }
+
+    /// No budget, or a failure before any reservation exists, reads `-` for both fields.
+    #[test]
+    fn audit_line_reads_dash_for_budget_and_seq_when_no_reservation_was_made() {
+        // (a) the connector carries no budget.
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[("budget", "")]);
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+        });
+        assert_eq!(result.expect_err("no budget").code, budget::BUDGET_UNCONFIGURED);
+        assert!(line.contains(" budget=- seq=- "), "{line}");
+
+        // (b) the budget is configured but its state is owned by someone else, so the
+        // resolve fails before a reservation exists.
+        let exec = executor_with_budget(listener.port(), &[], &[("$owner", "bob")]);
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+        });
+        assert_eq!(result.expect_err("owner mismatch").code, budget::BUDGET_UNCONFIGURED);
+        assert!(line.contains(" budget=- seq=- "), "{line}");
+
+        // (c) the reserve itself is refused at the ceiling: no reservation was made.
+        let exec = executor_with_budget(listener.port(), &[], &[("ceilingCalls", "1")]);
+        complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect("the first call is admitted");
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+        });
+        assert_eq!(result.expect_err("over the ceiling").code, budget::BUDGET_EXHAUSTED);
+        assert!(line.contains(" budget=- seq=- "), "{line}");
+        assert_eq!(listener.requests().len(), 1, "only the first call of (c) reached the stub");
+    }
+
+    /// The budget path is the connector record's own string, and nothing stored checks
+    /// it for control bytes, so `budget=` is escaped like `connector=`: a newline inside
+    /// it must not split or forge a record.
+    #[test]
+    fn audit_line_escapes_a_control_byte_in_the_budget_path() {
+        let odd_root = "ws/1/bud\nforged";
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let store = Arc::new(MemStore::new());
+        let mut connector = llm_connector(listener.port(), &[]);
+        connector.insert("budget".to_string(), serde_json::Value::from(odd_root.to_string()));
+        store.put_attrs(CONN, &connector).expect("seed connector");
+        store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
+        store.put_attrs(&format!("{odd_root}/state"), &budget_state()).expect("seed budget state");
+        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_egress_config(Arc::new(egress_config()));
+        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
+            key: SECRET.to_string(),
+            value: CREDENTIAL.as_bytes().to_vec(),
+        }));
+        let (result, line) = capture_audit_line(|| {
+            complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+        });
+        result.expect("the call completes against the oddly named budget");
+        assert!(
+            line.contains(r" budget=ws/1/bud\x0aforged seq=1 "),
+            "the newline is hex-escaped and the line stays one line: {line:?}"
+        );
+        assert!(!line.contains('\n'), "{line:?}");
     }
 
     // ---- (D6) the budget plane, end to end through a real stub -------------
