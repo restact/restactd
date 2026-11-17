@@ -318,6 +318,8 @@ pub(crate) async fn serve(
     );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits, loaded_bound)?;
     let compile_hold = wexec.hold_compile_cache();
+    wexec.set_loaded_auth(auth_configured);
+    let pinned_bytes = wexec.pinned_bytes_reader();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
@@ -875,6 +877,11 @@ pub(crate) async fn serve(
     if let Some(hold) = compile_hold {
         hold.boot_pass();
     }
+    tracing::info!(
+        target: telemetry::facade::TARGET_BOOT,
+        "loaded components: up to {loaded_bound} bytes per process; runners pinned: {} bytes",
+        pinned_bytes()
+    );
     // Boot's compiles are done: from here a child compiles on one thread.
     compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 

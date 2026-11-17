@@ -75,10 +75,16 @@ pub(crate) mod probe {
         pub revives: u64,
         pub evictions: u64,
     }
-    /// No executor stats accessor exists yet, so this reads zeros and every cell asserting a count is red.
-    /// Rewrite it over the accessor D8 names (beside `compile_cache_stats`) without weakening an assertion.
-    pub fn load_stats(_e: &WasmtimeExecutor) -> LoadStats {
-        LoadStats::default()
+    pub fn load_stats(e: &WasmtimeExecutor) -> LoadStats {
+        let s = e.loaded_stats();
+        LoadStats {
+            first_loads: s.first_loads,
+            priority_compiles: s.priority_compiles,
+            reload_opens: s.reload_opens,
+            reload_compiles: s.reload_compiles,
+            revives: s.revives,
+            evictions: s.evictions,
+        }
     }
 }
 

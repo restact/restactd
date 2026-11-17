@@ -864,6 +864,23 @@ impl WasmtimeExecutor {
         self.ctx.compile_cache.as_ref().map(|c| c.stats()).unwrap_or_default()
     }
 
+    /// What the loaded-component cache holds and how its loads were served (ADR-0168 D8).
+    #[cfg(test)]
+    pub(crate) fn loaded_stats(&self) -> super::pre_cache::CacheStats {
+        self.ctx.pre_cache.lock_safe().stats()
+    }
+
+    /// A reader of the bytes the pinned runners hold, for the boot line printed once they are registered.
+    pub(crate) fn pinned_bytes_reader(&self) -> impl Fn() -> u64 + Send + Sync + 'static {
+        let cache = self.ctx.pre_cache.clone();
+        move || cache.lock_safe().stats().pinned_bytes
+    }
+
+    /// Whether any authentication is configured: the anonymous key's share of the loaded-component bound.
+    pub(crate) fn set_loaded_auth(&self, auth: bool) {
+        self.ctx.pre_cache.lock_safe().set_auth(auth);
+    }
+
     /// The fingerprint of this executor's engine, which a compile child's artifact must carry to open here.
     pub(crate) fn engine_fingerprint(&self) -> restact_cwasm::Fingerprint {
         restact_cwasm::Fingerprint::of(&self.ctx.engine)

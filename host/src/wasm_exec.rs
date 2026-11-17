@@ -196,6 +196,75 @@ fn deployer_key(deployed_by: Option<&str>) -> pre_cache::Key {
     }
 }
 
+/// The cache key of a request's principal (ADR-0168 D4): one principal is one key everywhere.
+pub(crate) fn load_key_of(p: &Principal) -> pre_cache::Key {
+    match p.subject.as_deref() {
+        None | Some("anonymous") => pre_cache::Key::Anonymous,
+        Some(s) => pre_cache::Key::Principal(s.to_string()),
+    }
+}
+
+thread_local! {
+    /// Whose account a load on this thread is charged to; none outside a request, a hook or a firing.
+    static LOAD_KEY: std::cell::RefCell<Option<pre_cache::Key>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Names the key for loads on this thread until dropped. The outermost scope wins, so a verb's
+/// composed callees and the hooks its writes fire (which run under their registrants) are all
+/// charged to the request's own principal, never to a registrant the writer could pick.
+pub(crate) struct LoadKeyScope(bool);
+
+impl LoadKeyScope {
+    pub(crate) fn enter(key: pre_cache::Key) -> Self {
+        LOAD_KEY.with(|k| {
+            let mut k = k.borrow_mut();
+            let fresh = k.is_none();
+            if fresh {
+                *k = Some(key);
+            }
+            Self(fresh)
+        })
+    }
+}
+
+impl Drop for LoadKeyScope {
+    fn drop(&mut self) {
+        if self.0 {
+            LOAD_KEY.with(|k| *k.borrow_mut() = None);
+        }
+    }
+}
+
+pub(crate) fn scoped_load_key() -> Option<pre_cache::Key> {
+    LOAD_KEY.with(|k| k.borrow().clone())
+}
+
+fn current_load_key() -> pre_cache::Key {
+    scoped_load_key().unwrap_or(pre_cache::Key::Host)
+}
+
+/// Which kind of load a miss is (ADR-0168 D6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    First,
+    Reload,
+}
+
+/// Counts one served load: a first use, or a reload that was opened from the disk cache or compiled.
+/// An in-process first-use compile has no priority class to count.
+fn note_load<V>(cache: &mut pre_cache::PreCache<V>, miss: Miss, compiled: bool, in_process: bool) {
+    cache.count(|c| match (miss, compiled) {
+        (Miss::First, compiled) => {
+            c.first_loads += 1;
+            if compiled && !in_process {
+                c.priority_compiles += 1;
+            }
+        }
+        (Miss::Reload, true) => c.reload_compiles += 1,
+        (Miss::Reload, false) => c.reload_opens += 1,
+    });
+}
+
 /// A registered source-language runtime (ADR-0024): the shared interpreter
 /// component that backs every verb authored in some source media type. Built
 /// once at bootstrap; every script verb reuses its compiled artifact.
@@ -602,8 +671,9 @@ impl ExecCtx {
     /// The first-use compile in this process, under the cache lock. Only executors built without a compile
     /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        let key = current_load_key();
         let mut cache = self.pre_cache.lock_safe();
-        match cache.classify(sha, &pre_cache::Key::Host) {
+        let miss = match cache.classify(sha, &key) {
             pre_cache::Classified::Hit(p) => {
                 drop(cache);
                 self.note_cache_use(sha);
@@ -614,15 +684,16 @@ impl ExecCtx {
                 self.note_cache_use(sha);
                 return Ok(ins.value);
             }
-            _ => {}
-        }
+            pre_cache::Classified::Reload => Miss::Reload,
+            pre_cache::Classified::FirstUse => Miss::First,
+        };
         // A component refused for its charge is remembered, so a repeat call neither reads nor compiles it again.
         let refused = digest_of_hex(sha).map(|d| self.census_tuple(&d));
         if let Some(detail) = refused.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
             return Err(InvokeError::Trap(detail).into());
         }
         let bytes = self.load_blob(sha)?;
-        let (component, census, pending) =
+        let (component, census, pending, opened) =
             match crate::compile_cache::load_component_deferred_under(&self.census, self.compile_cache.as_deref(), &self.engine, &bytes) {
                 Ok(loaded) => loaded,
                 Err(f) => {
@@ -637,10 +708,10 @@ impl ExecCtx {
         let mut built = self.pre_of(&component);
         let mut released = Vec::new();
         if let Ok(pre) = &mut built {
-            // Lazy loads are charged to the host until the invoking key is carried to the load.
-            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(&component, &census), &pre_cache::Key::Host);
+            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(&component, &census), &key);
             *pre = ins.value;
             released = ins.released;
+            note_load(&mut cache, miss, !opened, true);
         }
         // The entry's write can wait on the bound lock, so it runs after the guard drops: a warm call
         // never queues behind a cold load (ADR-0172 D9). What the cache let go drops after it too.
@@ -673,14 +744,19 @@ impl ExecCtx {
     }
 
     /// A loaded component for `sha`: a hit, or a value a call still held when the cache let it go (inserted
-    /// again, charged to the host until the invoking key is carried to the load).
-    fn cached(&self, sha: &str) -> Option<VerbPre> {
-        let classified = self.pre_cache.lock_safe().classify(sha, &pre_cache::Key::Host);
+    /// again under `key`). A miss says whether the sha is a first use or a reload (ADR-0168 D6).
+    fn cached_as(&self, sha: &str, key: &pre_cache::Key) -> std::result::Result<VerbPre, Miss> {
+        let classified = self.pre_cache.lock_safe().classify(sha, key);
         match classified {
-            pre_cache::Classified::Hit(p) => Some(p),
-            pre_cache::Classified::Revive(ins) => Some(ins.value),
-            _ => None,
+            pre_cache::Classified::Hit(p) => Ok(p),
+            pre_cache::Classified::Revive(ins) => Ok(ins.value),
+            pre_cache::Classified::Reload => Err(Miss::Reload),
+            pre_cache::Classified::FirstUse => Err(Miss::First),
         }
+    }
+
+    fn cached(&self, sha: &str) -> Option<VerbPre> {
+        self.cached_as(sha, &current_load_key()).ok()
     }
 
     /// Insert into the cache charged `charge` to `key`; what it lets go drops after the lock. Returns the value to use.
@@ -736,8 +812,9 @@ impl ExecCtx {
     fn pre_for_sha_lazy(&self, lazy: &crate::compile_cache::lazy::LazyCompiler, sha: &str) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::{Role, Shared};
         let deadline = lazy_deadline();
+        let key = current_load_key();
         loop {
-            if let Some(p) = self.cached(sha) {
+            if let Ok(p) = self.cached_as(sha, &key) {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
@@ -747,7 +824,7 @@ impl ExecCtx {
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 // Built: the leader cached it, so the next pass hits. Nothing shared: this caller takes the lead.
                 Role::Follower(_) => continue,
-                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline),
+                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline, &key),
             }
         }
     }
@@ -758,13 +835,17 @@ impl ExecCtx {
         lead: crate::compile_cache::lazy::Lead,
         sha: &str,
         deadline: Option<std::time::Instant>,
+        key: &pre_cache::Key,
     ) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::Shared;
         // A flight that ended between this caller's miss and its election has already cached the sha.
-        if let Some(p) = self.cached(sha) {
-            lead.finish(Some(Shared::Built));
-            return Ok(p);
-        }
+        let miss = match self.cached_as(sha, key) {
+            Ok(p) => {
+                lead.finish(Some(Shared::Built));
+                return Ok(p);
+            }
+            Err(m) => m,
+        };
         // A component refused for its charge answers before the blob is read, like an in-process load's.
         let charged = digest_of_hex(sha).map(|d| self.census_tuple(&d));
         if let Some(detail) = charged.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
@@ -784,7 +865,7 @@ impl ExecCtx {
                 return Err(e.into());
             }
         };
-        let (component, census, pending) = match lazy.compile(&bytes, deadline) {
+        let (component, census, pending, opened) = match lazy.compile(&bytes, deadline) {
             Ok(x) => x,
             Err(f) => {
                 if f.charge {
@@ -798,7 +879,12 @@ impl ExecCtx {
         };
         let mut built = self.pre_of(&component);
         if let Ok(pre) = &mut built {
-            *pre = self.cache_insert(sha, pre.clone(), component_charge::component_charge(&component, &census), &pre_cache::Key::Host);
+            let mut cache = self.pre_cache.lock_safe();
+            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(&component, &census), key);
+            note_load(&mut cache, miss, !opened, false);
+            drop(cache);
+            *pre = ins.value;
+            drop(ins.released);
         }
         lead.finish(match &built {
             Ok(_) => Some(Shared::Built),
@@ -1199,8 +1285,10 @@ fn publish_write_event(ctx: &ExecCtx, object_path: &str, created: bool, subject:
 
 /// Fire the object's guest `on<Event>` hook for a successful write, after the object lock is released
 /// (a hook may write the same object). The bus event was already recorded by [`publish_write_event`].
-fn fire_write_hook(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
-    let (kind, payload) = write_event_payload(object_path, created, subject);
+fn fire_write_hook(ctx: &ExecCtx, object_path: &str, created: bool, writer: &Principal) {
+    let (kind, payload) = write_event_payload(object_path, created, writer.subject.as_deref());
+    // The hook's loads are the writer's, not the registrant's (ADR-0168 D4).
+    let _key = LoadKeyScope::enter(load_key_of(writer));
     // A hook runs under the registrant's authority, not as this request, but its
     // frame carries the writer's actor (D6 a): handed over by value, never read
     // back from the thread by the hook's own writes.
@@ -1934,7 +2022,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // Lifecycle hook (ADR-0035/0039) for the `object.set` write path, fired after the lock is
     // released; its bus event was already recorded under the lock (ADR-0156).
     if let Some(created) = instance_change {
-        fire_write_hook(ctx, &d.object_path, created, principal.subject.as_deref());
+        fire_write_hook(ctx, &d.object_path, created, principal);
     }
     claim.map_or(Ok(()), Err)
 }
@@ -2319,7 +2407,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 continue;
             }
             if let Some(op) = p.object_path {
-                fire_write_hook(ctx, op, *created, principal.subject.as_deref());
+                fire_write_hook(ctx, op, *created, principal);
             }
         }
     }
@@ -6272,6 +6360,8 @@ fn run_tree(
     entry: Option<&crate::http_verb::frame::HttpEntry>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
+    // Every load of this tree, composed callees and the hooks its writes fire included, is the root caller's.
+    let _load_key = LoadKeyScope::enter(load_key_of(principal));
     // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.

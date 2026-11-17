@@ -756,7 +756,8 @@ impl WasmtimeExecutor {
         // the first invocation after deploy doesn't recompile (PERF-C2).
         // Charged to the deployer, so one principal's deploys fill its own share first.
         if let Some(pre) = pre {
-            self.ctx.cache_insert(&sha256, pre, charge, &deployer_key(writer.as_deref()));
+            let key = crate::wasm_exec::scoped_load_key().unwrap_or_else(|| deployer_key(writer.as_deref()));
+            self.ctx.cache_insert(&sha256, pre, charge, &key);
         }
 
         // Index in memory.

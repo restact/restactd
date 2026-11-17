@@ -1424,6 +1424,8 @@ async fn upload_module_inner(
     };
     let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>, DeployExtras), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
+        // An anonymous deployer has no `deployed_by`, but its warm entry is still the anonymous key's.
+        let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(&who));
         let mut charge = charge;
         charge.mark_inline();
         tracing::dispatcher::with_default(&carry_dispatch, || {
@@ -2596,10 +2598,13 @@ fn property_op_locked(
             // disk-exhaustion channel parallel to `POST /v1/modules`.
             // The in-flight wasm permit for this validation is held by the caller
             // (`server/dispatch.rs`, taken before the verb lock like POST /v1/modules).
-            let put_result = if is_wasm {
-                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
-            } else {
-                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+            let put_result = {
+                let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+                if is_wasm {
+                    state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
+                } else {
+                    state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+                }
             };
             match put_result {
                 Some(Ok(info)) => {

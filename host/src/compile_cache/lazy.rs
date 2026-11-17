@@ -163,12 +163,13 @@ impl LazyCompiler {
     }
 
     /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
-    /// child produced comes back unwritten so the caller stores it after dropping its own locks.
+    /// child produced comes back unwritten so the caller stores it after dropping its own locks. The flag
+    /// is true when a disk entry was opened and nothing compiled.
     pub(crate) fn compile(
         &self,
         bytes: &[u8],
         deadline: Option<Instant>,
-    ) -> Result<(Component, Census, Option<PendingEntry>), LazyFailure> {
+    ) -> Result<(Component, Census, Option<PendingEntry>, bool), LazyFailure> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let mut seen = super::Seen::Miss;
@@ -176,7 +177,7 @@ impl LazyCompiler {
         if let Some(cache) = &self.cache {
             let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
             match super::lookup_entry(&self.policy, cache, &self.engine, &digest, &path) {
-                Ok((c, census)) => return Ok((c, census, None)),
+                Ok((c, census)) => return Ok((c, census, None, true)),
                 Err(s) => seen = s,
             }
             entry_path = Some(path);
@@ -203,7 +204,7 @@ impl LazyCompiler {
             if let Some(path) = &entry_path {
                 if let Some(cache) = &self.cache {
                     match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
-                        Ok((c, census)) => return Ok((c, census, None)),
+                        Ok((c, census)) => return Ok((c, census, None, true)),
                         Err(s) => seen = s,
                     }
                 }
@@ -238,7 +239,7 @@ impl LazyCompiler {
         match out {
             Ok((c, census)) => {
                 self.negative.record_ok(tuple);
-                Ok((c, census, pending))
+                Ok((c, census, pending, false))
             }
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor
             // remembers it under the ceiling-keyed tuple, so it stays out of the limit-keyed cache.

@@ -27,6 +27,7 @@ fn build_worker_executor(
 ) -> anyhow::Result<WasmtimeExecutor> {
     // The parent refused a bad value at boot; the worker reads the same variable from its inherited environment.
     let loaded_bound = wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())).unwrap_or_else(|_| wasm_exec::component_charge::default_bound());
+    tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()

@@ -785,30 +785,33 @@ pub fn load_component_deferred(
     engine: &Engine,
     bytes: &[u8],
 ) -> anyhow::Result<(Component, Census, Option<PendingEntry>)> {
-    load_component_deferred_under(&CensusPolicy::default(), cache, engine, bytes).map_err(|f| anyhow::anyhow!("{}", f.detail))
+    load_component_deferred_under(&CensusPolicy::default(), cache, engine, bytes)
+        .map(|(c, census, pending, _opened)| (c, census, pending))
+        .map_err(|f| anyhow::anyhow!("{}", f.detail))
 }
 
-/// [`load_component_deferred`] under `policy`, with the failure's class and reason kept.
+/// [`load_component_deferred`] under `policy`, with the failure's class and reason kept. The flag is true
+/// when a verified disk entry was opened, so nothing compiled.
 pub(crate) fn load_component_deferred_under(
     policy: &CensusPolicy,
     cache: Option<&CompileCache>,
     engine: &Engine,
     bytes: &[u8],
-) -> Result<(Component, Census, Option<PendingEntry>), CompileFailure> {
+) -> Result<(Component, Census, Option<PendingEntry>, bool), CompileFailure> {
     let Some(cache) = cache else {
         let (component, census, _) = compile_censused(policy, None, engine, bytes, true)?;
-        return Ok((component, census, None));
+        return Ok((component, census, None, false));
     };
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
     let seen = match lookup_entry(policy, cache, engine, &digest, &path) {
-        Ok((c, census)) => return Ok((c, census, None)),
+        Ok((c, census)) => return Ok((c, census, None, true)),
         Err(seen) => seen,
     };
     let (component, census, sealed) = compile_censused(policy, Some((cache, &digest)), engine, bytes, true)?;
     let pending = sealed.map(|sealed| PendingEntry { path, hex, sealed, seen });
-    Ok((component, census, pending))
+    Ok((component, census, pending, false))
 }
 
 /// Compile in a child sealed under a key made for this one compile, then hand off: re-tag in place under

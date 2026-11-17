@@ -45,6 +45,27 @@ thread_local! {
     pub(crate) static HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// How the cache's loads were served, and what it holds now (the executor's stats accessor reads this).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CacheStats {
+    pub retained_bytes: u64,
+    pub pinned_bytes: u64,
+    pub entries: usize,
+    pub ghosts: usize,
+    pub weaks: usize,
+    pub saturated: bool,
+    pub evictions: u64,
+    pub first_loads: u64,
+    pub priority_compiles: u64,
+    pub revives: u64,
+    pub reload_opens: u64,
+    pub reload_compiles: u64,
+    /// Retained bytes per key class.
+    pub principal_bytes: u64,
+    pub anonymous_bytes: u64,
+    pub host_bytes: u64,
+}
+
 /// What a load of one sha is, before it is served.
 pub(crate) enum Classified<V> {
     /// An entry: its recency is refreshed and its key is unchanged.
@@ -121,6 +142,7 @@ pub(crate) struct PreCache<V> {
     weak_seq: u64,
     saturated: bool,
     warnings: u32,
+    counters: CacheStats,
 }
 
 /// The key's class for logs: never the subject.
@@ -162,7 +184,36 @@ impl<V> PreCache<V> {
             weak_seq: 0,
             saturated: false,
             warnings: 0,
+            counters: CacheStats::default(),
         }
+    }
+
+    /// Whether any authentication is configured; it decides the anonymous key's share.
+    pub fn set_auth(&mut self, auth: bool) {
+        self.auth = auth;
+    }
+
+    /// The counters a load bumps once it is served.
+    pub fn count(&mut self, f: impl FnOnce(&mut CacheStats)) {
+        f(&mut self.counters);
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let mut s = self.counters.clone();
+        s.retained_bytes = self.retained;
+        s.pinned_bytes = self.pinned_bytes;
+        s.entries = self.entries.len();
+        s.ghosts = self.ghosts.len();
+        s.weaks = self.weak.len();
+        s.saturated = self.saturated;
+        for ks in self.keys.values() {
+            match &*ks.key {
+                Key::Principal(_) => s.principal_bytes += ks.bytes,
+                Key::Anonymous => s.anonymous_bytes += ks.bytes,
+                Key::Host => s.host_bytes += ks.bytes,
+            }
+        }
+        s
     }
 
     #[cfg(test)]
@@ -182,6 +233,7 @@ impl<V> PreCache<V> {
         if let Some(rec) = self.weak.remove(sha) {
             self.weak_order.remove(&rec.seq);
             if let Some(v) = rec.weak.upgrade() {
+                self.counters.revives += 1;
                 return Classified::Revive(self.insert(sha, v, rec.charge, key));
             }
         }
@@ -238,6 +290,7 @@ impl<V> PreCache<V> {
             if let Some(e) = self.remove_entry(&victim) {
                 tracing::debug!(sha = %victim, charge = e.charge, key = key_class(&e.key), "loaded-component cache eviction");
                 self.let_go(&victim, e.value, e.charge, &mut out.released);
+                self.counters.evictions += 1;
                 out.evicted.push(victim.to_string());
             }
         }
