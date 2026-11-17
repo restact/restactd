@@ -1403,6 +1403,8 @@ impl ExecCtx {
         let mut last_seen: Option<(u8, String, String)> = None;
         let pred = predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
         let mut capped = false;
+        // Fixed text only, never a prefix: which bound ended the page.
+        let mut reason = "scan";
         'fetch: loop {
             let q = crate::store::Query {
                 prefix: prefix.to_string(),
@@ -1446,6 +1448,8 @@ impl ExecCtx {
                     }
                 }
             };
+            // The memo must not outlive the batch: every ancestor read below follows this row fetch.
+            ancestor_memo_clear();
             if rows.is_empty() {
                 break 'fetch;
             }
@@ -1453,10 +1457,14 @@ impl ExecCtx {
                 // restact#458: every row the store hands back spends the scan cap and
                 // advances the resume point, addressable or not (a prefix scan over
                 // host-reserved rows must not walk them for free).
-                if scanned >= max_scan
-                    || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
-                {
+                if scanned >= max_scan {
                     capped = true;
+                    reason = "scan";
+                    break 'fetch;
+                }
+                if scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads {
+                    capped = true;
+                    reason = "ancestor_reads";
                     break 'fetch;
                 }
                 scanned += 1;
@@ -1540,7 +1548,7 @@ impl ExecCtx {
             // hitting the cap is observable rather than a silent latency floor.
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "{} scan_cap_hit plane={} scanned={scanned} returned={}",
+                "{} scan_cap_hit plane={} reason={reason} scanned={scanned} returned={}",
                 crate::telemetry::facade::LOG_QUERY,
                 plane_label,
                 out.len()
@@ -1607,18 +1615,6 @@ impl ExecCtx {
         }
     }
 
-    /// Value inheritance (ADR-0031) gated at the HOLDING ancestor (ADR-0112
-    /// Amendment A1, restact#407): the nearest ancestor `H` of `object_path` that
-    /// stores `decl.name` AND whose value `principal` could read by a direct `GET` of
-    /// `H` (condition 1: `H`'s `$policy.read`; condition 3: the member ACL in effect
-    /// at `H`), AND that the declaration in effect at the child admits at `H`
-    /// (condition 2, which can only remove values). A holder that fails any
-    /// condition is skipped and the walk continues. Never returns the default: the
-    /// caller applies it, gated at the child.
-    ///
-    /// `Err` is a store fault on any ancestor record or on its governing policy
-    /// (`Unavailable`): the walk never continues past it to a farther holder, whose
-    /// value would be the wrong answer rather than a fallback.
     /// A strict ancestor's raw attrs, read once per open [`AncestorMemoScope`] (a plain store read when
     /// none is open). Faults are never memoised, so they fail closed on every call as before.
     fn ancestor_attrs(&self, path: &str) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
@@ -1635,6 +1631,18 @@ impl ExecCtx {
         Ok(fresh)
     }
 
+    /// Value inheritance (ADR-0031) gated at the HOLDING ancestor (ADR-0112
+    /// Amendment A1, restact#407): the nearest ancestor `H` of `object_path` that
+    /// stores `decl.name` AND whose value `principal` could read by a direct `GET` of
+    /// `H` (condition 1: `H`'s `$policy.read`; condition 3: the member ACL in effect
+    /// at `H`), AND that the declaration in effect at the child admits at `H`
+    /// (condition 2, which can only remove values). A holder that fails any
+    /// condition is skipped and the walk continues. Never returns the default: the
+    /// caller applies it, gated at the child.
+    ///
+    /// `Err` is a store fault on any ancestor record or on its governing policy
+    /// (`Unavailable`): the walk never continues past it to a farther holder, whose
+    /// value would be the wrong answer rather than a fallback.
     pub(crate) fn inherited_holder_value(
         &self,
         object_path: &str,
@@ -2784,29 +2792,36 @@ impl ExecCtx {
         // child set is an unmetered I/O amplification (cheap guest call → O(children)
         // host reads). `take` stops the per-child reads once the cap is reached; a
         // truncated result is acceptable (shape is advisory enumeration).
-        let mut children: Vec<String> = Vec::new();
-        for p in self
+        let candidates: Vec<String> = self
             .object_paths_checked()?
             .into_iter()
             .filter(|p| matches!(p.strip_prefix(&prefix), Some(rest) if !rest.is_empty() && !rest.contains('/')))
             // Cap the CANDIDATES (a cheap in-memory prefix filter, no I/O) before the
-            // per-child `read_object`, so the I/O is bounded to ≤ MAX_SHAPE_CHILDREN
+            // per-child read, so the I/O is bounded to ≤ MAX_SHAPE_CHILDREN
             // reads regardless of how many candidates are read-denied.
             .take(MAX_SHAPE_CHILDREN)
-        {
-            let keep = match self.read_object_checked(&p, principal)? {
-                Some(readable) if !readable.is_empty() => true,
-                Some(_) => self
-                    .store
-                    .get_attrs(&p)
-                    .map_err(|e| store_fault(&p, "read", &e))?
-                    .str_of("$owner")
-                    .map(|o| o == principal.label())
-                    .unwrap_or(false),
-                None => false,
-            };
-            if keep {
-                children.push(p);
+            .filter(|p| is_addressable_object_path(p))
+            .collect();
+        let mut children: Vec<String> = Vec::new();
+        // Each chunk reads its children first, then walks their ancestors under one memo, so siblings
+        // share ancestor reads and every ancestor read follows its chunk's child reads. The chunk
+        // bounds how many child records are held at once.
+        for chunk in candidates.chunks(SHAPE_CHUNK) {
+            let mut loaded: Vec<(&String, crate::store::Attrs)> = Vec::with_capacity(chunk.len());
+            for p in chunk {
+                let attrs = self.store.get_attrs(p).map_err(|e| store_fault(p, "read", &e))?;
+                loaded.push((p, attrs));
+            }
+            let _memo = AncestorMemoScope::open();
+            for (p, attrs) in loaded {
+                let keep = match self.read_object_from_attrs(p, &attrs, principal)? {
+                    Some(readable) if !readable.is_empty() => true,
+                    Some(_) => attrs.str_of("$owner").map(|o| o == principal.label()).unwrap_or(false),
+                    None => false,
+                };
+                if keep {
+                    children.push(p.clone());
+                }
             }
         }
         // ADR-0139 D4: only the verbs the frame's principal could list in discovery.
@@ -4117,7 +4132,7 @@ impl ExecCtx {
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
-    /// the object at `path` right now? Fresh store reads on every call, and every
+    /// the object at `path` right now? Store reads are fresh per call (shared only within one listing or read), and every
     /// failure is a non-match with one `warn` line carrying only `path` (the
     /// verb policy's own named object, no caller identity): an unreadable object
     /// record, an unreadable record anywhere on the governing-anchor walk, and a
@@ -4592,6 +4607,9 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
 /// scan cap. The memo shares reads between rows with common ancestors; this bounds rows that share none.
 const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 
+/// Children `object.shape` loads before walking their ancestors under one memo.
+const SHAPE_CHUNK: usize = 256;
+
 #[derive(Default)]
 struct AncestorMemo {
     attrs: std::collections::HashMap<String, std::rc::Rc<crate::store::Attrs>>,
@@ -4604,7 +4622,8 @@ thread_local! {
 }
 
 /// Opens the ancestor memo for a read-only operation unless an outer one is open, and drops it on exit.
-/// Never held across a write, a thread or a request: the guard lives inside one synchronous read call.
+/// Never held across a write, a thread, a request or a store batch: a record memoised before a row was
+/// fetched must not judge that row. The guard lives inside one synchronous read call.
 struct AncestorMemoScope(bool);
 
 impl AncestorMemoScope {
@@ -4626,6 +4645,15 @@ impl Drop for AncestorMemoScope {
             ANCESTOR_MEMO.with(|m| *m.borrow_mut() = None);
         }
     }
+}
+
+/// Forget the memoised records, keeping the miss count so a page's read bound still spans batches.
+fn ancestor_memo_clear() {
+    ANCESTOR_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.attrs.clear();
+        }
+    });
 }
 
 fn ancestor_memo_misses() -> usize {
