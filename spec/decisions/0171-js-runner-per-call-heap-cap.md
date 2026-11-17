@@ -2,14 +2,17 @@
 status: accepted
 amends: [24]
 summary: >-
-  The JS runner's frame gains an options flag, bit 0x80 of the mode byte, that adds a u32 LE heap cap
-  in bytes after it. The cap only lowers the runner's 24 MiB QuickJS heap for that call, a cap under 1 MiB
-  is a malformed frame, and exhaustion answers script-error "out of memory" exactly as at 24 MiB. restactd
-  sends no cap. No wit/, discovery or standard change.
+  The JS runner's frame gains an options flag (bit 0x80 of the mode byte) that adds a u32 LE heap cap after
+  it; the cap only lowers the 24 MiB QuickJS heap, and exhaustion is still script-error "out of memory".
+  restactd sends no cap. The runner declares a 160 MiB linear-memory maximum, and restactd refuses a grow
+  past a guest's own maximum before charging it (507). No wit/ or standard change.
 ---
 # ADR-0171 — A per-call heap cap in the JS runner's frame
 
 **Status.** Accepted 2026-11-12, a coordinator design under Chris Byrd's standing approval of the scope of #1428.
+**Amended** on 2026-11-17: D9 and D10, and the sentences in D6, Alternatives considered, Consequences,
+Channel reach and Residual risk that depend on them (restactd#1238), pending a maintainer's approval on
+restactd#1238.
 **Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder that runs the
 runner in a worker pool, so one instance serves many verbs, and cannot honour a deploy's memory limit below the
 runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
@@ -55,12 +58,36 @@ verb on a shared instance has to travel with the call.
   memory".
 - **D6 — restactd sends no cap.** Wasmtime's memory limiter stays its bound, and the host's `frame()` and
   encoding are unchanged. The host has no production caller of the flag; its tests drive the real
-  `js_runner.wasm` with a capped frame through a test-only encoder.
+  `js_runner.wasm` with a capped frame through a test-only encoder. A `mem_mb` above the runner's declared
+  maximum (D9) has no further effect for a JavaScript verb, and discovery still advertises `mem_mb` as the
+  verb's `maxMemoryBytes`.
 - **D7 — Not a WIT or standard change.** The frame is private to the runner. The Python runner is out of scope.
 - **D8 — Two runner clean-ups ride with it.** The parsed frame borrows the payload, so a call holds no second
   copy of a large input (inputs up to 10 MiB fit the default 32 MiB store limit, 11 MiB do not). And `invoke`
   clears the minted-code set at its start, so a pooled instance forgets one call's host-error mints before the
   next (ADR-0147); a mint left by an earlier call no longer makes a later script's forged tag genuine.
+- **D9 — The runner declares a linear-memory maximum of 2560 pages (160 MiB).** `examples/js-runner/build.rs`
+  passes `--max-memory` to the linker for wasm32 builds, and it survives the component linker: the built
+  core module prints `(memory 19 2560)`. An embedder with no store limiter, such as a jco host, then gets an
+  out-of-memory error inside the call instead of memory growing until its process dies. The heap cap does
+  not bound linear memory: the frame, the owned copy of the input, the result and allocator fragmentation
+  live beside the heap in the same memory.
+  - *Sizing rule:* the largest peak of any successful call on any delivery path, plus at least 25%, rounded
+    up. The heap bounds the largest input that can succeed to about 47 MiB of Latin-1 text (one heap byte
+    per two UTF-8 bytes), which only a composed call can deliver, and its peak is 1909 pages (119.31 MiB).
+    The rule gives 2387 pages; 2560 pages is that rounded up to a figure that reads as 5x the 32 MiB
+    default. The worst HTTP-path peak, 1565 pages, leaves 63.6% headroom.
+  - *At the maximum* a call ends in `script-error` `out of memory` (QuickJS's allocator returns null) or in a
+    wasm trap (`unreachable`, the Rust allocator aborting). The embedder lives.
+  - *Tests* read the declared maximum from the built artifact, run the worst measured inputs under a 128 MiB
+    store limit (2560 pages / 1.25), and pin the outcome at the maximum. Re-measure when the heap, the frame
+    handling or QuickJS changes.
+- **D10 — restactd refuses a grow past a guest's own declared maximum at its limiter, before charging the
+  per-store tally.** Without it the limiter approved the grow, the engine refused it, the guest's allocator
+  aborted and the call answered `500` `trap`. Now the refusal is `OutOfMemory` (`507` `memory-limit`), as for a
+  grow past `mem_mb` (the draft's Resource Limits section), and the refused pages no longer count against
+  the tally. It applies to every guest that declares a maximum, not only the JS runner. A script verb whose
+  `mem_mb` exceeds 160 MiB reaches the runner's maximum before its own limit.
 
 ## Alternatives considered
 
@@ -72,6 +99,16 @@ verb on a shared instance has to travel with the call.
   whose built-in heap moves, as ADR-0167 did for ticks.
 - **Mapping capped exhaustion to `memory-limit`.** Rejected: it makes the code depend on whether a cap was sent
   (D4).
+- **Declaring the maximum elsewhere.** Rejected: `scripts/build-js-runner.sh` alone misses the release
+  Dockerfile and plain builds; a `.cargo/config.toml` rustflag is replaced by the `RUSTFLAGS` both real builds
+  set; a post-link rewrite of the memory section ships bytes the compiler did not produce.
+- **Other values.** Rejected: 128 MiB leaves 7.3% over the worst composed input, 256 MiB or more doubles a
+  limiter-less embedder's worst case for no measured need, and the exact 2387 pages is an odd figure for
+  docs.
+- **Advertising or clamping `mem_mb` for a script verb.** Rejected: it ties discovery and deploy to a property
+  of the runner artifact for a region (above 160 MiB) that holds no measured successful call.
+- **Keeping the `500` for a trap at a declared maximum.** Rejected: it misreports memory exhaustion that the
+  draft assigns `507`.
 
 ## Consequences
 
@@ -79,17 +116,28 @@ verb on a shared instance has to travel with the call.
   to 24 MiB. A runner older than this change reads the flag byte as an unknown mode and refuses the frame, so
   an embedder pins the runner it was built against.
 - The `examples/js-runner/README.md` embedder section carries the layout, the floor and the error.
-- restactd and its conformance are unchanged.
+- An embedder re-pins the runner for the maximum. A `mem_mb` above 160 MiB is inert for a JavaScript verb.
+  A guest that traps at its own declared maximum gets `507`, not `500`, and so does a composed input of about
+  79 MiB or more to a JavaScript child with a `mem_mb` above 160 MiB, which answered `422` before.
+- Conformance is unchanged: there is no feature token, and the suite does not probe a runner's maximum.
 
 ## Channel reach
 
-None. The frame is internal to the runner and its embedders; no HTTP, CLI, bridge, discovery or cheat-sheet
-surface changes.
+The frame is internal to the runner and its embedders. D10 changes one HTTP status: a trap after a grow past
+the guest's declared maximum is `507` `memory-limit`, not `500` `trap`. The bridge relays the host's code, and
+discovery and the OpenAPI document are unchanged. The `mem_mb` note is in the JavaScript guide, the
+troubleshooting `507` row and the publish-options cheat-sheet.
 
 ## Residual risk
 
-- The cap bounds the QuickJS heap only. Memory outside it, the wasm linear memory the embedder allows, the
-  input copy and the response, is the embedder's to bound.
+- The cap bounds the QuickJS heap only. The runner bounds its own linear memory at 160 MiB (D9) and an
+  embedder may bound it lower with its own limiter.
+- A result that fails to convert leaks the input's size of linear memory per call in a reused instance
+  (restactd#1563), so a reusing embedder can be left with an instance that answers `out of memory` until it
+  is discarded; it should discard an instance after a trap or an out-of-memory error. restactd and restact-js
+  use a fresh instance per call.
+- The Python runner declares no maximum yet (restactd#1564). The input is copied once more than needed
+  (restactd#1565); removing that copy would let D9's value come down.
 - A script can throw its own `out of memory` message and get the same `script-error` as a real exhaustion; the
   outcome is the code a script can already produce, and no host code is forged (ADR-0147).
 

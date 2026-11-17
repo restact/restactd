@@ -43,6 +43,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - `RESTACT_MAX_INFLIGHT`, `RESTACT_REQUEST_TIMEOUT_MS` and `RESTACT_MAX_WASM_INFLIGHT` refuse to start on a value that is not a whole number, naming the variable, where they used to fall back to their default. The two that size a permit pool also refuse a value above 2305843009213693951.
 - Breaking for embedders: `restactd::run` and `restactd::run_default` return `Result<(), restactd::BootError>` instead of `anyhow::Result<()>`, and the library no longer ends the process on a boot refusal. The refusal is logged as before and returned, and the library now also logs a runtime failure (a bind, the runtime start, the server loop) as one `fatal:` line that obeys `RESTACT_LOG`, so an embedder should not print the error again; `BootError::exit_code()` is 1, as the binary exits. Map it with `fn main() -> ExitCode` (`Err(e) => e.into()`).
 - Breaking: an asynchronous invocation's `202` body is the operation resource in its first state, `{"name":"operations/<id>","done":false}`, instead of an object with `callId` and `statusUrl`. Take the id from `name` or from the `Location` header, which is unchanged. The `asyncAccepted` schema in the x-restact extension changes to match, and `estimatedDurationSeconds` is gone from it.
+- The JavaScript runner declares a 160 MiB linear-memory maximum, so a host without a memory limiter stops a runaway verb at that size. A JavaScript verb's `mem_mb` above 160 has no further effect, and an embedder re-pins the runner to get the maximum.
 
 ### Fixed
 
@@ -70,6 +71,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - A response's media type and its security headers come from the definition that produced it. A definition deployed after the run no longer changes the `Content-Type`, the hardening headers or the presentation read-set header, in-process or under process isolation. A replayed idempotent action is served with the type its first response had.
 - An `llm` completion made by a verb deployed to run as its owner is gated by, and counted against, the egress quota of the real caller rather than the owner.
 - `restact mcp` returns a successful host body byte-exact, chosen by its media type: JSON is structured content with the body unchanged as text, other UTF-8 text stays text, and anything else is base64 of the exact bytes (an image or audio block, or an embedded blob; `resources/read` returns blob contents). A binary body no longer loses its invalid bytes to U+FFFD inside a `{"$raw": ...}` wrapper, and JSON that repeats a member name is returned as text only.
+- A verb that grows its memory past a maximum its own module declares answers `507` `memory-limit`, not `500` `trap`, and the refused growth no longer counts against the verb's `mem_mb`.
 
 ### Security
 
