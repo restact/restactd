@@ -595,11 +595,12 @@ Per host call, first match wins:
    per the mechanism above; never present on stdio).
 2. `RESTACT_MCP_BEARER_<NAME>` for the specific host the call is routed to (multi-host only).
 3. `RESTACT_MCP_BEARER` (the global fallback). With one host this is the plain fallback. With two or
-   more hosts over stdio it applies to a host without its own token only when
+   more hosts it applies to a host without its own token only when
    `RESTACT_MCP_SHARED_BEARER=1`; without that switch, a global token plus any host lacking a
-   `RESTACT_MCP_BEARER_<NAME>` is a startup refusal. The error names each such host and both
-   fixes: set a per-host token, or set `RESTACT_MCP_SHARED_BEARER`. Under `RESTACT_MCP_LISTEN`
-   the global token is refused with `RESTACT_MCP_HOSTS` regardless of the switch.
+   `RESTACT_MCP_BEARER_<NAME>` is a startup refusal, over stdio and under `RESTACT_MCP_LISTEN`
+   alike. The error names each such host and both fixes: set a per-host token, or set
+   `RESTACT_MCP_SHARED_BEARER`. A listener additionally needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`;
+   neither switch implies the other.
 4. Anonymous — no `Authorization` header sent to the host at all.
 
 Only Bearer-scheme `Authorization` headers are read; a non-Bearer scheme (`Basic`, `Digest`, …) is
@@ -636,7 +637,7 @@ option, a per-host passthrough opt-in (for example `RESTACT_MCP_PASSTHROUGH_<NAM
 ### Multi-host: naming, routing, and the no-cursor-multiplexing decision
 
 `RESTACT_MCP_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `RESTACT_MCP_HOST_URL` entirely
-when set (names `^[a-zA-Z0-9_-]{1,32}$`; duplicate/empty name or URL is a startup error). **Any**
+when set (names `^[a-zA-Z0-9_-]{1,32}$` that contain no `--` and do not end in `-`, since tool names are `<name>--<tool>`; duplicate/empty name or URL is a startup error). **Any**
 named entry — even a single one — switches the bridge into multi-host mode; a bare
 `RESTACT_MCP_HOST_URL` (or the default) stays single-host with zero prefixes anywhere, bit-for-bit
 the M0–M3 behavior. This mirrors M0's "encode as little as possible" posture: multi-host naming is

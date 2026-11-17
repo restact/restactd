@@ -28,9 +28,9 @@ required. The bridge picks its host in this order:
 
 Whatever the chosen host, a set `RESTACT_MCP_BEARER` is the token. Under `RESTACT_MCP_HOSTS`, give each
 host its own, `RESTACT_MCP_BEARER_<NAME>`; a global `RESTACT_MCP_BEARER` beside a host with no token of
-its own refuses to start over stdio unless `RESTACT_MCP_SHARED_BEARER=1` shares it. The bridge prints
+its own refuses to start, over stdio and under `RESTACT_MCP_LISTEN`, unless `RESTACT_MCP_SHARED_BEARER=1` shares it. The bridge prints
 one stderr line per host naming the token source (own, shared or none). `RESTACT_TOKEN` applies in step 2. Under `RESTACT_MCP_LISTEN` a
-context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds. Under `RESTACT_MCP_LISTEN`, `RESTACT_MCP_BEARER` (and `RESTACT_MCP_FILE_ROOT`) also need `RESTACT_MCP_ALLOW_SHARED_LISTENER=1`, because every local process can reach a listener. `RESTACT_MCP_LISTEN` needs a chosen server (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a context); with none the bridge exits 2.
+context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds. Under `RESTACT_MCP_LISTEN`, `RESTACT_MCP_BEARER` (and `RESTACT_MCP_FILE_ROOT`) also need `RESTACT_MCP_ALLOW_SHARED_LISTENER=1` (with several hosts and a shared token, `RESTACT_MCP_SHARED_BEARER=1` too), because every local process can reach a listener. `RESTACT_MCP_LISTEN` needs a chosen server (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a context); with none the bridge exits 2.
 
 Anonymous, the bridge can deploy verbs and write object data only on a host with no auth configured (the
 local quickstart). A host with auth configured refuses those with `401`, but still serves its reads and

@@ -139,8 +139,8 @@ Unset keeps the default; an empty value is an error.
   unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. With
   no server chosen at all, the bridge uses `http://127.0.0.1:8080` and sends it no token.
 - `RESTACT_MCP_HOSTS`: several servers at once, as `alpha=http://a:8080,beta=http://b:8080`. It
-  replaces `RESTACT_MCP_HOST_URL`. Each name matches `^[a-zA-Z0-9_-]{1,32}$`, and a duplicate or
-  malformed entry exits 2. With any named entry, even one, every verb tool is named
+  replaces `RESTACT_MCP_HOST_URL`. Each name matches `^[a-zA-Z0-9_-]{1,32}$`, may not contain `--` or end in `-` (tool names are
+  `<name>--<tool>`), and a duplicate or malformed entry exits 2. With any named entry, even one, every verb tool is named
   `<name>--<encoded-route>` (for example `alpha--demo__greet`), resource names get a `<name>:` prefix
   (their URIs stay the object's real URL), and the built-in tools take an optional `host` argument
   that defaults to the first entry.
@@ -160,11 +160,11 @@ Unset keeps the default; an empty value is an error.
   every local client that sends no token of its own, so it needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
 - `RESTACT_MCP_BEARER_<NAME>`: the token for one `RESTACT_MCP_HOSTS` entry, with the name
   uppercased (`RESTACT_MCP_BEARER_ALPHA` for `alpha`).
-- `RESTACT_MCP_SHARED_BEARER`: with two or more `RESTACT_MCP_HOSTS` over stdio, set `1` to let
+- `RESTACT_MCP_SHARED_BEARER`: with two or more `RESTACT_MCP_HOSTS`, set `1` to let
   `RESTACT_MCP_BEARER` also serve every host that has no `RESTACT_MCP_BEARER_<NAME>`. Without it, that
-  combination refuses to start and the error names each host lacking its own token. It takes
-  `1`/`true`/`on`/`yes` or the false forms. It does not lift the listener's refusal of
-  `RESTACT_MCP_BEARER` under `RESTACT_MCP_HOSTS`.
+  combination refuses to start, over stdio and under `RESTACT_MCP_LISTEN` alike, and the error names
+  each host lacking its own token. It takes `1`/`true`/`on`/`yes` or the false forms. A listener
+  needs it together with `RESTACT_MCP_ALLOW_SHARED_LISTENER`; neither implies the other.
 - Over HTTP (`RESTACT_MCP_LISTEN`), a request's own `Authorization: Bearer` header wins for a call
   that addresses one host. With several hosts, calls that fan out to all of them (`tools/list`,
   `resources/list`, `resources/templates/list`, the guide) never carry it; each host gets its own
