@@ -22,7 +22,7 @@ envelope is version 2 and adds the function list, with the host contract's H15 (
 Byrd in restactd#1502). **Amended** on 2026-11-17: D1, D2, D3, D6, D7 and the host contract's H16 and H17,
 for frame mode `0x03`, in which the runtime build runs an HTTP verb (ADR-0161), with the Alternatives,
 Consequences and Residual risk that depend on them (requested by Nathan Byrd in restactd#1494 and
-restactd#1498).
+restactd#1498; approved by Christopher Byrd, 2026-11-17).
 
 ## Context
 
