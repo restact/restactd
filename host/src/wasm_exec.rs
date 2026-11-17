@@ -3455,7 +3455,7 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn set(&mut self, name: String, value: PropertyValue) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let _probe = write_probe_scope(self.wall.deadline);
         let r = match value_in(value) {
             Ok(value) => self.set_value(name, value),
             Err(e) => Err(invoke_error_to_ie(e)),
@@ -3474,7 +3474,7 @@ impl rest_act::plugin::object::Host for HostState {
         name: String,
         value: PropertyValue,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let _probe = write_probe_scope(self.wall.deadline);
         let r = match value_in(value) {
             Ok(value) => self.set_at_value(path, name, value),
             Err(e) => Err(invoke_error_to_ie(e)),
@@ -3489,7 +3489,7 @@ impl rest_act::plugin::object::Host for HostState {
         value: PropertyValue,
         expected: Option<PropertyValue>,
     ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let _probe = write_probe_scope(self.wall.deadline);
         let r = (|| {
             let value = value_in(value).map_err(invoke_error_to_ie)?;
             let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
@@ -3696,12 +3696,12 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let _probe = write_probe_scope(self.wall.deadline);
         trap_on_probe_timeout(self.set_bytes_value(None, content_type, data))
     }
 
     fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
-        let _probe = crate::store::ProbeDeadline::enter(self.wall.deadline);
+        let _probe = write_probe_scope(self.wall.deadline);
         trap_on_probe_timeout(self.set_bytes_value(Some(path), content_type, data))
     }
 
@@ -4375,12 +4375,74 @@ impl std::fmt::Display for StoreFaultTrap {
 
 impl std::error::Error for StoreFaultTrap {}
 
+thread_local! {
+    /// Set by the ancestor-creation probe when it answers `Timeout`, and read by the write import that
+    /// asked. The probe runs synchronously inside the import's host call, on its thread.
+    static PROBE_TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that the ancestor-creation probe on this thread ran past its deadline.
+pub(crate) fn note_probe_timeout() {
+    PROBE_TIMED_OUT.with(|c| c.set(true));
+}
+
+/// The scope a creating write import runs its probe in: the frame's wall, tightening any enclosing
+/// scope, and a clean probe-timeout mark so a stale one cannot trap this call.
+fn write_probe_scope(frame_deadline: Option<std::time::Instant>) -> crate::store::ProbeDeadline {
+    PROBE_TIMED_OUT.with(|c| c.set(false));
+    crate::store::ProbeDeadline::enter(frame_deadline)
+}
+
 /// A creating write whose ancestor-creation probe ran past its deadline ends the frame as a trap, so a
-/// guest cannot catch the error and go on (ADR-0118). Nothing else a write returns carries `timeout`.
+/// guest cannot catch the error and go on (ADR-0118). Only the probe's own timeout does: any other
+/// `timeout` a write returns stays a value the guest sees, as does every other refusal.
 fn trap_on_probe_timeout(r: std::result::Result<(), InvocationError>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
     match r {
-        Err(e) if e.code == "timeout" => Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Timeout))),
+        Err(e) if e.code == "timeout" && PROBE_TIMED_OUT.with(|c| c.replace(false)) => {
+            Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Timeout)))
+        }
         other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod probe_timeout_trap_tests {
+    use super::*;
+
+    fn timeout_value() -> std::result::Result<(), InvocationError> {
+        Err(ie("timeout", "x".into()))
+    }
+
+    #[test]
+    fn a_timeout_the_probe_did_not_raise_stays_a_value() {
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        let r = trap_on_probe_timeout(timeout_value()).expect("not a trap");
+        assert_eq!(r.expect_err("the guest's value").code, "timeout");
+    }
+
+    #[test]
+    fn the_probes_timeout_traps_the_frame_as_a_timeout_once() {
+        note_probe_timeout();
+        let e = trap_on_probe_timeout(timeout_value()).expect_err("a trap");
+        assert!(matches!(classify_trap_inner(false, e), InvokeError::Timeout));
+        // The mark is consumed, so the next write's own `timeout` is a value again.
+        assert!(trap_on_probe_timeout(timeout_value()).is_ok());
+    }
+
+    #[test]
+    fn another_refusal_is_a_value_even_with_the_probe_mark_set() {
+        note_probe_timeout();
+        let r = trap_on_probe_timeout(Err(ie("forbidden", "no".into()))).expect("not a trap");
+        assert_eq!(r.expect_err("the guest's value").code, "forbidden");
+        assert!(trap_on_probe_timeout(Ok(())).expect("ok").is_ok());
+    }
+
+    #[test]
+    fn a_write_scope_clears_a_stale_mark_and_only_tightens() {
+        note_probe_timeout();
+        let far = std::time::Instant::now().checked_add(std::time::Duration::from_secs(3600));
+        let _scope = write_probe_scope(far);
+        assert!(trap_on_probe_timeout(timeout_value()).is_ok());
     }
 }
 

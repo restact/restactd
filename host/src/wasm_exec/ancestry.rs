@@ -128,6 +128,20 @@ impl ExecCtx {
         principal: &Principal,
         exempt: bool,
     ) -> std::result::Result<Finding, InvokeError> {
+        let found = self.walk_foreign_below(path, principal, exempt);
+        if matches!(found, Err(InvokeError::Timeout)) {
+            // Only this path says a write's `timeout` is the probe's, so only it traps the guest.
+            note_probe_timeout();
+        }
+        found
+    }
+
+    fn walk_foreign_below(
+        &self,
+        path: &str,
+        principal: &Principal,
+        exempt: bool,
+    ) -> std::result::Result<Finding, InvokeError> {
         let owner = principal.subject.as_deref();
         let deadline = [probe_deadline(), lazy_deadline()].into_iter().flatten().min();
         let _scope = ProbeDeadline::enter(deadline);

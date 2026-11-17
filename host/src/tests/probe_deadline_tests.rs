@@ -5,7 +5,7 @@
 //!
 //! The rig: the parent's children `c0..c9` (owned by the writer, so a complete walk admits) have
 //! their state files swapped for FIFOs. A read of one blocks until a helper thread writes it. `c0` is
-//! written well past the deadline and `c1..c9` never, so a probe that carries on after the deadline
+//! answered well past the deadline and `c1..c9` never, so a probe that carries on after the deadline
 //! blocks on `c1` for good. Every cell runs on a helper thread behind `bounded`, so a regression
 //! FAILS the cell rather than hanging the suite. Run without `RESTACT_DATABASE_URL`: a
 //! process-isolation worker inherits it.
@@ -37,7 +37,7 @@ use crate::wasm_exec::{DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 const JS_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const CHILDREN: usize = 10;
-/// How long after the rig starts `c0`'s FIFO is written: past every deadline below.
+/// How long a read of `c0`'s FIFO is held before it is answered: past every deadline below.
 const WRITE_C0_AT: Duration = Duration::from_millis(600);
 
 // ---- fixtures -------------------------------------------------------------------------------
@@ -90,14 +90,26 @@ fn to_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
     saved
 }
 
-/// Write `bytes` into `path`'s FIFO after `after`; the flag is set once they are in.
-fn write_later(dir: &Path, path: &str, bytes: Vec<u8>, after: Duration, wrote: Arc<AtomicBool>) {
+/// Answer the first read of `path`'s FIFO with `bytes`, `hold` after that read began; the flag is set
+/// once they are in. A write-only open of a FIFO fails (`ENXIO`) until a reader has it open, so the
+/// writer waits for the reader and the answer is `hold` after the read began, whenever that is. The
+/// closing of a FIFO with no reader frees its buffer, so a write that raced a reader still starting
+/// (a worker process spawning) would be lost and the reader would block for good.
+fn write_later(dir: &Path, path: &str, bytes: Vec<u8>, hold: Duration, wrote: Arc<AtomicBool>) {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NONBLOCK: i32 = 0o4000;
     let f = state_file(dir, path);
     std::thread::spawn(move || {
-        std::thread::sleep(after);
-        // Read and write, so the open never blocks on a reader that is not there yet.
-        let Ok(mut w) = std::fs::OpenOptions::new().read(true).write(true).open(&f) else { return };
+        let give_up = Instant::now() + Duration::from_secs(60);
+        let mut w = loop {
+            match std::fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(&f) {
+                Ok(w) => break w,
+                Err(_) if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => return,
+            }
+        };
+        std::thread::sleep(hold);
         if w.write_all(&bytes).is_ok() {
             wrote.store(true, Ordering::SeqCst);
         }
@@ -246,31 +258,58 @@ fn a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one() {
     }
 }
 
-/// The scope restores what it replaced, nested or not, and a probe's timeout leaves nothing behind.
+/// The scope restores what it found, nested or not, and a nested scope only tightens: a later or empty
+/// deadline inside an earlier one never loosens it. A probe's timeout leaves nothing behind.
 #[test]
-fn the_deadline_scope_restores_the_previous_value_on_drop_including_nested() {
+fn the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_tightens() {
+    use crate::store::probe_deadline;
     assert!(!probe_deadline_passed(), "no scope, no deadline");
     {
         let _outer = ProbeDeadline::enter(Some(past()));
         assert!(probe_deadline_passed());
         {
             let _inner = ProbeDeadline::enter(None);
-            assert!(!probe_deadline_passed(), "an inner None lifts the deadline");
+            assert!(probe_deadline_passed(), "an inner None does not lift the outer deadline");
             {
                 let _deepest = ProbeDeadline::enter(Some(past()));
                 assert!(probe_deadline_passed());
             }
-            assert!(!probe_deadline_passed(), "the inner None is back after the deepest drops");
+            assert!(probe_deadline_passed(), "the outer deadline is still there after the deepest drops");
         }
         assert!(probe_deadline_passed(), "the outer deadline is back after the inner drops");
         let far = Instant::now().checked_add(Duration::from_secs(3600));
         {
             let _later = ProbeDeadline::enter(far);
-            assert!(!probe_deadline_passed(), "a deadline an hour away has not passed");
+            assert!(probe_deadline_passed(), "a deadline an hour away does not loosen one already passed");
         }
         assert!(probe_deadline_passed());
         // Another thread has its own scope.
         assert!(!std::thread::spawn(probe_deadline_passed).join().unwrap(), "the scope is per thread");
+    }
+    // Tighter wins in either order, and each drop restores what was there.
+    let now = Instant::now();
+    let (near, mid, far) = (now + Duration::from_secs(1800), now + Duration::from_secs(3600), now + Duration::from_secs(7200));
+    {
+        let _a = ProbeDeadline::enter(Some(mid));
+        assert_eq!(probe_deadline(), Some(mid));
+        {
+            let _later = ProbeDeadline::enter(Some(far));
+            assert_eq!(probe_deadline(), Some(mid), "a later deadline inside an earlier one is ignored");
+            let _none = ProbeDeadline::enter(None);
+            assert_eq!(probe_deadline(), Some(mid), "so is no deadline");
+        }
+        {
+            let _tighter = ProbeDeadline::enter(Some(near));
+            assert_eq!(probe_deadline(), Some(near), "an earlier deadline inside a later one wins");
+            let _again = ProbeDeadline::enter(Some(mid));
+            assert_eq!(probe_deadline(), Some(near));
+        }
+        assert_eq!(probe_deadline(), Some(mid), "the drop restores the enclosing deadline");
+    }
+    {
+        let _empty = ProbeDeadline::enter(None);
+        let _set = ProbeDeadline::enter(Some(near));
+        assert_eq!(probe_deadline(), Some(near), "a deadline inside an empty scope applies");
     }
     assert!(!probe_deadline_passed(), "the outermost drop clears it");
     // A timed-out probe does not leave the deadline behind for the next one on the thread.
@@ -402,13 +441,37 @@ fn a_creating_set_at_ends_at_the_wall_under_process_isolation() {
 
 /// obj-probe's `multi` turns a failed op into an `ERR:` line and goes on, then `trap` fails the
 /// verb with its own error. A timeout the guest could catch ends as that trap, not as a timeout; a
-/// timeout that traps the frame never reaches the second op. The second `setat` also shows the
-/// first one left no "admitted" memo behind.
+/// timeout that traps the frame ends it at the first `setat`, so the second never runs. That the
+/// timeout leaves no "admitted" memo behind is the trap ending the frame, not something this cell shows.
 #[test]
 fn a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("swallow wasm", cell, None, "multi\nsetat p k v\nsetat p k w\ntrap") else { return };
         assert_ends_at_wall(&format!("multi swallow, {n}"), out);
+    }
+}
+
+/// A refusal that is not the probe's timeout still reaches the guest as a value it can catch, under
+/// both consistency levels: the ancestor claim over a foreign row is returned by `set-at`, `multi`
+/// renders it as an `ERR:` line, and the next write goes on.
+#[test]
+fn a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value() {
+    let Some(wasm) = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo) else { return };
+    for (n, atomic) in [("per-write", false), ("atomic-invocation", true)] {
+        let store = Arc::new(MemStore::new());
+        store.put_attrs("q/x", &owned("bob")).unwrap();
+        let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
+        exec.set_ancestry_guard(AncestryGuard::Objects);
+        exec.set_atomic_invocation(atomic);
+        exec.deploy("wl:mk", &wasm, opts(false)).expect("deploy obj-probe");
+        let out = exec
+            .invoke("wl:mk", Some(VerbKind::Action), &alice(), b"multi\nsetat q k v\nsetat r k w".to_vec())
+            .unwrap_or_else(|e| panic!("{n}: a claim is a value the guest catches, got {e:?}"));
+        let text = String::from_utf8_lossy(&out).to_string();
+        let mut lines = text.lines();
+        assert!(lines.next().is_some_and(|l| l.starts_with("ERR:ancestor-claim")), "{n}: {text}");
+        assert_eq!(lines.next(), Some("ok"), "{n}: the write after the refusal still ran: {text}");
+        assert!(store.get_attrs("q").unwrap().is_empty(), "{n}: the refused creation happened");
     }
 }
 

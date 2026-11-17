@@ -1117,14 +1117,22 @@ thread_local! {
 }
 
 /// Scopes the deadline the ancestor-creation probe on this thread must end by (ADR-0118). Dropping the
-/// guard restores the previous deadline, so scopes nest.
+/// guard restores the previous deadline, so scopes nest and only tighten.
 #[must_use]
 pub(crate) struct ProbeDeadline(Option<std::time::Instant>);
 
 impl ProbeDeadline {
-    /// Make `deadline` this thread's probe deadline until the guard drops.
+    /// Make the tighter of this thread's current probe deadline and `deadline` the probe deadline until
+    /// the guard drops. A scope inside another (a lifecycle hook inside its parent's host call) can only
+    /// tighten, never loosen, what the enclosing caller's wall allows; `None` is no deadline.
     pub(crate) fn enter(deadline: Option<std::time::Instant>) -> ProbeDeadline {
-        ProbeDeadline(PROBE_DEADLINE.with(|c| c.replace(deadline)))
+        let previous = PROBE_DEADLINE.with(std::cell::Cell::get);
+        let tighter = match (previous, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        PROBE_DEADLINE.with(|c| c.set(tighter));
+        ProbeDeadline(previous)
     }
 }
 
