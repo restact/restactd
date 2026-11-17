@@ -2295,7 +2295,8 @@ impl WasiView for HostState {
 /// implemented. wasmtime can call them with no matching `*_growing` approval (an overflowing table64
 /// delta, a memory growth the engine refuses before asking), so backing out "the last approved grow" would let a guest
 /// drain the tally. Failing closed costs nothing legitimate: pool slots are at least the ceiling, and
-/// an approved grow fails only past the guest's own declared maximum.
+/// a memory grow past the guest's own declared maximum is refused in `memory_growing` before it is
+/// charged, so an approved grow cannot fail for that reason (ADR-0171 D10).
 #[derive(Default)]
 struct LimitTally {
     mem: usize,
@@ -2307,8 +2308,14 @@ impl wasmtime::ResourceLimiter for HostState {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        // The engine would refuse this grow anyway and the guest's allocator would then abort, which
+        // classifies as a trap, not a memory limit. Refusing it here also keeps it off the tally.
+        if maximum.is_some_and(|m| desired > m) {
+            self.oom = true;
+            return Ok(false);
+        }
         // Memories never shrink, so `desired >= current`; the initial allocation arrives with
         // `current == 0`. Saturating so a hostile size cannot wrap the sum.
         let delta = desired.saturating_sub(current);
