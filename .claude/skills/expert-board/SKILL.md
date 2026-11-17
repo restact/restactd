@@ -16,7 +16,8 @@ the open *before* a maintainer rules; a board that converges without friction ha
 the member's lens and standing conduct rules; your dispatch briefs carry the per-phase
 protocol, reading list, and output paths. No expert is ever run on Fable (Chris's 2026-09-08 ruling:
 Fable is the main session only); the facilitator carries Fable-grade judgment itself. Every
-member runs at `effort: xhigh` (set in its agent file; Chris, 2026-09-25).
+voting expert runs at `effort: xhigh` (set in its agent file; Chris, 2026-09-25); the
+researcher runs on sonnet at the default effort (Chris, 2026-11-17).
 
 **Cost note:** a full board run is seven-plus dispatches on high model tiers. Convene it for
 documents that deserve it (a phase proposal, a new capability or feature family, an ADR with teeth, a normative spec change) — not
