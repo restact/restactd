@@ -123,6 +123,7 @@ pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind
                 "rest-act:plugin/object@0.1.0".to_string(),
             ],
             allowed_calls: Default::default(),
+            action_calls: Default::default(),
             policy: Policy::owner_only(owner),
             granted_compose: false,
             granted_data: true,

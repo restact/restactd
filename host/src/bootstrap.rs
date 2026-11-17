@@ -154,6 +154,8 @@ impl BootVerb {
             memory_bytes,
             wall_clock_ms,
             allowed_calls,
+            // Derived at the write from the registry, like `imports`.
+            action_calls: _,
             imports,
             source_media_type,
             created_at_unix: _,

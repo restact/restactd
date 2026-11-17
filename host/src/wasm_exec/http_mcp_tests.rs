@@ -61,6 +61,7 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
             .map(|s| s.to_string())
             .collect(),
             allowed_calls: Default::default(),
+            action_calls: Default::default(),
             policy: Policy::default_for("alice"),
             granted_compose: true,
             granted_data: true,

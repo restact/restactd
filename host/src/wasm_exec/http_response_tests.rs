@@ -74,6 +74,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
             .map(|s| s.to_string())
             .collect(),
             allowed_calls: calls.iter().map(|s| s.to_string()).collect(),
+            action_calls: Default::default(),
             policy: Policy::owner_only("alice"),
             granted_compose: true,
             granted_data: true,

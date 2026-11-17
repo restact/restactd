@@ -349,6 +349,9 @@ impl WasmtimeExecutor {
     /// attenuated, and billed exactly like a wasm verb. Generalizes `bootstrap`.
     pub fn register_native_verb(&self, route: &str, spec: NativeVerbSpec, handler: NativeHandler) {
         let (object_path, verb) = split_route(route);
+        // A native has no record write, so its edges take its own kind: the parent and every worker agree
+        // whatever their registries held at registration (ADR-0043).
+        let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
         let dv = DeployedVerb {
             http: None,
             sha256: format!("native:{route}"),
@@ -356,6 +359,7 @@ impl WasmtimeExecutor {
             limits: spec.limits,
             imports: spec.imports,
             allowed_calls: spec.allowed_calls,
+            action_calls,
             policy: spec.policy,
             granted_compose: spec.granted_compose,
             granted_data: spec.granted_data,

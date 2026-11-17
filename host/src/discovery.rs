@@ -626,7 +626,7 @@ pub(crate) fn verb_descriptor_redacted(state: &AppState, vi: &VerbInfo) -> serde
     verb_descriptor_json_inner(state, vi, true)
 }
 
-fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> serde_json::Value {
+fn verb_descriptor_json_inner(_state: &AppState, vi: &VerbInfo, redact: bool) -> serde_json::Value {
     // Capability manifest. For a hand-written wasm verb the component's imports
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
@@ -706,21 +706,13 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     } else {
         world
     };
-    // Declared call graph with each edge's kind (M11). A FUNCTION caller may only
-    // call functions — enforced at deploy + runtime (C2) — so its edges are always
-    // `function`, even for a not-yet-deployed callee whose kind can't be resolved
-    // (the prior default-`action` produced a schema-invalid descriptor for a
-    // function). An ACTION's edge kind is the callee's current kind (default action).
-    let caller_is_function = vi.kind.as_str() == "function";
+    // Declared call graph with each edge's kind (M11): the kind recorded when the caller was written, which
+    // is what the host enforces (ADR-0043). A function's edges are all function calls.
     let call_graph: Vec<serde_json::Value> = vi
         .allowed_calls
         .iter()
         .map(|c| {
-            let kind = if caller_is_function {
-                "function"
-            } else {
-                state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action")
-            };
+            let kind = if vi.action_calls.contains(c) { "action" } else { "function" };
             serde_json::json!({ "verb": c, "kind": kind })
         })
         .collect();
@@ -939,6 +931,7 @@ mod tests {
             binding: crate::registry::Binding::Entity,
             imports: vec!["rest-act:plugin/object@0.1.0".to_string()],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "application/wasm".to_string(),
             granted_compose: false,
@@ -1177,6 +1170,7 @@ mod tests {
             binding: crate::registry::Binding::Unbound,
             imports: vec![],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "text/javascript".to_string(),
             granted_compose: false,

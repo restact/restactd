@@ -109,6 +109,7 @@ pub(super) fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
         delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
         call_stack: Arc::new(super::CallStack::new()),
         allowed_calls: HashSet::new(),
+        action_calls: HashSet::new(),
         verb: "ws/1/verbs/reader".to_string(),
         route_pattern: "ws/1/verbs/reader".to_string(),
         kind: VerbKind::Action,

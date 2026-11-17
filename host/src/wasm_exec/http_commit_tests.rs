@@ -90,6 +90,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
             .map(|s| s.to_string())
             .collect(),
             allowed_calls: calls.iter().map(|s| s.to_string()).collect(),
+            action_calls: Default::default(),
             policy: Policy::owner_only("alice"),
             granted_compose: true,
             granted_data: true,
@@ -183,6 +184,7 @@ fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
             limits: Limits::default(),
             imports: vec!["rest-act:plugin/object@0.1.0".to_string()],
             allowed_calls: Default::default(),
+            action_calls: Default::default(),
             policy: Policy::owner_only("alice"),
             granted_compose: false,
             granted_data: true,
@@ -726,7 +728,7 @@ fn the_http_compose_refusal_is_decided_on_the_resolved_record() {
             &p,
             &p,
             &None,
-            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), under_http },
+            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), edge: None, under_http },
             resolved,
             None,
         )

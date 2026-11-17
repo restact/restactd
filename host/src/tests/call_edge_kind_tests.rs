@@ -555,12 +555,12 @@ async fn a_rollback_of_the_caller_records_the_edge_again() {
     let Some(js) = runner() else { return };
     for be in backends() {
         let rig = stale(be.name, be.store.clone(), &js, |t| t.to_string()).await;
-        let first = record(&rig.st, &rig.a).sha256;
+        let first = record(&rig.st, &rig.a);
         let r = send(&rig.st, "PUT", &format!("/v1/{}/code", rig.a), &rig.tok, "text/javascript", format!("{} // v2", caller_src(&rig.t)).into_bytes()).await;
         assert!(r.status.is_success(), "[{}] v2: {}", be.name, r.text);
         rig.flip_to_action().await;
         rig.assert_stale_refused("after the flip").await;
-        let r = send(&rig.st, "POST", &format!("/v1/{}/rollback", rig.a), &rig.tok, "application/json", json!({ "sha256": first }).to_string().into_bytes()).await;
+        let r = send(&rig.st, "POST", &format!("/v1/{}/rollback", rig.a), &rig.tok, "application/json", json!({ "sha256": first.sha256, "sourceSha256": first.source_sha256, "sourceMediaType": first.source_media_type }).to_string().into_bytes()).await;
         assert!(r.status.is_success(), "[{}] rollback: {} {}", be.name, r.status, r.text);
         rig.assert_runs("t-act-ran", "after the rollback").await;
     }

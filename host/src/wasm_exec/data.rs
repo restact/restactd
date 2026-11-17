@@ -5097,6 +5097,7 @@ mod tests {
             limits: Limits::default(),
             imports: vec![],
             allowed_calls: HashSet::new(),
+            action_calls: Default::default(),
             policy: Policy::default_for("anonymous"),
             granted_compose: false,
             granted_data: false,

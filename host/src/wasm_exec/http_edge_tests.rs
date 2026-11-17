@@ -125,6 +125,7 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
             .map(|s| s.to_string())
             .collect(),
             allowed_calls: calls.into_iter().collect(),
+            action_calls: Default::default(),
             policy: Policy::default_for("alice"),
             granted_compose: true,
             granted_data: true,

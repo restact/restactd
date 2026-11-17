@@ -53,6 +53,7 @@ fn wasm_verb(imports: &[&str], http: Option<HttpDecl>) -> VerbInfo {
         binding: crate::registry::Binding::Unbound,
         imports: imports.iter().map(|i| format!("rest-act:plugin/{i}@0.1.0")).collect(),
         allowed_calls: vec![],
+        action_calls: vec![],
         limits: crate::wasm_exec::Limits::default(),
         source_media_type: "application/wasm".to_string(),
         granted_compose: false,
