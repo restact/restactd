@@ -28,6 +28,16 @@ pub(crate) enum Key {
     Host,
 }
 
+/// The name of `key`'s FIFO in the compile scheduler, the one a deploy by the same caller queues in.
+pub(crate) fn ring_key(key: &Key) -> String {
+    match key {
+        Key::Principal(s) => s.clone(),
+        Key::Anonymous => "anonymous".to_string(),
+        // Not a subject, so no caller's FIFO is the host's.
+        Key::Host => "\0host".to_string(),
+    }
+}
+
 // Hand-written so a test can count how often a subject is hashed.
 impl std::hash::Hash for Key {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {

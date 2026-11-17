@@ -14,7 +14,7 @@ use wasmtime::component::Component;
 use wasmtime::Engine;
 
 use super::markers::Markers;
-use super::sched::{LazyNegativeCache, Remembered, Scheduler};
+use super::sched::{Joined, LazyNegativeCache, Lease, Remembered, Run, Scheduler};
 use super::{CompileCache, PendingEntry};
 use crate::compile_child::{ChildConfig, Class, CompileFailure, Refusal};
 use crate::wasm_exec::component_charge::{Census, CensusPolicy};
@@ -66,6 +66,30 @@ fn class_name(c: Class) -> &'static str {
 
 fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
+}
+
+/// A compiled component, its census, the disk entry a child produced (unwritten), and whether a disk entry was
+/// opened and nothing compiled.
+pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool);
+
+/// What [`LazyCompiler::compile_reload`] came to.
+pub(crate) enum Reloaded {
+    Built(Box<Built>),
+    Failed(LazyFailure),
+    /// Another waiter's run ended with an outcome true of the bytes.
+    Shared(Shared),
+}
+
+struct Probe {
+    digest: [u8; 32],
+    hex: String,
+    entry_path: Option<std::path::PathBuf>,
+    seen: super::Seen,
+}
+
+enum Prepared {
+    Opened(Built),
+    Compile(Probe),
 }
 
 /// Where a host remembers refusals of stored components: in memory, or as marker files its isolation workers share.
@@ -162,14 +186,9 @@ impl LazyCompiler {
         Some(LazyFailure { class: r.class, detail, retry_after: r.retry_after, charge: false })
     }
 
-    /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
-    /// child produced comes back unwritten so the caller stores it after dropping its own locks. The flag
-    /// is true when a disk entry was opened and nothing compiled.
-    pub(crate) fn compile(
-        &self,
-        bytes: &[u8],
-        deadline: Option<Instant>,
-    ) -> Result<(Component, Census, Option<PendingEntry>, bool), LazyFailure> {
+    /// The cheap steps of a compile: a verified cache entry opens, a remembered refusal answers, a spent deadline
+    /// ends it. Otherwise what the slot-holding step needs.
+    fn prepare(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let mut seen = super::Seen::Miss;
@@ -177,7 +196,7 @@ impl LazyCompiler {
         if let Some(cache) = &self.cache {
             let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
             match super::lookup_entry(&self.policy, cache, &self.engine, &digest, &path) {
-                Ok((c, census)) => return Ok((c, census, None, true)),
+                Ok((c, census)) => return Ok(Prepared::Opened((c, census, None, true))),
                 Err(s) => seen = s,
             }
             entry_path = Some(path);
@@ -185,20 +204,65 @@ impl LazyCompiler {
         if let Some(f) = self.remembered(&digest) {
             return Err(f);
         }
-        let tuple = self.tuple(&digest);
-        let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        if deadline.is_some_and(|d| left(d).is_zero()) {
+        if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()).is_zero()) {
             return Err(LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false });
         }
-        let started = Instant::now();
-        let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
-            self.log(Class::Busy, &hex, bytes.len(), started, None);
-            return Err(if deadline.is_some_and(|d| left(d).is_zero()) {
-                LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
-            } else {
-                LazyFailure::busy()
-            });
+        Ok(Prepared::Compile(Probe { digest, hex, entry_path, seen }))
+    }
+
+    /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
+    /// child produced comes back unwritten so the caller stores it after dropping its own locks. The flag
+    /// is true when a disk entry was opened and nothing compiled.
+    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
+        let probe = match self.prepare(bytes, deadline)? {
+            Prepared::Opened(b) => return Ok(b),
+            Prepared::Compile(p) => p,
         };
+        let started = Instant::now();
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
+            return Err(self.no_slot(&probe, bytes.len(), started, deadline));
+        };
+        self.compile_under(probe, bytes, deadline, lease, started)
+    }
+
+    /// A reload (ADR-0168 D6): a verified cache entry opens, else the compile is the shared ring item for `sha`,
+    /// run in `key`'s turn. The run, when this caller had it, comes back to be finished once the entry is cached.
+    pub(crate) fn compile_reload(&self, bytes: &[u8], deadline: Option<Instant>, sha: &str, key: &str) -> (Reloaded, Option<Run>) {
+        let probe = match self.prepare(bytes, deadline) {
+            Ok(Prepared::Opened(b)) => return (Reloaded::Built(Box::new(b)), None),
+            Ok(Prepared::Compile(p)) => p,
+            Err(f) => return (Reloaded::Failed(f), None),
+        };
+        let started = Instant::now();
+        match block_on(self.sched.join_reload(sha, key, deadline)) {
+            Some(Joined::Run(lease, run)) => {
+                let out = match self.compile_under(probe, bytes, deadline, lease, started) {
+                    Ok(b) => Reloaded::Built(Box::new(b)),
+                    Err(f) => Reloaded::Failed(f),
+                };
+                (out, Some(run))
+            }
+            Some(Joined::Shared(s)) => (Reloaded::Shared(s), None),
+            Some(Joined::Busy) | None => (Reloaded::Failed(self.no_slot(&probe, bytes.len(), started, deadline)), None),
+        }
+    }
+
+    /// No slot in time: the request's deadline if it has passed, else busy.
+    fn no_slot(&self, probe: &Probe, bytes: usize, started: Instant, deadline: Option<Instant>) -> LazyFailure {
+        self.log(Class::Busy, &probe.hex, bytes, started, None);
+        if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()).is_zero()) {
+            LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
+        } else {
+            LazyFailure::busy()
+        }
+    }
+
+    /// The compile itself, under the slot `lease`.
+    fn compile_under(&self, probe: Probe, bytes: &[u8], deadline: Option<Instant>, lease: Lease, started: Instant) -> Result<Built, LazyFailure> {
+        let Probe { digest, hex, entry_path, mut seen } = probe;
+        let tuple = self.tuple(&digest);
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
         // Another worker may have compiled or refused the bytes while this one waited for the slot.
         if self.negative.shared() {
             if let Some(path) = &entry_path {

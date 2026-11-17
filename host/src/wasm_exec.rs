@@ -814,9 +814,17 @@ impl ExecCtx {
         let deadline = lazy_deadline();
         let key = current_load_key();
         loop {
-            if let Ok(p) = self.cached_as(sha, &key) {
-                self.note_cache_use(sha);
-                return Ok(p);
+            match self.cached_as(sha, &key) {
+                Ok(p) => {
+                    self.note_cache_use(sha);
+                    return Ok(p);
+                }
+                // A reload that must compile is one ring item shared by its waiters; `None`: it was built.
+                Err(Miss::Reload) => match self.reload_lazy(lazy, sha, deadline, &key) {
+                    Some(done) => return done,
+                    None => continue,
+                },
+                Err(Miss::First) => {}
             }
             match self.lazy_flights.join(sha, deadline) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
@@ -877,25 +885,93 @@ impl ExecCtx {
                 return Err(lazy_invoke_error(&f).into());
             }
         };
-        let mut built = self.pre_of(&component);
-        if let Ok(pre) = &mut built {
-            let mut cache = self.pre_cache.lock_safe();
-            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(&component, &census), key);
-            note_load(&mut cache, miss, !opened, false);
-            drop(cache);
-            *pre = ins.value;
-            drop(ins.released);
-        }
-        lead.finish(match &built {
-            Ok(_) => Some(Shared::Built),
-            Err(PreError::Link(e)) => Some(Shared::Link(format!("{e:#}"))),
-            Err(_) => None,
-        });
+        let (built, shared) = self.cache_built(sha, miss, key, &component, &census, opened);
+        lead.finish(shared);
         // Written after the cache lock is free and the followers are released (ADR-0172 D9).
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
             pending.store(disk);
         }
         built
+    }
+
+    /// Cache a freshly loaded component under `key`; with what a flight or ring item shares of it.
+    fn cache_built(
+        &self,
+        sha: &str,
+        miss: Miss,
+        key: &pre_cache::Key,
+        component: &wasmtime::component::Component,
+        census: &component_charge::Census,
+        opened: bool,
+    ) -> (std::result::Result<VerbPre, PreError>, Option<crate::compile_cache::lazy::Shared>) {
+        use crate::compile_cache::lazy::Shared;
+        let mut built = self.pre_of(component);
+        if let Ok(pre) = &mut built {
+            let mut cache = self.pre_cache.lock_safe();
+            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(component, census), key);
+            note_load(&mut cache, miss, !opened, false);
+            drop(cache);
+            *pre = ins.value;
+            drop(ins.released);
+        }
+        let shared = match &built {
+            Ok(_) => Some(Shared::Built),
+            Err(PreError::Link(e)) => Some(Shared::Link(format!("{e:#}"))),
+            Err(_) => None,
+        };
+        (built, shared)
+    }
+
+    /// A reload that must compile (ADR-0168 D6): a ring turn, shared with every key that waits on the same sha,
+    /// charged to the key whose turn ran it. `None`: another waiter's run built it, so the caller looks again.
+    fn reload_lazy(
+        &self,
+        lazy: &crate::compile_cache::lazy::LazyCompiler,
+        sha: &str,
+        deadline: Option<std::time::Instant>,
+        key: &pre_cache::Key,
+    ) -> Option<std::result::Result<VerbPre, PreError>> {
+        use crate::compile_cache::lazy::{LazyFailure, Reloaded, Shared};
+        let charged = digest_of_hex(sha).map(|d| self.census_tuple(&d));
+        if let Some(detail) = charged.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
+            return Some(Err(lazy_invoke_error(&LazyFailure::charged(detail)).into()));
+        }
+        if let Some(f) = digest_of_hex(sha).and_then(|d| lazy.remembered(&d)) {
+            return Some(Err(lazy_invoke_error(&f).into()));
+        }
+        let bytes = match self.load_blob(sha) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let (out, run) = lazy.compile_reload(&bytes, deadline, sha, &pre_cache::ring_key(key));
+        let end = |shared: Option<Shared>| {
+            if let Some(run) = run {
+                run.finish(shared);
+            }
+        };
+        match out {
+            Reloaded::Shared(Shared::Built) => None,
+            Reloaded::Shared(Shared::Link(m)) => Some(Err(PreError::Link(anyhow::anyhow!(m)))),
+            Reloaded::Shared(Shared::Failed(f)) => Some(Err(lazy_invoke_error(&f).into())),
+            Reloaded::Failed(f) => {
+                if f.charge {
+                    if let Some(t) = charged {
+                        self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                    }
+                }
+                end(Shared::of_failure(&f));
+                Some(Err(lazy_invoke_error(&f).into()))
+            }
+            Reloaded::Built(built) => {
+                let (component, census, pending, opened) = *built;
+                let (built, shared) = self.cache_built(sha, Miss::Reload, key, &component, &census, opened);
+                end(shared);
+                if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+                    pending.store(disk);
+                }
+                Some(built)
+            }
+        }
     }
 
     /// Keep a script runner's disk entry whatever the bound evicts (ADR-0172 D5).
