@@ -645,7 +645,7 @@ impl EventGate {
             Ok((ev, v)) => Gated::Event(ev, v),
             Err(_) => {
                 // Names no topic: the access log and the event itself carry what an operator needs.
-                tracing::warn!(target: telemetry::facade::TARGET_SSE, "sse gate read task failed; event withheld");
+                tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: an SSE event gate read task failed; the event is withheld");
                 Gated::Failed
             }
         }
