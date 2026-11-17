@@ -54,27 +54,26 @@ async fn list_objects_handler_inner(
         .or_else(|| params.get("readMask"))
         .cloned();
     let who = principal.label().to_string();
+    // ADR-0175: the read permit is taken before the hop and moves into the blocking task, so a dropped
+    // request leaves it with the running read. `run_blocking_read` carries the span and the dispatch.
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => {
+            access_log("GET", "/v1", &who, resp.status());
+            return resp;
+        }
+    };
     let st = state.clone();
-    // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
-    // `run_wasm_blocking` doc comment): carry both the span and the dispatch
-    // across the thread hop, or `restact.store.op` (`op="list"`, minted inside
-    // `list_objects_op`'s `query_objects` call) is silently dropped by a
-    // thread-local-only subscriber.
-    let carry_span = tracing::Span::current();
-    let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let resp = tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&carry_dispatch, || {
-            let _entered = carry_span.enter();
-            list_objects_op(
-                &st,
-                &principal,
-                page_size,
-                page_token.as_deref(),
-                filter.as_deref(),
-                read_mask.as_deref(),
-                prefix.as_deref(),
-            )
-        })
+    let resp = invoke::run_blocking_read(permit, move || {
+        list_objects_op(
+            &st,
+            &principal,
+            page_size,
+            page_token.as_deref(),
+            filter.as_deref(),
+            read_mask.as_deref(),
+            prefix.as_deref(),
+        )
     })
     .await
     .unwrap_or_else(|j| {
@@ -257,7 +256,7 @@ async fn handle_v1_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
-                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers), is_head);
+                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers), is_head).await;
                 access_log(
                     "GET-SSE",
                     &format!("/v1/{path}"),
@@ -282,32 +281,16 @@ async fn handle_v1_inner(
                         .get("raw")
                         .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                         .unwrap_or(false);
-                    // ADR-0100 D4 "the one non-obvious wiring step": `meta_op`
-                    // now enters a `restact.policy` span (the raw `$policy`
-                    // read's manage-authority gate), so this hop needs the
-                    // SAME span+dispatch carry-over `run_wasm_blocking`
-                    // (`invoke.rs`) already does for the data-plane's own
-                    // blocking hop — a bare `spawn_blocking` resolves the
-                    // AMBIENT dispatcher on the blocking-pool's OS thread,
-                    // which has never entered any span. Under a test's
-                    // thread-local-scoped subscriber (`install_capture()`)
-                    // that silently drops the span from the capture entirely;
-                    // under production's process-global subscriber the span
-                    // is still recorded, but as a SECOND, orphaned root
-                    // (`parent: None`) rather than nested anywhere under this
-                    // request's `http.server` — production is not spared,
-                    // only differently broken (see the sub-token mint's own
-                    // attenuation-read carry in `sub_tokens.rs` for the same
-                    // defect, confirmed under both subscriber shapes).
-                    let span = tracing::Span::current();
-                    let dispatch = tracing::dispatcher::get_default(Clone::clone);
                     let pre = Preconditions::from_headers_deferred(&headers);
-                    let resp = tokio::task::spawn_blocking(move || {
-                        tracing::dispatcher::with_default(&dispatch, || {
-                            let _entered = span.enter();
-                            meta_op(&st, &p2, &facet2, &principal, raw)
-                        })
-                    })
+                    // ADR-0175: the permit is taken before the hop; `run_blocking_read` carries the span.
+                    let permit = match state.acquire_read(&principal, &path).await {
+                        Ok(p) => p,
+                        Err(resp) => {
+                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            return resp;
+                        }
+                    };
+                    let resp = invoke::run_blocking_read(permit, move || meta_op(&st, &p2, &facet2, &principal, raw))
                     .await
                     .unwrap_or_else(|j| {
                         problem(
@@ -629,6 +612,16 @@ async fn handle_v1_inner(
             } else {
                 None
             };
+            // ADR-0175: a property read (`code`, `policy`, `meta`, `props`, `history`) takes a read permit
+            // before the hop; the validating writes keep their wasm permit and other writes keep the bare hop.
+            let read_permit = if !validates && method == Method::GET {
+                match state.acquire_read(&principal, &route).await {
+                    Ok(p) => Some(p),
+                    Err(r) => return r,
+                }
+            } else {
+                None
+            };
             let run = move || {
                 let _slot = slot;
                 let mut charge = charge;
@@ -638,9 +631,10 @@ async fn handle_v1_inner(
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned)
                 })
             };
-            let joined = match permit {
-                Some(p) => invoke::run_with_permit(p, run).await,
-                None => tokio::task::spawn_blocking(run).await,
+            let joined = match (permit, read_permit) {
+                (Some(p), _) => invoke::run_with_permit(p, run).await,
+                (None, Some(rp)) => invoke::run_blocking_read(rp, run).await,
+                (None, None) => tokio::task::spawn_blocking(run).await,
             };
             joined
                 .unwrap_or_else(|j| {

@@ -469,8 +469,12 @@ pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: He
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
     let authenticated = principal.subject.is_some();
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
     let (st, pr) = (state.clone(), principal.clone());
-    let doc = match crate::invoke::run_blocking_read(move || openapi_document(&st, &pr)).await {
+    let doc = match crate::invoke::run_blocking_read(permit, move || openapi_document(&st, &pr)).await {
         Ok(d) => d,
         Err(j) => {
             return with_identity_headers(
