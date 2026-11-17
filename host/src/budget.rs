@@ -196,6 +196,18 @@ fn put_obj(map: &mut Map<String, Value>, key: &str, value: Map<String, Value>) {
     map.insert(key.to_string(), Value::Object(value));
 }
 
+/// One operator-facing line for a budget refusal whose guest-visible detail names no
+/// principal; every value is escaped, the principals being caller- or owner-chosen labels.
+fn log_budget_refusal(path: &str, what: &str, who: &[(&str, &str)]) {
+    use crate::egress::escape_field;
+    let fields: String = who.iter().map(|(k, v)| format!(" {k}='{}'", escape_field(v))).collect();
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM,
+        "llm-budget: refused: {what} budget={}{fields}",
+        escape_field(path)
+    );
+}
+
 /// `<b>`'s per-principal sub-ceiling, from the top-level `subCeilings` property:
 /// `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. `Ok(None)` when the map, the
 /// caller's entry, or its `ceilingUsdMicros` is absent (bounded by the root ceiling
@@ -212,7 +224,9 @@ fn subject_ceiling(attrs: &crate::store::Attrs, path: &str, principal: &str) -> 
         .ok_or_else(|| unconfigured(format!("the budget at {path:?}: `subCeilings` is not a JSON object")))?;
     let Some(entry) = map.get(principal) else { return Ok(None) };
     let entry = entry.as_object().ok_or_else(|| {
-        unconfigured(format!("the budget at {path:?}: `subCeilings` entry for {principal:?} is not an object"))
+        // The detail reaches a guest, so the entry's principal is logged, not named there.
+        log_budget_refusal(path, "a `subCeilings` entry is not an object", &[("principal", principal)]);
+        unconfigured(format!("the budget at {path:?}: a `subCeilings` entry is not an object"))
     })?;
     dec_member(entry.get("ceilingUsdMicros"))
         .map_err(|()| bad_dec(path, "subCeilings entry `ceilingUsdMicros`"))
@@ -332,8 +346,14 @@ pub(crate) fn resolve_budget(
         return Err(unconfigured(format!("the budget at {state_path:?} carries a non-string `$owner`")));
     }
     if owner != connector_owner {
+        // The detail reaches a guest, so the two owners are logged, not named there.
+        log_budget_refusal(
+            &state_path,
+            "the budget is not owned by the connector's owner",
+            &[("budget_owner", &owner), ("connector_owner", connector_owner)],
+        );
         return Err(unconfigured(format!(
-            "the budget at {state_path:?} is owned by {owner:?}, not the connector's own owner {connector_owner:?}"
+            "the budget at {state_path:?} is not owned by the connector's own owner"
         )));
     }
 
@@ -519,9 +539,15 @@ pub(crate) fn reserve(
                     .map(|e| (json_dec0(e, "spentUsdMicros"), json_dec0(e, "reservedUsdMicros")))
                     .unwrap_or((0, 0));
                 if s_spent.saturating_add(s_reserved).saturating_add(req.estimate_usd_micros) > sc {
+                    // The detail reaches a guest, so the subject is logged, not named there.
+                    log_budget_refusal(
+                        &budget.state_path,
+                        "a sub-ceiling would be exceeded",
+                        &[("principal", req.principal.as_str())],
+                    );
                     return Err(exhausted(format!(
-                        "subject {:?}'s sub-ceiling ({sc}) would be exceeded on {:?}",
-                        req.principal, budget.state_path
+                        "the caller's sub-ceiling ({sc}) would be exceeded on {:?}",
+                        budget.state_path
                     )));
                 }
             }

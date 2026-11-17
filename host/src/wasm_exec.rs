@@ -1039,10 +1039,16 @@ pub(crate) fn fire_hook(
         // audit`: closes the newline vector, leaves spaces alone since
         // nothing follows this field).
         let e_str = e.to_string();
+        // A refusal's text names no principal, so the line names the registrant.
+        let registrant = if matches!(e, InvokeError::Forbidden(_)) {
+            format!(" registrant='{}'", crate::egress::escape_field(&owner))
+        } else {
+            String::new()
+        };
         let e = crate::egress::escape_for_audit(&e_str);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-            "[hook {route}] not fired: {e}"
+            "[hook {route}] not fired: {e}{registrant}"
         );
     }
 }
@@ -1544,17 +1550,17 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // plane; a no-op without a governing anchor.
                     if !fresh.contains_key("$owner") {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
-                            // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
-                            // B-2(b)): `d.object_path` is the CALLER's written
+                            // ADR-0100 D10: `d.object_path` is the CALLER's written
                             // path (directly, or via a guest-composed route)
                             // -- can carry a raw newline, and it appears
                             // TWICE here: once quoted, and again inside
                             // `check_creation_gate`'s own error text -- whose
                             // ANCHOR branch also names the (different,
-                            // ancestor) governing prefix and the denied
-                            // principal's label, neither of them named by
-                            // `d.object_path` at all, so a targeted replace
-                            // of just that one value can never scrub them.
+                            // ancestor) governing prefix, which `d.object_path`
+                            // never names, so a targeted replace of just that
+                            // one value can never scrub it. The refusal text
+                            // names no principal, so the line carries the
+                            // denied principal as its own field.
                             // Escape the WHOLE rendered `e` once instead
                             // (`escape_for_audit`) -- this is a NEW, local
                             // copy of the text for THIS printed line only;
@@ -1563,17 +1569,18 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                             // path's live HTTP 403 `detail` byte-identically.
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
                             let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                            let who = crate::egress::escape_field(principal.label());
                             if created {
                                 tracing::warn!(
                                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e}) principal='{who}'",
                                     object_path_esc
                                 );
                             } else {
                                 // restact#375: an existing ownerless object, not a creation.
                                 tracing::warn!(
                                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e})",
+                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e}) principal='{who}'",
                                     object_path_esc
                                 );
                             }
@@ -2094,9 +2101,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     // reaches a live HTTP 403 `detail` byte-identically.
                     let key_esc = crate::egress::escape_field(&p.key);
                     let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                    let who = crate::egress::escape_field(principal.label());
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
+                        "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e}) principal='{who}'",
                         key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));

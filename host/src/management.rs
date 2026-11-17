@@ -1697,9 +1697,15 @@ async fn upload_module_inner(
                         None => e.to_string(),
                     };
                     let e = crate::egress::escape_for_audit(&e).into_owned();
+                    // A governed-creation refusal names no principal, so the line does.
+                    let principal_field = if matches!(err, InvokeError::Forbidden(_)) {
+                        format!(" principal='{}'", crate::egress::escape_field(who.label()))
+                    } else {
+                        String::new()
+                    };
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_MGMT,
-                        "warning: auto-create object '{obj}' failed: {e}"
+                        "warning: auto-create object '{obj}' failed: {e}{principal_field}"
                     );
                     // The backing object could not be materialized: nothing is deployed.
                     return Err(GateOrDeploy::Invoke(err));

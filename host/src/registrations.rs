@@ -1010,10 +1010,16 @@ fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>
             // escaped before this line prints.
             let target = crate::egress::escape_field(&rec.target);
             let e_str = e.to_string();
+            // A refusal's text names no principal, so the line names the registrant.
+            let registrant = if matches!(e, crate::wasm_exec::InvokeError::Forbidden(_)) {
+                format!(" registrant='{}'", crate::egress::escape_field(&rec.owner))
+            } else {
+                String::new()
+            };
             let e = crate::egress::escape_for_audit(&e_str);
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
-                "[{} {} -> {}] firing failed: {e}",
+                "[{} {} -> {}] firing failed: {e}{registrant}",
                 rec.kind, rec.id, target
             );
             let (outcome, code) = outcome_of_error(err);

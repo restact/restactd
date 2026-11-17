@@ -777,7 +777,8 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
-composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation actor's identity.
+composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation
+actor's identity.
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
 `403 forbidden` (`/healthz` and `/readyz` are exempt); a duplicate, non-text or malformed `Host` gets

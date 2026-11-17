@@ -813,7 +813,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // Rule 8: `e` may be an `InvokeError` carrying a guest message (the
         // brief's own worked example) — this site's target differs from its
         // two `[hook …] not fired` siblings immediately above.
-        fragment: "[hook {route}] not fired: {e}",
+        fragment: "[hook {route}] not fired: {e}{registrant}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
         args: "",
@@ -839,7 +839,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // P-1): now passed escaped, as `object_path_esc` (`escape_field`);
         // `e` is shadowed in place to its scrubbed text so the `{e}`
         // fragment itself is unchanged.
-        fragment: "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+        fragment: "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e}) principal='{who}'",
         level: "warn",
         target: "TARGET_GUEST_WASM",
         args: "object_path_esc",
@@ -904,7 +904,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // shadowed in place to its scrubbed text (the same double-echo
         // pattern as the governed-create-drop site above), so `{e}` itself
         // is unchanged.
-        fragment: "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
+        fragment: "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e}) principal='{who}'",
         level: "warn",
         target: "TARGET_GUEST_WASM",
         args: "key_esc",
