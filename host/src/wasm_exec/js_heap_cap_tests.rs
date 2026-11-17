@@ -236,3 +236,84 @@ fn a_large_input_fits_the_default_store_limit() {
     };
     assert_eq!(r[0].as_ref().expect("a 9 MiB input runs under the default limit"), (9 * MIB).to_string().as_bytes());
 }
+
+/// The runner's declared linear-memory maximum, in pages. Declared by `examples/js-runner/build.rs`
+/// (ADR-0171 D9): the one memory bound an embedder with no outside limiter gets.
+const RUNNER_MAX_PAGES: u64 = 2560;
+
+/// Read from the built artifact, since the flag is applied at link time and no source states it.
+#[test]
+fn the_runner_declares_a_linear_memory_maximum_of_2560_pages() {
+    use wasmparser::{Parser, Payload};
+    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(bytes) = std::fs::read(js) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+        return;
+    };
+    let mut maxima = Vec::new();
+    for payload in Parser::new(0).parse_all(&bytes) {
+        if let Payload::MemorySection(reader) = payload.expect("parse js_runner.wasm") {
+            for m in reader {
+                maxima.push(m.expect("memory entry").maximum);
+            }
+        }
+    }
+    assert_eq!(maxima, vec![Some(RUNNER_MAX_PAGES)], "the runner's defined memories and their maxima, in pages");
+}
+
+fn repeat_char(c: char, n: usize) -> Vec<u8> {
+    std::iter::repeat_n(c, n).collect::<String>().into_bytes()
+}
+
+/// Guard: the worst inputs measured to succeed fit under a store limit 25% below the declared maximum
+/// (128 MiB = 2560 pages / 1.25), so the maximum leaves the headroom it was sized for.
+#[test]
+fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
+    let len = "function invoke(i){ return String(i.length); }";
+    let echo = "function invoke(i){ return i; }";
+    // Fills the heap to its cap, frees two chunks, then echoes CJK input:, the worst valid-UTF-8 HTTP case.
+    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 1000; n++) k.push('y'.repeat(65536) + n); } catch (e) {} k.pop(); k.pop(); return i; }";
+    // 46 MiB of UTF-8 (two bytes a character) and 12 MiB of UTF-8 (three bytes a character).
+    let latin = repeat_char('\u{e9}', 23 * MIB);
+    let bad_utf8 = vec![0xFFu8; 12032 * 1024];
+    let ascii = vec![b'a'; 23 * MIB];
+    let cjk = repeat_char('\u{4e00}', 4 * MIB);
+    let Some(r) = run_frames_in(
+        128 * MIB,
+        vec![
+            frame::frame(frame::FRAME_RUN, len.as_bytes(), &latin),
+            frame::frame(frame::FRAME_RUN, len.as_bytes(), &bad_utf8),
+            frame::frame(frame::FRAME_RUN, echo.as_bytes(), &ascii),
+            frame::frame(frame::FRAME_RUN, cjk_fill.as_bytes(), &cjk),
+        ],
+    ) else {
+        return;
+    };
+    let hint = |what: &str, r: &Outcome| match r {
+        Err(InvokeError::Guest { message, .. }) if message.contains("out of memory") => {
+            format!("{what}: heap out of memory; the heap baseline moved, lower the input")
+        }
+        Err(InvokeError::OutOfMemory) => format!("{what}: linear peak passed 128 MiB; re-measure the declared maximum"),
+        other => format!("{what}: {other:?}"),
+    };
+    assert_eq!(r[0].as_ref().unwrap_or_else(|_| panic!("{}", hint("latin-1 46 MiB", &r[0]))), b"24117248");
+    assert_eq!(r[1].as_ref().unwrap_or_else(|_| panic!("{}", hint("invalid utf-8", &r[1]))), b"12320768");
+    assert_eq!(r[2].as_ref().unwrap_or_else(|_| panic!("{}", hint("ascii 23 MiB", &r[2]))), &ascii);
+    assert_eq!(r[3].as_ref().unwrap_or_else(|_| panic!("{}", hint("cjk 12 MiB", &r[3]))), &cjk);
+}
+
+/// An input whose copies outgrow the runner's declared maximum is the verb's memory limit (507), not a
+/// heap `script-error` and not a trap. The store limit is raised so only the runner's maximum can bind.
+/// Holds about 400 MiB transiently (input, frame, runner growth).
+#[test]
+fn growth_past_the_runner_maximum_is_a_memory_limit() {
+    let input = vec![b'a'; 80 * MIB];
+    let Some(r) = run_frames_in(
+        512 * MIB,
+        vec![frame::frame(frame::FRAME_RUN, b"function invoke(i){ return String(i.length); }", &input)],
+    ) else {
+        return;
+    };
+    assert!(matches!(r[0], Err(InvokeError::OutOfMemory)), "an 80 MiB input must end in memory-limit, got {:?}", r[0]);
+}

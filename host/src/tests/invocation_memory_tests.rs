@@ -270,3 +270,84 @@ fn table64_drain_verb(n: usize, grow: u64) -> Vec<u8> {
 fn a_failed_grow_never_gives_back_committed_table_elements() {
     assert_oom("table64-drain", &table64_drain_verb(3, 59_999), 64 * MIB);
 }
+
+/// One memory-owning core instance of `memories_verb`: its initial pages, optional declared maximum, the
+/// pages `invoke` grows it by, and whether a refused grow (-1) traps the verb or is ignored.
+struct Mem {
+    init: usize,
+    max: Option<usize>,
+    grow: usize,
+    trap_on_refusal: bool,
+}
+
+/// A verb whose memories each declare their own limits, grown in order by `invoke` (the driver adds a
+/// one-page memory of its own). `verb_wat` has no way to give a memory a maximum.
+fn memories_verb(mems: &[Mem]) -> Vec<u8> {
+    let mut wat = String::from("(component\n");
+    for (i, m) in mems.iter().enumerate() {
+        let max = m.max.map(|x| format!(" {x}")).unwrap_or_default();
+        wat += &format!(
+            r#"  (core module $mod{i}
+    (memory (export "memory") {init}{max})
+    (func (export "grow") (param i32) (result i32) local.get 0 memory.grow))
+  (core instance $m{i} (instantiate $mod{i}))
+"#,
+            init = m.init
+        );
+    }
+    wat += "  (core module $drv\n";
+    for i in 0..mems.len() {
+        wat += &format!("    (import \"m{i}\" \"grow\" (func $g{i} (param i32) (result i32)))\n");
+    }
+    wat += r#"    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+    (func (export "invoke") (param i32 i32) (result i32)
+"#;
+    for (i, m) in mems.iter().enumerate() {
+        if m.trap_on_refusal {
+            wat += &format!("      (if (i32.eq (call $g{i} (i32.const {})) (i32.const -1)) (then unreachable))\n", m.grow);
+        } else {
+            wat += &format!("      (drop (call $g{i} (i32.const {})))\n", m.grow);
+        }
+    }
+    wat += "      i32.const 0))\n  (core instance $d (instantiate $drv\n";
+    for i in 0..mems.len() {
+        wat += &format!("    (with \"m{i}\" (instance $m{i}))\n");
+    }
+    wat += r#"  ))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $d "invoke") (memory (core memory $d "memory")) (realloc (core func $d "realloc")))))"#;
+    wat::parse_str(&wat).expect("fixture is valid WAT")
+}
+
+/// A grow past the guest's own declared maximum is a memory-limit refusal (507), not a trap (500): the
+/// draft's resource-limits rule is about the verb's memory, whichever bound it hit.
+#[test]
+fn growth_past_a_declared_maximum_is_out_of_memory_on_both_backends() {
+    // 1 -> 3 pages against a declared maximum of 2, far under the 32 MiB cap.
+    let wasm = memories_verb(&[Mem { init: 1, max: Some(2), grow: 2, trap_on_refusal: true }]);
+    assert_oom("declared-max", &wasm, 32 * MIB);
+}
+
+/// Control: growing exactly to the declared maximum is allowed.
+#[test]
+fn growth_to_a_declared_maximum_succeeds() {
+    let wasm = memories_verb(&[Mem { init: 1, max: Some(2), grow: 1, trap_on_refusal: true }]);
+    assert_ok("declared-max-exact", &wasm, 32 * MIB);
+}
+
+/// A grow the guest's own maximum refuses must not be charged to the invocation's total, or a hostile
+/// or merely unlucky verb exhausts its own budget on memory it never got.
+#[test]
+fn a_refused_growth_past_a_declared_maximum_is_not_charged() {
+    // Budget 64 pages. A (max 2) asks for 40 and is refused; B then really grows by 40.
+    // Held: driver 1 + A 1 + B 1 = 3, plus B's 40 = 43 <= 64. A charged 40 would make it 83.
+    let wasm = memories_verb(&[
+        Mem { init: 1, max: Some(2), grow: 40, trap_on_refusal: false },
+        Mem { init: 1, max: None, grow: 40, trap_on_refusal: true },
+    ]);
+    assert_ok("refusal-uncharged", &wasm, 4 * MIB);
+}
