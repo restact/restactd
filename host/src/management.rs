@@ -981,7 +981,7 @@ fn delegated_write(
 /// request; D4).
 pub(crate) async fn upload_module(
     state: State<Arc<AppState>>,
-    p: Query<UploadParams>,
+    mut p: Query<UploadParams>,
     // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
     // strictly (see `strict_decode_param`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
@@ -991,6 +991,8 @@ pub(crate) async fn upload_module(
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
+    // `a/:x` names the route `a:x`; the canonical spelling is what every check and the store see.
+    p.0.verb = crate::registry::join_verb_alias(&p.0.verb).into_owned();
     let auth_span = crate::telemetry::facade::auth_span();
     // ADR-0100 D4: `restact.verb.deploy` wraps the rest of the handler
     // and is a CHILD of `restact.auth` — but `authenticate_request` (which
@@ -1146,7 +1148,7 @@ async fn upload_module_inner(
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| crate::registry::join_verb_alias(s).into_owned())
         .collect();
     let kind = parse_kind(p.kind.as_deref());
     // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec`
