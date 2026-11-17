@@ -758,6 +758,20 @@ mod tests {
     }
 
     #[test]
+    fn the_hosts_own_call_lists_are_canonical() {
+        let mut paths = BootPaths::from_env();
+        paths.demo_wasm = Some("demo.wasm".into());
+        let verbs: Vec<BootVerb> =
+            [paths.demo_verbs(), paths.js_verbs(), paths.py_verbs(), paths.render_verbs()].into_iter().flatten().collect();
+        assert!(verbs.iter().any(|v| !v.allowed_calls.is_empty()), "control: some boot verb declares a call");
+        for v in &verbs {
+            for c in v.allowed_calls {
+                assert_eq!(crate::management::canonical_call_entry(c), *c, "{} declares '{c}' in a non-canonical spelling", v.route);
+            }
+        }
+    }
+
+    #[test]
     fn a_record_that_declares_http_is_not_the_hosts_own_verb() {
         let paths = BootPaths::from_env();
         let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();

@@ -190,7 +190,7 @@ fn declared_call_entries(raw_query: Option<&str>) -> Result<Vec<String>, ()> {
 /// A declared entry in the one spelling a discovery entry writes: the object path without empty
 /// segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name. A `*:` pattern and an entry with no
 /// `:` are left as written; `{x}` is kept, since on a concrete entry it names an object (ADR-0043).
-fn canonical_call_entry(e: &str) -> String {
+pub(crate) fn canonical_call_entry(e: &str) -> String {
     if e.starts_with('*') || !e.contains(':') {
         return e.to_string();
     }

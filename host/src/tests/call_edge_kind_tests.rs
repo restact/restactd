@@ -622,3 +622,80 @@ async fn a_record_without_recorded_kinds_refuses_a_call_to_an_action() {
         rig.assert_stale_refused("a record from before the member exists").await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reown_keeps_the_recorded_kinds() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let ns = ns();
+        let (t, a) = (format!("{ns}t:run"), format!("{ns}a:run"));
+        flip(&st, &tok, &t, "function").await;
+        let r = deploy(&st, &tok, &format!("verb={a}&kind=action&calls={t}")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+        flip(&st, &tok, &t, "action").await;
+        let moved = st.exec.reown(&a, "alice", "bob");
+        assert!(matches!(moved, Some(Ok(_))), "[{}] reown: {:?}", be.name, moved.map(|r| r.map(|_| ())));
+        assert_eq!(record(&st, &a).owner, "bob", "[{}] control: the verb moved", be.name);
+        assert!(action_calls(&st, &a).is_empty(), "[{}] a reown does not record the edge against the target as it is now", be.name);
+        assert_eq!(call_graph(&st, &token("bob"), &a).await, vec![edge(&t, "function")], "[{}] the loaded kinds are the recorded ones", be.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not() {
+    let Some(js) = runner() else { return };
+    for be in backends() {
+        let st = open(be.store.clone(), Some(&js));
+        let tok = token("alice");
+        let ns = ns();
+        let (t, obj) = (format!("{ns}t:run"), format!("{ns}acc"));
+        let r = deploy_js(&st, &tok, &t, "function", "", T_FN).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup T: {}", be.name, r.text);
+        let src = caller_src(&t);
+        let plain = format!("{ns}plain");
+        let r = deploy_js(&st, &tok, &format!("{obj}:set"), "action", &t, &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup accessor: {}", be.name, r.text);
+        let r = deploy_js(&st, &tok, &format!("{plain}:set"), "action", "", r#"function invoke(i){ return "plain"; }"#).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup plain accessor: {}", be.name, r.text);
+        let put = |o: &str| format!("/v1/{o}");
+        let r = send(&st, "PATCH", &put(&obj), &tok, "application/json", b"{}".to_vec()).await;
+        assert!(r.status.is_success() && r.text.contains("t-fn-ran"), "[{}] control: the accessor composes the function: {} {}", be.name, r.status, r.text);
+
+        let r = deploy_js(&st, &tok, &t, "action", "", T_ACT).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] flip: {}", be.name, r.text);
+        let r = send(&st, "PATCH", &put(&obj), &tok, "application/json", b"{}".to_vec()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] the accessor's composed call is refused: {}", be.name, r.text);
+        assert!(r.text.contains("forbidden-side-effect"), "[{}] {}", be.name, r.text);
+        let r = send(&st, "PATCH", &put(&plain), &tok, "application/json", b"{}".to_vec()).await;
+        assert!(r.status.is_success() && r.text.contains("plain"), "[{}] the dispatch itself has no edge: {} {}", be.name, r.status, r.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
+    // The parent registers natives after loading the store and every isolation worker does the same
+    // against its own registry, so the kinds must not be read from it.
+    use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
+    let policy = crate::policy::Policy {
+        owner: "alice".to_string(),
+        read: vec![crate::policy::Subject::Public],
+        execute: vec![crate::policy::Subject::Public],
+        write: vec![crate::policy::Subject::Owner],
+    };
+    let h: NativeHandler = Arc::new(|_| Ok(b"ok".to_vec()));
+    let t = ns();
+    let mut graphs = Vec::new();
+    for target_kind in [VerbKind::Function, VerbKind::Action] {
+        let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+        exec.register_native_verb(&format!("{t}nv:target"), NativeVerbSpec::new(target_kind, policy.clone()), h.clone());
+        let mut s = NativeVerbSpec::new(VerbKind::Action, policy.clone());
+        s.granted_compose = true;
+        s.allowed_calls = [format!("{t}nv:target")].into_iter().collect();
+        exec.register_native_verb(&format!("{t}nv:caller"), s, h.clone());
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+        graphs.push(call_graph(&st, &token("alice"), &format!("{t}nv:caller")).await);
+    }
+    assert_eq!(graphs[0], graphs[1], "the same edge kind whatever the target was when the native registered");
+    assert_eq!(graphs[0], vec![edge(&format!("{t}nv:target"), "action")]);
+}
