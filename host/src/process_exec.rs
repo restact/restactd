@@ -66,6 +66,10 @@ pub struct WireRequest {
     /// ADR-0172 D2: the parent's lock probe failed, so the worker writes nothing either.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compile_cache_read_only: bool,
+    /// ADR-0168 D7: the parent's loaded-component bound; the worker builds its cache with it, unchecked.
+    /// A payload without it means the default, never 0.
+    #[serde(default = "default_loaded_bound")]
+    pub loaded_components_max_bytes: u64,
     /// What each lifecycle-hook registrant may still spend under the parent's caps. The worker
     /// holds no caps, so it refuses a registrant's hook once that registrant's usage in this
     /// invocation reaches the remainder. Absent when no fuel or calls cap is configured.
@@ -95,6 +99,10 @@ pub struct WireRequest {
     /// record the parent resolved. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_entry: Option<WireHttpEntry>,
+}
+
+fn default_loaded_bound() -> u64 {
+    crate::wasm_exec::component_charge::default_bound()
 }
 
 /// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
@@ -556,6 +564,7 @@ impl ProcessExecutor {
             }
             _ => None,
         };
+        inner.set_warm_on_deploy(false);
         let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
@@ -628,6 +637,11 @@ impl ProcessExecutor {
         (result, consumed, wire_outcome)
     }
 
+    /// The bound a worker request carries: this parent's resolved one, whatever its environment says now.
+    fn loaded_bound_for_wire(&self) -> u64 {
+        self.inner.loaded_bound()
+    }
+
     /// The fully-built worker command, before spawn: `RESTACT_WORKER=1`, the scrubbed
     /// environment, piped stdio. The cache key is never put in it (ADR-0119 D3).
     pub(crate) fn worker_command(&self) -> Command {
@@ -691,6 +705,8 @@ impl ProcessExecutor {
             .env_remove("RESTACT_COMPILE_CACHE_DIR")
             .env_remove("RESTACT_COMPILE_CACHE_KEY_FILE")
             .env_remove("RESTACT_COMPILE_CACHE_MAX_BYTES")
+            // ADR-0168 D7: the bound travels in the request too, so no inherited value can change a worker's.
+            .env_remove("RESTACT_LOADED_COMPONENTS_MAX_BYTES")
             // ADR-0164 D5: the compile limits travel in the hand-off too, so an environment the parent did not
             // scrub cannot loosen a worker's compile.
             .env_remove("RESTACT_COMPILE_MAX_MEMORY_MB")
@@ -770,6 +786,7 @@ impl ProcessExecutor {
             compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
             compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
             compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
+            loaded_components_max_bytes: self.loaded_bound_for_wire(),
             hook_allowance,
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
@@ -1947,6 +1964,7 @@ mod tests {
             compile_cache_max_bytes: None,
             compile_cache_pins: Vec::new(),
             compile_cache_read_only: false,
+            loaded_components_max_bytes: default_loaded_bound(),
             hook_allowance: None,
             deadline_unix_ms: None,
             advertised_features: None,
@@ -2181,6 +2199,16 @@ mod tests {
         let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
         let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
         assert_eq!(v[LOADED_BOUND_WIRE], LOADED_BOUND_DEFAULT, "no field means 512 MiB, not 0: {v}");
+    }
+
+    /// The parent fills the wire field from its own resolved bound, not the default.
+    #[test]
+    fn the_parent_fills_the_wire_bound_from_its_resolved_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new_with_loaded_bound(store, None, 123_456_789).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        assert_eq!(pe.loaded_bound_for_wire(), 123_456_789);
     }
 
     /// The worker reads its bound from the request only: the parent's variable is removed from its environment

@@ -24,9 +24,8 @@ fn build_worker_executor(
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
     wasi_limits: wasi_limits::WasiLimits,
+    loaded_bound: u64,
 ) -> anyhow::Result<WasmtimeExecutor> {
-    // The parent refused a bad value at boot; the worker reads the same variable from its inherited environment.
-    let loaded_bound = wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())).unwrap_or_else(|_| wasm_exec::component_charge::default_bound());
     tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
@@ -154,7 +153,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             store::set_worker_blob_scope(&req.blob_scope);
         }
         let cache_root = compile_cache.as_ref().map(|c| c.root().to_path_buf());
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, req.loaded_components_max_bytes)?;
         if let Some(c) = &req.compile {
             let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
             install_worker_compile(&mut exec, root, c).map_err(|m| anyhow::anyhow!(m))?;

@@ -228,7 +228,6 @@ impl<V> PreCache<V> {
         s
     }
 
-    #[cfg(test)]
     pub fn bound(&self) -> u64 {
         self.bound
     }

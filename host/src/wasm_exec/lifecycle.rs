@@ -310,6 +310,7 @@ impl WasmtimeExecutor {
             // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
             // is off/0/false/no. Mirrors the AppState flag the discovery document
             // advertises, but lives here because firing happens in the engine.
+            warm_on_deploy: true,
             hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
                 .ok()
                 .map(|v| {

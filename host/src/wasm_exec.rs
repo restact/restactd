@@ -370,6 +370,8 @@ pub(crate) struct ExecCtx {
     /// (`RESTACT_LIFECYCLE_HOOKS=off`), the host never fires `on<Event>` hook verbs
     /// — closing the denial-of-wallet / amplification surface. Default on.
     hooks_enabled: bool,
+    /// False in an isolation parent: a deploy keeps nothing loaded, so the parent's cache holds only what a write's hook loads.
+    warm_on_deploy: bool,
     /// `RESTACT_DELEGATION` (ADR-0109 D12): false when this node runs with
     /// delegation switched off. The D6 b/c stamp checks treat every grant as not
     /// live then, even one another node created after boot. Read from the env
@@ -5964,6 +5966,16 @@ impl WasmtimeExecutor {
     /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
     pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
         self.ctx.lazy_markers = Some(markers);
+    }
+
+    /// An isolation parent stops warming its loaded-component cache with deploys.
+    pub(crate) fn set_warm_on_deploy(&mut self, on: bool) {
+        self.ctx.warm_on_deploy = on;
+    }
+
+    /// The bound of this executor's loaded-component cache, handed to an isolation worker.
+    pub(crate) fn loaded_bound(&self) -> u64 {
+        self.ctx.pre_cache.lock_safe().bound()
     }
 
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
