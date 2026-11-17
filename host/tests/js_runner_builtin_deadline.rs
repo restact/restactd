@@ -784,6 +784,14 @@ hot_cases! {
     typedarray_lastindexof_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.lastIndexOf(1); }";
     typedarray_includes_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.includes(1); }";
     typedarray_reverse_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.reverse(); }";
+    // One call over a heap-sized buffer: libc moves a byte for one fuel, so the call is split with a poll between pieces.
+    typedarray_fill_one_call_at_the_heap_maximum => "var u = new Uint8Array(16 << 20); for (;;) { u.fill(1); }";
+    typedarray_copywithin_one_call_at_the_heap_maximum => "var u = new Uint8Array(16 << 20); for (;;) { u.copyWithin(1, 0); }";
+    arraybuffer_resize_grow_one_call_at_the_heap_maximum => "var b = new ArrayBuffer(8, { maxByteLength: 16 << 20 }); for (;;) { b.resize(16 << 20); b.resize(8); }";
+    arraybuffer_transfer_grow_one_call_at_the_heap_maximum => "for (;;) { new ArrayBuffer(8).transfer(16 << 20); }";
+    typedarray_slice_overlapping_species_in_a_loop => "var b = new ArrayBuffer(8 << 20), u = new Uint8Array(b, 0, 4 << 20); u.constructor = { [Symbol.species]: function (n) { return new Uint8Array(b, 16, n); } }; for (;;) { u.slice(0); }";
+    typedarray_fill_below_the_piece_in_a_loop => "var u = new Uint8Array(1 << 20); for (;;) { u.fill(1); }";
+    typedarray_new_one_call_at_the_heap_maximum => "for (;;) { new Uint8Array(16 << 20); }";
     typedarray_reverse_below_chunking_in_a_loop => "var u = new Uint8Array(200000); for (;;) { u.reverse(); }";
     typedarray_fill_wide_elements_in_a_loop => "var u = new Float64Array(1 << 19); for (;;) { u.fill(1.5); }";
     // Linear string builtins over a few million characters.

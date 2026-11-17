@@ -27,12 +27,12 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 | js_string___GetSubstitution, the `$<` rescan | quickjs.c:47566 | 0014 | Q | polled by 0014; value copies are charged after the copy (heap-bounded) | `substitution_long_copy_short_pattern`, `substitution_named_group_dense`, `substitution_named_group_tiny_in_a_loop`, `substitution_no_dollar_long`, `substitution_per_match_output`, `substitution_per_match_tiny_in_a_loop` (+9) |
 | js_proxy_get_own_property_names (duplicate and invariant checks) | quickjs.c:52694 | 0016 | Q | polled by 0016 | `proxy_own_keys_duplicate_check`, `proxy_own_keys_invariant_check`, `proxy_own_keys_invariant_tiny_in_a_loop`, `proxy_own_keys_lookup_of_extensible_target`, `proxy_own_keys_tiny_in_a_loop` |
 | JS_GetOwnPropertyNames2 / Object.keys of a plain object | quickjs.c:1508 | 0016 | L | linear leaf, charged by 0016 for proxies only; a plain object is heap-bounded (about 1,750 fuel a key) | `object_keys_of_a_large_object` |
-| js_array_buffer_constructor3 (the zeroing of a new buffer) | quickjs.c:1431 | 0017 | L | charged by 0017 after the zeroing (1 unit per 800 fuel, the calloc being one call, see Residuals) | `arraybuffer_resize_in_a_loop`, `arraybuffer_resize_tiny_in_a_loop`, `typedarray_fill_in_a_loop`, `typedarray_fill_tiny_in_a_loop`, `typedarray_fill_wide_elements_in_a_loop`, `typedarray_set_typedarray_in_a_loop` (+1) |
+| js_array_buffer_constructor3 (the zeroing of a new buffer) | quickjs.c:1431 | 0017 | L | charged by 0017 a piece of 2 MiB at a time (see Residuals) | `arraybuffer_resize_in_a_loop`, `arraybuffer_resize_tiny_in_a_loop`, `typedarray_fill_in_a_loop`, `typedarray_fill_tiny_in_a_loop`, `typedarray_fill_wide_elements_in_a_loop`, `typedarray_set_typedarray_in_a_loop` (+1) |
 | js_array_buffer_slice, js_array_buffer_resize, js_array_buffer_transfer | quickjs.c:59656 | 0017 | L | charged by 0017: before the work where it can be refused, after it where the buffers are consistent only then | `arraybuffer_resize_in_a_loop`, `arraybuffer_resize_tiny_in_a_loop`, `arraybuffer_slice_in_a_loop`, `arraybuffer_slice_tiny_in_a_loop`, `arraybuffer_transfer_in_a_loop`, `arraybuffer_transfer_tiny_in_a_loop` |
 | js_typed_array_fill | quickjs.c:60456 | 0017 | L | polled by 0017 (a chunk of 2,048 elements, charged by elements stored) | `typedarray_fill_in_a_loop`, `typedarray_fill_tiny_in_a_loop`, `typedarray_fill_wide_elements_in_a_loop` |
 | js_typed_array_indexOf / lastIndexOf / includes | quickjs.c:60616 | 0017 | L | polled by 0017 (a chunk of 2,048 elements, charged up to the hit; memchr for bytes) | `typedarray_includes_in_a_loop`, `typedarray_includes_tiny_in_a_loop`, `typedarray_indexof_in_a_loop`, `typedarray_indexof_tiny_in_a_loop`, `typedarray_lastindexof_in_a_loop`, `typedarray_lastindexof_tiny_in_a_loop` |
 | js_typed_array_reverse | quickjs.c:60999 | 0017 | L | polled by 0017 (out of line in chunks of swaps from 262,144 elements; a shorter one is charged once) | `typedarray_reverse_in_a_loop`, `typedarray_reverse_tiny_in_a_loop` |
-| js_typed_array_copyWithin, set (same type), slice | quickjs.c:61082 | 0017 | L | charged by 0017 by bytes moved (memmove/memcpy, one call each) | `typedarray_copywithin_in_a_loop`, `typedarray_copywithin_tiny_in_a_loop`, `typedarray_set_typedarray_in_a_loop`, `typedarray_set_typedarray_tiny_in_a_loop`, `typedarray_slice_in_a_loop`, `typedarray_slice_tiny_in_a_loop` |
+| js_typed_array_copyWithin, set (same type), slice | quickjs.c:61082 | 0017 | L | charged by 0017 by bytes moved, in pieces of 2 MiB (see Residuals) | `typedarray_copywithin_in_a_loop`, `typedarray_copywithin_tiny_in_a_loop`, `typedarray_set_typedarray_in_a_loop`, `typedarray_set_typedarray_tiny_in_a_loop`, `typedarray_slice_in_a_loop`, `typedarray_slice_tiny_in_a_loop` |
 | js_string_isWellFormed, js_string_toWellFormed | quickjs.c:47280 | 0018 | L | polled by 0018 (chunks of 2,048; the copy of toWellFormed over 32,768 characters is chunked too) | `string_is_well_formed_tiny_in_a_loop`, `string_is_well_formed_wide_long`, `string_to_well_formed_tiny_in_a_loop`, `string_to_well_formed_wide_long` |
 | js_string_trim (trimStart, trimEnd, trim) | quickjs.c:48082 | 0018 | L | polled by 0018 (first chunk charged once; a longer run in js_string_trim_run) | `string_trim_end_long`, `string_trim_start_long`, `string_trim_tiny_in_a_loop` |
 | js_string_toLowerCase / toUpperCase | quickjs.c:48237 | 0018 | L | polled by 0018 | `string_to_lower_case_tiny_in_a_loop`, `string_to_lower_case_wide_long`, `string_to_upper_case_long`, `string_to_upper_case_tiny_in_a_loop` |
@@ -64,17 +64,22 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 
 - `ownKeys` scans of a plain object and of a large target: heap-bounded (about 1,750 fuel a key), one call.
 - Value copies in GetSubstitution and the copy of 256 to 4,095 characters in the delete fast path are charged after the copy (heap-bounded).
-- **Single bulk calls.** `memset`, `memcpy`, `memmove` and `calloc` calls of up to the 24 MiB heap are charged once, as one charge. In the wasm
-  runner they cost 1.0 fuel a byte (measured: `fill`, `copyWithin` and `new Uint8Array(n)` of 4,194,304 bytes are 4.19M fuel; `slice` and
-  `ArrayBuffer.prototype.slice` 8.39M, a zeroing plus a copy), so they are loops in the libc, not single `memory.copy`/`memory.fill` instructions.
-  The largest stretch is therefore about 25M fuel (a new typed array or a fill of the 24 MiB heap, or a slice of an array of half of it),
-  more than the 10M ceiling, and no chunking reaches it because the call is one libc function. The charge that follows it is exact, so the
-  next read of the clock comes at once; what escapes is that one call. Bounding it means capping one typed-array or buffer allocation,
-  which changes what a verb may build, so it needs a decision before it is an issue.
+- **Single bulk libc calls** (`memmove`, `memcpy`, `memset`, the zeroing of a new buffer) cost 1.0 fuel a byte in the wasm runner (measured:
+  `fill`, `copyWithin` and `new Uint8Array(n)` of 4,194,304 bytes are 4.19M fuel; `slice` and `ArrayBuffer.prototype.slice` 8.39M, a zeroing plus
+  a copy), so they are loops in the libc, not `memory.copy`/`memory.fill` instructions. 0017 splits a call over 2 MiB into pieces of 2 MiB with a charge
+  and a poll before each (`js_memmove_chunks`, `js_memset_chunks`, and the chunked zeroing of `resize` and `transfer`), so the largest stretch is
+  one piece (2.1M fuel). The byte-by-byte copy of an overlapping `slice` species (17 fuel a byte measured) polls every 2,048 bytes.
+  Cells: `typedarray_{fill,copywithin,new}_one_call_at_the_heap_maximum`, `arraybuffer_{resize,transfer}_grow_one_call_at_the_heap_maximum`,
+  `typedarray_slice_overlapping_species_in_a_loop`, `typedarray_fill_below_the_piece_in_a_loop`.
+- **The allocator's realloc copy** cannot be split from the series: `realloc_func` in `resize` and `transfer`, and the realloc of a string buffer, run
+  inside the allocator. Measured in the wasm runner: growing an 8 MiB resizable buffer to 16 MiB (with a 1 MiB allocation right after it, so it cannot
+  grow in place) costs the same 8.39M fuel as without the blocker, which is only the zeroing of the new 8 MiB; the copy shows no gap larger than the
+  few thousand fuel of the call itself. The copy of a larger realloc, on a heap where it must move, has not been shown to exceed the ceiling.
+  An issue should cover: building a case where the allocator moves a 12 MiB buffer (fill the heap around it), reading its fuel, and, if it exceeds
+  10M, replacing the `realloc_func` of an array buffer by an allocate, chunked copy and free in 0017 (which owns the call).
+- Other heap-sized single copies not split: the leaf copies of a rope flatten (`string_buffer_concat_value`), `JS_ToCStringLen` of a long string,
+  and the copies inside `string_buffer_realloc`; each is charged after the copy (heap-bounded).
 - Single-limb `BigInt` division and `BigInt(string)` over about 400k characters; `Number(text)` of a long text.
-- Data layout: the cost corpus compares the patched runner with the pristine one, and a libc `memchr`/`strchr` over a string literal
-  (`isURIUnescaped`, `RegExp.escape`) costs 45 fuel a character more when the literal moves to an address the word loop does not align
-  with. `global_encode_uri_component` and `regexp_escape_symbols` show it (+11.7% and +16.6%); the patch does not change those loops.
 
 ## Not audited
 

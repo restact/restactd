@@ -8845,6 +8845,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_MEMCHR        6 /* a byte scanned by memchr */
 #define JS_POLL_FUEL_SCAN         17 /* an element compared by a scan loop */
 #define JS_POLL_FUEL_STORE        15 /* an element stored by a fill of 16, 32 or 64 bits */
+#define JS_POLL_FUEL_BYTE_LOOP    17 /* a byte copied by the overlapping loop of slice */
 #define JS_POLL_FUEL_SWAP         11 /* an element moved by reverse: a swap is two */
 /* Text builtins are charged by the characters they read, and the ones they write beyond that: */
 #define JS_POLL_FUEL_TRIM           47 /* a white space skipped by trimStart or trimEnd */
@@ -8934,6 +8935,69 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
     if (fuel < JS_POLL_FUEL_MIN)
         return 0;
     return js_poll_small(ctx, (fuel + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
+}
+
+/* One libc memmove, memcpy or memset runs at one fuel a byte, so a call over this many bytes is split, with a poll
+   before each piece: a heap-sized call would otherwise run 25M fuel between two reads of the clock. */
+#define JS_POLL_BULK_CHUNK (1 << 21)
+
+static no_inline int js_memmove_chunks(JSContext *ctx, void *dst, const void *src, size_t n)
+{
+    uint8_t *d = dst;
+    const uint8_t *s = src;
+    size_t k, c;
+
+    if (d > s) {
+        /* from the end, as memmove does for a destination ahead of the source */
+        for (k = n; k > 0; k -= c) {
+            c = k < JS_POLL_BULK_CHUNK ? k : JS_POLL_BULK_CHUNK;
+            if (js_poll_work(ctx, (int64_t)c * JS_POLL_FUEL_COPY))
+                return -1;
+            memmove(d + k - c, s + k - c, c);
+        }
+    } else {
+        for (k = 0; k < n; k += c) {
+            c = n - k < JS_POLL_BULK_CHUNK ? n - k : JS_POLL_BULK_CHUNK;
+            if (js_poll_work(ctx, (int64_t)c * JS_POLL_FUEL_COPY))
+                return -1;
+            memmove(d + k, s + k, c);
+        }
+    }
+    return 0;
+}
+
+static no_inline int js_memset_chunks(JSContext *ctx, void *dst, int v, size_t n)
+{
+    size_t k, c;
+
+    for (k = 0; k < n; k += c) {
+        c = n - k < JS_POLL_BULK_CHUNK ? n - k : JS_POLL_BULK_CHUNK;
+        if (js_poll_work(ctx, (int64_t)c * JS_POLL_FUEL_COPY))
+            return -1;
+        memset((uint8_t *)dst + k, v, c);
+    }
+    return 0;
+}
+
+/* Charge n bytes and move them, a chunk at a time when there are many. Nonzero means the handler stopped it. */
+static inline int js_memmove_polled(JSContext *ctx, void *dst, const void *src, size_t n)
+{
+    if (unlikely(n > JS_POLL_BULK_CHUNK))
+        return js_memmove_chunks(ctx, dst, src, n);
+    if (js_poll_work(ctx, (int64_t)n * JS_POLL_FUEL_COPY))
+        return -1;
+    memmove(dst, src, n);
+    return 0;
+}
+
+static inline int js_memset_polled(JSContext *ctx, void *dst, int v, size_t n)
+{
+    if (unlikely(n > JS_POLL_BULK_CHUNK))
+        return js_memset_chunks(ctx, dst, v, n);
+    if (js_poll_work(ctx, (int64_t)n * JS_POLL_FUEL_COPY))
+        return -1;
+    memset(dst, v, n);
+    return 0;
 }
 
 /* BigInt work builds up in `work` as limb steps (one multiply-add or divide step, about 30 fuel) and is charged, and the
@@ -50822,6 +50886,9 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
     return js_realloc_rt(ctx->rt, ptr, size);
 }
 
+/* aligned for the same reason as uri_marks */
+static const char regexp_escape_hex_chars[32] __attribute__((aligned(16))) = ",-=<>#&!%:;@~'`\"";
+
 static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)
 {
@@ -50864,7 +50931,7 @@ again:
              || (c >= 'a' && c <= 'z')) {
                 if (i == 0)
                     goto hex2;
-            } else if (strchr(",-=<>#&!%:;@~'`\"", c)) {
+            } else if (strchr(regexp_escape_hex_chars, c)) {
                 goto hex2;
             } else if (c != '_') {
                 string_buffer_putc8(b, '\\');
@@ -58410,12 +58477,15 @@ static int isUnescaped(int c) {
         memchr(unescaped_chars, c, sizeof(unescaped_chars) - 1);
 }
 
+/* 16-byte aligned: libc's memchr is fast only when the literal happens to be aligned, so its place must not decide the cost */
+static const char uri_marks[16] __attribute__((aligned(16))) = "-_.!~*'()";
+
 static int isURIUnescaped(int c, int isComponent) {
     return c < 0x100 &&
         ((c >= 0x61 && c <= 0x7a) ||
          (c >= 0x41 && c <= 0x5a) ||
          (c >= 0x30 && c <= 0x39) ||
-         memchr("-_.!~*'()", c, sizeof("-_.!~*'()") - 1) != NULL ||
+         memchr(uri_marks, c, 9) != NULL ||
          (!isComponent && isURIReserved(c)));
 }
 
@@ -60477,7 +60547,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
                           "SAB allocator hooks");
         goto fail;
     }
-    if (alloc_flag && js_poll_work(ctx, (int64_t)len * JS_POLL_FUEL_COPY))
+    if (alloc_flag && len <= JS_POLL_BULK_CHUNK && js_poll_work(ctx, (int64_t)len * JS_POLL_FUEL_COPY))
         goto fail;
     abuf = js_malloc(ctx, sizeof(*abuf));
     if (!abuf)
@@ -60497,9 +60567,19 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
             memset(abuf->data, 0, sab_alloc_len);
         } else {
             /* the allocation must be done after the object creation */
-            abuf->data = js_mallocz(ctx, max_int(len, 1));
-            if (!abuf->data)
-                goto fail;
+            if (len > JS_POLL_BULK_CHUNK) {
+                abuf->data = js_malloc(ctx, len);
+                if (!abuf->data)
+                    goto fail;
+                if (js_memset_chunks(ctx, abuf->data, 0, len)) {
+                    js_free(ctx, abuf->data);
+                    goto fail;
+                }
+            } else {
+                abuf->data = js_mallocz(ctx, max_int(len, 1));
+                if (!abuf->data)
+                    goto fail;
+            }
         }
     } else {
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
@@ -60952,8 +61032,25 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
         if (!new_bs)
             return JS_ThrowOutOfMemory(ctx);
         bs = new_bs;
-        if (new_len > old_len)
+        if (new_len - old_len > JS_POLL_BULK_CHUNK && new_len > old_len) {
+            /* the source keeps the moved memory and what is zeroed of it, so an unwind frees a consistent buffer */
+            abuf->data = bs;
+            abuf->byte_length = old_len;
+            js_array_buffer_update_typed_arrays(abuf);
+            while (abuf->byte_length < new_len) {
+                int64_t c = new_len - abuf->byte_length;
+                if (c > JS_POLL_BULK_CHUNK)
+                    c = JS_POLL_BULK_CHUNK;
+                if (js_poll_work(ctx, c * JS_POLL_FUEL_COPY))
+                    return JS_EXCEPTION;
+                memset(bs + abuf->byte_length, 0, c);
+                abuf->byte_length += c;
+                js_array_buffer_update_typed_arrays(abuf);
+            }
+            old_len = new_len;
+        } else if (new_len > old_len) {
             memset(bs + old_len, 0, new_len - old_len);
+        }
     }
     /* neuter the source */
     abuf->data = NULL;
@@ -61027,12 +61124,24 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
                                   max_int(len, 1));
         if (!data)
             return JS_ThrowOutOfMemory(ctx);
-        if (len > abuf->byte_length) {
+        abuf->data = data;
+        if (len - abuf->byte_length > JS_POLL_BULK_CHUNK && len > abuf->byte_length) {
+            /* zeroed a chunk at a time, the buffer growing by what is zeroed so that every poll sees a consistent one */
+            while (abuf->byte_length < len) {
+                int64_t c = len - abuf->byte_length;
+                if (c > JS_POLL_BULK_CHUNK)
+                    c = JS_POLL_BULK_CHUNK;
+                memset(&data[abuf->byte_length], 0, c);
+                abuf->byte_length += c;
+                js_array_buffer_update_typed_arrays(abuf);
+                if (js_poll_work(ctx, c * JS_POLL_FUEL_COPY))
+                    return JS_EXCEPTION;
+            }
+        } else if (len > abuf->byte_length) {
             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
             grown = len - abuf->byte_length;
         }
         abuf->byte_length = len;
-        abuf->data = data;
     }
     js_array_buffer_update_typed_arrays(abuf);
     /* the bytes zeroed above, charged once the buffer is consistent */
@@ -61123,9 +61232,8 @@ static JSValue js_array_buffer_slice(JSContext *ctx,
             JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
         goto fail;
     }
-    if (js_poll_work(ctx, new_len * JS_POLL_FUEL_COPY))
+    if (js_memmove_polled(ctx, new_abuf->data, abuf->data + start, new_len))
         goto fail;
-    memcpy(new_abuf->data, abuf->data + start, new_len);
     new_abuf->immutable = immutable;
     return new_obj;
  fail:
@@ -61417,10 +61525,9 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         /* copying between typed objects */
         if (src_p->class_id == p->class_id) {
             /* same type, use memmove */
-            if (js_poll_work(ctx, (src_len << shift) * JS_POLL_FUEL_COPY))
+            if (js_memmove_polled(ctx, dest_abuf->data + dest_ta->offset + (offset << shift),
+                                  src_abuf->data + src_ta->offset, src_len << shift))
                 goto fail;
-            memmove(dest_abuf->data + dest_ta->offset + (offset << shift),
-                    src_abuf->data + src_ta->offset, src_len << shift);
             goto done;
         }
         if (dest_abuf->data == src_abuf->data) {
@@ -61842,11 +61949,10 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
     count = min_int(count, space);
     if (count > 0) {
         shift = typed_array_size_log2(p->class_id);
-        if (js_poll_work(ctx, (int64_t)count << shift))
+        if (js_memmove_polled(ctx, p->u.array.u.uint8_ptr + (to << shift),
+                              p->u.array.u.uint8_ptr + (from << shift),
+                              count << shift))
             return JS_EXCEPTION;
-        memmove(p->u.array.u.uint8_ptr + (to << shift),
-                p->u.array.u.uint8_ptr + (from << shift),
-                count << shift);
     }
     return js_dup(this_val);
 }
@@ -61933,9 +62039,8 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
     switch(shift) {
     case 0:
         if (k < final) {
-            if (js_poll_work(ctx, (int64_t)(final - k) * JS_POLL_FUEL_COPY))
+            if (js_memset_polled(ctx, p->u.array.u.uint8_ptr + k, v64, final - k))
                 return JS_EXCEPTION;
-            memset(p->u.array.u.uint8_ptr + k, v64, final - k);
         }
         break;
     case 1:
@@ -62543,17 +62648,19 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
             src = p->u.array.u.uint8_ptr + (start << shift);
             dst = p1->u.array.u.uint8_ptr;
             nbytes = count << shift;
-            if (js_poll_work(ctx, (int64_t)nbytes * JS_POLL_FUEL_COPY))
-                goto exception;
             if (dst > src && dst < src + nbytes) {
                 /* per spec (step 14.g) the copy is performed byte by byte
                    in increasing order, observable when the species
                    constructor returns a view over the same buffer that
                    overlaps the source ahead of it */
-                for (n = 0; n < nbytes; n++)
+                for (n = 0; n < nbytes; n++) {
+                    if (unlikely((n & (JS_POLL_GENERIC_CHUNK - 1)) == 0) &&
+                        js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_BYTE_LOOP))
+                        goto exception;
                     dst[n] = src[n];
-            } else {
-                memmove(dst, src, nbytes);
+                }
+            } else if (js_memmove_polled(ctx, dst, src, nbytes)) {
+                goto exception;
             }
         } else {
         slow_path:
