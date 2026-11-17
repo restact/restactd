@@ -4438,7 +4438,7 @@ mod probe_timeout_trap_tests {
     }
 
     #[test]
-    fn a_write_scope_clears_a_stale_mark_and_only_tightens() {
+    fn a_write_scope_clears_a_stale_probe_mark() {
         note_probe_timeout();
         let far = std::time::Instant::now().checked_add(std::time::Duration::from_secs(3600));
         let _scope = write_probe_scope(far);

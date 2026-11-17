@@ -98,12 +98,13 @@ fn to_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
 fn write_later(dir: &Path, path: &str, bytes: Vec<u8>, hold: Duration, wrote: Arc<AtomicBool>) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    const O_NONBLOCK: i32 = 0o4000;
+    // The platform's flag: a literal is Linux's value only.
+    let nonblock = rustix::fs::OFlags::NONBLOCK.bits() as i32;
     let f = state_file(dir, path);
     std::thread::spawn(move || {
         let give_up = Instant::now() + Duration::from_secs(60);
         let mut w = loop {
-            match std::fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(&f) {
+            match std::fs::OpenOptions::new().write(true).custom_flags(nonblock).open(&f) {
                 Ok(w) => break w,
                 Err(_) if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(2)),
                 Err(_) => return,
@@ -451,9 +452,9 @@ fn a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb() {
     }
 }
 
-/// A refusal that is not the probe's timeout still reaches the guest as a value it can catch, under
-/// both consistency levels: the ancestor claim over a foreign row is returned by `set-at`, `multi`
-/// renders it as an `ERR:` line, and the next write goes on.
+/// Pins the ancestor-claim refusal reaching the guest as a value it can catch, under both consistency
+/// levels: `set-at` returns it, `multi` renders an `ERR:` line, and the next write goes on. The probe-timeout
+/// marker itself is pinned by the `probe_timeout_trap_tests` unit cells in `wasm_exec.rs`.
 #[test]
 fn a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value() {
     let Some(wasm) = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo) else { return };

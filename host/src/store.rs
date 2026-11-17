@@ -1122,9 +1122,8 @@ thread_local! {
 pub(crate) struct ProbeDeadline(Option<std::time::Instant>);
 
 impl ProbeDeadline {
-    /// Make the tighter of this thread's current probe deadline and `deadline` the probe deadline until
-    /// the guard drops. A scope inside another (a lifecycle hook inside its parent's host call) can only
-    /// tighten, never loosen, what the enclosing caller's wall allows; `None` is no deadline.
+    /// Make the tighter of this thread's probe deadline and `deadline` apply until the guard drops, so a
+    /// nested scope (a hook inside its parent's host call) never loosens the caller's wall.
     pub(crate) fn enter(deadline: Option<std::time::Instant>) -> ProbeDeadline {
         let previous = PROBE_DEADLINE.with(std::cell::Cell::get);
         let tighter = match (previous, deadline) {
