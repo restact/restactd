@@ -14,7 +14,7 @@ use wasmtime::component::Component;
 use wasmtime::Engine;
 
 use super::markers::Markers;
-use super::sched::{LazyNegativeCache, Remembered, Scheduler};
+use super::sched::{LazyNegativeCache, Lease, Remembered, Scheduler};
 use super::{CompileCache, PendingEntry};
 use crate::compile_child::{ChildConfig, Class, CompileFailure};
 use crate::sync::LockExt;
@@ -158,7 +158,7 @@ impl LazyCompiler {
         &self,
         bytes: &[u8],
         deadline: Option<Instant>,
-    ) -> Result<(Component, Option<PendingEntry>), LazyFailure> {
+    ) -> Result<(Component, Option<PendingEntry>, Option<Lease>), LazyFailure> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let mut seen = super::Seen::Miss;
@@ -166,7 +166,7 @@ impl LazyCompiler {
         if let Some(cache) = &self.cache {
             let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
             match super::lookup_entry(cache, &self.engine, &digest, &path) {
-                Ok(c) => return Ok((c, None)),
+                Ok(c) => return Ok((c, None, None)),
                 Err(s) => seen = s,
             }
             entry_path = Some(path);
@@ -193,7 +193,7 @@ impl LazyCompiler {
             if let Some(path) = &entry_path {
                 if let Some(cache) = &self.cache {
                     match super::lookup_entry(cache, &self.engine, &digest, path) {
-                        Ok(c) => return Ok((c, None)),
+                        Ok(c) => return Ok((c, None, None)),
                         Err(s) => seen = s,
                     }
                 }
@@ -206,7 +206,6 @@ impl LazyCompiler {
         if let Some(d) = deadline {
             opts.deadline = opts.deadline.min(left(d));
         }
-        opts.lease = Some(Box::new(lease));
         // A test parks the compile with its child spawned and its request unsent (debug builds only).
         opts.on_spawn = Some(Box::new(super::deploy_handoff_pause));
         #[cfg(test)]
@@ -227,7 +226,8 @@ impl LazyCompiler {
         match out {
             Ok(c) => {
                 self.negative.record_ok(tuple);
-                Ok((c, pending))
+                // The caller holds the lease past the entry write, so the next worker's re-check finds the entry.
+                Ok((c, pending, Some(lease)))
             }
             Err(f) => {
                 let remembered = self.negative.record(tuple, f.class);
