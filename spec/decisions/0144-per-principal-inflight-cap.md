@@ -83,6 +83,6 @@ their deadline with `504`. They now take the same slot as `PUT` and `DELETE`, ke
 principal: an anonymous caller on an authenticated host is held to the anonymous share, an authenticated
 principal to its cap, and a read over either is `429` `quota` with `Retry-After: 1` (a structured tool
 error on the facet). The slot moves into the blocking closure, so a client that disconnects keeps it
-until the read ends. Reads stay under the wasm permit rather than moving to the blocking-read limiter:
+until the read ends. Reads stay under the wasm permit rather than moving to a separate read limiter:
 one limiter, one cap, one rule for every data-plane method. The facet's read also moves off the runtime
 thread onto the blocking pool, as the data plane's already was.

@@ -236,7 +236,7 @@ async fn data_plane_get_and_write_both_take_a_slot() {
     // A write can fire a lifecycle hook (guest code), so it needs a slot.
     let blocked = send(&st, "PUT", "/v1/pi/obj", Some("alice"), Some("application/json"), br#"{"a":2}"#.to_vec()).await;
     assert_quota_429(&blocked, "a data-plane PUT at the cap");
-    // A GET holds a wasm permit too (restact#1541), so it is charged like a write.
+    // A GET holds a wasm permit too, so it is charged like a write.
     let get = send(&st, "GET", "/v1/pi/obj", Some("alice"), None, Vec::new()).await;
     assert_quota_429(&get, "a data-plane GET at the cap");
     drop(held);

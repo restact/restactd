@@ -1,4 +1,4 @@
-//! restact#1541: a data-plane object read (`GET`/`HEAD` of `/v1/<obj>`) and the `/mcp` facet's
+//! A data-plane object read (`GET`/`HEAD` of `/v1/<obj>`) and the `/mcp` facet's
 //! `get_object` hold a wasm permit, so ADR-0144's per-principal cap and anonymous share must
 //! bound them like an invocation. Without that, a flood of slow anonymous reads holds every
 //! `RESTACT_MAX_WASM_INFLIGHT` permit and verb invocations time out waiting for one.
@@ -245,6 +245,30 @@ async fn facet_get_object_is_held_to_the_anonymous_share() {
     let alice = fx.facet_get(Some("alice")).await;
     assert_eq!(alice["result"]["isError"], json!(false), "an authenticated get_object is not charged to the share: {alice}");
     finish_ok(h, hold, "the held anonymous GET").await;
+}
+
+/// The facet's slot lives with its read: while a `get_object` is parked, the anonymous share it
+/// holds refuses a concurrent anonymous HTTP GET, and the GET is served once the read is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_facet_read_holds_the_anonymous_share_until_it_ends() {
+    let fx = Fx::new(true, 4, Some(2), Some(1)).await;
+    let park = fx.fault.park_next_get_attrs(OBJ);
+    let facet = Fx { st: fx.st.clone(), fault: fx.fault.clone() };
+    let h = tokio::spawn(async move { facet.facet_get(None).await });
+    let p = park.clone();
+    let reached = tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(10))).await.unwrap();
+    let hold = Hold(park);
+    assert!(reached, "the facet read never reached its parked store read: the hold did not fire, so the cell is vacuous");
+
+    let blocked = fx.get(None).await;
+    assert_quota_429(&blocked, "an anonymous GET while an anonymous facet get_object holds the share");
+
+    drop(hold);
+    let resp = h.await.unwrap();
+    assert_eq!(resp["result"]["isError"], json!(false), "the held facet read completes once released: {resp}");
+    let again = fx.get(None).await;
+    assert_eq!(again.status, StatusCode::OK, "the share is free once the facet read ended: {}", again.body);
+    assert_eq!(fx.st.principal_inflight.live_keys(), 0, "no slot leaked");
 }
 
 /// Guard: a finished read returns its slot.

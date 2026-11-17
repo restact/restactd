@@ -559,7 +559,7 @@ pi_matrix() { # pi_matrix <label> [KEY=VAL env...]
   [ "$(pi_count "$out" 429 1)" = 2 ] && ok "[$p] anonymous: the other 2 were refused 429 in under 1 s" || bad "[$p] anonymous: wanted 2 x 429 under 1 s, got $(pi_count "$out" 429 1)"
   rm -rf "$out"
 
-  # Object reads (restact#1541) are charged to the same buckets: a held anonymous share refuses an
+  # Object reads are charged to the same buckets: a held anonymous share refuses an
   # anonymous GET/HEAD at once, and alice's full cap refuses her next GET; bob and alice-vs-anonymous
   # are untouched. The holders are sleepers, so the share is full for a known time.
   curl -gsf -o /dev/null -X PUT -H "Authorization: Bearer $A" -H 'Content-Type: application/json' --data-binary '{"a":1}' "$B/v1/pi-read/obj" && ok "[$p] alice seeds an object to read" || bad "[$p] seeding the object failed"
