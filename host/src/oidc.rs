@@ -1612,6 +1612,27 @@ mod tests {
         assert_eq!(key_builds() - before, 1);
     }
 
+    /// The request path forgets a dropped kid too: `verify_async` answers it unknown and evicts the parse.
+    #[tokio::test]
+    async fn a_kid_the_jwks_dropped_is_evicted_on_the_async_path() {
+        struct Dropping(Mutex<Option<Jwk>>);
+        impl JwksProvider for Dropping {
+            fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+        let set: JwkSet = serde_json::from_str(JWKS).unwrap();
+        let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
+        let provider = Arc::new(Dropping(Mutex::new(Some(rsa))));
+        let v = Arc::new(OidcVerifier::new(&cfg(), provider.clone()));
+        v.clone().verify_async(RS256_TOKEN.to_string(), NOW).await.unwrap().expect("verifies");
+        assert_eq!(v.keys.lock().unwrap().len(), 1);
+        *provider.0.lock().unwrap() = None;
+        let r = v.clone().verify_async(RS256_TOKEN.to_string(), NOW).await.unwrap();
+        assert!(matches!(r, Err(OidcError::UnknownKid)));
+        assert!(v.keys.lock().unwrap().is_empty(), "the dropped kid's parsed key must be evicted");
+    }
+
     #[test]
     fn verify_maps_jwks_failure_to_oidc_jwks_error() {
         // End-to-end: a provider that fails to supply keys → verify() returns
