@@ -11,7 +11,7 @@ summary: >-
 
 **Status.** Accepted 2026-11-12, a coordinator design under Chris Byrd's standing approval of the scope of #1428.
 D9 and D10 were added on 2026-11-17, with the sentences in D6, Alternatives considered, Consequences, Channel
-reach and Residual risk that depend on them, pending a maintainer's approval on restactd#1238.
+reach and Residual risk that depend on them, approved by Christopher Byrd on restactd#1238, 2026-11-17.
 **Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder that runs the
 runner in a worker pool, so one instance serves many verbs, and cannot honour a deploy's memory limit below the
 runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
