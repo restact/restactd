@@ -1616,11 +1616,9 @@ impl ExecCtx {
         }
     }
 
-    /// A strict ancestor's raw attrs: a memo hit only when it was read after the record the walk has
-    /// judged so far (`floor`, the stamp of that record), else a fresh store read, so each ancestor is
-    /// read after the record it judges as in an unmemoised nearest-first walk (see [`AncestorMemo`]).
-    /// A plain store read when no [`AncestorMemoScope`] is open. Faults are never memoised, so they fail
-    /// closed on every call.
+    /// A strict ancestor's raw attrs: a memo hit only when stamped after `floor`, the record judged so far,
+    /// else a fresh store read (see [`AncestorMemo`]). A plain read with no [`AncestorMemoScope`] open;
+    /// faults are never memoised, so they fail closed on every call.
     fn ancestor_attrs(&self, path: &str, floor: &mut u64) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
         if let Some((stamp, hit)) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned())) {
             if stamp > *floor {
@@ -4624,14 +4622,10 @@ const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
 
-/// The memo's soundness rule: a memoised record may judge only records read before it, as in an
-/// unmemoised nearest-first walk, which reads every governing ancestor after the record it judges.
-/// Each entry carries a stamp from `next`, a counter that only grows, so freshness is one comparison and
-/// no scan: a walk keeps a floor (the stamp of the record judged so far, 0 for a record read outside the
-/// memo) and uses a cached ancestor only when its stamp is above it, else reads it again and restamps it.
-/// A row fetched by a store batch, or a record read directly, predates every memo entry because the memo
-/// is cleared per batch and per chunk (and opened after such reads), so its walk starts at floor 0.
-/// See [`AncestorMemoScope`].
+/// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
+/// nearest-first walk does. Entries carry a growing stamp and a walk keeps a floor, the stamp of the record
+/// judged so far, using a cached ancestor only above it. A batch row or direct read starts at floor 0, or at
+/// its own memo stamp when an earlier row memoised it as an ancestor, which only costs re-reads.
 #[derive(Default)]
 struct AncestorMemo {
     attrs: std::collections::HashMap<String, (u64, std::rc::Rc<crate::store::Attrs>)>,
@@ -7198,6 +7192,82 @@ mod tests {
         assert!(
             memoised.is_none(),
             "bob read ws/g/k/c under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
+        );
+    }
+
+    /// A holder read fresh is judged by an anchor read after it, not by one memoised for an earlier
+    /// row. The holder's own gate walks to the anchor, and that walk starts above the holder's stamp.
+    /// The row has its own `$policy`, so only the inherit walk touches ancestors.
+    #[test]
+    fn a_holder_read_fresh_is_not_judged_by_an_anchor_memoised_earlier() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mut pd = acl_pdef("p", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("ws/", "decl-p", verb_owned_by("alice", pd));
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/a", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k/c", "alice", &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"]))]);
+        let attrs_of = |path: &str| exec.ctx.store.get_attrs(path).expect("attrs");
+        let (a, c) = (attrs_of("ws/g/a"), attrs_of("ws/g/k/c"));
+
+        let scope = AncestorMemoScope::open();
+        let first = exec.ctx.read_object_from_attrs_held("ws/g/a", &a, &bob()).expect("no fault");
+        assert!(first.is_some(), "control: row one is readable while the anchor is public");
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/k", "alice", &[("p", "secret-after-narrowing")]);
+        let memoised = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        drop(scope);
+
+        let fresh = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        let has_p = |r: &Option<(crate::store::Attrs, Vec<String>)>| r.as_ref().is_some_and(|(a, _)| a.contains_key("p"));
+        assert!(!has_p(&fresh), "control: a fresh read hides p under the narrowed anchor, got {fresh:?}");
+        assert!(
+            !has_p(&memoised),
+            "bob read p from ws/g/k under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
+        );
+    }
+
+    /// A record memoised as an earlier row's holder, whose own walk stopped there, still reads the
+    /// anchor above it fresh when it is later read as a row: the anchor's memo entry predates it.
+    #[test]
+    fn a_record_memoised_as_a_holder_reads_its_anchor_fresh_as_a_row() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mut pd = acl_pdef("p", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("ws/", "decl-p", verb_owned_by("alice", pd));
+        let own = policy_json(false, &["public"], &["owner"], &["owner"]);
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"])), ("p", "anchor-old")]);
+        seed(&exec, "ws/g/a", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k", "alice", &[("$policy", &own), ("p", "holder-p")]);
+        seed(&exec, "ws/g/k/c", "alice", &[("$policy", &own)]);
+        let attrs_of = |path: &str| exec.ctx.store.get_attrs(path).expect("attrs");
+        let (a, c) = (attrs_of("ws/g/a"), attrs_of("ws/g/k/c"));
+
+        let scope = AncestorMemoScope::open();
+        let first = exec.ctx.read_object_from_attrs_held("ws/g/a", &a, &bob()).expect("no fault");
+        assert!(first.is_some(), "control: row one is readable while the anchor is public");
+        let via_holder = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        assert!(
+            via_holder.as_ref().is_some_and(|(a, _)| a.get("p").and_then(|v| v.as_str()) == Some("holder-p")),
+            "control: c inherits p from the holder k, got {via_holder:?}"
+        );
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"])), ("p", "anchor-secret")]);
+        seed(&exec, "ws/g/k", "alice", &[("$policy", &own)]);
+        let k = attrs_of("ws/g/k");
+        let memoised = exec.ctx.read_object_from_attrs_held("ws/g/k", &k, &bob()).expect("no fault");
+        drop(scope);
+
+        let fresh = exec.ctx.read_object_from_attrs_held("ws/g/k", &k, &bob()).expect("no fault");
+        let has_p = |r: &Option<(crate::store::Attrs, Vec<String>)>| r.as_ref().is_some_and(|(a, _)| a.contains_key("p"));
+        assert!(!has_p(&fresh), "control: a fresh read hides the anchor's p once it is owner-only, got {fresh:?}");
+        assert!(
+            !has_p(&memoised),
+            "bob read the anchor's p after it was narrowed to owner-only, judged by the stale memo: {memoised:?}"
         );
     }
 
