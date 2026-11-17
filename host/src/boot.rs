@@ -602,7 +602,7 @@ pub(crate) const WORKER_DUMPABLE: &str = "RESTACT_WORKER_DUMPABLE";
 /// its sandbox cannot open this one's `/proc/<pid>/fd/{0,1}` and read the request or forge the reply. exec
 /// resets the flag, so the parent's setting does not carry. The parent's opt-out reaches the worker only as
 /// the explicit `RESTACT_WORKER_DUMPABLE=1` the parent sets on it (`process_exec::worker_command`).
-/// Runs before telemetry exists, so a failure is plain stderr (stdout carries only the response).
+/// A failure goes to stderr only: stdout carries just the response.
 pub(crate) fn apply_worker_dumpable() -> Result<(), BootError> {
     if std::env::var(WORKER_DUMPABLE).as_deref() == Ok("1") {
         return Ok(());
@@ -610,7 +610,7 @@ pub(crate) fn apply_worker_dumpable() -> Result<(), BootError> {
     #[cfg(target_os = "linux")]
     if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
         let line = format!("worker could not mark itself non-dumpable: {e}");
-        eprintln!("fatal: {line}");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
         return Err(BootError::refused(line));
     }
     Ok(())

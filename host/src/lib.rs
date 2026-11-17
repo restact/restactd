@@ -472,10 +472,6 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
         crate::compile_child::child_main();
     }
-    // A worker is non-dumpable before it reads anything (ADR-0178): first, ahead of telemetry.
-    if std::env::var_os("RESTACT_WORKER").is_some() {
-        boot::apply_worker_dumpable()?;
-    }
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.
     let _ = install_layout::layout();
