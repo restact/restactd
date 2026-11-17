@@ -24,10 +24,24 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     };
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
-    let verbs: Vec<serde_json::Value> = visible_descriptors(&state, &principal)
-        .iter()
-        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&state, vi) }))
-        .collect();
+    let (st, pr) = (state.clone(), principal.clone());
+    let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(move || {
+        visible_descriptors(&st, &pr)
+            .iter()
+            .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&st, vi) }))
+            .collect()
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(j) => {
+            return with_identity_headers(
+                &state,
+                problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("discovery task failed: {j}"), ""),
+                false,
+            )
+        }
+    };
     let body = Json(serde_json::json!({
         "service": service_config_json(&state),
         "verbs": verbs,
