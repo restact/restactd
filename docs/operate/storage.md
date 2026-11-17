@@ -347,6 +347,8 @@ restactd identity-key create             # filesystem: RESTACT_DATA_DIR; Postgre
 restactd identity-key create --replace   # a new key over a readable one: every identifier changes
 ```
 
+A new key also changes the caller ids an `llm` budget records, so its `subCeilings` entries stop binding until you re-key them ([Who a budget bills](../guides/egress.md#who-a-budget-bills)).
+
 The command never prints the key and writes one stderr line. On the filesystem it takes the data-directory lock, so stop the server first. On PostgreSQL it connects as `restactd audit` does and migrates nothing; stop every node first.
 
 | Exit | Meaning |
