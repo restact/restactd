@@ -1499,6 +1499,7 @@ static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ct
 static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
 static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
+#define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
 static int js_string_compare(JSString *p1, JSString *p2);
 static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                                JSValue prop, JSValue val, int flags);
@@ -5496,7 +5497,7 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
         r->left = js_dup(ret);
         r->right = JS_AtomToString(ctx, JS_ATOM_empty_string);
     }
-    if (js_poll_work(ctx, (int64_t)r->len * (r->is_wide_char ? 2 : 1) * JS_POLL_FUEL_COPY)) {
+    if (js_poll_work(ctx, (int64_t)r->len * (r->is_wide_char ? JS_POLL_FUEL_FLATTEN_WIDE : JS_POLL_FUEL_COPY))) {
         JS_FreeValue(ctx, ret);
         return JS_EXCEPTION;
     }

@@ -129,8 +129,8 @@ Facts the decision rests on:
     `Iterator.prototype` helpers, `Math.sumPrecise` and the Set methods); libregexp charging the context counter
     instead of a private budget reset per `lre_exec` (`replace` with an empty string, the match/split/replace
     collect loops, back-references); `GetSubstitution` (`$<` and `$n`); the `JSON.stringify` replacer loops; the
-    Proxy `ownKeys` checks; typed-array and ArrayBuffer bulk operations (charged by bytes, since fuel does not see
-    a bulk copy); and the remaining linear string builtins.
+    Proxy `ownKeys` checks; typed-array and ArrayBuffer bulk operations (charged by bytes: this build's libc copies cost
+    about a fuel a byte); and the remaining linear string builtins.
   - Follow-up issues, each its own decision: compile-time interrupts (the tokenizer, the compiler's variable
     lookups, regexp compile, and the parser lookahead that swallows errors), shared-rope DAGs whose virtual length
     reaches 2^30, hash flooding of the atom table and Map/Set, and long prototype chains.

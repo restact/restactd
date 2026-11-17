@@ -849,6 +849,13 @@ hot_cases! {
     string_to_lower_case_sigma_before_apostrophes_long => "var s = '\\u0100\\u03a3'.padEnd(1 << 21, '\\u2019'); for (;;) { s.toLowerCase(); }";
 }
 
+// Flattening a rope costs about 1 fuel a character of 8-bit text, 16 of wide text and 36 when a leaf is 8-bit and the result wide.
+hot_cases! {
+    rope_flatten_wide_in_a_loop => "var a = '\\u3001'.padStart(1 << 18, '\\u3000'); for (;;) { (a + '\\u3002').charCodeAt(0); }";
+    rope_flatten_mixed_width_in_a_loop => "var a = 'a'.repeat(1 << 15); for (;;) { (a + '\\u3001').charCodeAt(0); }";
+    rope_flatten_8_bit_in_a_loop => "var a = 'a'.repeat(1 << 21); for (;;) { (a + 'b').charCodeAt(0); }";
+}
+
 // A heap-sized zeroing next to a scan: a piece of the zeroing and the tick it lands in must stay under the ceiling.
 hot_cases! {
     typedarray_fill_then_includes_in_a_loop => "var u = new Float16Array(8 << 20); for (;;) { u.fill(0); u.includes(NaN); }";

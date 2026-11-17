@@ -29,8 +29,9 @@ trim scans the first chunk at each end with its original loops and
 charges the two together; a longer run goes on in a function that
 charges it by chunks. toWellFormed copies a string over 32,768
 characters a chunk at a time. Flattening a rope is charged by the
-bytes it writes, since the copy of a long concatenation sat in front
-of every one of these.
+characters it writes, at 1 fuel for 8-bit text and 36 for wide text
+(16 when every leaf is wide, 36 when one is widened), since the copy
+of a long concatenation sat in front of every one of these.
 
 The literals that isUnescaped, isURIUnescaped and RegExp.escape scan
 with memchr and strchr are 16-byte aligned, so the cost of those scans
@@ -39,25 +40,33 @@ does not depend on where the linker places them.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 358 +++++++++++++++++++++++++++++++++++++++++++++++-------
- 1 file changed, 312 insertions(+), 46 deletions(-)
+ quickjs.c | 359 +++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 313 insertions(+), 46 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index cf6647e..504c372 100644
+index cf6647e..b5afdc6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -5496,6 +5496,10 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
+@@ -1499,6 +1499,7 @@ static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ct
+ static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
+ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel);
+ #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
++#define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
+ static int js_string_compare(JSString *p1, JSString *p2);
+ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
+                                JSValue prop, JSValue val, int flags);
+@@ -5496,6 +5497,10 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
          r->left = js_dup(ret);
          r->right = JS_AtomToString(ctx, JS_ATOM_empty_string);
      }
-+    if (js_poll_work(ctx, (int64_t)r->len * (r->is_wide_char ? 2 : 1) * JS_POLL_FUEL_COPY)) {
++    if (js_poll_work(ctx, (int64_t)r->len * (r->is_wide_char ? JS_POLL_FUEL_FLATTEN_WIDE : JS_POLL_FUEL_COPY))) {
 +        JS_FreeValue(ctx, ret);
 +        return JS_EXCEPTION;
 +    }
      return ret;
   fail:
      return JS_EXCEPTION;
-@@ -8843,6 +8847,40 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -8843,6 +8848,40 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_FUEL_STORE        15 /* an element stored by a fill of 16, 32 or 64 bits */
  #define JS_POLL_FUEL_BYTE_LOOP    17 /* a byte copied by the overlapping loop of slice */
  #define JS_POLL_FUEL_SWAP         11 /* an element moved by reverse: a swap is two */
@@ -98,7 +107,7 @@ index cf6647e..504c372 100644
  #define JS_POLL_REVERSE_BIG (JS_INTERRUPT_POLL_INTERVAL << 7) /* elements: a reverse this long polls inside, a shorter one fits under the ceiling */
  #define JS_POLL_SMALL_ELEMS       (JS_POLL_FUEL_MIN / JS_POLL_FUEL_SCAN + 1) /* a typed array shorter than this is never charged: its work is under JS_POLL_FUEL_MIN */
  
-@@ -48156,7 +48194,8 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
+@@ -48156,7 +48195,8 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
      JSValue str;
      JSValue ret;
      JSString *p;
@@ -108,7 +117,7 @@ index cf6647e..504c372 100644
  
      ret = JS_TRUE;
      str = JS_ToStringCheckObject(ctx, this_val);
-@@ -48167,19 +48206,33 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
+@@ -48167,19 +48207,33 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
      if (!p->is_wide_char || p->len == 0)
          goto done; // by definition well-formed
  
@@ -147,7 +156,7 @@ index cf6647e..504c372 100644
  
  done:
      JS_FreeValue(ctx, str);
-@@ -48191,8 +48244,9 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
+@@ -48191,8 +48245,9 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
  {
      JSValue str;
      JSValue ret;
@@ -159,7 +168,7 @@ index cf6647e..504c372 100644
  
      str = JS_ToStringCheckObject(ctx, this_val);
      if (JS_IsException(str))
-@@ -48203,24 +48257,58 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
+@@ -48203,24 +48258,58 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
          return str; // by definition well-formed
  
      // TODO(bnoordhuis) don't clone when input is well-formed
@@ -224,7 +233,7 @@ index cf6647e..504c372 100644
  
      return ret;
  }
-@@ -49155,11 +49243,41 @@ fail:
+@@ -49155,11 +49244,41 @@ fail:
      return JS_EXCEPTION;
  }
  
@@ -267,7 +276,7 @@ index cf6647e..504c372 100644
      JSString *p;
  
      str = JS_ToStringCheckObject(ctx, this_val);
-@@ -49168,17 +49286,32 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
+@@ -49168,17 +49287,32 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
      p = JS_VALUE_GET_STRING(str);
      a = 0;
      b = len = p->len;
@@ -302,7 +311,7 @@ index cf6647e..504c372 100644
  }
  
  /* return 0 if before the first char */
-@@ -49206,31 +49339,54 @@ static int string_prevc(JSString *p, int *pidx)
+@@ -49206,31 +49340,54 @@ static int string_prevc(JSString *p, int *pidx)
      return c;
  }
  
@@ -362,7 +371,7 @@ index cf6647e..504c372 100644
      return !lre_is_cased(c1);
  }
  
-@@ -49356,7 +49512,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
+@@ -49356,7 +49513,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
      JSValue val;
      StringBuffer b_s, *b = &b_s;
      JSString *p;
@@ -371,7 +380,7 @@ index cf6647e..504c372 100644
      uint32_t res[LRE_CC_RES_LEN_MAX];
  
      val = JS_ToStringCheckObject(ctx, this_val);
-@@ -49367,19 +49523,34 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
+@@ -49367,19 +49524,34 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
          return val;
      if (string_buffer_init(ctx, b, p->len))
          goto fail;
@@ -412,7 +421,7 @@ index cf6647e..504c372 100644
      JS_FreeValue(ctx, val);
      return string_buffer_end(b);
   fail:
-@@ -50563,7 +50734,7 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
+@@ -50563,7 +50735,7 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
      JSRegExp *re;
      JSString *p;
      StringBuffer b_s, *b = &b_s;
@@ -421,7 +430,7 @@ index cf6647e..504c372 100644
  
      if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
          return JS_ThrowTypeErrorNotAnObject(ctx);
-@@ -50585,7 +50756,13 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
+@@ -50585,7 +50757,13 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
  
      /* Escape '/' and newline sequences as needed */
      bra = 0;
@@ -436,7 +445,7 @@ index cf6647e..504c372 100644
          c2 = -1;
          switch (c = string_get(p, i++)) {
          case '\\':
-@@ -50621,6 +50798,13 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
+@@ -50621,6 +50799,13 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
          if (c2 >= 0)
              string_buffer_putc16(b, c2);
      }
@@ -450,7 +459,7 @@ index cf6647e..504c372 100644
      return string_buffer_end(b);
  }
  
-@@ -50761,13 +50945,17 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
+@@ -50761,13 +50946,17 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
      return js_realloc_rt(ctx->rt, ptr, size);
  }
  
@@ -469,7 +478,7 @@ index cf6647e..504c372 100644
      char s[16];
  
      if (!JS_IsString(argv[0]))
-@@ -50781,7 +50969,13 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
+@@ -50781,7 +50970,13 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
      }
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init2(ctx, b, 0, p->is_wide_char);
@@ -484,7 +493,7 @@ index cf6647e..504c372 100644
          c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
          if (c < 33) {
              if (c >= 9 && c <= 13) {
-@@ -50796,23 +50990,38 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
+@@ -50796,23 +50991,38 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
               || (c >= 'a' && c <= 'z')) {
                  if (i == 0)
                      goto hex2;
@@ -524,7 +533,7 @@ index cf6647e..504c372 100644
      ret = string_buffer_end(b);
      JS_FreeValue(ctx, str);
      return ret;
-@@ -58240,7 +58449,7 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -58240,7 +58450,7 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
      JSValue str;
      StringBuffer b_s, *b = &b_s;
      JSString *p;
@@ -533,7 +542,7 @@ index cf6647e..504c372 100644
  
      str = JS_ToString(ctx, argv[0]);
      if (JS_IsException(str))
-@@ -58249,9 +58458,15 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -58249,9 +58459,15 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
      string_buffer_init(ctx, b, 0);
  
      p = JS_VALUE_GET_STRING(str);
@@ -550,7 +559,7 @@ index cf6647e..504c372 100644
              c = hex_decode(ctx, p, k);
              if (c < 0)
                  goto fail;
-@@ -58301,6 +58516,11 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -58301,6 +58517,11 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
          }
          string_buffer_putc(b, c);
      }
@@ -562,7 +571,7 @@ index cf6647e..504c372 100644
      JS_FreeValue(ctx, str);
      return string_buffer_end(b);
  
-@@ -58310,8 +58530,9 @@ fail:
+@@ -58310,8 +58531,9 @@ fail:
      return JS_EXCEPTION;
  }
  
@@ -573,7 +582,7 @@ index cf6647e..504c372 100644
          "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
          "abcdefghijklmnopqrstuvwxyz"
          "0123456789"
-@@ -58320,12 +58541,16 @@ static int isUnescaped(int c) {
+@@ -58320,12 +58542,16 @@ static int isUnescaped(int c) {
          memchr(unescaped_chars, c, sizeof(unescaped_chars) - 1);
  }
  
@@ -592,7 +601,7 @@ index cf6647e..504c372 100644
           (!isComponent && isURIReserved(c)));
  }
  
-@@ -58352,7 +58577,7 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -58352,7 +58578,7 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
      JSValue str;
      StringBuffer b_s, *b = &b_s;
      JSString *p;
@@ -601,7 +610,7 @@ index cf6647e..504c372 100644
  
      str = JS_ToString(ctx, argv[0]);
      if (JS_IsException(str))
-@@ -58360,10 +58585,16 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -58360,10 +58586,16 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
  
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
@@ -620,7 +629,7 @@ index cf6647e..504c372 100644
              string_buffer_putc16(b, c);
          } else {
              if (is_lo_surrogate(c)) {
-@@ -58401,6 +58632,12 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
+@@ -58401,6 +58633,12 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
              }
          }
      }
@@ -633,7 +642,7 @@ index cf6647e..504c372 100644
      JS_FreeValue(ctx, str);
      return string_buffer_end(b);
  
-@@ -58416,7 +58653,7 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
+@@ -58416,7 +58654,7 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
      JSValue str;
      StringBuffer b_s, *b = &b_s;
      JSString *p;
@@ -642,7 +651,7 @@ index cf6647e..504c372 100644
  
      str = JS_ToString(ctx, argv[0]);
      if (JS_IsException(str))
-@@ -58424,7 +58661,13 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
+@@ -58424,7 +58662,13 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
  
      p = JS_VALUE_GET_STRING(str);
      string_buffer_init(ctx, b, p->len);
@@ -657,7 +666,7 @@ index cf6647e..504c372 100644
          c = string_get(p, i);
          if (isUnescaped(c)) {
              string_buffer_putc16(b, c);
-@@ -58432,6 +58675,14 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
+@@ -58432,6 +58676,14 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
              encodeURI_hex(b, c);
          }
      }
@@ -672,7 +681,7 @@ index cf6647e..504c372 100644
      JS_FreeValue(ctx, str);
      return string_buffer_end(b);
  }
-@@ -58442,7 +58693,7 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
+@@ -58442,7 +58694,7 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
      JSValue str;
      StringBuffer b_s, *b = &b_s;
      JSString *p;
@@ -681,7 +690,7 @@ index cf6647e..504c372 100644
  
      str = JS_ToString(ctx, argv[0]);
      if (JS_IsException(str))
-@@ -58450,7 +58701,13 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
+@@ -58450,7 +58702,13 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
  
      string_buffer_init(ctx, b, 0);
      p = JS_VALUE_GET_STRING(str);
@@ -696,7 +705,7 @@ index cf6647e..504c372 100644
          c = string_get(p, i);
          if (c == '%') {
              if (i + 6 <= len
-@@ -58463,10 +58720,19 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
+@@ -58463,10 +58721,19 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
              &&  (n = string_get_hex(p, i + 1, 2)) >= 0) {
                  c = n;
                  i += 3 - 1;
