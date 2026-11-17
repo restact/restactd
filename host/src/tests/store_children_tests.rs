@@ -27,21 +27,36 @@ fn put(s: &dyn Store, path: &str) {
 /// Every key the listing must ignore sits beside the children: a grandchild, a sibling parent sharing the
 /// tag as a prefix, a bare-tag neighbour and an over-cap path.
 fn fixture(s: &dyn Store, t: &str) {
-    for k in ["a", "a!", "a/x", "b", "s/y", "\u{10FFFF}"] {
+    // `a0` and `s0` are the exact keys a subtree skip seeks to; the 1,024-byte child is the cap's edge.
+    for k in ["a", "a!", "a/x", "a0", "b", "s/y", "s0", "\u{10FFFF}"] {
         put(s, &format!("{t}/{k}"));
     }
     put(s, &format!("{t}x/a"));
     put(s, &format!("{t}0"));
     // The trailing-slash key is not a child; a store may refuse to hold it.
     let _ = s.put_attrs(&format!("{t}/"), &Attrs::new());
+    put(s, &edge_child(t));
+    // A NUL-bearing sibling and a bare `/x`: a missing guard on a store that takes them would list them.
+    let _ = s.put_attrs(&format!("{t}\0/x"), &Attrs::new());
+    let _ = s.put_attrs("/x", &Attrs::new());
     // 1,025 bytes: past the addressable cap, so never a child.
     let long = format!("{t}/{}", "z".repeat(1025 - t.len() - 1));
     assert_eq!(long.len(), 1025);
     let _ = s.put_attrs(&long, &Attrs::new());
 }
 
+/// A child of exactly 1,024 bytes, the longest addressable path.
+fn edge_child(t: &str) -> String {
+    let k = format!("{t}/y{}", "y".repeat(1024 - t.len() - 2));
+    assert_eq!(k.len(), 1024);
+    k
+}
+
 fn expected(t: &str) -> Vec<String> {
-    ["a", "a!", "b", "\u{10FFFF}"].iter().map(|k| format!("{t}/{k}")).collect()
+    let mut v: Vec<String> = ["a", "a!", "a0", "b", "s0"].iter().map(|k| format!("{t}/{k}")).collect();
+    v.push(edge_child(t));
+    v.push(format!("{t}/{}", '\u{10FFFF}'));
+    v
 }
 
 /// Page through `parent` with `limit`, asserting the page and cursor contract; returns the children and
@@ -108,11 +123,16 @@ fn store_children_honours_any_after() {
             (Some(format!("{t}/")), all.clone()),
             (Some(t.clone()), all.clone()),
             (Some(k("a")), all[1..].to_vec()),
-            // Inside a's subtree: `a!` sorts before `a/x`, so only later children remain.
+            // Inside a's subtree: `a!` sorts before `a/x`, so the remainder starts at `a0`.
             (Some(k("a/x")), all[2..].to_vec()),
-            (Some(k("s/y")), all[3..].to_vec()),
-            (Some(k("zzz")), all[3..].to_vec()),
+            (Some(k("a0")), all[3..].to_vec()),
+            (Some(k("s/y")), all[4..].to_vec()),
+            (Some(edge_child(&t)), all[6..].to_vec()),
+            (Some(k("zzz")), all[6..].to_vec()),
             (Some(k("\u{10FFFF}")), vec![]),
+            // Above the parent's range: nothing lies past it.
+            (Some(format!("{t}0")), vec![]),
+            (Some(format!("{t}x/a")), vec![]),
         ];
         for (after, want) in cases {
             for limit in [1, 100] {
@@ -165,5 +185,27 @@ fn store_children_cost_is_children_not_store() {
         let bound = 20 + 1 + pages;
         assert!(steps <= bound, "{}: {steps} steps for 20 children among {} keys (bound {bound})", b.name, outside + 20 + grand);
         assert!(steps > 0, "{}: the step counter never moved, so the bound proves nothing", b.name);
+    }
+}
+
+/// A page ends at the step budget after skipping many child subtrees: it may be empty, still resumes
+/// from just after the last skipped subtree, and the rest comes back whole.
+#[test]
+fn store_children_page_budget_resumes_after_a_skipped_subtree() {
+    for b in backends() {
+        let t = tag("sc5");
+        for i in 0..1030 {
+            put(&*b.store, &format!("{t}/d{i:04}/x"));
+        }
+        put(&*b.store, &format!("{t}/zz"));
+        let (got, _) = drain(&*b.store, &t, None, 100);
+        assert_eq!(got, vec![format!("{t}/zz")], "{}: the child after 1,030 subtrees is not lost", b.name);
+        // PostgreSQL has no step budget, so the page shape is pinned on the in-memory stores only.
+        if b.name == "postgres" {
+            continue;
+        }
+        let (page, next) = b.store.object_children(&t, None, 100).expect("first page");
+        assert!(page.is_empty(), "{}: the budget ends the first page before any child", b.name);
+        assert_eq!(next, Some(format!("{t}/d1023/")), "{}: the cursor lands right after the last skipped subtree", b.name);
     }
 }

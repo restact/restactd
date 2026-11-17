@@ -2102,7 +2102,7 @@ if [ -n "$TOP" ]; then
   [ "$r" = "$want" ] && ok "V8: shapeat lists the direct children in byte order" || bad "V8: shapeat answered '$r' (want '$want')"
   # A leaf the listing would have found by prefix, not by parent, must not appear.
   r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8/a")
-  case "$r" in *children=[gct/s8/a/x,gct/s8/a/y]*) ok "V8: a subtree lists its own children";; *) bad "V8: shapeat gct/s8/a answered '$r'";; esac
+  case "$r" in *"children=[gct/s8/a/x,gct/s8/a/y]"*) ok "V8: a subtree lists its own children";; *) bad "V8: shapeat gct/s8/a answered '$r'";; esac
 else
   echo "  (skip) obj-probe not built: V4-V6 and the isolation leg's verb cells"
 fi
