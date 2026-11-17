@@ -462,14 +462,12 @@ impl Run {
             } else {
                 item.waiters.retain(|w| w.id != self.id);
                 item.runner = None;
-                if !item.waiters.is_empty() {
-                    let own = item.waiters.iter().any(|w| w.key == self.key && !w.late);
-                    st.items.insert(self.sha.clone(), item);
-                    if own {
-                        st.push(&self.key, Entry::Item(self.sha.clone()));
-                    }
-                    st.settle(&self.sha);
+                let own = item.waiters.iter().any(|w| w.key == self.key && !w.late);
+                st.items.insert(self.sha.clone(), item);
+                if own {
+                    st.push(&self.key, Entry::Item(self.sha.clone()));
                 }
+                st.settle(&self.sha);
             }
         }
         // The run's slot was released without a grant.
@@ -940,6 +938,26 @@ mod tests {
             assert!(matches!(again, Ok(Joined::Run(..))), "a fresh waiter of B's key runs the compile");
             let b = tokio::time::timeout(Duration::from_millis(300), b).await;
             assert!(matches!(b, Ok(Ok(Joined::Busy))), "the late waiter answers busy at once");
+        });
+    }
+
+    /// A run that ends unshared with no waiter left must not leave its item in the key's FIFO.
+    #[test]
+    fn a_run_ending_unshared_with_no_waiters_leaves_no_stale_fifo_entry() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let s2 = sched.clone();
+            let a2 = tokio::spawn(async move { s2.join_reload("s", "ka", None).await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            a2.abort();
+            let _ = a2.await;
+            drop(lease);
+            drop(run);
+            let st = sched.state.lock_safe();
+            let stale = st.queues.values().flatten().any(|e| matches!(e, Entry::Item(s) if s == "s"));
+            assert!(!stale, "no Item(s) may stay queued once nothing waits on it");
         });
     }
 
