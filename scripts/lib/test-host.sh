@@ -99,7 +99,7 @@ test_host_hidden_pids() {
 # (non-dumpable under RESTACT_ISOLATION=process) is stopped only if its pid was registered for PORT
 # with test_host_adopt; otherwise it is reported and left running.
 test_host_kill_port() {
-  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" sig="${3:-TERM}" pid comm killed='' signalled='' i pids
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" sig="${3:-TERM}" pid comm killed='' signalled='' pids
   pids="$(test_host_listeners "$port")"
   if [ -z "$pids" ]; then
     pids="$(test_host_hidden_pids "$port" "$glob")"
@@ -120,7 +120,7 @@ test_host_kill_port() {
   if [ -n "$killed" ]; then
     # Wait for the processes themselves, not only the port: a host holds its data-directory
     # lock until it exits (bounded, 10 s).
-    for i in $(seq 1 100); do
+    for _ in $(seq 1 100); do
       killed=''
       for pid in $signalled; do test_host_running "$pid" && killed=1; done
       [ -z "$killed" ] && break
