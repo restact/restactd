@@ -43,6 +43,8 @@ impl Park {
 
 type QueryHook = (usize, Box<dyn FnOnce() + Send>);
 
+type ReadRecord = (&'static str, String, std::thread::ThreadId);
+
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
     park: Mutex<Option<Arc<Park>>>,
@@ -73,7 +75,7 @@ pub(crate) struct FaultStore {
     park_routes: Mutex<Option<Arc<Park>>>,
     fail_deployment_reads: Mutex<HashSet<String>>,
     /// `(op, path, thread)` of every `get_attrs` and `query` while recording is on.
-    reads: Mutex<Option<Vec<(&'static str, String, std::thread::ThreadId)>>>,
+    reads: Mutex<Option<Vec<ReadRecord>>>,
 }
 
 impl FaultStore {

@@ -83,6 +83,17 @@ where
     run_with_permit(permit, f).await
 }
 
+/// Run a store-reading closure on the blocking pool with no wasm permit, carrying the span and
+/// dispatch across the hop. Store calls park their thread on PostgreSQL, so they must not run on
+/// a runtime worker.
+pub(crate) async fn run_blocking_read<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    run_with_permit(InflightPermit(None), f).await
+}
+
 /// Run `f` on the blocking pool holding an already-acquired permit (released when it ends).
 pub(crate) async fn run_with_permit<F, R>(
     permit: InflightPermit,
