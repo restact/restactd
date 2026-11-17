@@ -70,6 +70,8 @@ pub(crate) mod store_probe_tests;
 #[cfg(test)]
 pub(crate) mod compile_child_tests;
 #[cfg(test)]
+pub(crate) mod compile_child_domain_tests;
+#[cfg(test)]
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;

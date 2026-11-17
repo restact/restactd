@@ -51,7 +51,10 @@ const EXIT_WATCHDOG: i32 = 3;
 const EXIT_PARENT_GONE: i32 = 4;
 const EXIT_LIMIT: i32 = 5;
 const EXIT_PANIC: i32 = 6;
-const EXIT_MAPPING: i32 = 7;
+pub(crate) const EXIT_MAPPING: i32 = 7;
+/// Stub for the tests in tests/compile_child_domain_tests.rs: the fatal confinement-apply exit.
+#[allow(dead_code)]
+pub(crate) const EXIT_CONFINEMENT: i32 = 8;
 const EXIT_BAD_REQUEST: i32 = 1;
 
 const KIND_OK: u8 = 1;
@@ -571,6 +574,9 @@ pub(crate) struct ChildConfig {
     parallel: bool,
     count_limit: Option<usize>,
     deadline: Duration,
+    #[cfg(debug_assertions)]
+    test_seam: Option<String>,
+    domain: ChildDomain,
 }
 
 impl ChildConfig {
@@ -583,7 +589,24 @@ impl ChildConfig {
             parallel: false,
             count_limit: None,
             deadline: Duration::from_secs(3600),
+            #[cfg(debug_assertions)]
+            test_seam: None,
+            domain: ChildDomain::BestEffort,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn domain(mut self, d: ChildDomain) -> Self {
+        self.domain = d;
+        self
+    }
+
+    /// Debug builds only: hands the child `RESTACT_TEST_COMPILE_CHILD=<v>`.
+    #[cfg(debug_assertions)]
+    #[allow(dead_code)]
+    pub(crate) fn test_seam(mut self, v: &str) -> Self {
+        self.test_seam = Some(v.to_string());
+        self
     }
 
     /// The running binary: on Linux the running inode, which still execs after an upgrade replaced the file.
@@ -644,8 +667,45 @@ impl ChildConfig {
     /// An empty environment plus the marker, so nothing of the host's reaches a process that parses
     /// attacker bytes.
     fn command(&self) -> Command {
-        child_command(&self.exe, self.parallel)
+        #[allow(unused_mut)]
+        let mut c = child_command(&self.exe, self.parallel);
+        #[cfg(debug_assertions)]
+        if let Some(v) = &self.test_seam {
+            c.env("RESTACT_TEST_COMPILE_CHILD", v);
+        }
+        c
     }
+}
+
+/// Stub: the compile child's Landlock mode, carried in the request header.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildDomain {
+    Off,
+    BestEffort,
+    Required,
+}
+
+#[allow(dead_code)]
+impl ChildDomain {
+    pub(crate) fn byte(self) -> u8 {
+        todo!("ChildDomain::byte")
+    }
+    pub(crate) fn from_byte(_b: u8) -> Option<Self> {
+        todo!("ChildDomain::from_byte")
+    }
+}
+
+/// Stub: `RESTACT_WORKER_CONFINEMENT` to the child's mode (ADR-0177 D7).
+#[allow(dead_code)]
+pub(crate) fn child_domain(_process_isolation: bool, _variable: Option<&str>) -> ChildDomain {
+    todo!("child_domain")
+}
+
+/// Stub: the request `compile_in_child` sends.
+#[allow(dead_code)]
+pub(crate) fn compile_request(_cfg: &ChildConfig, _key: &[u8; 32], _module: &[u8]) -> Zeroizing<Vec<u8>> {
+    todo!("compile_request")
 }
 
 fn child_command(exe: &Path, parallel: bool) -> Command {
