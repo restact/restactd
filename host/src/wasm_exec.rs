@@ -5285,6 +5285,9 @@ fn try_load_object_snapshot(
     // DIFFERENT keys; no lock is held across the guest run.
     let mut inherited = BTreeMap::new();
     let mut inherit_checked = HashSet::new();
+    // One memo for the loop, opened after the object's own read so every ancestor record that
+    // judges it was read after it; it closes before return, so no other snapshot reuses it.
+    let _memo = data::AncestorMemoScope::open();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {

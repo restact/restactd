@@ -4641,10 +4641,10 @@ thread_local! {
 /// Opens the ancestor memo for a read-only operation unless an outer one is open, and drops it on exit.
 /// Never held across a write, a thread, a request or a store batch: a record memoised before a row was
 /// fetched must not judge that row. The guard lives inside one synchronous read call.
-struct AncestorMemoScope(bool);
+pub(super) struct AncestorMemoScope(bool);
 
 impl AncestorMemoScope {
-    fn open() -> Self {
+    pub(super) fn open() -> Self {
         AncestorMemoScope(ANCESTOR_MEMO.with(|m| {
             let mut m = m.borrow_mut();
             if m.is_some() {
