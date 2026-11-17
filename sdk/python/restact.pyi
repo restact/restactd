@@ -180,7 +180,7 @@ class Caller:
         ...
 
     def actor(self, /) -> Optional[str]:
-        """`"delegated"` under delegation when the host does not disclose real identifiers, the acting subject on one that does, or None when no delegation applies."""
+        """`"delegated"` under delegation when the host does not disclose real identifiers, the actor's id on one that does, or None when no delegation applies."""
         ...
 
     def subject_kind(self, /) -> str:

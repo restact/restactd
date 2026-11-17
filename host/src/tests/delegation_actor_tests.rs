@@ -15,7 +15,7 @@
 //! **Pinned choices** (the implementer follows them; escalate, do not weaken):
 //! - WIT: `actor: func() -> option<string>;` on the `identity` interface of
 //!   `rest-act:plugin@0.1.0` (ambient, no deploy grant).
-//! - JS: `caller.actor()` returns the actor id as a string, and `null` or `undefined` when
+//! - JS: `caller.actor()` returns a string (see Value below), and `null` or `undefined` when
 //!   there is none (these tests read it as `caller.actor() || null`).
 //! - Native: `NativeCtx::actor(&self) -> Option<String>` (see the integration test).
 //! - Value: the fixed string `delegated` on a host that does not disclose (the actor id on one that does).

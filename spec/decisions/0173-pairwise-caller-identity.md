@@ -20,7 +20,8 @@ stackumi/restact#156). **Relates to:** [restact#151](https://github.com/stackumi
 
 **Amended** on 2026-11-17: `actor()` reads the fixed string `delegated` when the host does not disclose, never a pairwise form,
 and needs no key (so it no longer traps); the Delegation draft's value-form rule is the source (approved by Christopher Byrd,
-2026-11-17). D4's table and its trappable sentence, the Context list, D8 and D9 say so below.
+2026-11-17). D4's table and its trappable sentence, the Context list and D8 say so below. D10's engine messages read `may not …`
+(the wording of the refusal scrub merged beside this change), not `the caller may not …`.
 
 **Amendments, approved by Nathan Byrd on 2026-11-16:** D3 (`--replace` and the reset), D7, D11 and Consequences were
 edited in place after the whole-branch reviews.
@@ -309,7 +310,7 @@ interpolates a principal's subject. Those details reach a guest through `invocat
 host message verbatim; an uncaught error in a child frame becomes the parent's `compose` error), so today a verb holding
 only `compose`, or `object` with a caller who may not write, learns its caller's real subject from one refused call,
 which the draft's analysis does not allow for (it says such a verb can confirm a guessed subject, not learn one). The
-engine's messages become `the caller may not …`. The rule has no exceptions inside the engine, including the two
+engine's messages become `may not …`. The rule has no exceptions inside the engine, including the two
 messages only the data plane reaches today (delete, owner change), because the write core is shared and the next
 caller may be a verb. Fifteen sites carried the pattern when this was written; the rule, not a list, is the
 contract.

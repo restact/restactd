@@ -9417,8 +9417,8 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             };
             let dr = format!("{d}:run");
             // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
-            // (the name itself on an `identity-real` host). The delegated actor is `delegated` there
-            // (ADR-0173 D4); the actor itself is the fixed string `delegated` unless the host discloses.
+            // (the name itself on an `identity-real` host). A delegated frame's actor reads `delegated`
+            // unless the host discloses (then the actor's name; ADR-0173 D4).
             let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
             let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
             reading_of(real, &ra, "alice")?;
@@ -9520,8 +9520,9 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 
 /// `AUTHZ/DELEG-ACTOR-PY`: the Python twin of `AUTHZ/DELEG-ACTOR` (restact#264).
 fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
-    // The same contract from a Python guest (restact#264): `caller.actor()` is bob in a direct
-    // delegated call and a composition hop, and None under alice's own, bob's own and anonymous.
+    // The same contract from a Python guest (restact#264): `caller.actor()` is `delegated` (bob
+    // on a disclosing host) in a direct delegated call and a composition hop, and None under
+    // alice's own, bob's own and anonymous.
     let has_deleg = r.features.contains("delegated-tokens");
     let any = |c: &Client| c.anonymous();
     let real = reads_real(&r.features);
@@ -9559,8 +9560,8 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
             };
             let dr = format!("{d}:run");
             // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
-            // (the name itself on an `identity-real` host). The delegated actor is `delegated` there
-            // (ADR-0173 D4).
+            // (the name itself on an `identity-real` host). A delegated frame's actor reads `delegated`
+            // unless the host discloses (then the actor's name; ADR-0173 D4).
             let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
             let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
             reading_of(real, &ra, "alice")?;
