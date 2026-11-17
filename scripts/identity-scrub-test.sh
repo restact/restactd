@@ -36,6 +36,7 @@ PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/rel
 MARK=zzmark1495      # the caller under test
 OWN=zzowner1495      # owns the fixtures; a refusal on a runs-as-owner frame must not carry this name either
 OTH=zzother1495      # owns the verb a runs-as-owner frame is refused at
+ACT=zzactor1495      # the actor of a delegation grant by the marker subject
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -88,7 +89,10 @@ function invoke(i){ return JSON.stringify({
   query:  R(function(){ var q=obj.query({prefix:"hid/",limit:5}); if (q.objects.length) throw new Error("listed"); }),
   comp:   R(function(){ compose("ex/1:locked",""); }),
   relay:  R(function(){ compose("cal:inner",""); }),
-  owner:  R(function(){ compose("ro/1:outer",""); })
+  owner:  R(function(){ compose("ro/1:outer",""); }),
+  rsv1:   R(function(){ obj.setAt("tokens/grants/x","k","v"); }),
+  rsv2:   R(function(){ obj.setAt("tokens/exchange/y","k","v"); }),
+  rsvat:  R(function(){ obj.setAtIf("tokens/grants/x","k","v",null); })
 }); }'
 # Bound to fw/1: the caller reads it and may not write it.
 JS_BOUND="$JS_HEAD"'
@@ -102,6 +106,8 @@ JS_INNER='function invoke(i){ obj.setAt("fw/1","k","v"); return "wrote"; }'
 # A runs-as-owner verb composes into a verb whose execute policy excludes its owner.
 JS_RO='function invoke(i){ return compose("ex2/1:other",""); }'
 JS_NOP='function invoke(i){ return "ok"; }'
+# Composes into a verb bound at a reserved delegation path, whose bound set is refused as a policy denial.
+JS_RV='function invoke(i){ return compose("tokens/grants/x:probe",""); }'
 PY_PROBE='import json
 def R(f):
     try:
@@ -135,6 +141,33 @@ clean() {
   ok "$1 never names the caller"
 }
 
+# A frame running under a delegated token carries the grantor as subject and the grantee as actor;
+# a refusal a guest reads in it names neither. The default grant is read-only, then it is widened.
+delegated_frame() { # marker-token p
+  local MT="$1" p="$2" G GID X DT R actor_tok
+  say "[$p] delegated frame: the grantor $MARK, the actor $ACT"
+  actor_tok="$(mint "$ACT")"
+  G="$(curl -gs -X POST -H "Authorization: Bearer $MT" -H 'Content-Type: application/json' --data "{\"actor\":\"$ACT\"}" "$B/v1/tokens/grants")"
+  GID="$(printf '%s' "$G" | jq -r .id 2>/dev/null)"
+  [ -n "$GID" ] && [ "$GID" != null ] && ok "[$p] grant created" || { bad "[$p] no grant: $G"; return; }
+  code "[$p] widen the grant to read-write" 200 -X PATCH -H "Authorization: Bearer $MT" -H 'Content-Type: application/json' --data '{"read_only":false}' "$B/v1/tokens/grants/$GID"
+  X="$(curl -gs -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+    --data-urlencode "subject_token=$GID" --data-urlencode 'subject_token_type=urn:restact:params:oauth:token-type:grant' \
+    --data-urlencode "actor_token=$actor_tok" --data-urlencode 'actor_token_type=urn:ietf:params:oauth:token-type:access_token' \
+    "$B/v1/tokens/exchange")"
+  DT="$(printf '%s' "$X" | jq -r .access_token 2>/dev/null)"
+  [ -n "$DT" ] && [ "$DT" != null ] && ok "[$p] delegated token minted" || { bad "[$p] no delegated token: $X"; return; }
+  R="$(curl -gs -H "Authorization: Bearer $DT" -X POST "$B/v1/pr/1:run")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] the delegated probe did not return JSON: $R"; return; }
+  expect "[$p] delegated foreign set-at" "$R" .setat forbidden
+  expect "[$p] delegated property ACL"   "$R" .prop  forbidden
+  expect "[$p] delegated compose execute" "$R" .comp forbidden
+  expect "[$p] delegated reserved path"  "$R" .rsv1  forbidden
+  clean "[$p] the delegated probe response" "$R"
+  case "$R" in *"$ACT"*) bad "[$p] the delegated probe response names the actor '$ACT': $R";; *) ok "[$p] the delegated probe response never names the actor";; esac
+}
+
 matrix() {
   local p="$1" O M J R
   O=(-H "Authorization: Bearer $(mint "$OWN")"); M=(-H "Authorization: Bearer $(mint "$MARK")")
@@ -155,6 +188,8 @@ matrix() {
   deploy "$OT" "ro/{id}:outer" function text/javascript "$JS_RO" '&exec=public&runs_as=owner&calls=ex2/1:other'
   deploy "$OT" "pr/{id}:run" action text/javascript "$JS_PROBE" '&exec=public&calls=ex/1:locked,cal:inner,ro/1:outer'
   deploy "$OT" "fw/{id}:bound" action text/javascript "$JS_BOUND" '&exec=public'
+  deploy "$OT" "tokens/grants/x:probe" action text/javascript "$JS_BOUND" '&exec=public'
+  deploy "$OT" "rv:run" action text/javascript "$JS_RV" '&exec=public&calls=tokens/grants/x:probe'
   deploy "$OT" "pp/{id}:run" action text/x-python "$PY_PROBE" '&exec=public&calls=ex/1:locked'
 
   say "[$p] JS probe as $MARK: each refusal is provoked and none names the caller"
@@ -175,7 +210,10 @@ matrix() {
   # query lists only what the caller may read, so the unreadable prefix answers empty, not a refusal.
   expect "[$p] query (empty, no refusal)" "$R" .query none
   clean "[$p] the JS probe response" "$R"
-  for k in setat getat prop policy gov rmat cas comp relay owner; do
+  expect "[$p] set-at into a reserved delegation path"    "$R" .rsv1  forbidden
+  expect "[$p] set-at into the reserved exchange path"    "$R" .rsv2  forbidden
+  expect "[$p] set-at-if into a reserved delegation path" "$R" .rsvat forbidden
+  for k in setat getat prop policy gov rmat cas comp relay owner rsv1 rsv2 rsvat; do
     clean "[$p] JS $k message" "$(printf '%s' "$R" | jq -r ".$k.msg")"
   done
   # A runs-as-owner refusal is worded with the owner's label; it names no principal either.
@@ -187,6 +225,15 @@ matrix() {
   expect "[$p] bound remove" "$R" .remove forbidden
   expect "[$p] bound set-at-if" "$R" .cas forbidden
   clean "[$p] the bound probe response" "$R"
+
+  say "[$p] bound set on a reserved delegation path (reached through compose)"
+  R="$(curl -gs "${M[@]}" -X POST "$B/v1/rv:run")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] the reserved-path probe did not return JSON: $R"; return; }
+  expect "[$p] bound set at a reserved path" "$R" .set forbidden
+  clean "[$p] the reserved-path probe response" "$R"
+  case "$(printf '%s' "$R" | jq -r .set.msg)" in *reserved*) ok "[$p] the bound-set refusal is the reserved-path one";; *) bad "[$p] the bound set was refused for another reason: $(printf '%s' "$R" | jq -c .set)";; esac
+
+  delegated_frame "$MT" "$p"
 
   say "[$p] Python probe"
   R="$(curl -gs "${M[@]}" -X POST "$B/v1/pp/1:run")"
@@ -214,6 +261,26 @@ matrix() {
   hit "DELETE fw/1"              403 "${M[@]}" -X DELETE "$B/v1/fw/1"
   hit "PUT gv/new (governed)"    403 "${M[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/v1/gv/new"
   hit "PUT dd/1 doc (prop ACL)" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"doc":"x"}' "$B/v1/dd/1"
+
+  say "[$p] HTTP verb invocation, management and sub-token refusals: the body names no caller"
+  hit "GET ex/1:locked (execute)"         403 "${M[@]}" "$B/v1/ex/1:locked"
+  hit "POST modules over cal:inner"       403 "${M[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_NOP" "$B/v1/modules?verb=cal:inner&kind=action&lang=text/javascript&$WALL"
+  hit "PUT cal:inner/policy (management)" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"execute":["public"]}' "$B/v1/cal:inner/policy"
+  hit "POST tokens/sub for an unreadable prefix" 403 "${M[@]}" -X POST "${J[@]}" --data '{"prefix":"hid/1"}' "$B/v1/tokens/sub"
+}
+
+# Strict binding refuses a deploy onto an existing object the caller reads but does not own.
+strict_binding() {
+  local body status
+  say "[strict] a deploy onto a foreign readable object: the HTTP body names no caller"
+  start_host RESTACT_OBJECT_BINDING=strict || return
+  curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $(mint "$OWN")" -H 'Content-Type: application/json' \
+    --data '{"k":"x","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/anch"
+  body="$(curl -gs -w '\n%{http_code}' -H "Authorization: Bearer $(mint "$MARK")" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$JS_NOP" "$B/v1/modules?verb=anch:mine&kind=action&lang=text/javascript&$WALL")"
+  status="${body##*$'\n'}"; body="${body%$'\n'*}"
+  [ "$status" = 403 ] && ok "[strict] deploy onto anch provoked (HTTP 403)" || bad "[strict] deploy onto anch not provoked: wanted 403, got $status: $body"
+  clean "[strict] deploy onto anch body" "$body"
 }
 
 say "In-process"
@@ -223,6 +290,8 @@ matrix inproc
 say "Under process isolation"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
+
+strict_binding
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
