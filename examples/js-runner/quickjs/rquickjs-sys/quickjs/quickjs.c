@@ -48116,6 +48116,7 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
     JSValue ret;
     JSString *p;
     uint32_t c, i, i0, end, n;
+    bool bad = false;
 
     ret = JS_TRUE;
     str = JS_ToStringCheckObject(ctx, this_val);
@@ -48135,17 +48136,21 @@ again:
         c = str16(p)[i];
         if (!is_surrogate(c))
             continue;
-        if (is_lo_surrogate(c) || i + 1 == n)
+        if (is_lo_surrogate(c) || i + 1 == n) {
+            bad = true;
             break;
+        }
         c = str16(p)[++i];
-        if (!is_lo_surrogate(c))
+        if (!is_lo_surrogate(c)) {
+            bad = true;
             break;
+        }
     }
     if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_WELLFORMED)) {
         JS_FreeValue(ctx, str);
         return JS_EXCEPTION;
     }
-    if (i < end)
+    if (bad)
         ret = JS_FALSE;
     else if (i < n)
         goto again;
