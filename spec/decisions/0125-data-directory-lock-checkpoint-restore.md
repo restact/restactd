@@ -71,7 +71,7 @@ stripe files.
   spawned it, so no writer outlives the server that holds the directory (Linux; elsewhere a worker
   ends at its wall deadline). A worker is spawned from the thread that serves the request and that
   thread waits for it, so the signal never fires early. A killed server therefore frees the
-  directory within seconds, not after the longest verb budget.
+  directory at once, not after the longest verb budget.
 - The holder writes one JSON line into the file:
   `{"holder":H,"pid":N,"since":<unix>,"build":"<version line>"}`. A server writes `starting` when
   it locks, `server` only once it is listening, and `stopping` from the start of shutdown. An

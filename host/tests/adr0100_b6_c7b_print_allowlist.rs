@@ -171,7 +171,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/compile_child.rs", r#"eprintln!("{e}")"#, "the compile child's refusal when its required Landlock domain cannot apply; it has no subscriber (ADR-0177)"),
     ("src/compile_child.rs", r#"eprintln!("compile child could not read its memory map: {e}")"#, "the compile child's refusal when its memory map is unreadable before the ceiling can be counted (ADR-0164 D2)"),
     ("src/confine.rs", r#"eprintln!("{e}")"#, "the confinement boot probe child is a re-exec entry with no subscriber; stderr is its only diagnostic channel (ADR-0177)"),
-    ("src/worker.rs", r#"eprintln!("{msg}")"#, "a worker refusing to run unconfined or orphaned has no subscriber yet; stderr is its diagnostic channel and stdout stays the response's (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{msg}")"#, "a worker refusing to run unconfined or orphaned must say so on stderr whatever RESTACT_LOG filters, and stdout stays the response's (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} threads="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),

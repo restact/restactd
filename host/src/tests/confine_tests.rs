@@ -363,7 +363,7 @@ fn describe_names_pathname_unix_sockets_as_open_below_abi_9() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_worker_whose_recorded_parent_is_not_its_parent_refuses() {
+fn spawner_alive_accepts_only_the_exact_parent() {
     let parent = crate::confine::parent_pid().expect("a parent");
     assert!(crate::confine::spawner_alive(parent), "the recorded spawner is the parent");
     // A live process that is not the parent, such as this one, does not count: only the parent proves the server lives.

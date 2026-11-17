@@ -244,3 +244,42 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
 
     assert_positive_control("pin1iii-control");
 }
+
+/// A worker whose recorded spawner is not its parent exits non-zero with the
+/// refusal on stderr and nothing on stdout: the check is what stops a request
+/// replayed by some other process from running a verb with the server gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing() {
+    let Some(runner) = require_js_runner() else { return };
+    let data = private_tempdir::private_tempdir();
+    c7a_host::seed_stripe_key(data.path());
+    let mut cmd = base_command(data.path(), free_port());
+    cmd.env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
+        .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(c7a_host::WASI_CAP_ENV)
+        .env("RESTACT_JS_RUNNER_WASM", &runner)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn restactd as a worker");
+    let wire = serde_json::json!({
+        "root": "c7aw/w1:touch",
+        "input_b64": "",
+        "principal": null,
+        "required": null,
+        "parent_pid": std::process::id() + 1,
+        "confinement": "skip",
+    });
+    child.stdin.take().expect("worker stdin").write_all(wire.to_string().as_bytes()).expect("write WireRequest");
+    let out = child.wait_with_output().expect("worker exits");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "the worker must refuse; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("the server that spawned this worker has exited"),
+        "the refusal must say why; stderr:\n{stderr}"
+    );
+    assert!(out.stdout.is_empty(), "a refusing worker writes nothing to stdout; got {:?}", String::from_utf8_lossy(&out.stdout));
+}

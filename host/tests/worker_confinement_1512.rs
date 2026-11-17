@@ -119,7 +119,7 @@ fn a_junk_value_refuses_to_start_in_process_too() {
 /// The workers' confinement line. The compile ceiling line also names a Landlock ABI, for the compile
 /// child's own domain, which is confined independently of the workers.
 fn worker_line(log: &str) -> Option<&str> {
-    log.lines().find(|l| l.contains("landlock abi") && !l.starts_with("compile ceiling"))
+    log.lines().find(|l| l.contains("worker confinement:") && l.contains("landlock abi"))
 }
 
 #[test]

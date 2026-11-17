@@ -139,10 +139,10 @@ async fn a_worker_lost_with_no_reply_leaves_the_key_accepted_and_a_resend_never_
     assert_eq!(h.spawns(), 2, "control: a new key starts a new run");
 }
 
-/// A worker that commits and is then killed before its response reaches the parent: the write is
-/// durable, the key is accepted, and no resend runs the verb a second time.
+/// A worker that commits and returns no reply: the write is durable, the key is accepted, and no resend runs
+/// the verb a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_killed_after_its_commit_leaves_the_key_accepted_and_a_resend_never_reruns() {
+async fn a_worker_that_commits_and_returns_no_reply_leaves_the_key_accepted_and_a_resend_never_reruns() {
     let (Some(wasm), real) = (guest(OPS), real_worker()) else { return };
     // The real worker runs and commits; its reply is discarded, so the parent never sees one.
     let body = format!("echo x >> '{{count}}'\nexec '{}' \"$@\" > /dev/null", real.display());
