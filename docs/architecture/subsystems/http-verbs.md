@@ -208,8 +208,9 @@ through `response.rs` and stored on the frame (a repeat call replaces by name); 
 the sticky refusal, and its detail names the call and the rule. When the root returns, the whole
 response is checked once more (`HttpFrame::assemble`) and the stored status, header fields and
 content type reach `RequestContext`, the one place the edge reads; a trap, a guest error or a
-refusal writes nothing. A composed child's setters stay in the child's frame. A setter called by
-a verb deployed without `http=true` is refused naming the call and `http=true`. A verb that is not an HTTP verb answers `200` and its bytes.
+refusal writes nothing. A composed child's setters stay in the child's frame. In a script verb
+deployed without `http=true`, any `request` or `response` call traps (`500` `trap`) naming the call and `http=true`;
+a Wasm verb cannot hold the interfaces without `http=true` (D6's import check), so its setters are refused `invalid-verb-response` only through the frame rules and never trap. A verb that is not an HTTP verb answers `200` and its bytes.
 
 ## The commit, events and composition
 
