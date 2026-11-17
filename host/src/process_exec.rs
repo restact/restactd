@@ -511,6 +511,9 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR",
     #[cfg(debug_assertions)]
     "RESTACT_TEST_COMPILE_HIT_PAUSE_DIR",
+    // Debug builds only: the leading worker's delay before its cache entry is written.
+    #[cfg(debug_assertions)]
+    "RESTACT_TEST_COMPILE_STORE_DELAY_MS",
 ];
 
 /// A PostgreSQL parent's worker opens its own connection, so it also takes the URL, the pool and timeout
@@ -5879,6 +5882,9 @@ mod tests {
         "RESTACT_HEADER_READ_TIMEOUT_MS",
         "RESTACT_JS_RUNNER_SHA",
         "RESTACT_JS_RUNNER_WASM",
+        "RESTACT_JWT_MAX_TTL_SECS",
+        "RESTACT_MAX_BLOCKING_READS",
+        "RESTACT_MAX_BLOCKING_READS_ANONYMOUS",
         "RESTACT_MAX_COMPONENT_FUNCTIONS",
         "RESTACT_MAX_CONNECTIONS",
         "RESTACT_MAX_INFLIGHT",
@@ -6055,6 +6061,7 @@ mod tests {
     /// without a list edit and joins this one only with a reason.
     const SERVER_ONLY_SOURCES: &[(&str, &str)] = &[
         ("main.rs", "the binary's entry"),
+        ("read_limiter.rs", "the serving parent's blocking-read limiter: permits are taken only in its HTTP, SSE, discovery, OpenAPI and MCP handlers, never in a worker"),
         ("process_exec.rs", "the parent's spawner: its environment reads build the worker's environment"),
         ("server/access_log.rs", "the serving parent's access log"),
         ("server/inflight.rs", "the serving parent's request slots"),
@@ -6172,6 +6179,7 @@ mod tests {
         ("RESTACT_ISOLATION", "the parent's switch; a worker's cache comes from the request"),
         ("RESTACT_JS_RUNNER_SHA", "the runner pin is resolved by the parent at boot; a worker loads the runner it is told"),
         ("RESTACT_JS_RUNNER_WASM", "the runner location is resolved by the parent at boot"),
+        ("RESTACT_JWT_MAX_TTL_SECS", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_JWT_SECRET", "a credential; only the parent authenticates, and a worker runs as the caller the request names"),
         ("RESTACT_MAX_VERB_WALL_MS", "the wall limit is enforced by the parent and travels in the request; this read is the boot check"),
         ("RESTACT_OBJECT_BINDING", "the parent resolves the binding mode; a worker is handed the bound object"),
@@ -6194,8 +6202,10 @@ mod tests {
         ("RESTACT_SECRETS_MOUNT", "the worker's own read finds nothing; the parent hands over the resolved mount pattern"),
         ("RESTACT_SECRETS_TOKEN_FILE", "the backend credential is opened only by the server"),
         ("RESTACT_SECRETS_URL", "the parent hands over the resolved mount pattern; the location can name the credentials file"),
+        ("RESTACT_SSE_MAX_SECS", "the serving parent bounds one SSE stream; a worker serves none"),
         ("RESTACT_TEST_CHECKPOINT_PAUSE_DIR", "a test hook in the checkpoint, which only the server runs"),
         ("RESTACT_TEST_COMPILE_PROBE_FAIL", "a debug-only hook in the parent's boot probe"),
+        ("RESTACT_TEST_READ_PAUSE_DIR", "a debug-only pause inside the parent's covered reads, which hold their permit in the request path"),
         ("RESTACT_TRUSTED_GROUPS_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
         ("RESTACT_TRUSTED_ROLES_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
@@ -6209,23 +6219,32 @@ mod tests {
         ("RESTACT_WEBHOOK_VERIFICATION", "the parent verifies a webhook before a worker runs"),
     ];
 
-    /// `src` without comment lines and without its `#[cfg(test)] mod x { .. }` tail.
+    /// `src` without comment lines and without its `#[cfg(test)] mod x { .. }` blocks. A block ends at the
+    /// next line that is a bare `}` in column 0, so production code after a mid-file test module still counts.
     fn production_lines(src: &str) -> String {
-        let mut end = src.len();
-        let mut from = 0;
-        while let Some(at) = src[from..].find("\n#[cfg(test)]\n") {
-            let start = from + at;
-            let line_end = src[start + 1..].find('\n').map_or(src.len(), |n| start + 1 + n);
-            let after_attr = &src[start + "\n#[cfg(test)]\n".len()..];
-            let header = after_attr.lines().next().unwrap_or("");
-            let is_mod = ["mod ", "pub mod ", "pub(crate) mod "].iter().any(|p| header.starts_with(p));
-            if is_mod && header.ends_with('{') {
-                end = start;
-                break;
+        let lines: Vec<&str> = src.lines().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i] == "#[cfg(test)]" {
+                // Attributes may stack between the cfg and the item.
+                let mut j = i + 1;
+                while lines.get(j).is_some_and(|l| l.starts_with("#[")) {
+                    j += 1;
+                }
+                let header = lines.get(j).copied().unwrap_or("");
+                let is_mod = ["mod ", "pub mod ", "pub(crate) mod "].iter().any(|p| header.starts_with(p));
+                if is_mod && header.ends_with('{') {
+                    i = (j..lines.len()).find(|&k| lines[k] == "}").map_or(lines.len(), |k| k + 1);
+                    continue;
+                }
             }
-            from = line_end;
+            if !lines[i].trim_start().starts_with("//") {
+                out.push(lines[i]);
+            }
+            i += 1;
         }
-        src[..end].lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        out.join("\n")
     }
 
     /// The `"RESTACT_..."` string literals of `src`, whole-literal only.
