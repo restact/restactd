@@ -120,7 +120,7 @@ script** — never compiling user source on the host.
    clock import at a deadline. The bound covers script loops, not every builtin: one that loops
    natively without polling (`copyWithin`, `reverse` or `splice` over a huge array-like, or a string
    search) never reaches the handler. A host that meters no fuel (for example a jco host) therefore keeps
-   its own wall-clock bound; this one stops ordinary runaway loops cleanly before that. The
+   its own wall-clock bound (ADR-0173 now makes the runner's native builtins poll the handler too; only its listed residuals still need that bound); this one stops ordinary runaway loops cleanly before that. The
    cap sits above the host's per-verb fuel ceiling: `MIN_FUEL_PER_TICK`, the fuel one tick costs on
    the cheapest measured workload halved, times the cap is at least `DEFAULT_MAX_VERB_FUEL`, and a
    host unit test pins that product. At the default ceiling the fuel and wall limits therefore

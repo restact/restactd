@@ -174,6 +174,9 @@ Approved 2026-11-14 by Nathan Byrd, before task B:
 6. D11: the runner change in `js_to_pv`.
 7. D12: filing upstream under Chris's name, as for #1871.
 
+Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element input; 2026-11-16, a 3% budget for
+`regexp_replace_delete` alone.
+
 ## Alternatives considered
 
 - **The series only, with the tree generated into `target/` at build time.** Smallest footprint and integrity by

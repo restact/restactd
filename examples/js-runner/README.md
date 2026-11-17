@@ -24,11 +24,27 @@ A tick is one call of the QuickJS interrupt handler, about every 10,000 poll poi
 - The value is read on each frame, but the WASI libc caches the environment per instance, so present the
   same environment for an instance's whole life. A fresh instance per invocation satisfies this.
 - Ticks are not time. One tick costs roughly 50 microseconds on a simple loop under jco, and up to about
-  15 times more per tick on a call-heavy loop. Measure on your platform. Builtins that loop natively
-  without polling still escape, so keep a wall-clock bound too.
+  15 times more per tick on a call-heavy loop. Measure on your platform. The residuals below can still
+  run past a tick, so keep a wall-clock bound too.
 - Never forward the host process's own environment to the instance.
 - restactd gives every guest an empty environment, so the value has no effect there; tune
   `RESTACT_MAX_VERB_FUEL` instead.
+
+### Native builtins and the interrupt
+
+The runner's QuickJS is a vendored, patched copy ([ADR-0173](../../spec/decisions/0173-patched-quickjs-builtins-honour-the-interrupt.md),
+`quickjs/README.md`). Its native builtins charge the interrupt counter by the work they do, so the handler runs
+within about 10M fuel of work between clock reads instead of whenever a builtin returns. The exceptions are
+the residuals in `quickjs/POLL-INVENTORY.md`, each tracked by an issue. A fuel-less embedder still needs its own
+wall-clock bound for them.
+
+- **Load-time canary.** With a tick cap of 1, `Array.prototype.copyWithin.call({length: 2**53-1}, 0, 1)` must
+  answer `cpu-budget` within a second. A runner without the patches runs it for years, so a pinned or swapped
+  runner that fails the canary is not this build.
+- **The runner's sha256 changes with each change to the patch series.** An embedder that pins the runner by
+  hash re-pins it, and checks the canary against the new build.
+- restactd keeps running a deployed JS verb on the runner it was deployed with (ADR-0172 D5), so it needs no
+  action; redeploying a verb moves it to the new runner.
 
 ### A per-call heap cap
 

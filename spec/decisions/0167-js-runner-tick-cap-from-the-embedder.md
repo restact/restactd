@@ -142,7 +142,7 @@ only consumer is a third-party host that runs the runner without fuel.
 ## Residual risk
 
 - **Ticks are not time.** The cost of a tick varies about 15 times by workload, and builtins that loop
-  natively without polling still escape. A fuel-less host keeps its own deadline, such as a worker
+  natively without polling still escape (ADR-0173 closes all but its listed residuals). A fuel-less host keeps its own deadline, such as a worker
   terminate or a platform CPU limit.
 - **An old runner ignores the value without saying so.** The hash pin and the embedder's load-time check
   catch this; a frame field would have failed closed.
