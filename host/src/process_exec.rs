@@ -2164,6 +2164,92 @@ mod tests {
         assert!(v.get("compile_cache_read_only").is_none_or(|x| x == &serde_json::json!(false)), "writable: {v}");
     }
 
+    const LOADED_BOUND_WIRE: &str = "loaded_components_max_bytes";
+    const LOADED_BOUND_DEFAULT: u64 = 512 * 1024 * 1024;
+
+    /// ADR-0168 D7: the worker's loaded-component bound rides the request, and a payload without the field
+    /// means the default, never 0 (a 0 would make a worker keep nothing).
+    #[test]
+    fn the_worker_request_carries_the_loaded_component_bound() {
+        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
+            "loaded_components_max_bytes":123456789}"#;
+        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(json).unwrap()).unwrap();
+        assert_eq!(v[LOADED_BOUND_WIRE], 123456789, "the bound survives a decode and re-encode: {v}");
+        let back = serde_json::to_value(serde_json::from_value::<WireRequest>(v).unwrap()).unwrap();
+        assert_eq!(back[LOADED_BOUND_WIRE], 123456789, "and a second trip");
+
+        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
+        assert_eq!(v[LOADED_BOUND_WIRE], LOADED_BOUND_DEFAULT, "no field means 512 MiB, not 0: {v}");
+    }
+
+    /// The worker reads its bound from the request only: the parent's variable is removed from its environment
+    /// whatever the parent's own value is.
+    #[test]
+    fn the_spawned_worker_environment_does_not_contain_the_loaded_component_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let cmd = pe.worker_command();
+        let var = cmd.get_envs().find(|(k, _)| *k == "RESTACT_LOADED_COMPONENTS_MAX_BYTES");
+        assert!(matches!(var, Some((_, None))), "the worker command removes the variable explicitly: {var:?}");
+    }
+
+    /// ADR-0168 D7: the isolation parent runs data-plane hook trees and loads them through its bounded cache under
+    /// the writer's key, but never warms its cache with a deploy (it runs an upload only when a write fires it).
+    /// Runs on every store `backends()` offers, PostgreSQL included when `RESTACT_DATABASE_URL` is set.
+    #[test]
+    fn x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key() {
+        use crate::tests::compile_deploy_tests::wat_unique;
+        use crate::wasm_exec::loaded_cache_tests::{charge_of, probe};
+        let who = |s: &str| Principal { subject: Some(s.to_string()), scopes: vec![], roles: vec![], groups: vec![], claims: Default::default(), sub_scope: None };
+        let hook_opts = || crate::wasm_exec::DeployOptions { deployed_by: Some("bob".to_string()), grant_data: true, ..crate::tests::wasi_wall_tests::wait_opts() };
+        for (leg, hooks_on) in [("hooks on", true), ("RESTACT_LIFECYCLE_HOOKS=off", false)] {
+            for b in crate::tests::grants_tests::backends() {
+                let what = format!("[{} / {leg}]", b.name);
+                let dir = tempfile::tempdir().unwrap();
+                let cfg = cc_tiny_cfg(dir.path());
+                let mut inner = WasmtimeExecutor::new_with_compile_cache(b.store.clone(), Some(cfg)).unwrap();
+                inner.set_hooks_enabled(hooks_on);
+                let pinned = probe::pinned_bytes(&inner);
+                let pe = ProcessExecutor::new(inner, None).unwrap();
+
+                let root = format!("x2{}", crate::tests::grants_tests::uniq("o").replace('-', ""));
+                let mut hooks = Vec::new();
+                for (i, kind) in ["onCreate", "onChange"].iter().enumerate() {
+                    let bytes = wat_unique(900 + i);
+                    pe.deploy(&format!("{root}:{kind}"), &bytes, hook_opts()).unwrap_or_else(|e| panic!("{what} deploy {kind}: {e:?}"));
+                    hooks.push(bytes);
+                }
+                assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: deploys alone leave nothing retained in the parent");
+                assert_eq!(probe::pinned_bytes(&pe.inner), pinned, "{what}: and pin only what the runners pinned");
+
+                let before = pe.inner.compile_cache_stats();
+                for n in 0..2 {
+                    let attrs = std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(n))]);
+                    pe.object_put(&format!("{root}/o1"), &who("carol"), attrs, None).unwrap_or_else(|e| panic!("{what} carol's put {n}: {e:?}"));
+                }
+                let after = pe.inner.compile_cache_stats();
+                if !hooks_on {
+                    assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: with hooks off no write loads a hook");
+                    assert_eq!((after.hits, after.misses), (before.hits, before.misses), "{what}: nor opens one from disk");
+                    continue;
+                }
+                let fired: Vec<&Vec<u8>> = hooks.iter().filter(|h| probe::contains(&pe.inner, &crate::store::sha256_hex(h))).collect();
+                assert!(!fired.is_empty(), "{what}: no hook ran, so the write did not reach the load under test");
+                let mut charge = 0;
+                for h in &fired {
+                    assert_eq!(probe::key_of(&pe.inner, &crate::store::sha256_hex(h)).as_deref(), Some("principal:carol"), "{what}: the writer pays, not the registrant");
+                    charge += charge_of(&pe.inner, h);
+                }
+                assert_eq!(probe::retained_bytes(&pe.inner), charge, "{what}: the parent retains exactly the fired hooks' charge");
+                assert_eq!(after.misses, before.misses, "{what}: the load was an open, not a compile");
+                assert_eq!(after.hits - before.hits, fired.len() as u64, "{what}: one disk open per hook that fired");
+            }
+        }
+    }
+
     /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
     /// the cache key, so it is held in `Zeroizing` and wiped when the request drops. Pinned on
     /// the type: this stops compiling if the field goes back to a plain `String`.

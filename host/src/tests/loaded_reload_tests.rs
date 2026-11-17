@@ -907,3 +907,47 @@ async fn w9_a_crash_in_a_turn_shares_no_outcome_and_keeps_the_victims_place() {
 async fn w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims_place() {
     failed_turn(991, "deadline").await;
 }
+
+// ------------------------------------------------------------------------------------------ X3
+
+/// A worker's executor takes the bound from the wire request as given, with no floor, and a tree of three
+/// components that together exceed it still answers right: the loads evict and reopen from the disk cache.
+#[test]
+fn x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right() {
+    let (leaf_r, mid_r, root_r) = (route("leaf"), route("mid"), route("root"));
+    let leaf = chain_component(0, 1, None, false);
+    let mid = chain_component(0, 1, Some(&leaf_r), false);
+    let root = chain_component(0, 1, Some(&mid_r), false);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = cache_cfg(tmp.path());
+    let deploy_all = |e: &WasmtimeExecutor| {
+        e.deploy(&leaf_r, &leaf, opts(None)).expect("deploy leaf");
+        e.deploy(&mid_r, &mid, DeployOptions { grant_compose: true, allowed_calls: [leaf_r.clone()].into(), ..opts(None) }).expect("deploy mid");
+        e.deploy(&root_r, &root, DeployOptions { grant_compose: true, allowed_calls: [mid_r.clone()].into(), ..opts(None) }).expect("deploy root");
+    };
+
+    // The answer the same tree gives with room for all three.
+    let roomy = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cfg.clone())).expect("roomy executor");
+    deploy_all(&roomy);
+    let want = roomy.invoke(&root_r, None, &Principal::anonymous(), Vec::new()).expect("the tree runs unbounded");
+
+    // Holds one component, never two; carried on the wire and read back through the worker's decode.
+    let one = [&leaf, &mid, &root].iter().map(|b| charge_of(&roomy, b)).max().unwrap() + 1;
+    let wire = format!(
+        r#"{{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{{}},"loaded_components_max_bytes":{one}}}"#
+    );
+    let decoded = serde_json::to_value(serde_json::from_str::<crate::process_exec::WireRequest>(&wire).expect("decodes")).unwrap();
+    let bound = decoded["loaded_components_max_bytes"].as_u64().unwrap_or_else(|| panic!("the wire request has no loaded-component bound: {decoded}"));
+    assert_eq!(bound, one, "the worker's bound is the wired one");
+
+    let worker = WasmtimeExecutor::new_with_loaded_bound(Arc::new(MemStore::new()), Some(cfg), bound).expect("worker-role executor");
+    deploy_all(&worker);
+    for round in 0..2 {
+        let got = worker.invoke(&root_r, None, &Principal::anonymous(), Vec::new()).unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+        assert_eq!(got, want, "round {round}: the bounded tree answers as the unbounded one");
+    }
+    let s = probe::load_stats(&worker);
+    assert!(s.evictions > 0, "three components do not fit one bound: {s:?}");
+    assert!(s.reload_opens > 0, "an evicted component is reopened from the disk cache: {s:?}");
+    assert_eq!(s.reload_compiles, 0, "never recompiled: {s:?}");
+}
