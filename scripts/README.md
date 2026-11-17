@@ -15,9 +15,12 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   listening on that port; anything else is reported and left alone. Suites never kill by binary
   path (it takes out every host on the machine, other sessions' included). A host under
   `RESTACT_ISOLATION=process` is non-dumpable, so lsof cannot see it: a suite kills the pid it
-  started, and `test_host_adopt PID [port]` records it so this function finds it too (it also
-  finds the single such child of the calling shell). `test_host_kill_locked` stops one through
-  `$RESTACT_DATA_DIR/locks/data-dir.lock`, which is what `make kill` falls back to.
+  started, and `test_host_adopt PID [port]` records it so this function stops it too. A hidden host
+  with no registered pid is reported and left alone, never guessed at from its parentage.
+  `test_host_kill_locked` stops one through `$RESTACT_DATA_DIR/locks/data-dir.lock`, only when
+  `/proc/locks` shows the recorded pid holding that file's flock; that is what `make kill` falls back
+  to. `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills
+  any `restactd` left in that group.
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
   that is not a restactd, instead of the suite waiting out its healthz timeout against it.
 - `postgres-test.sh` starts its throwaway PostgreSQL on host port `RESTACT_PG_TEST_PORT` (default 5433) when `RESTACT_DATABASE_URL` is unset.
