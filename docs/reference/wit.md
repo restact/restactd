@@ -49,7 +49,7 @@ Ambient: every verb gets it.
 
 ### compose
 
-Gated by the `plugin-compose` family of worlds, and by the call graph declared at deploy time with `?calls=`.
+Gated by the `plugin-compose` family of worlds, and by the call graph declared at deploy time with `?calls=`, each edge's kind recorded when the verb is written.
 
 | Function | Meaning |
 |---|---|

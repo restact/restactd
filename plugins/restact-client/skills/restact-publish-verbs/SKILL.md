@@ -129,7 +129,10 @@ is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declarati
   forbidden-side-effect` at runtime. Default is `action` (POST, side effects).
 - Composition edges must be declared at deploy (`--calls a,b`); an undeclared
   `compose()` call is `403` at runtime. A function may only declare calls to
-  functions (`400 invalid-call-graph` otherwise).
+  functions (`400 invalid-call-graph` otherwise). Each edge's kind is recorded when the
+  verb is written: after a callee changes kind, redeploy its callers, or a call over a
+  stale function edge is `403 forbidden-side-effect`. Encode each `calls` entry
+  and join with a raw `,` (a `,` inside a route is `%2C`; `restact deploy` does this).
 
 ## Deploy failures at a glance
 

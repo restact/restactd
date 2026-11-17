@@ -61,7 +61,8 @@ choice.
   via the ancestor walk; a **more-specific definition** (`app/widget:view`, `app/widget/1001:view`)
   overrides it by depth. This is the core inheritance idea — one deployment serves a whole subtree.
 - A **composing verb** must declare every call edge (`&calls=system:log`); an undeclared edge is
-  `403` at invoke. A `function` may only call functions.
+  `403` at invoke. A `function` may only call functions. Each edge's kind is recorded when the caller
+  is deployed, so redeploy callers after a callee changes kind.
 - A **`runs_as=owner`** verb executes with its owner's authority (setuid-style) — for a curated
   mutation any caller may trigger but only the owner's authority may perform.
 

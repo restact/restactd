@@ -42,7 +42,8 @@ Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
 state: `object.set`/`set-at`/`remove`/`remove-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
-`compose.invoke` refuses a function→action edge. Deploy-time, `validate_function_call_edges`
+`compose.invoke` refuses a function→action edge, judged by the kind recorded for the edge when the caller was written
+(`DeploymentRecord.action_calls`, ADR-0043). Deploy-time, `validate_function_call_edges`
 (`wasm_exec/deploy.rs`) rejects a function whose declared call list names a deployed action, and
 `call_allowed` (`wasm_exec/types.rs`) evaluates declared calls including `*:<verb>` patterns
 (ADR-0043; actions only).
