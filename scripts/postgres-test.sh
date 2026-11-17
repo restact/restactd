@@ -2091,6 +2091,18 @@ if [ -n "$TOP" ]; then
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'bytes' "$A/v1/gct/t6:probe")
   [ "$c" = 200 ] && ok "V6: the verb still invokes" || bad "V6: invoke: HTTP $c"
   t_closed "after V4-V6"
+  # V8: shape lists a parent's direct children in byte order on PostgreSQL, through the real
+  # binary and migrations. The grandchildren and the unrelated rows must not show.
+  for o in '' /a '/a!' /b /a/x /a/y; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/s8$o" >/dev/null
+  done
+  pg_sql "INSERT INTO object_attrs (object_path, attrs) SELECT 'gct/u8/' || n, '{}'::jsonb FROM generate_series(1, 2000) n ON CONFLICT DO NOTHING" >/dev/null
+  want='props=[k] children=[gct/s8/a,gct/s8/a!,gct/s8/b] verbs=[]'
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: shapeat lists the direct children in byte order" || bad "V8: shapeat answered '$r' (want '$want')"
+  # A leaf the listing would have found by prefix, not by parent, must not appear.
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8/a")
+  case "$r" in *children=[gct/s8/a/x,gct/s8/a/y]*) ok "V8: a subtree lists its own children";; *) bad "V8: shapeat gct/s8/a answered '$r'";; esac
 else
   echo "  (skip) obj-probe not built: V4-V6 and the isolation leg's verb cells"
 fi
@@ -2122,6 +2134,8 @@ if [ -n "$TOP" ]; then
   [ -f "$seen" ] && ok "V7: the worker wrote its blob before the kill" || bad "V7: the worker never wrote before the kill (vacuous)"
   rm -f "$seen"
   t_blob "V7: the killed worker's blob is reclaimed" absent "$ssha"
+  r=$(tprobe "$A" "gct/t7:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: the isolated worker lists the same children" || bad "V8: isolated shapeat answered '$r' (want '$want')"
   t_closed "after V7"
   stop_hosts
 fi

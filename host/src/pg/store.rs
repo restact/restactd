@@ -2407,6 +2407,115 @@ mod tests {
         }
     }
 
+    /// The children page reads the parent index: under a forced generic plan it is an index
+    /// scan on `object_attrs_parent_path`, with no Sort, and over 5,000 grandchildren it
+    /// visits only the children. The expression is spelled out here because the planner
+    /// matches an expression index only on identical text, so this pins the migration's
+    /// expression against the page query's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_lp_children_page_uses_the_parent_index() {
+        use sqlx::Row;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
+        else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!(
+                "SKIP pg_lp_children_page_uses_the_parent_index: RESTACT_DATABASE_URL unset"
+            );
+            return;
+        };
+        let _lockers = with_lockers();
+        let _pg = lp_connect(&url);
+        let tag = format!(
+            "lc{}x{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let parent = format!("{tag}/x");
+        let parent_expr = "CASE WHEN strpos(object_path, '/') > 0 \
+             THEN left(object_path, length(object_path) - strpos(reverse(object_path), '/')) END";
+        let page = format!(
+            "SELECT object_path FROM object_attrs \
+              WHERE ({parent_expr}) = $1 AND octet_length(object_path) <= 1024 \
+                AND object_path ~>~ $2 \
+              ORDER BY object_path USING ~<~ LIMIT $3"
+        );
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        let run = async {
+            sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
+            let seed = format!(
+                "INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{parent}/c' || n, '{{}}'::jsonb FROM generate_series(1, 3) n; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{parent}/c1/g' || n, '{{}}'::jsonb FROM generate_series(1, 5000) n; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{tag}/other/' || n, '{{}}'::jsonb FROM generate_series(1, 2000) n"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut conn).await?;
+            sqlx::raw_sql("ANALYZE object_attrs").execute(&mut conn).await?;
+            sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+                .execute(&mut conn)
+                .await?;
+            sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut conn).await?;
+            let name = format!("lc_{}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "PREPARE {name}(text, text, int8) AS {page}"
+            )))
+            .execute(&mut conn)
+            .await?;
+            let explain = format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}('{parent}', '{parent}/', 100)"
+            );
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut conn).await?;
+            let plan: serde_json::Value = rows[0].try_get(0)?;
+            Ok::<_, sqlx::Error>(plan)
+        };
+        let result = run.await;
+        // Always roll back: the shared CI database must not keep these rows.
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
+        let plan = result.expect("seed + explain");
+
+        let root = plan
+            .get(0)
+            .and_then(|p| p.get("Plan"))
+            .unwrap_or_else(|| panic!("unexpected EXPLAIN shape: {plan}"));
+        let mut nodes = Vec::new();
+        plan_nodes(root, &mut nodes);
+        let scans: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
+            .collect();
+        assert_eq!(scans.len(), 1, "one object_attrs node: {plan}");
+        let scan = scans[0];
+        let kind = scan["Node Type"].as_str().unwrap_or("");
+        assert!(
+            kind == "Index Scan" || kind == "Index Only Scan",
+            "children page read as {kind}, not an index scan: {plan}"
+        );
+        assert_eq!(
+            scan["Index Name"].as_str().unwrap_or(""),
+            "object_attrs_parent_path",
+            "the page must use the parent index: {plan}"
+        );
+        assert!(
+            nodes.iter().all(|n| {
+                let t = n["Node Type"].as_str().unwrap_or("");
+                t != "Sort" && t != "Incremental Sort" && t != "Seq Scan"
+            }),
+            "the index supplies the order: no Sort, no Seq Scan: {plan}"
+        );
+        // 3 children, plus at most one boundary tuple; the 5,000 grandchildren are never read.
+        let read = scan["Actual Rows"].as_f64().unwrap_or(f64::MAX)
+            + scan["Rows Removed by Filter"].as_f64().unwrap_or(0.0)
+            + scan["Rows Removed by Index Recheck"].as_f64().unwrap_or(0.0);
+        assert!(read <= 4.0, "the page read {read} rows for 3 children: {plan}");
+    }
+
     /// restact#378 / ADR-0028 L7: DESCENDING property order, paged by keyset across several
     /// pages, yields every row exactly once in `(value desc, path desc)` order, ties on the
     /// property value broken by path, and nothing outside the prefix.
