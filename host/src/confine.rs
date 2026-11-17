@@ -1,4 +1,4 @@
-//! Landlock confinement of the isolation worker (restactd#1512).
+//! Landlock confinement of the isolation worker (ADR-0177).
 //!
 //! A worker runs verb code and the Wasmtime/Cranelift stack, so an escape lands in a process with the
 //! server's uid. [`ConfinePlan`] is the pure description of what that process may still touch, per store
@@ -15,8 +15,6 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) const VARIABLE: &str = "RESTACT_WORKER_CONFINEMENT";
 
 /// The newest ABI the landlock crate can express; a newer kernel is treated as this one.
-// Used by `apply`, which the worker calls once it is wired in; until then only tests reach it.
-#[allow(dead_code)]
 const CRATE_MAX_ABI: u32 = 9;
 
 /// What boot does about confining the workers.
@@ -139,8 +137,9 @@ fn grant(path: impl Into<PathBuf>, read: bool, write: bool, exec: bool, optional
 }
 
 /// Paths a PostgreSQL worker reads lazily: name resolution (`libnss_*` are `dlopen`ed on first lookup, which
-/// happens after the domain is applied) and the TLS trust store. Each is a file or a narrow directory, never
-/// all of `/etc`, so an operator's secrets under `/etc/<app>/` stay outside the plan.
+/// happens after the domain is applied). Each is a file, never all of `/etc`, so an operator's secrets under
+/// `/etc/<app>/` stay outside the plan. No trust-store path: the PostgreSQL build verifies against bundled roots
+/// (webpki-roots), and a private CA is the explicit `sslrootcert`, which `StoreInputs::Pg::extra_read` carries.
 const PG_SYSTEM_READ: &[(&str, &str)] = &[
     ("/etc/resolv.conf", "DNS: the resolver's nameservers"),
     ("/etc/hosts", "name resolution: static hosts"),
@@ -149,11 +148,6 @@ const PG_SYSTEM_READ: &[(&str, &str)] = &[
     ("/etc/gai.conf", "name resolution: address ordering"),
     ("/etc/services", "name resolution: service names"),
     ("/etc/protocols", "name resolution: protocol names"),
-    ("/etc/ssl", "TLS: the trust store and its symlinks"),
-    ("/etc/pki", "TLS: the trust store on RPM distributions"),
-    ("/etc/ca-certificates", "TLS: the trust store configuration"),
-    ("/usr/share/ca-certificates", "TLS: where Debian's /etc/ssl/certs links point"),
-    ("/usr/share/pki", "TLS: where RPM distributions' trust links point"),
 ];
 
 impl ConfinePlan {
@@ -165,7 +159,8 @@ impl ConfinePlan {
         }
         let mut fs: Vec<FsGrant> = Vec::new();
 
-        // The compile child is this same binary, re-exec'd after the domain is applied.
+        // The compile child is exec'd from this resolved path, which the apply opens in the worker, so a binary
+        // replaced on disk after boot is the one the grant lands on; no second path is needed.
         fs.push(grant(&i.exe, true, false, true, false, "the compile child re-execs this binary"));
         // ld.so, libc and any library the child or a lazy `dlopen` loads; Landlock checks Execute on the
         // interpreter and on the binary at exec time. `/lib` and `/lib64` are symlinks on merged-usr hosts.
@@ -187,7 +182,10 @@ impl ConfinePlan {
                 fs.push(grant(root, true, true, false, false, "the filesystem store: objects, blobs, manifests and their atomic replace"));
             }
             StoreInputs::Pg { port, extra_read } => {
-                tcp_connect_ports.push(*port);
+                // Below ABI 4 the kernel cannot confine TCP, so a port rule would be refused when the ruleset is built.
+                if i.abi >= 4 {
+                    tcp_connect_ports.push(*port);
+                }
                 for (p, why) in PG_SYSTEM_READ {
                     fs.push(grant(*p, true, false, false, true, why));
                 }
@@ -230,10 +228,11 @@ impl ConfinePlan {
         })
     }
 
-    /// The rights that are on, for the boot line. Names only rights this ABI has.
+    /// The rights that are on and what stays open, for the boot line. Names only rights this ABI has; the kernel's
+    /// own number is shown when the crate cannot express it.
     pub fn describe(&self) -> String {
         let mut rights = vec!["fs"];
-        let a = self.abi;
+        let a = self.abi.min(CRATE_MAX_ABI);
         for (min, name) in [(2, "refer"), (3, "truncate"), (5, "ioctl-dev")] {
             if a >= min {
                 rights.push(name);
@@ -251,7 +250,18 @@ impl ConfinePlan {
         if a >= 9 {
             rights.push("resolve-unix");
         }
-        format!("landlock abi {a} ({})", rights.join(", "))
+        // What the domain does not cover, so the boot line is not read as more than it is.
+        let mut open = vec!["udp open"];
+        if !self.handles_tcp {
+            open.push("tcp open");
+        } else if !self.tcp_connect_ports.is_empty() {
+            open.push("tcp per-port, any address");
+        }
+        if !self.scope_signal {
+            open.push("signals and abstract unix sockets unscoped");
+        }
+        let kernel = if self.abi > a { format!("kernel abi {}, ", self.abi) } else { String::new() };
+        format!("landlock abi {a} ({kernel}{}; {})", rights.join(", "), open.join(", "))
     }
 
     /// One line per grant with its reason, for a debug log.
@@ -313,8 +323,6 @@ fn resolve(p: &Path) -> PathBuf {
     }
 }
 
-// `apply` and its helpers have no caller until the worker applies its plan; tests exercise them.
-#[allow(dead_code)]
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{ConfinePlan, FsGrant, CRATE_MAX_ABI};
@@ -323,6 +331,8 @@ mod imp {
         RulesetError, RulesetStatus, Scope, ABI,
     };
 
+    // The helpers and `apply` have no caller until the worker applies its plan; tests exercise them.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called by `apply`, which the worker wires in later"))]
     fn crate_abi(n: u32) -> ABI {
         ABI::from(n.min(CRATE_MAX_ABI) as i32)
     }
@@ -346,6 +356,7 @@ mod imp {
         probes.iter().take_while(|(_, ok)| ok().is_ok()).last().map(|(n, _)| *n)
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "called by `apply`, which the worker wires in later"))]
     fn access_for(g: &FsGrant, abi: ABI, is_dir: bool) -> BitFlags<AccessFs> {
         let mut a = BitFlags::empty();
         if g.read {
@@ -379,6 +390,7 @@ mod imp {
         /// caller must be single-threaded (a sibling thread keeps no domain). Everything in the plan is
         /// required: a right the kernel lacks, or a rule that cannot be added, is an error and nothing is
         /// half-applied beyond the ruleset the kernel already holds.
+        #[cfg_attr(not(test), expect(dead_code, reason = "the worker applies its plan once it is wired in"))]
         pub fn apply(&self) -> Result<(), String> {
             let abi = crate_abi(self.abi);
             let err = |what: &str, e: &dyn std::fmt::Display| format!("worker confinement: {what}: {e}");
@@ -404,13 +416,16 @@ mod imp {
                     Err(_) if g.optional => continue,
                     Err(e) => return Err(err(&format!("granting {}", g.path.display()), &e)),
                 };
-                let is_dir = std::fs::metadata(&g.path).map(|m| m.is_dir()).unwrap_or(true);
+                // The file-or-directory choice is read off the opened descriptor, so it describes the inode the rule lands on.
+                let is_dir = rustix::fs::fstat(&fd).map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir()).map_err(|e| err(&format!("inspecting {}", g.path.display()), &e))?;
                 created = created
                     .add_rule(PathBeneath::new(fd, access_for(g, abi, is_dir)))
                     .map_err(|e| err(&format!("granting {}", g.path.display()), &e))?;
             }
-            for port in &self.tcp_connect_ports {
-                created = created.add_rule(NetPort::new(*port, AccessNet::ConnectTcp)).map_err(|e| err(&format!("allowing TCP port {port}"), &e))?;
+            if self.handles_tcp {
+                for port in &self.tcp_connect_ports {
+                    created = created.add_rule(NetPort::new(*port, AccessNet::ConnectTcp)).map_err(|e| err(&format!("allowing TCP port {port}"), &e))?;
+                }
             }
             let status = created.restrict_self().map_err(|e| err("restricting this thread", &e))?;
             if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
@@ -421,7 +436,6 @@ mod imp {
     }
 }
 
-#[allow(dead_code)]
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::ConfinePlan;
@@ -432,6 +446,7 @@ mod imp {
     }
 
     impl ConfinePlan {
+        #[cfg_attr(not(test), expect(dead_code, reason = "the worker applies its plan once it is wired in"))]
         pub fn apply(&self) -> Result<(), String> {
             Err("worker confinement: Landlock is available on Linux only".to_string())
         }

@@ -153,7 +153,7 @@ rmcp = { version = "3.7", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
-# Landlock confinement of the isolation worker (restactd#1512); Linux only, safe wrapper over the raw syscalls.
+# Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "=0.4.7"
 

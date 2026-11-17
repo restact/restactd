@@ -789,7 +789,7 @@ pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResul
     (loose, tight)
 }
 
-/// What boot does with the confinement mode and the kernel's answer (restactd#1512).
+/// What boot does with the confinement mode and the kernel's answer (ADR-0177).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfinementDecision {
     /// `off`: workers run unconfined, by the operator's choice.
@@ -878,9 +878,18 @@ fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
 fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
     use std::str::FromStr;
     let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|_| "RESTACT_DATABASE_URL is not a valid PostgreSQL URL".to_string())?;
+    let extra_read = pg_extra_read(url, opts.get_socket().map(|s| s.as_path()), env_opt);
+    Ok(confine::StoreInputs::Pg { port: opts.get_port(), extra_read })
+}
+
+/// What sqlx reads at connect time: the socket the URL names, the URL's TLS file parameters and the libpq
+/// variables. TLS verifies against bundled roots, so there is no system trust store to list; sqlx's password
+/// lookup falls back to `$HOME/.pgpass` when `PGPASSFILE` is not set. `env` is the variable lookup, injected for tests.
+#[cfg(feature = "postgres")]
+pub(crate) fn pg_extra_read(url: &str, socket: Option<&std::path::Path>, env: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
     let mut extra_read: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(sock) = opts.get_socket() {
-        extra_read.push(sock.clone());
+    if let Some(sock) = socket {
+        extra_read.push(sock.to_path_buf());
     }
     if let Ok(u) = url::Url::parse(url) {
         const KEYS: [&str; 7] = ["sslrootcert", "ssl-root-cert", "ssl-ca", "sslcert", "ssl-cert", "sslkey", "ssl-key"];
@@ -890,24 +899,29 @@ fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
             }
         }
     }
-    for var in ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
-        if let Some(v) = env_opt(var) {
+    for var in ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE"] {
+        if let Some(v) = env(var) {
             extra_read.push(v.into());
         }
     }
-    let extra_read = extra_read.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
-    Ok(confine::StoreInputs::Pg { port: opts.get_port(), extra_read })
+    if env("PGPASSFILE").is_none() {
+        if let Some(home) = env("HOME") {
+            extra_read.push(std::path::Path::new(&home).join(".pgpass"));
+        }
+    }
+    extra_read.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect()
 }
 
 /// Under process isolation, decide whether the workers will be confined and say so.
 /// Builds the plan from the real configuration, refuses when a secret lies beneath a grant, probes the kernel and
-/// applies the mode. Returns the plan the worker will apply, when confinement is on. The parent never restricts
+/// applies the mode. `compile_child_exe` is the resolved compile-child binary. Returns the plan the worker will apply, when confinement is on. The parent never restricts
 /// itself here; the worker does, in its own process.
 pub(crate) fn plan_worker_confinement(
     mode: confine::ConfinementMode,
     data_dir: Option<&str>,
     pg_url: Option<&str>,
     compile_cache_root: Option<std::path::PathBuf>,
+    compile_child_exe: std::path::PathBuf,
 ) -> Result<Option<confine::ConfinePlan>, BootError> {
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let refuse = |text: String| {
@@ -924,7 +938,9 @@ pub(crate) fn plan_worker_confinement(
     }
     let abi = probe_landlock();
     let setup = || -> Result<confine::PlanInputs, String> {
-        let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("worker confinement: cannot resolve this binary's path: {e}"))?;
+        // The binary the worker's compile handoff carries, already resolved by the compile-ceiling probe: the
+        // grant and the child's exec name the same file.
+        let exe = compile_child_exe;
         let mut withheld = operator_secret_paths().map_err(|e| format!("worker confinement: cannot resolve a secret path: {e}"))?;
         let store = match (pg_url, data_dir) {
             #[cfg(feature = "postgres")]

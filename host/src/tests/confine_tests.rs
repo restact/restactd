@@ -1,4 +1,4 @@
-//! Worker confinement (restactd#1512): the pure ruleset plan for each store, the `RESTACT_WORKER_CONFINEMENT`
+//! Worker confinement (ADR-0177): the pure ruleset plan for each store, the `RESTACT_WORKER_CONFINEMENT`
 //! parse, and a probe child confined by the real plan under the kernel's Landlock domain.
 //!
 //! API under test (`crate::confine`, implemented by the module's author):
@@ -203,6 +203,43 @@ fn pg_extra_read_path_over_a_secret_is_refused() {
     assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "a TLS read grant over a secrets file is the same exposure: {r:?}");
 }
 
+#[test]
+fn a_pg_plan_below_abi_4_has_no_tcp_rules() {
+    // The kernel cannot confine TCP before ABI 4; a port rule would make the ruleset refuse to build.
+    for abi in [1, 2, 3] {
+        let plan = ConfinePlan::for_worker(&inputs(abi, StoreInputs::Pg { port: 5432, extra_read: vec![] }, vec![])).unwrap();
+        assert!(!plan.handles_tcp && plan.tcp_connect_ports.is_empty(), "abi {abi}: {plan:?}");
+        assert!(!plan.describe().split_once(';').unwrap().0.contains("tcp"), "abi {abi}: {}", plan.describe());
+    }
+    let plan = ConfinePlan::for_worker(&inputs(4, StoreInputs::Pg { port: 5432, extra_read: vec![] }, vec![])).unwrap();
+    assert_eq!(plan.tcp_connect_ports, vec![5432]);
+}
+
+#[test]
+fn a_pg_plan_grants_no_trust_store() {
+    // TLS verifies against bundled roots, so a worker reads no system CA directory.
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![] }, vec![])).unwrap();
+    for g in &plan.fs {
+        for dir in ["/etc/ssl", "/etc/pki", "/etc/ca-certificates", "/usr/share/ca-certificates", "/usr/share/pki"] {
+            assert!(!covers(&g.path, Path::new(dir)), "{dir} is under {:?}", g.path);
+            assert!(!covers(Path::new(dir), &g.path), "{:?} is inside {dir}", g.path);
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
+    let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    let url = "postgres://u@db:5432/d?sslrootcert=/run/secrets/ca.pem";
+    let with_home = crate::boot::pg_extra_read(url, None, env(&[("HOME", "/home/svc")]));
+    assert!(with_home.contains(&PathBuf::from("/home/svc/.pgpass")) && with_home.contains(&PathBuf::from("/run/secrets/ca.pem")), "{with_home:?}");
+    let with_file = crate::boot::pg_extra_read(url, None, env(&[("HOME", "/home/svc"), ("PGPASSFILE", "/run/secrets/pgpass")]));
+    assert!(with_file.contains(&PathBuf::from("/run/secrets/pgpass")) && !with_file.contains(&PathBuf::from("/home/svc/.pgpass")), "{with_file:?}");
+    let trust = crate::boot::pg_extra_read(url, None, env(&[("SSL_CERT_FILE", "/etc/ssl/x.pem"), ("SSL_CERT_DIR", "/etc/ssl/certs")]));
+    assert!(trust.iter().all(|p| !p.starts_with("/etc/ssl")), "the bundled roots need no trust-store variable: {trust:?}");
+}
+
 // ---- Mem ----
 
 #[test]
@@ -235,8 +272,29 @@ fn rights_turn_on_with_the_abi() {
 fn describe_names_the_enabled_rights_and_only_those() {
     let d10 = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap().describe();
     let d1 = ConfinePlan::for_worker(&inputs(1, StoreInputs::Mem, vec![])).unwrap().describe();
-    assert!(d10.contains("tcp") && d10.contains("signal"), "{d10}");
-    assert!(!d1.contains("tcp") && !d1.contains("signal"), "ABI 1 must not claim rights it lacks: {d1}");
+    let rights = |d: &str| d.split_once(';').map_or(d.to_string(), |(r, _)| r.to_string());
+    assert!(rights(&d10).contains("tcp") && rights(&d10).contains("signal"), "{d10}");
+    assert!(!rights(&d1).contains("tcp") && !rights(&d1).contains("signal"), "ABI 1 must not claim rights it lacks: {d1}");
+}
+
+#[test]
+fn describe_names_what_stays_open() {
+    let d = |abi, store| ConfinePlan::for_worker(&inputs(abi, store, vec![])).unwrap().describe();
+    let d1 = d(1, StoreInputs::Mem);
+    assert!(d1.contains("udp open") && d1.contains("tcp open"), "below ABI 4 TCP is open: {d1}");
+    let fs6 = d(6, StoreInputs::Mem);
+    assert!(fs6.contains("udp open") && !fs6.contains("tcp open") && !fs6.contains("per-port"), "an Fs/Mem worker has no TCP at ABI 6: {fs6}");
+    let pg6 = d(6, StoreInputs::Pg { port: 5432, extra_read: vec![] });
+    assert!(pg6.contains("tcp per-port, any address"), "a PG worker's port is not bound to an address: {pg6}");
+    assert!(d1.contains("unscoped") && !fs6.contains("unscoped"), "ABI below 6 does not scope signals: {d1} / {fs6}");
+}
+
+#[test]
+fn describe_shows_the_kernels_own_abi_when_it_is_clamped() {
+    let clamped = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap().describe();
+    assert!(clamped.starts_with("landlock abi 9 (kernel abi 10,"), "{clamped}");
+    let exact = ConfinePlan::for_worker(&inputs(6, StoreInputs::Mem, vec![])).unwrap().describe();
+    assert!(exact.starts_with("landlock abi 6 (fs") && !exact.contains("kernel abi"), "{exact}");
 }
 
 // ---- the real kernel domain ----
@@ -251,17 +309,23 @@ fn probe_child() {
     let Ok(spec) = std::env::var(PROBE_ENV) else { return };
     let mut f = spec.split('|');
     let (data, canary, db_port, other_port, store) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap().parse::<u16>().unwrap(), f.next().unwrap().parse::<u16>().unwrap(), f.next().unwrap());
-    let abi = kernel_abi().expect("the parent only spawns a probe when Landlock is present");
+    // An optional sixth field clamps the ABI, so a kernel with every right can still run the older-ABI plan shape.
+    let clamp = f.next().map_or(u32::MAX, |c| c.parse::<u32>().unwrap());
+    let abi = kernel_abi().expect("the parent only spawns a probe when Landlock is present").min(clamp);
     let ppid = rustix::process::getppid().expect("ppid").as_raw_nonzero().get() as u32;
     let probes = |tag: &str| {
         let environ = std::fs::read(format!("/proc/{ppid}/environ")).is_ok();
+        let maps = std::fs::read(format!("/proc/{ppid}/maps")).is_ok();
+        // `mem` needs ptrace attach, which Yama may refuse even before the domain; the parent test says so.
+        let mem = std::fs::File::open(format!("/proc/{ppid}/mem")).is_ok();
+        let fd = (0..3).any(|n| std::fs::read_link(format!("/proc/{ppid}/fd/{n}")).is_ok());
         let can = std::fs::read(canary).is_ok();
         let kill = rustix::process::test_kill_process(rustix::process::getppid().unwrap()).is_ok();
         let tcp = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
         let (db, other) = (tcp(db_port), tcp(other_port));
         let w = std::fs::write(Path::new(data).join("w.tmp"), b"x").and_then(|_| std::fs::rename(Path::new(data).join("w.tmp"), Path::new(data).join("w"))).is_ok();
         let r = std::fs::read(Path::new(data).join("w")).is_ok();
-        for (n, v) in [("environ", environ), ("canary", can), ("kill", kill), ("tcp_db", db), ("tcp_other", other), ("data_write", w), ("data_read", r)] {
+        for (n, v) in [("environ", environ), ("maps", maps), ("mem", mem), ("fd", fd), ("canary", can), ("kill", kill), ("tcp_db", db), ("tcp_other", other), ("data_write", w), ("data_read", r)] {
             println!("{tag}:{n}={}", if v { "allowed" } else { "denied" });
         }
     };
@@ -310,10 +374,13 @@ fn confined_probe(store: &str) {
     let (db_port, other_port) = (db.local_addr().unwrap().port(), other.local_addr().unwrap().port());
     let r = run_probe(&format!("{}|{}|{db_port}|{other_port}|{store}", data.path().display(), canary.display()));
     // Every probe must be open beforehand, else a denial proves nothing.
-    for k in ["environ", "canary", "kill", "tcp_db", "tcp_other", "data_write", "data_read"] {
+    // `mem` is left out: Yama's ptrace_scope can refuse it before any domain, so its baseline proves nothing either way.
+    for k in ["environ", "maps", "fd", "canary", "kill", "tcp_db", "tcp_other", "data_write", "data_read"] {
         assert_eq!(r[&format!("before:{k}")], "allowed", "baseline {k} must be open before the domain");
     }
-    assert_eq!(r["after:environ"], "denied", "a confined child must not read the parent's /proc/<ppid>/environ");
+    for k in ["environ", "maps", "mem", "fd"] {
+        assert_eq!(r[&format!("after:{k}")], "denied", "a confined child must not reach the parent's /proc/<ppid>/{k}");
+    }
     assert_eq!(r["after:canary"], "denied", "a 0600 file outside the grants is unreadable");
     if abi >= 6 {
         assert_eq!(r["after:kill"], "denied", "ABI 6 scope: no signalling the parent");
@@ -342,4 +409,99 @@ fn a_confined_fs_child_loses_the_parents_secrets_and_keeps_its_data_dir() {
 #[test]
 fn a_confined_pg_child_loses_the_parents_secrets_and_reaches_only_the_db_port() {
     confined_probe("pg");
+}
+
+/// A PG-shaped plan clamped to ABI 3 has no TCP rules and so applies; a port rule without the right handled
+/// would be refused by the kernel crate when the ruleset is built.
+#[test]
+fn a_pg_plan_clamped_to_abi_3_applies() {
+    let Some(abi) = kernel_abi() else {
+        eprintln!("SKIP: Landlock is not available on this kernel");
+        return;
+    };
+    if abi < 3 {
+        eprintln!("SKIP: the kernel's Landlock ABI is {abi}, below 3");
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let canary = data.path().join("canary");
+    std::fs::write(&canary, b"x").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other.local_addr().unwrap().port();
+    let r = run_probe(&format!("{}|{}|5432|{other_port}|pg|3", data.path().display(), canary.display()));
+    assert_eq!(r["after:tcp_other"], "allowed", "ABI 3 cannot confine TCP, so a connect still works");
+    assert_eq!(r["after:data_write"], "denied", "the filesystem rules still apply at ABI 3");
+}
+
+const HOLD_ENV: &str = "RESTACT_CONFINE_HOLD";
+const PEER_ENV: &str = "RESTACT_CONFINE_PEER";
+
+fn confine_self_with_a_mem_plan() {
+    let abi = kernel_abi().expect("the parent only spawns a child when Landlock is present");
+    ConfinePlan::for_worker(&PlanInputs { abi, store: StoreInputs::Mem, compile_cache_root: None, exe: std::env::current_exe().unwrap(), withheld: vec![] })
+        .expect("plan")
+        .apply()
+        .expect("apply the real domain");
+}
+
+/// Holder half: confines itself, announces its pid and waits for stdin to close.
+#[test]
+fn holder_child() {
+    if std::env::var(HOLD_ENV).is_err() {
+        return;
+    }
+    confine_self_with_a_mem_plan();
+    println!("HOLD-READY {}", std::process::id());
+    let mut sink = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
+}
+
+/// Peer half: reads the holder's environ before and after confining itself.
+#[test]
+fn peer_child() {
+    let Ok(pid) = std::env::var(PEER_ENV) else { return };
+    let read = || std::fs::read(format!("/proc/{pid}/environ")).is_ok();
+    println!("peer:before={}", if read() { "allowed" } else { "denied" });
+    confine_self_with_a_mem_plan();
+    println!("peer:after={}", if read() { "allowed" } else { "denied" });
+    println!("PROBE-DONE");
+}
+
+/// Two workers, each in its own domain: neither can read the other's `environ`, so one escaped worker does not
+/// reach a sibling's secrets (the parent's key arrives by environment).
+#[test]
+fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
+    use std::io::BufRead;
+    if kernel_abi().is_none() {
+        eprintln!("SKIP: Landlock is not available on this kernel");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let mut holder = std::process::Command::new(&exe)
+        .args(["--exact", "tests::confine_tests::holder_child", "--nocapture", "--test-threads=1"])
+        .env(HOLD_ENV, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the holder");
+    let mut out = std::io::BufReader::new(holder.stdout.take().unwrap());
+    let pid = loop {
+        let mut line = String::new();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the holder exited before it was ready");
+        // libtest prints "test <name> ... " before the test's own output, so the marker is not at the line start.
+        if let Some((_, p)) = line.trim().split_once("HOLD-READY ") {
+            break p.to_string();
+        }
+    };
+    let peer = std::process::Command::new(&exe)
+        .args(["--exact", "tests::confine_tests::peer_child", "--nocapture", "--test-threads=1"])
+        .env(PEER_ENV, &pid)
+        .output()
+        .expect("run the peer");
+    drop(holder.stdin.take());
+    let _ = holder.wait();
+    let text = String::from_utf8_lossy(&peer.stdout).to_string();
+    assert!(text.contains("PROBE-DONE"), "the peer did not finish; stdout: {text}\nstderr: {}", String::from_utf8_lossy(&peer.stderr));
+    assert!(text.contains("peer:before=allowed"), "baseline: an unconfined process reads the holder's environ; {text}");
+    assert!(text.contains("peer:after=denied"), "a process in its own domain must not read a sibling domain's environ; {text}");
 }

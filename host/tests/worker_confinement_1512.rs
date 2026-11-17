@@ -1,4 +1,4 @@
-//! `RESTACT_WORKER_CONFINEMENT` at boot (restactd#1512, design D1/D3): a junk value refuses to start, `required`
+//! `RESTACT_WORKER_CONFINEMENT` at boot (ADR-0177): a junk value refuses to start, `required`
 //! boots on a Landlock kernel and lists the enabled rights, `best-effort` boots, and a kernel without Landlock
 //! refuses under `required` (and by default under process isolation) but not under `best-effort` or `off`.
 //!
@@ -127,6 +127,8 @@ fn required_under_process_isolation_boots_and_the_boot_line_lists_the_rights() {
     let l = line.to_lowercase();
     assert!(l.contains("landlock") && l.contains("abi"), "the boot line names the mechanism and the ABI: {line}");
     assert!(l.contains("tcp") && l.contains("signal"), "the boot line lists the enabled rights (ABI 6+ here): {line}");
+    assert!(l.contains("udp open"), "the boot line names what stays open: {line}");
+    assert!(line.trim_end().ends_with("=required)"), "the boot line ends with the mode: {line}");
 }
 
 #[test]
@@ -136,7 +138,8 @@ fn the_default_under_process_isolation_is_required() {
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process")]);
-    assert!(log.to_lowercase().contains("worker confinement"), "the default confines and says so; log: {log}");
+    let line = log.lines().find(|l| l.contains("landlock abi")).unwrap_or_else(|| panic!("the default confines and says so; log: {log}"));
+    assert!(line.trim_end().ends_with("=required)"), "the default mode is `required`: {line}");
 }
 
 #[test]

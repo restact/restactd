@@ -460,11 +460,17 @@ pub(crate) async fn serve(
         );
         telemetry::facade::set_isolation_posture("process");
         // The worker applies this plan to itself once it is wired in; boot decides and reports it now.
+        let Some((.., compile_child_exe)) = wexec.compile_handoff() else {
+            let text = "worker confinement: the compile child is not installed, so there is no binary to grant";
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {text}");
+            return Err(BootError::refused(text));
+        };
         let _worker_confinement = boot::plan_worker_confinement(
             confinement_mode,
             data_dir.as_deref(),
             if pg_active { pg_url.as_deref() } else { None },
             wexec.compile_cache_root(),
+            compile_child_exe,
         )?;
         // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the
         // worker then inherits `RESTACT_DATABASE_URL`; with a directory it is stripped.
