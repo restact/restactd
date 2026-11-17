@@ -2998,6 +2998,9 @@ pub struct FsStore {
     /// The parent's webhook replay log, which a live checkpoint carries beside `store/`: it lives in the
     /// data directory, outside the store root (`None`: no log to carry, as in a worker).
     replay_log: Option<PathBuf>,
+    /// Where `identity.key` lives: the data directory, beside `store/`, because only the parent reads the key and
+    /// the store root is what a worker is granted. `None` (a bare store in a test) keeps it in the store root.
+    identity_key_dir: Option<PathBuf>,
     /// Set when the boot rebuild met a state file it could not read: that row's blob would look
     /// unreferenced, so the boot pass deletes nothing.
     rebuild_incomplete: std::sync::atomic::AtomicBool,
@@ -3358,6 +3361,7 @@ impl FsStore {
             blob_pins_dir,
             pin_index: Mutex::new(HashMap::new()),
             replay_log: None,
+            identity_key_dir: None,
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_cache: Mutex::new(None),
             index_gen: std::sync::atomic::AtomicU64::new(0),
@@ -3380,6 +3384,16 @@ impl FsStore {
     pub(crate) fn with_replay_log(mut self, log: PathBuf) -> Self {
         self.replay_log = Some(log);
         self
+    }
+
+    /// Keep `identity.key` in `dir` (the data directory), out of the store root a worker opens (ADR-0173 D3).
+    pub(crate) fn with_identity_key_dir(mut self, dir: PathBuf) -> Self {
+        self.identity_key_dir = Some(dir);
+        self
+    }
+
+    fn identity_key_dir(&self) -> &Path {
+        self.identity_key_dir.as_deref().unwrap_or_else(|| self.root_dir())
     }
 
     /// Make the `objects.json` write fail (or work again): the state file lands, the index write does not.
@@ -4721,13 +4735,13 @@ impl Store for FsStore {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
     fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
-        crate::keyfile::read_if_present(self.root_dir(), IDENTITY_KEY_FILE).map_err(io::Error::other)
+        crate::keyfile::read_if_present(self.identity_key_dir(), IDENTITY_KEY_FILE).map_err(io::Error::other)
     }
     fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
         if replace {
-            crate::keyfile::replace(self.root_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+            crate::keyfile::replace(self.identity_key_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
         } else {
-            crate::keyfile::get_or_create(self.root_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+            crate::keyfile::get_or_create(self.identity_key_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
         }
     }
     fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
@@ -4793,8 +4807,8 @@ impl Drop for ReclaimHold<'_> {
 /// The page-token key file in an `FsStore` root (ADR-0071 A4).
 pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 
-/// The identity key and its id (ADR-0173 D3). The key is never a store artifact (a snapshot does not carry it);
-/// the id is one, and a store without it is still a store.
+/// The identity key and its id (ADR-0173 D3). The key is never a store artifact (a snapshot does not carry it) and
+/// lives in the data directory beside `store/`; the id is a store artifact, and a store without it is still a store.
 pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
 pub(crate) const IDENTITY_KEY_ID_FILE: &str = "identity.key-id";
 
@@ -8013,6 +8027,28 @@ mod tests {
             "wipe_all leaves the key"
         );
         assert_eq!(store.identity_key_id().unwrap(), Some(id), "wipe_all keeps the key id beside the key");
+    }
+
+    /// A server opens the store root and sets the key directory to the data directory: the key lands beside
+    /// `store/`, the id stays a store artifact, and a bare store keeps both in its root.
+    #[test]
+    fn identity_key_fs_lives_beside_store_and_the_id_in_it() {
+        let data = tempfile::tempdir().unwrap();
+        let root = fs_store_root(data.path());
+        let store = FsStore::open(&root).unwrap().with_identity_key_dir(data.path().to_path_buf());
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        store.put_identity_key_id(&crate::identity::key_id(&key_a())).unwrap();
+        assert!(data.path().join(IDENTITY_KEY_FILE).is_file(), "the key is at the data-directory root");
+        assert!(!root.join(IDENTITY_KEY_FILE).exists(), "and not under store/");
+        assert!(root.join(IDENTITY_KEY_ID_FILE).is_file(), "the id is a store artifact");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_a());
+        store.put_identity_key(&key_b(), true).unwrap();
+        assert!(!root.join(IDENTITY_KEY_FILE).exists(), "replace keeps it out of store/ too");
+
+        let bare = tempfile::tempdir().unwrap();
+        let bare_store = FsStore::open(bare.path()).unwrap();
+        bare_store.put_identity_key(&key_a(), false).unwrap();
+        assert!(bare.path().join(IDENTITY_KEY_FILE).is_file(), "a store with no key directory set keeps the key in its root");
     }
 
     #[test]

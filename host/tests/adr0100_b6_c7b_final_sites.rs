@@ -787,7 +787,7 @@ fn seeded_store(paths: &[String], corrupt: &[&str]) -> tempfile::TempDir {
     // A store with data boots only with its identity key (ADR-0173 D3).
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.path().join("store/identity.key")).expect("identity.key");
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.path().join("identity.key")).expect("identity.key");
         std::io::Write::write_all(&mut f, &[0x42u8; 32]).expect("write identity.key");
     }
     dir

@@ -154,7 +154,7 @@ pub(crate) fn resolve_boot_key(store: &dyn crate::store::Store, disclose_real: b
             .to_string()),
         (None, _) if disclose_real => Ok(BootKey { key: None, created: false }),
         (None, Some(_)) => Err("identity key: this store's data was written under an identity key that is missing. Put it back from a backup \
-            (`<data-dir>/store/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key \
+            (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key \
             instead, which changes every identifier verbs have stored."
             .to_string()),
         (None, None) => Err("identity key: this store holds data but has never had an identity key (it was written by a build before pairwise \

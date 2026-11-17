@@ -2702,7 +2702,7 @@ fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
     // A store with data needs its identity key to boot (ADR-0173 D3); a store from before the key has none.
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.path().join("store/identity.key")).expect("identity.key");
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.path().join("identity.key")).expect("identity.key");
         std::io::Write::write_all(&mut f, &[0x42u8; 32]).expect("write identity.key");
     }
     dir
@@ -2986,7 +2986,7 @@ fn key_spellings(key: &[u8]) -> Vec<String> {
 fn boot_never_prints_the_identity_key(seed: Option<[u8; 32]>, env: &[(&str, &str)], json: bool) {
     use std::os::unix::fs::PermissionsExt;
     let data = private_tempdir::private_tempdir();
-    let key_path = data.path().join("store/identity.key");
+    let key_path = data.path().join("identity.key");
     if let Some(k) = seed {
         std::fs::create_dir_all(data.path().join("store")).unwrap();
         std::fs::write(&key_path, k).unwrap();

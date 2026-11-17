@@ -645,7 +645,7 @@ Pairwise caller identity derives each identifier from one 32-byte secret per sto
 
 | Store | Key | Key id (not secret) |
 |---|---|---|
-| Filesystem | `<RESTACT_DATA_DIR>/store/identity.key`, mode `0600`, owned by the server's user, exactly 32 bytes | `store/identity.key-id` beside it |
+| Filesystem | `<RESTACT_DATA_DIR>/identity.key`, beside `store/`, mode `0600`, owned by the server's user, exactly 32 bytes | `store/identity.key-id` |
 | PostgreSQL | the `host_keys` row `identity` | the `host_keys` row `identity-id` |
 | In memory | held in the process | held in the process |
 

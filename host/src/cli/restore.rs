@@ -16,7 +16,8 @@
 //! A snapshot, the staging directory and `pre-restore-<ts>/` all mirror the data directory: the store
 //! artifacts under `store/` and the parent-only `webhook-replay.log` at the root. An artifact is named
 //! by its path under the data directory (`store/blobs`, `webhook-replay.log`). `store/page-token.key`
-//! moves aside in phase A but is never staged, so the next boot makes a new one.
+//! moves aside in phase A but is never staged, so the next boot makes a new one. `identity.key`, beside
+//! `store/`, is never staged, copied or moved aside: the live key stays in place.
 //!
 //! Every step is a rename that first checks where its artifact is, so a run cut off anywhere is
 //! finished or undone by the next run from the same marker. The marker holds only `ts` and `from`:
@@ -62,13 +63,13 @@ fn install_order() -> Vec<String> {
 /// unit tests pass a recording or failing stand-in.
 type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>;
 
-/// Entries a data directory without a store may hold (D3 step 2). `store/` itself may hold only
-/// [`ALLOWED_IN_STORE`].
-const ALLOWED_BESIDES: [&str; 3] = ["lost+found", "locks", "snapshots"];
+/// Entries a data directory without a store may hold (D3 step 2), among them the identity key an operator places
+/// before a restore. `store/` itself may hold only [`ALLOWED_IN_STORE`].
+const ALLOWED_BESIDES: [&str; 4] = ["lost+found", "locks", "snapshots", crate::store::IDENTITY_KEY_FILE];
 
-/// What a `store/` without a format stamp may hold: the lock files and the keys a server creates
-/// (or an operator places before a restore) before the store has anything to stamp.
-const ALLOWED_IN_STORE: [&str; 3] = ["locks", PAGE_TOKEN_KEY_FILE, crate::store::IDENTITY_KEY_FILE];
+/// What a `store/` without a format stamp may hold: the lock files and the page-token key a server creates
+/// before the store has anything to stamp.
+const ALLOWED_IN_STORE: [&str; 2] = ["locks", PAGE_TOKEN_KEY_FILE];
 
 /// The most marker text the command reads.
 const MARKER_CAP: u64 = 64 * 1024;

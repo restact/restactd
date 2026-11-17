@@ -120,7 +120,7 @@ id (D2) recording which key the data was written under.
 | Store | Key | Key id |
 |---|---|---|
 | Mem | a `Mutex<Option<[u8; 32]>>` on the `MemStore` | the same shape |
-| Fs | `<RESTACT_DATA_DIR>/store/identity.key`, through `keyfile.rs` exactly as `page-token.key` (0600 `create_new` temp file hard-linked into place; read `O_NOFOLLOW` and checked: regular file, the server's user, no group or other bits, exactly 32 octets). A replacement renames a checked temp file over it. | `<RESTACT_DATA_DIR>/store/identity.key-id`, written with `write_atomic`, an optional member of `STORE_ARTIFACTS` |
+| Fs | `<RESTACT_DATA_DIR>/identity.key`, beside `store/` (only the parent reads it, and a worker is granted `store/`, never the key; D8), through `keyfile.rs` as `page-token.key` is (0600 `create_new` temp file hard-linked into place; read `O_NOFOLLOW` and checked: regular file, the server's user, no group or other bits, exactly 32 octets). A replacement renames a checked temp file over it. | `<RESTACT_DATA_DIR>/store/identity.key-id`, written with `write_atomic`, an optional member of `STORE_ARTIFACTS` |
 | PostgreSQL | the `host_keys` row `identity` (table and its 32-octet `CHECK` exist since migration 0007; no migration) | the `host_keys` row `identity-id` |
 
 `Store` gains four methods with no default bodies (so every store, test wrappers included, forwards them):
@@ -143,6 +143,10 @@ cannot see each other's bootstrap rows without also seeing the key.
 | data | absent | present | refuse (disclosing: run keyless, with a warning): the key is lost |
 | data | absent | absent | refuse (disclosing: run keyless): this store never had a key |
 
+A restore of a snapshot taken before the store had a key id, beside a live key, lands in the key-present, key-id-absent row:
+the next boot adopts the data under that key. That is acceptable because only data from before pairwise identity can lack
+an id, and such data holds no identifier the key could contradict.
+
 A key file that fails a check refuses boot in every row, disclosing or not, as a bad `page-token.key` does. Each refusal
 is `fatal:` on the boot target with `BootError::refused`, and names its case and its remedy:
 
@@ -150,7 +154,7 @@ is `fatal:` on the boot target with `BootError::refused`, and names its case and
   before pairwise identity). Stop the server and run `restactd identity-key create`, or set
   RESTACT_IDENTITY_DISCLOSE_REAL=1 to keep giving verbs the real identity."
 - *lost:* "identity key: this store's data was written under an identity key that is missing. Put it back from a backup
-  (`<data-dir>/store/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new
+  (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new
   key instead, which changes every identifier verbs have stored."
 - *differs:* "identity key: this store's data was written under a different identity key than the one present. Put the
   matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every
@@ -172,7 +176,7 @@ removes it first.
 **Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key and `store/identity.key-id` beside it on every
 store, as it keeps the page-token key. A checkpoint carries the
 key id but not the key. `restactd restore` installs the snapshot's key id with the other artifacts, leaves the live key
-in place, and accepts a data directory whose `store/` holds only `identity.key` (one more entry in ADR-0125 D3 step 2's list), so
+in place, and accepts a data directory that holds only `identity.key` (one more entry in ADR-0125 D3 step 2's list), so
 an operator can place a deployment's key before restoring its snapshot elsewhere. A restore that pairs data with the
 wrong key, or with none, therefore refuses at the next boot with the case named. On PostgreSQL the key and its id both
 live in `host_keys`, which `pg_dump` carries and the reset keeps.
@@ -414,7 +418,7 @@ the setting:
   `RESTACT_IDENTITY_DISCLOSE_REAL=1` that reads both forms, or re-keys it as callers return.
 - A verb that names its caller in a property for a `prop:` matcher must switch from `set(name, subject())` to
   `set-subject(name)`; with a pairwise subject the old code locks the caller out with no error.
-- Back up the key with the data (`<data-dir>/store/identity.key`, or `host_keys` in `pg_dump`). A checkpoint carries only its
+- Back up the key with the data (`<data-dir>/identity.key`, or `host_keys` in `pg_dump`). A checkpoint carries only its
   id; restoring elsewhere needs the key put in place first.
 - Reassigning a verb to another owner (`restactd reown`) changes the identifiers its frames read (draft-byrd-restact-
   delegation-00, "Pairwise subjects").

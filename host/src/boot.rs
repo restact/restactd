@@ -133,8 +133,11 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
             .map(|()| FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap))?
         {
             Ok(s) => {
-                // The replay log is a parent-only file at the data-directory root; a live checkpoint carries it.
-                let s = s.with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG));
+                // The replay log and the identity key are parent-only files at the data-directory root; a live
+                // checkpoint carries the log and never the key.
+                let s = s
+                    .with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG))
+                    .with_identity_key_dir(std::path::Path::new(dir).to_path_buf());
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
                 // The counts are derived: a crash or a killed worker can leave one too high, and

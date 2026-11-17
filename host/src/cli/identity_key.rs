@@ -29,7 +29,9 @@ pub(super) fn run(replace: bool) -> Result<Done, Failure> {
         // `Unsupported` is 3 on the lock, which here means "key already present".
         fail(if e.exit_code() == 6 { 6 } else { 1 }, e.to_string())
     })?;
-    let store = FsStore::open(fs_store_root(&dir)).map_err(|e| fail(1, format!("cannot open the store: {e}")))?;
+    let store = FsStore::open(fs_store_root(&dir))
+        .map(|s| s.with_identity_key_dir(dir.clone()))
+        .map_err(|e| fail(1, format!("cannot open the store: {e}")))?;
     apply(&store, replace)
 }
 

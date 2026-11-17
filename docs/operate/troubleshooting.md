@@ -92,7 +92,7 @@ Run `restactd identity-key create` ([The identity key](storage.md#the-identity-k
 The key is missing, but a key id shows one existed:
 
 ```text
-fatal: identity key: this store's data was written under an identity key that is missing. Put it back from a backup (`<data-dir>/store/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key instead, which changes every identifier verbs have stored.
+fatal: identity key: this store's data was written under an identity key that is missing. Put it back from a backup (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key instead, which changes every identifier verbs have stored.
 ```
 
 The key present is not the one the data was written under:
