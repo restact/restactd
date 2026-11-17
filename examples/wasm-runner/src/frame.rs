@@ -169,6 +169,16 @@ mod tests {
         assert!(parse_outer(&f[..6]).is_err());
     }
 
+    #[test]
+    fn the_http_mode_byte_is_carried_with_the_same_script_and_input_cut() {
+        let mut f = MAGIC.to_vec();
+        f.push(0x03);
+        f.extend_from_slice(&2u32.to_le_bytes());
+        f.extend_from_slice(b"abin");
+        let o = parse_outer(&f).unwrap();
+        assert_eq!((o.mode, o.script, o.input), (0x03, &b"ab"[..], &b"in"[..]));
+    }
+
     fn lists(e: &[u8], at: usize) -> (Vec<String>, usize) {
         let n = u32::from_le_bytes(e[at..at + 4].try_into().unwrap()) as usize;
         let mut at = at + 4;

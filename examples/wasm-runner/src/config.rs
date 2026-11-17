@@ -201,6 +201,14 @@ mod tests {
     }
 
     #[test]
+    fn the_http_mode_and_the_two_worlds_are_recorded_in_wasm_runner_json() {
+        let j = json();
+        assert_eq!(j["frame"]["mode_http"], 3, "0x03 is the script runners' FRAME_HTTP");
+        assert_eq!(j["worlds"]["runner"], "plugin-object-compose-event-llm-http-handler");
+        assert_eq!(j["worlds"]["compiler"], "plugin");
+    }
+
+    #[test]
     fn the_runner_codes_equal_wasm_runner_json() {
         let j = json();
         let got: Vec<&str> = j["runner_codes"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();

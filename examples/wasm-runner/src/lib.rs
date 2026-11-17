@@ -91,3 +91,38 @@ fn dispatch(mut payload: Vec<u8>) -> Result<Vec<u8>, codes::Failure> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_of(mode: u8) -> Vec<u8> {
+        let mut f = frame::MAGIC.to_vec();
+        f.push(mode);
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn the_script_runners_option_bit_is_an_unknown_mode_on_both_builds() {
+        for mode in [0x81u8, 0x83] {
+            let e = dispatch(frame_of(mode)).unwrap_err();
+            assert_eq!((e.code.as_str(), e.message.as_str()), ("internal", "unsupported frame mode"), "mode {mode:#04x}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "compiler")]
+    fn the_compiler_build_does_not_know_the_http_mode() {
+        let e = dispatch(frame_of(0x03)).unwrap_err();
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("internal", "unsupported frame mode"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "compiler"))]
+    fn the_runtime_build_reads_the_http_mode_as_a_run_frame() {
+        let e = dispatch(frame_of(0x03)).unwrap_err();
+        assert_eq!(e.code, "internal");
+        assert!(e.message.starts_with("invalid run header"), "{}", e.message);
+    }
+}

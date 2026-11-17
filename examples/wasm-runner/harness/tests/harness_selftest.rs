@@ -137,9 +137,7 @@ fn direct_mode_policy_gives_the_vector_verdict_for_every_entry() {
         let accepted = ours.result.is_ok();
         let gap = e.get("known_gap").is_some();
         // A known gap is a name restactd accepts and the runner refuses.
-        // A name restactd's deploy refuses despite its static allowlist is refused here too.
-        let deploy_refused = e.get("restactd_deploy").and_then(|v| v.as_str()) == Some("disallowed-import");
-        let want = e["runner"] == "accept" || (gap && !deploy_refused);
+        let want = e["runner"] == "accept" || gap;
         assert_eq!(accepted, want, "{name}: direct mode answered {:?}", ours.result.as_ref().err());
         if !accepted {
             assert_eq!(ours.err().message, frame::disallowed_import_message(name), "{name}");

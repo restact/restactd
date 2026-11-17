@@ -137,3 +137,14 @@ fn the_cargo_features_are_the_plans_and_leave_parallel_compilation_out() {
 fn the_json_names_envelope_version_two() {
     assert_eq!(json()["frame"]["envelope_version"], 2);
 }
+
+#[test]
+fn the_recorded_frame_modes_and_worlds_are_the_http_handler_runner() {
+    let j = json();
+    assert_eq!(j["frame"]["mode_run"], frame::MODE_RUN);
+    assert_eq!(j["frame"]["mode_validate"], frame::MODE_VALIDATE);
+    assert_eq!(j["frame"]["mode_http"], frame::MODE_HTTP);
+    assert_eq!(frame::MODE_HTTP, 3, "0x03 is the script runners' FRAME_HTTP, so a host maps both with one constant");
+    assert_eq!(j["worlds"]["runner"], "plugin-object-compose-event-llm-http-handler");
+    assert_eq!(j["worlds"]["compiler"], "plugin");
+}

@@ -129,6 +129,21 @@ mod tests {
     }
 
     #[test]
+    fn the_http_interfaces_are_accepted_with_and_without_a_version() {
+        for n in ["rest-act:plugin/request@0.1.0", "rest-act:plugin/response@0.1.0", "rest-act:plugin/request", "rest-act:plugin/response"] {
+            assert!(check_imports(&[imp(n)]).is_ok(), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_look_alike_of_an_http_interface_is_an_undefined_interface() {
+        for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex@0.1.0", "rest-act:plugin/requests"] {
+            let e = check_imports(&[imp(n)]).unwrap_err();
+            assert_eq!((e.code.as_str(), e.message.as_str()), (DISALLOWED_IMPORT, format!("module imports forbidden interface '{n}'").as_str()), "{n}");
+        }
+    }
+
+    #[test]
     fn the_prefix_pass_runs_before_the_undefined_interface_pass() {
         let e = check_imports(&[imp("rest-act:plugin/secret@0.1.0"), imp("wasi:sockets/tcp@0.2.0")]).unwrap_err();
         assert_eq!(e.message, "module imports forbidden interface 'wasi:sockets/tcp@0.2.0'");
