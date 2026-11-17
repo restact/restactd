@@ -13,8 +13,8 @@ summary: >-
 pre-release rule of 2026-11-12: fix the flaw with the smallest change that closes it. The slot share was added on the
 design's review, because the same anonymous callers could hold every `RESTACT_MAX_INFLIGHT` permit. **Amends:** ADR-0165
 (its alternative "A per-principal or anonymous share", and its first residual bullet) and ADR-0161 (D17's body-cap note:
-a delivery holds the anonymous shares). **Amended** 2026-11-17 (restactd#1539): D3's chain wait and two residual
-bullets. **Feature token:** none; this is host capacity, like `RESTACT_MAX_INFLIGHT`.
+a delivery holds the anonymous shares). **Amended** 2026-11-17 (restactd#1539), accepted by Chris Byrd the same day: D3's chain
+wait, the fixed 256-waiter limit and two residual bullets. **Feature token:** none; this is host capacity, like `RESTACT_MAX_INFLIGHT`.
 **Driven by:** a pre-release finding that a caller with no credential can fill ADR-0165's budget, or hold every request
 slot, and so stall every authenticated request on the node. **Depends on:** ADR-0165. **No draft, `wit/`, x-restact
 schema, registry or discovery change.** `quota` and `unavailable` are registered codes with these meanings.
@@ -243,6 +243,8 @@ and error-code docs and the `plugins/` cheat-sheets carry the variables, the `42
 - A connection flood past ADR-0166's cap denies everyone; the shares do not change that. On an open host nothing here applies.
 
 ## Amendment (2026-11-17, restactd#1539): the chain's key wait holds no blocking thread
+
+Accepted 2026-11-17 by Chris Byrd, including the fixed 256-waiter limit.
 
 D3's chain sentence now reads: the identity chain waits on an in-flight fetch only for a `kid` it does not hold (cold,
 rotated or bogus), and it waits on the async side, holding no blocking thread. The wait ends when the fetch ends, at
