@@ -2744,7 +2744,12 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            match state.exec.set_policy_hinted(route, np.clone(), deployed_by.clone(), via.clone(), hint) {
+            // The re-validation warms under the caller's key, like a deploy's.
+            let policy_result = {
+                let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+                state.exec.set_policy_hinted(route, np.clone(), deployed_by.clone(), via.clone(), hint)
+            };
+            match policy_result {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);

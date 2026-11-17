@@ -36,7 +36,7 @@ use crate::tests::wasi_wall_tests::wait_opts;
 use crate::wasm_exec::loaded_cache_tests::{charge_of, probe};
 use crate::wasm_exec::{DeployOptions, Limits, WasmtimeExecutor};
 
-const CPU_SECONDS: u32 = 2;
+const CPU_SECONDS: u32 = 4;
 /// The stub child's CPU limit; its wall backstop (2 * cpu + 1) must outlast the longest park a cell holds it in.
 const CHILD_CPU_SECONDS: u32 = 5;
 const BUSY: &str = "the host is busy compiling; retry later";
@@ -115,8 +115,13 @@ impl Cold {
         std::fs::write(self.dir.path().join(name), "").unwrap();
     }
 
-    /// The request the n-th child was sent.
+    /// The request the n-th child was sent. The stub records its pid only after reading the whole request, so
+    /// wait for that (bounded) rather than read a file still being written.
     fn request(&self, n: usize) -> Vec<u8> {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while read_lines(&self.dir.path().join("PIDS")) < n && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::fs::read(self.dir.path().join(format!("in.{n}"))).unwrap_or_default()
     }
 
@@ -448,6 +453,26 @@ async fn w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key() {
     let (status, text) = req(&st, "POST", &format!("/v1/modules?verb={}&wall_ms=30000", route("anon")), None, "application/wasm", bytes.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
     charged_to(&exec, &sha256_hex(&bytes), "anonymous", "an anonymous deploy on an open host");
+}
+
+/// A rollback and a policy write re-run the stored code's load: on an open host each charges the anonymous key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).unwrap();
+    let (old, live, pol) = (wat_unique(806), wat_unique(807), wat_unique(808));
+    let (rb, pr) = (route("rb"), route("pol"));
+    seeder.deploy(&rb, &old, opts(Some("bob"))).expect("deploy v1");
+    seeder.deploy(&rb, &live, opts(Some("bob"))).expect("deploy v2");
+    seeder.deploy(&pr, &pol, opts(Some("bob"))).expect("deploy the policy verb");
+    let (st, exec) = world(store, false);
+    let body = format!(r#"{{"sha256":"{}"}}"#, sha256_hex(&old)).into_bytes();
+    let (status, text) = req(&st, "POST", &format!("/v1/{rb}/rollback"), None, "application/json", body).await;
+    assert!(status.is_success(), "{status} {text}");
+    charged_to(&exec, &sha256_hex(&old), "anonymous", "an anonymous rollback on an open host");
+    let (status, text) = req(&st, "PUT", &format!("/v1/{pr}/policy"), None, "application/json", br#"{"execute":["public"]}"#.to_vec()).await;
+    assert!(status.is_success(), "{status} {text}");
+    charged_to(&exec, &sha256_hex(&pol), "anonymous", "an anonymous policy write on an open host");
 }
 
 /// A deploy by a named caller still charges that caller over the same HTTP path (the control for the case above).
@@ -842,7 +867,7 @@ async fn failed_turn(seed_base: usize, mode: &str) {
     }
     let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
     // Two waiters of A on S (the runner is the one with more time left), then A's own A2.
-    let (d1, d2) = if gate { (Duration::from_secs(4), Duration::from_secs(5)) } else { (Duration::from_secs(30), LONG) };
+    let (d1, d2) = if gate { (Duration::from_secs(CPU_SECONDS as u64 + 2), Duration::from_secs(CPU_SECONDS as u64 + 3)) } else { (Duration::from_secs(30), LONG) };
     let a1 = h.start_call("alice", &r[s], d1);
     nap(150).await;
     let a2w = h.start_call("alice", &r[s], d2);

@@ -876,7 +876,7 @@ impl ExecCtx {
                 Ok(None) => {
                     lead.finish(None);
                     // `None`: another waiter's run built it, so the cache answers.
-                    self.reload_lazy(lazy, sha, deadline, key).unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
+                    self.reload_lazy(lazy, sha, &bytes, deadline, key).unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
                 }
                 Err(f) => {
                     lead.finish(Shared::of_failure(&f));
@@ -941,6 +941,7 @@ impl ExecCtx {
         &self,
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         sha: &str,
+        bytes: &[u8],
         deadline: Option<std::time::Instant>,
         key: &pre_cache::Key,
     ) -> Option<std::result::Result<VerbPre, PreError>> {
@@ -952,11 +953,7 @@ impl ExecCtx {
         if let Some(f) = digest_of_hex(sha).and_then(|d| lazy.remembered(&d)) {
             return Some(Err(lazy_invoke_error(&f).into()));
         }
-        let bytes = match self.load_blob(sha) {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e.into())),
-        };
-        let (out, run) = lazy.compile_reload(&bytes, deadline, sha, &pre_cache::ring_key(key), &|| self.cached_as(sha, key).is_ok());
+        let (out, run) = lazy.compile_reload(bytes, deadline, sha, &pre_cache::ring_key(key), &|| self.cached_as(sha, key).is_ok());
         let end = |shared: Option<Shared>| {
             if let Some(run) = run {
                 run.finish(shared);

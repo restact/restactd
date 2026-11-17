@@ -133,6 +133,20 @@ impl State {
         }
     }
 
+    /// Drop `sha`'s item when nothing can run it: no run in flight and every waiter past its wait rule. The late
+    /// waiters' senders drop with it, so they answer busy at once.
+    fn settle(&mut self, sha: &str) {
+        let Some(item) = self.items.get(sha) else { return };
+        if item.runner.is_some() || item.waiters.iter().any(|w| !w.late) {
+            return;
+        }
+        self.items.remove(sha);
+        let keys: Vec<String> = self.queues.iter().filter(|(_, q)| q.iter().any(|e| matches!(e, Entry::Item(s) if s == sha))).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            self.unqueue(&k, sha);
+        }
+    }
+
     /// A shared reload nobody is running, which some turn can serve.
     fn servable_items(&self) -> bool {
         self.items.values().any(|i| i.runner.is_none())
@@ -246,6 +260,7 @@ impl Scheduler {
                     if Self::pick(st, &sha, &key) {
                         return true;
                     }
+                    st.settle(&sha);
                 }
             }
         }
@@ -448,11 +463,12 @@ impl Run {
                 item.waiters.retain(|w| w.id != self.id);
                 item.runner = None;
                 if !item.waiters.is_empty() {
-                    let own = item.waiters.iter().any(|w| w.key == self.key);
+                    let own = item.waiters.iter().any(|w| w.key == self.key && !w.late);
                     st.items.insert(self.sha.clone(), item);
                     if own {
                         st.push(&self.key, Entry::Item(self.sha.clone()));
                     }
+                    st.settle(&self.sha);
                 }
             }
         }
@@ -495,6 +511,7 @@ impl ItemGuard {
         if !own {
             st.unqueue(&self.key, &self.sha);
         }
+        st.settle(&self.sha);
         None
     }
 
@@ -541,8 +558,8 @@ impl Scheduler {
             let mut st = self.state.lock_safe();
             let id = st.next_id;
             st.next_id += 1;
+            let own = st.queues.get(key).is_some_and(|q| q.iter().any(|e| matches!(e, Entry::Item(s) if s == sha)));
             let item = st.items.entry(sha.to_string()).or_default();
-            let own = item.waiters.iter().any(|w| w.key == key);
             item.waiters.push(ItemWaiter { id, key: key.to_string(), until: deadline, late: false, tx: Some(tx) });
             if !own {
                 st.push(key, Entry::Item(sha.to_string()));
@@ -899,6 +916,30 @@ mod tests {
             assert!(sched.acquire_lazy(None).await.is_none(), "the one slot stays held");
             let took = t.elapsed();
             assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "gave up at the CPU limit (1 s), not the 3 s backstop: {took:?}");
+        });
+    }
+
+    /// A waiter past its wait rule is never picked, so a shared reload whose only waiters are past it, with no
+    /// run in flight, is dead: it must leave at once, not hold the scheduler "servable" until their deadlines.
+    #[test]
+    fn a_reload_only_late_waiters_remain_on_is_dropped_when_its_run_ends_unshared() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let s2 = sched.clone();
+            // Its 0.5 s wait (1.5 s deadline less the 1 s CPU limit) lapses while A runs: B goes late.
+            let b = tokio::spawn(async move { s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_millis(1500))).await });
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            drop(lease);
+            drop(run);
+            let granted = tokio::time::timeout(Duration::from_millis(300), sched.acquire("kc", Some(Duration::from_secs(2)))).await;
+            assert!(matches!(granted, Ok(Ok(_))), "an idle host grants a deploy at once, not after B's deadline");
+            drop(granted);
+            let again = tokio::time::timeout(Duration::from_millis(300), sched.join_reload("s", "kb", Some(Instant::now() + Duration::from_secs(10)))).await;
+            assert!(matches!(again, Ok(Joined::Run(..))), "a fresh waiter of B's key runs the compile");
+            let b = tokio::time::timeout(Duration::from_millis(300), b).await;
+            assert!(matches!(b, Ok(Ok(Joined::Busy))), "the late waiter answers busy at once");
         });
     }
 
