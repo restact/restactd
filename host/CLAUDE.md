@@ -63,8 +63,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
-  and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
-  bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
+  and **lend** the frame's unburned fuel to the shared pool at each compose call (`refund_fuel`) and
+  reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
+  ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
@@ -134,7 +135,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on
   PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
   the content-addressed bytes (`object_put_blob`/`object_get_blob_checked`, ADR-0053). The per-key write lock
-  is a fixed striped array (`coordinator.rs`), not an unbounded map; its key-to-stripe hash is HMAC-SHA256 under a seed: `locks/stripe.key` under `RESTACT_ISOLATION=process` (created by the server, only loaded by workers), else a random per-process seed.
+  is a fixed striped array (`coordinator.rs`), not an unbounded map; its key-to-stripe hash is HMAC-SHA256 under a seed: `store/locks/stripe.key` under `RESTACT_ISOLATION=process` (created by the server, only loaded by workers), else a random per-process seed.
 - **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
   (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the
   per-instance `prop:<name>` of ADR-0042 — "the subject named by THIS object's `<name>` value",
@@ -146,13 +147,14 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
   RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 11 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
-  injectable seam, run off-reactor via `spawn_blocking`).
+  injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
   **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
   Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
   decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
   it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
   a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
   `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
+  The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/2`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.
@@ -164,7 +166,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
-  compile cache's default key and the Fs page-token key (`page-token.key`).
+  compile cache's default key and the Fs page-token key (`store/page-token.key`).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
   compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
   deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in

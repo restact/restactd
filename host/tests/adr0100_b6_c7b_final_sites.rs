@@ -616,7 +616,7 @@ fn store_with_one_js_verb(runner: &Path, route: &str) -> (tempfile::TempDir, Str
 
 fn deployment_record(dir: &Path, route: &str) -> serde_json::Value {
     let man: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("deployments.json")).expect("read deployments.json"))
+        serde_json::from_slice(&std::fs::read(dir.join("store").join("deployments.json")).expect("read deployments.json"))
             .expect("deployments.json is JSON");
     man.as_array()
         .expect("deployments.json is an array of records")
@@ -627,7 +627,7 @@ fn deployment_record(dir: &Path, route: &str) -> serde_json::Value {
 }
 
 fn blob_file(dir: &Path, sha: &str) -> PathBuf {
-    let p = dir.join("blobs").join(format!("{sha}.wasm"));
+    let p = dir.join("store").join("blobs").join(format!("{sha}.wasm"));
     assert!(p.exists(), "fixture premise: blob {} exists", p.display());
     p
 }
@@ -720,8 +720,8 @@ fn b6c7b_json_format_blob_read_failed_is_a_warn_event_on_restact_guest_wasm() {
 fn make_record_a_retired_core_module(dir: &Path, route: &str) {
     const NOT_A_COMPONENT: &[u8] = b"c7b-not-a-component";
     let h = sha256_hex(NOT_A_COMPONENT);
-    std::fs::write(dir.join("blobs").join(format!("{h}.wasm")), NOT_A_COMPONENT).expect("write blob");
-    let path = dir.join("deployments.json");
+    std::fs::write(dir.join("store").join("blobs").join(format!("{h}.wasm")), NOT_A_COMPONENT).expect("write blob");
+    let path = dir.join("store").join("deployments.json");
     let mut man: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read deployments.json")).expect("json");
     let rec = man
@@ -776,12 +776,12 @@ fn b6c7b_json_format_index_record_skip_is_a_warn_event_on_restact_guest_wasm() {
 /// file at all, which the store reads as an empty object).
 fn seeded_store(paths: &[String], corrupt: &[&str]) -> tempfile::TempDir {
     let dir = private_tempdir::private_tempdir();
-    std::fs::create_dir_all(dir.path().join("state")).expect("mkdir state");
-    std::fs::create_dir_all(dir.path().join("blobs")).expect("mkdir blobs");
-    std::fs::write(dir.path().join("format.json"), br#"{"format":"restact-fsstore/1"}"#).expect("format.json");
-    std::fs::write(dir.path().join("objects.json"), serde_json::to_vec(paths).expect("json")).expect("objects.json");
+    std::fs::create_dir_all(dir.path().join("store").join("state")).expect("mkdir state");
+    std::fs::create_dir_all(dir.path().join("store").join("blobs")).expect("mkdir blobs");
+    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/2"}"#).expect("format.json");
+    std::fs::write(dir.path().join("store").join("objects.json"), serde_json::to_vec(paths).expect("json")).expect("objects.json");
     for p in corrupt {
-        std::fs::write(dir.path().join("state").join(format!("{}.json", sha256_hex(p.as_bytes()))), b"c7b-not-json")
+        std::fs::write(dir.path().join("store").join("state").join(format!("{}.json", sha256_hex(p.as_bytes()))), b"c7b-not-json")
             .expect("corrupt state file");
     }
     dir

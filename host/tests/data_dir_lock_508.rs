@@ -279,12 +279,24 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
 /// Assert a host on `dir` is REFUSED (exit 1), and return its stderr. A host that boots is the
 /// failure these tests exist to catch: there is no lock yet.
 fn expect_refused(dir: &Path, env: &[(&str, &str)], what: &str) -> String {
+    expect_refused_with(dir, env, what, String::new)
+}
+
+/// [`expect_refused`], with `context` appended to the failure when the second host boots, so the
+/// caller can say what it knows about the holders it expected.
+fn expect_refused_with(
+    dir: &Path,
+    env: &[(&str, &str)],
+    what: &str,
+    context: impl FnOnce() -> String,
+) -> String {
     match spawn(Some(dir), None, env) {
         Outcome::Booted(h) => panic!(
-            "{what}: a second host BOOTED on {} (pid {}); expected exit 1 with a fatal line. stdout:\n{}",
+            "{what}: a second host BOOTED on {} (pid {}); expected exit 1 with a fatal line. stdout:\n{}{}",
             dir.display(),
             h.pid(),
-            h.stdout()
+            h.stdout(),
+            Some(context()).filter(|c| !c.is_empty()).map(|c| format!("\n{c}")).unwrap_or_default()
         ),
         Outcome::Exited { status, stderr } => {
             assert_eq!(status.code(), Some(1), "{what}: expected exit 1, got {status}; stderr:\n{stderr}");
@@ -505,12 +517,12 @@ fn fd_holders(path: &Path) -> Vec<String> {
     out
 }
 
-/// Whether any thread of `pid` is running or runnable (state R).
-fn has_running_thread(pid: u32) -> bool {
+/// Whether a thread of `pid` other than its main one is running or runnable (state R).
+fn has_running_extra_thread(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return false;
     };
-    tasks.flatten().any(|t| {
+    tasks.flatten().filter(|t| t.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) != Some(pid)).any(|t| {
         std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| {
             s.rsplit_once(')')
                 .and_then(|(_, rest)| rest.trim_start().chars().next())
@@ -544,7 +556,10 @@ fn workers_of(parent: u32) -> Vec<u32> {
     out
 }
 
-/// A worker keeps the lock past its parent. A verb spins until its wall budget; the parent is
+/// How long the spinning worker must keep running before the parent is killed.
+const SPIN_SETTLE: Duration = Duration::from_millis(400);
+
+/// A worker keeps the lock past its parent. A verb spins until its budget ends; the parent is
 /// SIGKILLed mid-call; a second host is refused while the worker lives and boots once it has
 /// exited. Timing comes from the worker's pid, not sleeps.
 #[test]
@@ -579,39 +594,64 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     });
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    // Wait for the spinning worker (one of its threads running, state R; the guest may spin on a
-    // thread other than the main one), then take every worker the parent has, so the wait below
-    // covers whichever of them still holds the lock.
-    let workers = loop {
+    // A worker that has not yet received its request exits when its parent dies (it reads EOF), and
+    // its main thread is the only one it has; the guest runs on a second thread, started after the
+    // request is parsed. So the spinner is a worker with a running non-main thread, for SPIN_SETTLE.
+    let mut candidate: Option<(u32, Instant)> = None;
+    let (spinner, workers) = loop {
         let w = workers_of(a.pid());
-        if w.iter().any(|&p| has_running_thread(p)) {
-            break w;
+        candidate = match candidate {
+            Some((p, since)) if w.contains(&p) && has_running_extra_thread(p) => Some((p, since)),
+            _ => w.iter().copied().find(|&p| has_running_extra_thread(p)).map(|p| (p, Instant::now())),
+        };
+        if let Some((p, since)) = candidate {
+            if since.elapsed() >= SPIN_SETTLE {
+                break (p, w);
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "no worker child of {} appeared; stderr:\n{}",
+            "no worker of {} kept running for {SPIN_SETTLE:?}; stderr:\n{}",
             a.pid(),
             a.stderr()
         );
         std::thread::sleep(Duration::from_millis(20));
     };
     a.crash_and_wait();
+    let killed_at = Instant::now();
     assert!(
-        workers.iter().any(|&w| is_alive(w)),
-        "precondition: a worker of {workers:?} must outlive the SIGKILLed parent"
+        is_alive(spinner),
+        "precondition: the spinning worker {spinner} must outlive the SIGKILLed parent"
     );
 
-    expect_refused(
+    expect_refused_with(
         d.path(),
         &env,
         "second host while a worker of the dead parent still runs",
+        || {
+            // The workers inherit the first host's stderr, so what a worker wrote as it died is there.
+            let procs: Vec<String> = std::iter::once(spinner)
+                .chain(workers.iter().copied().filter(|&w| w != spinner))
+                .map(|p| match ppid_and_state(p) {
+                    Some((pp, st)) => format!("{p}: state {st}, ppid {pp}"),
+                    None => format!("{p}: gone from /proc"),
+                })
+                .collect();
+            format!(
+                "{:?} after the kill; spinner and workers: [{}]\nlock descriptor holders: {:?}\nfirst host stderr:\n{}",
+                killed_at.elapsed(),
+                procs.join("; "),
+                fd_holders(&lock_path(d.path())),
+                a.stderr()
+            )
+        },
     );
 
     let deadline = Instant::now() + Duration::from_secs(60);
     while workers.iter().any(|&w| is_alive(w)) {
         assert!(
             Instant::now() < deadline,
-            "a worker of {workers:?} never exited (wall budget is 15 s)"
+            "a worker of {workers:?} never exited (its budget should have ended it)"
         );
         std::thread::sleep(Duration::from_millis(50));
     }

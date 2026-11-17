@@ -1,9 +1,10 @@
-//! Deterministic doubles for the six host interfaces. Each call is appended to a trace as one line
+//! Deterministic doubles for the eight host interfaces. Each call is appended to a trace as one line
 //! (`interface.function(args)`), so a direct run and a run through the pair can be compared call
 //! for call. The answers are canned and depend only on the arguments and on earlier calls.
 use std::collections::BTreeMap;
 
-use crate::bindings::rest_act::plugin::{compose, event, host, identity, llm, object, types};
+use crate::bindings::rest_act::plugin::{compose, event, host, identity, llm, object, request, response, types};
+use crate::bindings::runner::restactd::wasm_runner::fuel;
 
 /// An inner error as the verb sees it: `(code, message)`.
 pub type Failure = (String, String);
@@ -23,6 +24,9 @@ impl Trace {
 }
 
 type ComposeFn = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, Failure> + Send>;
+/// `fuel.compose`: the verb, its input and the fuel lent; the reply and the fuel handed back.
+type MeteredFn = Box<dyn FnMut(&str, &[u8], u64) -> (Result<Vec<u8>, Failure>, u64) + Send>;
+type SettleFn = Box<dyn FnMut(u64) + Send>;
 
 /// One object a `query` answers with: its path, its properties and its order value.
 pub type QueryObject = (String, Vec<(String, object::PropertyValue)>, object::PropertyValue);
@@ -31,6 +35,11 @@ pub type QueryObject = (String, Vec<(String, object::PropertyValue)>, object::Pr
 pub struct Doubles {
     pub trace: Trace,
     pub compose: ComposeFn,
+    /// Answers `fuel.compose` when set; otherwise it is `compose` with the whole loan handed back.
+    pub metered: Option<MeteredFn>,
+    /// Told the fuel a frame did not use, when the runtime build settles. Not traced: the trace is
+    /// the verb's calls, and settling is the runner's own.
+    pub settle: Option<SettleFn>,
     pub subject: Option<String>,
     pub roles: Vec<String>,
     pub objects: BTreeMap<String, object::PropertyValue>,
@@ -47,8 +56,16 @@ pub struct Doubles {
     pub query_objects: Vec<QueryObject>,
     pub completion_text: String,
     pub usd_micros: Option<u64>,
-    /// When set, every call that can fail answers this error (after it is traced).
+    /// When set, every fallible call except the `request`/`response` ones (see `deny_function`) answers this error
+    /// (after it is traced).
     pub deny: Option<Failure>,
+    /// What `request.method` answers.
+    pub method: String,
+    /// The request headers `request.header` answers from, by lowercase name.
+    pub request_headers: BTreeMap<String, String>,
+    /// Per `response` function (`set-status`, `set-header`, `set-content-type`) or `request.header`
+    /// (`header`): the error that one function answers, after it is traced.
+    pub deny_function: BTreeMap<String, Failure>,
 }
 
 impl Default for Doubles {
@@ -58,6 +75,8 @@ impl Default for Doubles {
             compose: Box::new(|verb, input| {
                 Ok(format!("composed:{verb}:{}", String::from_utf8_lossy(input)).into_bytes())
             }),
+            metered: None,
+            settle: None,
             subject: Some("probe-subject".into()),
             roles: vec!["reader".into(), "writer".into()],
             objects: BTreeMap::new(),
@@ -76,6 +95,9 @@ impl Default for Doubles {
             completion_text: "double completion".into(),
             usd_micros: Some(7),
             deny: None,
+            method: "POST".into(),
+            request_headers: BTreeMap::new(),
+            deny_function: BTreeMap::new(),
         }
     }
 }
@@ -87,11 +109,33 @@ impl Doubles {
         self
     }
 
+    /// Answer every `fuel.compose` with `f`.
+    pub fn with_metered(mut self, f: impl FnMut(&str, &[u8], u64) -> (Result<Vec<u8>, Failure>, u64) + Send + 'static) -> Self {
+        self.metered = Some(Box::new(f));
+        self
+    }
+
+    /// Hand every `fuel.settle` to `f`.
+    pub fn with_settle(mut self, f: impl FnMut(u64) + Send + 'static) -> Self {
+        self.settle = Some(Box::new(f));
+        self
+    }
+
     /// Make every fallible call (`compose.invoke`, `event.publish`, the `object` writes,
     /// `llm.complete`) answer `(code, message)`.
     pub fn denying(mut self, code: &str, message: &str) -> Self {
         self.deny = Some((code.into(), message.into()));
         self
+    }
+
+    /// Make one `request`/`response` function answer `(code, message)`.
+    pub fn denying_function(mut self, function: &str, code: &str, message: &str) -> Self {
+        self.deny_function.insert(function.into(), (code.into(), message.into()));
+        self
+    }
+
+    fn denied_function(&self, function: &str) -> Result<(), types::InvocationError> {
+        self.deny_function.get(function).cloned().map_or(Ok(()), |f| Err(err(f)))
     }
 
     fn denied(&self) -> Result<(), types::InvocationError> {
@@ -131,6 +175,24 @@ impl compose::Host for Doubles {
         self.note(format!("compose.invoke({verb:?}, {:?})", lossy(&input)));
         self.denied()?;
         (self.compose)(&verb, &input).map_err(err)
+    }
+}
+
+/// The runtime build's compose. It leaves the same trace line as `compose.invoke`, so a verb's
+/// calls compare equal whichever build ran it.
+impl fuel::Host for Doubles {
+    fn compose(&mut self, verb: String, input: Vec<u8>, lent: u64) -> fuel::Metered {
+        self.note(format!("compose.invoke({verb:?}, {:?})", lossy(&input)));
+        let (reply, back) = match self.metered.as_mut() {
+            Some(f) => f(&verb, &input, lent),
+            None => (self.denied().map_err(|e| (e.code, e.message)).and_then(|()| (self.compose)(&verb, &input)), lent),
+        };
+        fuel::Metered { reply: reply.map_err(err), back }
+    }
+    fn settle(&mut self, left: u64) {
+        if let Some(f) = self.settle.as_mut() {
+            f(left);
+        }
     }
 }
 
@@ -308,5 +370,32 @@ impl object::Host for Doubles {
             .collect();
         let cursor = objects.last().map(|o| object::QueryCursor { order_value: pv_text(&o.order_value), path: o.path.clone() });
         object::QueryPage { objects, cursor }
+    }
+}
+
+impl request::Host for Doubles {
+    fn method(&mut self) -> String {
+        self.note("request.method()".into());
+        self.method.clone()
+    }
+    fn header(&mut self, name: String) -> Result<Option<String>, types::InvocationError> {
+        self.note(format!("request.header({name})"));
+        self.denied_function("header")?;
+        Ok(self.request_headers.get(&name.to_ascii_lowercase()).cloned())
+    }
+}
+
+impl response::Host for Doubles {
+    fn set_status(&mut self, status: u16) -> Result<(), types::InvocationError> {
+        self.note(format!("response.set-status({status})"));
+        self.denied_function("set-status")
+    }
+    fn set_header(&mut self, name: String, value: String) -> Result<(), types::InvocationError> {
+        self.note(format!("response.set-header({name}, {value})"));
+        self.denied_function("set-header")
+    }
+    fn set_content_type(&mut self, value: String) -> Result<(), types::InvocationError> {
+        self.note(format!("response.set-content-type({value})"));
+        self.denied_function("set-content-type")
     }
 }

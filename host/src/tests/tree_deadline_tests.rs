@@ -147,9 +147,9 @@ fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outc
     bounded(what, move |_rt| {
         let dir = tempfile::tempdir().unwrap();
         let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
-        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+        FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
         pe.set_exe(bin);
         pe.set_worker_timeout_ms(30_000);
         let process: Arc<dyn Executor> = Arc::new(pe);
@@ -286,10 +286,10 @@ fn run_write_drip(what: &'static str, wall_ms: u64, atomic: bool) -> Vec<WriteOu
         let mut mem = WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap();
         mem.set_atomic_invocation(atomic);
         let inproc: Arc<dyn Executor> = Arc::new(mem);
-        let mut inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let mut inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         inner.set_atomic_invocation(atomic);
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+        FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
         pe.set_exe(bin);
         pe.set_worker_timeout_ms(30_000);
         let process: Arc<dyn Executor> = Arc::new(pe);
