@@ -724,7 +724,8 @@ Three companion rules close the same hole. (1) **Root scope is the registry's ow
 path must be canonical on `POST /v1/modules` and on every `:verb/<prop>` route, so a path with an
 empty segment or a leading or trailing `/` (`/:get`, `//:get`, `/{id}:get`, `%2F:get`, `a//b:zap`) is
 `400 invalid-input` for every caller, the operator included; those spellings would otherwise alias root scope
-and dodge the gate under `implicit` binding. (2) **`PUT :verb/props` at root scope is operator-only**
+and dodge the gate under `implicit` binding. `/a/:x` is not such a path: it is rewritten to `/a:x` first, and a
+leading `:verb` or one after an empty segment (`/:get`, `//:get`) is never joined, so those stay refused. (2) **`PUT :verb/props` at root scope is operator-only**
 (`403` for everyone else on an auth-on host): a declared property's ACL is resolved registry-wide, so a
 declaration on a root-scope verb would reshape every object's reads and writes: a property ACL only narrows an object's own policy, but it can still hide a member, wedge it `final` or inject a default everywhere.
 (3) **The operator may remove any root-scope verb**: on an auth-on host `DELETE /v1/:get/code` (and

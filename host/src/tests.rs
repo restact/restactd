@@ -152,6 +152,8 @@ pub(crate) mod delegation_advert_tests;
 pub(crate) mod delegation_client_subject_tests;
 #[cfg(test)]
 pub(crate) mod fault_store_tests;
+#[cfg(test)]
+pub(crate) mod blocking_offload_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -198,6 +200,8 @@ pub(crate) mod put_create_tests;
 pub(crate) mod cron_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
+#[cfg(test)]
+pub(crate) mod verb_alias_1482_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
@@ -247,6 +251,10 @@ pub(crate) mod http_verb_deploy_tests;
 // The stamped `requires`, the off switch and the boot lines.
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
+
+// A declared call's kind is recorded at the caller's write; the `calls` parse.
+#[cfg(test)]
+pub(crate) mod call_edge_kind_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]

@@ -86,7 +86,7 @@ pub(crate) fn check_secret(
             )
         }
     };
-    if !routes.iter().any(|(r, o)| r == route && o == owner) {
+    if !routes.iter().any(|(r, o)| crate::registry::canonical_route(r) == route && o == owner) {
         return refuse(
             crate::egress::SECRET_NOT_BOUND,
             format!("the secret reference {reference_shown} does not list this route and owner in its `verifiers` member; add {entry}; rule secret-not-bound"),

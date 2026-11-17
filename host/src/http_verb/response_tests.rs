@@ -275,8 +275,48 @@ fn disposition_refuses_forbidden_filename_characters() {
         "attachment; filename*=UTF-8''a%00b",
         "attachment; filename*=UTF-8''a%0Ab",
         "attachment; filename*=UTF-8''a%7Fb",
+        "attachment; filename*=UTF-8''a%C2%9Bb",
     ] {
         refused(rebuild_content_disposition(bad));
+    }
+}
+
+#[test]
+fn disposition_refuses_file_names_by_general_category() {
+    // Reached through `filename*`, the only way a non-ASCII code point gets into the name.
+    let mut accepted = Vec::new();
+    for (cp, enc) in [
+        ("U+FFFE Cn noncharacter", "%EF%BF%BE"),
+        ("U+FDD0 Cn noncharacter", "%EF%B7%90"),
+        ("U+0378 Cn unassigned", "%CD%B8"),
+        ("U+E000 Co private use", "%EE%80%80"),
+        ("U+F0000 Co plane 15", "%F3%B0%80%80"),
+        ("U+00A0 Zs no-break space", "%C2%A0"),
+        ("U+2000 Zs en quad", "%E2%80%80"),
+        ("U+3000 Zs ideographic space", "%E3%80%80"),
+        ("U+200B Cf zero width space", "%E2%80%8B"),
+        ("U+FEFF Cf byte order mark", "%EF%BB%BF"),
+        ("U+2028 Zl line separator", "%E2%80%A8"),
+        ("U+2029 Zp paragraph separator", "%E2%80%A9"),
+    ] {
+        let v = format!("attachment; filename*=UTF-8''a{enc}b.txt");
+        if rebuild_content_disposition(&v).is_ok() {
+            accepted.push(cp);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted in a file name: {accepted:?}");
+}
+
+#[test]
+fn disposition_accepts_ordinary_spaces_and_non_ascii_names() {
+    let q = rebuild_content_disposition("attachment; filename=\"a b.txt\"").expect("a space in a quoted name");
+    assert!(q.contains("a b.txt") || q.contains("a%20b.txt"), "{q}");
+    let s = rebuild_content_disposition("attachment; filename*=UTF-8''a%20b.txt").expect("an encoded space");
+    assert!(s.contains("a b.txt") || s.contains("a%20b.txt"), "{s}");
+    for (what, enc) in [("e acute", "%C3%A9"), ("CJK", "%E4%B8%AD"), ("emoji U+1F600", "%F0%9F%98%80")] {
+        let out = rebuild_content_disposition(&format!("attachment; filename*=UTF-8''x{enc}y.txt"))
+            .unwrap_or_else(|r| panic!("{what} was refused: {}", r.detail));
+        assert!(out.contains(&format!("x{enc}y.txt")), "{what} is carried as RFC 8187: {out}");
     }
 }
 

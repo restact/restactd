@@ -22,6 +22,7 @@ Verb bindings: **entity** (`docs/{id}:wordCount` matches `docs/42:wordCount`),
 **collection** (`docs:bulkImport`), **unbound** (`/v1/:bulkImport`). Invocation
 resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 `docs`, then the root, and runs the first match — bound to the original target.
+`/v1/docs/:wordCount` is the same route as `/v1/docs:wordCount` (rewritten first, everywhere a route is named).
 
 ## Invocation plane
 
@@ -107,6 +108,8 @@ Content-Type: application/wasm | text/javascript | text/x-python
 ```
 
 An unrecognised query parameter is `400 invalid-input` (named in `detail`); nothing is deployed.
+
+`calls` is split on a raw `,` before each entry is percent-decoded (a `,` inside a route is `%2C`); entries are recorded in canonical form (`a/:x` as `a:x`), and an empty value declares none. Each edge's kind is recorded when the verb is written; a call over an edge recorded as a function whose target became an action is `403 forbidden-side-effect` until the caller is redeployed.
 
 Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 

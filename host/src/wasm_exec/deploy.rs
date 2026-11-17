@@ -480,13 +480,53 @@ impl WasmtimeExecutor {
         prepared: PreparedDeploy,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
+        self.commit_deploy_with(route, bytes, prepared, opts, EdgeKinds::Record)
+    }
+
+    /// [`Self::commit_deploy`] with the edge-kind mode: a write that carries code or declarations records
+    /// the kinds, one that only restates the stored verb (a policy write) keeps them (ADR-0043).
+    pub(super) fn commit_deploy_with(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+        edges: EdgeKinds,
+    ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
             PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
-                self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, charge, imports, opts)
+                self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, charge, imports, opts, edges)
             }
             PreparedDeploy(Prepared::Source { runtime }) => {
-                self.commit_source(route, bytes, runtime, opts)
+                self.commit_source(route, bytes, runtime, opts, edges)
             }
+        }
+    }
+
+    /// The declared edges to record as action calls (ADR-0043). A function's edges are all function calls.
+    /// An action's edge is a function call only when its route resolves to a function now; one that
+    /// resolves to an action or to nothing, and a `*:` pattern, is an action call. `Keep` carries the
+    /// stored set forward.
+    fn action_edges(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> HashSet<String> {
+        if kind != VerbKind::Action {
+            return HashSet::new();
+        }
+        match edges {
+            EdgeKinds::Keep(kept) => kept.into_iter().filter(|c| allowed_calls.contains(c)).collect(),
+            EdgeKinds::Record => allowed_calls
+                .iter()
+                .filter(|edge| {
+                    if edge.contains('*') {
+                        return true;
+                    }
+                    let (op, v) = split_route(edge);
+                    !matches!(
+                        crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v),
+                        Ok((dv, _, _)) if dv.kind == VerbKind::Function
+                    )
+                })
+                .cloned()
+                .collect(),
         }
     }
 
@@ -620,14 +660,17 @@ impl WasmtimeExecutor {
         sha256: &str,
         prepared: PreparedDeploy,
         opts: DeployOptions,
+        edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
-            PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => self.commit_wasm(route, sha256.to_string(), None, pre, charge, imports, opts),
+            PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
+                self.commit_wasm(route, sha256.to_string(), None, pre, charge, imports, opts, edges)
+            }
             PreparedDeploy(Prepared::Source { .. }) => Err(DeployError::Internal("a stored-code commit takes a component".into())),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // the persisted-code inputs, the charge and the edge mode are one commit
     fn commit_wasm(
         &self,
         route: &str,
@@ -637,6 +680,7 @@ impl WasmtimeExecutor {
         charge: u64,
         imports: Vec<String>,
         opts: DeployOptions,
+        edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
             kind,
@@ -703,6 +747,9 @@ impl WasmtimeExecutor {
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
+        recorded_actions.sort();
         let mut rec = DeploymentRecord {
             route: store_route.clone(),
             kind: kind.as_str().to_string(),
@@ -711,6 +758,7 @@ impl WasmtimeExecutor {
             memory_bytes: limits.memory_bytes,
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
+            action_calls: recorded_actions,
             source_media_type: source_media_type.to_string(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -771,6 +819,7 @@ impl WasmtimeExecutor {
                 limits,
                 imports: imports.clone(),
                 allowed_calls,
+                action_calls,
                 policy,
                 granted_compose,
                 granted_data,
@@ -831,6 +880,7 @@ impl WasmtimeExecutor {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(super::CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "<validate>".to_string(),
             route_pattern: "<validate>".to_string(),
             // Validation never runs the script and grants no capabilities, so the
@@ -864,7 +914,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        self.deploy_source_bound(route, source, opts, None)
+        self.deploy_source_bound(route, source, opts, None, EdgeKinds::Record)
     }
 
     /// `deploy_source`, optionally bound to the runner a verb's own record already names
@@ -877,9 +927,10 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: DeployOptions,
         bound: Option<ScriptRuntime>,
+        edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let prepared = self.prepare_source(route, source, &opts, bound)?;
-        self.commit_deploy(route, source, prepared, opts)
+        self.commit_deploy_with(route, source, prepared, opts, edges)
     }
 
     fn prepare_source(
@@ -957,6 +1008,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         runtime: ScriptRuntime,
         opts: DeployOptions,
+        edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
             kind,
@@ -1032,6 +1084,9 @@ impl WasmtimeExecutor {
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
+        recorded_actions.sort();
         let mut rec = DeploymentRecord {
             route: store_route.clone(),
             kind: kind.as_str().to_string(),
@@ -1041,6 +1096,7 @@ impl WasmtimeExecutor {
             memory_bytes: limits.memory_bytes,
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
+            action_calls: recorded_actions,
             source_media_type: source_media_type.clone(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -1089,6 +1145,7 @@ impl WasmtimeExecutor {
                 limits,
                 imports: runtime.imports.clone(),
                 allowed_calls,
+                action_calls,
                 policy,
                 granted_compose,
                 granted_data,

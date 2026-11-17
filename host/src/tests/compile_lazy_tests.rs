@@ -39,6 +39,9 @@ const CPU_SECONDS: u32 = 2;
 // ------------------------------------------------------------------------------------------ rig
 
 /// The stub compile child. It reads its whole request first, so the writer never sees EPIPE.
+/// Its core limit is 1 byte, not 0: a piped `core_pattern` ignores 0 and still records each XCPU/ABRT
+/// self-signal as a crash, while 1 makes the kernel skip the dump, as the real child's own limit does (ADR-0164).
+/// `ulimit -c 0` is the fallback without `prlimit`.
 pub(crate) fn stub_exe(dir: &Path) -> PathBuf {
     let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
     let exe = dir.join("stub.sh");
@@ -47,7 +50,7 @@ pub(crate) fn stub_exe(dir: &Path) -> PathBuf {
         &exe,
         &format!(
             r#"#!/bin/sh
-ulimit -c 0
+prlimit --pid $$ --core=1:1 2>/dev/null || ulimit -c 0
 d={d}
 n=$(( $(wc -l < $d/COUNT 2>/dev/null || echo 0) + 1 ))
 echo s >> $d/COUNT
