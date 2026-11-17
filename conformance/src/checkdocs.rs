@@ -227,6 +227,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/VND-EXEC" Core "Errors";
     "AUTHZ/VND-EXEC-COMPOSE" Core "Errors";
     "AUTHZ/VND-HIDDEN" Core "Errors";
+    "COMPOSE/CALLS-COMMA" Core "Verb declaration (deployment profile)";
+    "COMPOSE/EDGE-KIND" Core "Composition";
     "COMPOSE/PATTERN-RAO" Core "Composition";
     "CONS/ATOMIC-DISCARD" Core "Consistency";
     "CORE/ADDR-01" Core "Addressing";
