@@ -1099,16 +1099,19 @@ fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
     Ok((baseline, oom))
 }
 
-/// Whether the debug-only test seam `RESTACT_TEST_COMPILE_CHILD` names `value`. A release build is never steered
-/// by the environment.
+/// The debug-only test seam `RESTACT_TEST_COMPILE_CHILD`. A release build is never steered by the environment.
 #[cfg(debug_assertions)]
-fn seam(value: &str) -> bool {
-    std::env::var("RESTACT_TEST_COMPILE_CHILD").is_ok_and(|v| v == value)
+fn seam_value() -> Option<String> {
+    std::env::var("RESTACT_TEST_COMPILE_CHILD").ok()
 }
 
 #[cfg(not(debug_assertions))]
-fn seam(_value: &str) -> bool {
-    false
+fn seam_value() -> Option<String> {
+    None
+}
+
+fn seam(value: &str) -> bool {
+    seam_value().is_some_and(|v| v == value)
 }
 
 /// Restrict this process to reading its own `/proc/<pid>` (ADR-0177). That is all a compile needs after the
@@ -1173,8 +1176,10 @@ fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
     // Not locked across the compile: the panic hook writes to stdout from whichever thread panics.
     let mut out = std::io::stdout();
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
-    if seam("report-proc") {
-        write_refused(&mut out, Refusal::Engine, &proc_report(h.ppid)).map_err(io)?;
+    // `report-proc` or `report-proc:<port>` (which also tries a loopback TCP connect to that port).
+    if let Some(rest) = seam_value().as_deref().and_then(|v| v.strip_prefix("report-proc")) {
+        let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        write_refused(&mut out, Refusal::Engine, &proc_report(h.ppid, port)).map_err(io)?;
         return out.flush().map_err(io);
     }
     if h.count_limit != 0 {
@@ -1238,21 +1243,26 @@ fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
     out.flush().map_err(io)
 }
 
-/// What the child can still read, for the debug-only `report-proc` seam.
-#[cfg(debug_assertions)]
-fn proc_report(ppid: u32) -> String {
+/// What the child can still read and reach, for the debug-only `report-proc` seam.
+fn proc_report(ppid: u32, tcp_port: Option<u16>) -> String {
+    if !cfg!(debug_assertions) {
+        return String::new();
+    }
     let state = |r: std::io::Result<Vec<u8>>| if r.is_ok() { "allowed" } else { "denied" };
+    // `tcp=denied` only when the kernel refused with EACCES; a closed port is ECONNREFUSED, which still means the
+    // domain let the attempt through.
+    let tcp = tcp_port
+        .map(|port| match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => " tcp=denied",
+            _ => " tcp=allowed",
+        })
+        .unwrap_or("");
     format!(
-        "environ={} maps={} status={}",
+        "environ={} maps={} status={}{tcp}",
         state(std::fs::read(format!("/proc/{ppid}/environ"))),
         state(std::fs::read("/proc/self/maps")),
         state(std::fs::read("/proc/self/status")),
     )
-}
-
-#[cfg(not(debug_assertions))]
-fn proc_report(_ppid: u32) -> String {
-    String::new()
 }
 
 /// Try `PROBE_ALLOC` bytes in 64 KiB pieces, kept until the total is reached: brk on the main thread,

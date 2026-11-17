@@ -232,3 +232,50 @@ fn a_maps_read_failure_is_a_refusal() {
     let code = exit_code(&f);
     assert!(code >= 7 && code != EXIT_CONFINEMENT, "the refusal is the mapping exit or a dedicated code, got {code}");
 }
+
+// ------------------------------------------------------------- TCP and the wiring
+
+/// The child can neither bind nor connect over TCP (ABI 4+); with the domain off the same connect succeeds, so the
+/// refusal is the domain's. The listener is on an ephemeral loopback port.
+#[cfg(debug_assertions)]
+#[test]
+fn the_child_cannot_connect_over_tcp_under_the_domain() {
+    if confine::kernel_abi().is_none_or(|a| a < 4) {
+        eprintln!("SKIP: Landlock TCP rules need ABI 4");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let port = listener.local_addr().expect("addr").port();
+    let report = |d| {
+        let f = failure(compile(cfg().domain(d).test_seam(&format!("report-proc:{port}"))));
+        assert_eq!(f.class, Class::Refused, "{f:?}");
+        f.detail
+    };
+    assert!(report(ChildDomain::Off).contains("tcp=allowed"), "the connect works before any domain");
+    for d in [ChildDomain::BestEffort, ChildDomain::Required] {
+        let r = report(d);
+        assert!(r.contains("tcp=denied"), "{d:?}: the domain must refuse a TCP connect: {r}");
+        assert!(r.contains("maps=allowed"), "{d:?}: {r}");
+    }
+}
+
+/// The host's own compile child takes its mode from the same two variables boot parses, in-process too: an explicit
+/// `off` is honoured, and `required` never becomes fatal without isolation.
+#[test]
+fn the_hosts_compile_child_takes_its_mode_from_the_environment() {
+    use crate::server::serve::compile_child_domain;
+    use ChildDomain::{BestEffort, Off, Required};
+    let with = |iso: Option<&'static str>, var: Option<&'static str>| {
+        compile_child_domain(move |k| match k {
+            "RESTACT_ISOLATION" => iso.map(String::from),
+            k if k == confine::VARIABLE => var.map(String::from),
+            _ => None,
+        })
+    };
+    assert_eq!(with(None, None), BestEffort);
+    assert_eq!(with(None, Some("off")), Off);
+    assert_eq!(with(None, Some("required")), BestEffort);
+    assert_eq!(with(Some("process"), None), Required);
+    assert_eq!(with(Some("process"), Some("best-effort")), BestEffort);
+    assert_eq!(with(Some("process"), Some("off")), Off);
+}

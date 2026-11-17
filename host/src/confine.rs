@@ -439,8 +439,8 @@ mod imp {
     }
 
     /// Restrict the calling thread, and every thread and child it creates afterwards, to reading beneath `path`,
-    /// with signals and abstract UNIX sockets scoped where the kernel can (ABI 6). Every filesystem right is
-    /// handled, so nothing else on the filesystem opens. The path is opened before the restriction, and the
+    /// with signals and abstract UNIX sockets scoped where the kernel can (ABI 6) and TCP bind and connect refused
+    /// (ABI 4). Every filesystem right is handled, so nothing else on the filesystem opens. The path is opened before the restriction, and the
     /// caller must be single-threaded: a sibling thread keeps no domain. The compile child uses it to keep only
     /// its own `/proc/<pid>` (ADR-0177).
     pub fn restrict_to_read_beneath(path: &std::path::Path) -> Result<(), String> {
@@ -449,6 +449,10 @@ mod imp {
         let abi = crate_abi(kernel);
         let mut rs = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
         rs = rs.handle_access(AccessFs::from_all(abi)).map_err(|e| err("handling the filesystem rights", &e))?;
+        // Handled with no port rule: the child can neither bind nor connect over TCP (below ABI 4 it cannot be confined).
+        if kernel >= 4 {
+            rs = rs.handle_access(AccessNet::from_all(abi)).map_err(|e| err("handling TCP", &e))?;
+        }
         if kernel >= 6 {
             rs = rs.scope(Scope::Signal | Scope::AbstractUnixSocket).map_err(|e| err("scoping signals and abstract sockets", &e))?;
         }
