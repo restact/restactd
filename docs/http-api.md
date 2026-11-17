@@ -457,7 +457,9 @@ A verb whose required token this host does not advertise is also left out of dis
 `/openapi.json` and the `/mcp` facet's `list_verbs`; it comes back when the token is advertised
 again.
 
-`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
+`calls` is split on a literal `,` before each entry is percent-decoded, so a `,` inside a route is written `%2C`; a client encodes each entry and joins them with a raw comma. Entries are recorded in canonical form (`a/:x` is recorded as `a:x`), and an empty value declares no calls. Each edge's kind is recorded when the verb's code or declarations are written (a deploy, a code replacement, a rollback); the `…/meta` `callGraph` shows the recorded kinds. A call over an edge recorded as a function call whose target is now an action is refused `403` `forbidden-side-effect` until the verb is written again, and an exact declared edge wins over a matching `*:<verb>` pattern.
+
+`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry, once decoded, is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
 `input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's
 input and output as JSON Schema 2020-12, each the percent-encoded JSON text of one schema, at most
@@ -693,7 +695,7 @@ OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
-declared capabilities, and call graph. It lists only the verbs the caller may read, invoke or
+declared capabilities, and call graph (each edge with the kind recorded when the caller was written). It lists only the verbs the caller may read, invoke or
 manage, so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and one computed for a signed-in caller is `Cache-Control: private, no-cache`.
