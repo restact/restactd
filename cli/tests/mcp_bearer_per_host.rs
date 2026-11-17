@@ -25,7 +25,7 @@ struct Stub {
 
 impl Stub {
     fn start() -> Stub {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_unused();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen: Seen = Arc::default();
         let sink = seen.clone();
@@ -157,8 +157,31 @@ impl Bridge {
     }
 }
 
+/// Ports this process has handed out. The OS may re-issue a just-closed port to a parallel test
+/// before its bridge binds it, so every stub and bridge port is drawn through `bind_unused`.
+static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+fn bind_unused() -> TcpListener {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut used = HANDED_OUT.lock().unwrap();
+        if !used.contains(&port) {
+            used.push(port);
+            return listener;
+        }
+    }
+}
+
+/// Parallel bridges and stubs race for the same ephemeral ports even with `bind_unused`, so the
+/// tests run one at a time; the whole file takes about a second.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    bind_unused().local_addr().unwrap().port()
 }
 
 /// A Streamable HTTP MCP client that sends `Authorization: Bearer <token>` on every request.
@@ -200,14 +223,23 @@ impl Client {
         let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{},
             "clientInfo":{"name":"bearer-test","version":"0"}}});
-        let (head, _) = c.post(&init, false);
-        c.sid = head
-            .lines()
-            .find_map(|l| {
+        // The port accepts before the service answers, so retry until a session id appears.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (head, _) = c.post(&init, false);
+            let sid = head.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
                 k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
-            })
-            .unwrap_or_else(|| panic!("no session id in {head}"));
+            });
+            match sid {
+                Some(sid) => {
+                    c.sid = sid;
+                    break;
+                }
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                None => panic!("no session id in {head}"),
+            }
+        }
         c.post(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}), true);
         c
     }
@@ -315,16 +347,19 @@ fn listing_never_carries_the_client_token(b_token: Option<&str>) {
 
 #[test]
 fn listing_with_a_tokenless_second_host_never_carries_the_client_token() {
+    let _serial = serial();
     listing_never_carries_the_client_token(None);
 }
 
 #[test]
 fn listing_with_a_token_for_each_host_sends_each_host_its_own_and_not_the_clients() {
+    let _serial = serial();
     listing_never_carries_the_client_token(Some("tok-b"));
 }
 
 #[test]
 fn a_tool_call_addressing_one_host_sends_the_client_token_to_that_host_only() {
+    let _serial = serial();
     let (a, b, _bridge, port) = two_host_listener(Some("tok-b"));
     let mut c = Client::connect(port, CLIENT);
     let list = c.rpc("tools/list", json!({}));
@@ -347,6 +382,7 @@ fn a_tool_call_addressing_one_host_sends_the_client_token_to_that_host_only() {
 
 #[test]
 fn a_resource_read_of_one_hosts_uri_sends_the_client_token_to_that_host_only() {
+    let _serial = serial();
     let (a, b, _bridge, port) = two_host_listener(None);
     let mut c = Client::connect(port, CLIENT);
     a.clear();
@@ -368,13 +404,18 @@ fn a_resource_read_of_one_hosts_uri_sends_the_client_token_to_that_host_only() {
 
 #[test]
 fn one_host_still_forwards_the_client_token_on_listing_and_calls() {
+    let _serial = serial();
     let a = Stub::start();
+    let named = format!("a={}", a.url);
+    // The single host is named by either form; a single named entry is still one host.
+    forwards_the_client_token_for_one_host(&a, ("RESTACT_MCP_HOST_URL", a.url.as_str()));
+    forwards_the_client_token_for_one_host(&a, ("RESTACT_MCP_HOSTS", named.as_str()));
+}
+
+fn forwards_the_client_token_for_one_host(a: &Stub, target: (&str, &str)) {
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
-    let _bridge = Bridge::spawn(
-        &[("RESTACT_MCP_HOST_URL", a.url.as_str()), ("RESTACT_MCP_LISTEN", listen.as_str())],
-        Stdio::null(),
-    );
+    let _bridge = Bridge::spawn(&[target, ("RESTACT_MCP_LISTEN", listen.as_str())], Stdio::null());
     wait_for_port(port);
     let mut c = Client::connect(port, CLIENT);
     a.clear();
@@ -406,6 +447,7 @@ fn one_host_still_forwards_the_client_token_on_listing_and_calls() {
 
 #[test]
 fn a_stdio_bridge_with_a_global_token_and_a_tokenless_host_refuses_to_start() {
+    let _serial = serial();
     let mut bridge = Bridge::spawn(
         &[
             ("RESTACT_MCP_HOSTS", "a=http://127.0.0.1:1,b=http://127.0.0.1:1"),
@@ -431,6 +473,7 @@ fn token_line<'a>(lines: &'a [String], host: &str) -> Option<&'a String> {
 
 #[test]
 fn startup_says_which_source_each_hosts_token_comes_from_and_never_a_value() {
+    let _serial = serial();
     let hosts = "alpha=http://127.0.0.1:1,beta=http://127.0.0.1:1";
     for (extra, alpha_src, beta_src) in [
         (vec![("RESTACT_MCP_BEARER", "global-secret"), ("RESTACT_MCP_SHARED_BEARER", "1")], "own", "shared"),

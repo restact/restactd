@@ -104,7 +104,10 @@ fn check_plaintext_targets(
 }
 
 async fn serve(config: config::Config) -> anyhow::Result<()> {
-
+    // Which token each host gets, never its value, before any discovery sends it.
+    for h in &config.hosts {
+        eprintln!("restact mcp: host '{}' token source: {}", h.name, h.token_source.label());
+    }
     let mut hosts = Vec::with_capacity(config.hosts.len());
     let mut host_names = Vec::with_capacity(config.hosts.len());
     for host_config in &config.hosts {
@@ -194,18 +197,6 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
         },
         if config.multi_host { "on" } else { "off" }
     );
-    // Which token each host gets, never its value: a shared global token is easy to miss.
-    for h in &config.hosts {
-        let own = std::env::var_os(format!("RESTACT_MCP_BEARER_{}", h.name.to_ascii_uppercase())).is_some();
-        let source = if h.bearer.is_none() {
-            "none (anonymous)"
-        } else if own || config.hosts.len() == 1 {
-            "own"
-        } else {
-            "shared"
-        };
-        eprintln!("restact mcp: host '{}' token source: {source}", h.name);
-    }
     let hosts_with_docs: Vec<&str> = host_names
         .iter()
         .zip(docs.iter())
