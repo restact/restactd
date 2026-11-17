@@ -305,7 +305,7 @@ Under `RESTACT_ISOLATION=process` the parent checks the worker's response again 
 
 ### Webhook deliveries fail
 
-A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`, except a refusal by the blocking-read limit (the last row), which is only in the access log and the server span; the line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
+A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`, except a refusal by the blocking-read limit (the last row), which shows only in the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) or tracing; the line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
 
 | Reason | Status | Cause and fix |
 |---|---|---|
@@ -324,7 +324,7 @@ A sender reports failed deliveries to a verb deployed with `verify`. The host lo
 | `guard-full` | `503` | The replay guard is full. The audit line's `scope` and the response detail say which: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. |
 | `quota` | `429` | The owner's webhook account is spent for the window, or has too many deliveries in flight on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share; the detail says which). |
 | `rate-limited` | `403`, `503` | A repeated mismatch or key load within the host's limit for protecting the secrets backend. |
-| none | `503`, `429` | No `reason`, no `webhook-audit:` line and no `restact.webhook.deliveries` count. The delivery's reads before its signature check could not take a blocking-read permit: `503` when every permit stayed taken for 1 s, `429` when the anonymous share is full, since a sender is anonymous until its signature verifies. Nothing ran. A sender that retries recovers; one that does not loses the delivery until it is redelivered. See [`too many reads in progress`](#budget-exhaustion) and raise `RESTACT_MAX_BLOCKING_READS` or its anonymous share if deliveries bunch up. |
+| none | `503`, `429` | No `reason`, no `webhook-audit:` line and no `restact.webhook.deliveries` count. The delivery's reads before its signature check could not take a blocking-read permit: `503` when every permit stayed taken for 1 s, `429` when the anonymous share is full under authentication, since a sender is anonymous until its signature verifies. Nothing ran. A sender that retries recovers; one that does not loses the delivery until it is redelivered. See [`too many reads in progress`](#budget-exhaustion) and raise `RESTACT_MAX_BLOCKING_READS` or its anonymous share if deliveries bunch up. |
 
 Every `503` for a key problem looks the same to the sender, by design; the audit line has the reason.
 

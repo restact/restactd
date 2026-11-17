@@ -300,8 +300,8 @@ marker: a resend answers `409 conflict` and the verb does not run again. So does
 - **Pipeline.** `invoke.rs` `verify_gate` finds the verify-gated record of a `POST`, and `webhook_pipeline` runs
   steps 1 to 8 of the draft in order (size, own route, credential, headers, key, MAC, replay claim, webhook
   account); step 9 is the run. Its `Err` is the answer, so a refused delivery never reaches the executor. One
-  read-limiter permit (ADR-0175) is held across steps 2 and 3, the execute check's `readers:` read and the
-  secret-reference read, and released before the signature check; a full limiter answers `503` `unavailable`, a
+  read-limiter permit (ADR-0175) is taken after step 2 and held across the execute check (step 3) and the
+  secret-reference read (step 5), and released before the signature check; a full limiter answers `503` `unavailable`, a
   full anonymous share `429` `quota`, before either read.
   `invoke_http_action` then swaps the principal for the anonymous sender and drops the actor and any
   `Idempotency-Key` (`dispatch.rs` skips parsing one on such a route), and sets the mark.
@@ -321,8 +321,8 @@ marker: a resend answers `409 conflict` and the verb does not run again. So does
   `restact.webhook.audit`, naming a reason from the draft's set, or the outcome alone (`unknown`, `released`) when
   none fits. Steps 1 to 4 lines are limited per reason, and the lines past the window are counted in
   `restact.webhook.audit.dropped`. The read limiter's refusal is not a verification refusal: it writes no
-  `webhook-audit:` line and does not count in `restact.webhook.deliveries`, and shows only in the access log and
-  the server span.
+  `webhook-audit:` line and does not count in `restact.webhook.deliveries`, and shows only in the invocation
+  access log and tracing, when enabled.
 
 ## Webhook schemes and the MAC
 

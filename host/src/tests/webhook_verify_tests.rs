@@ -1250,9 +1250,8 @@ async fn on_postgres_a_valid_delivery_runs_once_and_a_key_stores_nothing() {
 // ---- the blocking-read limiter covers the pre-signature store reads ------------------------------------------
 //
 // The execute check and the secret-reference read run before the signature is verified, so any anonymous sender
-// can start them. Each delivery takes one node permit for both, with no anonymous share (a webhook sender is
-// anonymous by design, so a share would let anonymous listings starve deliveries), and returns it before the
-// signature check and the run.
+// can start them. Each delivery takes one permit for both, inside the anonymous share like any anonymous read, and
+// returns it before the signature check and the run.
 
 const WAIT: Duration = Duration::from_millis(50);
 const BUSY: &str = "too many reads in progress; retry later";

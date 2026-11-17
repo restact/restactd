@@ -80,7 +80,7 @@ early after too many ancestor reads) does not limit how many reads run at once.
      `quota`, both before either read. A flood of anonymous listings can therefore refuse a delivery, but
      deliveries already share ADR-0170's anonymous request slots with that flood, so the share adds no new
      starvation. The refusal is not a webhook verification refusal: it writes no `webhook-audit:` line and does not
-     count in `restact.webhook.deliveries`; the access log and the server span show it.
+     count in `restact.webhook.deliveries`; the invocation access log and tracing show it when enabled.
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
    listing, delegation and sub-tokens at the facet), immediately before the hop. The data-plane `GET` of one object
