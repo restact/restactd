@@ -1,5 +1,6 @@
-//! restact#1026: a per-principal cap on concurrent wasm invocations and the data-plane object reads
-//! and writes that hold a wasm permit (ADR-0144).
+//! restact#1026: a per-principal cap on concurrent wasm invocations.
+//!
+//! It also covers the data-plane object reads and writes that hold a wasm permit (ADR-0144).
 //!
 //! `RESTACT_MAX_WASM_INFLIGHT` bounds the host; this bounds one caller inside it, so a single
 //! identity cannot hold every permit (a verb that parks in a WASI sleep holds its permit while
