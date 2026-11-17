@@ -1937,7 +1937,7 @@ pub trait Store: Send + Sync {
     ///
     /// Every store must override this: a default built on `list_objects` would silently cost the whole
     /// store, so the default fails closed.
-        fn object_children(
+    fn object_children(
         &self,
         _parent: &str,
         _after: Option<&str>,

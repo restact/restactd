@@ -2773,13 +2773,13 @@ impl ExecCtx {
     /// (ADR-0033): readable property names + readable direct children + invokable
     /// verb names, all evaluated against the runs-as-caller `principal`.
     ///
-    /// Cost: one `Store::object_children` page per 256 children plus one `read_object` per examined
+    /// Cost: pages of `Store::object_children` of at most 256 children each, plus one `read_object` per examined
     /// child, at most `MAX_SHAPE_CHILDREN` of them, never a scan of the store. A host call is not
     /// interrupted by the epoch, so `deadline` (the frame's armed wall deadline) is checked before every
     /// store operation and `Err(Timeout)` ends the call, the same outcome as any other overrun.
     ///
     /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
-    /// an empty or short shape (restact#1011); absent and read-denied stay empty.
+    /// an empty or short shape; absent and read-denied stay empty.
     pub(crate) fn object_shape_checked_until(
         &self,
         object_path: &str,
@@ -2884,7 +2884,8 @@ impl ExecCtx {
     }
 
     /// [`object_shape_checked`](Self::object_shape_checked) read as lossy: a store fault is an
-    /// empty shape. Test fixtures only; every production caller uses the checked form.
+    /// empty shape. Test fixtures only; production calls
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until).
     #[cfg(test)]
     pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
         self.object_shape_checked(object_path, principal).unwrap_or_else(|_| ObjShape {
