@@ -133,6 +133,12 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.get-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
+        // A source-language verb deployed without `http=true` ends the invocation on any call of these.
+        "rest-act:plugin/request.method": trappable,
+        "rest-act:plugin/request.header": trappable,
+        "rest-act:plugin/response.set-status": trappable,
+        "rest-act:plugin/response.set-header": trappable,
+        "rest-act:plugin/response.set-content-type": trappable,
     },
 });
 
@@ -3926,14 +3932,16 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
     None
 }
 
-/// `request` for every frame (ADR-0161 D6, D12): `method()` is the frame's method (the entry's at an
+/// `request` for every frame but a non-HTTP script frame, which traps (ADR-0161 D6, D12): `method()` is the frame's method (the entry's at an
 /// `invoke_http` root, else its kind's) and `header()` reads a declared name from the pairs the frame was handed.
 impl rest_act::plugin::request::Host for HostState {
-    fn method(&mut self) -> String {
-        self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string())
+    fn method(&mut self) -> wasmtime::Result<String> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::Method)?;
+        Ok(self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string()))
     }
-    fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
-        self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d))
+    fn header(&mut self, name: String) -> wasmtime::Result<std::result::Result<Option<String>, InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::RequestHeader)?;
+        Ok(self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d)))
     }
 }
 
@@ -3942,19 +3950,50 @@ impl HostState {
         let kind = self.kind;
         self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind))
     }
+
+    /// A script runner imports `request` and `response` for every verb, so only the frame's own
+    /// declaration counts: a frame that runs a script and is not an `http=true` frame traps on any
+    /// call (draft HTTP Verbs). Keyed on the script, so a frame with no HTTP state fails closed.
+    fn script_http_guard(&self, call: crate::http_verb::frame::HttpCall) -> wasmtime::Result<()> {
+        if self.script_heap.is_none() || self.http.as_ref().is_some_and(|h| h.is_http()) {
+            return Ok(());
+        }
+        let spelling = self.http.as_ref().map_or(crate::http_verb::frame::Spelling::JavaScript, |h| h.spelling());
+        Err(wasmtime::Error::new(HttpGlobalTrap(format!(
+            "{} is available only to a verb deployed with http=true",
+            spelling.call(call)
+        ))))
+    }
 }
 
+/// The trap a non-HTTP script verb's `request`/`response` call ends the invocation with; its
+/// message is the `500 trap` detail (ADR-0161 D6).
+#[derive(Debug)]
+struct HttpGlobalTrap(String);
+
+impl std::fmt::Display for HttpGlobalTrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HttpGlobalTrap {}
+
 /// The setters check each call against the deployed record and keep the first refusal for the
-/// frame (ADR-0161 D9, D11); a verb not deployed with `http=true` has no rules, so every call is refused.
+/// frame (ADR-0161 D9, D11); a Wasm verb not deployed with `http=true` has no rules, so every call is
+/// refused, and a script verb in that state traps.
 impl rest_act::plugin::response::Host for HostState {
-    fn set_status(&mut self, status: u16) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_status(status).map_err(|d| ie("invalid-verb-response", d))
+    fn set_status(&mut self, status: u16) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::SetStatus)?;
+        Ok(self.http_frame().call_set_status(status).map_err(|d| ie("invalid-verb-response", d)))
     }
-    fn set_header(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_header(&name, &value).map_err(|d| ie("invalid-verb-response", d))
+    fn set_header(&mut self, name: String, value: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::SetHeader)?;
+        Ok(self.http_frame().call_set_header(&name, &value).map_err(|d| ie("invalid-verb-response", d)))
     }
-    fn set_content_type(&mut self, value: String) -> std::result::Result<(), InvocationError> {
-        self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d))
+    fn set_content_type(&mut self, value: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        self.script_http_guard(crate::http_verb::frame::HttpCall::SetContentType)?;
+        Ok(self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d)))
     }
 }
 
@@ -4304,6 +4343,9 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
     match err.downcast::<StoreFaultTrap>() {
         Ok(StoreFaultTrap(e)) => return e,
         Err(back) => err = back,
+    }
+    if let Some(e) = err.downcast_ref::<HttpGlobalTrap>() {
+        return InvokeError::Trap(e.to_string());
     }
     if let Some(e) = err.downcast_ref::<PageTokenError>() {
         return match e {
