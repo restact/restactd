@@ -1497,6 +1497,8 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                                                int argc, JSValueConst *argv);
 static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ctx, JSString *p1, JSString *p2);
 static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
+static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel);
+#define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 static int js_string_compare(JSString *p1, JSString *p2);
 static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                                JSValue prop, JSValue val, int flags);
@@ -5494,6 +5496,10 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
         r->left = js_dup(ret);
         r->right = JS_AtomToString(ctx, JS_ATOM_empty_string);
     }
+    if (js_poll_work(ctx, (int64_t)r->len * (r->is_wide_char ? 2 : 1) * JS_POLL_FUEL_COPY)) {
+        JS_FreeValue(ctx, ret);
+        return JS_EXCEPTION;
+    }
     return ret;
  fail:
     return JS_EXCEPTION;
@@ -8833,6 +8839,35 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
 #define JS_POLL_SUBST_TOKENS      32 /* tokens of a replacement pattern per poll, one unit each (150 to 1,700 fuel each) */
 #define JS_POLL_SUBST_SCAN    131072 /* characters of a replacement pattern scanned for a `>` in one go (about 2M fuel) */
+/* Bulk work of a typed array or an ArrayBuffer is counted in fuel on the runner build: */
+#define JS_POLL_FUEL_PER_UNIT    800 /* fuel of one unit, so a tick is 8M fuel, under the 10M ceiling */
+#define JS_POLL_FUEL_MIN         450 /* work below this is not charged: a call under it, and the loop around it, stay near the ceiling */
+#define JS_POLL_FUEL_MEMCHR        6 /* a byte scanned by memchr */
+#define JS_POLL_FUEL_SCAN         17 /* an element compared by a scan loop */
+#define JS_POLL_FUEL_STORE        15 /* an element stored by a fill of 16, 32 or 64 bits */
+#define JS_POLL_FUEL_SWAP         11 /* an element moved by reverse: a swap is two */
+/* Text builtins are charged by the characters they read, and the ones they write beyond that: */
+#define JS_POLL_FUEL_TRIM           47 /* a white space skipped by trimStart or trimEnd */
+#define JS_POLL_TRIM_FAST            7 /* white space skipped before trim charges (under JS_POLL_FUEL_MIN) */
+#define JS_POLL_FUEL_CASE          150 /* a character case-converted into an 8-bit result */
+#define JS_POLL_FUEL_CASE_WIDE     485 /* the same into a wide one */
+#define JS_POLL_FUEL_WELLFORMED     26 /* a wide character checked by isWellFormed */
+#define JS_POLL_FUEL_TOWELLFORMED   27 /* a wide character of toWellFormed, beside its copy (2 a byte) */
+#define JS_POLL_FUEL_ESCAPE        324 /* a character escape reads */
+#define JS_POLL_FUEL_ESCAPE_OUT    198 /* one it writes beyond the one it read */
+#define JS_POLL_FUEL_UNESCAPE       85 /* a character unescape reads */
+#define JS_POLL_FUEL_ENCODE        100 /* a character encodeURI or encodeURIComponent reads */
+#define JS_POLL_FUEL_ENCODE_OUT    140 /* one it writes beyond the one it read */
+#define JS_POLL_FUEL_DECODE         90 /* a character decodeURI or decodeURIComponent reads */
+#define JS_POLL_FUEL_DECODE_SEQ    175 /* a percent sequence of decodeURI */
+#define JS_POLL_FUEL_DECODE_SEQ_COMPONENT 20 /* and of decodeURIComponent */
+#define JS_POLL_FUEL_REGEXP_ESCAPE 114 /* a character RegExp.escape reads */
+#define JS_POLL_FUEL_REGEXP_ESCAPE_OUT 214 /* one it writes beyond the one it read */
+#define JS_POLL_FUEL_SNPRINTF     2850 /* a character it writes as a \x or \u escape through snprintf, beyond that */
+#define JS_POLL_FUEL_SOURCE         96 /* a character of a pattern the source getter reads */
+#define JS_POLL_FUEL_SOURCE_OUT     56 /* one it writes beyond the one it read */
+#define JS_POLL_REVERSE_BIG (JS_INTERRUPT_POLL_INTERVAL << 7) /* elements: a reverse this long polls inside, a shorter one fits under the ceiling */
+#define JS_POLL_SMALL_ELEMS       (JS_POLL_FUEL_MIN / JS_POLL_FUEL_SCAN + 1) /* a typed array shorter than this is never charged: its work is under JS_POLL_FUEL_MIN */
 
 /* A charge is at most one tick, so the int counter cannot overflow and a huge
    operand cannot skip the handler. */
@@ -8890,6 +8925,15 @@ static inline __exception int js_poll_small(JSContext *ctx, int64_t units)
 {
     ctx->interrupt_counter -= (int)units;
     return unlikely(ctx->interrupt_counter <= 0) ? __js_poll_interrupts(ctx) : 0;
+}
+
+/* Charge `fuel` of bulk work, a unit per JS_POLL_FUEL_PER_UNIT of it rounded up, and call the handler if the tick is used
+   up. The rounding keeps a loop of calls that each do a little under a unit of work under the ceiling. */
+static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
+{
+    if (fuel < JS_POLL_FUEL_MIN)
+        return 0;
+    return js_poll_small(ctx, (fuel + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
 }
 
 /* BigInt work builds up in `work` as limb steps (one multiply-add or divide step, about 30 fuel) and is charged, and the
@@ -48071,7 +48115,7 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
     JSValue str;
     JSValue ret;
     JSString *p;
-    uint32_t c, i, n;
+    uint32_t c, i, i0, end, n;
 
     ret = JS_TRUE;
     str = JS_ToStringCheckObject(ctx, this_val);
@@ -48082,7 +48126,12 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
     if (!p->is_wide_char || p->len == 0)
         goto done; // by definition well-formed
 
-    for (i = 0, n = p->len; i < n; i++) {
+    i = 0;
+    n = p->len;
+again:
+    i0 = i;
+    end = n - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : n;
+    for (; i < end; i++) {
         c = str16(p)[i];
         if (!is_surrogate(c))
             continue;
@@ -48092,9 +48141,14 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
         if (!is_lo_surrogate(c))
             break;
     }
-
-    if (i < n)
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_WELLFORMED)) {
+        JS_FreeValue(ctx, str);
+        return JS_EXCEPTION;
+    }
+    if (i < end)
         ret = JS_FALSE;
+    else if (i < n)
+        goto again;
 
 done:
     JS_FreeValue(ctx, str);
@@ -48106,8 +48160,8 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
 {
     JSValue str;
     JSValue ret;
-    JSString *p;
-    uint32_t c, i, n;
+    JSString *p, *q;
+    uint32_t c, i, i0, end, n;
 
     str = JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(str))
@@ -48118,13 +48172,30 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
         return str; // by definition well-formed
 
     // TODO(bnoordhuis) don't clone when input is well-formed
-    ret = js_new_string16_len(ctx, str16(p), p->len);
-    JS_FreeValue(ctx, str);
-    if (JS_IsException(ret))
+    q = js_alloc_string(ctx, p->len, 1);
+    if (!q) {
+        JS_FreeValue(ctx, str);
         return JS_EXCEPTION;
+    }
+    ret = JS_MKPTR(JS_TAG_STRING, q);
+    for (i = 0, n = p->len; i < n; i = end) {
+        end = n - i > (JS_INTERRUPT_POLL_INTERVAL << 4) ? i + (JS_INTERRUPT_POLL_INTERVAL << 4) : n;
+        memcpy(str16(q) + i, str16(p) + i, (end - i) * 2);
+        if (js_poll_work(ctx, (int64_t)(end - i) * 2 * JS_POLL_FUEL_COPY)) {
+            JS_FreeValue(ctx, ret);
+            JS_FreeValue(ctx, str);
+            return JS_EXCEPTION;
+        }
+    }
+    JS_FreeValue(ctx, str);
 
     p = JS_VALUE_GET_STRING(ret);
-    for (i = 0, n = p->len; i < n; i++) {
+    i = 0;
+    n = p->len;
+again:
+    i0 = i;
+    end = n - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : n;
+    for (; i < end; i++) {
         c = str16(p)[i];
         if (!is_surrogate(c))
             continue;
@@ -48136,6 +48207,12 @@ static JSValue js_string_toWellFormed(JSContext *ctx, JSValueConst this_val,
         if (!is_lo_surrogate(c))
             str16(p)[--i] = 0xFFFD;
     }
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_TOWELLFORMED)) {
+        JS_FreeValue(ctx, ret);
+        return JS_EXCEPTION;
+    }
+    if (i < n)
+        goto again;
 
     return ret;
 }
@@ -49070,6 +49147,27 @@ fail:
     return JS_EXCEPTION;
 }
 
+/* The rest of a run of white space from pos towards limit (forward if dir is 1, else backward), a chunk at a time,
+   charged and polled. Returns where the run ends, or -1 if interrupted. */
+static int js_string_trim_run(JSContext *ctx, JSString *p, int pos, int limit, int dir)
+{
+    for (;;) {
+        int p0 = pos, e = (limit - pos) * dir > JS_INTERRUPT_POLL_INTERVAL ?
+            pos + dir * JS_INTERRUPT_POLL_INTERVAL : limit;
+        if (dir > 0) {
+            while (pos != e && lre_is_space(string_get(p, pos)))
+                pos++;
+        } else {
+            while (pos != e && lre_is_space(string_get(p, pos - 1)))
+                pos--;
+        }
+        if (js_poll_work(ctx, (int64_t)(pos - p0) * dir * JS_POLL_FUEL_TRIM))
+            return -1;
+        if (pos != e || e == limit)
+            return pos;
+    }
+}
+
 static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int magic)
 {
@@ -49084,16 +49182,25 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
     a = 0;
     b = len = p->len;
     if (magic & 1) {
-        while (a < len && lre_is_space(string_get(p, a)))
+        while (a < len && lre_is_space(string_get(p, a))) {
             a++;
+            if (unlikely(a == JS_POLL_TRIM_FAST) && (a = js_string_trim_run(ctx, p, a, len, 1)) < 0)
+                goto fail;
+        }
     }
     if (magic & 2) {
-        while (b > a && lre_is_space(string_get(p, b - 1)))
+        while (b > a && lre_is_space(string_get(p, b - 1))) {
             b--;
+            if (unlikely(len - b == JS_POLL_TRIM_FAST) && (b = js_string_trim_run(ctx, p, b, a, -1)) < 0)
+                goto fail;
+        }
     }
     ret = js_sub_string(ctx, p, a, b);
     JS_FreeValue(ctx, str);
     return ret;
+fail:
+    JS_FreeValue(ctx, str);
+    return JS_EXCEPTION;
 }
 
 /* return 0 if before the first char */
@@ -49271,7 +49378,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     JSValue val;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int i, c, j, l;
+    int i, i0, end, c, j, l;
     uint32_t res[LRE_CC_RES_LEN_MAX];
 
     val = JS_ToStringCheckObject(ctx, this_val);
@@ -49282,7 +49389,11 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
         return val;
     if (string_buffer_init(ctx, b, p->len))
         goto fail;
-    for(i = 0; i < p->len;) {
+    i = 0;
+again:
+    i0 = i;
+    end = p->len - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : p->len;
+    for(; i < end;) {
         c = string_getc(p, &i);
         if (c == 0x3a3 && to_lower && test_final_sigma(p, i - 1)) {
             res[0] = 0x3c2; /* final sigma */
@@ -49295,6 +49406,10 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
                 goto fail;
         }
     }
+    if (js_poll_work(ctx, (int64_t)(i - i0) * (b->is_wide_char ? JS_POLL_FUEL_CASE_WIDE : JS_POLL_FUEL_CASE)))
+        goto fail;
+    if (i < p->len)
+        goto again;
     JS_FreeValue(ctx, val);
     return string_buffer_end(b);
  fail:
@@ -50478,7 +50593,7 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
     JSRegExp *re;
     JSString *p;
     StringBuffer b_s, *b = &b_s;
-    int i, n, c, c2, bra;
+    int i, i0, end, blen, n, c, c2, bra;
 
     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
@@ -50500,7 +50615,13 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
 
     /* Escape '/' and newline sequences as needed */
     bra = 0;
-    for (i = 0, n = p->len; i < n;) {
+    i = 0;
+    n = p->len;
+again:
+    i0 = i;
+    blen = b->len;
+    end = n - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : n;
+    for (; i < end;) {
         c2 = -1;
         switch (c = string_get(p, i++)) {
         case '\\':
@@ -50536,6 +50657,13 @@ static JSValue js_regexp_get_source(JSContext *ctx, JSValueConst this_val)
         if (c2 >= 0)
             string_buffer_putc16(b, c2);
     }
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_SOURCE +
+                     (int64_t)(b->len - blen - (i - i0)) * JS_POLL_FUEL_SOURCE_OUT)) {
+        string_buffer_free(b);
+        return JS_EXCEPTION;
+    }
+    if (i < n)
+        goto again;
     return string_buffer_end(b);
 }
 
@@ -50682,7 +50810,8 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     StringBuffer b_s, *b = &b_s;
     JSValue str, ret;
     JSString *p;
-    uint32_t c, i;
+    uint32_t c, i, i0, end;
+    int blen, nsnp;
     char s[16];
 
     if (!JS_IsString(argv[0]))
@@ -50696,7 +50825,13 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     }
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init2(ctx, b, 0, p->is_wide_char);
-    for (i = 0; i < p->len; i++) {
+    i = 0;
+again:
+    i0 = i;
+    blen = b->len;
+    nsnp = 0;
+    end = p->len - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : p->len;
+    for (; i < end; i++) {
         c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
         if (c < 33) {
             if (c >= 9 && c <= 13) {
@@ -50719,15 +50854,26 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
             string_buffer_putc8(b, c);
         } else if (c < 256) {
         hex2:
+            nsnp++;
             snprintf(s, sizeof(s), "\\x%02x", c);
             string_buffer_puts8(b, s);
         } else if (is_surrogate(c) || lre_is_white_space(c) || c == 0xFEFF) {
+            nsnp++;
             snprintf(s, sizeof(s), "\\u%04x", c);
             string_buffer_puts8(b, s);
         } else {
             string_buffer_putc16(b, c);
         }
     }
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_REGEXP_ESCAPE +
+                     (int64_t)(b->len - blen - (int)(i - i0)) * JS_POLL_FUEL_REGEXP_ESCAPE_OUT +
+                     (int64_t)nsnp * JS_POLL_FUEL_SNPRINTF)) {
+        string_buffer_free(b);
+        JS_FreeValue(ctx, str);
+        return JS_EXCEPTION;
+    }
+    if (i < p->len)
+        goto again;
     ret = string_buffer_end(b);
     JS_FreeValue(ctx, str);
     return ret;
@@ -58155,7 +58301,7 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
     JSValue str;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int k, c, c1, n, c_min;
+    int k, k0, end, nseq, c, c1, n, c_min;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -58164,9 +58310,15 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
     string_buffer_init(ctx, b, 0);
 
     p = JS_VALUE_GET_STRING(str);
-    for (k = 0; k < p->len;) {
+    k = 0;
+again:
+    k0 = k;
+    nseq = 0;
+    end = p->len - k > JS_INTERRUPT_POLL_INTERVAL ? k + JS_INTERRUPT_POLL_INTERVAL : p->len;
+    for (; k < end;) {
         c = string_get(p, k);
         if (c == '%') {
+            nseq++;
             c = hex_decode(ctx, p, k);
             if (c < 0)
                 goto fail;
@@ -58216,6 +58368,11 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
         }
         string_buffer_putc(b, c);
     }
+    if (js_poll_work(ctx, (int64_t)(k - k0) * JS_POLL_FUEL_DECODE +
+                     (int64_t)nseq * (isComponent ? JS_POLL_FUEL_DECODE_SEQ_COMPONENT : JS_POLL_FUEL_DECODE_SEQ)))
+        goto fail;
+    if (k < p->len)
+        goto again;
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
 
@@ -58267,7 +58424,7 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
     JSValue str;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int k, c, c1;
+    int k, k0, end, blen, c, c1;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -58275,7 +58432,12 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
 
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
-    for (k = 0; k < p->len;) {
+    k = 0;
+again:
+    k0 = k;
+    blen = b->len;
+    end = p->len - k > JS_INTERRUPT_POLL_INTERVAL ? k + JS_INTERRUPT_POLL_INTERVAL : p->len;
+    for (; k < end;) {
         c = string_get(p, k);
         k++;
         if (isURIUnescaped(c, isComponent)) {
@@ -58316,6 +58478,11 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
             }
         }
     }
+    if (js_poll_work(ctx, (int64_t)(k - k0) * JS_POLL_FUEL_ENCODE +
+                     (int64_t)(b->len - blen - (k - k0)) * JS_POLL_FUEL_ENCODE_OUT))
+        goto fail;
+    if (k < p->len)
+        goto again;
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
 
@@ -58331,7 +58498,7 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
     JSValue str;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int i, len, c;
+    int i, i0, end, blen, len, c;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -58339,7 +58506,13 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
 
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
-    for (i = 0, len = p->len; i < len; i++) {
+    i = 0;
+    len = p->len;
+again:
+    i0 = i;
+    blen = b->len;
+    end = len - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : len;
+    for (; i < end; i++) {
         c = string_get(p, i);
         if (isUnescaped(c)) {
             string_buffer_putc16(b, c);
@@ -58347,6 +58520,14 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
             encodeURI_hex(b, c);
         }
     }
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_ESCAPE +
+                     (int64_t)(b->len - blen - (i - i0)) * JS_POLL_FUEL_ESCAPE_OUT)) {
+        JS_FreeValue(ctx, str);
+        string_buffer_free(b);
+        return JS_EXCEPTION;
+    }
+    if (i < len)
+        goto again;
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
 }
@@ -58357,7 +58538,7 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
     JSValue str;
     StringBuffer b_s, *b = &b_s;
     JSString *p;
-    int i, len, c, n;
+    int i, i0, end, len, c, n;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -58365,7 +58546,12 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
 
     string_buffer_init(ctx, b, 0);
     p = JS_VALUE_GET_STRING(str);
-    for (i = 0, len = p->len; i < len; i++) {
+    i = 0;
+    len = p->len;
+again:
+    i0 = i;
+    end = len - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : len;
+    for (; i < end; i++) {
         c = string_get(p, i);
         if (c == '%') {
             if (i + 6 <= len
@@ -58382,6 +58568,13 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
         }
         string_buffer_putc16(b, c);
     }
+    if (js_poll_work(ctx, (int64_t)(i - i0) * JS_POLL_FUEL_UNESCAPE)) {
+        JS_FreeValue(ctx, str);
+        string_buffer_free(b);
+        return JS_EXCEPTION;
+    }
+    if (i < len)
+        goto again;
     JS_FreeValue(ctx, str);
     return string_buffer_end(b);
 }
@@ -60266,6 +60459,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
                           "SAB allocator hooks");
         goto fail;
     }
+    if (alloc_flag && js_poll_work(ctx, (int64_t)len * JS_POLL_FUEL_COPY))
+        goto fail;
     abuf = js_malloc(ctx, sizeof(*abuf));
     if (!abuf)
         goto fail;
@@ -60753,6 +60948,11 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                        JS_CLASS_ARRAY_BUFFER, bs,
                                        realloc_func, opaque,
                                        /*alloc_flag*/false);
+    /* the bytes zeroed above, charged once the buffers are consistent */
+    if (new_len > old_len && js_poll_work(ctx, (new_len - old_len) * JS_POLL_FUEL_COPY)) {
+        JS_FreeValue(ctx, ret);
+        return JS_EXCEPTION;
+    }
 fini:
     if (magic == JS_ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE) {
         if (JS_IsException(ret))
@@ -60770,7 +60970,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
 {
     JSArrayBuffer *abuf;
     uint8_t *data;
-    int64_t len;
+    int64_t len, grown = 0;
 
     abuf = JS_GetOpaque2(ctx, this_val, class_id);
     if (!abuf)
@@ -60809,12 +61009,17 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
                                   max_int(len, 1));
         if (!data)
             return JS_ThrowOutOfMemory(ctx);
-        if (len > abuf->byte_length)
+        if (len > abuf->byte_length) {
             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
+            grown = len - abuf->byte_length;
+        }
         abuf->byte_length = len;
         abuf->data = data;
     }
     js_array_buffer_update_typed_arrays(abuf);
+    /* the bytes zeroed above, charged once the buffer is consistent */
+    if (js_poll_work(ctx, grown * JS_POLL_FUEL_COPY))
+        return JS_EXCEPTION;
     return JS_UNDEFINED;
 }
 
@@ -60900,6 +61105,8 @@ static JSValue js_array_buffer_slice(JSContext *ctx,
             JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
         goto fail;
     }
+    if (js_poll_work(ctx, new_len * JS_POLL_FUEL_COPY))
+        goto fail;
     memcpy(new_abuf->data, abuf->data + start, new_len);
     new_abuf->immutable = immutable;
     return new_obj;
@@ -61192,6 +61399,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         /* copying between typed objects */
         if (src_p->class_id == p->class_id) {
             /* same type, use memmove */
+            if (js_poll_work(ctx, (src_len << shift) * JS_POLL_FUEL_COPY))
+                goto fail;
             memmove(dest_abuf->data + dest_ta->offset + (offset << shift),
                     src_abuf->data + src_ta->offset, src_len << shift);
             goto done;
@@ -61615,12 +61824,25 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
     count = min_int(count, space);
     if (count > 0) {
         shift = typed_array_size_log2(p->class_id);
+        if (js_poll_work(ctx, (int64_t)count << shift))
+            return JS_EXCEPTION;
         memmove(p->u.array.u.uint8_ptr + (to << shift),
                 p->u.array.u.uint8_ptr + (from << shift),
                 count << shift);
     }
     return js_dup(this_val);
 }
+
+/* Store v64 in the elements from k to final, a chunk at a time, each charged and polled. */
+#define JS_TA_FILL(ptr)                                                                      \
+    while (k < final) {                                                                      \
+        int e_ = final - k > JS_INTERRUPT_POLL_INTERVAL ? k + JS_INTERRUPT_POLL_INTERVAL : final; \
+        if (unlikely(e_ - k >= JS_POLL_SMALL_ELEMS) &&                                       \
+            js_poll_work(ctx, (int64_t)(e_ - k) * JS_POLL_FUEL_STORE))                       \
+            return JS_EXCEPTION;                                                             \
+        for (; k < e_; k++)                                                                  \
+            p->u.array.u.ptr[k] = v64;                                                       \
+    }
 
 static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
@@ -61693,23 +61915,19 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
     switch(shift) {
     case 0:
         if (k < final) {
+            if (js_poll_work(ctx, (int64_t)(final - k) * JS_POLL_FUEL_COPY))
+                return JS_EXCEPTION;
             memset(p->u.array.u.uint8_ptr + k, v64, final - k);
         }
         break;
     case 1:
-        for(; k < final; k++) {
-            p->u.array.u.uint16_ptr[k] = v64;
-        }
+        JS_TA_FILL(uint16_ptr)
         break;
     case 2:
-        for(; k < final; k++) {
-            p->u.array.u.uint32_ptr[k] = v64;
-        }
+        JS_TA_FILL(uint32_ptr)
         break;
     case 3:
-        for(; k < final; k++) {
-            p->u.array.u.uint64_ptr[k] = v64;
-        }
+        JS_TA_FILL(uint64_ptr)
         break;
     default:
         abort();
@@ -61781,6 +61999,26 @@ exception:
 #define special_indexOf 0
 #define special_lastIndexOf 1
 #define special_includes -1
+
+/* A scan of the elements from k towards stop for the first one `test` accepts, a chunk at a time: each chunk is charged
+   for the elements it compared and polls. Sets res, leaves k at the hit or at stop. */
+#define JS_TA_SCAN(test)                                                                      \
+    for (;;) {                                                                                \
+        int k0_ = k, n_, e_ = (stop - k) * inc > JS_INTERRUPT_POLL_INTERVAL ?                 \
+            k + inc * JS_INTERRUPT_POLL_INTERVAL : stop;                                      \
+        for (; k != e_; k += inc) {                                                           \
+            if (test) {                                                                       \
+                res = k;                                                                      \
+                break;                                                                        \
+            }                                                                                 \
+        }                                                                                     \
+        n_ = (k - k0_) * inc + (res >= 0);                                                    \
+        if (unlikely(n_ >= JS_POLL_SMALL_ELEMS) &&                                            \
+            js_poll_work(ctx, (int64_t)n_ * JS_POLL_FUEL_SCAN))                               \
+            goto exception;                                                                   \
+        if (res >= 0 || k == stop)                                                            \
+            break;                                                                            \
+    }
 
 static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
                                       int argc, JSValueConst *argv, int special)
@@ -61921,17 +62159,20 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             v = v64;
             if (inc > 0) {
                 pp = NULL;
-                if (pv)
-                    pp = memchr(pv + k, v, len - k);
+                while (pv && k != stop) {
+                    int n = min_int(stop - k, JS_INTERRUPT_POLL_INTERVAL);
+                    pp = memchr(pv + k, v, n);
+                    if (unlikely(n >= JS_POLL_SMALL_ELEMS) &&
+                        js_poll_work(ctx, (int64_t)(pp ? pp - (pv + k) + 1 : n) * JS_POLL_FUEL_MEMCHR))
+                        goto exception;
+                    if (pp)
+                        break;
+                    k += n;
+                }
                 if (pp)
                     res = pp - pv;
             } else {
-                for (; k != stop; k += inc) {
-                    if (pv[k] == v) {
-                        res = k;
-                        break;
-                    }
-                }
+                JS_TA_SCAN(pv[k] == v);
             }
         }
         break;
@@ -61946,12 +62187,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         scan16:
             pv = p->u.array.u.uint16_ptr;
             v = v64;
-            for (; k != stop; k += inc) {
-                if (pv[k] == v) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(pv[k] == v);
         }
         break;
     case JS_CLASS_INT32_ARRAY:
@@ -61965,12 +62201,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         scan32:
             pv = p->u.array.u.uint32_ptr;
             v = v64;
-            for (; k != stop; k += inc) {
-                if (pv[k] == v) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(pv[k] == v);
         }
         break;
     case JS_CLASS_FLOAT16_ARRAY:
@@ -61981,29 +62212,14 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             /* special case: indexOf returns -1, includes finds NaN */
             if (special != special_includes)
                 goto done;
-            for (; k != stop; k += inc) {
-                if (isfp16nan(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(isfp16nan(pv[k]));
         } else if (d == 0) {
             // special case: includes also finds negative zero
             const uint16_t *pv = p->u.array.u.fp16_ptr;
-            for (; k != stop; k += inc) {
-                if (isfp16zero(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(isfp16zero(pv[k]));
         } else if (hf = tofp16(d), d == fromfp16(hf)) {
             const uint16_t *pv = p->u.array.u.fp16_ptr;
-            for (; k != stop; k += inc) {
-                if (pv[k] == hf) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(pv[k] == hf);
         }
         break;
     case JS_CLASS_FLOAT32_ARRAY:
@@ -62014,20 +62230,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             /* special case: indexOf returns -1, includes finds NaN */
             if (special != special_includes)
                 goto done;
-            for (; k != stop; k += inc) {
-                if (isnan(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(isnan(pv[k]));
         } else if ((f = (float)d) == d) {
             const float *pv = p->u.array.u.float_ptr;
-            for (; k != stop; k += inc) {
-                if (pv[k] == f) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(pv[k] == f);
         }
         break;
     case JS_CLASS_FLOAT64_ARRAY:
@@ -62038,20 +62244,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             /* special case: indexOf returns -1, includes finds NaN */
             if (special != special_includes)
                 goto done;
-            for (; k != stop; k += inc) {
-                if (isnan(pv[k])) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(isnan(pv[k]));
         } else {
             const double *pv = p->u.array.u.double_ptr;
-            for (; k != stop; k += inc) {
-                if (pv[k] == d) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(pv[k] == d);
         }
         break;
     case JS_CLASS_BIG_INT64_ARRAY:
@@ -62066,12 +62262,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         scan64:
             pv = p->u.array.u.uint64_ptr;
             v = v64;
-            for (; k != stop; k += inc) {
-                if (pv[k] == v) {
-                    res = k;
-                    break;
-                }
-            }
+            JS_TA_SCAN(pv[k] == v);
         }
         break;
     }
@@ -62165,6 +62356,39 @@ exception:
     return JS_EXCEPTION;
 }
 
+/* reverse of a typed array of JS_POLL_REVERSE_BIG elements or more, a chunk of swaps at a time */
+static no_inline JSValue js_typed_array_reverse_chunks(JSContext *ctx, JSValueConst this_val,
+                                                       JSObject *p, int len)
+{
+    switch (typed_array_size_log2(p->class_id)) {
+#define JS_REVERSE_CHUNKS(shift, T, ptr)                                               \
+    case shift:                                                                        \
+        {                                                                              \
+            T *p1 = p->u.array.u.ptr;                                                  \
+            T *p2 = p1 + len - 1;                                                      \
+            while (p1 < p2) {                                                          \
+                T *q1 = p1 + min_int64((p2 - p1 + 1) / 2, JS_INTERRUPT_POLL_INTERVAL); \
+                if (js_poll_work(ctx, (q1 - p1) * 2 * JS_POLL_FUEL_SWAP))              \
+                    return JS_EXCEPTION;                                               \
+                do {                                                                   \
+                    T v = *p1;                                                         \
+                    *p1++ = *p2;                                                       \
+                    *p2-- = v;                                                         \
+                } while (p1 < q1);                                                     \
+            }                                                                          \
+        }                                                                              \
+        break;
+    JS_REVERSE_CHUNKS(0, uint8_t, uint8_ptr)
+    JS_REVERSE_CHUNKS(1, uint16_t, uint16_ptr)
+    JS_REVERSE_CHUNKS(2, uint32_t, uint32_ptr)
+    JS_REVERSE_CHUNKS(3, uint64_t, uint64_ptr)
+#undef JS_REVERSE_CHUNKS
+    default:
+        abort();
+    }
+    return js_dup(this_val);
+}
+
 static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
                                       int argc, JSValueConst *argv)
 {
@@ -62178,6 +62402,10 @@ static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
     if (typed_array_is_immutable(p))
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
     if (len > 0) {
+        if (unlikely(len >= JS_POLL_REVERSE_BIG))
+            return js_typed_array_reverse_chunks(ctx, this_val, p, len);
+        if (js_poll_work(ctx, (int64_t)len * JS_POLL_FUEL_SWAP))
+            return JS_EXCEPTION;
         switch (typed_array_size_log2(p->class_id)) {
         case 0:
             {
@@ -62297,6 +62525,8 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
             src = p->u.array.u.uint8_ptr + (start << shift);
             dst = p1->u.array.u.uint8_ptr;
             nbytes = count << shift;
+            if (js_poll_work(ctx, (int64_t)nbytes * JS_POLL_FUEL_COPY))
+                goto exception;
             if (dst > src && dst < src + nbytes) {
                 /* per spec (step 14.g) the copy is performed byte by byte
                    in increasing order, observable when the species
@@ -62312,6 +62542,9 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
             space = max_int(0, p->u.array.count - start);
             count = min_int(count, space);
             for (n = 0; n < count; n++) {
+                if (unlikely((n & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && n != 0) &&
+                    js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
+                    goto exception;
                 val = JS_GetPropertyValue(ctx, this_val, js_int32(start + n));
                 if (JS_IsException(val))
                     goto exception;
@@ -62319,6 +62552,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
                                         JS_PROP_THROW) < 0)
                     goto exception;
             }
+            js_interrupt_debit(ctx, JS_POLL_CALL_UNITS + JS_POLL_TAIL(count) * JS_POLL_PROP_OP_UNITS);
         }
     }
     return arr;
