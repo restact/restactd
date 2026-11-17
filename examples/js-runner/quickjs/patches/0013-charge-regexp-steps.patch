@@ -23,11 +23,12 @@ A back-reference to a capture of more than 64 bytes is compared a chunk of
 2,048 characters at a time, charging a step for 8 of them with a poll between,
 and the chunk that ends the compare when it mismatches or runs out of input. A
 capture of 33 to 64 bytes that matches is charged the same way, in one piece,
-so a pattern of thousands of them is charged too;
-a mismatch ends in a backtrack, which is a step. A back-reference to a capture
-of 32 bytes or less is NOT charged: it costs about what a few literals do, and a
-chain of them is the straight-line residual tracked in #1504. Each match also charges what it builds around the steps (the
-result and its captures), which a collect loop of many short matches paid 4,000
+so a pattern of thousands of them is charged too; a mismatch ends in a
+backtrack, which is a step. A back-reference to a capture of 32 bytes or less
+is not charged: it costs about what a few literals do, and a chain of them is a
+known residual, like a long run of literals. Each match also charges what it
+builds around the steps (the result and its captures), which a collect loop of
+many short matches paid 4,000
 fuel or more a match for nothing, and the copies of the delete fast path run a
 chunk at a time with a poll.
 
