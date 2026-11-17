@@ -176,9 +176,10 @@ const BACKSTOP_EXIT: i32 = 97;
 /// caller report `cpu-budget` whatever error the abort surfaced as. A few QuickJS builtins (the
 /// Promise constructor, thenable lookup, `using` disposal) swallow it and let the script resume;
 /// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
-/// `BACKSTOP_CALLS` more times after the trip. Builtins that loop natively without polling (for
-/// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
-/// a host with no fuel still needs its own wall-clock bound. `max_ticks` is at most
+/// `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0173) charges its native
+/// builtins by the work they do, so they reach the handler about every 10M fuel; what it does not
+/// charge (one libc bulk call, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
+/// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
     let rt = Runtime::new().map_err(|e| err("internal", e.to_string()))?;

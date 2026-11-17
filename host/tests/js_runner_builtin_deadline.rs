@@ -784,10 +784,12 @@ hot_cases! {
     typedarray_lastindexof_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.lastIndexOf(1); }";
     typedarray_includes_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.includes(1); }";
     typedarray_reverse_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.reverse(); }";
+    typedarray_reverse_below_chunking_in_a_loop => "var u = new Uint8Array(200000); for (;;) { u.reverse(); }";
     typedarray_fill_wide_elements_in_a_loop => "var u = new Float64Array(1 << 19); for (;;) { u.fill(1.5); }";
     // Linear string builtins over a few million characters.
     string_trim_start_long => "var s = ' '.repeat(1 << 22) + 'a'; for (;;) { s.trimStart(); }";
     string_trim_end_long => "var s = 'a' + ' '.repeat(1 << 22); for (;;) { s.trimEnd(); }";
+    string_trim_one_chunk_in_a_loop => "var s = ' '.repeat(2000) + 'a' + ' '.repeat(2000); for (;;) { s.trim(); }";
     string_to_upper_case_long => "var s = 'a'.repeat(1 << 22); for (;;) { s.toUpperCase(); }";
     string_to_lower_case_wide_long => "var s = '\\u0100'.repeat(1 << 21); for (;;) { s.toLowerCase(); }";
     string_is_well_formed_wide_long => "var s = '\\u0100'.repeat(1 << 21); for (;;) { s.isWellFormed(); }";
