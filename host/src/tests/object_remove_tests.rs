@@ -756,7 +756,8 @@ async fn vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_cre
 }
 
 /// Guard: after a cancelled `set`/`remove`, the invocation's other reads answer as at an untouched free
-/// path.
+/// path. The foreign half is atomic-invocation only: at `conditional` a `set-at` commits at the call, so
+/// there is no buffered path to cancel.
 #[tokio::test]
 async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path() {
     for atomic in [false, true] {
@@ -765,12 +766,55 @@ async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_p
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let (tomb, untouched, home) = (fx.p("t7-tomb"), fx.p("t7-untouched"), fx.p("t7-home"));
             fx.seed(&home, json!({"k":"0"})).await;
-            let a = fx.run("bob", "run", &tomb, &format!("set n 1\nrm n\nget n\nsetat {home}x n 1\nrmat {home}x n\ngetat {home}x n"));
-            let c = fx.run("bob", "run", &untouched, &format!("get n\ngetat {home}y n"));
+            let a = fx.run("bob", "run", &tomb, "set n 1\nrm n\nget n");
+            let c = fx.run("bob", "run", &untouched, "get n");
             assert_eq!(a[2], c[0], "[{n}] get n: {a:?} vs {c:?}");
-            assert_eq!(a[5], c[1], "[{n}] get-at n: {a:?} vs {c:?}");
+            if atomic {
+                let a = fx.run("bob", "run", &tomb, &format!("setat {home}x n 1\nrmat {home}x n\ngetat {home}x n"));
+                let c = fx.run("bob", "run", &untouched, &format!("getat {home}y n"));
+                assert_eq!(a[2], c[0], "[{n}] get-at n: {a:?} vs {c:?}");
+            }
         }
     }
+}
+
+/// A cancelled path's cached creation admission is forgotten: re-creating it re-runs the owner-count
+/// check, so with a cap of one the second real creation is refused at the call, as if the cancelled pair
+/// never ran, and the other creation still commits.
+#[tokio::test]
+async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
+    for atomic in [false, true] {
+        let n = format!("atomic={atomic}");
+        let fx = Fx::new(capped_one(), atomic, None).await;
+        let (bound, foreign) = (fx.p("c4-bound"), fx.p("c4-foreign"));
+        let out = fx.run("bob", "run", &bound, &format!("set n 1\nrm n\nsetat {foreign} a 1\nset n 1"));
+        assert_eq!(&out[..3], ["ok", "ok", "ok"], "[{n}] {out:?}");
+        assert_eq!(code(&out[3]), "quota", "[{n}] the re-creation is the second creation: {out:?}");
+        assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}] the foreign creation commits");
+        assert_eq!(fx.get(Some(&fx.alice), &bound).await.status, StatusCode::NOT_FOUND, "[{n}] the bound path was not created");
+    }
+}
+
+#[tokio::test]
+async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation() {
+    let fx = Fx::new(capped_one(), true, None).await;
+    let (bound, p) = (fx.p("c5-bound"), fx.p("c5-cancelled"));
+    let out = fx.run("bob", "run", &bound, &format!("setat {p} a 1\nrmat {p} a\nset n 1\nsetat {p} a 1"));
+    assert_eq!(&out[..3], ["ok", "ok", "ok"], "{out:?}");
+    assert_eq!(code(&out[3]), "quota", "{out:?}");
+    assert_eq!(fx.members(&bound).await, json!({"n":"1"}));
+    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation() {
+    let fx = Fx::new(capped_one(), true, None).await;
+    let (home, p, q) = (fx.p("c6-home"), fx.p("c6-cancelled"), fx.p("c6-real"));
+    let out = fx.run("bob", "run", &home, &format!("setat {p} a 1\nrmat {p} a\nsetat {q} a 1\nsetat {p} a 1"));
+    assert_eq!(&out[..3], ["ok", "ok", "ok"], "{out:?}");
+    assert_eq!(code(&out[3]), "quota", "{out:?}");
+    assert_eq!(fx.members(&q).await, json!({"a":"1"}));
+    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
 }
 
 /// D1 step 4: a bound `remove` of a `shared` name skips the existence check, and clears the verb's

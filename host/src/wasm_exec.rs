@@ -1352,12 +1352,10 @@ struct ObjData {
     inherit_checked: HashSet<String>,
 }
 
-/// Whether a write buffer leaves a property (a binary value's reference keys included) set: a
-/// written name still in the overlay. A removal tombstone alone leaves nothing, so a free path
-/// whose writes all cancelled is not an object in the invocation's view and not a pending create
-/// (ADR-0127).
+/// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
+/// leaves nothing (ADR-0127 D5).
 fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
-    wrote.iter().any(|n| overlay.contains_key(n))
+    overlay.keys().any(|k| wrote.contains(k))
 }
 
 /// One foreign object's buffered state (ADR-0046).
@@ -3356,6 +3354,11 @@ impl HostState {
         }
         buf.attrs.remove(&name);
         buf.wrote.insert(name);
+        // A cancelled pending create is no longer counted, so its cached admission (which holds
+        // the owner-count decision) must be re-run when it is created again (ADR-0127 D5).
+        if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
+            buf.ancestry_admitted = false;
+        }
         Ok(())
     }
 }
@@ -3540,6 +3543,9 @@ impl rest_act::plugin::object::Host for HostState {
                 // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
                 d.instance_attrs.remove(&name);
                 d.wrote_instance.insert(name);
+                if d.pending_create && !leaves_set(&d.wrote_instance, &d.instance_attrs) {
+                    d.ancestry_checked = None;
+                }
                 Ok(())
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
