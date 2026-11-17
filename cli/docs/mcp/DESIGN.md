@@ -50,14 +50,18 @@ Two encodings can collide (`a/b:c` and `a_b:c` both encode to `a_b__c`). A name'
 depend on which other routes exist or how they sort, because a co-tenant who deploys a colliding
 route could otherwise take over a name an agent already calls and receive the agent's bearer and
 arguments. So a route keeps its plain encoded name only when no other route in the catalog, and no
-built-in tool, encodes to it. When two or more do, **each** of them is listed as `<encoded>_<h>`,
-where `<h>` is the first 16 hex characters of SHA-256 over the route string (in multi-host mode,
-over the host name, a newline and the route), and the bridge logs a warning to stderr naming the
-route and the name it was given. The suffix is a function of the route alone, so it never moves
-when other routes come and go. A name whose route no longer holds it is an unknown tool: a
-`tools/call` that names one answers the unknown-tool error and sends `notifications/tools/list_changed`
-so the client re-lists. The final name is kept within 128 characters by trimming the encoded part,
-never the hash.
+built-in tool, encodes to it and it does not already end in `_` plus 16 lowercase hex characters (so it
+cannot pose as another route's suffixed name). Otherwise **every** such route is listed as
+`<encoded>_<h>`, where `<h>` is the first 16 hex characters of SHA-256 over the route string (in
+multi-host mode, over the host name, a newline and the route), and the bridge logs a warning to
+stderr naming the route and the name it was given. The suffix is a function of the route alone, so
+it never moves when other routes come and go. If two routes still end up with the same final name,
+neither is listed and the bridge warns naming both: no route wins by sort order. A name whose route
+no longer holds it is an unknown tool. When the name is the plain encoding of a route that is now
+listed under a hashed name, a `tools/call` naming it also sends `notifications/tools/list_changed`
+(at most once a second) so the client re-lists; any other unknown name sends nothing. The final name
+is kept within 128 characters by trimming the encoded part, never the hash. `deploy_verb` and
+`delete_verb` announce the name `tools/list` shows, by the same rule.
 
 Names longer than 128 characters (deep object paths, long verb names) are truncated to leave room
 for `_` and the same 16-hex SHA-256 value, keeping the
@@ -171,8 +175,9 @@ special-case failure, it forwards it.
   that id, which works but isn't ergonomic. Deferred to a milestone that actually exercises an async verb.
 - **A contested tool name can change when a colliding route is removed** (see Tool-name encoding
   above). A name never moves onto a different route while both routes exist, so a co-tenant's
-  later route cannot take over a name; it can only make the plain name disappear. But if the
-  agent's own route is deleted, a sole remaining colliding route then holds the plain name.
+  later route cannot take over a name; it can only make the plain name disappear. But
+  whenever the agent's own route stops being listed for this caller (deleted, hidden by policy, or
+  redeployed verify-gated), a sole remaining colliding route holds the plain name.
   Accepted, since REST:ACT routes (not MCP tool names) are the identifier space meant to be
   stable across a verb's lifetime; a caller that must not depend on a tool name uses `invoke_verb`
   with the raw route.
@@ -622,7 +627,7 @@ named entry — even a single one — switches the bridge into multi-host mode; 
 the M0–M3 behavior. This mirrors M0's "encode as little as possible" posture: multi-host naming is
 additive scaffolding that simply doesn't exist when there's only one (unnamed) host to disambiguate.
 
-- **Tool names:** `<name>--<encoded-route>` (e.g. `alpha--demo__greet`) — the M0 `:`/`/` encoding
+- **Tool names:** `<name>--<encoded-route>` (e.g. `alpha--demo__greet`; contested: `<name>--<encoded-route>_<16 hex>`) — the M0 `:`/`/` encoding
   runs first, then the host prefix goes on top. Collision handling is M0's
   (a contested name is listed as `<name>_<16 hex>` over the host name, a newline and the route, for every route that
   shares it), applied across every configured host's flattened route list; a collision can happen

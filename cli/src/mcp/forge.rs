@@ -233,9 +233,9 @@ fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
 /// `host_name`/`multi_host` name the RESOLVED host this call actually landed on (see
 /// `bridge::call_builtin_tool_impl`'s `resolve_host`) — the success text/structured
 /// content must name the tool exactly as `tools::build_catalog` would name it in
-/// `tools/list`, so in multi-host mode that's the `<host>--<encoded-route>` form, not
-/// the single-host encoding `tools::tool_name_for_route` alone produces. Getting this
-/// wrong means the announced name doesn't match anything `call_tool` will accept.
+/// `tools/list` (`tools::listed_tool_name`): host-prefixed in multi-host mode, and hashed
+/// when another route shares the encoding. Getting this wrong means the announced name
+/// doesn't match anything `call_tool` will accept.
 pub async fn deploy_impl(
     host: &HostCall<'_>,
     args: DeployArgs,
@@ -359,7 +359,8 @@ pub async fn deploy_impl(
         }
     }
 
-    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
+    // The name `tools/list` will show, which is not the plain encoding when another route shares it.
+    let tool_name = tools::listed_tool_name(&doc, host_name, &route, multi_host).unwrap_or_default();
     let kind = match args.kind {
         VerbKind::Function => "function",
         VerbKind::Action => "action",
@@ -983,10 +984,16 @@ pub async fn delete_impl(
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
 
-    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
-
     match invocation {
-        Invocation::Ok { .. } => Ok((delete_success_result(&route, &tool_name), true)),
+        Invocation::Ok { .. } => {
+            // A failed discovery fetch leaves the tool out rather than guessing a name.
+            let tool_name = host
+                .discover()
+                .await
+                .ok()
+                .and_then(|doc| tools::listed_tool_name(&doc, host_name, &route, multi_host));
+            Ok((delete_success_result(&route, tool_name.as_deref()), true))
+        }
         Invocation::Problem(problem) => Ok((problem.into_tool_error(), false)),
     }
 }
@@ -1077,16 +1084,20 @@ fn deploy_success_result(
     result
 }
 
-fn delete_success_result(route: &str, tool_name: &str) -> CallToolResult {
-    let text = format!(
-        "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
-         being listed once tools/list_changed has been picked up."
-    );
+fn delete_success_result(route: &str, tool_name: Option<&str>) -> CallToolResult {
+    let text = match tool_name {
+        Some(tool_name) => format!(
+            "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
+             being listed once tools/list_changed has been picked up."
+        ),
+        None => format!("Deleted '{route}' from the REST:ACT host."),
+    };
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(json!({
-        "route": route,
-        "tool": tool_name,
-    }));
+    let mut structured = json!({"route": route});
+    if let (Some(tool_name), Some(o)) = (tool_name, structured.as_object_mut()) {
+        o.insert("tool".to_string(), json!(tool_name));
+    }
+    result.structured_content = Some(structured);
     result
 }
 
@@ -1729,7 +1740,16 @@ mod tests {
 
     #[tokio::test]
     async fn delete_verb_success_names_the_route_and_tool() {
-        let (url, handle) = mock_sequence(vec![(204, String::new(), b"")]).await;
+        // The delete, then the discovery fetch that names the tool as `tools/list` shows it.
+        let (url, handle) = mock_sequence(vec![
+            (204, String::new(), b""),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {}, "verbs": []}"#,
+            ),
+        ])
+        .await;
         let host = HostClient::new(&url, None).unwrap();
         let args = DeleteArgs {
             object: "demo".to_string(),

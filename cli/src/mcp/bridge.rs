@@ -242,6 +242,13 @@ impl BridgeServer {
     /// Tell every client that the tool list changed: the plain notification on a
     /// 2025-11-25 session, a tagged one on each live `subscriptions/listen` stream.
     async fn announce_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
+        self.notify_peer_tools_changed(context, name).await;
+        self.listeners.notify_tools_list_changed();
+    }
+
+    /// The 2025-11-25 session's own notification; a later protocol version hears it on its
+    /// `subscriptions/listen` stream instead.
+    async fn notify_peer_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
         let legacy = context
             .protocol_version()
             .is_none_or(|version| version.has_initialize());
@@ -252,7 +259,6 @@ impl BridgeServer {
                 );
             }
         }
-        self.listeners.notify_tools_list_changed();
     }
 
     /// Set `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB).
@@ -1277,9 +1283,10 @@ impl BridgeServer {
             .map_err(|(err, _)| err)
     }
 
-    /// `call_discovered_verb_impl`, with the error's second half true when the name is no
-    /// longer in the caller's catalog: the caller's tool list is stale and must be re-read.
-    /// A listener stream is told here; `call_tool` tells the 2025-11-25 session.
+    /// `call_discovered_verb_impl`, with the error's second half true when listen streams were
+    /// just told to re-read the tool list: the name is the plain encoding of a route that is now
+    /// listed under a hashed name. Any other unknown name says nothing about the list, so it
+    /// wakes nothing. `call_tool` tells the 2025-11-25 session on the same flag.
     async fn call_discovered_verb_flagged(
         &self,
         name: &str,
@@ -1300,19 +1307,24 @@ impl BridgeServer {
             Err(result) => return Ok(result),
         };
         let Some(entry) = catalog.by_name.get(name).cloned() else {
-            // A name that listed earlier can vanish when another route comes to share its
-            // encoding; telling the client to re-list is how it learns the new names.
-            self.listeners.notify_tools_list_changed();
+            // The plain name of a route that has since become contested was listed before and
+            // is not now: the client's list is stale. A junk name is not, and the wake is
+            // limited because any caller can make this miss.
+            let stale = catalog.is_plain_name_of_a_contested_route(
+                name,
+                &self.host_names,
+                self.multi_host(),
+            ) && self.listeners.notify_tools_list_changed_limited();
             return Err((
                 McpError::invalid_params(
                     format!(
                         "unknown tool: {name} (not in this caller's tool list; the host lists \
-                         only verbs you may read or invoke - check the bearer, or call \
-                         invoke_verb with the route)"
+                         only verbs you may read or invoke - check the bearer, re-read the tool list \
+                         in case it changed, or call invoke_verb with the route)"
                     ),
                     None,
                 ),
-                true,
+                stale,
             ));
         };
 
@@ -1630,14 +1642,8 @@ impl ServerHandler for BridgeServer {
             Ok(result) => Ok(result.into()),
             Err((err, stale_list)) => {
                 if stale_list {
-                    // The listener streams were told by the flagged call; this reaches the
-                    // 2025-11-25 session's own peer.
-                    let legacy = context
-                        .protocol_version()
-                        .is_none_or(|version| version.has_initialize());
-                    if legacy {
-                        let _ = context.peer.notify_tool_list_changed().await;
-                    }
+                    // The listener streams were told by the flagged call.
+                    self.notify_peer_tools_changed(&context, name).await;
                 }
                 Err(err)
             }

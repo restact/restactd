@@ -68,10 +68,6 @@ pub fn build_tool_name(route: &str, host_name: Option<&str>) -> String {
 
 const MAX_NAME_LEN: usize = 128;
 
-fn base_name_of(route: &str, host_name: &str, multi_host: bool) -> String {
-    build_tool_name(route, multi_host.then_some(host_name))
-}
-
 /// The first 16 hex characters of SHA-256 over the route, preceded by the host name and a
 /// newline in multi-host mode (neither can contain one). A fixed-width cryptographic digest:
 /// an attacker cannot search for a colliding route quickly, and the value is the same on
@@ -87,14 +83,128 @@ fn route_hash(route: &str, host_name: Option<&str>) -> String {
     digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A contested name: `base` plus `_<route_hash>`, trimming the base (never the hash) to stay
+/// A contested name: `base` plus `_<hash>`, trimming the base (never the hash) to stay
 /// within `MAX_NAME_LEN`. A function of the route alone, so it cannot move when other routes
-/// come and go.
-fn contested_name(base: &str, route: &str, host_name: Option<&str>) -> String {
-    let suffix = format!("_{}", route_hash(route, host_name));
+/// come and go. A truncated name already has this shape and comes back unchanged.
+fn contested_name(base: &str, hash: &str) -> String {
+    let suffix = format!("_{hash}");
     let max_base = MAX_NAME_LEN.saturating_sub(suffix.chars().count());
     let trimmed: String = base.chars().take(max_base).collect();
     format!("{trimmed}{suffix}")
+}
+
+/// Whether a name already looks like a contested one: `_` then 16 lowercase hex characters.
+/// A route whose plain encoding looks like that is always suffixed itself, so it can never
+/// hold another route's contested name.
+fn ends_in_hash_suffix(name: &str) -> bool {
+    name.rsplit_once('_').is_some_and(|(_, tail)| {
+        tail.len() == 16 && tail.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// One route to name: its host, route, and whether it gets a tool at all (a verify-gated
+/// verb does not).
+pub struct NameEntry<'a> {
+    pub host_name: &'a str,
+    pub route: &'a str,
+    pub listed: bool,
+}
+
+/// The reserved built-in names a discovered route may never take bare.
+fn reserved_names() -> std::collections::HashSet<String> {
+    RESERVED_NAMES
+        .iter()
+        .chain(crate::mcp::admin_tools::ALL.iter())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The one naming rule, shared by `tools/list` and the deploy/delete announcements: each entry's
+/// final tool name, or `None` for an unlisted entry or one that ties with another route's name.
+///
+/// A route keeps its plain name only when no other route and no built-in encodes to it and it
+/// does not look like a contested name; otherwise it is `<plain>_<hash>`. The result never
+/// depends on entry order. If two routes still end up with one name, neither is listed.
+fn assign_names(
+    entries: &[NameEntry<'_>],
+    multi_host: bool,
+    hash: &dyn Fn(&str, Option<&str>) -> String,
+) -> Vec<Option<String>> {
+    let reserved = reserved_names();
+    fn host_of<'a>(e: &NameEntry<'a>, multi_host: bool) -> Option<&'a str> {
+        multi_host.then_some(e.host_name)
+    }
+    let plain: Vec<String> = entries.iter().map(|e| build_tool_name(e.route, host_of(e, multi_host))).collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (e, name) in entries.iter().zip(&plain) {
+        if e.listed {
+            *counts.entry(name.as_str()).or_default() += 1;
+        }
+    }
+    let mut names: Vec<Option<String>> = entries
+        .iter()
+        .zip(&plain)
+        .map(|(e, plain)| {
+            if !e.listed {
+                return None;
+            }
+            let contested = reserved.contains(plain)
+                || counts.get(plain.as_str()).copied().unwrap_or(0) > 1
+                || ends_in_hash_suffix(plain);
+            if !contested {
+                return Some(plain.clone());
+            }
+            let name = contested_name(plain, &hash(e.route, host_of(e, multi_host)));
+            if name != *plain {
+                eprintln!(
+                    "restact mcp: tool name collision for route '{}': '{}' is shared, listing it as '{}'",
+                    restact::output::sanitize_line(e.route),
+                    restact::output::sanitize_line(plain),
+                    restact::output::sanitize_line(&name)
+                );
+            }
+            Some(name)
+        })
+        .collect();
+    let mut holders: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, name) in names.iter().enumerate() {
+        if let Some(name) = name {
+            holders.entry(name.clone()).or_default().push(i);
+        }
+    }
+    for (name, idx) in holders.into_iter().filter(|(_, idx)| idx.len() > 1) {
+        let routes: Vec<String> =
+            idx.iter().map(|&i| restact::output::sanitize_line(entries[i].route)).collect();
+        eprintln!(
+            "restact mcp: tool name '{}' is claimed by routes {}; none of them is listed",
+            restact::output::sanitize_line(&name),
+            routes.join(", ")
+        );
+        for i in idx {
+            names[i] = None;
+        }
+    }
+    names
+}
+
+/// The name `tools/list` gives `route` on `host_name`, given that host's other routes: the
+/// deployed or deleted route is counted even when `doc` does not list it. `None` when the
+/// route would get no tool.
+pub fn listed_tool_name(
+    doc: &DiscoveryDoc,
+    host_name: &str,
+    route: &str,
+    multi_host: bool,
+) -> Option<String> {
+    let mut entries: Vec<NameEntry<'_>> = doc
+        .verbs
+        .iter()
+        .filter(|v| v.route != route)
+        .map(|v| NameEntry { host_name, route: v.route.as_str(), listed: !v.verb.is_verify_gated() })
+        .collect();
+    entries.push(NameEntry { host_name, route, listed: true });
+    let names = assign_names(&entries, multi_host, &route_hash);
+    names.into_iter().next_back().flatten()
 }
 
 /// The bridge's two built-in tool names — the forge (`deploy_verb`/`delete_verb`,
@@ -187,6 +297,22 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Whether `name` is the plain encoding of a route this catalog lists under a hashed name:
+    /// a name the caller's tool list once showed that no longer works.
+    pub fn is_plain_name_of_a_contested_route(
+        &self,
+        name: &str,
+        host_names: &[String],
+        multi_host: bool,
+    ) -> bool {
+        self.by_name.iter().any(|(listed, entry)| {
+            listed != name
+                && host_names.get(entry.host).is_some_and(|host| {
+                    build_tool_name(&entry.route, multi_host.then_some(host.as_str())) == name
+                })
+        })
+    }
+
     /// The discovery entry of the HTTP verb that serves `route` on `host` (an exact route, else
     /// its best wildcard template); `None` for a plain verb or a route discovery does not list.
     /// The match runs over every listed verb first, so a plain verb is never taken for the HTTP
@@ -452,24 +578,16 @@ pub fn build_catalog_with_gates(
     let ceilings: HashMap<usize, Option<Vec<String>>> =
         docs.iter().map(|hd| (hd.host, hd.doc.service.http_verb_header_ceiling())).collect();
 
-    let reserved: std::collections::HashSet<String> = RESERVED_NAMES
+    let name_entries: Vec<NameEntry<'_>> = entries
         .iter()
-        .chain(crate::mcp::admin_tools::ALL.iter())
-        .map(|s| s.to_string())
+        .map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: !e.verb.is_verify_gated() })
         .collect();
-    // A name is held bare only by the one route that encodes to it. Every route sharing an
-    // encoded name (or one with a built-in) gets a route-derived suffix instead, so a name
-    // maps to the same route whichever other routes exist or sort first.
-    let mut base_counts: HashMap<String, usize> = HashMap::new();
-    for e in entries.iter().filter(|e| !e.verb.is_verify_gated()) {
-        *base_counts.entry(base_name_of(e.route, e.host_name, multi_host)).or_default() += 1;
-    }
-    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let final_names = assign_names(&name_entries, multi_host, &route_hash);
     let mut tools = Vec::with_capacity(entries.len());
     let mut by_name = HashMap::with_capacity(entries.len());
     let verbs: Vec<_> = entries.iter().map(|e| (e.host, e.route.to_string(), e.verb.clone())).collect();
 
-    for entry in entries {
+    for (entry, final_name) in entries.into_iter().zip(final_names) {
         let Entry {
             host,
             host_name,
@@ -478,32 +596,9 @@ pub fn build_catalog_with_gates(
             verb,
             schemas,
         } = entry;
-        // A call without a signature is refused at the host, so a tool would only ever fail (ADR-0161 D22).
-        if verb.is_verify_gated() {
-            continue;
-        }
-        let base_name = base_name_of(route, host_name, multi_host);
-        let name = if reserved.contains(&base_name) || base_counts.get(&base_name).copied().unwrap_or(0) > 1 {
-            let contested = contested_name(&base_name, route, multi_host.then_some(host_name));
-            eprintln!(
-                "restact mcp: tool name collision for route '{}': '{}' is shared, listing it as '{}'",
-                restact::output::sanitize_line(route),
-                restact::output::sanitize_line(&base_name),
-                restact::output::sanitize_line(&contested)
-            );
-            contested
-        } else {
-            base_name
-        };
-        // Only a 64-bit hash collision gets here; never replace the route that holds the name.
-        if !used_names.insert(name.clone()) {
-            eprintln!(
-                "restact mcp: tool name collision for route '{}': '{}' is already taken, route not listed",
-                restact::output::sanitize_line(route),
-                restact::output::sanitize_line(&name)
-            );
-            continue;
-        }
+        // A verify-gated verb takes no unsigned call, and a tied name is listed for no route
+        // (ADR-0161 D22).
+        let Some(name) = final_name else { continue };
 
         let mut description = describe(verb, kind, route, host_name, multi_host);
         let route_schemas = schemas.and_then(|index| index.lookup(route, kind));
@@ -2495,6 +2590,27 @@ mod tests {
         // Stable across builds, whatever else is in the catalog.
         let again = name_to_route(&catalog_of(&["docs:q", SQUATTER, VICTIM]));
         assert_eq!(again.get("team-x_y__run_99d9192ccf366d42").map(String::as_str), Some(VICTIM));
+    }
+
+    #[test]
+    fn two_routes_that_still_tie_on_a_final_name_are_both_unlisted() {
+        // A constant hash forces two contested routes onto one final name; the real hash cannot
+        // be made to collide, so the seam takes it as a parameter.
+        let entries = [
+            NameEntry { host_name: "default", route: VICTIM, listed: true },
+            NameEntry { host_name: "default", route: SQUATTER, listed: true },
+            NameEntry { host_name: "default", route: "docs:a", listed: true },
+        ];
+        let constant = |_: &str, _: Option<&str>| "0123456789abcdef".to_string();
+        let names = assign_names(&entries, false, &constant);
+        assert_eq!(names, vec![None, None, Some("docs__a".to_string())]);
+        // The same entries in another order give the same answer.
+        let reversed = [&entries[2], &entries[1], &entries[0]].map(|e| NameEntry {
+            host_name: e.host_name,
+            route: e.route,
+            listed: e.listed,
+        });
+        assert_eq!(assign_names(&reversed, false, &constant), vec![Some("docs__a".to_string()), None, None]);
     }
 
     #[test]
