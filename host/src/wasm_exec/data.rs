@@ -7521,6 +7521,39 @@ mod tests {
         probe("after-fault");
     }
 
+    /// A secrets-mount slot S is read before the anchor G above it, as an unmemoised walk reads it, so a
+    /// fault on S fails closed. When G is reached S turns unreadable: a snapshot that had read S reuses it.
+    #[test]
+    fn snapshot_reads_a_mount_slot_before_the_anchor_above_it() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        let props = vec![
+            inh_def("value", vec![Subject::Public], vec![Subject::Public]),
+            inh_def("p", vec![Subject::Public], vec![Subject::Public]),
+        ];
+        exec.ctx.registry.insert("ws", "decl", verb_with("alice", props.clone()));
+        let dv = verb_with("alice", props);
+        let slot = "ws/w1/secrets/k";
+        let bound = "ws/w1/secrets/k/c";
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, slot, "alice", &[("p", "P")]);
+        seed(&exec, bound, "alice", &[("body", "x")]);
+        let park = fs.park_next_get_attrs("ws");
+        let got = std::thread::scope(|s| {
+            let h = s.spawn(|| super::try_load_object_snapshot(&exec.ctx, bound, bound, &dv, &alice()));
+            assert!(park.wait_reached(std::time::Duration::from_secs(20)), "the snapshot never read the anchor, so the cell proves nothing");
+            fs.fail_get_attrs(slot);
+            park.release();
+            h.join().expect("snapshot thread")
+        });
+        let d = got.expect("the slot was read before the anchor, so its later read is the snapshot's own memo");
+        assert_eq!(d.inherited.get("p").map(|v| v.0.as_str()), Some(slot), "control: p is inherited from the slot");
+    }
+
     /// The inherited values a snapshot reports over a mixed ancestry: held at several depths, one holder
     /// refused by its `$policy`, one member refused by the declaration's ACL.
     #[test]
