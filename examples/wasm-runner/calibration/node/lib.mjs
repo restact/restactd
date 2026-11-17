@@ -18,6 +18,7 @@ export const here = dirname(fileURLToPath(import.meta.url));
 export const imports = {
   'restactd:wasm-runner/fuel': fuel, 'rest-act:plugin/host': host, 'rest-act:plugin/event': stubs.event,
   'rest-act:plugin/identity': stubs.identity, 'rest-act:plugin/llm': stubs.llm, 'rest-act:plugin/object': stubs.object,
+  'rest-act:plugin/request': stubs.request, 'rest-act:plugin/response': stubs.response,
   'wasi:cli/environment': environment, 'wasi:cli/exit': exit, 'wasi:cli/stderr': stderr, 'wasi:cli/stdin': stdin, 'wasi:cli/stdout': stdout,
   'wasi:cli/terminal-input': terminalInput, 'wasi:cli/terminal-output': terminalOutput, 'wasi:cli/terminal-stderr': terminalStderr,
   'wasi:cli/terminal-stdin': terminalStdin, 'wasi:cli/terminal-stdout': terminalStdout,

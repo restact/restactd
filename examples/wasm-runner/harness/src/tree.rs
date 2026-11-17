@@ -1,4 +1,4 @@
-//! A composition tree's fuel, from the host's side (ADR-0162 H16). The ledger is the reference
+//! A composition tree's fuel, from the host's side (ADR-0162 H18). The ledger is the reference
 //! algorithm a host ports; [`Tree`] drives a whole tree through the runner pair on it, and
 //! [`DirectTree`] drives a tree natively on any [`Fuel`], so a test can hold the ledger to restactd's
 //! own algorithm ([`Restactd`]). It does not run the pair: comparing the pair with a native run is
@@ -20,7 +20,7 @@ use crate::pair::Pair;
 
 pub type FrameId = usize;
 
-/// `Tree` is H16. `PerFrame` is a host without the ledger: every frame gets its verb's own fuel,
+/// `Tree` is H18. `PerFrame` is a host without the ledger: every frame gets its verb's own fuel,
 /// nothing is lent or settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -57,7 +57,7 @@ impl Ledger {
         Self { mode, budget, pool: budget, held: Vec::new(), events: Vec::new() }
     }
 
-    /// H16 step 2: the frame's grant is `min(pool, verb fuel)`. `None` when that is 0.
+    /// H18 step 2: the frame's grant is `min(pool, verb fuel)`. `None` when that is 0.
     pub fn start(&mut self, verb: &str, verb_fuel: u64) -> Option<(FrameId, u64)> {
         if self.mode == Mode::PerFrame {
             return self.start_fresh(verb, verb_fuel);
@@ -87,7 +87,7 @@ impl Ledger {
         (frame, fuel)
     }
 
-    /// H16 step 3a: the frame lends `min(lent, held)` to the tree and holds nothing.
+    /// H18 step 3a: the frame lends `min(lent, held)` to the tree and holds nothing.
     pub fn lend(&mut self, frame: FrameId, lent: u64) -> u64 {
         let taken = match self.mode {
             Mode::Tree => {
@@ -102,7 +102,7 @@ impl Ledger {
         taken
     }
 
-    /// H16 step 3d: the frame resumes with what the pool still holds of its loan.
+    /// H18 step 3d: the frame resumes with what the pool still holds of its loan.
     pub fn reclaim(&mut self, frame: FrameId, loan: u64) -> u64 {
         let back = match self.mode {
             Mode::Tree => {
@@ -117,7 +117,7 @@ impl Ledger {
         back
     }
 
-    /// H16 step 4: what the frame did not use goes back to the pool, never more than it holds.
+    /// H18 step 4: what the frame did not use goes back to the pool, never more than it holds.
     pub fn settle(&mut self, frame: FrameId, left: u64) {
         let credited = match self.mode {
             Mode::Tree => {
@@ -143,7 +143,7 @@ impl Ledger {
     pub fn budget(&self) -> u64 {
         self.budget
     }
-    /// H16 step 6. Whatever a frame held and never settled counts as spent.
+    /// H18 step 6. Whatever a frame held and never settled counts as spent.
     pub fn consumed(&self) -> u64 {
         self.budget - self.pool
     }
@@ -302,7 +302,7 @@ impl Tree {
         reply.result.map_err(|e| (e.code, e.message))
     }
 
-    /// `fuel.compose` from `caller`, which has `lent` to spend on the child: H16 step 3.
+    /// `fuel.compose` from `caller`, which has `lent` to spend on the child: H18 step 3.
     pub fn fuel_compose(&self, caller: FrameId, verb: &str, input: &[u8], lent: u64) -> (Result<Vec<u8>, Failure>, u64) {
         let loan = self.ledger().lend(caller, lent);
         let reply = self.checked(verb).and_then(|_| self.run_frame(verb, input).and_then(Self::answer));

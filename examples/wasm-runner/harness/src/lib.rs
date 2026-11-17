@@ -2,7 +2,7 @@
 //!
 //! - [`artifact`]: where the components are loaded from.
 //! - [`frame`]: the frame and envelope byte layouts.
-//! - [`doubles`]: deterministic stand-ins for the six host interfaces, with a call trace.
+//! - [`doubles`]: deterministic stand-ins for the eight host interfaces, with a call trace.
 //! - [`pair`]: the compiler and runtime builds, driven one frame at a time.
 //! - [`tree`]: a composition tree's fuel ledger and the driver that runs a tree through the pair.
 //! - [`direct`]: a verb run natively in restactd's engine shape, the reference for parity.

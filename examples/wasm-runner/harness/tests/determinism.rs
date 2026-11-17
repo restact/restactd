@@ -12,6 +12,7 @@ fn fresh_compilers_under_different_seeds_and_clocks_give_identical_artifacts() {
         ("demo", fixtures::demo()),
         ("word_count", fixtures::word_count()),
         ("probe", fixtures::probe()),
+        ("http_probe", fixtures::http_probe()),
         ("padded", fixtures::padded_by_data(100_000)),
     ] {
         let one = Pair::get().validate_in(&wasm, &a).unwrap_or_else(|e| panic!("{name}: {}: {}", e.code, e.message));

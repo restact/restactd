@@ -1,4 +1,4 @@
-//! A composition tree shares one fuel budget (ADR-0162 H16). The runtime build lends its frame's
+//! A composition tree shares one fuel budget (ADR-0162 H18). The runtime build lends its frame's
 //! fuel to the host through `restactd:wasm-runner/fuel` when its verb composes, takes back what the
 //! host hands it, and reports what it did not use when it ends. The host's ledger turns that into the
 //! rule restactd keeps natively: one pool per tree, every frame under its own verb's fuel.
@@ -51,14 +51,16 @@ fn the_runtime_build_imports_fuel_and_not_compose() {
         !imports.iter().any(|i| i.starts_with("rest-act:plugin/compose")),
         "the runtime build serves the verb's compose itself and must not import it: {imports:?}"
     );
-    // The standard world minus compose, plus the WASI interfaces the runtime build's own code pulls
-    // in: nothing else may appear or go missing, or a verb's world would stop being linkable.
+    // The verb-facing world minus compose, plus `fuel` and the WASI interfaces the runtime build's own
+    // code pulls in: nothing else may appear or go missing, or a verb's world would stop being linkable.
     let want = [
         "rest-act:plugin/event@0.1.0",
         "rest-act:plugin/host@0.1.0",
         "rest-act:plugin/identity@0.1.0",
         "rest-act:plugin/llm@0.1.0",
         "rest-act:plugin/object@0.1.0",
+        "rest-act:plugin/request@0.1.0",
+        "rest-act:plugin/response@0.1.0",
         "rest-act:plugin/types@0.1.0",
         FUEL_IMPORT,
     ];

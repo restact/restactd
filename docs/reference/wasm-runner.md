@@ -11,11 +11,11 @@ The pair is in the `restactd-runners` tarball (see [Install](../start/install.md
 | File | What it is | When a host loads it |
 |---|---|---|
 | `wasm_compiler.wasm` | Wasmtime with Cranelift and Pulley. Handles frame mode `0x02` (VALIDATE) only. Its world is `plugin`. | When a verb is deployed. |
-| `wasm_runner.wasm` | Wasmtime's runtime and Pulley, no Cranelift. Handles frame mode `0x01` (RUN) only. Its world is `restactd:wasm-runner/runner`. | On every invocation. |
+| `wasm_runner.wasm` | Wasmtime's runtime and Pulley, no Cranelift. Handles frame modes `0x01` (RUN) and `0x03` (RUN HTTP). Its world is `restactd:wasm-runner/runner`. | On every invocation. |
 | `wasm-runner.json` | Build facts: the Wasmtime version, both feature sets, the engine config, the frame versions, the worlds, the limit ceilings (including each build's declared maximum linear memory), the runner codes, and the `validate_trap` mapping of H14: the stderr markers, the capture size, and the code, status and text of each answer. | When pinning, and when computing cache keys. |
 | `SHA256SUMS` | The sha256 of the other three files. | When pinning. |
 
-Each build answers `internal` ("unsupported frame mode") to the other's mode. The two wasm file names are fixed: jco names the core modules it generates after them, so a rename breaks every consumer.
+Each build answers `internal` ("unsupported frame mode") to the other's modes. The two wasm file names are fixed: jco names the core modules it generates after them, so a rename breaks every consumer.
 
 ### SHA256SUMS
 
@@ -87,18 +87,29 @@ The fuel field is the frame's grant from the host's fuel ledger (see [Sharing fu
 
 The runner refuses a short header, an unknown version, a reserved byte that is not zero, and a fuel or memory value outside its range. Each refusal answers `internal` with fixed text.
 
+### RUN HTTP (mode 0x03, runtime build)
+
+The frame of an HTTP verb (a verb deployed with `http=true`, ADR-0161). The header, the artifact, the limits, the codes and the `invoke` export are exactly those of RUN. The one difference is that the verb is linked to `rest-act:plugin/request` and `rest-act:plugin/response`, which the runtime build forwards to its own imports, so the verb reaches the request and sets its response through the host. The answer is the verb's payload, the response body, and its shape is the same as RUN's. The status, headers and content type reach the host through the forwarded `response` calls, as in the script runners' mode `0x03`.
+
+A pair that knows this mode records it as `frame.mode_http` in `wasm-runner.json`; a pair without it answers `0x03` with `internal` "unsupported frame mode".
+
+The JavaScript runner's option bit `0x80` is not a wasm-runner mode bit: `0x81` and `0x83` answer `internal` "unsupported frame mode", and so does `0x03` sent to the compiler build.
+
 ### The two frames share nothing
 
 The envelope holds the hash, the import list, the function list and the artifact together. The run header holds everything a RUN needs. VALIDATE and RUN share no isolate, instance, process or cache, so a host may compile in one place and run in another, or store an envelope and run it days later. Nothing in either frame assumes otherwise.
 
 ### The runtime build's imports
 
-The runtime build's world, `restactd:wasm-runner/runner`, is defined in `examples/wasm-runner/wit-runner/`. It imports five of the host interfaces and forwards each call to them, as the caller:
+The runtime build's world, `restactd:wasm-runner/runner`, is defined in `examples/wasm-runner/wit-runner/`. It imports seven of the host interfaces and forwards each call to them, as the caller:
 
 ```text
 rest-act:plugin/host@0.1.0       rest-act:plugin/object@0.1.0     rest-act:plugin/event@0.1.0
-rest-act:plugin/llm@0.1.0        rest-act:plugin/identity@0.1.0
+rest-act:plugin/llm@0.1.0        rest-act:plugin/identity@0.1.0   rest-act:plugin/request@0.1.0
+rest-act:plugin/response@0.1.0
 ```
+
+The component model has no optional imports, so a host provides `request` and `response` on every RUN. They are linked into the verb only in mode `0x03`, and a `0x01` RUN never reaches them. A host that serves no HTTP verbs may provide them as stubs that fail.
 
 In place of `rest-act:plugin/compose@0.1.0` it imports one interface of its own, `restactd:wasm-runner/fuel@0.1.0`. The verb still imports and calls the standard `compose`, and the runner answers that call through `fuel`:
 
@@ -128,12 +139,12 @@ The verb inside the runner sees an inert WASI. It has no environment, no argumen
 3. The runner reads the component's top-level sections and checks every import against restactd's allowlist, before it compiles anything. A refused import answers `disallowed-import`.
 4. It compiles the component. A component Wasmtime cannot parse or validate answers `invalid-component`. An out-of-memory error Wasmtime returns from the compile answers `invalid-component` with restactd's memory text, the same text a trapped VALIDATE gets (see [VALIDATE that traps](#validate-that-traps)).
 5. It applies the limits restactd's pooling allocator would apply at compile time, which the runner has no pool to enforce. A component over them answers `invalid-component`.
-6. It links the component against the verb world the runtime build serves, `plugin-object-compose-event-llm`, the superset of the verb-facing interfaces, so a verb that imports `rest-act:plugin/compose` links. The runtime build's own world, `restactd:wasm-runner/runner`, is the runner's import contract with the host and is not what a verb links against. A member or version the verb world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`. An out-of-memory error from linking answers the memory text.
+6. It links the component against the verb world the runtime build serves, `plugin-object-compose-event-llm-http-handler`, the superset of the verb-facing interfaces restactd's deploy checks, so a verb that imports `rest-act:plugin/compose` links. The runtime build's own world, `restactd:wasm-runner/runner`, is the runner's import contract with the host and is not what a verb links against. A member or version the verb world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`. An out-of-memory error from linking answers the memory text.
 7. It reads the functions each imported instance's type declares from Wasmtime's component type, and refuses `internal` if that type and the import list name the imports differently. It serializes the artifact, hashes it and returns the envelope. An out-of-memory error from serializing answers the memory text.
 
-The runner serves only the `invoke` verb worlds: a component that imports `rest-act:plugin/request` or `rest-act:plugin/response` (an HTTP-shaped verb) is refused `disallowed-import`.
+VALIDATE does not look at the `http` declaration. A component that imports `rest-act:plugin/request` or `rest-act:plugin/response` is accepted, and its import and function lists carry them. The host applies the declaration rule (H16).
 
-The refusals and their wording are restactd's. A host makes the checks that depend on its own state from the returned import list and function list: an `llm` import with no connector, `llm` purity, the grants, and the per-function feature tokens.
+The refusals and their wording are restactd's. A host makes the checks that depend on its own state from the returned import list and function list: an `llm` import with no connector, the `http` declaration (H16), `llm` purity, the grants, and the per-function feature tokens.
 
 A test vector of import names, `examples/wasm-runner/tests/import-policy.json`, is shared by the runner's tests and a restactd unit test. It fails if the runner accepts an import restactd refuses, or if a host interface has no entry.
 
@@ -143,11 +154,12 @@ A test vector of import names, `examples/wasm-runner/tests/import-policy.json`, 
 2. If the hash differs from the header's expected hash, it answers `internal` "artifact integrity check failed". It deserializes the artifact only when the hashes match.
 3. If Wasmtime refuses the artifact for an incompatible version, feature set or setting, it answers `internal` "artifact incompatible with this runner". Running out of memory while loading answers `internal` "out of memory while loading the artifact".
 4. It re-checks the loaded component's imports against the allowlist. A refused import answers `internal` "artifact integrity check failed".
-5. It builds a fresh store, sets fuel and the memory cap from the header, and instantiates the verb against the forwarding linker.
-6. It calls `invoke` with the input. Each time the verb calls `compose`, the runner lends the store's fuel through `fuel.compose` and resumes with the fuel the host gives back, at most what it lent.
-7. It reports what is left of the store's fuel with `fuel.settle`, once, and then classifies the outcome.
+5. In mode `0x01`, if the artifact imports `rest-act:plugin/request` or `rest-act:plugin/response` (matched without the version), it answers `internal` "the artifact imports '<name>', which runs only in an HTTP frame (mode 0x03)". The cause is the host's choice of mode, not a damaged artifact, so the text differs from step 4's. No store exists yet, so there is no settle.
+6. It builds a fresh store, sets fuel and the memory cap from the header, and instantiates the verb against the forwarding linker. Mode `0x01` leaves `request` and `response` out of the linker; mode `0x03` links them.
+7. It calls `invoke` with the input. Each time the verb calls `compose`, the runner lends the store's fuel through `fuel.compose` and resumes with the fuel the host gives back, at most what it lent.
+8. It reports what is left of the store's fuel with `fuel.settle`, once, and then classifies the outcome.
 
-The settle in step 7 happens on every path once the store exists: a verb that returned, one that returned an error, one that ran out of fuel (the store then holds 0), one that trapped or hit a limit, and an instantiation that failed after the store was built. Before the store exists (a malformed header, a hash mismatch, an incompatible artifact) nothing ran and there is no settle; the host charges the whole grant.
+The settle in step 8 happens on every path once the store exists, in mode `0x01` and `0x03` alike: a verb that returned, one that returned an error, one that ran out of fuel (the store then holds 0), one that trapped or hit a limit, and an instantiation that failed after the store was built. Before the store exists (a malformed header, a hash mismatch, an incompatible artifact, or the mode refusal of step 5) nothing ran and there is no settle; the host charges the whole grant.
 
 Every RUN hashes the artifact, next to the deserialize, on the runner's own copy of the bytes. The hash runs outside inner fuel, so it costs wall-clock time that fuel does not count. The host's CPU deadline covers it. There is no cache of a verified result and no flag to skip the hash, so a header can never reach the deserialize unverified.
 
@@ -157,7 +169,7 @@ The store limits mirror restactd's: 1000 component instances and 1000 core insta
 
 | Code | Raised when |
 |---|---|
-| `internal` | The frame or a header is malformed, the mode belongs to the other build, VALIDATE has input, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. VALIDATE also answers it when an import name is so long that its function entry (`<import name>#<function>`) or the name itself exceeds 65,535 bytes, which the envelope's 16-bit length cannot carry, and when the import list and Wasmtime's component type disagree. |
+| `internal` | The frame or a header is malformed, the mode belongs to the other build or is unknown, VALIDATE has input, a `0x01` RUN of an artifact that imports `request` or `response`, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. VALIDATE also answers it when an import name is so long that its function entry (`<import name>#<function>`) or the name itself exceeds 65,535 bytes, which the envelope's 16-bit length cannot carry, and when the import list and Wasmtime's component type disagree. |
 | `invalid-component` | The component is over 10 MiB, is over the compiled-unit count or the 2048-instance cap, is not a valid component, exceeds restactd's pool limits, does not implement the verb world, or needs more memory to compile than the compiler build's 1024 MiB maximum (the message is `compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)`, restactd's own). |
 | `disallowed-import` | The component imports an interface restactd refuses, or one the verb world the runtime build serves does not provide. The message is `module imports forbidden interface '<name>'`. |
 | `cpu-budget` | The inner verb ran out of fuel. After a compose, a verb holds only the fuel the host gave back, so its children's use counts against it. |
@@ -193,14 +205,16 @@ A host that runs the wasm-runner follows these rules. MUST and SHOULD carry thei
 - **H7.** The host SHOULD treat `cpu-budget`, `memory-limit`, `trap` and `internal` returned by a wasm-runner frame as attested by the runner, and pass every other code through its own reserved-code gate.
 - **H8.** The host MUST derive grants from the VALIDATE import list after its own state checks.
 - **H15.** The host MUST refuse with `disallowed-import` a component whose function list names a separately tokened method the host does not implement, matching each entry's interface with its `@version` stripped, across every entry.
+- **H16.** After its `llm` connector check and before llm purity, H15 and the grants, the host MUST refuse a component whose import list names `rest-act:plugin/request` or `rest-act:plugin/response`, matched as `<namespace>:<package>/<interface>` with the `@version` stripped, naming the first such entry as declared: `403 disallowed-import` "module imports forbidden interface '<name>'" when the host does not advertise `verb-http-handler`, and `400 invalid-input` "the component imports <name> but is deployed without the http parameter (http=true)" when the deploy does not declare `http`. It applies the rule at every write that sets a verb's code or its `http` declaration.
+- **H17.** The host MUST send mode `0x03` for a verb whose record carries `http`, and `0x01` otherwise, on every entry that runs it (a route, a composition, a hook, a subscription or scheduled delivery, accessor dispatch, the MCP facet). It MUST provide `request` and `response` on every RUN, bound to that RUN's own frame state: the real request at the root and the synthetic view elsewhere (ADR-0161 D8), never shared with another instance. It applies ADR-0161's frame outcome rules to the answer as it does to its own HTTP verbs: the sticky setter refusal, the response checks, and the precedence of a trap or limit. With `verb-http-handler` not advertised, a stored HTTP verb answers `501` before it runs. H7 is unchanged: an `invalid-verb-response` in a wasm-runner answer is the verb's own and goes through the reserved-code gate, because the runner never mints it. A host MUST NOT take the script runners' attested-code list for this runner: a verb could then forge a `500` with any detail it likes.
 - **H9.** The host MUST pin both components by sha256 from the release, directly or through the sha256 of `SHA256SUMS`, check them at load, and never patch them.
 - **H10.** On a re-pin, the host misses the cache and recompiles from the component. A rewrite of the recorded hash that is conditional on the component hash is idempotent, because compiles are deterministic.
-- **H11.** The host MUST build the header only from its configuration, the verb record and the tree's fuel ledger (H16). The header's fuel is never more than the verb record's.
+- **H11.** The host MUST build the header only from its configuration, the verb record and the tree's fuel ledger (H18). The header's fuel is never more than the verb record's.
 - **H12.** The host SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the published compile times and its own deadline. The size cap does not bound VALIDATE's memory. A host whose memory budget is below the compiler's declared maximum also sets the cap from the published peaks, so that ordinary components are refused at the cap and not stopped by the platform's limit.
 - **H13.** The host SHOULD give a verb that requests no memory restactd's default of 32 MiB, so the verb behaves the same on both. The ceiling is the host's choice, up to the header's 512 MiB.
 - **H14.** The host SHOULD capture the compiler instance's `wasi:cli/stderr` for each VALIDATE, keeping at least the first 4 KiB and never failing a write. When the instance traps, it answers `invalid-component` with restactd's text at its default ceiling when the capture holds one of the out-of-memory markers that `wasm-runner.json` lists; `internal` with "the host could not compile the component" for any other trap, and for every trap when it captures nothing; and `internal` for either, when it is recompiling a stored component (H10). A deadline or a platform kill of the instance is the host's own outcome, not this rule's. Only the compiler's own code writes a marker, since VALIDATE never runs the component, and either answer refuses it.
-- **H16.** The host MUST keep one fuel ledger per composition tree, as described in [the next section](#sharing-fuel-across-a-composition-tree): the pool starts at the root verb's fuel; each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 sends no frame (the root's answers `429` `cpu-budget`, and a child's compose answers `cpu-budget` to its parent); `fuel.compose` returns to the pool at most the smaller of `lent` and what the frame holds, and gives back at most that amount; `fuel.settle` returns at most what the frame holds; and a frame that does not settle stays charged. A host MAY instead run in per-frame mode.
-- **H17.** The host MAY advertise `maxComputeUnits` only while it runs H16's ledger and every frame that can join the tree draws from that one pool in one unit. A host may charge frames that meter in another unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose frames are not all charged to the pool takes the draft's composition rule 3 exception and advertises nothing.
+- **H18.** The host MUST keep one fuel ledger per composition tree, as described in [the next section](#sharing-fuel-across-a-composition-tree): the pool starts at the root verb's fuel; each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 sends no frame (the root's answers `429` `cpu-budget`, and a child's compose answers `cpu-budget` to its parent); `fuel.compose` returns to the pool at most the smaller of `lent` and what the frame holds, and gives back at most that amount; `fuel.settle` returns at most what the frame holds; and a frame that does not settle stays charged. A host MAY instead run in per-frame mode.
+- **H19.** The host MAY advertise `maxComputeUnits` only while it runs H18's ledger and every frame that can join the tree draws from that one pool in one unit. A host may charge frames that meter in another unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose frames are not all charged to the pool takes the draft's composition rule 3 exception and advertises nothing.
 
 ## Sharing fuel across a composition tree
 
@@ -242,7 +256,7 @@ A host may answer `fuel.compose` by giving the child its verb's own fuel, return
 
 ### Trees with frames in another unit
 
-A host whose trees also contain frames metered in something other than Wasmtime fuel, such as interrupt ticks for a script verb, has no single unit for the pool. H17 lets it advertise `maxComputeUnits` only if it charges those frames to the pool at a fixed, deterministic rate. Otherwise it advertises none for a tree such a frame can join. How it meters those frames is its own decision.
+A host whose trees also contain frames metered in something other than Wasmtime fuel, such as interrupt ticks for a script verb, has no single unit for the pool. H19 lets it advertise `maxComputeUnits` only if it charges those frames to the pool at a fixed, deterministic rate. Otherwise it advertises none for a tree such a frame can join. How it meters those frames is its own decision.
 
 ## What Tier 2 means
 
@@ -269,6 +283,8 @@ A JavaScript host cannot cap an instance's memory from outside, so the declared 
 The default for a verb that requests no memory is 32 MiB (H13). The ceiling a host allows is its choice, up to 512 MiB.
 
 ## Calibration
+
+The sha256s in the figures below are those of the pair that was measured. The current pair, whose runtime build takes the HTTP handler world and whose compiler's typed check moves to it, has not been re-measured. The change adds no cost dimension: VALIDATE's compile cost does not depend on the two interfaces, and a `0x03` RUN adds only two interfaces to link and a host crossing per setter call.
 
 H6 and H12 depend on measured figures. They are in `examples/wasm-runner/calibration/results.json`, rendered here by `examples/wasm-runner/calibration/render.mjs`: every table, figure and list between the marker comments below is generated, and a hand edit there is overwritten. The key each figure comes from is in brackets.
 

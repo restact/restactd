@@ -11,7 +11,7 @@ use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::{OutputStream, Pollable, StreamError};
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use crate::bindings::{rest_act::plugin, runner, PluginObjectComposeEventLlmPre};
+use crate::bindings::{rest_act::plugin, runner, PluginObjectComposeEventLlmHttpHandlerPre};
 use crate::doubles::{Doubles, Trace};
 
 /// restactd's engine shape (`wasm_exec/lifecycle.rs`): the component model, fuel and epoch
@@ -273,6 +273,8 @@ pub fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
     // The runtime build imports `fuel` where a verb imports `compose`; a linker that offers both
     // serves either build, and a verb component can never name `fuel`.
     runner::restactd::wasm_runner::fuel::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::request::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::response::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     Ok(l)
 }
 
@@ -476,7 +478,7 @@ fn invoke_here(
     }
     let pre = linker
         .instantiate_pre(component)
-        .and_then(PluginObjectComposeEventLlmPre::new);
+        .and_then(PluginObjectComposeEventLlmHttpHandlerPre::new);
     let run = pre.and_then(|pre| {
         let inst = pre.instantiate(&mut store)?;
         inst.call_invoke(&mut store, &input.to_vec())
@@ -526,7 +528,7 @@ pub fn invoke_many(
             );
             store.limiter(|s| &mut s.caps);
             store.set_epoch_deadline(deadline_secs());
-            let inst = match linker.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmPre::new).and_then(|p| p.instantiate(&mut store)) {
+            let inst = match linker.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmHttpHandlerPre::new).and_then(|p| p.instantiate(&mut store)) {
                 Ok(i) => i,
                 Err(e) => return setup(format!("{e:#}")),
             };
@@ -549,7 +551,7 @@ fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
         return Inv::new("memory-limit", "memory limit exceeded");
     }
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
-        return Inv::new("cpu-budget", "cpu budget exhausted");
+        return Inv::new("cpu-budget", "CPU budget exhausted");
     }
     // The wasm stack is bounded guest memory, so restactd answers unbounded recursion memory-limit.
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::StackOverflow)) {

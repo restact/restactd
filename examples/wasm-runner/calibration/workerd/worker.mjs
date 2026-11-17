@@ -39,6 +39,8 @@ const imports = {
   'rest-act:plugin/event': family('event', ['publish']),
   'rest-act:plugin/identity': family('identity', ['actor', 'claim', 'groups', 'invoker', 'isAnonymous', 'roles', 'scopes', 'subject']),
   'rest-act:plugin/llm': family('llm', ['complete']),
+  'rest-act:plugin/request': family('request', ['header', 'method']),
+  'rest-act:plugin/response': family('response', ['setContentType', 'setHeader', 'setStatus']),
   'rest-act:plugin/object': family('object', ['get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'remove', 'removeAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'shape', 'shapeAt']),
   'wasi:cli/environment': { getEnvironment: () => [] },
   'wasi:cli/exit': { exit: (s) => { throw new Error(`exit ${JSON.stringify(s)}`); } },

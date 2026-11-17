@@ -30,6 +30,7 @@
     "magic": [82, 65],
     "mode_run": 1,
     "mode_validate": 2,
+    "mode_http": 3,
     "header_version": 1,
     "envelope_version": 2,
     "header_len": 52

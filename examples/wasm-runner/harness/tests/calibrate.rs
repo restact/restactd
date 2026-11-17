@@ -18,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use wasm_runner_harness::bindings::{rest_act::plugin, PluginObjectComposeEventLlmPre};
+use wasm_runner_harness::bindings::{rest_act::plugin, PluginObjectComposeEventLlmHttpHandlerPre};
 use wasm_runner_harness::calibration_shapes::{self as shapes, Burn, Pair as Adapt};
 use wasm_runner_harness::engine::{self, Env};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader};
@@ -143,7 +143,7 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
                 St { wasi: engine::wasi_ctx_capturing(&Env::default(), Some(&capture)), table: ResourceTable::new(), doubles: Doubles::default(), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
             );
             store.limiter(|s| &mut s.peaks);
-            let pre = l.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmPre::new).expect("link");
+            let pre = l.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmHttpHandlerPre::new).expect("link");
             let t = Instant::now();
             let out = pre.instantiate(&mut store).and_then(|i| i.call_invoke(&mut store, &frame));
             let wall = t.elapsed();

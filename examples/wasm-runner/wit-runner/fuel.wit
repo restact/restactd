@@ -19,9 +19,12 @@ interface fuel {
     settle: func(left: u64);
 }
 
-/// The runtime build's world: the standard plugin-object-compose-event-llm minus compose, plus fuel.
+/// The runtime build's world: the verb-facing plugin-object-compose-event-llm-http-handler minus
+/// compose, plus fuel. `request` and `response` are linked into a verb only in an HTTP frame.
 world runner {
     include rest-act:plugin/plugin-object-event@0.1.0;  // host, object, identity, event, export invoke
     import rest-act:plugin/llm@0.1.0;
+    import rest-act:plugin/request@0.1.0;
+    import rest-act:plugin/response@0.1.0;
     import fuel;
 }

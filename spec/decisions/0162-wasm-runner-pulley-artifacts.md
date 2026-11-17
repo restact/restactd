@@ -19,12 +19,15 @@ without changing them. **Amended** on 2026-11-13 by Christopher Byrd: D3, D12, D
 contract's H6, H12 and H14, for the compiler build's declared maximum, with the sentences in D1, D11,
 D13, the Alternatives and Residual risk that depend on them. **Amended** on 2026-11-17: D2, VALIDATE's
 envelope is version 2 and adds the function list, with the host contract's H15 (requested by Nathan
-Byrd in restactd#1502).
+Byrd in restactd#1502). **Amended** on 2026-11-17: D1, D2, D3, D6, D7 and the host contract's H16 and H17,
+for frame mode `0x03`, in which the runtime build runs an HTTP verb (ADR-0161), with the Alternatives,
+Consequences and Residual risk that depend on them (requested by Nathan Byrd in restactd#1494 and
+restactd#1498).
 
 **Proposed amendment, pending a maintainer's approval (2026-11-17, requested by Nathan Byrd in
-restactd#1503).** D1, D2, D6, D7 and the host contract's H5 and H11 change, and H16 and H17 are new,
-so a host keeps one fuel budget for a composition tree. H17 is part of the proposal: a host may
-advertise `maxComputeUnits` only while it runs the H16 ledger and every frame that can join the tree
+restactd#1503).** D1, D2, D6, D7 and the host contract's H5 and H11 change, and H18 and H19 are new,
+so a host keeps one fuel budget for a composition tree. H19 is part of the proposal: a host may
+advertise `maxComputeUnits` only while it runs the H18 ledger and every frame that can join the tree
 draws from that one pool in one unit. The Alternatives, Consequences and Residual risk entries and
 the References change with them. The text below includes the proposal. It is not in force until a
 maintainer approves it, and on approval this paragraph becomes "Amended on <date> by <maintainer>".
@@ -57,10 +60,10 @@ workerd's, can stop a runaway instance.
   memory to the linker (D12):
   - `wasm_compiler.wasm` (feature `compiler`: Cranelift and Pulley) handles only mode `0x02`. Its
     world is the minimal `plugin` world.
-  - `wasm_runner.wasm` (no default features: runtime and Pulley) handles only mode `0x01`. Its world
-    is `restactd:wasm-runner/runner` (`examples/wasm-runner/wit-runner/`): the imports of
-    `plugin-object-compose-event-llm` without `compose`, plus the runner-private interface
-    `restactd:wasm-runner/fuel` (D6, H16).
+  - `wasm_runner.wasm` (no default features: runtime and Pulley) handles modes `0x01` and `0x03`. Its
+    world is `restactd:wasm-runner/runner` (`examples/wasm-runner/wit-runner/`): the imports of
+    `plugin-object-compose-event-llm-http-handler` without `compose` (ADR-0161 D24), plus the
+    runner-private interface `restactd:wasm-runner/fuel` (D6, H18).
   - Any other mode, or a mode sent to the other build, answers `internal`.
 - Both files, a `SHA256SUMS` and the committed `wasm-runner.json` (the Wasmtime version, both feature
   sets, the engine config, the frame versions, the limit ceilings and the runner codes) ship only in
@@ -92,7 +95,11 @@ workerd's, can stop a runaway instance.
     name the imports differently.
 - RUN: the script is a versioned header (the expected sha256, fuel, and memory bytes), then the
   artifact. The input follows the frame as the verb's input. The header stays version 1 with its
-  layout; its fuel is the frame's grant from the host's ledger (H16).
+  layout; its fuel is the frame's grant from the host's ledger (H18).
+- RUN HTTP, mode `0x03`, takes the same header and artifact as RUN. The verb reaches the request and sets
+  its response only through the forwarded `request` and `response` imports, so the answer is the verb's
+  payload, as in the script runners' `0x03` (ADR-0161 D16). The JavaScript runner's option bit `0x80` is
+  not a wasm-runner mode bit: `0x81` and `0x83` answer `internal`.
 - The two frames share nothing. The envelope carries the hash, the import list, the function list and the
   artifact together, and the run header carries everything a RUN needs. A host may compile in another isolate
   or process, or at another time, and nothing in either frame may assume otherwise.
@@ -103,7 +110,8 @@ workerd's, can stop a runaway instance.
 
 - The order is: the size cap (10 MiB); the compiled-unit count and instance cap; a top-level parse; restactd's import allowlist
   (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`), applied before any compile; a compile; a typed world
-  check against the superset world; the imported-function list read from Wasmtime's type; serialize; hash.
+  check against `plugin-object-compose-event-llm-http-handler`, the world restactd's deploy checks; the
+  imported-function list read from Wasmtime's type; serialize; hash.
 - The refusals are restactd's: `invalid-component` and `disallowed-import`.
 - VALIDATE refuses restactd's compiled-unit count at its default (50,000) and the 2048 flattened-instance cap,
   after the size cap and before compiling, from the same source file as restactd, by the maintainers' ruling
@@ -126,7 +134,8 @@ workerd's, can stop a runaway instance.
   restactd's figure is resident growth, which its data-segment limit does not count the same way, so the
   width of each band near the ceiling is estimated, not measured.
 - The host makes the checks that depend on its own state from the returned import list and function
-  list: an `llm` import with no connector, llm purity, the grants, and the per-function feature tokens.
+  list: an `llm` import with no connector, the `http` declaration (H16), llm purity, the grants, and the
+  per-function feature tokens.
 - A vector of import names, shared by the runner's tests and a restactd unit test, fails when the
   runner accepts an import restactd refuses, or when a host interface has no entry.
 
@@ -165,12 +174,19 @@ workerd's, can stop a runaway instance.
 - The runner mints `cpu-budget`, `memory-limit`, `trap` and `internal`. An inner verb that returns
   one of them, other than an error a forwarded import handed it in this frame, gets `invalid-input`
   with ADR-0147's sentence. Other codes pass to the host's gate.
+- A `0x01` RUN refuses an artifact that imports `rest-act:plugin/request` or `rest-act:plugin/response`,
+  matched without the version, with `internal` and "the artifact imports '<name>', which runs only in an
+  HTTP frame (mode 0x03)", after the integrity re-check and before it links the verb. In `0x01`, the
+  inner linker defines neither interface.
 
 **D7 — Imports.**
 
-- The runtime build forwards `host`, `object`, `event`, `llm` and `identity` to its own imports, and
-  the verb's `compose` through `fuel.compose`. No verb can import `fuel`: the import allowlist
-  refuses every interface outside `rest-act:plugin` and the permitted `wasi:` ones.
+- The runtime build forwards seven interfaces (`host`, `object`, `event`, `llm`, `identity`, `request`,
+  `response`) to its own imports, and the verb's `compose` through `fuel.compose`. It links `request` and
+  `response` into the verb only in `0x03`. A host provides `request` and `response` on every RUN, because
+  the component model has no optional imports, and a host that serves no HTTP verbs may provide them as
+  stubs that fail. No verb can import `fuel`: the import allowlist refuses every interface outside
+  `rest-act:plugin` and the permitted `wasi:` ones.
 - Inner WASI is inert and mirrors restactd's verb context and ADR-0154:
   - no environment, arguments or preopens; stdin at end-of-file; stdout and stderr discarded under
     the write caps
@@ -207,12 +223,31 @@ workerd's, can stop a runaway instance.
 - H15 MUST refuse with `disallowed-import` a component whose function list names a separately tokened
   method the host does not implement, matching each entry's interface with its `@version` stripped,
   across every entry (D2).
+- H16 MUST, after its `llm` connector check and before llm purity, H15 and the grants, refuse a component
+  whose import list names `rest-act:plugin/request` or `rest-act:plugin/response`, matched as
+  `<namespace>:<package>/<interface>` with the `@version` stripped, naming the first such entry as
+  declared:
+  - `403 disallowed-import`, "module imports forbidden interface '<name>'", when the host does not
+    advertise `verb-http-handler`;
+  - `400 invalid-input`, "the component imports <name> but is deployed without the http parameter
+    (http=true)", when the deploy does not declare `http`.
+
+  It applies the rule at every write that sets a verb's code or its `http` declaration.
+- H17 MUST send mode `0x03` for a verb whose record carries `http`, and `0x01` otherwise, on every entry
+  that runs it. It MUST provide `request` and `response` on every RUN, bound to that RUN's own frame
+  state: the real request at the root and the synthetic view elsewhere (ADR-0161 D8), never shared with
+  another instance. It applies ADR-0161's frame outcome rules to the answer as to its own HTTP verbs: the
+  sticky setter refusal, the response checks, and the precedence of a trap or limit. With
+  `verb-http-handler` not advertised, a stored HTTP verb answers `501` before it runs. H7 is unchanged:
+  an `invalid-verb-response` in a wasm-runner answer is the verb's own and goes through the reserved-code
+  gate, because the runner never mints it. A host MUST NOT take the script runners' attested-code list
+  for this runner: a verb could then forge a `500` with any detail it likes.
 - H9 MUST pin both components by sha256 from the release, directly or through the sha256 of
   `SHA256SUMS`, check them at load, and never patch them.
 - H10 On a re-pin, misses the cache and recompiles from the component. A rewrite of the recorded hash
   that is conditional on the component hash is idempotent, because compiles are deterministic.
 - H11 MUST build the header only from its configuration, the verb record and the tree's fuel ledger
-  (H16). The header's fuel is never more than the verb record's.
+  (H18). The header's fuel is never more than the verb record's.
 - H12 SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the
   published compile times and its own deadline. The size cap does not bound VALIDATE's memory (D12). A
   host whose memory budget is below the compiler's declared maximum also sets the cap from the published
@@ -232,7 +267,7 @@ workerd's, can stop a runaway instance.
   compiler's own code writes a marker, since VALIDATE never runs the component, and either answer
   refuses it.
 
-- H16 MUST keep one fuel ledger per composition tree, as `docs/reference/wasm-runner.md` sets out:
+- H18 MUST keep one fuel ledger per composition tree, as `docs/reference/wasm-runner.md` sets out:
   - the pool starts at the root verb's fuel;
   - each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 sends no
     frame: the root's answers `429` `cpu-budget`, and a child's compose answers `cpu-budget` to its
@@ -244,7 +279,7 @@ workerd's, can stop a runaway instance.
 
   A host MAY instead run in per-frame mode: each frame gets its verb's fuel, `back` equals `lent`,
   and `settle` is ignored.
-- H17 MAY advertise `maxComputeUnits` only while it runs H16's ledger and every frame that can join
+- H19 MAY advertise `maxComputeUnits` only while it runs H18's ledger and every frame that can join
   the tree draws from that one pool in one unit. A host may charge frames that meter in another
   unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose frames are
   not all charged to the pool takes the draft's composition rule 3 exception and advertises nothing.
@@ -383,8 +418,20 @@ says so.
 - **Shipping the pair in the server tarballs and images.** Lost: 6 MB that restactd never loads.
 - **A new error code for integrity failures.** Lost: a registry change, and no client acts
   differently from `internal`.
-- **The superset world for the compiler.** Lost: it gives hosts six interfaces to deny for a
+- **The superset world for the compiler.** Lost: it gives hosts eight interfaces to deny for a
   component that never calls them.
+- **A third build for HTTP verbs.** Lost: about 3 MB, a third pinned file name and calibration, and a
+  per-verb choice of build, to spare a host two imports it already gives the script runners.
+- **Buffering the response in the runner.** Lost: it copies ADR-0161 D11's record-dependent checks into
+  the runner, `request.header` still needs the host, and the answer would differ from the script
+  runners'.
+- **VALIDATE that knows the `http` declaration.** Lost: the verdict would depend on host state, breaking
+  D10 and the H2 cache key, and changing `http` would force a recompile. H16 applies the rule from the
+  import list.
+- **Linking `request` and `response` in every mode.** Lost: a non-HTTP RUN of an HTTP component would
+  rely on the host refusing the calls, and a host could not tell the frames apart.
+- **The request carried in the frame.** Lost: the runner would copy ADR-0161 D8's declared-header and
+  synthetic-view rules, where forwarding keeps them in the host, as for the script runners.
 
 ## Consequences
 
@@ -396,12 +443,19 @@ says so.
 - A consumer that pins the sha256 of `SHA256SUMS` re-pins when `wasm-runner.json` alone changes.
 - A change to the pair's sha256s means re-measuring the calibration (D13).
 - A host that runs the ledger can advertise `maxComputeUnits` for Wasm verbs while every frame that
-  can join the tree draws from the one pool (H17), and a tree whose frames together spend more than
+  can join the tree draws from the one pool (H19), and a tree whose frames together spend more than
   the root's fuel ends with `cpu-budget`, which the edge answers `429`. A host that cannot bind
   `fuel` cannot instantiate the runtime build, so every consumer re-pins and binds it.
 - CI gains the wasm-runner's clippy, unit and harness tests, gated on changed paths and run nightly.
 - A new host interface in `HOST_INTERFACES` cannot land until the vector says whether the
   wasm-runner forwards it.
+- A host provides `request` and `response` to the runtime build on every RUN, and maps both runners'
+  `0x03` frames with one code path, keeping H7's attested codes for the wasm-runner.
+- The import vector marks `request` and `response` `host_rule: http`. A restactd unit test ties the
+  marker to restactd's own HTTP import rule.
+- The runtime build's own import list grows by two interfaces whenever its world follows the superset. A
+  future interface in the superset (for example a webhook interface) changes it again and needs a
+  vector verdict.
 
 ## Channel reach
 
@@ -433,17 +487,26 @@ Host-side and channel-neutral for restactd:
   `fuel.compose`. The host clamps both numbers to what the frame holds, so it cannot mint fuel, only
   return it early, and the rest of the tree can spend the budget while it keeps computing.
   `maxComputeUnits` binds honest frames only, and H6's deadline bounds the rest.
-- **A host that implements H16 wrongly overspends silently.** The harness's ledger and its scenario
+- **A host that implements H18 wrongly overspends silently.** The harness's ledger and its scenario
   tests are the executable reference.
 - **Hashing costs time on every RUN**, outside inner fuel. The published cost per MiB lets a host size
   its deadline.
 - **The import vector catches only listed names.** A new host interface is forced into it.
+- **A component broken twice.** A component that imports `request` or `response` without `http` and also
+  fails the link check is refused by the runner and host for the link failure, where restactd answers
+  its HTTP check first. Both refuse.
+- **restactd's HTTP import check matches a prefix**, so it answers an import named
+  `rest-act:plugin/requests` with the `http` refusal, where the runner refuses it as an undefined
+  interface.
+- **A host that shares frame state across instances.** It would show a callee the root's request or let
+  it set the root's status. The runner cannot detect this. H17 forbids it.
 
 ## References
 
-- restactd#1262, restactd#1257, restactd#1238, restactd#1503, stackumi/restact-js#27,
-  stackumi/restact-js#2 (its ADR 0002), restact-js ADR 0003
-- ADR-0024, ADR-0082, ADR-0119, ADR-0147, ADR-0154, ADR-0161
+- restactd#1262, restactd#1257, restactd#1238, restactd#1494, restactd#1498, restactd#1484, restactd#1503,
+  stackumi/restact-js#27, stackumi/restact-js#2 (its ADR 0002), restact-js ADR 0003 and ADR 0011 section 4,
+  stackumi/restact#142 and #145
+- ADR-0024, ADR-0082, ADR-0119, ADR-0147, ADR-0154, ADR-0161 (D3, D6, D8, D9, D11, D16, D23, D24)
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)
 - Wasmtime 50.0.1 source: `Component::deserialize` and `Engine::load_code_bytes`
