@@ -1265,12 +1265,27 @@ impl BridgeServer {
     /// A call to a discovered-verb tool: the caller's own discovery picks the entry, then the
     /// verb is invoked. Split out of `call_tool` (which needs a `RequestContext`) so it is
     /// testable.
+    #[cfg(test)]
     async fn call_discovered_verb_impl(
         &self,
         name: &str,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
+        self.call_discovered_verb_flagged(name, arguments, bearer)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// `call_discovered_verb_impl`, with the error's second half true when the name is no
+    /// longer in the caller's catalog: the caller's tool list is stale and must be re-read.
+    /// A listener stream is told here; `call_tool` tells the 2025-11-25 session.
+    async fn call_discovered_verb_flagged(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, (McpError, bool)> {
         // The caller's own discovery, fetched for this call: the host decides per
         // caller which verbs exist, so nothing is carried between requests.
         // Only the host the tool name addresses is fetched: another host being down or slow
@@ -1278,24 +1293,33 @@ impl BridgeServer {
         let targets = self.hosts_for_tool_name(name);
         let catalog = match self
             .refresh_catalog_for_tool(bearer, &targets, CatalogDocs::Callee)
-            .await?
+            .await
+            .map_err(|err| (err, false))?
         {
             Ok(catalog) => catalog,
             Err(result) => return Ok(result),
         };
         let Some(entry) = catalog.by_name.get(name).cloned() else {
-            return Err(McpError::invalid_params(
-                format!(
-                    "unknown tool: {name} (not in this caller's tool list; the host lists only \
-                     verbs you may read or invoke - check the bearer, or call invoke_verb with \
-                     the route)"
+            // A name that listed earlier can vanish when another route comes to share its
+            // encoding; telling the client to re-list is how it learns the new names.
+            self.listeners.notify_tools_list_changed();
+            return Err((
+                McpError::invalid_params(
+                    format!(
+                        "unknown tool: {name} (not in this caller's tool list; the host lists \
+                         only verbs you may read or invoke - check the bearer, or call \
+                         invoke_verb with the route)"
+                    ),
+                    None,
                 ),
-                None,
+                true,
             ));
         };
 
         let http = catalog.http_verb(entry.host, &entry.route);
-        self.call_dynamic_verb_with(&entry, http, arguments, bearer).await
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer)
+            .await
+            .map_err(|err| (err, false))
     }
 
     /// `call_dynamic_verb_with` for a plain verb.
@@ -1602,9 +1626,22 @@ impl ServerHandler for BridgeServer {
                 .map(Into::into);
         }
 
-        self.call_discovered_verb_impl(name, params.arguments, bearer)
-            .await
-            .map(Into::into)
+        match self.call_discovered_verb_flagged(name, params.arguments, bearer).await {
+            Ok(result) => Ok(result.into()),
+            Err((err, stale_list)) => {
+                if stale_list {
+                    // The listener streams were told by the flagged call; this reaches the
+                    // 2025-11-25 session's own peer.
+                    let legacy = context
+                        .protocol_version()
+                        .is_none_or(|version| version.has_initialize());
+                    if legacy {
+                        let _ = context.peer.notify_tool_list_changed().await;
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// M1: objects as MCP resources. `request.cursor` becomes the host's `pageToken`
@@ -9934,5 +9971,33 @@ mod tool_name_pin_tests {
             "the call reached the squatter's route: {:?}",
             requests.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
         );
+    }
+
+    /// A name that stopped being listed tells a listen stream to re-read the tool list.
+    #[tokio::test]
+    async fn an_unknown_tool_name_wakes_a_listen_stream() {
+        let host = mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                return json_reply(200, &json!({"service": {}, "verbs": []}));
+            }
+            json_reply(200, &json!({}))
+        })
+        .await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&host.url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        );
+        let mut slot = srv.listeners.acquire().expect("slot");
+        let result = bounded(srv.call_discovered_verb_impl("team-x_y__run", None, None)).await;
+        assert!(result.is_err(), "an unlisted name is an error");
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(2), slot.changed()).await;
+        assert_eq!(woke, Ok(true), "the listen stream was not told to re-list");
     }
 }

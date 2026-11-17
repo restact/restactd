@@ -63,6 +63,7 @@ mcp = [
     "dep:serde-saphyr",
     "dep:futures-util",
     "dep:libc",
+    "dep:ring",
     "reqwest/stream",
     "tokio/rt-multi-thread",
 ]
@@ -116,6 +117,8 @@ serde-saphyr = { version = "~2.1", default-features = false, features = ["deseri
 futures-util = { version = "0.3", optional = true }
 # `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
 libc = { version = "0.2", optional = true }
+# SHA-256 for tool-name suffixes (tools.rs); already in the tree through rustls, adds no crate.
+ring = { version = "0.17", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # geteuid, for the credentials file's owner check. Already in the tree through wasmtime.

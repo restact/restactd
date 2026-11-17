@@ -3,7 +3,6 @@
 //! schema every REST:ACT verb gets (verbs carry no schema of their own).
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
@@ -40,37 +39,26 @@ fn encode_route(route: &str) -> String {
     encoded
 }
 
-/// The single-host tool name for `route`: `encode_route` plus the M0 length-cap
-/// path — unchanged since M0 (see `truncate_if_needed`). Multi-host names go through
-/// `build_tool_name` instead, which host-prefixes and applies its own,
-/// prefix-aware length budget.
+/// The single-host tool name for `route` when nothing contests it: `encode_route`, truncated
+/// with a hash suffix past `MAX_NAME_LEN`. Multi-host names go through `build_tool_name`.
+#[cfg(test)]
 pub fn tool_name_for_route(route: &str) -> String {
-    let encoded = encode_route(route);
-    truncate_if_needed(encoded, route)
+    build_tool_name(route, None)
 }
 
-/// The MCP tool name for `route`, host-prefixed (`<host>--<encoded-route>`) when
-/// `host_name` is `Some` (multi-host mode; see `build_catalog`) — `None` is exactly
-/// `tool_name_for_route`, unchanged.
+/// The uncontested MCP tool name for `route`, host-prefixed (`<host>--<encoded-route>`) when
+/// `host_name` is `Some` (multi-host mode). `build_catalog` decides whether a name is
+/// contested and, if so, swaps it for `contested_name`.
 ///
-/// The prefix's length is subtracted from the truncation budget BEFORE truncating, so
-/// the FINAL name (prefix + body + hash suffix, when truncation kicks in) never
-/// exceeds `MAX_NAME_LEN` — reusing `tool_name_for_route`'s own fixed
-/// `TRUNCATED_PREFIX_LEN` budget here would let a host prefix push an
-/// already-at-the-cap name over 128 (a real residual: `tool_name_for_route` alone
-/// never knows a prefix is coming).
+/// The prefix counts against the length budget before truncating, so the final name never
+/// exceeds `MAX_NAME_LEN`.
 pub fn build_tool_name(route: &str, host_name: Option<&str>) -> String {
-    let Some(host_name) = host_name else {
-        return tool_name_for_route(route);
-    };
-
-    let prefix = format!("{host_name}--");
+    let prefix = host_name.map(|h| format!("{h}--")).unwrap_or_default();
     let encoded = encode_route(route);
     if prefix.chars().count() + encoded.chars().count() <= MAX_NAME_LEN {
         return format!("{prefix}{encoded}");
     }
-
-    let suffix = hash_suffix(route);
+    let suffix = format!("_{}", route_hash(route, host_name));
     let body_budget = MAX_NAME_LEN
         .saturating_sub(prefix.chars().count())
         .saturating_sub(suffix.chars().count());
@@ -79,29 +67,34 @@ pub fn build_tool_name(route: &str, host_name: Option<&str>) -> String {
 }
 
 const MAX_NAME_LEN: usize = 128;
-const TRUNCATED_PREFIX_LEN: usize = 118;
 
-/// An 8-hex-char hash of `route` (NOT the encoded name), prefixed with `_` — 9 chars
-/// total. Shared by `truncate_if_needed` (single-host) and `build_tool_name`
-/// (multi-host) so two long routes sharing an encoded prefix never collide silently
-/// under either path.
-fn hash_suffix(route: &str) -> String {
-    let mut hasher = std::hash::DefaultHasher::new();
-    route.hash(&mut hasher);
-    let hash = hasher.finish() as u32;
-    format!("_{hash:08x}")
+fn base_name_of(route: &str, host_name: &str, multi_host: bool) -> String {
+    build_tool_name(route, multi_host.then_some(host_name))
 }
 
-/// MCP tool names have no hard length limit in the spec, but 128 chars is a
-/// conservative bound several clients enforce in practice. Truncate to a stable
-/// prefix plus an 8-hex-char hash of the *original route* (not the encoded name) so
-/// two long routes sharing a 118-char encoded prefix don't collide silently.
-fn truncate_if_needed(encoded: String, route: &str) -> String {
-    if encoded.chars().count() <= MAX_NAME_LEN {
-        return encoded;
+/// The first 16 hex characters of SHA-256 over the route, preceded by the host name and a
+/// newline in multi-host mode (neither can contain one). A fixed-width cryptographic digest:
+/// an attacker cannot search for a colliding route quickly, and the value is the same on
+/// every Rust release.
+fn route_hash(route: &str, host_name: Option<&str>) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    if let Some(host) = host_name {
+        ctx.update(host.as_bytes());
+        ctx.update(b"\n");
     }
-    let prefix: String = encoded.chars().take(TRUNCATED_PREFIX_LEN).collect();
-    format!("{prefix}{}", hash_suffix(route))
+    ctx.update(route.as_bytes());
+    let digest = ctx.finish();
+    digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A contested name: `base` plus `_<route_hash>`, trimming the base (never the hash) to stay
+/// within `MAX_NAME_LEN`. A function of the route alone, so it cannot move when other routes
+/// come and go.
+fn contested_name(base: &str, route: &str, host_name: Option<&str>) -> String {
+    let suffix = format!("_{}", route_hash(route, host_name));
+    let max_base = MAX_NAME_LEN.saturating_sub(suffix.chars().count());
+    let trimmed: String = base.chars().take(max_base).collect();
+    format!("{trimmed}{suffix}")
 }
 
 /// The bridge's two built-in tool names — the forge (`deploy_verb`/`delete_verb`,
@@ -350,7 +343,7 @@ fn merge_path_param_into_schema(schema: &Arc<JsonObject>, template_route: &str) 
 /// property always wins in the merged schema (`merge_path_param_into_schema` inserts
 /// unconditionally) and any value the caller sends under that name is consumed as the
 /// routing argument and stripped before the verb ever sees `arguments` — never both.
-/// Matches `dedupe_name`'s existing stderr-warn-on-collision posture elsewhere in this
+/// Matches the catalog's contested-name stderr-warn-on-collision posture elsewhere in this
 /// file rather than failing catalog construction outright.
 fn warn_if_path_param_collision(schema: &Arc<JsonObject>, route: &str) {
     let collides = schema
@@ -440,9 +433,8 @@ pub fn build_catalog_with_gates(
         schemas: Option<&'a SchemaIndex>,
     }
 
-    // Flatten every host's routes into one list, then process in lexicographic route
-    // order so collision suffixes (`_2`, `_3`, ...) are deterministic across runs
-    // regardless of the discovery document's original verb ordering.
+    // Flatten every host's routes into one list, then sort by route so the tool
+    // list is ordered the same whatever the discovery document's verb ordering.
     let mut entries: Vec<Entry> = Vec::new();
     for hd in docs {
         for route_entry in &hd.doc.verbs {
@@ -460,11 +452,19 @@ pub fn build_catalog_with_gates(
     let ceilings: HashMap<usize, Option<Vec<String>>> =
         docs.iter().map(|hd| (hd.host, hd.doc.service.http_verb_header_ceiling())).collect();
 
-    let mut used_names: std::collections::HashSet<String> = RESERVED_NAMES
+    let reserved: std::collections::HashSet<String> = RESERVED_NAMES
         .iter()
         .chain(crate::mcp::admin_tools::ALL.iter())
         .map(|s| s.to_string())
         .collect();
+    // A name is held bare only by the one route that encodes to it. Every route sharing an
+    // encoded name (or one with a built-in) gets a route-derived suffix instead, so a name
+    // maps to the same route whichever other routes exist or sort first.
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for e in entries.iter().filter(|e| !e.verb.is_verify_gated()) {
+        *base_counts.entry(base_name_of(e.route, e.host_name, multi_host)).or_default() += 1;
+    }
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tools = Vec::with_capacity(entries.len());
     let mut by_name = HashMap::with_capacity(entries.len());
     let verbs: Vec<_> = entries.iter().map(|e| (e.host, e.route.to_string(), e.verb.clone())).collect();
@@ -482,12 +482,28 @@ pub fn build_catalog_with_gates(
         if verb.is_verify_gated() {
             continue;
         }
-        let base_name = if multi_host {
-            build_tool_name(route, Some(host_name))
+        let base_name = base_name_of(route, host_name, multi_host);
+        let name = if reserved.contains(&base_name) || base_counts.get(&base_name).copied().unwrap_or(0) > 1 {
+            let contested = contested_name(&base_name, route, multi_host.then_some(host_name));
+            eprintln!(
+                "restact mcp: tool name collision for route '{}': '{}' is shared, listing it as '{}'",
+                restact::output::sanitize_line(route),
+                restact::output::sanitize_line(&base_name),
+                restact::output::sanitize_line(&contested)
+            );
+            contested
         } else {
-            tool_name_for_route(route)
+            base_name
         };
-        let name = dedupe_name(base_name, route, &mut used_names);
+        // Only a 64-bit hash collision gets here; never replace the route that holds the name.
+        if !used_names.insert(name.clone()) {
+            eprintln!(
+                "restact mcp: tool name collision for route '{}': '{}' is already taken, route not listed",
+                restact::output::sanitize_line(route),
+                restact::output::sanitize_line(&name)
+            );
+            continue;
+        }
 
         let mut description = describe(verb, kind, route, host_name, multi_host);
         let route_schemas = schemas.and_then(|index| index.lookup(route, kind));
@@ -1939,54 +1955,6 @@ fn delete_object_success_result(path: &str) -> CallToolResult {
     result
 }
 
-/// Resolve `base_name` against the in-progress `used_names` set, appending `_2`,
-/// `_3`, ... until free. Warns to stderr on every collision (including against the
-/// reserved built-in tool names) so a route rename surfacing a new collision is
-/// noticeable in the bridge's logs, not just silently renumbered.
-fn dedupe_name(
-    base_name: String,
-    route: &str,
-    used_names: &mut std::collections::HashSet<String>,
-) -> String {
-    if used_names.insert(base_name.clone()) {
-        return base_name;
-    }
-    let mut suffix = 2u32;
-    loop {
-        // `base_name` may already be at (or very near) `MAX_NAME_LEN` — either from
-        // `tool_name_for_route`'s own truncate-and-hash-suffix path, or from
-        // `build_tool_name`'s host-prefix-aware budget — so gluing `_2`/`_3`/... on
-        // top without checking could push the TOTAL over the cap (a residual present
-        // since M0, since collision suffixing was never budget-aware before).
-        // `append_within_cap` reserves room for the suffix by trimming `base_name`'s
-        // tail first when needed, so this stays true regardless of which path built
-        // `base_name`.
-        let candidate = append_within_cap(&base_name, &format!("_{suffix}"));
-        if used_names.insert(candidate.clone()) {
-            eprintln!(
-                "restact mcp: tool name collision for route '{}': '{}' taken, using '{}'",
-                restact::output::sanitize_line(route),
-                restact::output::sanitize_line(&base_name),
-                restact::output::sanitize_line(&candidate)
-            );
-            return candidate;
-        }
-        suffix += 1;
-    }
-}
-
-/// Append `suffix` to `base`, trimming `base`'s trailing characters first if the
-/// combination would exceed `MAX_NAME_LEN` — see `dedupe_name`'s doc comment.
-fn append_within_cap(base: &str, suffix: &str) -> String {
-    let max_base_len = MAX_NAME_LEN.saturating_sub(suffix.chars().count());
-    if base.chars().count() <= max_base_len {
-        format!("{base}{suffix}")
-    } else {
-        let trimmed: String = base.chars().take(max_base_len).collect();
-        format!("{trimmed}{suffix}")
-    }
-}
-
 /// Appended to an HTTP verb's tool description: where its answer is read.
 const HTTP_RESULT_NOTE: &str = "\n\nThis verb answers as an HTTP handler: the result's structuredContent is \
 {status, location?, body?}. Read the verb's own output at structuredContent.body; status is the HTTP \
@@ -2482,6 +2450,31 @@ mod tests {
         // Stable across builds, whatever else is in the catalog.
         let again = name_to_route(&catalog_of(&["docs:q", SQUATTER, VICTIM]));
         assert_eq!(again.get("team-x_y__run_99d9192ccf366d42").map(String::as_str), Some(VICTIM));
+    }
+
+    #[test]
+    fn the_multi_host_suffix_hashes_the_host_name_a_newline_and_the_route() {
+        // `printf 'h\nroute' | sha256sum | cut -c1-16`
+        assert_eq!(route_hash("route", Some("h")), "e173987e7a8a690f");
+        assert_ne!(route_hash("route", Some("h")), route_hash("route", None));
+        // Two hosts serving the same route stay apart.
+        assert_ne!(route_hash("route", Some("h")), route_hash("route", Some("g")));
+    }
+
+    #[test]
+    fn a_contested_multi_host_name_is_host_prefixed_base_plus_the_host_route_hash() {
+        // The same route on two hosts has two host-prefixed names, so it is not contested.
+        let doc = doc_with_routes(&[("docs:a", VerbKind::Function)]);
+        let docs = vec![hd(0, "alpha", &doc), hd(1, "beta", &doc)];
+        let names = name_to_route(&build_catalog(&docs, true, true, true));
+        assert!(names.contains_key("alpha--docs__a") && names.contains_key("beta--docs__a"), "{names:?}");
+
+        // Two routes on one host that share an encoded name are both suffixed.
+        let doc = doc_with_routes(&[("docs:a!b", VerbKind::Function), ("docs:a$b", VerbKind::Function)]);
+        let names = name_to_route(&build_catalog(&[hd(0, "beta", &doc)], true, true, true));
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(!names.contains_key("beta--docs__a-b"), "{names:?}");
+        assert!(names.keys().all(|n| n.starts_with("beta--docs__a-b_") && hex16_suffix(n).is_some()), "{names:?}");
     }
 
     #[test]
