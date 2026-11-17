@@ -347,12 +347,13 @@ else
   fail "a command with --branch after the URL was rewritten (now: $(cat "$BR")), or --check accepted it"
 fi
 # A line that already carries an old --tag is not exactly the command, so the writer leaves it
-# alone (byte for byte, never adding a --rev beside it) and --check refuses it.
+# alone (byte for byte, never adding a --rev beside it) and --check refuses it. The pins file
+# itself is written, so it is left out of the comparison.
 mk_tree up2
 find "$TMP/up2/plugins/restact-client" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
 cp -r "$TMP/up2/plugins/restact-client" "$TMP/up2-orig"
 run_up up2 "$REV" >/dev/null 2>&1 || true
-if diff -r "$TMP/up2-orig" "$TMP/up2/plugins/restact-client" >/dev/null && ! run_up up2 "$REV" --check >/dev/null 2>&1; then
+if diff -r -x restact-pins.env "$TMP/up2-orig" "$TMP/up2/plugins/restact-client" >/dev/null && ! run_up up2 "$REV" --check >/dev/null 2>&1; then
   pass "write mode: a command carrying an old --tag is left alone, and --check refuses it"
 else
   fail "write mode: a command carrying an old --tag was rewritten, or --check accepted it"
