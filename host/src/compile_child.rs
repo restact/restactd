@@ -52,8 +52,7 @@ const EXIT_PARENT_GONE: i32 = 4;
 const EXIT_LIMIT: i32 = 5;
 const EXIT_PANIC: i32 = 6;
 pub(crate) const EXIT_MAPPING: i32 = 7;
-/// Stub for the tests in tests/compile_child_domain_tests.rs: the fatal confinement-apply exit.
-#[allow(dead_code)]
+/// The domain is `required` and the child could not apply it (ADR-0177).
 pub(crate) const EXIT_CONFINEMENT: i32 = 8;
 const EXIT_BAD_REQUEST: i32 = 1;
 
@@ -595,15 +594,16 @@ impl ChildConfig {
         }
     }
 
-    #[allow(dead_code)]
+    /// How the child confines itself (ADR-0177).
     pub(crate) fn domain(mut self, d: ChildDomain) -> Self {
         self.domain = d;
         self
     }
 
-    /// Debug builds only: hands the child `RESTACT_TEST_COMPILE_CHILD=<v>`.
-    #[cfg(debug_assertions)]
-    #[allow(dead_code)]
+    /// Debug builds only: hands the child `RESTACT_TEST_COMPILE_CHILD=<v>`, so a test can reach a child failure a
+    /// healthy kernel never produces. A release build never reads the variable, since an environment variable must
+    /// not be able to switch a safety control off.
+    #[cfg(all(test, debug_assertions))]
     pub(crate) fn test_seam(mut self, v: &str) -> Self {
         self.test_seam = Some(v.to_string());
         self
@@ -677,35 +677,65 @@ impl ChildConfig {
     }
 }
 
-/// Stub: the compile child's Landlock mode, carried in the request header.
-#[allow(dead_code)]
+/// The compile child's own Landlock domain (ADR-0177): read on its own `/proc/<pid>` and nothing else, so even
+/// in-process, where no worker domain exists, an escaped compile cannot read the server's `/proc/<ppid>/environ`.
+/// Carried in the request header, never the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChildDomain {
+    /// No domain.
     Off,
+    /// Apply it when the kernel can; compile unconfined when it cannot.
     BestEffort,
+    /// Apply it; a failure is fatal to the child.
     Required,
 }
 
-#[allow(dead_code)]
 impl ChildDomain {
     pub(crate) fn byte(self) -> u8 {
-        todo!("ChildDomain::byte")
+        match self {
+            ChildDomain::Off => 0,
+            ChildDomain::BestEffort => 1,
+            ChildDomain::Required => 2,
+        }
     }
-    pub(crate) fn from_byte(_b: u8) -> Option<Self> {
-        todo!("ChildDomain::from_byte")
+
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
+        Some(match b {
+            0 => ChildDomain::Off,
+            1 => ChildDomain::BestEffort,
+            2 => ChildDomain::Required,
+            _ => return None,
+        })
     }
 }
 
-/// Stub: `RESTACT_WORKER_CONFINEMENT` to the child's mode (ADR-0177 D7).
-#[allow(dead_code)]
-pub(crate) fn child_domain(_process_isolation: bool, _variable: Option<&str>) -> ChildDomain {
-    todo!("child_domain")
+/// `RESTACT_WORKER_CONFINEMENT` to the child's mode. Under isolation the child follows the variable, and an
+/// unset or unrecognised one is `required` (boot refuses a junk value before it gets here). In-process there is
+/// no worker to refuse on, so the child is best-effort and only an explicit `off` turns it off.
+pub(crate) fn child_domain(process_isolation: bool, variable: Option<&str>) -> ChildDomain {
+    match (process_isolation, variable) {
+        (_, Some("off")) => ChildDomain::Off,
+        (true, Some("best-effort")) => ChildDomain::BestEffort,
+        (true, _) => ChildDomain::Required,
+        (false, _) => ChildDomain::BestEffort,
+    }
 }
 
-/// Stub: the request `compile_in_child` sends.
-#[allow(dead_code)]
-pub(crate) fn compile_request(_cfg: &ChildConfig, _key: &[u8; 32], _module: &[u8]) -> Zeroizing<Vec<u8>> {
-    todo!("compile_request")
+/// The request `compile_in_child` sends for `module`.
+pub(crate) fn compile_request(cfg: &ChildConfig, key: &[u8; 32], module: &[u8]) -> Zeroizing<Vec<u8>> {
+    encode_request(&Request {
+        mode: Mode::Compile,
+        mem_bytes: cfg.memory_mb << 20,
+        cpu_seconds: cfg.cpu_seconds,
+        wall_ms: u32::try_from((u64::from(cfg.cpu_seconds) * 2 + 1) * 1000 + 5000).unwrap_or(u32::MAX),
+        count_limit: cfg.count_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+        parallel: cfg.parallel,
+        artifact_cap: cfg.artifact_cap,
+        key,
+        ppid: std::process::id(),
+        domain: cfg.domain,
+        module,
+    })
 }
 
 fn child_command(exe: &Path, parallel: bool) -> Command {
@@ -750,6 +780,7 @@ struct Request<'a> {
     artifact_cap: u64,
     key: &'a [u8; 32],
     ppid: u32,
+    domain: ChildDomain,
     module: &'a [u8],
 }
 
@@ -769,6 +800,7 @@ fn encode_request(r: &Request<'_>) -> Zeroizing<Vec<u8>> {
     v.extend_from_slice(&r.artifact_cap.to_le_bytes());
     v.extend_from_slice(r.key);
     v.extend_from_slice(&r.ppid.to_le_bytes());
+    v.push(r.domain.byte());
     if matches!(r.mode, Mode::Compile) {
         v.extend_from_slice(&(r.module.len() as u32).to_le_bytes());
         v.extend_from_slice(r.module);
@@ -785,19 +817,7 @@ pub(crate) fn compile_in_child(
     opts: DriveOptions,
     handoff: impl FnOnce(Result<Vec<u8>, CompileFailure>) -> Result<wasmtime::component::Component, CompileFailure>,
 ) -> Result<wasmtime::component::Component, CompileFailure> {
-    let req = Request {
-        mode: Mode::Compile,
-        mem_bytes: cfg.memory_mb << 20,
-        cpu_seconds: cfg.cpu_seconds,
-        wall_ms: u32::try_from((u64::from(cfg.cpu_seconds) * 2 + 1) * 1000 + 5000).unwrap_or(u32::MAX),
-        count_limit: cfg.count_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
-        parallel: cfg.parallel,
-        artifact_cap: cfg.artifact_cap,
-        key,
-        ppid: std::process::id(),
-        module: bytes,
-    };
-    let input = encode_request(&req);
+    let input = compile_request(cfg, key, bytes);
     let (mem_mb, cpu_s, cap) = cfg.limits();
     drive_then(cfg.command(), &input, opts, |d| {
         let class = d.class();
@@ -906,6 +926,7 @@ pub(crate) fn probe(exe: &Path, mode: ProbeMode) -> Result<ProbeReport, ProbeErr
         artifact_cap: 0,
         key: &key,
         ppid: std::process::id(),
+        domain: ChildDomain::Off,
         module: &[],
     };
     let input = encode_request(&req);
@@ -957,10 +978,11 @@ struct Header {
     artifact_cap: u64,
     key: Zeroizing<[u8; 32]>,
     ppid: u32,
+    domain: ChildDomain,
 }
 
 fn read_header(stdin: &mut impl Read) -> Option<Header> {
-    let mut b = [0u8; 6 + 1 + 8 + 4 + 4 + 4 + 1 + 8 + 32 + 4];
+    let mut b = [0u8; 6 + 1 + 8 + 4 + 4 + 4 + 1 + 8 + 32 + 4 + 1];
     stdin.read_exact(&mut b).ok()?;
     if &b[..6] != REQUEST_MAGIC {
         return None;
@@ -977,6 +999,7 @@ fn read_header(stdin: &mut impl Read) -> Option<Header> {
         2 => Mode::ProbeTight,
         _ => return None,
     };
+    let domain = ChildDomain::from_byte(b[72])?;
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&b[36..68]);
     Some(Header {
@@ -989,6 +1012,7 @@ fn read_header(stdin: &mut impl Read) -> Option<Header> {
         artifact_cap: u64_at(28),
         key,
         ppid: u32_at(68),
+        domain,
     })
 }
 
@@ -1075,10 +1099,47 @@ fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
     Ok((baseline, oom))
 }
 
+/// Whether the debug-only test seam `RESTACT_TEST_COMPILE_CHILD` names `value`. A release build is never steered
+/// by the environment.
+#[cfg(debug_assertions)]
+fn seam(value: &str) -> bool {
+    std::env::var("RESTACT_TEST_COMPILE_CHILD").is_ok_and(|v| v == value)
+}
+
+#[cfg(not(debug_assertions))]
+fn seam(_value: &str) -> bool {
+    false
+}
+
+/// Restrict this process to reading its own `/proc/<pid>` (ADR-0177). That is all a compile needs after the
+/// request is read: `vm_data_kib` and the maps check read `/proc/self`; the frame goes to the open stdout; threads,
+/// memory and `getrandom` need no path. Whatever else the compile probes for (`available_parallelism`'s cgroup
+/// files) degrades to a default. `Required` makes a failure fatal; `BestEffort` compiles unconfined, as a kernel
+/// without Landlock must still serve a development host.
+fn apply_domain(h: &Header) -> Result<(), i32> {
+    if h.domain == ChildDomain::Off {
+        return Ok(());
+    }
+    let applied = if seam("apply-fail") {
+        Err("compile child confinement: forced to fail by the test seam".to_string())
+    } else {
+        crate::confine::restrict_to_read_beneath(Path::new(&format!("/proc/{}", std::process::id())))
+    };
+    match applied {
+        Err(e) if h.domain == ChildDomain::Required => {
+            eprintln!("{e}");
+            Err(EXIT_CONFINEMENT)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn run_child() -> Result<(), i32> {
     let mut stdin = std::io::stdin().lock();
     let h = read_header(&mut stdin).ok_or(EXIT_BAD_REQUEST)?;
     let (baseline, oom) = set_limits(&h)?;
+    // Still single-threaded: a domain covers only the calling thread and the threads it creates afterwards.
+    apply_domain(&h)?;
     let wall = u64::from(h.wall_ms);
     std::thread::Builder::new()
         .spawn(move || {
@@ -1112,6 +1173,10 @@ fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
     // Not locked across the compile: the panic hook writes to stdout from whichever thread panics.
     let mut out = std::io::stdout();
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
+    if seam("report-proc") {
+        write_refused(&mut out, Refusal::Engine, &proc_report(h.ppid)).map_err(io)?;
+        return out.flush().map_err(io);
+    }
     if h.count_limit != 0 {
         if let Err((construct, msg)) = crate::wasm_exec::check_component_count(bytes, h.count_limit as usize) {
             let reason = if construct { Refusal::Construct } else { Refusal::Count };
@@ -1145,14 +1210,49 @@ fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
         write_refused(&mut out, Refusal::Artifact, "").map_err(io)?;
         return out.flush().map_err(io);
     }
+    // A maps file the child cannot read is a refusal, never a pass: an artifact whose memory could not be
+    // checked must not ship, and a confined child that lost the file would otherwise skip the check silently.
     #[cfg(target_os = "linux")]
-    if let Some(line) = std::fs::read_to_string("/proc/self/maps").ok().and_then(|m| uncounted_mapping(&m)) {
-        eprintln!("compile used an uncounted mapping: {line}");
-        return Err(EXIT_MAPPING);
+    {
+        let mut maps = match std::fs::read_to_string("/proc/self/maps") {
+            Ok(m) if !seam("maps-unreadable") => m,
+            Ok(_) => {
+                eprintln!("compile child could not read /proc/self/maps (test seam)");
+                return Err(EXIT_MAPPING);
+            }
+            Err(e) => {
+                eprintln!("compile child could not read /proc/self/maps: {e}");
+                return Err(EXIT_MAPPING);
+            }
+        };
+        if seam("maps-uncounted") {
+            maps.push_str("\n7f0000000000-7f0000001000 rw-s 00000000 00:00 0\n");
+        }
+        if let Some(line) = uncounted_mapping(&maps) {
+            eprintln!("compile used an uncounted mapping: {line}");
+            return Err(EXIT_MAPPING);
+        }
     }
     write_ok_header(&mut out, sealed.len() as u64).map_err(io)?;
     out.write_all(&sealed).map_err(io)?;
     out.flush().map_err(io)
+}
+
+/// What the child can still read, for the debug-only `report-proc` seam.
+#[cfg(debug_assertions)]
+fn proc_report(ppid: u32) -> String {
+    let state = |r: std::io::Result<Vec<u8>>| if r.is_ok() { "allowed" } else { "denied" };
+    format!(
+        "environ={} maps={} status={}",
+        state(std::fs::read(format!("/proc/{ppid}/environ"))),
+        state(std::fs::read("/proc/self/maps")),
+        state(std::fs::read("/proc/self/status")),
+    )
+}
+
+#[cfg(not(debug_assertions))]
+fn proc_report(_ppid: u32) -> String {
+    String::new()
 }
 
 /// Try `PROBE_ALLOC` bytes in 64 KiB pieces, kept until the total is reached: brk on the main thread,

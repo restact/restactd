@@ -327,12 +327,10 @@ fn resolve(p: &Path) -> PathBuf {
 mod imp {
     use super::{ConfinePlan, FsGrant, CRATE_MAX_ABI};
     use landlock::{
-        make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetError, RulesetStatus, Scope, ABI,
+        make_bitflags, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, RestrictionStatus, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetError, RulesetStatus, Scope, ABI,
     };
 
-    // The helpers and `apply` have no caller until the worker applies its plan; tests exercise them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by `apply`, which the worker wires in later"))]
     fn crate_abi(n: u32) -> ABI {
         ABI::from(n.min(CRATE_MAX_ABI) as i32)
     }
@@ -428,11 +426,40 @@ mod imp {
                 }
             }
             let status = created.restrict_self().map_err(|e| err("restricting this thread", &e))?;
-            if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
-                return Err(format!("worker confinement: the kernel enforced only part of the plan ({:?}, no_new_privs={})", status.ruleset, status.no_new_privs));
-            }
-            Ok(())
+            fully_enforced(&status, "the plan")
         }
+    }
+
+    /// A restriction that is only partly in force would read as protection it is not, so both callers insist on all of it.
+    fn fully_enforced(status: &RestrictionStatus, what: &str) -> Result<(), String> {
+        if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+            return Err(format!("worker confinement: the kernel enforced only part of {what} ({:?}, no_new_privs={})", status.ruleset, status.no_new_privs));
+        }
+        Ok(())
+    }
+
+    /// Restrict the calling thread, and every thread and child it creates afterwards, to reading beneath `path`,
+    /// with signals and abstract UNIX sockets scoped where the kernel can (ABI 6). Every filesystem right is
+    /// handled, so nothing else on the filesystem opens. The path is opened before the restriction, and the
+    /// caller must be single-threaded: a sibling thread keeps no domain. The compile child uses it to keep only
+    /// its own `/proc/<pid>` (ADR-0177).
+    pub fn restrict_to_read_beneath(path: &std::path::Path) -> Result<(), String> {
+        let err = |what: &str, e: &dyn std::fmt::Display| format!("compile child confinement: {what}: {e}");
+        let kernel = kernel_abi().ok_or_else(|| "compile child confinement: the kernel offers no Landlock".to_string())?;
+        let abi = crate_abi(kernel);
+        let mut rs = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
+        rs = rs.handle_access(AccessFs::from_all(abi)).map_err(|e| err("handling the filesystem rights", &e))?;
+        if kernel >= 6 {
+            rs = rs.scope(Scope::Signal | Scope::AbstractUnixSocket).map_err(|e| err("scoping signals and abstract sockets", &e))?;
+        }
+        let fd = PathFd::new(path).map_err(|e| err(&format!("opening {}", path.display()), &e))?;
+        let created = rs
+            .create()
+            .map_err(|e| err("creating the ruleset", &e))?
+            .add_rule(PathBeneath::new(fd, make_bitflags!(AccessFs::{ReadFile | ReadDir})))
+            .map_err(|e| err(&format!("granting {}", path.display()), &e))?;
+        let status = created.restrict_self().map_err(|e| err("restricting this thread", &e))?;
+        fully_enforced(&status, "the child's domain")
     }
 }
 
@@ -451,6 +478,10 @@ mod imp {
             Err("worker confinement: Landlock is available on Linux only".to_string())
         }
     }
+
+    pub fn restrict_to_read_beneath(_path: &std::path::Path) -> Result<(), String> {
+        Err("compile child confinement: Landlock is available on Linux only".to_string())
+    }
 }
 
-pub use imp::kernel_abi;
+pub use imp::{kernel_abi, restrict_to_read_beneath};
