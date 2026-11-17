@@ -43,6 +43,8 @@ pub struct DeployedVerb {
     pub imports: Vec<String>,
     /// Verb ids this verb is permitted to invoke via `compose.invoke`.
     pub allowed_calls: HashSet<String>,
+    /// The subset of `allowed_calls` recorded as action calls when the verb was written (ADR-0043).
+    pub action_calls: HashSet<String>,
     /// Authorization policy (MOO subset; ADR-0017).
     pub policy: Policy,
     /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
@@ -145,6 +147,8 @@ pub struct VerbInfo {
     pub binding: Binding,
     pub imports: Vec<String>,
     pub allowed_calls: Vec<String>,
+    /// The subset of `allowed_calls` recorded as action calls (ADR-0043).
+    pub action_calls: Vec<String>,
     pub limits: Limits,
     pub source_media_type: String,
     /// Effective (granted) capability flags. For a source-language verb these are
@@ -733,6 +737,7 @@ impl Registry {
                     binding: binding_of(&e.path),
                     imports: e.dv.imports.clone(),
                     allowed_calls: calls,
+                    action_calls: sorted_set(&e.dv.action_calls),
                     limits: e.dv.limits,
                     source_media_type: e.dv.source_media_type.clone(),
                     granted_compose: e.dv.granted_compose,
@@ -781,6 +786,7 @@ impl Registry {
                     binding: binding_of(&e.path),
                     imports: e.dv.imports.clone(),
                     allowed_calls: calls,
+                    action_calls: sorted_set(&e.dv.action_calls),
                     limits: e.dv.limits,
                     source_media_type: e.dv.source_media_type.clone(),
                     granted_compose: e.dv.granted_compose,
@@ -803,6 +809,12 @@ impl Registry {
         v.sort_by(|a, b| a.route.cmp(&b.route));
         v
     }
+}
+
+fn sorted_set(set: &HashSet<String>) -> Vec<String> {
+    let mut v: Vec<String> = set.iter().cloned().collect();
+    v.sort();
+    v
 }
 
 fn binding_of(path: &[Seg]) -> Binding {
@@ -1109,6 +1121,7 @@ mod tests {
             limits: Limits { fuel: 1, memory_bytes: 1, wall_clock_ms: 1 },
             imports: vec![],
             allowed_calls: HashSet::new(),
+            action_calls: Default::default(),
             policy: Policy::default_for("anonymous"),
             granted_compose: false,
             granted_data: false,

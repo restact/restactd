@@ -83,6 +83,17 @@ where
     run_with_permit(permit, f).await
 }
 
+/// Run a store-reading closure on the blocking pool with no wasm permit, carrying the span and
+/// dispatch across the hop. Store calls park their thread on PostgreSQL, so they must not run on
+/// a runtime worker.
+pub(crate) async fn run_blocking_read<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    run_with_permit(InflightPermit(None), f).await
+}
+
 /// Run `f` on the blocking pool holding an already-acquired permit (released when it ends).
 pub(crate) async fn run_with_permit<F, R>(
     permit: InflightPermit,
@@ -957,9 +968,18 @@ async fn webhook_pipeline(
     v::check_route(route, defining.as_deref()).map_err(refuse)?;
     // Step 3: the real caller's execute check; the verb itself then runs as anonymous. `ExecutorReaders` is the
     // ReadersResolver, so a `readers:` matcher resolves here as at every other execute gate.
-    let readers = crate::executors::ExecutorReaders(state.exec.as_ref());
-    if let Some(policy) = state.exec.verb_policy(route) {
-        if !policy.allows(crate::policy::Action::Execute, principal, &readers) {
+    // `readers:` matchers read the store and this runs before the signature check, so it stays off the reactor.
+    let allowed = {
+        let (state, route, principal) = (state.clone(), route.to_string(), principal.clone());
+        run_blocking_read(move || {
+            let readers = crate::executors::ExecutorReaders(state.exec.as_ref());
+            state.exec.verb_policy(&route).is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers))
+        })
+        .await
+    };
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => {
             let e = if principal.is_anonymous() {
                 InvokeError::Unauthorized
             } else {
@@ -967,6 +987,7 @@ async fn webhook_pipeline(
             };
             return Err(Box::new(invoke_error_to_problem(route, e)));
         }
+        Err(j) => return Err(Box::new(problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("execute check failed: {j}"), route))),
     }
     let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme).ok_or_else(|| refuse(v::unavailable("not-bound")))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);

@@ -81,6 +81,10 @@ pub struct DeploymentRecord {
     pub wall_clock_ms: u64,
     #[serde(default)]
     pub allowed_calls: Vec<String>,
+    /// The declared edges recorded as action calls, a sorted subset of `allowed_calls`; every other edge
+    /// is a function call, so a record without the field reads as all function calls (ADR-0043).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_calls: Vec<String>,
     /// Interface ids the verb imports (its capability manifest), captured at
     /// deploy time so the verb can be indexed WITHOUT recompiling on load
     /// (PERF-C2). Authoritative: an empty list means the verb imports nothing.
@@ -5850,6 +5854,7 @@ mod tests {
             memory_bytes: 2,
             wall_clock_ms: 3,
             allowed_calls: vec!["x:y".to_string()],
+            action_calls: Default::default(),
             imports: vec!["rest-act:plugin/host".to_string()],
             source_media_type: "application/wasm".to_string(),
             created_at_unix: 42,

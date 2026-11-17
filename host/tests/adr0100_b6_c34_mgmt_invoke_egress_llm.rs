@@ -18,7 +18,7 @@
 //! | `egress.rs:1196` `eprintln!("{msg}")`, the `EgressBoot::Fatal` arm | ERROR | `restact.egress` | Causes `std::process::exit(1)` — the boot operation did not happen at all, the textbook "operation did not happen because something broke" (rule 2). `msg` is built entirely from `RESTACT_EGRESS_*` env values the OPERATOR configured at boot — host/operator text, never guest or caller. |
 //! | `egress.rs:1201` `eprintln!("{w}")`, the `EgressBoot::On{warnings,..}` arm | WARN | `restact.egress` | A degraded-but-accepted posture (loopback egress acknowledged) — the host still boots and serves; `w` is host-built from the SAME env-derived `loopbacks` list as `:1196`, no guest/caller text. |
 //! | `egress.rs:1523` `eprintln!("{}", audit_line(..))`, the `egress-audit:` line | INFO (rule 8) | `restact.guest.audit.egress` | Orchestrator ruling: `connector`, `method` and `path_and_query` are CALLER-supplied bytes on EVERY arm, not only a refusal one (`egress.rs`'s own R4 comment: "`connector` is `req.connector` VERBATIM ... exactly what `validate` was about to reject"; n-3, review B6-c34.md — the guarantee holds regardless, because the whole `restact.guest.` target is excluded). An audit record is neither a failure nor lost work (info). The RECORD's own per-field content is pinned by `egress.rs`'s own `#[cfg(test)] mod tests` (`audit_line_for_prepared`/`a_newline_in_the_connector_cannot_forge_a_second_audit_line`) — this cluster does not duplicate that, but DOES pin the enclosing call's level, target AND its exact message-literal-plus-args text (rule 9; `AuditSitePin::rest`, review B6-c34.md B-1(a)). |
-//! | `llm.rs:757` `eprintln!("{}", audit_line(..))`, the `llm-audit:` line | INFO (rule 8) | `restact.guest.audit.llm` | Orchestrator ruling: carries the verb-authored `requested_model` (D4 never-list: a guest-chosen model-name string). Same "audit record, not a failure" INFO reasoning as the egress-audit line. No process-level/unit content pin existed for this line before this task (only a credential-leak-freedom test, `the_credential_never_appears_in_the_audit_line`) — added one below in `src/llm.rs`'s own test module, mirroring `egress.rs`'s shape test, per the brief ("add one for llm if none exists"). |
+//! | `llm.rs` `audit()`'s `tracing::info!("{}", audit_line(..))`, the `llm-audit:` line | INFO (rule 8) | `restact.guest.audit.llm` | Orchestrator ruling: carries the verb-authored `requested_model` (D4 never-list: a guest-chosen model-name string) and the connector's `budget` path (an owner-written record value). Same "audit record, not a failure" INFO reasoning as the egress-audit line. No process-level/unit content pin existed for this line before this task (only a credential-leak-freedom test, `the_credential_never_appears_in_the_audit_line`) — added one below in `src/llm.rs`'s own test module, mirroring `egress.rs`'s shape test, per the brief ("add one for llm if none exists"). |
 //!
 //! ## Drive-ability (brief: "Where a line cannot be driven without
 //! contortion, say so and pin its format string/shape structurally instead")
@@ -746,10 +746,10 @@ const AUDIT_SITE_TABLE: &[site_pin::AuditSitePin] = &[
     },
     site_pin::AuditSitePin {
         file: "src/llm.rs",
-        anchor: "audit_line(connector, principal, requested_model, outcome)",
+        anchor: "audit_line(connector, principal, requested_model, reservation, outcome)",
         level: "info",
         target: "restact.guest.audit.llm",
-        rest: "\"{}\", audit_line(connector, principal, requested_model, outcome)",
+        rest: "\"{}\", audit_line(connector, principal, requested_model, reservation, outcome)",
     },
 ];
 
