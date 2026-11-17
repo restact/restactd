@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 summary: >-
   Listings, ?meta, discovery, /openapi.json, :verb property reads, event subscribes, a webhook's pre-signature
   reads and the /mcp facet's list tools take a read permit before their blocking store read and keep it until the
@@ -8,13 +8,13 @@ summary: >-
 ---
 # ADR-0175 — A bound on concurrent blocking store reads
 
-**Status.** Proposed 2026-11-17. **Feature token:** none; this is host capacity, like `RESTACT_MAX_WASM_INFLIGHT`.
+**Status.** Accepted 2026-11-17. **Feature token:** none; this is host capacity, like `RESTACT_MAX_WASM_INFLIGHT`.
 **Driven by:** a pre-release finding that a caller with no credential can start store reads faster than they finish,
 by sending read requests and closing the connection. **Depends on:** ADR-0170 (anonymous shares) and ADR-0144 (the
 anonymous class at the call site). **No draft, `wit/`, x-restact schema, registry or discovery change.** `unavailable`
 and `quota` are registered codes with these meanings.
 
-**Defaults for a maintainer to confirm.** Each is the design's recommendation; none is settled until accepted.
+**Defaults.** A maintainer accepted each as proposed on 2026-11-17.
 
 1. The names `RESTACT_MAX_BLOCKING_READS` and `RESTACT_MAX_BLOCKING_READS_ANONYMOUS` (decision 6; the family name
    `RESTACT_MAX_READ_INFLIGHT` is under Alternatives).
@@ -164,8 +164,7 @@ early after too many ancestor reads) does not limit how many reads run at once.
   changes the busiest read path's wait from unbounded to 1 s, and closing this finding does not need it. See Residual
   risk.
 - **The name `RESTACT_MAX_READ_INFLIGHT`**, after `RESTACT_MAX_WASM_INFLIGHT`. It reads as a bound on every read, and
-  data-plane `GET` is not covered. `BLOCKING_READS` says what the limit counts. A maintainer may still prefer the
-  family name.
+  data-plane `GET` is not covered. `BLOCKING_READS` says what the limit counts.
 - **A variable for the wait.** Not needed until an operator needs another value.
 
 ## Consequences
@@ -209,9 +208,9 @@ cheat-sheets for host configuration and error codes carry the variables and the 
 - A read cannot be stopped once it has started. A flood of slow reads keeps the limit full for up to one read's length
   after it stops (the statement timeout on PostgreSQL), and the covered surfaces answer `503` for that long. Other
   routes are not affected.
-- Data-plane `GET` and the facet's `get_object` hold wasm permits, and no anonymous share applies to them: ADR-0144's
-  caps cover invocations, not object reads. An anonymous flood of slow object reads can hold every wasm permit, so
-  verbs wait. The blocking pool stays bounded at 256 plus 64 threads, but verb latency does not.
+- Data-plane `GET` and the facet's `get_object` hold wasm permits, not read permits. ADR-0144's per-principal slot and
+  anonymous share bound them, so an anonymous flood of slow object reads holds at most the anonymous share of the wasm
+  permits, and verbs keep the rest.
 - Other blocking hops hold no read permit: OIDC verification, grant reads (verified HS256 delegated tokens only),
   sub-token checks, webhook claims and the verification steps after a delivery's signature check, the owner-gated
   management writes, an embedder's custom routes and the admin
