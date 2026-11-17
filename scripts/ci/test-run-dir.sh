@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Selftest of scripts/lib/run-dir.sh, run through the cleanup shape every suite uses: success removes the run
-# directory; a failure, a TERM and a timeout keep it and print its path. RUN_DIR_LIB points at another copy.
+# directory; a failure, TERM, a timeout, INT and HUP keep it and print its path. RUN_DIR_LIB points at another copy.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 lib="${RUN_DIR_LIB:-$PWD/scripts/lib/run-dir.sh}"
