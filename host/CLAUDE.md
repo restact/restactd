@@ -82,7 +82,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
   `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at` and `event.publish`
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
-  `GET` root yields a side-effect-free, cacheable tree). Deploy additionally rejects a function that
+  `GET` root yields a side-effect-free, cacheable tree). Each edge's kind is recorded at the record write
+  (`DeploymentRecord.action_calls`; a deploy, code replacement or rollback records it, policy/props/reown/restore keep it), and a call
+  over an edge recorded as a function whose target is now an action is refused too; an exact edge beats a `*:` pattern (ADR-0043). Deploy additionally rejects a function that
   declares a call to a currently-deployed action (`400 invalid-call-graph`, `validate_function_call_edges`)
   so a function's advertised call graph stays function-only. The declared call list may include
   **`*:<verbName>` patterns** (ADR-0043, feature `compose-patterns`: dynamic dispatch to any object's
