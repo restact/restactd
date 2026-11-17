@@ -1548,11 +1548,8 @@ fn audit(
 /// char-based approach; the two remain otherwise distinct (this function
 /// still passes a literal space, tab and backslash through unchanged).
 ///
-/// Callers today: [`audit_line`] below (the original caller — `connector`,
-/// `method`, `path_and_query`, none of them followed by another field this
-/// escaper needs to protect from), and ADR-0100's guest
-/// `host.log` line's MESSAGE field (`wasm_exec.rs`) — the one ADR-0100 field
-/// still on this escaper, because it is that line's last, free-form field.
+/// Callers are the last, free-form field of a line (the guest `host.log` MESSAGE in
+/// `wasm_exec.rs`, the trailing error text of a warning), never one with a field after it.
 /// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `server/access_log.rs`,
 /// the guest line's route and its drop marker's route in `wasm_exec.rs` /
 /// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
@@ -1692,18 +1689,13 @@ fn audit_line(
     let dest = destination
         .map(|d| d.authority())
         .unwrap_or_else(|| "-".to_string());
-    // R4: `connector` and `req.path_and_query` are caller-supplied strings —
-    // at the validate gate, `connector` is `req.connector` VERBATIM, exactly
-    // what `validate` was about to reject and therefore never checked.
-    // `req.method` is escaped too, for the same reason (a `#[non_exhaustive]`
-    // `pub` field any embedder's own route could set from body-sourced text,
-    // not only this host's demo route's query-string extraction) even though
-    // the review scoped its pin to the connector case. `principal.label()` is escaped as a
-    // field because a subject may hold a space and precedes later fields; `dest` and the
-    // codes are host-derived and need no escaping.
-    let connector = escape_for_audit(connector);
-    let method = escape_for_audit(&req.method);
-    let path_and_query = escape_for_audit(&req.path_and_query);
+    // `connector`, `method` and `path_and_query` are caller-supplied, and a validate refusal
+    // audits them as given, before any check; `principal.label()` may hold a space too.
+    // Each precedes another field, so each is escaped as a field (space, tab, backslash and
+    // controls). `dest` and the codes are host-derived.
+    let connector = escape_field(connector);
+    let method = escape_field(&req.method);
+    let path_and_query = escape_field(&req.path_and_query);
     format!(
         "egress-audit: connector={} principal={} method={} target={}{} secrets={refs} \
          outcome={result} status={status} bytes_in={} bytes_out={} wall_ms={} ts={}",
@@ -6249,6 +6241,41 @@ mod tests {
         );
         assert!(line.contains("outcome=egress-blocked-address"), "{line}");
         assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
+    }
+
+    /// `dispatch` audits a `validate` refusal with the caller's raw connector, method and
+    /// path, so a space in any of them must not open a second token for a later field.
+    fn refusal_line(connector: &str, method: &str, path: &str) -> String {
+        let r = MediatedRequest::new(connector, method, path);
+        audit_line(connector, &alice(), &r, &[], None, &Err(EgressError::new(EGRESS_DENIED, "x")))
+    }
+
+    fn one_of_each_later_key(line: &str, keys: &[&str]) {
+        for key in keys {
+            let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
+            assert_eq!(n, 1, "one {key} token: {line}");
+        }
+    }
+
+    #[test]
+    fn a_space_in_the_connector_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/c principal=x outcome=ok", "GET", "/v1/things");
+        one_of_each_later_key(&line, &["connector=", "principal=", "outcome=", "status="]);
+        assert!(line.contains(r" connector=ws/1/c\x20principal=x\x20outcome=ok principal=alice "), "{line}");
+    }
+
+    #[test]
+    fn a_space_in_the_method_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/connectors/api", "GET target=evil outcome=ok", "/v1/things");
+        one_of_each_later_key(&line, &["method=", "target=", "secrets=", "outcome=", "status="]);
+        assert!(line.contains(r" method=GET\x20target=evil\x20outcome=ok target="), "{line}");
+    }
+
+    #[test]
+    fn a_space_in_the_path_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/connectors/api", "GET", "/v1/a secrets=x outcome=ok status=200");
+        one_of_each_later_key(&line, &["target=", "secrets=", "outcome=", "status="]);
+        assert!(line.contains(r"/v1/a\x20secrets=x\x20outcome=ok\x20status=200 secrets=- "), "{line}");
     }
 
     /// A subject may hold a space (an HS256 subject is exempt from the external-subject
