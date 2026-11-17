@@ -255,6 +255,7 @@ pub(crate) fn complete_for(
     audit(
         &req.connector,
         principal,
+        billed_principal,
         requested_model.as_deref(),
         reserved.as_ref().map(|(b, s)| (b.as_str(), *s)),
         &outcome,
@@ -637,8 +638,10 @@ fn dispatch(
             // D6.5: the billed principal is the real caller, never the
             // switched frame under `runs_as=owner` — `principal` above (used
             // for the connector's own use-grant and secret resolution) may
-            // differ from this.
-            principal: billed_principal.label().to_string(),
+            // differ from this. The key is the id a verb the budget's owner owns reads
+            // from `identity.subject()` for that caller, so the owner-readable record
+            // names no real subject (ADR-0173, ADR-0174).
+            principal: budget_key(ctx, &budget_ref.owner, billed_principal)?,
             connector: req.connector.clone(),
             verb: verb.to_string(),
             meter_tier: parsed.meter_tier,
@@ -799,6 +802,16 @@ fn dispatch(
     }
 }
 
+/// The key a budget files `billed` under: what a verb owned by the budget's owner `owner` reads from
+/// `identity.subject()` for that caller. Anonymous keeps its label, which names nobody. A host with
+/// neither a key nor disclosure fails closed rather than keying by the real subject.
+fn budget_key(ctx: &ExecCtx, owner: &str, billed: &Principal) -> Result<String, LlmError> {
+    let Some(real) = &billed.subject else { return Ok(billed.label().to_string()) };
+    ctx.identity().visible_subject(owner, real).ok_or_else(|| {
+        EgressError::new("internal", "the host holds no identity key".to_string())
+    })
+}
+
 /// D9's Tier-0 metering (ADR-0094 D6's dimensions, reused): debits the SAME
 /// per-tenant quota ledger a mediated HTTP call does — `ExecCtx::quotas()` is
 /// the identical `Arc<Quotas>` `AppState::exec`'s own `quota_debit_egress`
@@ -822,6 +835,7 @@ fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse
 fn audit(
     connector: &str,
     principal: &Principal,
+    billed: &Principal,
     requested_model: Option<&str>,
     reservation: Option<(&str, u128)>,
     outcome: &Result<MediatedResponse, LlmError>,
@@ -829,7 +843,7 @@ fn audit(
     tracing::info!(
         target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM,
         "{}",
-        audit_line(connector, principal, requested_model, reservation, outcome)
+        audit_line(connector, principal, billed, requested_model, reservation, outcome)
     );
 }
 
@@ -845,6 +859,7 @@ fn audit(
 fn audit_line(
     connector: &str,
     principal: &Principal,
+    billed: &Principal,
     requested_model: Option<&str>,
     reservation: Option<(&str, u128)>,
     outcome: &Result<MediatedResponse, LlmError>,
@@ -857,10 +872,11 @@ fn audit_line(
     // escapes space, tab and backslash as well as controls, so none can open a forged token
     // ahead of a later field.
     format!(
-        "llm-audit: connector={} principal={} provider={ANTHROPIC_MESSAGES_V1} model={} \
+        "llm-audit: connector={} principal={} invoker={} provider={ANTHROPIC_MESSAGES_V1} model={} \
          budget={} seq={} outcome={result} status={status} ts={}",
         egress::escape_field(connector),
         egress::escape_field(principal.label()),
+        egress::escape_field(billed.label()),
         requested_model
             .map(egress::escape_field)
             .unwrap_or(std::borrow::Cow::Borrowed("-")),
@@ -1966,7 +1982,7 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
+        let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
         assert!(line.starts_with("llm-audit: "), "{line}");
         assert!(line.contains(&format!("connector={CONN}")), "{line}");
         assert!(line.contains("principal=alice"), "{line}");
@@ -1980,7 +1996,7 @@ mod tests {
         // renders as `-` (the same "nothing to name" spelling the egress
         // audit line uses for its own absent fields).
         let err = Err(EgressError::new(LLM_UPSTREAM_ERROR, "detail never logged".to_string()));
-        let line = audit_line(CONN, &alice(), None, None, &err);
+        let line = audit_line(CONN, &alice(), &alice(), None, None, &err);
         assert!(line.contains("outcome=llm-upstream-error"), "{line}");
         assert!(line.contains("model=- budget=- seq=- outcome="), "{line}");
         assert!(!line.contains("detail never logged"), "{line}");
@@ -2061,7 +2077,7 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
+        let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
         assert!(
             !line.contains(CREDENTIAL),
             "the audit line must never carry the credential, even when the outcome's own body \
@@ -2072,7 +2088,7 @@ mod tests {
             LLM_UPSTREAM_ERROR,
             format!("provider said: {CREDENTIAL}"),
         ));
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), None, &err);
+        let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), None, &err);
         assert!(
             !line.contains(CREDENTIAL),
             "the audit line must never carry the credential from an error's own detail either: \

@@ -408,8 +408,9 @@ pub(crate) fn resolve_budget(
 /// What a reserve bills, before the call is performed.
 #[derive(Clone, Debug)]
 pub(crate) struct ReserveRequest {
-    /// The billed principal — the REAL caller (D6.5: under `runs_as=owner` this
-    /// is the switched frame's originator, never the switched-to owner).
+    /// The key the billed principal is filed under: the caller's id as the budget's owner reads it
+    /// (ADR-0174), an opaque string here. The billed caller is the real one (D6.5: under `runs_as=owner`
+    /// the switched frame's originator, never the switched-to owner).
     pub(crate) principal: String,
     pub(crate) connector: String,
     /// The concrete route (D6's `verb`).
