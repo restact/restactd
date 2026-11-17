@@ -188,9 +188,11 @@ cheat-sheets for host configuration and error codes carry the variables and the 
 - Data-plane `GET` and the facet's `get_object` hold wasm permits, and no anonymous share applies to them: ADR-0144's
   caps cover invocations, not object reads. An anonymous flood of slow object reads can hold every wasm permit, so
   verbs wait. The blocking pool stays bounded at 256 plus 64 threads, but verb latency does not.
-- Other blocking hops hold no read permit: OIDC verification (short and CPU-bound, one per request slot), grant reads
-  (verified HS256 delegated tokens only), sub-token checks, webhook claims, the owner-gated management writes, an
-  embedder's custom routes and the admin operations.
+- Other blocking hops hold no read permit: OIDC verification, grant reads (verified HS256 delegated tokens only),
+  sub-token checks, webhook claims, the owner-gated management writes, an embedder's custom routes and the admin
+  operations. OIDC verification is the one an anonymous caller reaches: a token whose key the host does not hold
+  waits on the blocking pool for an in-flight key fetch, up to the fetch's 10 s ceiling, and keeps waiting after its
+  request is dropped.
 - A store read made on a runtime worker rather than the blocking pool is outside this limiter. The request's own
   future runs it, so the request slot bounds it, but it parks a runtime worker while it runs.
 - A cancelled facet call that has entered `invoke_verb` still waits for its wasm permit and runs, bounded by the wasm
