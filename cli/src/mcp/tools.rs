@@ -2171,7 +2171,7 @@ mod tests {
     }
 
     #[test]
-    fn two_long_routes_sharing_their_first_118_encoded_chars_get_distinct_names() {
+    fn two_long_routes_sharing_their_first_111_encoded_chars_get_distinct_names() {
         let a = format!("docs:{}", "x".repeat(200));
         let b = format!("docs:{}", "y".repeat(200));
         let (na, nb) = (tool_name_for_route(&a), tool_name_for_route(&b));
@@ -2427,16 +2427,61 @@ mod tests {
         assert!(routes.contains(&VICTIM) && routes.contains(&SQUATTER), "{after:?}");
     }
 
-    #[test]
-    fn the_catalog_is_independent_of_route_order_and_of_unrelated_routes() {
-        let forward = name_to_route(&catalog_of(&[VICTIM, SQUATTER, "docs:a", "docs:b"]));
-        let reversed = name_to_route(&catalog_of(&["docs:b", "docs:a", SQUATTER, VICTIM]));
-        assert_eq!(forward, reversed);
+    const VICTIM_CONTESTED: &str = "team-x_y__run_99d9192ccf366d42";
 
-        let base = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
-        let more = name_to_route(&catalog_of(&[VICTIM, SQUATTER, "unrelated:zzz", "aaa:first"]));
-        for (name, route) in &base {
-            assert_eq!(more.get(name), Some(route), "adding an unrelated route moved {name}");
+    /// No name in `after` may map to a route other than the one it mapped to in `before`.
+    fn assert_no_name_moves(before: &std::collections::BTreeMap<String, String>, after: &std::collections::BTreeMap<String, String>) {
+        for (name, route) in after {
+            if let Some(held) = before.get(name) {
+                assert_eq!(held, route, "name {name} moved to a different route");
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_whose_plain_name_equals_a_contested_name_cannot_take_it_over() {
+        let before = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
+        assert_eq!(before.get(VICTIM_CONTESTED).map(String::as_str), Some(VICTIM), "setup");
+
+        // Its plain encoding is exactly the victim's contested name.
+        let third = "team-x/y:run_99d9192ccf366d42";
+        assert_eq!(tool_name_for_route(third), VICTIM_CONTESTED, "setup: the plain encodings tie");
+        let after = name_to_route(&catalog_of(&[VICTIM, SQUATTER, third]));
+        assert_no_name_moves(&before, &after);
+        assert_eq!(after.get(VICTIM_CONTESTED).map(String::as_str), Some(VICTIM), "{after:?}");
+        // Order of the set does not matter either.
+        let reordered = name_to_route(&catalog_of(&[third, SQUATTER, VICTIM]));
+        assert_eq!(after, reordered);
+    }
+
+    #[test]
+    fn a_long_path_route_cannot_reach_a_contested_name_through_the_trim() {
+        // The victim's contested name is its 111-character trimmed base plus the hash; a route
+        // whose plain name is that exact string reaches it on the reference host's long paths.
+        let path = "p".repeat(103);
+        let victim = format!("team.x/{path}:run");
+        let squatter = format!("team-x/{path}:run");
+        let victim_name = format!("team-x_{path}__f3d35c2490179f04");
+        let third = format!("team-x/{path}:f3d35c2490179f04");
+        assert_eq!(tool_name_for_route(&third), victim_name, "setup: the plain encodings tie");
+
+        let before = name_to_route(&catalog_of(&[&victim, &squatter]));
+        assert_eq!(before.get(&victim_name), Some(&victim), "setup: {before:?}");
+        let after = name_to_route(&catalog_of(&[&victim, &squatter, &third]));
+        assert_no_name_moves(&before, &after);
+        assert_eq!(after.get(&victim_name), Some(&victim), "{after:?}");
+    }
+
+    #[test]
+    fn a_plain_name_ending_in_underscore_and_16_hex_is_always_suffixed() {
+        for (route, plain, hash) in [
+            ("x:0123456789abcdef", "x__0123456789abcdef", "f8295051ef9870d5"),
+            ("x/0123456789abcdef", "x_0123456789abcdef", "ed301c0bf14626d7"),
+        ] {
+            assert_eq!(tool_name_for_route(route), plain, "setup");
+            let names = name_to_route(&catalog_of(&[route]));
+            assert!(!names.contains_key(plain), "{plain} is listed bare: {names:?}");
+            assert_eq!(names.get(&format!("{plain}_{hash}")).map(String::as_str), Some(route), "{names:?}");
         }
     }
 
@@ -2488,14 +2533,17 @@ mod tests {
 
     #[test]
     fn a_contested_name_stays_within_the_cap_by_trimming_the_base() {
-        // Two routes sharing an encoded name that already sits at the cap.
-        let long = "a".repeat(MAX_NAME_LEN);
+        // A shared 120-character name: 137 with the suffix, 128 after the base is trimmed.
+        let long = "a".repeat(119);
         let (r1, r2) = (format!("{long}!"), format!("{long}$"));
+        assert_eq!(tool_name_for_route(&r1).chars().count(), 120, "setup");
         let names = name_to_route(&catalog_of(&[&r1, &r2]));
         assert_eq!(names.len(), 2, "{names:?}");
-        for name in names.keys() {
-            assert!(name.chars().count() <= MAX_NAME_LEN, "name: {name}");
-            assert!(hex16_suffix(name).is_some(), "name: {name}");
+        for (name, route) in &names {
+            assert_eq!(name.chars().count(), MAX_NAME_LEN, "name: {name}");
+            // The hash is never the part that is trimmed.
+            let hash = if *route == r1 { "12eadc8bc3a26108" } else { "25aa3c48a67278bf" };
+            assert!(name.ends_with(&format!("_{hash}")), "name: {name}");
         }
     }
 

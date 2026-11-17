@@ -1614,6 +1614,72 @@ mod tests {
         assert_eq!(structured["tool"], "demo__shout");
     }
 
+    /// Discovery listing the given routes; every other request answers as a host would for a
+    /// new route (404 on OPTIONS, 200 elsewhere, 204 on DELETE).
+    async fn host_listing(routes: &'static [&'static str]) -> restact::testing::MockHost {
+        restact::testing::mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == "/.well-known/restact" {
+                return restact::testing::json_reply(
+                    200,
+                    &json!({"service": {}, "verbs": routes.iter()
+                        .map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}}))
+                        .collect::<Vec<_>>()}),
+                );
+            }
+            match req.method.as_str() {
+                "OPTIONS" => (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404.to_vec()),
+                "DELETE" => (204, String::new(), Vec::new()),
+                _ => restact::testing::json_reply(200, &json!({})),
+            }
+        })
+        .await
+    }
+
+    /// The tool name a deploy announces is the one tools/list will show: a route sharing its
+    /// encoding with another is listed hashed, never bare.
+    #[tokio::test]
+    async fn deploy_announces_the_listed_name_of_a_route_that_shares_an_encoding() {
+        let host = host_listing(&["team.x/y:run"]).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeployArgs {
+            object: "team-x/y".to_string(),
+            verb: "run".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            calls: None,
+            produces: None,
+            ..Default::default()
+        };
+        let (result, changed) = deploy_impl(&client.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "team-x/y:run");
+        assert_eq!(structured["tool"], "team-x_y__run_9a6b6cc39d78b367");
+    }
+
+    #[tokio::test]
+    async fn delete_announces_the_listed_name_of_a_route_that_shares_an_encoding() {
+        // Both routes are listed (the squatter contested) when the squatter is deleted.
+        let host = host_listing(&["team.x/y:run", "team-x/y:run"]).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeleteArgs {
+            object: "team-x/y".to_string(),
+            verb: "run".to_string(),
+        };
+        let (result, changed) = delete_impl(&client.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "team-x/y:run");
+        assert_eq!(structured["tool"], "team-x_y__run_9a6b6cc39d78b367");
+    }
+
     // --- Host problem responses --------------------------------------------------------
 
     #[tokio::test]

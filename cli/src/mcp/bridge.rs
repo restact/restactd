@@ -9973,19 +9973,9 @@ mod tool_name_pin_tests {
         );
     }
 
-    /// A name that stopped being listed tells a listen stream to re-read the tool list.
-    #[tokio::test]
-    async fn an_unknown_tool_name_wakes_a_listen_stream() {
-        let host = mock_router(move |req| {
-            let path = req.path.split('?').next().unwrap_or("");
-            if req.method == "GET" && path == DISCOVERY {
-                return json_reply(200, &json!({"service": {}, "verbs": []}));
-            }
-            json_reply(200, &json!({}))
-        })
-        .await;
-        let srv = BridgeServer::new(
-            vec![HostClient::new(&host.url, None).unwrap()],
+    fn server_for(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
             vec!["default".to_string()],
             false,
             true,
@@ -9993,11 +9983,55 @@ mod tool_name_pin_tests {
             None,
             vec![None],
             vec![true],
-        );
+        )
+    }
+
+    async fn host_listing(routes: &'static [&'static str]) -> restact::testing::MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                let verbs: Vec<_> = routes
+                    .iter()
+                    .map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}}))
+                    .collect();
+                return json_reply(200, &json!({"service": {}, "verbs": verbs}));
+            }
+            json_reply(200, &json!({}))
+        })
+        .await
+    }
+
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
+    /// A junk name says nothing about the tool list, so it must not wake every listen stream.
+    #[tokio::test]
+    async fn an_unknown_junk_tool_name_does_not_wake_a_listen_stream() {
+        let host = host_listing(&[VICTIM]).await;
+        let srv = server_for(&host.url);
         let mut slot = srv.listeners.acquire().expect("slot");
-        let result = bounded(srv.call_discovered_verb_impl("team-x_y__run", None, None)).await;
+        let result = bounded(srv.call_discovered_verb_impl("no_such_tool_anywhere", None, None)).await;
         assert!(result.is_err(), "an unlisted name is an error");
+        // The call must have fetched discovery, or the silence proves nothing.
+        assert!(host.requests().iter().any(|r| r.path.starts_with(DISCOVERY)));
+        assert!(tokio::time::timeout(QUIET, slot.changed()).await.is_err(), "a junk name woke the stream");
+    }
+
+    /// The bare name of a route that is now contested was listed before and no longer is: that
+    /// is a stale tool list, so listen streams are told, at most once a second per process.
+    #[tokio::test]
+    async fn the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second() {
+        let host = host_listing(&[VICTIM, SQUATTER]).await;
+        let srv = server_for(&host.url);
+        let mut slot = srv.listeners.acquire().expect("slot");
+        let bare = tools::tool_name_for_route(VICTIM);
+        let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
+        assert!(result.is_err(), "the bare name is no longer listed");
         let woke = tokio::time::timeout(std::time::Duration::from_secs(2), slot.changed()).await;
         assert_eq!(woke, Ok(true), "the listen stream was not told to re-list");
+
+        // A second miss inside the same second is silent.
+        let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
+        assert!(result.is_err());
+        assert!(tokio::time::timeout(QUIET, slot.changed()).await.is_err(), "the wake was not rate limited");
     }
 }
