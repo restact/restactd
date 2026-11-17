@@ -91,7 +91,7 @@ A component is also refused when compiling it would build more functions than `R
 {"detail":"not a valid WebAssembly component: component compiles 61234 functions, types and trampolines; the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)","restact_code":"invalid-component","restact_verb":":v","status":400,"title":"Bad Request","type":"about:blank"}
 ```
 
-A component is refused, after it compiles, when the memory the host would need to keep it loaded is over 128 MiB (twice the compiled-artifact cap), however small the upload. The charge counts the compiled image plus what the engine builds from the component's functions, types, exports and instantiations, so a few kilobytes that declare very many exports or types can reach it; no real component is near it. The `detail` is `the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)`. Split the component, or remove exports and types it does not need.
+A component is refused, after it compiles, when the memory the host would need to keep it loaded is over 128 MiB (twice the compiled-artifact cap), however small the upload. The charge counts the compiled image plus what the engine builds from the component's functions, types, exports and instantiations, so a few kilobytes that declare very many exports or types can reach it; no real component is near it. The `detail` is `not a valid WebAssembly component: the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)`. Split the component, or remove exports and types it does not need.
 
 ## Resource limits
 

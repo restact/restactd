@@ -2,10 +2,9 @@
 status: proposed
 amends: [22, 47, 119, 164]
 summary: >-
-  Each restactd process keeps at most RESTACT_LOADED_COMPONENTS_MAX_BYTES (512 MiB) of loaded components, each
-  charged twice its compiled image plus a term per item Wasmtime builds for it. Script runners are pinned.
-  Eviction is least-recently-used within fair shares that may borrow. A reload that must compile takes a
-  deploy-class turn shared by its waiters, never priority.
+  Each process keeps at most RESTACT_LOADED_COMPONENTS_MAX_BYTES (512 MiB) of loaded components, each charged twice
+  its compiled image plus a term per item Wasmtime builds. Runners are pinned. Eviction is LRU within fair shares
+  that borrow. A reload that must compile takes a shared deploy-class turn. A component charged over 128 MiB is refused.
 ---
 
 # ADR-0168 — The loaded-component cache has a byte bound
@@ -133,7 +132,9 @@ paid by the metadata the image term leaves over. The census code destructures th
 matches every enum they reach with no wildcard arm, and types every binding whose length it counts, so a field or
 variant a Wasmtime upgrade adds, or a counted field whose type changes, fails the build until it is placed. The
 component-level type tables keep their fields private, so they are counted by their encoded size, which follows any
-table an upgrade adds. By that classification nothing in Wasmtime 50.0.1 that grows with the input is uncounted, so the
+table an upgrade adds; `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and `WasmFuncType` also keep private
+fields, counted through public lengths or bounded by the table, and a collection an upgrade adds inside one of them is
+caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 50.0.1 that grows with the input is uncounted, so the
 charge needs no refusal cap beyond the ceiling. Memory a call's instantiation builds belongs to the call, not to the
 entry.
 
@@ -161,7 +162,8 @@ the ceiling. restactd#1354's compiled-unit count is a separate compile-cost limi
 
 **The ceiling.** Twice the artifact cap: 128 MiB at ADR-0164's 64 MiB. Right after the census, a compile whose charge
 exceeds it is refused with a new reason, `charge`, in the refused class: a deploy answers `400 invalid-component` with
-the detail "the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)", written by
+a detail that ends "the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)"
+(after the usual `not a valid WebAssembly component: ` lead), written by
 the parent from its own ceiling, and a lazy compile ADR-0164's stored-component `500`. Every open of a sealed entry
 checks the ceiling too, before it deserializes, and an entry over it is a rejected entry, so a lowered ceiling or
 artifact cap needs no version bump. So no entry is charged more than the ceiling, and the floor (D2) keeps every
@@ -181,7 +183,7 @@ and resident memory cannot be attributed to one entry.
 - **Floor:** D1's ceiling, twice the artifact cap: 128 MiB. Every accepted component can then be kept loaded.
 - **Default:** four times the floor, 512 MiB. Room for a few hundred typical verbs, or four of the largest.
 - **Refusals:** a value that is not a whole number, is empty, is below the floor, or is `0` or `off` refuses the boot,
-  naming the variable and the computed floor. There is no unbounded setting, because that is the vulnerability.
+  naming the variable (the below-floor refusal also names the computed floor). There is no unbounded setting, because that is the vulnerability.
 - **Maximum:** none.
 - **Scope:** each process. The in-process host has one cache. Under isolation the parent has one and each worker has
   its own; the worker gets the parent's resolved value over the wire and never reads the variable.
@@ -195,8 +197,8 @@ entry is never evicted or dropped by D5, is not counted in the bound or any shar
 boot line prints the pinned total, about 44 MB: the JavaScript runner is charged about 8.7 MB and the Python runner about 35.3 MB.
 Registration is host-only, so the pinned set is a few host-chosen shas.
 
-- A script verb's stored record pins its runner's sha as well, in a worker as in the host, so a withdrawn runner stays
-  loaded for the verbs that name it.
+- A script verb's stored record pins its runner's disk-cache entry (ADR-0172 D5), not its loaded entry: a withdrawn or
+  replaced runner is dropped here and reloads, normally by an open, at the next call of a verb that names it.
 - A pinned sha stays pinned whoever inserts it: a deploy of a runner's exact bytes as an ordinary verb finds the pinned
   entry and changes nothing.
 - A pin counts per media type. A sha registered for two languages stays pinned until both have moved.
@@ -227,8 +229,8 @@ until the new one fits:
 
 A principal alone uses the whole bound. One that borrowed loses entries first when anyone else needs room, however
 recently it used them. One at its share churns only its own entries. Ordered maps make each pick logarithmic. The
-cache's state sits under the existing `pre_cache` mutex, which is held for lookups, inserts and picks and never across
-a load or a compile; evicted values are dropped after it is released. The cache hands out clones of its values only
+cache's state sits under the existing `pre_cache` mutex, which is held for lookups, inserts and picks and, on a serving host, never across
+a load or a compile (only an executor with no compile child, never a serving host, loads in process under it); evicted values are dropped after it is released. The cache hands out clones of its values only
 under that mutex. An entry larger than the bound, possible only under a test bound, is used for that call and not kept.
 
 The key travels with the call, not through every hook signature: the request's entry points set it in a thread-local
@@ -243,7 +245,7 @@ that moves the last such route away, and a resync on a multi-node PostgreSQL hos
 drop that sha's entry and leave a ghost. The registry keeps a count of routes per sha and reports the shas that reach
 zero. A sha with neither entry nor ghost here was never loaded in this process and is left alone. Pinned entries are
 never dropped this way. The reset drops every unpinned entry and every ghost, and keeps the pinned runners and their
-accounting; the reseeded built-in verbs warm the cache again through their deploys.
+accounting; in process, the reseeded built-in verbs warm the cache again through their deploys; under isolation the parent never warmed uploads.
 
 Correctness never depends on removal. The bound holds without it; removal returns memory sooner and keeps dead code
 from costing live entries a reload.
@@ -319,10 +321,10 @@ the census in the sealed entry it opens, so it charges a sha exactly what the pa
 
 **D8 — Observability.** The boot line reads "loaded components: up to N bytes per process; runners pinned: M bytes". A
 stats accessor for tests reports retained and pinned bytes, entries, ghosts, `Weak`s, saturation, evictions, first
-loads, revives, reload opens and reload compiles. Logs carry one warning at saturation and a debug line per eviction
-and per reload compile, naming the key's class (principal, anonymous or host), never the subject. A deploy charged
-above the ceiling answers `400 invalid-component` with D1's detail, and is logged like ADR-0164's other refusals, with
-the reason `charge`. A reload that waits too long answers ADR-0164's existing busy `503`, and a refused reload its
+loads, revives, reload opens and reload compiles. Logs carry one warning at saturation and a debug line per eviction,
+naming the key's class (principal, anonymous or host), never the subject. A deploy charged
+above the ceiling answers `400 invalid-component` with D1's detail; a lazy compile refused for the charge logs as
+ADR-0164's lazy refusal does (`class=refused origin=lazy`). A reload that waits too long answers ADR-0164's existing busy `503`, and a refused reload its
 existing lazy `500` or `503`.
 
 **D9 — It builds on ADR-0164's scheduler.** The cache's wiring needs ADR-0164's in-process compile scheduler and its
@@ -445,7 +447,7 @@ is no interim version that evicts without them.
   | 4 global | 68.1 B | 68.1 B | 136.3 B | 144 B |
   | 6 segment (largest kind) | 23.9 B | 23.9 B | 47.8 B | 64 B |
   | 7 table slot | 4.0 B | 4.0 B | 8.0 B | 8 B |
-  | 8 + 10 type entry and core type | 578.3 B | 578.2 B | 1,156 B | 32 B + 1,120 B |
+  | 8 + 10 type entry and core type | 578.3 B | 578.2 B | 1,156 B | 32 B + 1,120 B + 112 B (its valtype) |
   | 10 + 11 sixteen-valtype type | 1,318 B | 1,317.8 B | 2,636 B | 1,120 B + 16 x 112 B |
   | 11 valtype | 48.3 B | 48.3 B | 96.5 B | 112 B |
   | 12 component type byte | 24.1 B | 24.1 B | 48.2 B | 80 B (above) |
@@ -457,9 +459,10 @@ is no interim version that evicts without them.
   (a dense memory image at 0.999, long export names at 0.74). A tiny component's heap is 27,232 B to 31,328 B, under the
   64 KiB base. Real components: every example and both runners measure 0.36 to 0.56 of their charge, the Python runner
   highest.
-- The reset no longer keeps uploads loaded. The reseeded built-in verbs, and any verb deployed after the reset, are
-  warmed by their deploys, so nothing is slower; ADR-0047's "the compile caches survive" becomes "the runners and the
-  disk cache survive".
+- The reset no longer keeps uploads loaded. In process, the reseeded built-in verbs and any verb deployed after the
+  reset are warmed by their deploys, so nothing is slower; under isolation the parent never warmed uploads. ADR-0047's
+  "the content-addressed `InstancePre`/wasmtime compile caches" surviving becomes the runners and the disk cache
+  surviving.
 - ADR-0164's scheduler gains a second kind of item, which sits in several FIFOs at once.
 - The registry keeps a route count per sha, maintained on every insert and removal path.
 - A worker's cache can now evict within a large tree, which costs that tree disk opens.
@@ -507,7 +510,7 @@ is no interim version that evicts without them.
    loads of its own to churn the entry out. With the disk cache on, keeping the charge means reloading before the
    victim calls, which spares the victim the reload. Anonymous callers under auth share one key and one queue.
 8. **Heap the census does not count.** A Wasmtime upgrade's structural changes fail the build, the lock test or the
-   strict decode, and an item past its coefficient's headroom fails the scaled charge test. What remains is a cost
+   strict decode, and an item past its coefficient's headroom fails the scaled charge test. What remains is a collection inside a type with private fields (D1 names them), a cost
    only full size shows, or a structure an upgrade adds to what the load builds beyond the decode. The charge test
    covers every field and every expansion at the upload cap on Wasmtime 50.0.1, and runs at full size again with each
    upgrade.
@@ -517,7 +520,6 @@ is no interim version that evicts without them.
     stored component whose new charge exceeds the ceiling answers ADR-0164's stored-component `500` at its next load
     until its owner deploys something smaller. Only a hostile shape or one within a few KiB of the ceiling can be in
     that position.
-
 11. **A reload costs one blob read and hash per waiting caller** (restactd#1573), where ADR-0164's single-flight paid
     once per component. It is latency and CPU inside the per-invocation memory envelope, not a memory bound.
 12. **An isolation parent that waited for a compile slot does not re-check the disk cache** (restactd#1577), so it can
