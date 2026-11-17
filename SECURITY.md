@@ -52,6 +52,7 @@ Out of scope:
 These are accepted or low-impact, and need no report:
 
 - The owner of a collection root controls the lifecycle hooks that fire on objects later created beneath it, and the first writer of an object owns it. Seed collection roots with an operator credential before users can reach the host. Multi-tenant hosts should also set `RESTACT_GOVERNED_CREATION=1` (which requires `RESTACT_POLICY_INHERITANCE=1`) and use governed anchors; see [Who may define a verb where](docs/configuration.md#who-may-define-a-verb-where).
+- Process isolation is not a privilege boundary: a worker runs as the server's user and opens the same store. It starts from an empty environment plus a fixed allowlist, so the operator's other variables (cloud credentials, the signing secret, OIDC and secrets-backend settings) are not in it; [what process isolation buys](docs/project/limits.md#what-process-isolation-buys) lists what it still shares.
 - The `rsa` crate carries advisory RUSTSEC-2023-0071 (Marvin). restactd only verifies signatures with it, and the fix is blocked upstream.
 - `RESTACT_TRUSTED_IDENTITY_HEADER` is unsigned. It is safe only when restactd is reachable solely through the proxy that sets it.
 

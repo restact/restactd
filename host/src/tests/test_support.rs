@@ -237,6 +237,12 @@ fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         .collect()
 }
 
+/// Whether [`scrub_inherited_env`] strips `name` from a spawned host. The worker command reads the
+/// process environment itself, so it asks this instead of removing names after the fact.
+pub(crate) fn is_scrubbed(name: &str) -> bool {
+    !keys_to_scrub(std::iter::once(name)).is_empty() || name == "RESTACT_PG_ALLOW_PLAINTEXT"
+}
+
 /// Remove every inherited `RESTACT_*`, OpenTelemetry and proxy variable that is not in [`FORWARD`]
 /// from `cmd`. A `Command` captures the parent's environment at `spawn()`, so this strips what
 /// is present when it is called (a variable a parallel test sets later is still inherited);

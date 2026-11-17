@@ -8,7 +8,7 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
@@ -25,7 +25,6 @@ cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST
 trap cleanup EXIT
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000
 
 say "Build host + demo guest"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -34,11 +33,13 @@ build_guest component demo || { echo "demo build failed"; exit 2; }
 say "Start a filesystem host with process isolation and a parent environment full of canaries"
 # RESTACT_FUTURE_SECRET_TOKEN stands for any RESTACT_* name no allowlist entry names; the next four
 # are settings a worker really reads, so a missing one means the allowlist dropped something it needs.
+# RESTACT_PARENT_DUMPABLE=1 keeps workers dumpable, so /proc/<pid>/environ stays readable to this capture.
 AWS_SECRET_ACCESS_KEY=canary-aws FOO_TOKEN=canary-foo OIDC_CLIENT_SECRET=canary-oidc \
 GITHUB_TOKEN=canary-gh SSH_AUTH_SOCK=/canary/agent.sock PGPASSWORD=canary-pg \
 RESTACT_SECRETS_TOKEN_FILE=/canary/secrets-token RESTACT_FUTURE_SECRET_TOKEN=canary-future \
 RUST_LOG=warn TZ=UTC RESTACT_CONSISTENCY=atomic-invocation RESTACT_MAX_BLOB_BYTES=1048576 \
 RESTACT_GUEST_LOG_RATE_PER_SEC=21 RESTACT_MAX_VERB_MEMORY_MB=256 \
+RESTACT_PARENT_DUMPABLE=1 \
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
   ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
@@ -73,7 +74,7 @@ wait $LOOPS 2>/dev/null
 if [ -s "$ENVF" ]; then
   say "No canary and no unlisted variable reaches the worker"
   for v in AWS_SECRET_ACCESS_KEY FOO_TOKEN OIDC_CLIENT_SECRET GITHUB_TOKEN SSH_AUTH_SOCK PGPASSWORD \
-           RESTACT_SECRETS_TOKEN_FILE RESTACT_FUTURE_SECRET_TOKEN RESTACT_ISOLATION RESTACT_DATABASE_URL; do
+           RESTACT_SECRETS_TOKEN_FILE RESTACT_FUTURE_SECRET_TOKEN RESTACT_ISOLATION RESTACT_DATABASE_URL RESTACT_PARENT_DUMPABLE; do
     grep -q "^$v=" "$ENVF" && bad "$v reached the worker" || ok "$v is absent from the worker"
   done
   stray="$(cut -d= -f1 "$ENVF" | grep -vE '^(RESTACT_[A-Z0-9_]+|RUST_LOG|RUST_BACKTRACE|TZ|SSL_CERT_FILE|SSL_CERT_DIR|TRACEPARENT)$' | tr '\n' ' ')"

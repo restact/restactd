@@ -35,6 +35,8 @@ It costs a process spawn and an engine start for every invocation, because there
 
 It also leaves things exposed. The worker opens the same store with the same credentials, runs as the same operating-system user and has no syscall filtering. A Wasmtime escape inside a worker is cut off from other invocations' memory, but not from the store, the database credentials or anything else that user can read.
 
+What the worker does not inherit is the operator's environment. It starts empty and receives a fixed allowlist: the engine switches and limits it reads itself, the log settings, the TLS root variables and, on a filesystem store, the data directory (on PostgreSQL, the connection URL and the `PG*` and `RESTACT_PG_*` settings). A cloud credential, the signing secret, OIDC or secrets-backend settings and any other variable the allowlist does not name are not in it. An escape therefore finds the credentials the worker needs to open its store, and none of the rest.
+
 Use it when untrusted tenants share the host, and skip it when the verbs come from people you trust and latency matters more.
 
 ## Default ceilings
