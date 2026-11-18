@@ -989,12 +989,12 @@ impl ProcessExecutor {
                 )
             }
         };
+        #[cfg(test)]
+        self.spawned_pids.lock().unwrap().push(child.id());
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
         // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
-        #[cfg(test)]
-        self.spawned_pids.lock().unwrap().push(child.id());
         let mut reap = ReapGuard {
             store: self.inner.store().as_ref(),
             fired: false,
@@ -3403,7 +3403,7 @@ mod tests {
     }
 
     /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.
-    /// The watcher plants one named for the live worker (found by its `RESTACT_DATA_DIR`) once the worker
+    /// The watcher plants one named for this executor's worker (by the pid it recorded) once the worker
     /// has written, then SIGKILLs it, and plants a second for a pid that is not a worker, which must stay.
     #[cfg(target_os = "linux")]
     #[test]
