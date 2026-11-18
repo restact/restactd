@@ -202,6 +202,7 @@ matrix() {
     [ -n "$mine" ] && [ "$mine" != "$cs" ] && ok "[$LABEL] the composer's own identifier differs from the native's" || bad "[$LABEL] composer mine='$mine' native='$cs'"
     stop_host
     W="$(copy_dir "$SEED")"
+    ctl "$W" identity-key mode real; want_rc "[$LABEL] the native cell's copy switched to real" 0
     runs "[$LABEL] a disclosing host with the demo native verb" "$W" RESTACT_DEMO_NATIVE=1 RESTACT_IDENTITY_DISCLOSE_REAL=1 || return 1
     case "$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects")" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: sys:objects answers the real name";; *) bad "[$LABEL] disclosing: sys:objects did not answer alice";; esac
     [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer deployed on the disclosing host" || bad "[$LABEL] disclosing composer deploy failed"
