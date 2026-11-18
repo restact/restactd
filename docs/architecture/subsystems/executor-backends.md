@@ -146,4 +146,4 @@ on stdin like the compile-cache key, never in the environment), `identity_disclo
 is absent when the host discloses, and the worker never loads it from the store. A request without these fields fails
 closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `<data-dir>/identity.key`, beside
 `store/` because only the parent reads it, and `store/identity.key-id` on the filesystem, the `host_keys` rows on PostgreSQL). A store that
-holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set.
+holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set. The store also records the identity mode (`store/identity.mode`, a PostgreSQL `identity_mode` row); data written under a mode that differs from the configured one refuses until `restactd identity-key mode` runs.

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use sqlx::Executor;
 
-use crate::identity::key_id;
+use crate::identity::IdentityMode::{Pairwise, Real};
+use crate::identity::{key_id, resolve_boot_key};
 use crate::store::{Attrs, Store};
 
 fn url(what: &str) -> Option<String> {
@@ -30,13 +31,13 @@ fn url_with_db(url: &str, db: &str) -> String {
     }
 }
 
-fn node(url: &str) -> Arc<dyn Store> {
+pub(crate) fn node(url: &str) -> Arc<dyn Store> {
     let backend = super::test_support::backend(url).expect("connect postgres");
     Arc::new(super::store::PgStore::from_backend_with_object_cap(backend, None))
 }
 
 /// Run `body` against a store over a fresh scratch database, dropping it afterwards.
-async fn with_scratch(what: &str, body: impl FnOnce(String)) {
+pub(crate) async fn with_scratch(what: &str, body: impl FnOnce(String)) {
     let Some(base) = url(what) else { return };
     let _scope = super::test_support::scope_for(3, super::test_support::MAX_EXTRA_LOCKERS);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -50,6 +51,17 @@ async fn with_scratch(what: &str, body: impl FnOnce(String)) {
     if let Err(p) = r {
         std::panic::resume_unwind(p);
     }
+}
+
+/// Take the `identity_mode` table away, as a database an upgrade has not migrated yet lacks it.
+pub(crate) fn drop_identity_mode_table(url: &str) {
+    let url = url.to_string();
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async move {
+            let mut c = super::test_support::raw_connect(&url).await.expect("scratch connection");
+            c.execute(sqlx::raw_sql("DROP TABLE identity_mode")).await.expect("drop identity_mode");
+        })
+    });
 }
 
 fn attrs() -> Attrs {
@@ -115,6 +127,101 @@ async fn pg_identity_key_holds_data_is_false_when_empty_and_true_for_an_object_a
 
         s.put_attrs("@shared/counters/{id}", &attrs()).unwrap();
         assert!(s.holds_data().unwrap(), "one @shared row is data");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_identity_mode_round_trips_upserts_across_nodes_and_is_kept_by_the_reset() {
+    with_scratch("pg_identity_mode_round_trips_upserts_across_nodes_and_is_kept_by_the_reset", |u| {
+        let s = node(&u);
+        assert!(s.identity_mode().unwrap().is_none());
+        s.put_identity_mode(Pairwise).unwrap();
+        assert_eq!(node(&u).identity_mode().unwrap(), Some(Pairwise), "another node sees it");
+        s.put_identity_mode(Real).unwrap();
+        assert_eq!(node(&u).identity_mode().unwrap(), Some(Real), "a second put replaces the first");
+        s.wipe_all().unwrap();
+        assert_eq!(s.identity_mode().unwrap(), Some(Real), "the reset keeps the mode");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_boot_refuses_a_mode_flip_over_data_and_flips_freely_over_an_empty_database() {
+    with_scratch("pg_boot_refuses_a_mode_flip_over_data_and_flips_freely_over_an_empty_database", |u| {
+        let fresh = [0xC3u8; 32];
+        let s = node(&u);
+        s.put_identity_mode(Pairwise).unwrap();
+        resolve_boot_key(s.as_ref(), true, &fresh).unwrap_or_else(|e| panic!("an empty database flips freely: {e}"));
+        assert_eq!(s.identity_mode().unwrap(), Some(Real), "the configured mode is recorded");
+
+        s.put_attrs("things/1", &attrs()).unwrap();
+        let e = resolve_boot_key(s.as_ref(), false, &fresh).err().expect("a flip over data must refuse");
+        assert!(e.contains("pairwise") && e.contains("real"), "names both modes: {e}");
+        assert!(e.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && e.contains("identity-key mode"), "names the variable and the command: {e}");
+        assert_eq!(s.identity_mode().unwrap(), Some(Real), "a refusal leaves the mode");
+        resolve_boot_key(s.as_ref(), true, &fresh).unwrap_or_else(|e| panic!("the matching mode runs: {e}"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_boot_with_data_and_no_recorded_mode_writes_the_configured_mode() {
+    with_scratch("pg_boot_with_data_and_no_recorded_mode_writes_the_configured_mode", |u| {
+        let s = node(&u);
+        s.put_attrs("things/1", &attrs()).unwrap();
+        s.put_identity_key(&KA, false).unwrap();
+        s.put_identity_key_id(&key_id(&KA)).unwrap();
+        resolve_boot_key(s.as_ref(), false, &[0xC3u8; 32]).unwrap_or_else(|e| panic!("a database from before the mode runs: {e}"));
+        assert_eq!(s.identity_mode().unwrap(), Some(Pairwise), "the mode is learned");
+        let e = resolve_boot_key(node(&u).as_ref(), true, &[0xC3u8; 32]).err().expect("the other setting refuses over data");
+        assert!(e.contains("identity-key mode"), "{e}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_claim_identity_mode_is_insert_if_absent_and_the_loser_reads_the_winners_mode() {
+    with_scratch("pg_claim_identity_mode_is_insert_if_absent_and_the_loser_reads_the_winners_mode", |u| {
+        let (a, b) = (node(&u), node(&u));
+        assert_eq!(a.claim_identity_mode(Pairwise).unwrap(), Pairwise, "the first claim records");
+        assert_eq!(b.claim_identity_mode(Real).unwrap(), Pairwise, "the second gets the winner's mode back");
+        assert_eq!(b.identity_mode().unwrap(), Some(Pairwise), "and does not overwrite it");
+    })
+    .await;
+}
+
+/// A claim must wait on a concurrent uncommitted insert and then yield to it. A read-then-write claim reads no
+/// record while that row is invisible and overwrites the winner once it commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_claim_identity_mode_waits_for_a_concurrent_uncommitted_claim_and_yields_to_it() {
+    with_scratch("pg_claim_identity_mode_waits_for_a_concurrent_uncommitted_claim_and_yields_to_it", |u| {
+        use std::time::Duration;
+        let (a, b) = (node(&u), node(&u));
+        let run = |f: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>| {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+        };
+        let mut raw = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(super::test_support::raw_connect(&u)).expect("raw connection")
+        });
+        run(Box::pin(async {
+            raw.execute("BEGIN").await.expect("begin");
+            raw.execute("INSERT INTO identity_mode (id, mode) VALUES (1, 'real')").await.expect("uncommitted claim");
+        }));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let claimer = b.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(claimer.claim_identity_mode(Pairwise));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        run(Box::pin(async {
+            raw.execute("COMMIT").await.expect("commit");
+        }));
+
+        let won = rx.recv_timeout(Duration::from_secs(30)).expect("the claim returns once the other commits").unwrap();
+        assert_eq!(won, Real, "the claim yields to the row that committed first");
+        assert_eq!(a.identity_mode().unwrap(), Some(Real), "and does not overwrite it");
     })
     .await;
 }

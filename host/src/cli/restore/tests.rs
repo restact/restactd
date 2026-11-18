@@ -500,3 +500,36 @@ fn the_rollback_flushes_a_linked_store_directory_too() {
     let linked = format!("sync {}", w.data.join(STORE_SUBDIR).display());
     assert!(trace.contains(&linked), "the linked store/ is flushed through the link: {trace:?}");
 }
+
+/// The snapshot's identity mode replaces the live one, so a restored store reads under the mode its data was written under.
+#[test]
+fn the_snapshots_identity_mode_is_installed() {
+    let w = world();
+    fs::write(w.data.join(in_store("identity.mode")), "pairwise").unwrap();
+    fs::write(w.staging.join(in_store("identity.mode")), "real").unwrap();
+
+    let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
+    swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
+
+    assert_eq!(fs::read_to_string(w.data.join(in_store("identity.mode"))).unwrap(), "real", "the snapshot's mode is installed");
+}
+
+/// A snapshot without a mode (one taken before the mode was recorded) installs none: the live record moves aside and
+/// the restored store is unrecorded, so the next boot writes the configured mode.
+#[test]
+fn a_snapshot_without_an_identity_mode_leaves_the_restored_store_unrecorded() {
+    let w = world();
+    fs::write(w.data.join(in_store("identity.mode")), "real").unwrap();
+    fs::remove_file(w.staging.join(in_store("identity.mode"))).unwrap();
+    assert!(!w.staging.join(in_store("identity.mode")).exists(), "precondition: the snapshot holds no mode");
+
+    let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
+    swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
+
+    assert!(!w.data.join(in_store("identity.mode")).exists(), "the live record is not kept over a snapshot that has none");
+    assert_eq!(
+        fs::read_to_string(w.previous.join(in_store("identity.mode"))).unwrap(),
+        "real",
+        "the live record moved aside with the other artifacts"
+    );
+}

@@ -81,6 +81,14 @@ A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, becaus
 
 Pairwise caller identity needs a per-store key ([Identity key](../configuration.md#identity-key)). A store with no data creates it and boots. Otherwise the boot refuses in these cases, each with a `fatal:` line that names its remedy.
 
+The store's data was written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for:
+
+```text
+fatal: identity mode: this store's data was written under the pairwise identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for real. Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run `restactd identity-key mode real`, which changes every identifier verbs read.
+```
+
+Put the setting back, or switch the record on purpose with the server stopped ([The identity key](storage.md#the-identity-key)). Switching changes every identifier verbs read.
+
 The store holds data but never had a key (written by a build before the feature):
 
 ```text
@@ -101,7 +109,9 @@ The key present is not the one the data was written under:
 fatal: identity key: this store's data was written under a different identity key than the one present. Put the matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every identifier verbs have stored.
 ```
 
-Restore the right key from your backup; `--replace` is the last resort, since every identifier a verb stored under its caller changes. A key file that is not a regular file owned by the server's user, with no group or other permission bits and exactly 32 bytes, refuses boot in every case. With `RESTACT_IDENTITY_DISCLOSE_REAL=1` a missing key does not refuse: the host boots without one and logs a `warning:`.
+Restore the right key from your backup; `--replace` is the last resort, since every identifier a verb stored under its caller changes. A key file that is not a regular file owned by the server's user, with no group or other permission bits and exactly 32 bytes, refuses boot in every case. With `RESTACT_IDENTITY_DISCLOSE_REAL=1` a missing key does not refuse on a store recorded as real or with no recorded mode: the host boots without one and logs a `warning:`. On a store recorded as pairwise, run `restactd identity-key mode real` first.
+
+A mode record that is neither `pairwise` nor `real` (a damaged `store/identity.mode`) refuses boot too, and the line names `restactd identity-key mode <pairwise|real>`, which overwrites it with the mode the data was written under.
 
 A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
 
