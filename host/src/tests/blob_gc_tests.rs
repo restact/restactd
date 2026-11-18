@@ -996,3 +996,116 @@ fn r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob() {
     let end = sc::r2_stress(vec![parent.clone(), worker], 8, 2_000, "r3f", Some(&|| fs_blob_shas(&root)));
     sc::stress_cleanup(&*parent, &end);
 }
+
+// ---- a release ended mid-way, as the isolation parent's SIGKILL ends it --------------------
+
+/// What the Fs store holds for `sha` under `root`: every file whose name carries it (the bytes, the meta
+/// and the scope's pin-index entry).
+fn files_naming(root: &Path, sha: &str) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, sha: &str, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, sha, out);
+            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(sha)) {
+                out.push(p.strip_prefix(root).unwrap_or(&p).display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, sha, &mut out);
+    out.sort();
+    out
+}
+
+/// A worker's pinned, unreferenced blob whose tree release is ended at `point`, then the parent's
+/// scope-wide release. The parent's handle is opened first, as the server's is before any worker exists.
+fn fs_killed_release_leaves(point: crate::store::ReleaseKillPoint, tag: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = FsStore::open(dir.path()).unwrap();
+    let worker = FsStore::open_for_worker(dir.path(), None, None).unwrap();
+    let b = sc::blob(tag, "b");
+    worker.put_data_blob(&b.sha, &b.bytes, &sc::pin(tag, "tree")).unwrap();
+    assert_eq!(files_naming(dir.path(), &b.sha).len(), 3, "setup: bytes, meta and pin-index entry");
+
+    worker.blob_gc_hooks().kill_next_release_at(point);
+    let ended = worker.release_blob_pins(&sc::scope(tag), Some("tree"));
+    assert!(ended.is_err(), "the kill point {point:?} did not fire: the release ran to its end");
+
+    parent.release_blob_pins(&sc::scope(tag), None).unwrap();
+    files_naming(dir.path(), &b.sha)
+}
+
+/// A kill after the pin-index entry is gone and before the meta changes leaves a pinned meta the parent's
+/// release cannot find, because it reads the index directory only.
+#[test]
+fn fs_a_release_killed_after_its_index_entry_is_removed_leaves_nothing_after_the_parents_release() {
+    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterUnindexPin, "k1fs");
+    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
+}
+
+/// A kill between the bytes' removal and the meta's removal leaves a pinned meta with no bytes.
+#[test]
+fn fs_a_release_killed_between_the_bytes_and_the_meta_leaves_nothing_after_the_parents_release() {
+    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterBytesRemoved, "k2fs");
+    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
+}
+
+/// A kill before the release changes anything leaves the pin and its index entry, which the parent's
+/// release finds and reclaims.
+#[test]
+fn fs_a_release_killed_before_it_changes_anything_is_cleaned_up_by_the_parents_release() {
+    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::BeforeUnpin, "k3fs");
+    assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
+}
+
+/// The releases that must keep a blob, and the one that must free it, on every store.
+pub(crate) fn release_guards(open: sc::Open, tag: &str) {
+    let s = open(None);
+    let other_scope = format!("{tag}-other");
+
+    // A release of the only pin reclaims.
+    let b1 = sc::blob(tag, "g1");
+    s.put_data_blob(&b1.sha, &b1.bytes, &sc::pin(tag, "t1")).unwrap();
+    sc::release(&*s, tag, Some("t1"));
+    sc::assert_gone(&*s, &b1, "a release of the only pin");
+
+    // A pin another tree of the scope holds keeps the blob until its own release.
+    let b2 = sc::blob(tag, "g2");
+    s.put_data_blob(&b2.sha, &b2.bytes, &sc::pin(tag, "t1")).unwrap();
+    s.put_data_blob(&b2.sha, &b2.bytes, &sc::pin(tag, "t2")).unwrap();
+    sc::release(&*s, tag, Some("t1"));
+    sc::assert_kept(&*s, &b2, "tree t2 still pins it");
+    sc::release(&*s, tag, Some("t2"));
+    sc::assert_gone(&*s, &b2, "the last tree's release");
+
+    // A pin another scope holds keeps the blob past this scope's whole release.
+    let b3 = sc::blob(tag, "g3");
+    s.put_data_blob(&b3.sha, &b3.bytes, &sc::pin(tag, "t1")).unwrap();
+    s.put_data_blob(&b3.sha, &b3.bytes, &BlobPin { scope: other_scope.clone(), tree: "t1".into() }).unwrap();
+    sc::release(&*s, tag, None);
+    sc::assert_kept(&*s, &b3, "another scope still pins it");
+    s.release_blob_pins(&other_scope, None).unwrap();
+    sc::assert_gone(&*s, &b3, "the other scope's release");
+
+    // A referenced blob survives its pins' release and goes with its last row.
+    let b4 = sc::blob(tag, "g4");
+    let path = sc::p(tag, "g4");
+    sc::commit(&*s, &path, &b4, &sc::pin(tag, "t1"));
+    sc::release(&*s, tag, None);
+    sc::assert_kept(&*s, &b4, "a row references it");
+    s.delete_attrs(&path).unwrap();
+    sc::assert_gone(&*s, &b4, "its last row is deleted");
+}
+
+#[test]
+fn mem_release_keeps_what_is_held_and_frees_what_is_not() {
+    release_guards(&|cap| Arc::new(MemStore::with_object_cap(cap)), "gmem");
+}
+
+#[test]
+fn fs_release_keeps_what_is_held_and_frees_what_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    release_guards(&|cap| Arc::new(FsStore::open_with_object_cap(tmp.path(), cap).unwrap()), "gfs");
+}

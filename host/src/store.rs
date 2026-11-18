@@ -1565,6 +1565,20 @@ fn warn_blob_ref_drift(sha256: &str) {
 pub(crate) struct BlobGcHooks {
     after_pin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_reclaim_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    release_kill: Mutex<Option<ReleaseKillPoint>>,
+}
+
+/// Where a test ends an `FsStore::release_blob_pins` as a SIGKILL would (cfg(test)): the release returns an
+/// error there and leaves every file as it is.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReleaseKillPoint {
+    /// The blob's meta is read; nothing is changed yet.
+    BeforeUnpin,
+    /// The pin-index entry is removed; the meta and the bytes are not.
+    AfterUnindexPin,
+    /// A reclaim has removed the bytes and not the meta.
+    AfterBytesRemoved,
 }
 
 #[cfg(test)]
@@ -1576,6 +1590,18 @@ impl BlobGcHooks {
     /// Run `f` the next time a reclaim has decided to delete a blob and not yet deleted it.
     pub(crate) fn after_next_reclaim_decision(&self, f: Box<dyn FnOnce() + Send>) {
         *self.after_reclaim_decision.lock_safe() = Some(f);
+    }
+    /// End the next release at `point`.
+    pub(crate) fn kill_next_release_at(&self, point: ReleaseKillPoint) {
+        *self.release_kill.lock_safe() = Some(point);
+    }
+    fn kill_at(&self, point: ReleaseKillPoint) -> io::Result<()> {
+        let mut g = self.release_kill.lock_safe();
+        if *g == Some(point) {
+            *g = None;
+            return Err(io::Error::other("test kill point reached"));
+        }
+        Ok(())
     }
     pub(crate) fn fire_after_pin(&self) {
         let f = self.after_pin.lock_safe().take();
@@ -3696,6 +3722,8 @@ impl FsStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        #[cfg(test)]
+        self.blob_gc_hooks.kill_at(ReleaseKillPoint::AfterBytesRemoved)?;
         self.restore_meta(sha256, None)
     }
 
@@ -4051,10 +4079,14 @@ impl Store for FsStore {
                     self.unindex_pin(scope, &sha);
                     return Ok(());
                 };
+                #[cfg(test)]
+                self.blob_gc_hooks.kill_at(ReleaseKillPoint::BeforeUnpin)?;
                 let changed = m.unpin(scope, tree);
                 if !m.pins.iter().any(|(s, _)| s == scope) {
                     self.unindex_pin(scope, &sha);
                 }
+                #[cfg(test)]
+                self.blob_gc_hooks.kill_at(ReleaseKillPoint::AfterUnindexPin)?;
                 if !changed {
                     return Ok(());
                 }

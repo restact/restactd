@@ -238,6 +238,23 @@ pub struct PgStore {
     object_cap: Option<u64>,
     /// The per-owner stored-bytes cap, fixed at construction (`None`: no cap).
     storage_cap: Option<u64>,
+    /// The kill point of the next `release_blob_pins` (test-only).
+    #[cfg(test)]
+    release_kill: Arc<ReleaseKillSlot>,
+}
+
+#[cfg(test)]
+type ReleaseKillSlot = std::sync::Mutex<Option<(ReleaseKillPoint, Box<dyn FnOnce(i32) + Send>)>>;
+
+/// Where a test ends a `release_blob_pins` as a SIGKILL would (cfg(test)). The armed closure gets the
+/// backend pid of the connection the release holds there and kills it server-side; the release then
+/// returns without running any further statement or cleanup.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReleaseKillPoint {
+    BeforePinDelete,
+    AfterPinDelete,
+    AfterReclaim,
 }
 
 /// The charge rule of `crate::store::row_charge` as a SQL expression over a column named `attrs`
@@ -267,7 +284,20 @@ impl PgStore {
 
     /// [`Self::from_backend_with_object_cap`] with the per-owner stored-bytes cap too.
     pub(crate) fn from_backend_with_caps(backend: Arc<PgBackend>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Self {
-        Self { backend, object_cap, storage_cap }
+        Self {
+            backend,
+            object_cap,
+            storage_cap,
+            #[cfg(test)]
+            release_kill: Arc::default(),
+        }
+    }
+
+    /// End the next `release_blob_pins` at `point` (test-only): `kill` is given the pid of the release's
+    /// connection and the release then fails without another statement.
+    #[cfg(test)]
+    pub(crate) fn kill_next_release_at(&self, point: ReleaseKillPoint, kill: Box<dyn FnOnce(i32) + Send>) {
+        *self.release_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some((point, kill));
     }
 
     /// One write set in one transaction, the counts moving with the rows. The old owners are read
@@ -507,6 +537,23 @@ pub(crate) async fn reclaim_unheld_blobs(
     Ok(crate::store::Reclaimed { blobs: blobs.max(0) as u64, bytes: bytes.max(0) as u64 })
 }
 
+/// Run the armed kill closure if it is armed for `point`, then fail the release (test-only).
+#[cfg(test)]
+async fn release_kill_point(
+    slot: &ReleaseKillSlot,
+    point: ReleaseKillPoint,
+    conn: &mut sqlx::PgConnection,
+) -> io::Result<()> {
+    let armed = {
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(p, _)| *p == point) { g.take() } else { None }
+    };
+    let Some((_, kill)) = armed else { return Ok(()) };
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(conn).await.map_err(to_io)?;
+    kill(pid);
+    Err(io::Error::other("test kill point reached"))
+}
+
 /// The tally was about to go below zero and was clamped: it had already drifted from the rows.
 fn warn_count_drift() {
     tracing::warn!(
@@ -588,7 +635,14 @@ impl Store for PgStore {
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
         let pool = self.backend.pool();
         let (scope, tree) = (scope.to_string(), tree.map(String::from));
+        #[cfg(test)]
+        let kill = self.release_kill.clone();
         self.backend.block(async move {
+            #[cfg(test)]
+            {
+                let mut c = pool.acquire().await.map_err(to_io)?;
+                release_kill_point(&kill, ReleaseKillPoint::BeforePinDelete, &mut c).await?;
+            }
             // The pins go first, with no blob lock: dropping one can only make a blob reclaimable. The
             // reclaim re-checks under the lock.
             let shas: Vec<String> = sqlx::query_scalar(
@@ -600,7 +654,11 @@ impl Store for PgStore {
             .await
             .map_err(to_io)?;
             let mut conn = pool.acquire().await.map_err(to_io)?;
+            #[cfg(test)]
+            release_kill_point(&kill, ReleaseKillPoint::AfterPinDelete, &mut conn).await?;
             let freed = reclaim_unheld_blobs(&mut conn, shas).await.map_err(to_io)?;
+            #[cfg(test)]
+            release_kill_point(&kill, ReleaseKillPoint::AfterReclaim, &mut conn).await?;
             crate::telemetry::facade::record_blob_reclaimed("pg", crate::telemetry::facade::BlobReclaimPath::Release, &freed);
             Ok(freed)
         })

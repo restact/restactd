@@ -656,6 +656,10 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         .await
     {
         Ok(shas) => {
+            #[cfg(test)]
+            if prune_kill_point(conn).await {
+                return;
+            }
             match store::reclaim_unheld_blobs(conn, shas).await {
                 Ok(freed) => crate::telemetry::facade::record_blob_reclaimed(
                     "pg",
@@ -674,6 +678,33 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
             "{} delete_failed sql=\"expire blob pins\" err={e}",
             crate::telemetry::facade::LOG_PG_PRUNE
         ),
+    }
+}
+
+/// The next `prune_tick` run on the connection with this backend pid ends after its expired pins are
+/// deleted, as a SIGKILL would, once the closure has run (test-only). Keyed by pid so another test's
+/// tick never takes it.
+#[cfg(test)]
+pub(crate) static PRUNE_KILL: PruneKillSlot = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+type PruneKillSlot = std::sync::Mutex<Option<(i32, Box<dyn FnOnce() + Send>)>>;
+
+#[cfg(test)]
+async fn prune_kill_point(conn: &mut sqlx::PgConnection) -> bool {
+    let Ok(pid) = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *conn).await else {
+        return false;
+    };
+    let armed = {
+        let mut g = PRUNE_KILL.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(p, _)| *p == pid) { g.take() } else { None }
+    };
+    match armed {
+        Some((_, kill)) => {
+            kill();
+            true
+        }
+        None => false,
     }
 }
 
