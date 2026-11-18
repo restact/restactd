@@ -227,6 +227,7 @@ matrix() {
   stop_host
   W="$(fresh_dir)"; ctl "$W" identity-key create; want_rc "[$LABEL] create in an empty directory" 0
   [ -f "$W/identity.key" ] && ok "[$LABEL] the key is in the directory" || bad "[$LABEL] no key written"
+  W="$(fresh_dir)"; mkdir "$W/lost+found"; ctl "$W" identity-key create; want_rc "[$LABEL] create on a fresh volume holding only lost+found" 0
   W="$(fresh_dir)"; echo x > "$W/notes.txt"; ctl "$W" identity-key create; want_rc "[$LABEL] create in a non-empty directory that is not a store" 2
   [ ! -e "$W/store" ] && [ ! -e "$W/format.json" ] && ok "[$LABEL] ... and it created nothing there" || bad "[$LABEL] create wrote into a directory that is not a store"
   CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key create 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] create on an in-memory host" 2
