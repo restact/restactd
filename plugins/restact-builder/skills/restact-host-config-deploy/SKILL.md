@@ -97,7 +97,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   lock on a filesystem store (exit 6 while a server holds it; a dry run takes none) and runs as one more node on PostgreSQL.
   Set `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets`; neither is exit 2.
 - **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
-- **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend).
+- **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend). Workers are Landlock-confined by default, so the host refuses to start on a kernel or container without Landlock; `RESTACT_WORKER_CONFINEMENT=best-effort` or `off` runs them unconfined.
 - **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;
   per-verb ceilings `RESTACT_MAX_VERB_FUEL` / `_MEMORY_MB` / `_WALL_MS`.
 - **Exposure:** `RESTACT_BIND` (default `127.0.0.1:8080`; `0.0.0.0:8080` to expose) ·

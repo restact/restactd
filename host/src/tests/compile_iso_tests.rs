@@ -172,6 +172,7 @@ fn boot_with_env(seed: &Seed, pool: usize, wrap: bool, extra_env: &str) -> Host 
     ));
     inner.set_compile_scheduler(Scheduler::new(pool, PARENT_CPU_SECONDS));
     let mut pe = ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
+    pe.set_confinement(None);
     pe.set_exe(if wrap { wrapper_exe(dir.path(), &real, extra_env) } else { real });
     Host { pe: Arc::new(pe), dir, cache: seed.cache() }
 }
@@ -311,6 +312,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
         inner.set_compile_mode(CompileMode::Child(ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS)));
         inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
         let mut pe = ProcessExecutor::new(inner, Some(data.to_string_lossy().into_owned())).unwrap();
+        pe.set_confinement(None);
         pe.set_exe(wrapper_exe(dir.path(), &real, ""));
         Host { pe: Arc::new(pe), dir, cache: cache.clone() }
     };
@@ -475,7 +477,9 @@ fn a_worker_compiles_under_the_limits_and_pool_it_was_handed_not_its_own_environ
     assert!(h.invoke(&vs[0].0).is_ok());
     h.child_spawned(1, "the first worker's compile");
     let req = h.request(1);
-    assert_eq!(&req[..6], b"RACC1\n", "the stub got a compile request");
+    assert_eq!(&req[..6], b"RACC2\n", "the stub got a compile request");
+    // The harness's workers are told to skip confinement, so their child must carry Off, not the in-process default.
+    assert_eq!(req[72], crate::compile_child::ChildDomain::Off.byte(), "the worker's child takes the worker's confinement");
     let mem = u64::from_le_bytes(req[7..15].try_into().unwrap());
     let cpu = u32::from_le_bytes(req[15..19].try_into().unwrap());
     assert_eq!(mem, PARENT_MEMORY_MB << 20, "the child's memory ceiling is the parent's 512 MiB, not the worker's environment's 256");

@@ -80,7 +80,9 @@ owner-only, `403` for others).
 | `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
 | `delegated-tokens` | grants API `/v1/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /v1/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens) |
 | `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /v1/tokens/grants/redeem` |
-| `identity-actor` | verbs may read the delegation actor via `identity.actor()` |
+| `identity-actor` | `identity.actor()` returns `delegated` under a delegation (the actor id on a disclosing host) |
+| `identity-subject-kind` / `identity-real` | `identity.subject-kind()` (always advertised); `identity-real` only when the operator discloses real subjects (`RESTACT_IDENTITY_DISCLOSE_REAL`), else verbs read pairwise ids (ADR-0173) |
+| `object-set-subject` | verbs store the caller's real subject in a property with `set-subject`/`set-subject-at` |
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
 | `schedules` | `POST /v1/schedules` timers |
 | `registration-outcomes` | schedule and subscription records carry `lastOutcome`, `lastError`, `consecutiveFailures` |

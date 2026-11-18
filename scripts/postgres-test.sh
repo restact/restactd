@@ -486,6 +486,12 @@ POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me
 [ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \
   || bad "windowed recovery: want 200 on B after the window, got $w4"
 
+# alice's pairwise identifier under the shared PG key, read once here and compared in Phase C and Phase L2
+# (the keys table is not truncated between phases; ADR-0173 D3).
+SUBJ_PY='import sys,json; print(json.load(sys.stdin).get("subject") or "")'
+pwA=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+[[ "$pwA" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "node A reads alice as a pairwise identifier" || bad "node A read '$pwA'"
+
 # ============================================================================
 # Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
 # A SINGLE node with RESTACT_ISOLATION=process and a (decoy) data dir: every invocation runs
@@ -507,7 +513,14 @@ else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; f
 # A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
 # whoami:me is a function, so this also exercises the GET + identity-capability path.
 who=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
-printf '%s' "$who" | grep -q "alice" && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+# The verb reads alice as a pairwise identifier, never her name (ADR-0173 D4); the shared PG key makes it the
+# one Phase B2 read, and another caller reads a different one.
+subj() { printf '%s' "$1" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("subject") or "")' 2>/dev/null; }
+whosub=$(subj "$who")
+whoC=$(subj "$(curl -sf -m 30 -H "Authorization: Bearer $CHARLIE" "$A/v1/whoami:me")")
+[[ "$whosub" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+[ -n "$whosub" ] && [ "$whosub" = "$pwA" ] && ok "the isolation parent (decoy data dir) uses the shared PG key: alice reads as on the non-isolated nodes" || bad "isolated read '$whosub', non-isolated '$pwA'"
+[ -n "$whoC" ] && [ "$whoC" != "$whosub" ] && ok "another caller reads a different identifier" || bad "charlie read '$whoC', alice '$whosub'"
 
 # A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
 # subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
@@ -538,6 +551,74 @@ nsse=$(grep -ac '^event:' "$SSEC")
 if [ "$nsse" -gt "$base" ]; then
   ok "worker-published events reach the parent's SSE bus ($nsse event line(s), $base before the increment)"
 else bad "isolation SSE: the increment's event never reached the parent ($nsse event line(s), $base before it)"; fi
+
+# Phase C2: a database password that lives only in `~/.pgpass`. A confined worker holds no HOME, so the
+# host hands it the resolved file as PGPASSFILE; without it the worker cannot authenticate and the verb fails.
+say "Phase C2: process isolation, confinement required, the password only in ~/.pgpass"
+truncate_all
+PGPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-home.XXXXXX")"
+# The password-free URL and the .pgpass line (host:port:db:user:password, `:` and `\\` escaped) come from the suite's URL.
+PGPASS_URL=$(python3 - "$RESTACT_DATABASE_URL" "$PGPASS_HOME/.pgpass" <<'PY'
+import sys, urllib.parse as up
+u = up.urlsplit(sys.argv[1])
+esc = lambda x: (x or "*").replace("\\", "\\\\").replace(":", "\\:")
+user, host, port = up.unquote(u.username or ""), u.hostname or "localhost", u.port or 5432
+open(sys.argv[2], "w").write(":".join([esc(host), str(port), esc(u.path.lstrip("/")), esc(user), esc(up.unquote(u.password or ""))]) + "\n")
+netloc = "%s@%s:%d" % (up.quote(user, safe=""), "[%s]" % host if ":" in host else host, port)
+print(up.urlunsplit((u.scheme, netloc, u.path, u.query, "")))
+PY
+)
+chmod 600 "$PGPASS_HOME/.pgpass"
+# One boot for both C2 legs, so the home directory is the only difference between them. The caller's PGPASSWORD and
+# PGPASSFILE are dropped so they cannot stand in for the password the leg says lives only in ~/.pgpass.
+c2_spawn() { # $1 = the host's HOME
+  stop_hosts
+  ports_free || echo "warning: node ports still held after stop_hosts"
+  env -u PGPASSWORD -u PGPASSFILE RESTACT_ISOLATION=process RESTACT_WORKER_CONFINEMENT=required RESTACT_DATA_DIR="$PHASE_C_DATA" \
+    RESTACT_DATABASE_URL="$PGPASS_URL" HOME="$1" RESTACT_PG_CONNECT_ATTEMPTS=1 RESTACT_PG_CONNECT_TIMEOUT_SECS=10 \
+    RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
+  C2_PID=$!; PG_PIDS+=("$C2_PID"); disown "$C2_PID" 2>/dev/null || true
+}
+if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.exit(0 if up.urlsplit(sys.stdin.read()).password is None else 1)'; then
+  c2_spawn "$PGPASS_HOME"
+  c2_up=""
+  for _ in $(seq 1 3000); do
+    kill -0 "$C2_PID" 2>/dev/null || break
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { c2_up=1; break; }
+    sleep 0.1
+  done
+  [ -n "$c2_up" ] && nodes_ready "$A" || { echo "host did not start; log:"; tail -20 "$LOGA"; exit 2; }
+  p1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  p2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  if printf '%s' "$p1" | grep -q '"count":1' && printf '%s' "$p2" | grep -q '"count":2'; then
+    ok "a confined worker authenticated from ~/.pgpass alone ($p1 -> $p2)"
+  else bad "a confined worker could not use ~/.pgpass: $p1 / $p2; log:"; tail -5 "$LOGA"; fi
+  # Negative control: the same boot with an empty home. The URL names no password, so the leg above passed only
+  # because of the `.pgpass` under HOME; without one the host must not authenticate, and its own log must say why.
+  say "Phase C2 control: the same boot with no ~/.pgpass"
+  NOPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-nohome.XXXXXX")"
+  stop_hosts
+  # Wait for the first host to exit, so its log is not truncated under it and its port is free for the control.
+  for _ in $(seq 1 100); do kill -0 "$C2_PID" 2>/dev/null || break; sleep 0.1; done
+  c2_spawn "$NOPASS_HOME"
+  np_up=""
+  for _ in $(seq 1 600); do
+    kill -0 "$C2_PID" 2>/dev/null || break
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { np_up=1; break; }
+    sleep 0.1
+  done
+  np_out=""
+  if [ -n "$np_up" ]; then
+    nodes_ready "$A"
+    np_out=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  fi
+  np_auth=$(grep -a 'cannot connect to RESTACT_DATABASE_URL: error returned from database: password authentication failed' "$LOGA" | head -1)
+  if [ -n "$np_out" ]; then bad "the control authenticated with no ~/.pgpass, so the leg above proves nothing: $np_out"
+  elif [ -n "$np_auth" ]; then ok "without a ~/.pgpass the same boot is refused by the database (host up: ${np_up:-no}): $np_auth"
+  else bad "the control did not authenticate, but its log shows no authentication failure (host up: ${np_up:-no}); log:"; tail -10 "$LOGA"; fi
+  rm -rf "$NOPASS_HOME"
+else bad "Phase C2 could not build a password-free URL"; fi
+rm -rf "$PGPASS_HOME"
 
 # ============================================================================
 # Phase D: cross-node CONTROL-PLANE propagation (ADR-0050). Each node builds its
@@ -1347,10 +1428,10 @@ hk() { # $1 = SQL -> scalar from the shared database (container psql, else a loc
   elif command -v psql >/dev/null 2>&1; then psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>/dev/null
   else echo SKIP; fi
 }
-n=$(hk "SELECT count(*) FROM host_keys")
+n=$(hk "SELECT string_agg(name, ',' ORDER BY name) FROM host_keys")
 if [ "$n" = SKIP ]; then echo "  (skip) no psql available to inspect host_keys"
 else
-  [ "$n" = 1 ] && ok "host_keys holds exactly one row after two nodes booted" || bad "host_keys has '$n' rows (want exactly 1)"
+  [ "$n" = "identity,identity-id,page-token" ] && ok "host_keys holds exactly the identity, identity-id and page-token rows after two nodes booted" || bad "host_keys rows are '$n' (want identity,identity-id,page-token)"
   n=$(hk "SELECT count(*) FROM host_keys WHERE name = 'page-token' AND octet_length(key) = 32")
   [ "$n" = 1 ] && ok "the row is 'page-token' with a 32-byte key" || bad "no 32-byte 'page-token' row (count '$n')"
 fi
@@ -1358,6 +1439,8 @@ start_two RESTACT_DEMO_NATIVE=1 || exit 2   # restart BOTH nodes, no truncate
 for node in "$A" "$B"; do
   c=$(code_of -H "Authorization: Bearer $ALICE" "$node/v1?pageSize=1&pageToken=$LT")
   [ "$c" = 200 ] && ok "the pre-restart listing token is accepted by $node after a full restart ($c)" || bad "pre-restart token refused by $node (HTTP $c)"
+  pw=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$node/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+  [ -n "$pwA" ] && [ "$pw" = "$pwA" ] && ok "$node reads alice as the same identifier after a full restart (shared key)" || bad "$node read '$pw', earlier '$pwA'"
 done
 
 # ============================================================================

@@ -37,6 +37,11 @@ export RESTACT_DOCS_DIR
 RESTACT_EXAMPLES="${RESTACT_EXAMPLES:-1}"
 export RESTACT_EXAMPLES
 
+# macOS has no Landlock, and `required` (the default under RESTACT_ISOLATION=process) refuses to start without it,
+# so a suite run there confines nothing. An explicit RESTACT_WORKER_CONFINEMENT wins (the rule: lib/confinement-default.sh).
+. "$(dirname "${BASH_SOURCE[0]}")/confinement-default.sh"
+confinement_apply
+
 # file_size PATH -> size in bytes; file_mode PATH -> permission bits in octal (e.g. 600).
 # GNU stat first: on Linux `stat -f` means file-system status and would print the wrong thing, while
 # macOS's BSD stat rejects -c with no output and falls through to -f.

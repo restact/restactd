@@ -550,6 +550,8 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         "input_b64": base64::engine::general_purpose::STANDARD.encode(input.as_bytes()),
         "principal": null,
         "required": null,
+        "parent_pid": std::process::id(),
+        "confinement": "skip",
     });
     child
         .stdin

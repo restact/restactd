@@ -636,6 +636,20 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
+    // obj.setSubject / obj.setSubjectAt → object-set-subject: write the caller's real subject
+    // to a property, returning nothing (ADR-0173 D7).
+    obj.set(
+        "setSubject",
+        Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            object::set_subject(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "setSubjectAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            object::set_subject_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
     // obj.setAt / obj.shape / obj.shapeAt → the ADR-0033 increment: cross-object
     // write (gated as the caller) + object-graph introspection.
     obj.set(
@@ -784,6 +798,14 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // actor() (ADR-0109 D11): AMBIENT, a plain passthrough of the host's frame
     // record; a string, or null when no delegation bounds the frame.
     caller.set("actor", Function::new(ctx.clone(), identity::actor)?)?;
+    // subjectKind() (ADR-0173 D6): "real" or "pairwise".
+    caller.set(
+        "subjectKind",
+        Function::new(ctx.clone(), || match identity::subject_kind() {
+            identity::SubjectForm::Real => "real",
+            identity::SubjectForm::Pairwise => "pairwise",
+        })?,
+    )?;
     g.set("caller", caller)?;
 
     // request / response → the ambient HTTP view of the frame (ADR-0161 D6). Present in every mode;

@@ -11,6 +11,8 @@
 //!   getatt <path> <key>    -> get-at, rendered the same way
 //!   cas <path> <key> <new-json> <exp>  -> set-at-if(.., json(<new-json>), <exp>), <exp> = - | t:<text> | j:<json>
 //!   qry <prefix> <order_by|-> <desc 0|1> <limit> -> one line per row "<path> ov=<kind>:<text> <k>=<kind>:<text>,.."
+//!   setsubject <key>       -> object::set-subject(key)        -> "ok"   (ADR-0173)
+//!   setsubjectat <path> <key> -> object::set-subject-at(path, key) -> "ok"
 //!   call <route> <rest...> -> compose::invoke(route, rest)    -> callee output
 //!   call-catch <route> <rest...> -> as `call`, but a callee error is `ERR:<code>:<message>` and the run goes on
 //!
@@ -176,6 +178,15 @@ impl Guest for Component {
                 Ok(b"ok".to_vec())
             }
             "trap" => Err(trap()),
+            "setsubject" => {
+                object::set_subject(rest.trim()).map_err(rethrow)?;
+                Ok(b"ok".to_vec())
+            }
+            "setsubjectat" => {
+                let (path, key) = rest.split_once(' ').unwrap_or((rest, ""));
+                object::set_subject_at(path, key.trim()).map_err(rethrow)?;
+                Ok(b"ok".to_vec())
+            }
             "bytestext" => Ok(render_bytes(object::get_bytes())),
             "bytesattext" => Ok(render_bytes(object::get_bytes_at(rest.trim()))),
             "set" => {
