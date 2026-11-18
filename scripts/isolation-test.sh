@@ -109,14 +109,29 @@ CCBASE="$(mktemp -d "${TMPDIR:-/tmp}/restact-cc.XXXXXX")"
 CC="$CCBASE/cc"; FAKEHOME="$CCBASE/home"; WT="$CCBASE/wasmtime-redirect"
 mkdir -p "$FAKEHOME/.config/wasmtime"
 printf '[cache]\nenabled = true\ndirectory = "%s"\n' "$WT" >"$FAKEHOME/.config/wasmtime/config.toml"
+CC_STARTS=0
 cc_start() {
+  # Each start truncates $LOG, so the previous host's log is kept beside it: a host that died after it was healthy
+  # left its last lines there. The run directory is kept when the suite fails.
+  if [ -s "$LOG" ]; then CC_STARTS=$((CC_STARTS + 1)); cp "$LOG" "$RUN_DIR/host.before-cc-start-$CC_STARTS.log"; fi
   HOME="$FAKEHOME" RESTACT_COMPILE_CACHE_DIR="$CC" RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" \
     RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local t0=$SECONDS
-  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
+  local t0=$SECONDS st ended=running gone=0
+  for _ in $(seq 1 3000); do
+    curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0
+    # Gone twice running (one failed ps is not proof): waiting longer tells nothing more.
+    if test_host_running "$HOST"; then gone=0; else gone=$((gone + 1)); [ "$gone" -ge 2 ] && break; fi
+    sleep 0.1
+  done
+  # A dead child stays a zombie (kill -0 still succeeds) until it is waited for; its status says how it ended.
+  if ! test_host_running "$HOST"; then
+    wait "$HOST"; st=$?
+    if [ "$st" -gt 128 ]; then ended="ended with status $st: killed by SIG$(kill -l $((st - 128)) 2>/dev/null || echo "?") (or exited $st)"
+    else ended="exited with code $st"; fi
+  fi
   # Not a verdict by itself (the cells that follow fail), but the reason they fail.
-  echo "  note: the host was not healthy $((SECONDS - t0))s after start ($(kill -0 "$HOST" 2>/dev/null && echo running || echo exited)); its log ends:"
+  echo "  note: the host was not healthy $((SECONDS - t0))s after start ($ended); its log ends:"
   # The first panic or fatal line too: under RUST_BACKTRACE the tail can be all backtrace.
   { grep -m 3 -A 1 -E 'panicked at|fatal' "$LOG"; tail -n 8 "$LOG"; } | sed 's/^/    | /'
   # Which restactd processes exist and what they wait in, and who holds the data-dir lock or the cache: a boot that
