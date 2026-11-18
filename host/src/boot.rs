@@ -967,8 +967,9 @@ fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
 ///
 /// sqlx looks a password up in `~/.pgpass` (the home directory as `std::env::home_dir` finds it) only when neither
 /// the URL nor `PGPASSWORD` carries one, and in `$PGPASSFILE` when that is non-empty. The default file is granted
-/// only when neither is set. A non-empty `PGPASSFILE` is the only password file a worker reads: sqlx falling back to `~/.pgpass` when it holds no matching entry is denied, so
-/// the file `PGPASSFILE` names must hold the entry, and a worker is never granted every database's passwords.
+/// only when neither is set. A non-empty `PGPASSFILE` is the only password file a worker reads: sqlx falling
+/// back to `~/.pgpass` when it holds no matching entry is denied, so the file `PGPASSFILE` names must hold the
+/// entry, and a worker is never granted every database's passwords.
 /// `env` and `home` are the variable and home directory lookups, injected for tests.
 #[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
 pub(crate) fn pg_extra_read(

@@ -817,7 +817,8 @@ impl ProcessExecutor {
             .and_then(|(_, v)| crate::boot::parse_switch(crate::boot::PARENT_DUMPABLE, &v.to_string_lossy()).ok())
             .unwrap_or(false);
         // A PostgreSQL parent without a password in its URL or environment lets sqlx read `~/.pgpass` in the home
-        // directory `std::env::home_dir` finds; the worker holds no `HOME`, so it is handed that path as `PGPASSFILE`, the file its confinement grants.
+        // directory `std::env::home_dir` finds; the worker holds no `HOME`, so it is handed that path as
+        // `PGPASSFILE`, the file its confinement grants.
         let passfile = if self.data_dir.is_none() {
             // Presence is sqlx's `var(..).ok()`, so an empty value stays `Some("")`.
             let held = |name: &str| vars.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.to_str()).map(str::to_string);

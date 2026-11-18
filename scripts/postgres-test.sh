@@ -563,6 +563,7 @@ if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.ex
   c2_spawn "$PGPASS_HOME"
   c2_up=""
   for _ in $(seq 1 3000); do
+    kill -0 "$C2_PID" 2>/dev/null || break
     curl -sf "$A/healthz" >/dev/null 2>&1 && { c2_up=1; break; }
     sleep 0.1
   done
@@ -577,7 +578,7 @@ if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.ex
   say "Phase C2 control: the same boot with no ~/.pgpass"
   NOPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-nohome.XXXXXX")"
   stop_hosts
-  # The data-directory lock is held until the first host exits (ADR-0125), so wait for it before the control boots.
+  # Wait for the first host to exit, so its log is not truncated under it and its port is free for the control.
   for _ in $(seq 1 100); do kill -0 "$C2_PID" 2>/dev/null || break; sleep 0.1; done
   c2_spawn "$NOPASS_HOME"
   np_up=""
@@ -591,7 +592,7 @@ if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.ex
     nodes_ready "$A"
     np_out=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
   fi
-  np_auth=$(grep -aiE 'password authentication failed|no password supplied|authentication' "$LOGA" | head -1)
+  np_auth=$(grep -a 'cannot connect to RESTACT_DATABASE_URL: error returned from database: password authentication failed' "$LOGA" | head -1)
   if [ -n "$np_out" ]; then bad "the control authenticated with no ~/.pgpass, so the leg above proves nothing: $np_out"
   elif [ -n "$np_auth" ]; then ok "without a ~/.pgpass the same boot is refused by the database (host up: ${np_up:-no}): $np_auth"
   else bad "the control did not authenticate, but its log shows no authentication failure (host up: ${np_up:-no}); log:"; tail -10 "$LOGA"; fi
