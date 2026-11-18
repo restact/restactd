@@ -458,6 +458,8 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    the credential to, and re-reads the list before adding an `llm` import to an existing elevated
    verb. Host behavior is the [ADR-0044] idiom working as designed.
 
+   *Amended by ADR-0174: the per-caller keys in the budget object are the subject the budget's owner reads, not the real caller's label.*
+
 #### Rollover (amendment item 3)
 
 Rollover is a property of the object, so **every writer applies it**: the host on a reserve, and the

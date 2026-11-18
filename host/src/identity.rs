@@ -58,6 +58,16 @@ impl std::fmt::Debug for IdentityConfig {
 }
 
 impl IdentityConfig {
+    /// What a verb owned by `owner` reads for `real` (ADR-0173 D1, D4): the real subject when the host
+    /// discloses, else the pairwise id. `None` when the host neither holds a key nor discloses, so the
+    /// caller fails closed instead of handing out a real value.
+    pub(crate) fn visible_subject(&self, owner: &str, real: &str) -> Option<String> {
+        if self.disclose_real {
+            return Some(real.to_string());
+        }
+        self.key.as_ref().map(|k| pairwise(k, owner, real))
+    }
+
     /// A test executor standing in for a worker: the key the server stored, loaded and never created. The real
     /// worker gets its config on the wire and never reads the store (ADR-0173 D8).
     #[cfg(test)]

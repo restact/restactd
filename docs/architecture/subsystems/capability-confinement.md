@@ -61,4 +61,5 @@ same for every verb of one owner, unless the operator discloses (`RESTACT_IDENTI
 `identity-real`). `actor()` needs no key and reads the fixed string `delegated`. `claim()` is withheld except operator-listed names; roles, scopes and groups stay real. The
 authorization matchers above still compare the real subject, and `set-subject`/`set-subject-at` (feature
 `object-set-subject`, `object` capability) are how a verb stores the real subject for `prop:` matchers. No refusal text
-built in the engine names a principal.
+built in the engine names a principal. The llm budget keys its per-caller entries by the same rule, through
+`IdentityConfig::visible_subject` for the budget's owner (ADR-0174).
