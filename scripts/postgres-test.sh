@@ -1290,7 +1290,7 @@ pev=$(grep -ac '^event:' "$PF")
 [ "$pev" = 3 ] \
   && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
   || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -aE '^(event|id):' "$PF" | tr '\n' ' ')"
-# A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets a gap of 1.
+# A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets one gap with no count.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/v1/kq$$/1" -o /dev/null
 sse_events kq$$/1
 QID=$(sed -n 's/^id: *//p' "$PF" | head -1)
@@ -1304,7 +1304,7 @@ if [ -z "$QID" ]; then bad "quiet topic: no event id captured (the intercept did
   [ "$g" = 0 ] && ok "a resume at the quiet topic's own trimmed event gets no gap" || bad "quiet topic resume at its own event got $g gap frame(s) (want 0)"
   sse_events kq$$/1 "$((QID - 1))"
   g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
-  { [ "$g" = 1 ] && [ "$m" = 1 ]; } && ok "a cursor one below the trimmed event gets a gap with missed 1" || bad "cursor below the mark: $g gap frame(s), missed='$m' (want 1, 1)"
+  { [ "$g" = 1 ] && [ -z "$m" ]; } && ok "a cursor one below the trimmed event gets one gap that names no count" || bad "cursor below the mark: $g gap frame(s), missed='$m' (want 1, none)"
 fi
 # The host refuses to start on a bad bound and names the variable.
 for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
@@ -1318,10 +1318,10 @@ for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
 done
 
 # ============================================================================
-# Phase K2 (restact#1020, ADR-0156): the gap frame's `missed` count starts after the topic's last onDelete,
-# even once the log trimmed the onDelete row itself. Alice's events, her delete, then mallory's re-create and
-# more writes than the cap, so alice's events, the onDelete and mallory's first events are all trimmed.
-say "Phase K2: missed counts only the re-creator's trimmed events, not the earlier incarnation's (ADR-0156)"
+# Phase K2 (restact#1020, ADR-0156): alice's events, her delete, then mallory's re-create and more writes than the
+# cap, so alice's events, the onDelete and mallory's first events are all trimmed. The resume gap names no count
+# (ADR-0169) and nothing of alice's.
+say "Phase K2: the gap for the re-creator names no count and none of the earlier incarnation's events (ADR-0156)"
 truncate_all
 start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
 KD="k2del$$/1"
@@ -1339,9 +1339,9 @@ for i in 1 2 3 4 5 6 7 8; do KJ "$MALLORY" "{\"m\":\"$i\"}"; done
 if [ -z "$AID" ]; then bad "K2: no event id captured for alice's first event (the intercept did not fire; stream: $(head -c 200 "$PF" | tr '\n' ' '))"; else
   sse_k2 "$KD" "$AID"
   g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
-  # 9 mallory events (onCreate + 8 onChange) against a cap of 6: exactly her first 3 were trimmed.
-  { [ "$g" = 1 ] && [ "$m" = 3 ]; } && ok "K2: alice's cursor resumed by mallory gets a gap counting only mallory's 3 trimmed events" \
-    || bad "K2: $g gap frame(s), missed='$m' (want 1, 3: alice's trimmed events must not count)"
+  { [ "$g" = 1 ] && [ -z "$m" ]; } && ok "K2: alice's cursor resumed by mallory gets one gap that names no count" \
+    || bad "K2: $g gap frame(s), missed='$m' (want 1, none)"
+  case "$(cat "$PF")" in *alice*|*"event: onDelete"*) bad "K2: the earlier incarnation's events reached mallory's resume (got: $(head -c 300 "$PF" | tr '\n' ' '))";; *) ok "K2: nothing of alice's incarnation (subject, onDelete) in mallory's resume";; esac
 fi
 
 # ============================================================================

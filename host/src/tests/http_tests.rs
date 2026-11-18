@@ -4855,9 +4855,9 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
 /// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
 /// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
 /// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
-/// frame's `missed` is mallory's own evictions only, never alice's.
+/// frame carries no count and nothing of alice's reaches mallory (ADR-0169).
 #[tokio::test]
-async fn sse_gap_missed_excludes_the_earlier_incarnation() {
+async fn sse_gap_excludes_the_earlier_incarnation_and_names_no_count() {
     let st = auth_state_shared_bus();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
@@ -4891,14 +4891,11 @@ async fn sse_gap_missed_excludes_the_earlier_incarnation() {
     let (held, _rx) = st.event_bus.subscribe("rooms/gf", 0);
     let oldest = held[0].seq;
     assert!(oldest > del_seq, "setup: the ring evicted the onDelete");
-    let want = oldest - del_seq - 1;
 
     let text = sse_replay_as(&st, "/v1/rooms/gf", &mallory, Some(&cursor.to_string()), "event: n").await;
     assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
-    assert!(
-        text.contains(&format!("\"missed\":{want}")),
-        "missed must count only mallory's {want} evictions after the deletion: {text:?}"
-    );
+    assert!(!text.contains("\"missed\""), "the gap names no count: {text:?}");
+    assert!(!text.contains("alice"), "nothing of the earlier incarnation reaches mallory: {text:?}");
 }
 
 /// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the
@@ -26639,8 +26636,8 @@ async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))
@@ -28394,7 +28391,7 @@ mod gap_669 {
         assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
         let _ = sse_drain(&mut alice_stream, 300).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        st.event_bus.signal_gap(7, 0);
+        st.event_bus.signal_gap(0);
         let a = read_until(&mut alice_stream, "event: gap").await;
         assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
         let b = sse_drain(&mut bob_stream, 1500).await;
@@ -28417,7 +28414,7 @@ mod gap_669 {
         assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut gone, 300).await;
         let _ = sse_drain(&mut ok, 300).await;
-        st.event_bus.signal_gap(4, 0);
+        st.event_bus.signal_gap(0);
         let c = read_until(&mut ok, "event: gap").await;
         assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
         let g = sse_drain(&mut gone, 1500).await;
@@ -28436,7 +28433,7 @@ mod gap_669 {
         tracing::callsite::rebuild_interest_cache();
         let st = fresh_state();
         crate::registrations::spawn_subscription_loop(st.clone());
-        st.event_bus.signal_gap(5, 0);
+        st.event_bus.signal_gap(0);
         let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
             layer.events().into_iter().any(|e| {
                 e.level == "WARN"

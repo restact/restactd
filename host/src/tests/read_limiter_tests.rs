@@ -467,8 +467,8 @@ impl crate::events::EventTransport for HeadProbe {
     fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
         0
     }
-    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-        (Vec::new(), 0)
+    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+        (Vec::new(), false)
     }
     fn try_head(&self) -> Option<u64> {
         self.seen.lock().unwrap().push((std::thread::current().id(), self.limiter.available().0));
