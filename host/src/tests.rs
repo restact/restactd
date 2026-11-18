@@ -346,6 +346,7 @@ pub(crate) mod shape_wall_tests;
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;
+pub(crate) mod sse_event_gate_tests;
 
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]
