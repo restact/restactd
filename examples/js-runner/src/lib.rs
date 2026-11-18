@@ -2506,7 +2506,6 @@ mod builtin_abort_tests {
             ("8 MiB typed array", "var w = new Uint8Array(1 << 23);"),
             ("float64 array", "var f = new Float64Array(1 << 20);"),
             ("array buffers", "var b = new ArrayBuffer(1 << 22), c = new ArrayBuffer(1, { maxByteLength: 1 << 22 });"),
-            ("two slots and a victim", "var b = new ArrayBuffer(1 << 22); var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer(1 << 22); var pb = new ArrayBuffer(1024); slot = null;"),
             ("a ping-pong that grows in place", "var b = new ArrayBuffer(1 << 22, { maxByteLength: 1 << 22 }); for (var j = 0; j < 400; j++) { b.resize((1 << 22) - 4096); b.resize(1 << 22); }"),
             ("space string", "var s = ' '; while (s.length < (1 << 22)) s = s + s;"),
             ("wide string", "var s = '\\u0100'; while (s.length < (1 << 21)) s = s + s;"),

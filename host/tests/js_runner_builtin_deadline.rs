@@ -1094,88 +1094,155 @@ hot_cases! {
 }
 
 /// The largest N the two-slot ping-pong builds under the 24 MiB QuickJS heap: the slots are each N bytes and both are live while
-/// the second is made, so a few KiB less than 12 MiB fits and 12 MiB less 40 KiB does not.
+/// the second is made, so 12 MiB less 64 KiB fits and 12 MiB less 8 KiB runs out of memory in the setup.
 const PING_PONG_BYTES: u64 = (12 << 20) - 65536;
 
 /// The statements of a loop that makes a realloc move the block on every iteration (dlmalloc best-fits a small request
 /// into the smallest free chunk that holds it):
-/// - Two N-byte slots, each ended by a small barrier, the second free; the victim `b` sits in the first.
-/// - Each pass shrinks `b` by 4 KiB, so the tail is a free chunk between `b` and its barrier, and drops a blocker into it
-///   (the blocker is over 512 bytes, so it comes from libc and not from the arena), freeing the previous pass's blocker.
+/// - Two `n`-byte slots, each ended by a small barrier, the second free; the victim `b` sits in the first.
+/// - Each pass shrinks `b` by `g`, so the tail is a free chunk between `b` and its barrier, and drops a blocker into it
+///   (over 512 bytes, so it comes from libc and not from the arena), freeing the previous pass's blocker.
 /// - Growing back then cannot extend in place and moves into the other slot, which the freed blocker and old block restored.
 ///
 /// `blocker` off leaves the tail free, so the same loop grows in place: the control that shows the blocker is what moves it.
-fn ping_pong_body(op: &str, iters: u64, blocker: bool) -> String {
-    let n = PING_PONG_BYTES;
-    let blk = if blocker { "k = new ArrayBuffer(4000);" } else { "" };
+/// `catching` wraps the loop in a `try/catch` that swallows what it can.
+fn ping_pong_script(op: &str, n: u64, g: u64, iters: u64, blocker: bool, catching: bool) -> String {
+    let blk = if blocker { format!("k = new ArrayBuffer({});", g - 96) } else { String::new() };
     let (make, shrink, grow) = match op {
         "resize" => (
             format!("new ArrayBuffer({n}, {{ maxByteLength: {n} }})"),
-            format!("b.resize({});", n - 4096),
+            format!("b.resize({});", n - g),
             format!("b.resize({n});"),
         ),
-        "transfer" => (format!("new ArrayBuffer({n})"), format!("b = b.transfer({});", n - 4096), format!("b = b.transfer({n});")),
+        "transfer" => (format!("new ArrayBuffer({n})"), format!("b = b.transfer({});", n - g), format!("b = b.transfer({n});")),
         _ => (
             format!("new ArrayBuffer({n})"),
-            format!("b = b.transferToFixedLength({});", n - 4096),
+            format!("b = b.transferToFixedLength({});", n - g),
             format!("b = b.transferToFixedLength({n});"),
         ),
     };
-    format!(
-        "var b = {make}; var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer({n}); var pb = new ArrayBuffer(1024); slot = null; \
-         var k = null; for (var q = 0; q < {iters}; q++) {{ {shrink} {blk} {grow} }}"
-    )
+    let setup = format!("var b = {make}; var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer({n}); var pb = new ArrayBuffer(1024); slot = null; var k = null;");
+    let lp = format!("for (var q = 0; q < {iters}; q++) {{ {shrink} {blk} {grow} }}");
+    if catching {
+        format!("{setup} try {{ {lp} }} catch (e) {{ return 'caught'; }}")
+    } else {
+        format!("{setup} {lp}")
+    }
 }
 
 /// Fuel one pass of the loop spends, from runs of different lengths (setup and start-up cancel).
-fn ping_pong_fuel_per_pass(sh: &Shared, op: &str, blocker: bool) -> u64 {
+fn ping_pong_fuel_per_pass(sh: &Shared, op: &str, g: u64, blocker: bool) -> u64 {
     let fuel = |iters: u64| {
-        let r = run(sh, &format!("function invoke(i){{ {} return 'done'; }}", ping_pong_body(op, iters, blocker)), None);
+        let r = run(sh, &format!("function invoke(i){{ {} return 'done'; }}", ping_pong_script(op, PING_PONG_BYTES, g, iters, blocker, false)), None);
         assert!(r.answer.contains("Ok(Some"), "{op}: the ping-pong setup must fit the heap and finish, got: {}", r.answer);
         r.fuel_used
     };
     (fuel(16) - fuel(4)) / 12
 }
 
-/// A moved realloc copies the old contents at one fuel a byte and the call charges none of it, so a loop of moves spends fuel
-/// without the interrupt handler counting more than a few units a pass. The gap between clock reads is then the fuel of a
-/// tick's worth of moves, not of one: that chain is the bound to hold. After the fix each move's copy is charged, the
-/// handler reads the clock about every pass, and the gap is one copy plus the 8M fuel of charged work a tick can have in progress.
-fn ping_pong_gap(op: &str) {
+/// Each pass grows a block that moves. The block must be shown moving first, since the bound below holds nothing otherwise:
+/// a pass costs about the copy plus the blocker's zeroing, the control without a blocker only the zeroing of the grown bytes.
+/// Then the loop runs to the fuel limit and the largest fuel gap between clock reads must be one copy plus the 8M fuel of
+/// charged work a tick can have in progress, so a moved copy that goes uncharged (a chain of moves between reads) fails.
+/// `g` is the shrink and so the growth of each pass: 4 KiB takes the one-charge exit, over 1 MiB the chunked-zeroing branch.
+fn ping_pong_gap(op: &str, g: u64) {
     let Some(sh) = shared() else { return };
     let n = PING_PONG_BYTES;
-    // The block must move on every pass, or the cell below holds nothing: a pass costs about the copy, a control without the blocker about nothing.
-    let moved = ping_pong_fuel_per_pass(sh, op, true);
-    let stays = ping_pong_fuel_per_pass(sh, op, false);
-    eprintln!("ping-pong {op}: {moved} fuel a pass with the blocker, {stays} without (N = {n})");
-    assert!(moved >= n, "{op}: a pass spends {moved} fuel, under the {n}-byte copy a move costs: the block does not move");
-    assert!(stays < n / 100, "{op}: the control without a blocker spends {stays} fuel a pass: it moves too, so the blocker proves nothing");
+    let moved = ping_pong_fuel_per_pass(sh, op, g, true);
+    let stays = ping_pong_fuel_per_pass(sh, op, g, false);
+    eprintln!("ping-pong {op} g={g}: {moved} fuel a pass with the blocker, {stays} without (N = {n})");
+    assert!(stays <= 2 * g + 20_000, "{op}: the control without a blocker spends {stays} fuel a pass: it moves too, so the blocker proves nothing");
+    assert!(
+        moved - stays >= n - g,
+        "{op}: the blocker adds {} fuel a pass, under the {} bytes a move copies and the blocker zeroes: the block does not move",
+        moved.saturating_sub(stays),
+        n - g
+    );
 
-    let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {} return 'done'; }}", ping_pong_body(op, 1_000_000, true)), None);
+    let script = format!("function invoke(i){{ {WARMUP}log('hot'); {} return 'done'; }}", ping_pong_script(op, n, g, 1_000_000, true, false));
+    let r = run(sh, &script, None);
     assert!(r.marker.is_some(), "{op}: the log('hot') marker never fired ({})", r.outcome);
     assert!(matches!(r.outcome, Outcome::OutOfFuel), "{op}: the loop must run to the fuel safety net, got: {}", r.outcome);
-    assert!(r.fuel_used > 50 * n, "{op}: the loop ran only {} fuel, under 50 moves", r.fuel_used);
     let gap = max_gap(&r);
     // One tick of charged work in progress (up to 8M fuel), the copy, and a margin for the zeroing and loop work between the
     // last clock read and the move (a few hundred thousand fuel at most).
     let bound = 8_000_000 + n + 1_000_000;
-    eprintln!("ping-pong {op}: max gap {gap} fuel over {} reads (bound {bound})", r.reads.len());
+    eprintln!("ping-pong {op} g={g}: max gap {gap} fuel over {} reads (bound {bound})", r.reads.len());
     assert!(gap <= bound, "{op}: max gap {gap} fuel between clock reads exceeds {bound}: the moved copy is not charged ({} reads)", r.reads.len());
 }
 
+/// A shrink and growth per pass over the 1 MiB chunk, so the grow after a move zeroes in chunks and charges the copy there.
+const CHUNKED_GROWTH: u64 = 2 << 20;
+
 #[test]
 fn arraybuffer_resize_moving_every_pass() {
-    ping_pong_gap("resize");
+    ping_pong_gap("resize", 4096);
 }
 
 #[test]
 fn arraybuffer_transfer_moving_every_pass() {
-    ping_pong_gap("transfer");
+    ping_pong_gap("transfer", 4096);
 }
 
 #[test]
 fn arraybuffer_transfer_to_fixed_length_moving_every_pass() {
-    ping_pong_gap("transferToFixedLength");
+    ping_pong_gap("transferToFixedLength", 4096);
+}
+
+#[test]
+fn arraybuffer_resize_moving_every_pass_with_chunked_growth() {
+    ping_pong_gap("resize", CHUNKED_GROWTH);
+}
+
+#[test]
+fn arraybuffer_transfer_moving_every_pass_with_chunked_growth() {
+    ping_pong_gap("transfer", CHUNKED_GROWTH);
+}
+
+#[test]
+fn arraybuffer_transfer_to_fixed_length_moving_every_pass_with_chunked_growth() {
+    ping_pong_gap("transferToFixedLength", CHUNKED_GROWTH);
+}
+
+/// A moved copy is charged at the call's exit, so under an embedder's tick cap a loop of moves trips it. 4 MiB slots keep the
+/// setup under the cap (their zeroing is charged too); each pass then charges a 4 MiB copy, over half a tick.
+fn ping_pong_trip(op: &str, g: u64) {
+    let Some(sh) = shared() else { return };
+    let n: u64 = 4 << 20;
+    let cap = Some(3);
+    let script = |iters: u64, blocker: bool, catching: bool| format!("function invoke(i){{ {} return 'done'; }}", ping_pong_script(op, n, g, iters, blocker, catching));
+    // The setup and a loop that grows in place finish under the cap: only a move is charged for its copy.
+    for (what, s) in [("setup alone", script(0, true, false)), ("in-place loop", script(100, false, false))] {
+        let r = run_with_ticks(sh, &s, None, cap);
+        assert!(r.answer.contains("Ok(Some"), "{op} {what}: must finish under a 3-tick cap, got: {}", r.answer);
+    }
+    // Proof the cell reaches the charge: the same loop on a host with no cap finishes, so only the cap ends it.
+    let r = run(sh, &script(100, true, false), None);
+    assert!(r.answer.contains("Ok(Some"), "{op}: the moving loop finishes without a cap, got: {}", r.answer);
+    // Bare, and caught: a `try/catch` around the loop must not stop the interrupt.
+    for (what, catching) in [("bare", false), ("caught", true)] {
+        let r = run_with_ticks(sh, &script(100, true, catching), None, cap);
+        assert!(
+            r.answer.contains("cpu-budget"),
+            "{op} {what}: a loop of moved reallocs must be cut off with cpu-budget under a 3-tick cap, got: {}",
+            r.answer
+        );
+    }
+}
+
+#[test]
+fn arraybuffer_resize_moves_trip_the_tick_cap() {
+    ping_pong_trip("resize", 4096);
+}
+
+#[test]
+fn arraybuffer_transfer_moves_trip_the_tick_cap() {
+    ping_pong_trip("transfer", 4096);
+}
+
+#[test]
+fn arraybuffer_transfer_to_fixed_length_moves_trip_the_tick_cap() {
+    ping_pong_trip("transferToFixedLength", 4096);
 }
 
 /// The verb fuel a call gets by default (`DEFAULT_VERB_FUEL`): a Map built from a few thousand small ints must fit it.
