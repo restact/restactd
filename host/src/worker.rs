@@ -155,7 +155,7 @@ fn confine_worker(req: &process_exec::WireRequest) -> anyhow::Result<()> {
 
 /// The descriptor numbers this process holds, comma-separated, without the directory handle the listing itself opens.
 #[cfg(debug_assertions)]
-fn open_fds() -> String {
+pub(crate) fn open_fds() -> String {
     let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return "?".into() };
     let mut fds: Vec<u32> = dir
         .filter_map(Result::ok)
@@ -164,6 +164,15 @@ fn open_fds() -> String {
         .collect();
     fds.sort_unstable();
     fds.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// The debug-only line a child prints first (`<who> confinement probe: fds=...`) when [`TEST_PROBE_VAR`] is set, so a
+/// test can see the descriptors it inherited.
+#[cfg(debug_assertions)]
+pub(crate) fn print_fds_probe(who: &str) {
+    if std::env::var_os(TEST_PROBE_VAR).is_some() {
+        eprintln!("{who} confinement probe: fds={}", open_fds());
+    }
 }
 
 /// The debug-only self-description behind [`TEST_PROBE_VAR`]: one `worker confinement probe: ` line per fact.

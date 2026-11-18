@@ -211,8 +211,8 @@ expect_fail "$d" "a third allow(unsafe_code) site in a new module"
 # SAFETY: comment, passes, whether the second lives in lib.rs or in its own module. Built by taking the pristine
 # crate and removing what the implementation adds, so the fixture is the same shape either way.
 d="$(fresh two_sites_second_in_lib)"
-n="$(grep -c 'allow(unsafe_code)' "$d/src/lib.rs" || true)"
-[ "$n" -ge 1 ] || bad "two_sites_second_in_lib: the pristine lib.rs has no allow(unsafe_code) to build on"
+n="$(grep -rc 'allow(unsafe_code)' "$d/src" | awk -F: '{s+=$2} END{print s}')"
+[ "$n" -ge 1 ] || bad "two_sites_second_in_lib: the pristine crate has no allow(unsafe_code) to build on"
 if [ "$n" = 1 ]; then second_site "$d/src/lib.rs" second_one safety; fi
 expect_pass "$d" "exactly two allow(unsafe_code) sites in lib.rs, each beside SAFETY:"
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Guard (ADR-0119 D7, amending ADR-0022): the workspace's ONE `unsafe` call lives in the
-# `restact-cwasm` crate (host/cwasm), behind exactly one `#[allow(unsafe_code)]`.
-#   - host/cwasm/src carries exactly one `allow(unsafe_code)` (a second needs another visible
+# Guard (ADR-0119 D7, amending ADR-0022): the workspace's TWO `unsafe` sites live in the
+# `restact-cwasm` crate (host/cwasm), each behind its own `#[allow(unsafe_code)]`: the compiled-component
+# loader and the inherited-descriptor step (restactd#1638).
+#   - host/cwasm carries exactly two `allow(unsafe_code)` (a third needs another visible
 #     allow and a review, so any other count fails);
-#   - that allow is next to a `SAFETY:` comment;
+#   - each `unsafe` is directly preceded by its own `SAFETY:` comment;
 #   - host/src has none, and no `unsafe` block/fn/impl in non-comment code;
 #   - host/Cargo.toml still inherits the workspace lints (so `unsafe_code = "forbid"` holds there)
 #     and does not override unsafe_code;
@@ -20,8 +21,8 @@ if [ ! -f "$CW/Cargo.toml" ] || [ ! -d "$CW/src" ]; then
   err "$CW is not the restact-cwasm crate (Cargo.toml and src/ missing, ADR-0119 D7)"
 else
   # Every .rs file under the crate directory (not just src/, so a #[path] module is covered):
-  # exactly one allow/expect(unsafe_code) attribute (multiline, combined lists included) and
-  # exactly one `unsafe` token in code (comments, strings and char literals stripped); the
+  # exactly two allow/expect(unsafe_code) attributes (multiline, combined lists included) and
+  # exactly two `unsafe` tokens in code (comments, strings and char literals stripped); the
   # manifest's own [lints.rust] table, read table by table, must say unsafe_code = "deny".
   python3 - "$CW" <<'PY' || fail=1
 import re, sys, pathlib
@@ -72,22 +73,32 @@ def strip(src):
 
 allows = unsafes = 0
 lits = paths = 0
-safety = False
+
+def lacks_safety(raw, code, m):
+    """True when the `unsafe` at m has no SAFETY: in the contiguous // comment block right above its line."""
+    lines = raw.split("\n")
+    ln = code.count("\n", 0, m.start())
+    i = ln - 1
+    while i >= 0 and lines[i].lstrip().startswith("//"):
+        if "SAFETY:" in lines[i]: return False
+        i -= 1
+    return True
 for f in sorted(root.rglob("*.rs")):
     if "target" in f.relative_to(root).parts:
         continue
     raw = f.read_text()
-    safety = safety or "SAFETY:" in raw
     code = strip(raw)
     allows += len(re.findall(r"\bunsafe_code\b", code))
     paths += len(re.findall(r"#\s*!?\s*\[\s*path\b|\binclude(?:_str|_bytes)?\s*!", code))
     lits += len(literals); literals.clear()
-    unsafes += len(re.findall(r"\bunsafe\b", code))
-if allows != 1: bad.append(f"{allows} `unsafe_code` tokens under {root}; exactly one (the allow) is permitted")
+    for m in re.finditer(r"\bunsafe\b", code):
+        unsafes += 1
+        if lacks_safety(raw, code, m):
+            bad.append(f"{f.relative_to(root)}:{code.count(chr(10), 0, m.start()) + 1}: `unsafe` without a SAFETY: comment directly above it")
+if allows != 2: bad.append(f"{allows} `unsafe_code` tokens under {root}; exactly two (the allows) are permitted")
 if paths: bad.append("#[path] or include! in the crate: code outside the guarded tree could be compiled in")
 if lits: bad.append("a C string literal in the crate; the guard lexer cannot size them safely")
-if unsafes != 1: bad.append(f"{unsafes} `unsafe` tokens in code under {root}; exactly one is permitted")
-if not safety: bad.append(f"no SAFETY: comment under {root}")
+if unsafes != 2: bad.append(f"{unsafes} `unsafe` tokens in code under {root}; exactly two are permitted")
 man = tomllib.loads((root / "Cargo.toml").read_text())
 if man.get("lints", {}).get("rust", {}).get("unsafe_code") != "deny":
     bad.append('Cargo.toml must set [lints.rust] unsafe_code = "deny"')
@@ -106,8 +117,7 @@ for b in bad: print("check-unsafe: " + b, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
   # The compiler counts what the lexer only approximates: compile the lib with unsafe_code
-  # FORBIDDEN and require exactly one E0453 (the one allow) and one unsafe_code diagnostic (the one
-  # block), both in src/lib.rs. `--profile check` shares the dependency metadata `make clippy`
+  # FORBIDDEN and require exactly two E0453 (the allows) and two unsafe_code diagnostics (the blocks), all under src/. `--profile check` shares the dependency metadata `make clippy`
   # builds, so wasmtime is not compiled again; CHECK_UNSAFE_TARGET_DIR overrides the target dir.
   if [ "$fail" = 0 ]; then
     export CARGO_TARGET_DIR="${CHECK_UNSAFE_TARGET_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}}"
@@ -119,9 +129,9 @@ PY
     # ignored and the JSON is what proves cargo reached the crate (restact#403).
     (cd "$wsdir" && cargo rustc --profile check --manifest-path "$manifest" --lib \
        --message-format=json -- -F unsafe_code >"$jsonlog" 2>"$errlog") || true
-    python3 -I - "$jsonlog" "$wsdir" "$(cd "$CW" && pwd)/src/lib.rs" "$errlog" "$manifest" "$CW" <<'PY' || fail=1
+    python3 -I - "$jsonlog" "$wsdir" "$(cd "$CW" && pwd)/src" "$errlog" "$manifest" "$CW" <<'PY' || fail=1
 import json, sys, pathlib
-log, ws, lib = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]).resolve()
+log, ws, srcdir = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]).resolve()
 counts = {"E0453": 0, "unsafe_code": 0}
 elsewhere = []
 compiled = False  # cargo reached the checked crate (a message or artifact for its manifest)
@@ -138,7 +148,7 @@ for line in open(log):
     code = (msg.get("code") or {}).get("code")
     if code not in counts: continue
     prim = [sp for sp in msg["spans"] if sp.get("is_primary")]
-    if not prim or any((ws / sp["file_name"]).resolve() != lib for sp in prim):
+    if not prim or any(srcdir not in (ws / sp["file_name"]).resolve().parents for sp in prim):
         elsewhere.append(code); continue
     counts[code] += 1
 if not compiled:
@@ -150,8 +160,8 @@ if not compiled:
     sys.exit(1)
 bad = []
 for code, n in counts.items():
-    if n != 1: bad.append(f"the compiler reports {n} {code} diagnostics in src/lib.rs; exactly one is permitted")
-if elsewhere: bad.append(f"{len(elsewhere)} unsafe_code diagnostics outside src/lib.rs ({', '.join(elsewhere)})")
+    if n != 2: bad.append(f"the compiler reports {n} {code} diagnostics under src/; exactly two are permitted")
+if elsewhere: bad.append(f"{len(elsewhere)} unsafe_code diagnostics outside src/ ({', '.join(elsewhere)})")
 for b in bad: print("check-unsafe: " + b, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY

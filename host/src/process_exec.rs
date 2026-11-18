@@ -6277,6 +6277,8 @@ mod tests {
         ("boot.rs", "std::env::var(key)", "the boot parsers take each name as a literal from `serve`, and `pg_raw_env` is asked only for the literal `PG*` names sqlx reads"),
         ("boot.rs", "std::env::var_os(key)", "the boot parsers take each name as a literal from `serve`"),
         ("boot.rs", "std::env::var(WORKER_DUMPABLE)", "the constant holds `RESTACT_WORKER_DUMPABLE`, which the scan reads"),
+        ("compile_child.rs", "std::env::var_os(crate::worker::TEST_PROBE_VAR)", "the constant holds `RESTACT_TEST_WORKER_PROBE`, which the scan reads"),
+        ("confine.rs", "std::env::var_os(crate::worker::TEST_PROBE_VAR)", "the constant holds `RESTACT_TEST_WORKER_PROBE`, which the scan reads"),
         ("confine.rs", "std::env::var(TEST_SEAM_VAR)", "the constant holds `RESTACT_TEST_CONFINEMENT_UNAVAILABLE`, which the scan reads"),
         ("confine.rs", "std::env::var_os(TEST_SEAM_VAR)", "the constant holds `RESTACT_TEST_CONFINEMENT_UNAVAILABLE`, which the scan reads"),
         ("events.rs", "std::env::var(var)", "the caller passes the one literal name it reads"),

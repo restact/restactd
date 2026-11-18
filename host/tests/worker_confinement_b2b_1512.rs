@@ -195,7 +195,7 @@ fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -
 fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool, held: Option<&Path>) -> Host {
     let mut cmd = if let Some(file) = held {
         let mut c = Command::new("sh");
-        c.args(["-c", &CLOSE_FDS.replace(r#"exec "$0""#, r#"exec 3<"$1"; exec "$0""#), env!("CARGO_BIN_EXE_restactd")]).arg(file);
+        c.args(["-c", &CLOSE_FDS.replace(r#"exec "$0""#, r#"exec 3<>"$1"; exec "$0""#), env!("CARGO_BIN_EXE_restactd")]).arg(file);
         c
     } else if clean_fds {
         let mut c = Command::new("sh");
@@ -404,18 +404,22 @@ fn word_count() -> Option<Vec<u8>> {
     [manifest.join("..").join(rel), manifest.join("../../../..").join(rel)].into_iter().find(|p| p.exists()).map(|p| std::fs::read(p).unwrap())
 }
 
-/// A file the host will hold as descriptor 3, in a directory of its own.
+/// A FIFO the host will hold as descriptor 3 (opened read-write), in a directory of its own. A FIFO, because the
+/// server under isolation is not dumpable and its `/proc/<pid>/fd` cannot be read: whether it still holds the
+/// descriptor shows instead in whether a non-blocking write-open of the FIFO finds a reader.
 fn held_file() -> (tempfile::TempDir, PathBuf) {
     let d = private_tempdir::private_tempdir();
     let f = d.path().join("held-by-the-supervisor");
-    std::fs::write(&f, b"x").unwrap();
+    assert!(Command::new("mkfifo").arg(&f).status().unwrap().success(), "mkfifo failed");
     (d, f)
 }
 
-/// The intercept fired: the server really holds the file as descriptor 3. Marking close-on-exec must not close it.
-fn assert_server_holds_fd3(h: &Host, held: &Path) {
-    let link = std::fs::read_link(format!("/proc/{}/fd/3", h.child.id())).unwrap_or_else(|e| panic!("the server does not hold descriptor 3 ({e}); the cell tests nothing"));
-    assert_eq!(link, held, "descriptor 3 of the server is not the supervisor's file");
+/// The intercept fired and the server really holds the FIFO as descriptor 3: its read-write open is the only reader,
+/// so a non-blocking write-open fails with ENXIO once the server closed it. Marking close-on-exec must not close it.
+fn assert_server_holds_fd3(_h: &Host, held: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let w = std::fs::OpenOptions::new().write(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(held);
+    assert!(w.is_ok(), "the server does not hold descriptor 3 ({:?}); the cell tests nothing", w.err());
 }
 
 /// A worker started by a server that holds descriptor 3 still gets only stdio.

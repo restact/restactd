@@ -472,6 +472,14 @@ pub fn run_default() -> Result<(), BootError> {
 /// };
 /// ```
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
+    // Idempotent after `main`'s own call. An embedder that opened a descriptor without `FD_CLOEXEC` so that a
+    // child inherits it loses that here. When neither `close_range` nor the descriptor walk works the server
+    // refuses to start: the compile child runs untrusted modules in every executor mode (ADR-0177).
+    #[cfg(unix)]
+    if let Err(e) = restact_cwasm::inherited_fds::mark_inherited_fds_cloexec() {
+        eprintln!("fatal: {e}");
+        return Err(BootError::refused(e.to_string()));
+    }
     // The compile child (ADR-0164) is this binary re-executed with the marker: it sets its limits
     // before it reads the module, so nothing else may run first.
     if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
