@@ -93,8 +93,9 @@ Facts the decision rests on:
   - Bulk copies are charged by bytes: this build's libc copies and fills cost about one fuel a byte (loops, not
     `memory.copy` or `memory.fill`, which would cost one unit whatever their length and take the fuel cells below
     the floor, the alarm for a toolchain that turns bulk memory on), so those sites are charged and tested by
-    fuel like the rest, and a call over 1 MiB is split into pieces with a poll between. A moved realloc's copy is
-    charged after the move; its single stretch remains (#1578).
+    fuel like the rest, and a call over 1 MiB is split into pieces with a poll between. The copy of a moved ArrayBuffer
+    `resize` or `transfer` realloc is charged after the move; its single stretch remains, as does the uncharged
+    copy of a moved string-buffer or fast-array realloc (#1578).
 - **D4 — Charging rules.** Charge work actually done, never an upper bound (a search that mismatches at the first
   character is charged one character). Tight inner loops stay free of per-element checks: they process chunks of
   at most 2048 elements (upstream's `JS_INTERRUPT_POLL_INTERVAL`) and charge per chunk. One charge is at most a
@@ -256,7 +257,8 @@ README.
   FinalizationRegistry, GC internals and libunicode case conversion were not swept. The inventory and the bump
   audit bound the list; they do not prove it complete.
 - **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
-  decomposition, or the copy of a moved ArrayBuffer or string-buffer realloc, for example) can run one heap-bounded pass, under about half a second, without a clock read.
+  decomposition, or the copy of a moved ArrayBuffer or string-buffer realloc, for example) can run one
+  heap-bounded pass, under about half a second, without a clock read.
 - **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
   instance. It grants no authority (every capability is checked host-side against the caller), and each
   invocation gets a fresh instance under both real hosts. An embedder that pools one instance across principals

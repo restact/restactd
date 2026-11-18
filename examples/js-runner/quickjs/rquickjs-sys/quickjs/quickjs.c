@@ -54954,10 +54954,9 @@ static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
     }
 }
 
-/* A double with a short mantissa has its low word zero, so folding the words kept every such key in a few buckets,
-   and a chain walk (which reads no clock) cost the bucket's length. The fold goes into the high half of a multiply,
-   which spreads the high bits down to the bucket bits. The seed stays out of the mix: chain lengths, and so fuel,
-   must not vary from run to run. */
+/* A double with a short mantissa has a zero low word, so the words are folded and multiplied, and the high half of
+   the product is the hash: it carries every bit down to the bucket bits. The seed stays out of the mix: chain
+   lengths, and so fuel, must not vary from run to run. */
 static inline uint32_t map_mix_float64(uint64_t x)
 {
     x ^= x >> 32;

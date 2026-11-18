@@ -30,21 +30,20 @@ hash-flooding residual the series records, not this patch's.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 14 +++++++++++---
- 1 file changed, 11 insertions(+), 3 deletions(-)
+ quickjs.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index a38a331..7202920 100644
+index a38a331..6cbbde1 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -54954,6 +54954,16 @@ static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
+@@ -54954,6 +54954,15 @@ static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
      }
  }
  
-+/* A double with a short mantissa has its low word zero, so folding the words kept every such key in a few buckets,
-+   and a chain walk (which reads no clock) cost the bucket's length. The fold goes into the high half of a multiply,
-+   which spreads the high bits down to the bucket bits. The seed stays out of the mix: chain lengths, and so fuel,
-+   must not vary from run to run. */
++/* A double with a short mantissa has a zero low word, so the words are folded and multiplied, and the high half of
++   the product is the hash: it carries every bit down to the bucket bits. The seed stays out of the mix: chain
++   lengths, and so fuel, must not vary from run to run. */
 +static inline uint32_t map_mix_float64(uint64_t x)
 +{
 +    x ^= x >> 32;
@@ -54,7 +53,7 @@ index a38a331..7202920 100644
  /* A key map_key_costly names is hashed by map_hash_key_charged, never here. */
  static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
  {
-@@ -54994,9 +55004,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+@@ -54994,9 +55003,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
              d = NAN;
      hash_float64:
          u.d = d;
