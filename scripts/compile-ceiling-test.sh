@@ -768,7 +768,9 @@ iso_sweep_row() {
     eval "D_$id=$d"
     [ "$id" = fresh ] || touch -d '3 minutes ago' "$CACHE/slots/$d/alive"
   done
-  ( exec flock -x "$CACHE/slots/$D_live/alive" sleep 120 ) & holder=$!
+  # The lock is taken on a descriptor and sleep replaces the subshell, so $holder is the lock holder itself and the kill
+  # below frees it; `flock FILE sleep` would leave its sleep child holding the lock and stdout after the kill.
+  ( exec 9<"$CACHE/slots/$D_live/alive"; flock -x 9; exec sleep 120 ) & holder=$!
   sleep 0.5
   REUSE=1 start_host sw || { REUSE=; kill "$holder" 2>/dev/null; bad "sweep host did not restart"; return; }
   REUSE=
