@@ -2218,7 +2218,7 @@ mod tests {
     #[test]
     fn the_parent_fills_the_wire_bound_from_its_resolved_bound() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new_with_loaded_bound(store, None, 123_456_789).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         let req = pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "");
@@ -2231,7 +2231,7 @@ mod tests {
     #[test]
     fn the_spawned_worker_environment_does_not_contain_the_loaded_component_variable() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         // The test spawn scrubs every inherited RESTACT_* variable that is set, which would hide a missing removal.

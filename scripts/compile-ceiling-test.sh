@@ -12,8 +12,8 @@
 #               peak memory shows it held no compile's memory
 #   host B      the defaults: both runners register, the demo and a JS verb deploy, the boot line names the limits
 #   ceiling     a deploy charged over the loaded-component ceiling is 400 invalid-component with D8's detail and no
-#               cache entry; one charged at it deploys 201 (padded demo, both backends)
-#   loaded      at the floor bound (RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728) three shapes each charged just under the
+#               cache entry; one charged 2 MiB under it deploys 201 (padded demo, both backends)
+#   loaded      at the floor bound (RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728) three shapes each charged under the
 #               ceiling, called in rotation three times: every call 200, no busy 503, and in-process the debug log shows
 #               the eviction lines (ADR-0168 D8, B4); under isolation each worker loads one
 #   deadline    a 504 at the request deadline leaves no child
@@ -223,7 +223,7 @@ host_b() {
 
 # ------------------------------------------------------------------------------- the charge ceiling
 # A deploy whose loaded-component charge exceeds the ceiling is a 400 invalid-component with the fixed detail and
-# no cache entry; the same verb padded to just under it deploys 201. The pair is the demo component plus an unused
+# no cache entry; the same verb padded under it deploys 201. The pair is the demo component plus an unused
 # core module of 32,000 (charged 2 MiB under the ceiling) or 33,000 (2 MiB over) distinct 16-parameter types.
 ceiling_row() {
   say "ceiling${ISO:+ (isolation)}: a component charged over the loaded-component ceiling is refused"

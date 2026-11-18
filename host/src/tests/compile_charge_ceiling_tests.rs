@@ -412,9 +412,10 @@ fn the_black_box_suites_padded_demo_pair_straddles_the_ceiling() {
         charged(&std::fs::read(&out).unwrap())
     };
     // `scripts/compile-ceiling-test.sh` uses these two counts. Each sits 2 MiB of charge (about 490 types) clear of
-    // the ceiling, so a compiled image a few KiB different on another CPU cannot move a shape across it.
-    let (under, over) = (make(32_000), make(33_000));
-    assert!(under <= CEILING, "the under shape (32000 padded types) is charged {under}, over the ceiling {CEILING}");
-    assert!(over > CEILING, "the over shape (33000 padded types) is charged {over}, not over the ceiling {CEILING}");
+    // the ceiling, so a compiled image a few KiB different (another CPU or demo build) cannot move a shape across it.
+    let (nu, no) = (32_000, 33_000);
+    let (under, over) = (make(nu), make(no));
+    assert!(under <= CEILING, "the under shape ({nu} padded types) is charged {under}, over the ceiling {CEILING}");
+    assert!(over > CEILING, "the over shape ({no} padded types) is charged {over}, not over the ceiling {CEILING}");
     assert!(CEILING - under >= 1 << 20 && over - CEILING >= 1 << 20, "the pair keeps 1 MiB clear of the ceiling: under {under}, over {over}, ceiling {CEILING}");
 }
