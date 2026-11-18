@@ -71,7 +71,8 @@ stripe files.
   spawned it, so no writer outlives the server that holds the directory (Linux; elsewhere a worker
   ends at its wall deadline). A worker is spawned from the thread that serves the request and that
   thread waits for it, so the signal never fires early. A killed server therefore frees the
-  directory at once, not after the longest verb budget.
+  directory within a moment, not after the longest verb budget: the lock drops when the server's descriptors close, a little before
+  the parent-death signal reaches its workers, so a worker can briefly outlive the lock.
 - The holder writes one JSON line into the file:
   `{"holder":H,"pid":N,"since":<unix>,"build":"<version line>"}`. A server writes `starting` when
   it locks, `server` only once it is listening, and `stopping` from the start of shutdown. An
@@ -396,8 +397,8 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   unlocked and the offline commands refuse. A network filesystem that accepts `flock` but does not
   enforce it across clients lets two machines share a directory; the storage guide says a
   filesystem store belongs to one machine.
-- A worker that outlives a crashed parent holds the directory until its invocation's wall-clock
-  budget ends, so `restore` and a restarted server wait up to the longest wall-clock limit.
+- A worker dies with a crashed parent on Linux, but the lock drops at the parent's exit before the death signal arrives, so for a
+  short window a worker can still write. Off Linux a worker lives to its wall-clock budget.
 - A forged `server` holder (D1) can send the live request, bearer included, to whatever listens on
   the `RESTACT_BIND` address while no server does. Forging needs write access to the data directory,
   but an OIDC bearer may be accepted by other services too.

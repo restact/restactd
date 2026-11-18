@@ -212,6 +212,8 @@ docker compose up -d --build
 
 Clients send `Authorization: Bearer <HS256 JWT>` signed with that secret; see [Authentication](../configuration.md#authentication--authorization) for the claims. With authentication on, anonymous callers can read and invoke public verbs but cannot deploy or write data (`401`).
 
+`RESTACT_ISOLATION=process` confines each worker with Landlock and a seccomp filter, and the default mode refuses to start without them. Docker's default seccomp profile admits the Landlock system calls on current releases, and the image needs no extra capability or option, so the Compose file above boots on a Linux host whose kernel has Landlock (5.13 or newer). On a runtime that blocks the calls, such as gVisor, the container exits at boot with a line naming `RESTACT_WORKER_CONFINEMENT`; set it to `best-effort` or `off` to run the workers unconfined, which leaves an escaped worker able to read everything the `restactd` user can. See [what process isolation buys](../project/limits.md#what-process-isolation-buys).
+
 Quota values are in fuel units and calls per tenant per window; see [Storage and scaling](storage.md) and the [production checklist](production.md) for how to size them.
 
 ## Compose files in the repository

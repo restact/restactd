@@ -85,6 +85,10 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - A caller who may write an object but not read it is sent no `ETag`, and their `If-Match` (a tag list or `*`) is always `412`. Before, `If-Match: *` let such a caller write.
 - A verb's `set-at-if` by a caller who may write but not read the property always fails with `precondition-failed` and never compares `expected`, so it no longer reveals or guesses a stored value. Before, `expected = none` wrote over an existing value, and a final property answered `property-final`.
 
+- Under `RESTACT_ISOLATION=process` on Linux, each worker confines itself with a Landlock domain and a seccomp `socket()` filter before it reads a request. It keeps the store directory, the compile cache, the binary and the system library paths, and a read-only `/proc`, and it cannot read the parent's `environ`, other files of the server's user, the secrets files or the host identity key. A filesystem worker can open no socket. A PostgreSQL worker keeps TCP and UDP and, below Landlock ABI 4, can reach any TCP port. `RESTACT_WORKER_CONFINEMENT` defaults to `required` there, so a host on macOS or on a kernel or container without Landlock refuses to start; set `best-effort` to run the workers unconfined with a warning, or `off` to skip confinement. The compile child applies its own Landlock domain in both executor modes.
+- A worker starts from an empty environment plus an allowlist, and receives the values it needs from the host. The operator's credentials, signing secret and other settings are not in it.
+- Under process isolation the serving process and every worker are non-dumpable on Linux, and a worker dies with the server. `RESTACT_PARENT_DUMPABLE=1` opts out for debugging.
+
 ### Compatibility
 
 - The `rest-act:plugin@0.1.0` WIT package is frozen from this release. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.
