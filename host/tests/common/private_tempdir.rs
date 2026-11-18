@@ -18,7 +18,7 @@ pub fn private_tempdir() -> tempfile::TempDir {
 }
 
 /// Like [`private_tempdir`], but on tmpfs (`/dev/shm`) when it is writable, so a test that issues
-/// hundreds of durable writes does not queue behind the disk's fsync latency (restact#1669).
+/// hundreds of durable writes does not queue behind the disk's fsync latency (#1669).
 pub fn private_tempdir_fast() -> tempfile::TempDir {
     let shm = std::path::Path::new("/dev/shm");
     if cfg!(target_os = "linux") && shm.is_dir() {

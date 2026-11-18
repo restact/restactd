@@ -57,7 +57,7 @@ const WRITES: usize = 400;
 #[test]
 fn c8_r2_bounds_per_root_overflow_degrades_to_an_unmodified_local_flush_plus_link() {
     let stub = OtlpStub::start();
-    // 400 durable writes: tmpfs keeps disk fsync latency out of the 30 s verb wall (restact#1669).
+    // 400 durable writes: tmpfs keeps disk fsync latency out of the 30 s verb wall (#1669).
     let Some(mut host) = start_js_host_fast(base_env(&stub)) else { return };
     let tok = bearer();
     // Orchestrator ask (2026-09-29, hosted CI red on #157/bb31f21): an
