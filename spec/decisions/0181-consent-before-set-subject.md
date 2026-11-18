@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0181 — Consent before `set-subject` stores a caller's subject
 
-**Status.** Proposed 2026-11-18. A maintainer has ruled the scope name, the on-by-default rule and shipping before
+**Status.** Accepted 2026-11-18. A maintainer ruled the scope name, the on-by-default rule and shipping before
 release, with sealed subjects to follow · **Date:** 2026-11-18 ·
 **Amends:** ADR-0173 (narrows D7; D11 is restated in the Context below, and ADR-0173 itself is not edited) · **Feature token:** none · **Driven by:** restactd#1654 · **Relates to:** ADR-0027,
 ADR-0109, ADR-0116, restactd#1495. No `wit/`, x-restact schema or registry change. **Depends on** stackumi/restact#175
@@ -26,9 +26,9 @@ stored-value channel only; the others D11 lists stay open.
 
 ## Decisions
 - **D1. The rule.** `set-subject` and `set-subject-at` (Wasm, JavaScript `obj.setSubject`/`setSubjectAt`, Python
-  `obj.set_subject`/`set_subject_at`) are refused unless the principal consents, when all three hold: the host gives
-  verbs pairwise subjects (`RESTACT_IDENTITY_DISCLOSE_REAL` unset), the principal is authenticated, and the frame is not on an
-  owner-rooted chain (D4).
+  `obj.set_subject`/`set_subject_at`) are refused when all three hold: the host gives
+  verbs pairwise subjects (`RESTACT_IDENTITY_DISCLOSE_REAL` unset), the principal is authenticated, and the frame is
+  neither on an owner-rooted chain (D4) nor covered by the consent of D2.
 - **D2. Consent is a scope.** The caller's credential carries `identity:disclose` in its scopes, and the frame has no
   delegation actor. The scope name is decided.
 - **D3. A delegated credential never consents.** Its scopes are a snapshot of what the grantor held when granting, not
@@ -71,13 +71,11 @@ stored-value channel only; the others D11 lists stay open.
   would answer `400 invalid-input` (an over-long path) answers `403` here. The merged text forbids both. The only
   text that permits the refusal is the "MAY also require the caller's consent" clause of stackumi/restact#175, which
   is open. Until its consent clause merges, the merged draft forbids the extra refusal and this rule is a conformance divergence. As drafted in #175 the clause differs from D1-D4 in
-  four ways: it admits a delegated snapshot that carries the scope (D3 never does); it exempts a frame that "runs as
+  three ways: it admits a delegated snapshot that carries the scope (D3 never does); it exempts a frame that "runs as
   the verb's owner or as a registrant", where D4 exempts a frame on an owner-rooted chain, so a caller's own verb
-  composed below a third party's verb is gated here and not exempt; it is silent on the order of the refusals (D6
-  puts consent first); and, as the fourth, #175 puts no delegation-actor condition on its exemption. The first
-  version of this ADR refused an owner frame under a delegation actor, which diverged there; D4 now has no actor
-  condition on the owner path, so that divergence is gone and the owner path matches #175. Only the scope path keeps
-  the actor condition (D3). The ADR does not edit the draft.
+  composed below a third party's verb is gated here and not exempt; and it is silent on the order of the refusals (D6
+  puts consent first). The owner path has no delegation-actor condition, which matches #175; only the scope path
+  keeps the actor condition (D3). The ADR does not edit the draft.
 
 ## Alternatives considered
 - **A per-verb deploy flag.** The verb's owner is the party being checked; letting them declare consent is no consent.

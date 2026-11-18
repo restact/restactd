@@ -259,7 +259,7 @@ async fn set_subject_consent_not_needed_when_the_host_discloses_under_process_is
 }
 
 
-// ---- the exemption is "the frame's principal owns the frame's verb" -------------------------------
+// ---- the exemption is "the frame is on an owner-rooted chain" -------------------------------
 
 async fn deploy_probe_as(fx: &Fx, who: &str, verb: &str, extra: &str) {
     let probe = std::fs::read(root_path(PROBE_REL)).expect("probe");
