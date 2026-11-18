@@ -135,7 +135,7 @@ verb data keyed by pairwise subjects can live; registrations, grants and blobs a
 
 **The recorded mode.** The store also holds the mode the data was written under, `pairwise` or `real`: Fs
 `<RESTACT_DATA_DIR>/store/identity.mode` (the word and an optional newline, an optional member of `STORE_ARTIFACTS`),
-PostgreSQL a one-row table `identity_mode` (migration 0021), Mem a field. A record that is not one of the two words
+PostgreSQL a one-row table `identity_mode` (migration 0022), Mem a field. A record that is not one of the two words
 refuses boot, with data or without. The host writes the configured mode after the boot is accepted, when it differs
 from the record.
 
