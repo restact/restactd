@@ -7177,7 +7177,7 @@ fn native_verb_dispatches_and_queries_as_caller() {
     // `feed/`, ordered by `ts` ascending (the `feed:candidates` shape in miniature).
     let handler: crate::wasm_exec::NativeHandler =
         std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-            let subject = { use crate::tests::test_support::Flat; ctx.subject().flat()?.unwrap_or_else(|| "anonymous".to_string()) };
+            let subject = ctx.subject()?.unwrap_or_else(|| "anonymous".to_string());
             let (rows, _next) = ctx.query("feed/", Some("ts"), false, None, 10, None)?;
             let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
             let out = serde_json::json!({ "subject": subject, "paths": paths });

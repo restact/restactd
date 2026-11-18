@@ -39,9 +39,9 @@ pub(crate) fn configure_host() -> HostBuilder {
             } else {
                 ctx.set_content_type("application/json");
             }
-            // Demo only: what a native verb returns reaches every verb that composes it, so the real
-            // subject is safe here only because this is a demo (ADR-0173 D9).
-            let body = serde_json::json!({ "objects": objects, "subject": ctx.subject() });
+            // What a native verb returns reaches every verb that composes it, so this is the caller's
+            // identifier for owner `anonymous`, the same for all of them, never the real subject (ADR-0173 D9).
+            let body = serde_json::json!({ "objects": objects, "subject": ctx.subject()? });
             Ok(serde_json::to_vec(&body).unwrap_or_default())
         });
         let mut spec = wasm_exec::NativeVerbSpec::new(

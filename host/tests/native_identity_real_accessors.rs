@@ -119,10 +119,6 @@ fn req(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str
     (status, raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
 }
 
-fn json_get(body: &str, key: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body).unwrap()[key].as_str().unwrap_or_else(|| panic!("{key} in {body}")).to_string()
-}
-
 
 fn spawn_child() -> (std::process::Child, Log, Log, u16, Vec<std::thread::JoinHandle<()>>) {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

@@ -17,17 +17,39 @@ use super::rest_act::plugin::event::Host as _EventHost;
 use super::rest_act::plugin::object::Host as _ObjectHost;
 use super::*;
 
+/// What [`NativeCtx::subject`] reads on this host (ADR-0173 D1): the same two forms the `identity`
+/// interface reports to a guest as `subject-kind`. Defined here because the bindgen enum cannot carry docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectForm {
+    /// An identifier private to the verb owner's namespace.
+    Pairwise,
+    /// The caller's real subject, because the operator discloses it.
+    Real,
+}
+
 /// Trusted execution context for a native verb. The verb body receives
 /// `&mut NativeCtx` and returns `Result<Vec<u8>, InvocationError>` — exactly the shape
 /// of the 0.1.0 `invoke(payload) -> result<payload, invocation-error>` export.
 pub struct NativeCtx {
     inner: HostState,
     input: Vec<u8>,
+    // Set when `subject()`/`invoker()` met a host with no identity key; the frame then fails whatever the handler returns.
+    keyless_fault: std::sync::atomic::AtomicBool,
 }
 
 impl NativeCtx {
     pub(super) fn new(inner: HostState, input: Vec<u8>) -> Self {
-        Self { inner, input }
+        Self { inner, input, keyless_fault: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    pub(super) fn keyless_fault(&self) -> bool {
+        self.keyless_fault.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Report a keyless fault to the handler and latch it for the frame (ADR-0173 D9).
+    fn keyless(&self) -> InvocationError {
+        self.keyless_fault.store(true, std::sync::atomic::Ordering::Release);
+        ie("internal", KEYLESS_MESSAGE.into())
     }
 
     /// The per-invocation object-data buffer (merged into the store on success).
@@ -120,15 +142,40 @@ impl NativeCtx {
         )
     }
 
-    // ---- identity (ADR-0027), ambient ------------------------------------------
+    // ---- identity (ADR-0027, ADR-0173 D9), ambient ------------------------------
+    //
+    // The default accessors answer what a guest of the same owner reads in this frame, so a value a native
+    // verb returns to a composing upload is never the real identity. The real values are the `real_*` family below.
 
-    /// The runs-as-caller principal.
-    pub fn principal(&self) -> &Principal {
-        &self.inner.principal
+    /// The caller's identifier as a guest of this verb's owner reads it: pairwise over the owner, or the real
+    /// subject when the operator discloses. `Ok(None)` when anonymous. A host with no key fails the frame with
+    /// `internal`, even if the handler ignores the error. For the real subject see [`Self::real_subject`].
+    pub fn subject(&self) -> Result<Option<String>, InvocationError> {
+        self.inner.visible_subject(&self.inner.principal.subject).map_err(|_| self.keyless())
     }
-    /// The caller's subject, or `None` when anonymous.
-    pub fn subject(&self) -> Option<String> {
-        self.inner.principal.subject.clone()
+    /// The frame originator (ADR-0084) as [`Self::subject`] reads it. `Ok(None)` unless this native verb was
+    /// registered with `invoker_grant: true` (`NativeVerbSpec`), mirroring the deploy-time `?invoker=1` grant.
+    /// For the real originator see [`Self::real_invoker`].
+    pub fn invoker(&self) -> Result<Option<String>, InvocationError> {
+        self.inner.visible_invoker().map_err(|_| self.keyless())
+    }
+    /// The named claim, only when the operator lists it in `RESTACT_IDENTITY_CLAIMS` or discloses (a claim
+    /// can name its subject). For any claim see [`Self::real_claim`].
+    pub fn claim(&self, name: &str) -> Option<String> {
+        self.inner.visible_claim(name)
+    }
+    /// The delegation actor (ADR-0109 D11), ambient: the fixed string `delegated` when a delegation bounds
+    /// this frame, the real actor id when the operator discloses, `None` otherwise. For the real actor see
+    /// [`Self::real_actor`].
+    pub fn actor(&self) -> Option<String> {
+        self.inner.visible_actor()
+    }
+    /// Whether [`Self::subject`] is pairwise or real on this host.
+    pub fn subject_kind(&self) -> SubjectForm {
+        match self.inner.visible_subject_form() {
+            super::rest_act::plugin::identity::SubjectForm::Real => SubjectForm::Real,
+            super::rest_act::plugin::identity::SubjectForm::Pairwise => SubjectForm::Pairwise,
+        }
     }
     /// True when the caller has no subject.
     pub fn is_anonymous(&self) -> bool {
@@ -146,24 +193,51 @@ impl NativeCtx {
     pub fn groups(&self) -> &[String] {
         &self.inner.principal.groups
     }
-    /// The named claim from the caller's credential, when present.
-    pub fn claim(&self, name: &str) -> Option<String> {
+    /// Write the caller's real subject to a declared property of the bound object `this` (`object.set-subject`),
+    /// through the same checks as [`Self::set`]. The way to name the caller for a `prop:` matcher without
+    /// reading it. An anonymous caller is refused `forbidden`.
+    pub fn set_subject(&mut self, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::set_subject(&mut self.inner, name.to_string())
+    }
+    /// [`Self::set_subject`] on ANOTHER object by path (`object.set-subject-at`), ACL-gated.
+    pub fn set_subject_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::set_subject_at(&mut self.inner, path.to_string(), name.to_string())
+    }
+
+    // ---- the real identity (ADR-0173 D9) -----------------------------------------
+    //
+    // Server-side use only (audit, credential lookup, the embedder's own records). The value must never
+    // reach a verb an untrusted party wrote: not this verb's output, a property such a verb may read, an
+    // event, or a composed input. To name the caller for a `prop:` matcher, use `set_subject`.
+
+    /// The runs-as principal. Server-side use only: the value must never reach a verb an untrusted party
+    /// wrote (its output, a readable property, an event, a composed input).
+    pub fn real_principal(&self) -> &Principal {
+        &self.inner.principal
+    }
+    /// The caller's real subject, or `None` when anonymous. Server-side use only: the value must never reach
+    /// a verb an untrusted party wrote (its output, a readable property, an event, a composed input).
+    pub fn real_subject(&self) -> Option<String> {
+        self.inner.principal.subject.clone()
+    }
+    /// The named claim from the caller's credential, whatever it is. Server-side use only: the value must
+    /// never reach a verb an untrusted party wrote (its output, a readable property, an event, a composed input).
+    pub fn real_claim(&self, name: &str) -> Option<String> {
         self.inner.principal.claims.get(name).cloned()
     }
-    /// The frame originator (ADR-0084), deny-by-default: `None` unless this
-    /// native verb was registered with `invoker_grant: true` (`NativeVerbSpec`),
-    /// mirroring the deploy-time `?invoker=1` grant an uploaded verb opts into.
-    pub fn invoker(&self) -> Option<String> {
+    /// The real frame originator, `None` unless this native verb was registered with `invoker_grant: true`.
+    /// Server-side use only: the value must never reach a verb an untrusted party wrote (its output, a
+    /// readable property, an event, a composed input).
+    pub fn real_invoker(&self) -> Option<String> {
         if !self.inner.invoker_granted {
             return None;
         }
         self.inner.invoker.subject.clone()
     }
-    /// The delegation actor (ADR-0109 D11), ambient: the real actor id from the
-    /// frame record (`None` when no delegation bounds this frame); a guest's
-    /// `identity.actor()` reads `delegated` unless the host discloses. The actor
-    /// id only, never the delegating subject.
-    pub fn actor(&self) -> Option<String> {
+    /// The real delegation actor id from the frame record, `None` when no delegation bounds this frame.
+    /// Server-side use only: the value must never reach a verb an untrusted party wrote (its output, a
+    /// readable property, an event, a composed input).
+    pub fn real_actor(&self) -> Option<String> {
         self.inner.actor.clone()
     }
 
@@ -177,6 +251,8 @@ impl NativeCtx {
     /// A request header by name (case-insensitive) — e.g. `Signature`/`Digest`/`Date`
     /// for a federation inbox verifying an HTTP Signature. Root frame only. Native
     /// verbs are trusted, so full header access is granted (unlike an uploaded verb).
+    /// An identity-bearing header (`Authorization`, a trusted identity header) carries the real identity and
+    /// falls under the same rule as the `real_*` accessors: it must never reach a verb an untrusted party wrote.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.inner.request.as_ref().and_then(|r| r.header(name))
     }

@@ -879,17 +879,15 @@ async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
 //
 // In process only: a native verb is registered on the executor in this process, and the lib harness's worker
 // is a scrubbed process that cannot see it. The isolation leg is `scripts/pairwise-identity-test.sh` section 9
-// (the demo native inside a real worker). The cells use only accessors that exist before and after the change,
-// through `Flat`, so they fail on the value, not on a missing method; the `real_*`, `subject_kind` and
-// `set_subject` accessors are covered in `host/tests/native_identity_real_accessors.rs`.
+// (the demo native inside a real worker). The `real_*`, `subject_kind` and `set_subject` accessors are
+// covered in `host/tests/native_identity_real_accessors.rs`.
 
-use crate::tests::test_support::Flat;
 use crate::wasm_exec::{InvocationError, NativeCtx, NativeVerbSpec, VerbKind};
 
 /// Every default accessor a native verb has, as JSON.
 fn native_who(ctx: &mut NativeCtx) -> Result<Vec<u8>, InvocationError> {
     let v = json!({
-        "s": ctx.subject().flat()?, "i": ctx.invoker().flat()?, "a": ctx.actor(), "an": ctx.is_anonymous(),
+        "s": ctx.subject()?, "i": ctx.invoker()?, "a": ctx.actor(), "an": ctx.is_anonymous(),
         "sub": ctx.claim("sub"), "email": ctx.claim("email"), "dept": ctx.claim("dept"),
     });
     Ok(serde_json::to_vec(&v).unwrap_or_default())
@@ -919,7 +917,7 @@ fn native_world(store: Arc<dyn Store>, m: Mode) -> Option<W> {
         s.runs_as_owner = true;
     }, who);
     reg(&exec, "natswallow:who", "anonymous", VerbKind::Function, |_| {}, Arc::new(|ctx: &mut NativeCtx| {
-        let s = ctx.subject().flat().ok().flatten();
+        let s = ctx.subject().ok().flatten();
         Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
     }));
     reg(&exec, "natplain:who", "anonymous", VerbKind::Function, |_| {}, Arc::new(|ctx: &mut NativeCtx| {
@@ -928,7 +926,7 @@ fn native_world(store: Arc<dyn Store>, m: Mode) -> Option<W> {
     }));
     reg(&exec, "natbuf/{id}:run", "carol", VerbKind::Action, |s| s.runs_as_owner = true, Arc::new(|ctx: &mut NativeCtx| {
         ctx.set("buffered", "yes")?;
-        let s = ctx.subject().flat()?;
+        let s = ctx.subject()?;
         Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
     }));
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
