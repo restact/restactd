@@ -338,6 +338,7 @@ pub(crate) mod identity_key_tests;
 
 /// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
 #[cfg(test)]
+pub(crate) mod set_subject_consent_tests;
 pub(crate) mod set_subject_tests;
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]

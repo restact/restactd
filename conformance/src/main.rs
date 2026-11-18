@@ -9844,6 +9844,9 @@ fn chk_ident_requires_real(c: &Client, ah: &str, py: bool, disclosing: bool) -> 
     status(&resp, 501).and_then(|_| contains(&resp.body, "unsupported-feature"))
 }
 
+/// A server may require the caller's consent before a verb stores their real subject; the test tokens carry
+/// the scope `identity:disclose`, which a server that does not require consent ignores. The refusal itself is
+/// not checked here: it is a server's choice, not part of the standard.
 fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -> Result<(), String> {
     let (u, l) = (run_uid(), ident_lang(py));
     let (o, of) = (format!("ssub{u}{l}"), format!("ssubf{u}{l}"));

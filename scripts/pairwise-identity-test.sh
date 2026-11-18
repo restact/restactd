@@ -299,6 +299,44 @@ matrix() {
 matrix "in-process" ""
 matrix "process" 1
 
+# --- consent before set-subject ---------------------------------------------------------------------
+# A verb may store its caller's real subject only when the caller's credential carries identity:disclose; a
+# runs_as=owner verb stores its owner's without it.
+consent_matrix() {
+  LABEL="$1"; ISO="${2:-}"
+  [ "$HAVE_JS" = 1 ] || return 0
+  say "($LABEL) set-subject needs the caller's consent"
+  local W CLAIM_SRC SCOPED_BOB out
+  W="$(fresh_dir)"
+  runs "[$LABEL] host for the consent cells" "$W" || return 1
+  SCOPED_BOB="$(mint bob '"scope":"identity:disclose"')"
+  CLAIM_SRC='function invoke(i){ obj.setSubject("for"); return "ok"; }'
+  [ "$(deploy_js 'pwco/%7Bid%7D:claim' '&object=allow' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] claim verb deployed" || bad "[$LABEL] claim verb deploy failed"
+  [ "$(deploy_js 'pwco/%7Bid%7D:ownclaim' '&object=allow&runs_as=owner' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] runs_as=owner claim verb deployed" || bad "[$LABEL] owner claim verb deploy failed"
+  code "[$LABEL] props declared" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
+    --data-binary '[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]' "$B/v1/pwco/%7Bid%7D:claim/props"
+  for n in 1 2 3; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwco/$n"; done
+  get_as() { curl -gs -H "Authorization: Bearer $1" "$B/v1/pwco/$2"; }
+
+  out="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/v1/pwco/1:claim")"
+  case "$out" in *403) ok "[$LABEL] a caller without the scope is refused 403";; *) bad "[$LABEL] unscoped set-subject: $out";; esac
+  case "$out" in *forbidden*) ok "[$LABEL] the refusal is forbidden";; *) bad "[$LABEL] the refusal is not forbidden: $out";; esac
+  case "$out" in *"set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead"*) ok "[$LABEL] the refusal carries the fixed message";; *) bad "[$LABEL] the refusal message differs: $out";; esac
+  case "$(get_as "$BOB" 1)" in *'private note'*) bad "[$LABEL] a refused set-subject admitted bob";; *) ok "[$LABEL] nothing was stored for the refused caller";; esac
+
+  code "[$LABEL] a caller with identity:disclose succeeds" 200 -X POST -H "Authorization: Bearer $SCOPED_BOB" --data-binary sv "$B/v1/pwco/2:claim"
+  case "$(get_as "$BOB" 2)" in *'private note'*) ok "[$LABEL] the prop:for matcher admits the consenting caller";; *) bad "[$LABEL] the consenting caller is not admitted";; esac
+  case "$(get_as "$ALICE" 2)" in *'private note'*) bad "[$LABEL] alice, not the claimant, reads the gated body";; *) ok "[$LABEL] alice, who is not named, still cannot read it";; esac
+
+  code "[$LABEL] a runs_as=owner verb succeeds for an unscoped caller" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/v1/pwco/3:ownclaim"
+  case "$(get_as "$ALICE" 3)" in *'private note'*) ok "[$LABEL] it stored the owner's subject: prop:for admits alice";; *) bad "[$LABEL] the owner's subject was not stored";; esac
+  case "$(get_as "$BOB" 3)" in *'private note'*) bad "[$LABEL] the invoker was named instead of the owner";; *) ok "[$LABEL] the unscoped invoker is not named";; esac
+  stop_host
+}
+
+consent_matrix "in-process" ""
+consent_matrix "process" 1
+
 say "summary"
 printf '  %d passed, %d failed\n' "$PASS" "$FAIL"
 exit $(( FAIL > 0 ))
