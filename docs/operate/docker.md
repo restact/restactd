@@ -80,6 +80,12 @@ docker run --rm -v restact-data:/data restactd:dev checkpoint
 docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshots/<name>
 ```
 
+A volume that holds data from before pairwise caller identity needs its key once, before the first start of this version, or `RESTACT_IDENTITY_DISCLOSE_REAL=1`; the host refuses to boot otherwise. Run it as a one-off container, or as a Job on Kubernetes (exit `3` means a key already exists, so it can run on every deploy). Back up `identity.key` from the volume's root apart from checkpoints, which carry only its id. See [The identity key](storage.md#the-identity-key).
+
+```sh
+docker run --rm -v restact-data:/data restactd:dev identity-key create
+```
+
 The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_PROBE_BIND` when it names one, else on `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
 
 > [!WARNING]

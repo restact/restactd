@@ -8,6 +8,7 @@
 //!   scopes        -> identity::scopes()        -> comma-joined | ""
 //!   groups        -> identity::groups()        -> comma-joined | ""
 //!   claim <name>  -> identity::claim(name)     -> value | "<none>"
+//!   kind          -> identity::subject-kind()  -> "real" | "pairwise"  (ADR-0173)
 //!
 //! Targets the `plugin-identity` world: identity is the ONLY host capability it
 //! imports (no object data, no composition), proving a verb can read its caller
@@ -36,11 +37,15 @@ impl Guest for Component {
             "roles" => identity::roles().join(","),
             "scopes" => identity::scopes().join(","),
             "groups" => identity::groups().join(","),
+            "kind" => match identity::subject_kind() {
+                identity::SubjectForm::Real => "real".to_string(),
+                identity::SubjectForm::Pairwise => "pairwise".to_string(),
+            },
             "claim" => identity::claim(rest).unwrap_or_else(|| "<none>".into()),
             _ => {
                 return Err(err(
                     "invalid-input",
-                    "commands: whoami|anon|roles|scopes|groups|claim <name>",
+                    "commands: whoami|anon|roles|scopes|groups|claim <name>|kind",
                 ))
             }
         };

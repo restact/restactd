@@ -190,7 +190,7 @@ def invoke(input):
       <p class="section-lede" style="margin-top:6px;">The runner exposes the same host capabilities a
         wasm verb gets as JS globals (<code class="inline">log</code>,
         <code class="inline">compose</code>, <code class="inline">obj.get</code>/<code class="inline">set</code>/<code class="inline">getAt</code>,
-        and <code class="inline">caller.subject()</code> for the ambient caller identity),
+        and <code class="inline">caller.subject()</code> for the ambient, pairwise-by-default caller identity),
         so a JS verb has the same behaviors, gating and limits, no compiler runs on the server.</p>
       <p class="section-lede" style="margin-top:6px;">The object state those
         <code class="inline">obj</code> calls touch is per-object and private by default. An optional

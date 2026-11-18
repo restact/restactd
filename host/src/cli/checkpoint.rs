@@ -7,7 +7,7 @@
 //!
 //! A snapshot mirrors the data directory: the store's artifacts under `store/`, the webhook replay
 //! log (a parent-only file at the data-directory root) beside it, and the `CHECKPOINT.json` stamp.
-//! It never carries `store/page-token.key`. Diagnostics are the
+//! It never carries `store/page-token.key` or the `identity.key` beside `store/`. Diagnostics are the
 //! caller's to print: this module returns the result or a [`Failure`].
 
 use std::io::BufRead;

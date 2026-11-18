@@ -292,6 +292,14 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
+    // ADR-0173 D3: before the executor is built and before any bootstrap write.
+    let identity = match boot_identity(store.as_ref()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     let trusted_headers = auth::TrustedHeaders {
         subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
         roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
@@ -323,7 +331,7 @@ pub(crate) async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, identity, wasi_limits)?;
     let compile_hold = wexec.hold_compile_cache();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
@@ -1343,6 +1351,28 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 pub(crate) use super::listen::apply_send_buffer;
+
+/// The identity key and settings a server boots with (ADR-0173 D3). Quiet unless the host discloses real
+/// identities, or has just created the key.
+fn boot_identity(store: &dyn Store) -> Result<identity::IdentityConfig, String> {
+    // Settings first, so a bad one refuses before anything is written.
+    let (disclose, claims) = identity::settings_from_env()?;
+    let mut fresh = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut fresh[..]).map_err(|e| format!("identity key: no randomness: {e}"))?;
+    let boot = identity::resolve_boot_key(store, disclose, &fresh)?;
+    if boot.created {
+        tracing::info!(target: telemetry::facade::TARGET_BOOT, "identity key: created");
+    }
+    if disclose {
+        let keyless = match (&boot.key, store.identity_key_id()) {
+            (Some(_), _) => "",
+            (None, Ok(Some(_))) => " (the identity key is lost)",
+            (None, _) => " (this store has no identity key)",
+        };
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_IDENTITY_DISCLOSE_REAL is on; verbs see real caller identities{keyless}");
+    }
+    Ok(identity::IdentityConfig { key: boot.key, disclose_real: disclose, claims })
+}
 
 /// The `blocking reads:` boot line (ADR-0175), and the warnings for an unbounded or crowded blocking pool.
 fn log_read_limit(authenticated: bool, limit: Option<usize>, share: Option<usize>, wasm_permits: usize) {

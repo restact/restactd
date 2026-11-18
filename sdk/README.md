@@ -96,9 +96,9 @@ cargo build --release --target wasm32-wasip2
 | `compose,event` | `plugin-object-compose-event` | everything |
 
 With the `object` feature, `restact_sdk::object` wraps the `object` capability: `path`, `get`, `set`,
-`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at` and
+`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `set_subject`, `set_subject_at` and
 the paginated `query`. `restact_sdk::caller` reads the runs-as-caller identity: `subject`,
-`is_anonymous`, `roles`, `scopes`, `groups` and `claim`. `invoker` and `actor` are reachable raw under
+`is_anonymous`, `roles`, `scopes`, `groups`, `claim` and `subject_kind`. `subject` is an opaque pairwise identifier by default ([ADR-0173](../spec/decisions/0173-pairwise-caller-identity.md)); `object::set_subject` stores the real one. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`, as is anything else the wrappers don't cover.
 
 World selection is exact when the verb crate is a **leaf** in its feature graph (the usual case).

@@ -420,8 +420,11 @@ impl Host {
 /// Seed a store directory (the host is not running yet) and return it.
 fn seeded_dir(f: impl FnOnce(&FsStore)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let fs = FsStore::open(crate::store::fs_store_root(dir.path())).unwrap();
+    // The key goes where the server looks for it, beside `store/`.
+    let fs = FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().with_identity_key_dir(dir.path().to_path_buf());
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
+    // A store with data boots only with its identity key (ADR-0173 D3).
+    crate::identity::IdentityConfig::for_store(&fs).expect("identity key");
     f(&fs);
     dir
 }
