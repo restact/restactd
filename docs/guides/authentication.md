@@ -71,11 +71,11 @@ The claims restactd reads:
 
 | Claim | Becomes |
 |---|---|
-| `sub` | the caller's subject |
+| `sub` | the caller's subject (a verb reads it as an opaque per-owner identifier by default) |
 | `roles` | an array of roles |
 | `scope` | a space-separated list of scopes |
 | `groups` | an array of groups |
-| any other scalar | available by name through `caller.claim` |
+| any other scalar | available by name through `caller.claim`, only for names the operator lists in `RESTACT_IDENTITY_CLAIMS` |
 
 `exp` is required: a token without it is refused, as is one already expired or whose `exp` lies further ahead than `RESTACT_JWT_MAX_TTL_SECS` allows (seven days by default). `nbf`, when present, is honoured. A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
 
@@ -91,7 +91,7 @@ function invoke(input) {
     roles: caller.roles(),
     scopes: caller.scopes(),
     groups: caller.groups(),
-    dept: caller.claim("dept"),
+    kind: caller.subjectKind(),
   });
 }
 ```
@@ -112,7 +112,7 @@ curl -H "Authorization: Bearer $ALICE" 'http://localhost:8080/v1/me:whoami'
 ```
 
 ```json
-{"subject":"alice","anon":false,"roles":["editor"],"scopes":["notes:read","notes:write"],"groups":["eng"],"dept":"platform"}
+{"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","anon":false,"roles":["editor"],"scopes":["notes:read","notes:write"],"groups":["eng"],"kind":"pairwise"}
 ```
 
 ## 3. See two users get different answers
@@ -137,14 +137,14 @@ curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json
   'http://localhost:8080/v1/me:whoami/policy'
 ```
 
-Bob has the `viewer` role in his token, so his request now succeeds and reports his own identity:
+Bob has the `viewer` role in his token, so his request now succeeds and reports his own identity. The `subject` values are illustrative: they differ on every server (see the next section).
 
 ```sh
 curl -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
 ```
 
 ```json
-{"subject":"bob","anon":false,"roles":["viewer"],"scopes":[],"groups":[]}
+{"subject":"ntlc-cHPrJ85kOESNUaA_v5L62pgP7Ai0000h2Vy3N4","anon":false,"roles":["viewer"],"scopes":[],"groups":[],"kind":"pairwise"}
 ```
 
 Carol has a token with no roles (mint one with `CAROL=$(cargo run -q -p restactd -- token mint --sub carol)`), so she still gets `403`. To open a verb to everyone, deploy it with `exec=public` or use `{"execute":"public"}`.
@@ -158,6 +158,22 @@ curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json
 ```
 
 When Bob reads `/v1/notes/a1` he gets `404`, the same answer as for an object that does not exist.
+
+## What a verb sees of the caller
+
+By default `caller.subject()` is a **pairwise** identifier: an opaque 43-character value that is stable for one user towards one verb owner and differs between owners, so the `identity` interface does not tell a verb's author who the caller is, and does not let two owners link a caller across their verbs by it. `caller.subjectKind()` returns `"pairwise"`; `caller.claim()` returns nothing except names listed in `RESTACT_IDENTITY_CLAIMS`; roles, scopes and groups are unchanged. An operator can switch to real identities with `RESTACT_IDENTITY_DISCLOSE_REAL` (`subjectKind()` is then `"real"`, and discovery advertises `identity-real`). The operator side is in [Configuration](../configuration.md).
+
+A verb that must record the real subject (to grant the caller later through a `prop:` matcher, say) calls `obj.setSubject(name)` or `obj.setSubjectAt(path, name)`, which store it in a property without returning it. An anonymous caller is refused: "the anonymous caller has no subject to write". Refusal messages say "may not …" and never name a principal.
+
+**Limits.** This is the `identity` interface only, not anonymity. A caller can still be revealed by:
+
+- an action verb granted `object`, which can `setSubject` and then `get` the property (every authenticated caller, unless creation is governed);
+- hook input and event payloads, which carry real subjects;
+- values clients stored in properties the verb can read;
+- roles, scopes and groups, which are not withheld;
+- a native verb, which sees the real identity.
+
+A caller can check a verb's `interfaces` in discovery before using it. The `object` caveat is spelled out in [Object data](object-data.md).
 
 ## What just happened
 
@@ -284,7 +300,7 @@ curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \
 ```
 
 ```json
-{"subject":"alice","anon":false,"roles":["viewer"],"scopes":[],"groups":["eng","oncall"]}
+{"subject":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","anon":false,"roles":["viewer"],"scopes":[],"groups":["eng","oncall"]}
 ```
 
 > [!WARNING]

@@ -133,8 +133,11 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
             .map(|()| FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap))?
         {
             Ok(s) => {
-                // The replay log is a parent-only file at the data-directory root; a live checkpoint carries it.
-                let s = s.with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG));
+                // The replay log and the identity key are parent-only files at the data-directory root; a live
+                // checkpoint carries the log and never the key.
+                let s = s
+                    .with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG))
+                    .with_identity_key_dir(std::path::Path::new(dir).to_path_buf());
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
                 // The counts are derived: a crash or a killed worker can leave one too high, and
@@ -593,6 +596,54 @@ pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+pub(crate) const PARENT_DUMPABLE: &str = "RESTACT_PARENT_DUMPABLE";
+
+/// The serving parent turns itself non-dumpable under `RESTACT_ISOLATION=process`, before any worker or
+/// compile child exists; `RESTACT_PARENT_DUMPABLE` set to a true value opts the host and its workers out
+/// (ADR-0178). A bad value refuses boot in both modes.
+pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
+    let keep_dumpable = env_switch(PARENT_DUMPABLE).map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })?;
+    if std::env::var("RESTACT_ISOLATION").as_deref() != Ok("process") {
+        return Ok(());
+    }
+    if keep_dumpable {
+        #[cfg(target_os = "linux")]
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: {PARENT_DUMPABLE} is set to a true value, so this process and its workers stay dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
+        );
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("could not mark the process non-dumpable under RESTACT_ISOLATION=process: {e}; set {PARENT_DUMPABLE}=1 to run dumpable");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
+/// The worker-side hand-over of `RESTACT_PARENT_DUMPABLE`: the parent sets it on a worker only when it opted out.
+pub(crate) const WORKER_DUMPABLE: &str = "RESTACT_WORKER_DUMPABLE";
+
+/// A worker is non-dumpable before it reads its request, unless the parent handed over `WORKER_DUMPABLE=1`
+/// (ADR-0178). Failure goes to stderr only: stdout carries just the response.
+pub(crate) fn apply_worker_dumpable() -> Result<(), BootError> {
+    if std::env::var(WORKER_DUMPABLE).as_deref() == Ok("1") {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("worker could not mark itself non-dumpable: {e}");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
 /// Read a boolean switch env var: unset is false, a bad value is an `Err`.
 pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
     env_set(key)?.map_or(Ok(false), |v| parse_switch(key, &v))
@@ -859,17 +910,19 @@ pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
 /// created. The caller has already checked a filesystem root.
 pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     let key = page_token::ephemeral_key()?;
+    // The audit invokes no verb, so it needs no identity key.
+    let identity = crate::identity::IdentityConfig { key: None, disclose_real: false, claims: Vec::new() };
     let quotas = Arc::new(Quotas::for_worker(None));
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default())
 }
 
 /// The auth switches the audit computes from its own environment, through the server's own

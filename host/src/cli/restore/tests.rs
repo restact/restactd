@@ -355,6 +355,76 @@ fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {
     }
 }
 
+// ---- ADR-0173 D3: the identity key and its id ----------------------------------------------------
+
+/// A data directory holding only `identity.key` (a key placed before a restore) is still empty enough, and a
+/// `store/` holding it is not: the key lives beside `store/`.
+#[test]
+fn a_data_dir_holding_only_the_identity_key_is_accepted() {
+    let t = tempfile::tempdir().unwrap();
+    let store = t.path().join(STORE_SUBDIR);
+    fs::create_dir(&store).unwrap();
+    // Control: an unknown entry is refused, so the acceptance below is of the key and not of any file.
+    fs::write(store.join("stray.txt"), "x").unwrap();
+    assert!(check_data_dir_contents(t.path()).is_err(), "control: an unknown entry is refused");
+    fs::remove_file(store.join("stray.txt")).unwrap();
+    fs::write(store.join("identity.key"), [7u8; 32]).unwrap();
+    assert!(check_data_dir_contents(t.path()).is_err(), "a key inside store/ is not where the host reads it");
+    fs::remove_file(store.join("identity.key")).unwrap();
+
+    fs::write(t.path().join("identity.key"), [7u8; 32]).unwrap();
+    if let Err(f) = check_data_dir_contents(t.path()) {
+        panic!("a directory holding only identity.key must be accepted: {}", f.msg);
+    }
+}
+
+/// The snapshot's key id replaces the live one; the live key is neither moved aside nor replaced.
+#[test]
+fn the_snapshots_key_id_is_installed_and_the_live_key_is_kept() {
+    let w = world();
+    fs::write(w.data.join("identity.key"), "live:identity-key").unwrap();
+    fs::write(w.data.join(in_store("identity.key-id")), "orig:key-id").unwrap();
+    fs::write(w.staging.join(in_store("identity.key-id")), "snap:key-id").unwrap();
+
+    let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
+    swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
+
+    assert_eq!(fs::read_to_string(w.data.join(in_store("identity.key-id"))).unwrap(), "snap:key-id", "the snapshot's key id is installed");
+    assert_eq!(fs::read_to_string(w.data.join("identity.key")).unwrap(), "live:identity-key", "the live key stays in place");
+    assert!(!w.previous.join("identity.key").exists(), "and is not moved aside with the artifacts");
+}
+
+/// A snapshot that holds a key (at its root and under `store/`) never gives it to the restored tree: the live key
+/// stays, and no copy of the snapshot's key lands anywhere.
+#[test]
+fn a_key_in_a_snapshot_is_never_restored_over_the_live_key() {
+    let t = tempfile::tempdir().unwrap();
+    let (live, snap) = (t.path().join("live"), t.path().join("snap"));
+    for d in [&live, &snap] {
+        fs::create_dir_all(d).unwrap();
+        drop(crate::store::FsStore::open(fs_store_root(d)).unwrap());
+    }
+    fs::write(live.join("identity.key"), [1u8; 32]).unwrap();
+    fs::write(snap.join("identity.key"), [2u8; 32]).unwrap();
+    fs::write(snap.join(STORE_SUBDIR).join("identity.key"), [2u8; 32]).unwrap();
+
+    restore_locked(&live, &snap, &snap).map_err(|f| f.msg).unwrap();
+
+    assert_eq!(fs::read(live.join("identity.key")).unwrap(), vec![1u8; 32], "the live key stays in place");
+    assert!(!live.join(STORE_SUBDIR).join("identity.key").exists(), "no key lands in the restored store/");
+    let mut stack = vec![live.clone()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "identity.key") {
+                assert_eq!(fs::read(&p).unwrap(), vec![1u8; 32], "{} holds the snapshot's key", p.display());
+            }
+        }
+    }
+}
+
 /// The directories a step flushes, in order among the renames it makes: the artifacts live under
 /// `store/`, so the barriers must flush `store/` (and the pre-restore `store/`), not only their
 /// grandparents (ADR-0125 D3).

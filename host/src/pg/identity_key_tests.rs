@@ -1,0 +1,120 @@
+//! The identity key, its id and `holds_data` on PostgreSQL (ADR-0173 D3). `host_keys` and the object tables are
+//! database-wide, so every cell runs in a scratch database of its own. They need `RESTACT_DATABASE_URL`
+//! (a skip without one unless `RESTACT_TEST_REQUIRE_PG` is set).
+
+use std::sync::Arc;
+
+use sqlx::Executor;
+
+use crate::identity::key_id;
+use crate::store::{Attrs, Store};
+
+fn url(what: &str) -> Option<String> {
+    let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+    if url.is_none() {
+        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
+    }
+    url
+}
+
+fn url_with_db(url: &str, db: &str) -> String {
+    let (head, query) = match url.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (url, None),
+    };
+    let base = head.rsplit_once('/').expect("a database url names a database").0;
+    match query {
+        Some(q) => format!("{base}/{db}?{q}"),
+        None => format!("{base}/{db}"),
+    }
+}
+
+fn node(url: &str) -> Arc<dyn Store> {
+    let backend = super::test_support::backend(url).expect("connect postgres");
+    Arc::new(super::store::PgStore::from_backend_with_object_cap(backend, None))
+}
+
+/// Run `body` against a store over a fresh scratch database, dropping it afterwards.
+async fn with_scratch(what: &str, body: impl FnOnce(String)) {
+    let Some(base) = url(what) else { return };
+    let _scope = super::test_support::scope_for(3, super::test_support::MAX_EXTRA_LOCKERS);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let db = format!("idk{}x{nanos}x{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let mut admin = super::test_support::raw_connect(&base).await.expect("admin connection");
+    admin.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))).await.expect("create scratch database");
+    let scratch = url_with_db(&base, &db);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(scratch)));
+    let _ = admin.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {db} WITH (FORCE)")))).await;
+    if let Err(p) = r {
+        std::panic::resume_unwind(p);
+    }
+}
+
+fn attrs() -> Attrs {
+    let mut a = Attrs::new();
+    a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+    a
+}
+
+const KA: [u8; 32] = [0xA1; 32];
+const KB: [u8; 32] = [0xB2; 32];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_identity_key_is_insert_if_absent_replaceable_and_kept_by_the_reset() {
+    with_scratch("pg_identity_key_is_insert_if_absent_replaceable_and_kept_by_the_reset", |u| {
+        let s = node(&u);
+        assert!(s.load_identity_key().unwrap().is_none(), "a load creates nothing");
+        assert_eq!(*s.put_identity_key(&KA, false).unwrap(), KA);
+        assert_eq!(*s.put_identity_key(&KB, false).unwrap(), KA, "the stored key wins");
+        assert_eq!(*node(&u).load_identity_key().unwrap().expect("present"), KA, "another node sees it");
+        assert_eq!(*s.put_identity_key(&KB, true).unwrap(), KB, "replace upserts");
+        assert_eq!(*node(&u).load_identity_key().unwrap().expect("present"), KB);
+
+        s.put_identity_key_id(&key_id(&KB)).unwrap();
+        s.wipe_all().unwrap();
+        assert_eq!(*s.load_identity_key().unwrap().expect("kept"), KB, "the reset keeps the key");
+        assert_eq!(s.identity_key_id().unwrap(), Some(key_id(&KB)), "and its id");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_identity_key_id_round_trips_across_nodes() {
+    with_scratch("pg_identity_key_id_round_trips_across_nodes", |u| {
+        let s = node(&u);
+        assert!(s.identity_key_id().unwrap().is_none());
+        s.put_identity_key_id(&key_id(&KA)).unwrap();
+        assert_eq!(node(&u).identity_key_id().unwrap(), Some(key_id(&KA)));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_identity_key_holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row() {
+    with_scratch("pg_identity_key_holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row", |u| {
+        let s = node(&u);
+        assert!(!s.holds_data().unwrap(), "an empty database holds no data");
+        s.put_attrs("things/1", &attrs()).unwrap();
+        assert!(s.holds_data().unwrap(), "one object is data");
+        s.wipe_all().unwrap();
+        assert!(!s.holds_data().unwrap(), "control: a reset empties it again");
+
+        // PG refuses a deployment whose code blob is not stored; sha256(b"x").
+        let sha = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+        s.put_blob(sha, b"x").unwrap();
+        let dep = serde_json::from_value(serde_json::json!({
+            "route": "things/{id}:go", "kind": "action", "sha256": sha,
+            "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+        }))
+        .unwrap();
+        s.put_deployment(&dep).unwrap();
+        assert!(s.holds_data().unwrap(), "one deployment is data");
+        s.wipe_all().unwrap();
+
+        s.put_attrs("@shared/counters/{id}", &attrs()).unwrap();
+        assert!(s.holds_data().unwrap(), "one @shared row is data");
+    })
+    .await;
+}

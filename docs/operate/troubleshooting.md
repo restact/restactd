@@ -35,6 +35,8 @@ RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
 
 Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
 
+A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid your supervisor or shell recorded when it started it. Where you have a checkout and a filesystem host, `RESTACT_DATA_DIR=<dir> make kill` (with `RESTACT_BIND` set if the port is not 8080) reads the pid from the data directory's lock and signals it only if the kernel shows that pid holding the lock; a PostgreSQL host has no such lock, so only the recorded pid works. `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it and its workers. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
+
 ### Refuses to start on a non-loopback address
 
 ```text
@@ -76,6 +78,34 @@ Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or
 If the lock file itself cannot be opened (wrong permissions, or a directory or symlink where the file should be), the host exits 1 with `fatal: cannot open RESTACT_DATA_DIR=<dir>`. It does not serve unlocked. Only a filesystem whose `flock` fails makes the host warn that the lock is not held, and then serve; under `RESTACT_ISOLATION=process` the cross-process lock probe refuses that filesystem and the host exits 1.
 
 A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore --from <source>`, with the snapshot directory the interrupted restore used, to complete or roll it back. The refusal message names that directory.
+
+### Refuses to start over the identity key
+
+Pairwise caller identity needs a per-store key ([Identity key](../configuration.md#identity-key)). A store with no data creates it and boots. Otherwise the boot refuses in these cases, each with a `fatal:` line that names its remedy.
+
+The store holds data but never had a key (written by a build before the feature):
+
+```text
+fatal: identity key: this store holds data but has never had an identity key (it was written by a build before pairwise identity). Stop the server and run `restactd identity-key create`, or set RESTACT_IDENTITY_DISCLOSE_REAL=1 to keep giving verbs the real identity.
+```
+
+Run `restactd identity-key create` ([The identity key](storage.md#the-identity-key)) with the server stopped, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1` to keep real identities. With a new key, verbs read pairwise identifiers, so a verb that stored a real subject and compares it with `subject()` no longer matches; disclose instead if such verbs must keep working.
+
+The key is missing, but a key id shows one existed:
+
+```text
+fatal: identity key: this store's data was written under an identity key that is missing. Put it back from a backup (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key instead, which changes every identifier verbs have stored.
+```
+
+The key present is not the one the data was written under:
+
+```text
+fatal: identity key: this store's data was written under a different identity key than the one present. Put the matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every identifier verbs have stored.
+```
+
+Restore the right key from your backup; `--replace` is the last resort, since every identifier a verb stored under its caller changes. A key file that is not a regular file owned by the server's user, with no group or other permission bits and exactly 32 bytes, refuses boot in every case. With `RESTACT_IDENTITY_DISCLOSE_REAL=1` a missing key does not refuse: the host boots without one and logs a `warning:`.
+
+A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
 
 ### Refuses to start over an authentication setting
 
@@ -279,7 +309,7 @@ With the ancestor-creation guard on, nobody may create an object above something
 3. For a claimed ancestor or an orphan definition in the audit, `POST /admin/reown` the ancestor to its rightful owner. With the server stopped, or no `RESTACT_ADMIN_REOWN` subject, run `restactd reown` instead (see [Move ownership offline](storage.md#move-ownership-offline)). An orphan definition is reowned with `subtree: true`, or by reowning its anchor path, which also selects the deployments anchored there. Reown pauses the object's lifecycle hooks and withdraws runs-as-owner.
 4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
 
-A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer.
+A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer. On the filesystem store the check reads each object below the path, so a create above very many existing objects can also answer `504` `timeout` when the check outlives the request or verb deadline; the remedy is the same as for the bound.
 
 ### `500 verb-unlinkable` when invoking a verb
 

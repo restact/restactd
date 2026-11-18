@@ -18,7 +18,7 @@ A verb executes as the principal that called it. Its effective authority is the 
 
 A verb therefore cannot do anything the caller could not do directly, unless it is deployed to run as its owner. When verbs call verbs, each callee runs with at most the caller's authority. Cost is charged to the caller.
 
-A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, individual token claims, and `actor` (the delegation actor, when one bounds the call). That lets it key data per user or record an audit line. It cannot change them.
+A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, individual token claims, `actor` (`delegated` when a delegation bounds the call) and `subject-kind`. By default `subject` is a pairwise identifier (opaque, stable for one user towards one verb owner, different between owners) and `claim` returns nothing except operator-listed names; `subject-kind` says whether the host gives `pairwise` or `real` values. That lets it key data per user or record an audit line. To store the real subject (for a `prop:` matcher), a verb with `object` calls `set-subject`. It cannot change the identity itself.
 
 ### Running as the owner
 

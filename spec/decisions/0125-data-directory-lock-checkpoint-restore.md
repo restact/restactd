@@ -10,6 +10,7 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D3 step 2's list of entries a data directory without a store may hold gains `identity.key`; a checkpoint carries `store/identity.key-id` but not the key, and a restore leaves the live key in place.
 Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
 
@@ -199,8 +200,8 @@ After the store decision (D2):
    `restact-fsstore/1` format is refused (exit 1), and so is one whose `store/` is a symlink.
 2. A missing data directory is created, so a restore onto a fresh volume works. An existing one
    must hold a store (`store/format.json`) or a restore marker (step 4); otherwise it may hold only
-   `lost+found`, `locks/`, `snapshots/`, a `store/` that holds nothing but `locks/` and
-   `page-token.key`, `pre-restore-*` and leftover `.restore-staging-*` directories, and anything
+   `lost+found`, `locks/`, `snapshots/`, `identity.key`, a `store/` that holds nothing but `locks/`
+   and `page-token.key`, `pre-restore-*` and leftover `.restore-staging-*` directories, and anything
    else is exit 2. A data directory with the old top-level layout is exit 2, and nothing migrates it.
 3. It takes the lock. Held by a server or by another command: exit 6, nothing touched. The
    filesystem cannot lock: exit 3.
@@ -246,8 +247,10 @@ nothing is deleted until all the originals are back.
 never carries one (ADR-0071 A4), and page tokens issued before the restore stop working. The
 artifact list is one constant shared by `checkpoint`, `wipe_all` and `restore`, so the three cannot
 drift: `store/blobs/`, `store/state/`, `store/deployments.json`, `store/objects.json`,
-`store/registrations.json`, `store/grants.json`, `store/format.json` and the root's
-`webhook-replay.log`, with `store/page-token.key` added for the move-aside only. Everything else in
+`store/registrations.json`, `store/grants.json`, `store/identity.key-id`, `store/format.json` and the
+root's `webhook-replay.log`, with `store/page-token.key` added for the move-aside only. The identity key
+(`identity.key`, beside `store/`) is not an artifact: a snapshot never carries it and a restore leaves the live key in
+place. Everything else in
 the data directory stays where it is (`locks/`, `store/locks/`, the default `snapshots/`, earlier
 `pre-restore-*` directories).
 

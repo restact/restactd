@@ -35,6 +35,10 @@ It costs a process spawn and an engine start for every invocation, because there
 
 It also leaves things exposed. The worker opens the same store with the same credentials, runs as the same operating-system user and has no syscall filtering. A Wasmtime escape inside a worker is cut off from other invocations' memory, but not from the store, the database credentials or anything else that user can read.
 
+What the worker does not inherit is the operator's environment. It starts empty and receives only: the store (on a filesystem store the data directory; on PostgreSQL the connection URL and the `PG*` and `RESTACT_PG_*` settings), the log and TLS-root settings, the engine switches and limits it reads itself, the demo-native flag, and the values the host resolves for it (quotas, WASI caps, delegation, the connector prefix, the secrets mount pattern and, when the debugging opt-out below is on, that opt-out). A cloud credential, the signing secret, OIDC, secrets-backend and egress settings, and any other variable the allowlist does not name are not in it. An escape therefore finds the credentials the worker needs to open its store, and none of the rest.
+
+On Linux the serving process and every worker mark themselves non-dumpable (`RESTACT_PARENT_DUMPABLE` turns that off, for debugging). A same-user worker then cannot read the parent's `/proc/<pid>/environ` or memory, such as the HS256 key, and cannot open a sibling worker's `/proc/<pid>/fd/0` or `fd/1` to read another caller's request or forge its reply. A short window between a worker's start and the point where it reads any input remains, in which a sibling could open its descriptors. Nothing else is closed: a worker can still read every file the server's user can, including 0600 key files and the data directory, and on PostgreSQL it inherits `RESTACT_DATABASE_URL`. Closing those needs the worker to run as a different user, or under a filesystem and syscall filter.
+
 Use it when untrusted tenants share the host, and skip it when the verbs come from people you trust and latency matters more.
 
 ## Default ceilings
