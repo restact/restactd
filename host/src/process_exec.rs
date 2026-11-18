@@ -3273,7 +3273,7 @@ mod tests {
         let sha = crate::store::sha256_hex(text.as_bytes());
         let blobs = crate::store::fs_store_root(dir.path()).join("blobs");
         let worker_tmp = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
-        let stranger_tmp = blobs.join(format!("{sha}.wasm.{}.0.tmp", u32::MAX));
+        let stranger_tmp = blobs.join(crate::store::temp_file_name(&format!("{sha}.wasm"), u32::MAX, 0));
         std::fs::write(&stranger_tmp, b"not a worker's").unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watcher = {
@@ -3291,7 +3291,7 @@ mod tests {
                         for pid in kids.split_whitespace() {
                             let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
                             if env.split(|b| *b == 0).any(|kv| kv == data_dir.as_bytes()) {
-                                let tmp = blobs.join(format!("{sha}.wasm.{pid}.0.tmp"));
+                                let tmp = blobs.join(crate::store::temp_file_name(&format!("{sha}.wasm"), pid.parse().unwrap(), 0));
                                 std::fs::write(&tmp, b"half-written").unwrap();
                                 *worker_tmp.lock().unwrap() = Some(tmp);
                                 // Killed as if mid-write: a worker that exits on its own has finished its writes.
@@ -3311,7 +3311,11 @@ mod tests {
             .expect_err("the killed worker answers no result");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         watcher.join().unwrap();
-        assert!(!matches!(err, InvokeError::Timeout), "the worker must die by the kill, not its own deadline: got {err:?}");
+        // A SIGKILLed worker writes nothing, so its reply cannot be decoded: not the deadline's `Timeout`.
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("decode worker response")),
+            "the worker must die by the kill, not its own deadline: got {err:?}"
+        );
         let planted = worker_tmp.lock().unwrap().clone().expect("the watcher never found the live worker, so the case is vacuous");
         assert!(!planted.exists(), "the reap left the dead worker's temp file {planted:?}");
         assert!(stranger_tmp.exists(), "a temp file named for another pid must stay");

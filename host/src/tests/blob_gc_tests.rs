@@ -1060,9 +1060,14 @@ fn fs_a_release_killed_before_it_changes_anything_is_cleaned_up_by_the_parents_r
     assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
 }
 
-/// A blob temp file as `write_atomic` names it: `<sha>.wasm.<pid>.<seq>.tmp`.
+/// The temp file `write_atomic` stages a write to `target` under, for writer `pid`.
+fn temp_of(dir: &Path, target: &str, pid: u32, seq: u64) -> std::path::PathBuf {
+    dir.join(crate::store::temp_file_name(target, pid, seq))
+}
+
+/// A blob temp file as `write_atomic` names it.
 fn plant_blob_tmp(blobs: &Path, sha: &str, pid: u32, seq: u32) -> std::path::PathBuf {
-    let p = blobs.join(format!("{sha}.wasm.{pid}.{seq}.tmp"));
+    let p = temp_of(blobs, &format!("{sha}.wasm"), pid, seq.into());
     std::fs::write(&p, b"half-written blob").unwrap();
     p
 }
@@ -1105,7 +1110,7 @@ fn fs_the_boot_rebuild_deletes_leftover_state_temp_files() {
     release(&s, tag, Some("t1"));
     let row = format!("{}.json", sha256_hex(path.as_bytes()));
     assert!(state.join(&row).is_file(), "setup: the row's state file");
-    let leftover = state.join(format!("{row}.4242.0.tmp"));
+    let leftover = temp_of(&state, &row, 4242, 0);
     std::fs::write(&leftover, b"{\"half").unwrap();
     drop(s);
 
@@ -1153,14 +1158,14 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     commit(&s, &path, &b, &pin(tag, "t1"));
     release(&s, tag, Some("t1"));
     assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
-    let index_tmp = root.join("objects.json.4242.0.tmp");
-    let counts_tmp = root.join("object-counts.json.4243.7.tmp");
+    let index_tmp = temp_of(root, "objects.json", 4242, 0);
+    let counts_tmp = temp_of(root, "object-counts.json", 4243, 7);
     std::fs::write(&index_tmp, b"[\"half").unwrap();
     std::fs::write(&counts_tmp, b"{\"half").unwrap();
     // Not `write_atomic` temp files: the replay log's own (it removes it itself) and a directory.
     let replay_tmp = root.join("webhook-replay.log.tmp");
     std::fs::write(&replay_tmp, b"x").unwrap();
-    let dir_tmp = root.join("keep.4244.0.tmp");
+    let dir_tmp = temp_of(root, "keep.json", 4244, 0);
     std::fs::create_dir(&dir_tmp).unwrap();
     drop(s);
 
@@ -1182,12 +1187,12 @@ fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
     let s = FsStore::open(root).unwrap();
     s.put_attrs("tmp5fs/x", &Attrs::new()).unwrap();
     assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
-    let mine = [root.join("objects.json.7001.0.tmp"), root.join("object-counts.json.7001.3.tmp")];
+    let mine = [temp_of(root, "objects.json", 7001, 0), temp_of(root, "object-counts.json", 7001, 3)];
     for f in &mine {
         std::fs::write(f, b"half").unwrap();
     }
-    let other = root.join("objects.json.7002.0.tmp");
-    let longer = root.join("objects.json.70011.0.tmp");
+    let other = temp_of(root, "objects.json", 7002, 0);
+    let longer = temp_of(root, "objects.json", 70011, 0);
     std::fs::write(&other, b"half").unwrap();
     std::fs::write(&longer, b"half").unwrap();
 
@@ -1212,9 +1217,9 @@ fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
     s.put_blob(&kept.sha, &kept.bytes).unwrap();
     std::fs::write(root.join("blobs").join(format!("{}.wasm", orphan.sha)), &orphan.bytes).unwrap();
     let stuck = [
-        root.join("state").join("stuck.4242.0.tmp"),
-        root.join("blobs").join("stuck.wasm.4242.0.tmp"),
-        root.join("stuck.json.4242.0.tmp"),
+        temp_of(&root.join("state"), "stuck.json", 4242, 0),
+        temp_of(&root.join("blobs"), "stuck.wasm", 4242, 0),
+        temp_of(root, "stuck.json", 4242, 0),
     ];
     for d in &stuck {
         std::fs::create_dir(d).unwrap();
@@ -1240,13 +1245,25 @@ fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
     let s = FsStore::open(dir.path()).unwrap();
     commit(&s, &path, &b, &pin(tag, "t1"));
     release(&s, tag, Some("t1"));
-    let live = dir.path().join("state").join("row.json.4242.0.tmp");
+    let live = temp_of(&dir.path().join("state"), "row.json", 4242, 0);
     std::fs::write(&live, b"{\"in-flight").unwrap();
 
     s.recount_blob_refs().unwrap();
     assert!(live.exists(), "the blob recount deleted a running writer's temp file");
     s.recount_owner_objects().unwrap();
     assert!(live.exists(), "the owner recount deleted a running writer's temp file");
+}
+
+/// The cleanups recognise a leftover by the name `write_atomic` gives it: that name parses back to its target
+/// and writer pid, and a name of another shape does not.
+#[test]
+fn a_temp_file_name_parses_back_to_its_target_and_writer() {
+    use crate::store::{parse_temp_file_name, temp_file_name};
+    assert_eq!(parse_temp_file_name(&temp_file_name("objects.json", 7001, 12)), Some(("objects.json", 7001)));
+    assert_eq!(parse_temp_file_name(&temp_file_name("a.b.wasm", 1, 0)), Some(("a.b.wasm", 1)));
+    for other in ["webhook-replay.log.tmp", "objects.json", "objects.json.x.1.tmp", ".1.2.tmp", "a.1.2.tmpx", "a.99999999999.1.tmp"] {
+        assert_eq!(parse_temp_file_name(other), None, "{other} is not a write_atomic temp name");
+    }
 }
 
 /// The releases that must keep a blob, and the one that must free it, on every store.

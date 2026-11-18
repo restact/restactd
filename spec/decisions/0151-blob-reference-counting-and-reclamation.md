@@ -253,9 +253,12 @@ change. The `/mcp` facet is invoke-only and unaffected.
   meanwhile for an unseen sha waits for the next release or tick, and a pin with no `blob_refs` row
   (drift) is deleted with no lock and its bytes are never reclaimed. Fs removes the pin-index entry
   after the meta write or the reclaim, so a kill leaves an entry the parent's scope release still visits.
-- A worker killed inside `write_atomic` leaves a temp file that no row, pin or reference names: the Fs
-  blob temp files are removed by the parent after the reap, by the worker's pid, and every `*.tmp` in
-  `blobs/` and `state/` at boot, where no writer runs. They are not counted as reclaimed blobs.
+- A worker killed inside `write_atomic` leaves a temp file that no row, pin or reference names. The parent
+  removes the ones in `blobs/` and the store root (`objects.json`, `object-counts.json`) by the worker's pid
+  after a reap that follows a kill, a signal death or a failed exit. At boot, where no writer runs, the Fs
+  store removes every leftover in `blobs/`, in the root (the names `write_atomic` gives) and in `state/`; an
+  unremovable one is a warning. A leftover in `state/` therefore waits for the next restart (restactd#1665).
+  They are not counted as reclaimed blobs.
 - Two overlapping holds would share one file; the admin lock prevents it today.
 
 ## References
