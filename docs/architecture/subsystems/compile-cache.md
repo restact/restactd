@@ -14,6 +14,7 @@ sources:
   - path: host/src/worker.rs
   - path: host/src/process_exec.rs
   - path: host/cwasm/src/lib.rs
+  - path: host/cwasm/src/inherited_fds.rs
   - path: host/src/wasm_exec/lifecycle.rs
   - path: host/src/wasm_exec/component_count.rs
   - path: host/src/boot.rs
@@ -28,7 +29,7 @@ sources:
 (`Component::from_binary`, ADR-0119). Around it are two layers.
 
 **The sealed cache.** `restact-cwasm` (`host/cwasm`) seals a serialized artifact under an HMAC key and opens it
-only after the tag verifies; it holds the workspace's one `unsafe` call. The tag covers the label, an engine
+only after the tag verifies; it holds the workspace's two reviewed `unsafe` sites: that open, and the startup step that marks inherited descriptors close-on-exec (`inherited_fds.rs`). The tag covers the label, an engine
 fingerprint, the SHA-256 of the component bytes and the artifact. The fingerprint is Wasmtime's compatibility
 hash plus the dense-image guarantee, which changes the artifact but sits outside that hash. `reseal` re-tags an
 entry under a second key in place, and only after the first tag verified.

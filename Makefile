@@ -188,7 +188,7 @@ check-version: ## Guard: the lockstep version is consistent across manifests, lo
 	./scripts/release/bump-version.sh --check
 
 .PHONY: check-unsafe
-check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
+check-unsafe: ## Guard: two allow(unsafe_code) sites, counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
 

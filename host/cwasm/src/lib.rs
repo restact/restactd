@@ -4,8 +4,12 @@
 //! `Component::serialize` output and `TAG` is HMAC-SHA256 under the cache key over
 //! the label, the engine fingerprint, the SHA-256 of the component bytes and the
 //! artifact. [`open`] checks the whole entry in memory, in constant time, and only
-//! then hands those SAME bytes to wasmtime's deserializer. The crate does no file
-//! I/O: the host reads and writes entries.
+//! then hands those SAME bytes to wasmtime's deserializer. The entry code does no file
+//! I/O: the host reads and writes entries. The second reviewed `unsafe` site is the
+//! inherited-descriptor step in [`inherited_fds`] (ADR-0119 D7).
+
+#[cfg(unix)]
+pub mod inherited_fds;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -213,7 +217,7 @@ pub fn open(
     deserialize_verified(engine, artifact)
 }
 
-/// The workspace's one `unsafe` call (ADR-0119 D7).
+/// One of the workspace's two reviewed `unsafe` sites (ADR-0119 D7): the compiled-component loader.
 #[allow(unsafe_code)]
 fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, Error> {
     // SAFETY: `Component::deserialize` requires bytes produced by a compatible

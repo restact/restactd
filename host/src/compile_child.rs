@@ -391,7 +391,12 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
         driven.kill = Some(KillReason::Cancelled);
         return then(driven);
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // A test probe (debug builds only) reads the child's own stderr line, so the child writes to the server's.
+    #[cfg(debug_assertions)]
+    let child_stderr = if std::env::var_os(crate::worker::TEST_PROBE_VAR).is_some() { Stdio::inherit() } else { Stdio::null() };
+    #[cfg(not(debug_assertions))]
+    let child_stderr = Stdio::null();
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(child_stderr);
     #[cfg(test)]
     let injected = opts.seams.as_ref().and_then(|s| s.spawn_errno()).map(std::io::Error::from_raw_os_error);
     #[cfg(not(test))]
@@ -762,6 +767,10 @@ pub(crate) fn compile_request(cfg: &ChildConfig, key: &[u8; 32], module: &[u8]) 
 fn child_command(exe: &Path, parallel: bool) -> Command {
     let mut c = Command::new(exe);
     c.env_clear().env(CHILD_MARKER, "1");
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os(crate::worker::TEST_PROBE_VAR) {
+        c.env(crate::worker::TEST_PROBE_VAR, v);
+    }
     if parallel {
         c.env("RAYON_NUM_THREADS", PARALLEL_THREADS);
     }
@@ -1043,6 +1052,8 @@ pub(crate) const PANIC_OOM_MARKER: &str = "out of memory";
 /// The compile child's entry. It never returns: it exits with the frame written, or with a code the
 /// parent classifies (D1). stdout carries the frame and nothing else; every diagnostic is stderr.
 pub(crate) fn child_main() -> ! {
+    #[cfg(debug_assertions)]
+    crate::worker::print_fds_probe("compile child");
     std::panic::set_hook(Box::new(|info| {
         eprintln!("compile child panicked: {info}");
         // Cranelift's allocation failures surface as panics; they are the memory ceiling, not a crash.
