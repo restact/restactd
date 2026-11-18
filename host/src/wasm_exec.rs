@@ -3723,6 +3723,7 @@ impl rest_act::plugin::object::Host for HostState {
             limit,
             token,
             &self.principal,
+            self.wall.deadline,
         )
         .map_err(wasmtime::Error::new)?;
         Ok(rest_act::plugin::object::QueryPage {
@@ -4371,6 +4372,7 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
                 detail: "query cursor is not one this host issued for this query and caller".into(),
             },
             PageTokenError::StoreUnavailable => InvokeError::Unavailable(e.to_string()),
+            PageTokenError::DeadlinePassed => InvokeError::Timeout,
             _ => InvokeError::Trap(e.to_string()),
         };
     }

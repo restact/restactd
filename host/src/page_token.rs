@@ -68,6 +68,9 @@ pub enum PageTokenError {
     /// every query entry point already returns it, and a page with no rows and no token cannot
     /// be told apart from an empty one.
     StoreUnavailable,
+    /// The invocation's wall-clock limit passed while the query ran. Only a verb-tier call carries a
+    /// deadline; the host maps this to `timeout`.
+    DeadlinePassed,
 }
 
 impl std::fmt::Display for PageTokenError {
@@ -76,6 +79,7 @@ impl std::fmt::Display for PageTokenError {
             PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
             PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
+            PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
         }
     }
 }
