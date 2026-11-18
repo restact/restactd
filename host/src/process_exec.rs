@@ -1133,11 +1133,9 @@ impl ProcessExecutor {
                     _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
                     // A reply frame over the limit is refused from its header, so the hook usage in it is never
                     // read: the registrants of hooks it ran are not charged for them. The root verb is charged
-                    // its whole fuel limit (see `charged_fuel`), also for a reply with no frame header, which a
-                    // flood could imitate.
-                    ExchangeError::Frame(FrameError::TooLarge { ty: crate::frames::FrameType::Reply, len, .. }) => {
-                        let err = if len >= UNFRAMED_REPLY_LEN { unframed_reply_err() } else { over_limit_err(limit) };
-                        (Err(err), 0, WorkerExit::DecodeFailed, None)
+                    // its whole fuel limit (see `charged_fuel`).
+                    ExchangeError::Frame(FrameError::TooLarge { ty: crate::frames::FrameType::Reply, .. }) => {
+                        (Err(over_limit_err(limit)), 0, WorkerExit::DecodeFailed, None)
                     }
                     other => {
                         #[cfg(unix)]
@@ -1455,18 +1453,6 @@ fn host_err(detail: String) -> InvokeError {
 
 /// A worker reply the parent refused to read in full. The marker is set here and nowhere a worker's
 /// bytes can reach, so the charge in `charged_fuel` never depends on a code or a detail string.
-/// A frame length no worker writes: plain text (bare JSON, say) read as a 4-byte header gives at least this.
-const UNFRAMED_REPLY_LEN: usize = 0x2000_0000;
-
-fn unframed_reply_err() -> InvokeError {
-    InvokeError::Remote {
-        status: 500,
-        code: "internal".to_string(),
-        detail: "worker reply is malformed: it has no frame header".to_string(),
-        over_limit: true,
-    }
-}
-
 fn over_limit_err(limit: usize) -> InvokeError {
     InvokeError::Remote {
         status: 500,
@@ -6826,23 +6812,6 @@ mod tests {
             .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
             .expect_err("a reply behind a refused query is not an answer");
         assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_reply_whose_header_is_no_frame_length_is_reported_malformed_and_charged_in_full() {
-        // The length is `{` and three zeros (text read as a header), with a valid type byte after it.
-        let (pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), r"printf '\173\000\000\000\003'; exec sleep 30");
-        let err = pe
-            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-            .expect_err("a text header is not a reply");
-        match &err {
-            InvokeError::Remote { status: 500, code, detail, over_limit: true } => {
-                assert_eq!(code, "internal");
-                assert!(detail.contains("no frame header"), "{detail}");
-            }
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]
