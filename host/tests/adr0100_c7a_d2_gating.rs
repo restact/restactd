@@ -209,17 +209,23 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
         "parent_pid": std::process::id(),
         "confinement": "skip",
     });
-    child
-        .stdin
-        .take()
-        .expect("worker stdin")
-        .write_all(wire.to_string().as_bytes())
-        .expect("write WireRequest");
+    // One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
+    let payload = wire.to_string();
+    let mut frame = (payload.len() as u32 + 1).to_be_bytes().to_vec();
+    frame.push(0);
+    frame.extend_from_slice(payload.as_bytes());
+    child.stdin.take().expect("worker stdin").write_all(&frame).expect("write the request frame");
     let out = child.wait_with_output().expect("worker exits");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let resp: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-        panic!("worker stdout must be exactly one WireResponse ({e}); stdout={stdout:?} stderr:\n{stderr}")
+    // stdout is exactly one `reply` frame (type byte 3) around the WireResponse.
+    let reply_len = out.stdout.get(..4).map(|h| u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize);
+    assert!(
+        reply_len.is_some_and(|n| out.stdout.len() == 4 + n && out.stdout.get(4) == Some(&3)),
+        "worker stdout must be exactly one reply frame; stdout={stdout:?} stderr:\n{stderr}"
+    );
+    let resp: serde_json::Value = serde_json::from_slice(&out.stdout[5..]).unwrap_or_else(|e| {
+        panic!("the reply frame must hold one WireResponse ({e}); stdout={stdout:?} stderr:\n{stderr}")
     });
     assert_eq!(
         resp.get("ok").and_then(serde_json::Value::as_bool),

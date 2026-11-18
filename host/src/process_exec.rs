@@ -8,7 +8,6 @@
 //! reach the host or another request's worker. Requires a durable data dir
 //! (`RESTACT_DATA_DIR`), since the worker reaches the verbs through the store.
 
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -620,6 +619,13 @@ fn worker_inherited_vars(
 /// Poll interval while waiting for the worker to exit.
 const WORKER_POLL_MS: u64 = 5;
 
+/// The largest request frame a worker reads: the verb input at the host's body limit, base64 encoded, and a
+/// fixed allowance for the rest of the envelope (principal, claims, hook allowances, an HTTP entry). Both sides
+/// compute it from this constant, so a request over it is refused before a worker spawns and an oversize
+/// header is refused by a worker before it allocates for it.
+pub(crate) const WORKER_REQUEST_CAP: usize =
+    (crate::MAX_REQUEST_BODY_BYTES / 3 + 1) * 4 + 16 * 1024 * 1024;
+
 /// Retires the parent's cached parse of shared on-disk state the moment a worker
 /// subprocess is gone (ADR-0077 amendment 2). A worker opens its own `Store` over
 /// the SAME data dir, so anything it wrote must become visible to the parent
@@ -975,6 +981,10 @@ impl ProcessExecutor {
                 }
             }
         };
+        // A request the worker would refuse for its size never spawns one.
+        if req_json.len() > WORKER_REQUEST_CAP {
+            return (Err(host_err(format!("worker request is over the {WORKER_REQUEST_CAP} bytes a worker reads"))), 0, WorkerExit::SpawnFailed, None);
+        }
         // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
         // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
         let spawn_mark = self.inner.event_bus().deletion_mark();
@@ -997,113 +1007,144 @@ impl ProcessExecutor {
         // timeout kill below; the happy path fires it explicitly, earlier.
         let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false, blob_scope: &blob_scope };
 
-        // Send the request and close stdin so the worker's `read_to_end` returns.
-        match child.stdin.take() {
-            Some(mut stdin) => {
-                if let Err(e) = stdin.write_all(&req_json) {
-                    // `spawn()` already returned, so the child EXISTS — an
-                    // EPIPE (or any other write error) here means it exited
-                    // or closed its read end before reading, never that it
-                    // "never started". That is not a spawn failure: drop
-                    // `stdin` (closing the pipe, same as the success path)
-                    // and fall through to the wait/drain/decode logic below
-                    // unchanged, so the class comes from what the child
-                    // actually did (`killed`/`decode-failed`/`ok`), never
-                    // folded into `SpawnFailed`. Diagnostic only, and never
-                    // on stdout (worker stdout is sacred on the OTHER side of
-                    // this boundary too, but this is the PARENT's own
-                    // diagnostic channel) — a `tracing` event on target
-                    // `restact.worker` rather than a raw `eprintln!`, so it
-                    // is subject to the same export-filter admission rule
-                    // (D1) as every other diagnostic this crate emits.
+        // One deadline covers the request write, every answer and the reply. It is taken as soon as the worker
+        // exists, so a worker that never reads its request is cut at the same time as one that never replies.
+        let start = Instant::now();
+        let deadline_at = start + Duration::from_millis(self.worker_timeout_ms);
+
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (Err(host_err("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
+        };
+
+        // The request goes out as one `request` frame on a helper thread, so a worker that never reads it
+        // cannot hold this thread past the deadline when a large input fills the pipe. stdin stays open for
+        // the worker's queries; the thread hands it back. The buffer is wiped when the thread drops it.
+        let (wtx, wrx) = std::sync::mpsc::sync_channel::<(std::process::ChildStdin, Result<(), crate::frames::FrameError>)>(1);
+        let writer = std::thread::Builder::new().name("worker-request".into()).spawn(move || {
+            let mut stdin = stdin;
+            let res = crate::frames::write_frame_parts(&mut stdin, crate::frames::FrameType::Request, &[&req_json[..]]);
+            drop(req_json);
+            let _ = wtx.send((stdin, res));
+        });
+        if let Err(e) = writer {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (Err(host_err(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
+        }
+        let stdin = match wrx.recv_timeout(deadline_at.saturating_duration_since(Instant::now())) {
+            Ok((stdin, res)) => {
+                if let Err(e) = res {
+                    // The child exists, so a failed write (a worker that exited before it read) is not a
+                    // spawn failure: the class comes from what the exchange below finds.
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_WORKER,
-                        "write worker stdin: {e} (worker spawned; classifying from its exit)"
+                        "write worker request: {e} (worker spawned; classifying from its exit)"
                     );
                 }
-                // `stdin` drops here on EITHER path (success or a write
-                // error), closing the pipe so the worker's `read_to_end`
-                // returns.
+                stdin
             }
-            None => {
+            Err(_) => {
+                // Killing the worker closes the pipe, which ends the blocked write.
                 let _ = child.kill();
                 let _ = child.wait();
-                return (
-                    Err(host_err("worker stdin unavailable".into())),
-                    0,
-                    WorkerExit::SpawnFailed,
-                    None,
-                );
-            }
-        }
-
-        // Drain stdout on a thread so a full pipe can't deadlock the wait loop.
-        let mut stdout = match child.stdout.take() {
-            Some(s) => s,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (
-                    Err(host_err("worker stdout unavailable".into())),
-                    0,
-                    WorkerExit::SpawnFailed,
-                    None,
-                );
+                reap.fire();
+                crate::request::mark_unknown_outcome();
+                return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
             }
         };
-        // Read at most what a legitimate reply can hold. Dropping the pipe at the limit ends a worker
-        // that keeps writing.
+
+        // No query kind is enabled yet: both answer caps are 0, so any query a worker sends is refused and
+        // the exchange ends in a frame error.
         let limit = self.stdout_limit;
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = (&mut stdout).take(limit as u64 + 1).read_to_end(&mut buf);
-            drop(stdout);
-            buf
+        let limits = crate::frames::ExchangeLimits { reply_cap: limit, pairwise_answer_cap: 0, artifact_answer_cap: 0 };
+        let exchange = crate::frames::serve_exchange(stdout, stdin, deadline_at, &limits, |q| crate::frames::Answer::Err {
+            id: q.id,
+            code: "internal".to_string(),
         });
 
-        // Hard parent-side deadline: kill a worker that outlives the timeout so a
-        // hang outside wasm can't pin this blocking thread indefinitely (PERF-C1).
-        let deadline = Duration::from_millis(self.worker_timeout_ms);
-        let start = Instant::now();
-        // ADR-0100 D4: captured so the decode-failure
-        // arm below can tell a SIGNAL-killed child (`WorkerExit::Killed`)
-        // apart from a clean exit with unparseable stdout
-        // (`WorkerExit::DecodeFailed`) — both leave `out` empty/garbage, so
-        // only the OS exit status distinguishes them. Every OTHER early
-        // return above this point (serialize/spawn/stdout-take/wait/reader)
-        // means the worker never PRODUCED ANY OUTPUT AT ALL — it never
-        // started, or the parent lost its own handle to it — and is
-        // classified `WorkerExit::SpawnFailed` instead. A stdin-write
-        // failure is deliberately NOT in that list: the child already
-        // spawned by the time a write to it can fail, so it falls through
-        // to this SAME wait/drain/decode path rather than returning early.
+        // How the worker left, for the exit class: a signal-killed child (`WorkerExit::Killed`) is told apart
+        // from a clean exit with a bad reply (`WorkerExit::DecodeFailed`) only by the OS exit status.
         let mut exit_status: Option<std::process::ExitStatus> = None;
-        let timed_out = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_status = Some(status);
-                    break false;
-                }
-                Ok(None) => {
-                    if start.elapsed() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break true;
+        let mut timed_out = false;
+        let out = match exchange {
+            Ok(payload) => {
+                // The reply is complete. The worker may still be tearing down, so wait for it to exit within the
+                // deadline: a kill that lands now still finds the whole reply, which is used.
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exit_status = Some(status);
+                            break;
+                        }
+                        Ok(None) if Instant::now() >= deadline_at => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            timed_out = true;
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            crate::request::mark_unknown_outcome();
+                            return (Err(host_err(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(WORKER_POLL_MS));
                 }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    crate::request::mark_unknown_outcome();
-                    return (
-                        Err(host_err(format!("worker wait: {e}"))),
-                        0,
-                        WorkerExit::SpawnFailed,
-                        None,
-                    );
+                payload
+            }
+            Err(e) => {
+                use crate::frames::{ExchangeError, FrameError};
+                // A worker that closed its stdout without a reply (it crashed, or its answer was lost after it
+                // committed) is waited for until the deadline, so a worker that is still running is not cut
+                // before it finishes; anything else is a protocol fault and is killed now.
+                let eof = matches!(&e, ExchangeError::Frame(FrameError::Io(io)) if io.kind() == std::io::ErrorKind::UnexpectedEof);
+                let mut cut_at_deadline = false;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exit_status = Some(status);
+                            break;
+                        }
+                        Ok(None) if !eof || Instant::now() >= deadline_at => {
+                            cut_at_deadline = eof;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(WORKER_POLL_MS)),
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
                 }
+                // The worker is gone: retire the parent's cached object-index parse BEFORE anything a client
+                // could observe depends on it.
+                reap.fire();
+                crate::request::mark_unknown_outcome();
+                return match e {
+                    ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
+                    _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
+                    // The reply is cut at the limit, so it cannot be parsed and the hook usage in it is lost:
+                    // the registrants of hooks it ran are not charged for them. The root verb is charged its
+                    // whole fuel limit (see `charged_fuel`).
+                    ExchangeError::Frame(FrameError::TooLarge { ty: crate::frames::FrameType::Reply, .. }) => {
+                        (Err(over_limit_err(limit)), 0, WorkerExit::DecodeFailed, None)
+                    }
+                    other => {
+                        #[cfg(unix)]
+                        let killed_by_signal =
+                            exit_status.map(|s| std::os::unix::process::ExitStatusExt::signal(&s).is_some()).unwrap_or(false);
+                        #[cfg(not(unix))]
+                        let killed_by_signal = false;
+                        let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
+                        (Err(host_err(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
+                    }
+                };
             }
         };
 
@@ -1112,30 +1153,6 @@ impl ProcessExecutor {
         // response returned after) can depend on it.
         reap.fire();
 
-        let out = match reader.join() {
-            Ok(b) => b,
-            Err(_) => {
-                crate::request::mark_unknown_outcome();
-                return (
-                    Err(host_err("worker stdout reader panicked".into())),
-                    0,
-                    WorkerExit::SpawnFailed,
-                    None,
-                )
-            }
-        };
-        // The reply is cut at the limit, so it cannot be parsed and the hook usage in it is lost: the
-        // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
-        // limit (see `charged_fuel`).
-        if out.len() > limit {
-            crate::request::mark_unknown_outcome();
-            return (
-                Err(over_limit_err(limit)),
-                0,
-                WorkerExit::DecodeFailed,
-                None,
-            );
-        }
         // A worker killed at the deadline may already have written its whole response; that
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
@@ -2083,6 +2100,7 @@ impl ProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use crate::store::{FsStore, Store};
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
@@ -2975,11 +2993,15 @@ mod tests {
         });
         let run = |req: &serde_json::Value| -> WireResponse {
             let mut child = pe.worker_command().spawn().expect("spawn worker");
-            child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            crate::frames::write_frame(&mut stdin, crate::frames::FrameType::Request, req.to_string().as_bytes()).unwrap();
+            drop(stdin);
             let mut out = Vec::new();
             child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
             let _ = child.wait();
-            serde_json::from_slice(&out).expect("a WireResponse on stdout")
+            let reply = crate::frames::read_frame(&mut &out[..], |_| usize::MAX).expect("one frame on stdout");
+            assert_eq!(reply.ty, crate::frames::FrameType::Reply);
+            serde_json::from_slice(&reply.payload).expect("a WireResponse in the reply frame")
         };
         let ok = run(&req);
         assert!(ok.ok, "control: with no deadline the verb runs: {:?}", ok.detail);
@@ -4331,10 +4353,15 @@ mod tests {
             // tag"). The kernel execs it directly off its shebang line
             // (`Command::new` passes no args); it ignores stdin.
             let responder = dir.path().join("no_tag_responder.sh");
-            let body = format!(
-                "#!/bin/sh\ncat <<'EOF'\n{{\"ok\":false,\"output_b64\":null,\"status\":500,\
-                 \"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}\nEOF\n"
+            let reply_file = dir.path().join("no_tag_reply.bin");
+            write_framed(
+                &reply_file,
+                format!(
+                    "{{\"ok\":false,\"output_b64\":null,\"status\":500,\"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}"
+                )
+                .as_bytes(),
             );
+            let body = format!("#!/bin/sh\ncat '{}'\n", reply_file.display());
             std::fs::write(&responder, body).expect("write no-tag responder script");
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -4380,7 +4407,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["bob",1000],["mallory",1000]]}"#;
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        let reply_file = dir.path().join("reply.bin");
+        write_framed(&reply_file, reply.as_bytes());
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply_file.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -4468,7 +4497,7 @@ mod tests {
     fn stub_worker(reply: &str) -> (ProcessExecutor, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         stub_worker_sh(dir, &format!("cat '{}'", body.display()))
     }
 
@@ -4477,7 +4506,7 @@ mod tests {
     fn stub_worker_sh(dir: tempfile::TempDir, script_body: &str) -> (ProcessExecutor, tempfile::TempDir) {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\n{script_body}\n")).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n{script_body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
@@ -4539,7 +4568,7 @@ mod tests {
     fn gated_stub_worker(reply: &str) -> (ProcessExecutor, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = format!(
             "touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'",
@@ -4646,13 +4675,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = dir.path().join("stub-worker.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
                 started.display(),
                 go.display(),
                 body.display()
@@ -4944,13 +4973,13 @@ mod tests {
             [keep, "note", "{}", true]
         ]));
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = dir.path().join("stub-worker.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
                 started.display(),
                 go.display(),
                 body.display()
@@ -5008,13 +5037,13 @@ mod tests {
             [keep, "note", "{}", true]
         ]));
         let body = dir.path().join("reply.json");
-        std::fs::write(&body, reply).unwrap();
+        write_framed(&body, reply.as_bytes());
         let (started, go) = (dir.path().join("started"), dir.path().join("go"));
         let script = dir.path().join("stub-worker.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
                 started.display(),
                 go.display(),
                 body.display()
@@ -5078,16 +5107,16 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let body = dir.path().join("reply.json");
-        std::fs::write(
+        write_framed(
             &body,
             events_reply(serde_json::json!([
                 [raced, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
                 [kept, "note", "{}", true]
-            ])),
-        )
-        .unwrap();
+            ]))
+            .as_bytes(),
+        );
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", body.display())).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", body.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
@@ -5297,9 +5326,15 @@ mod tests {
     #[cfg(unix)]
     fn the_parent_stops_reading_a_worker_that_never_stops_writing() {
         let pad = "x".repeat(1024);
+        // A reply frame header that claims a megabyte, then padding for as long as the pipe stays open.
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("header.bin");
+        let mut head = (1u32 + 1024 * 1024).to_be_bytes().to_vec();
+        head.push(crate::frames::FrameType::Reply.byte());
+        std::fs::write(&header, head).unwrap();
         let (mut pe, _dir) = stub_worker_sh(
-            tempfile::tempdir().unwrap(),
-            &format!("while :; do printf '%s' '{pad}' || exit 1; sleep 0.01; done"),
+            dir,
+            &format!("cat '{}'; while :; do printf '%s' '{pad}' || exit 1; sleep 0.01; done", header.display()),
         );
         pe.set_stdout_limit(4 * 1024);
         pe.set_worker_timeout_ms(4000);
@@ -5331,8 +5366,11 @@ mod tests {
         let pad = "x".repeat(8 * 1024);
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("stub-worker.sh");
-        let flood = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{pad}'\n");
-        let quiet = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"ok\":true,\"output_b64\":\"\",\"consumed_fuel\":0}'\n";
+        let (flood_file, quiet_file) = (dir.path().join("flood.bin"), dir.path().join("quiet.bin"));
+        write_framed(&flood_file, pad.as_bytes());
+        write_framed(&quiet_file, br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#);
+        let flood = format!("#!/bin/sh\ncat '{}'\n", flood_file.display());
+        let quiet = format!("#!/bin/sh\ncat '{}'\n", quiet_file.display());
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // far below the verb's fuel limit
@@ -5356,7 +5394,7 @@ mod tests {
         let who = tenant("flooder");
 
         // Control: a worker that answers within the limit and reports no fuel is charged nothing.
-        write_script(quiet);
+        write_script(&quiet);
         let _ = pe.invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new());
         assert!(pe.quota_exceeded("flooder").is_none(), "control: a reply within the limit is charged what it measured");
 
@@ -5420,7 +5458,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["peer",1000]]}"#;
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        let reply_file = dir.path().join("reply.bin");
+        write_framed(&reply_file, reply.as_bytes());
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply_file.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -6558,6 +6598,17 @@ mod tests {
 
     // ---- the worker holds no compile-cache key: what its stdin carries and how it answers ----
 
+    /// A reply as a worker writes it: one `reply` frame.
+    fn framed(reply: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::frames::write_frame(&mut out, crate::frames::FrameType::Reply, reply).unwrap();
+        out
+    }
+
+    fn write_framed(path: &std::path::Path, reply: &[u8]) {
+        std::fs::write(path, framed(reply)).unwrap();
+    }
+
     /// A `#!/bin/sh` worker stand-in: the shell script `body` under `dir`. The worker environment is cleared,
     /// so the script uses absolute paths only.
     fn fake_worker(dir: &std::path::Path, body: &str) -> PathBuf {
@@ -6715,5 +6766,57 @@ mod tests {
         let Some(r) = invoke_against_canned_reply(&framed) else { return };
         let out = r.expect("a reply frame around a valid response is the worker's answer");
         assert_eq!(out, b"framed ok");
+    }
+
+    // ---- the frames on the pipes, with no query kind enabled ----
+
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_that_stalls_before_replying_is_cut_at_the_worker_timeout() {
+        let (mut pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exec sleep 30");
+        pe.set_worker_timeout_ms(500);
+        let t0 = Instant::now();
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a worker that never replies is a failure");
+        assert!(matches!(err, InvokeError::Timeout), "{err:?}");
+        assert!(t0.elapsed() < Duration::from_secs(10), "cut at the deadline: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_that_dies_mid_reply_fails_internal() {
+        // The header promises 100 payload bytes; ten arrive, then the worker kills itself.
+        let (pe, _dir) = stub_worker_sh(
+            tempfile::tempdir().unwrap(),
+            r"printf '\000\000\000\145\003xxxxxxxxxx'; kill -9 $$",
+        );
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("half a reply is a failure");
+        assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once() {
+        for kind in [crate::frames::QueryKind::Pairwise, crate::frames::QueryKind::Artifact] {
+            let dir = tempfile::tempdir().unwrap();
+            let query = dir.path().join("query.bin");
+            let mut bytes = Vec::new();
+            let json = crate::frames::encode_query(1, kind, &serde_json::json!({})).unwrap();
+            crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
+            std::fs::write(&query, bytes).unwrap();
+            // The worker asks and then waits for its answer, as a real one does.
+            let (mut pe, dir) = stub_worker_sh(dir, &format!("cat '{}'; exec sleep 30", query.display()));
+            pe.set_worker_timeout_ms(20_000);
+            let t0 = Instant::now();
+            let err = pe
+                .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("no query kind is enabled, so none is answered");
+            assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{kind:?}: {err:?}");
+            assert!(t0.elapsed() < Duration::from_secs(10), "{kind:?}: the refusal ended the worker, not the deadline: {:?}", t0.elapsed());
+            drop(dir);
+        }
     }
 }

@@ -285,7 +285,12 @@ fn a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing()
         "parent_pid": std::process::id() + 1,
         "confinement": "skip",
     });
-    child.stdin.take().expect("worker stdin").write_all(wire.to_string().as_bytes()).expect("write WireRequest");
+    // One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
+    let payload = wire.to_string();
+    let mut frame = (payload.len() as u32 + 1).to_be_bytes().to_vec();
+    frame.push(0);
+    frame.extend_from_slice(payload.as_bytes());
+    child.stdin.take().expect("worker stdin").write_all(&frame).expect("write the request frame");
     let out = child.wait_with_output().expect("worker exits");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(1), "the worker must refuse with the boot-refusal status; stderr:\n{stderr}");

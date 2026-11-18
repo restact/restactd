@@ -507,14 +507,19 @@ pub fn seed_js_verb(data: &std::path::Path, route: &str, kind: &str, src: &str) 
 /// One directly-driven worker run.
 pub struct WorkerRun {
     pub status: std::process::ExitStatus,
+    /// The raw stdout: one `reply` frame (u32 big-endian length, type byte 3, the `WireResponse` JSON).
+    pub stdout_raw: Vec<u8>,
+    /// `stdout_raw` for a message, lossy.
     pub stdout: String,
     pub stderr: String,
 }
 
 impl WorkerRun {
-    /// The worker's stdout parsed as its one `WireResponse`.
+    /// The `WireResponse` in the worker's one `reply` frame, if stdout is exactly that frame.
     pub fn response(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(self.stdout.trim()).ok()
+        let b = &self.stdout_raw;
+        let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        (b.len() == 4 + len && b.get(4) == Some(&3)).then(|| serde_json::from_slice(&b[5..]).ok()).flatten()
     }
     pub fn ok(&self) -> bool {
         self.response().and_then(|r| r.get("ok").and_then(serde_json::Value::as_bool)) == Some(true)
@@ -553,19 +558,19 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         "parent_pid": std::process::id(),
         "confinement": "skip",
     });
-    child
-        .stdin
-        .take()
-        .expect("worker stdin")
-        .write_all(wire.to_string().as_bytes())
-        .expect("write WireRequest");
+    // One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
+    let payload = wire.to_string();
+    let mut frame = (payload.len() as u32 + 1).to_be_bytes().to_vec();
+    frame.push(0);
+    frame.extend_from_slice(payload.as_bytes());
+    child.stdin.take().expect("worker stdin").write_all(&frame).expect("write the request frame");
     // Drain both pipes on threads so a chatty child never blocks on a full pipe.
     let mut out_pipe = child.stdout.take().expect("stdout");
     let mut err_pipe = child.stderr.take().expect("stderr");
     let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut out_pipe, &mut s);
-        s
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out_pipe, &mut b);
+        b
     });
     let err_t = std::thread::spawn(move || {
         let mut s = String::new();
@@ -583,5 +588,6 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    WorkerRun { status, stdout: out_t.join().unwrap_or_default(), stderr: err_t.join().unwrap_or_default() }
+    let stdout_raw = out_t.join().unwrap_or_default();
+    WorkerRun { status, stdout: String::from_utf8_lossy(&stdout_raw).into_owned(), stdout_raw, stderr: err_t.join().unwrap_or_default() }
 }

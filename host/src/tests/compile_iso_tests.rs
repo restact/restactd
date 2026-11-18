@@ -535,7 +535,7 @@ fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
 /// because compiling in the worker's own process would skip the memory cap (ADR-0164 D4).
 #[test]
 fn a_worker_handed_a_compile_it_cannot_install_refuses_the_request() {
-    use std::io::{Read, Write};
+    use std::io::Read;
     let (r, b) = verb("a", 173);
     let seed = Seed::new(&[(&r, b)]);
     let h = boot(&seed, 1, false);
@@ -549,11 +549,17 @@ fn a_worker_handed_a_compile_it_cannot_install_refuses_the_request() {
         let mut cmd = h.pe.worker_command();
         cmd.env("RESTACT_DATA_DIR", seed.data()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         let mut child = cmd.spawn().expect("spawn worker");
-        child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        crate::frames::write_frame(&mut stdin, crate::frames::FrameType::Request, req.to_string().as_bytes()).unwrap();
+        drop(stdin);
         let mut out = Vec::new();
         child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
         let _ = child.wait();
-        let ok = serde_json::from_slice::<crate::process_exec::WireResponse>(&out).map(|w| w.ok).unwrap_or(false);
+        let ok = crate::frames::read_frame(&mut &out[..], |_| usize::MAX)
+            .ok()
+            .and_then(|f| serde_json::from_slice::<crate::process_exec::WireResponse>(&f.payload).ok())
+            .map(|w| w.ok)
+            .unwrap_or(false);
         assert!(!ok, "a worker whose compile hand-over names instance {instance} must not run the request");
         assert_eq!(h.spawned(), 0, "and it never compiles in a child it was not given");
     }

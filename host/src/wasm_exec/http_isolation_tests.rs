@@ -121,7 +121,7 @@ impl Rig {
         Self::build(be, level, true, None, None, None, &Tune::default())
     }
 
-    /// `stub`: a shell snippet that stands in for the worker (it ignores stdin and prints a reply).
+    /// `stub`: a shell snippet that stands in for the worker (it ignores stdin and prints a reply frame).
     fn stubbed(reply: &Value) -> Rig {
         Self::build(Be::Proc, "conditional", false, Some(reply.to_string()), Some(1), None, &Tune::default())
     }
@@ -179,9 +179,9 @@ impl Rig {
                     Some(reply) => {
                         use std::os::unix::fs::PermissionsExt;
                         let r = dir.path().join("reply.json");
-                        std::fs::write(&r, reply).unwrap();
+                        std::fs::write(&r, crate::frames::reply_frame(reply.as_bytes())).unwrap();
                         let s = dir.path().join("stub-worker.sh");
-                        std::fs::write(&s, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", r.display())).unwrap();
+                        std::fs::write(&s, format!("#!/bin/sh\ncat '{}'\n", r.display())).unwrap();
                         std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
                         s
                     }
@@ -768,7 +768,7 @@ fn the_parent_publishes_a_workers_events_only_below_400() {
             let w = world(&r, Some(decl()), &[]);
             let ev = json!([[w.topic, "note", "{}", true]]);
             let reply = forged(json!({"status": code, "headers": [], "content_type": null}), json!({"events": ev}));
-            std::fs::write(r.dir.path().join("reply.json"), reply.to_string()).unwrap();
+            std::fs::write(r.dir.path().join("reply.json"), crate::frames::reply_frame(reply.to_string().as_bytes())).unwrap();
             (r, w)
         };
         let o = r.http(&w.route, &[body("x")], "POST").expect("runs");
@@ -789,7 +789,7 @@ fn a_breaching_reply_publishes_none_of_its_events() {
         let r = Rig::stubbed(&json!({}));
         let w = world(&r, Some(decl()), &[]);
         let reply = forged(http, json!({"events": json!([[w.topic, "note", "{}", true]])}));
-        std::fs::write(r.dir.path().join("reply.json"), reply.to_string()).unwrap();
+        std::fs::write(r.dir.path().join("reply.json"), crate::frames::reply_frame(reply.to_string().as_bytes())).unwrap();
         let e = r.http(&w.route, &[body("x")], "POST").expect_err(name);
         assert_eq!(served(e).1, "invalid-verb-response", "{name}");
         assert!(!r.events(&w.topic).contains(&"note".to_string()), "{name}: the breaching reply's event was published");

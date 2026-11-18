@@ -123,6 +123,14 @@ pub(crate) fn read_frame<R: Read>(r: &mut R, cap_for: impl Fn(FrameType) -> usiz
     Ok(Frame { ty, payload })
 }
 
+/// A reply frame as a worker writes it, for tests that stand in for a worker.
+#[cfg(test)]
+pub(crate) fn reply_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_frame(&mut out, FrameType::Reply, payload).expect("a Vec takes any frame");
+    out
+}
+
 pub(crate) fn write_frame<W: Write>(w: &mut W, ty: FrameType, payload: &[u8]) -> Result<(), FrameError> {
     write_frame_parts(w, ty, &[payload])
 }

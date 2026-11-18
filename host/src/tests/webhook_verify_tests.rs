@@ -835,7 +835,9 @@ async fn a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted() {
         let make = Box::new(move |dir: &Path| {
             let p = dir.join("faulted-commit.sh");
             let reply = format!(r#"{{"ok":false,"status":503,"code":"unavailable","detail":"store unavailable","outcome":"worker-failed","unknown_outcome":{unknown}}}"#);
-            let text = format!("#!/bin/sh\necho x >> '{}'\ncat > /dev/null\nprintf '%s' '{reply}'\n", dir.join("spawns.log").display());
+            let reply_file = dir.join("faulted-reply.bin");
+            std::fs::write(&reply_file, crate::frames::reply_frame(reply.as_bytes())).unwrap();
+            let text = format!("#!/bin/sh\necho x >> '{}'\ncat '{}'\n", dir.join("spawns.log").display(), reply_file.display());
             std::fs::write(&p, text).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p

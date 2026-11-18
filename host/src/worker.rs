@@ -188,13 +188,11 @@ fn print_test_probe() {
     }
 }
 
-/// Worker process (ADR-0019): read one request from stdin, run it in this
-/// process against the shared durable store, write the response to stdout
-/// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
+/// Worker process (ADR-0019): read one request frame from stdin, run it in this
+/// process against the shared durable store, write the response as one reply frame
+/// to stdout (stdout carries ONLY frames, and the one reply — all diagnostics go to stderr). `builder`
 /// carries the embedder's native verbs so they resolve here as in the parent.
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
-    use std::io::{Read, Write};
-
     // The OOM killer takes a worker first, as it does the compile child. Written before the process turns
     // non-dumpable, since a non-dumpable process cannot write its own `oom_score_adj` (ADR-0177 D7, ADR-0178).
     #[cfg(target_os = "linux")]
@@ -232,9 +230,18 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         anyhow::Error::from(crate::BootError::refused(m))
     })?;
 
-    // The request carries the compile-cache key, so the raw stdin bytes are wiped on drop too.
-    let mut buf = zeroize::Zeroizing::new(Vec::new());
-    std::io::stdin().read_to_end(&mut buf)?;
+    // Exactly one `request` frame, and nothing else: stdin stays open for the parent's answers, so the worker
+    // cannot read to EOF. The cap is the parent's own constant; an oversize header exits before any allocation.
+    // The request carries the compile-cache key, so the payload is wiped on drop too.
+    let frame = frames::read_frame(&mut std::io::stdin().lock(), |ty| match ty {
+        frames::FrameType::Request => process_exec::WORKER_REQUEST_CAP,
+        _ => 0,
+    })
+    .map_err(|e| anyhow::anyhow!("read worker request: {e}"))?;
+    if frame.ty != frames::FrameType::Request {
+        anyhow::bail!("read worker request: the first frame is not a request");
+    }
+    let buf = zeroize::Zeroizing::new(frame.payload);
     let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
     confine_worker(&req)?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
@@ -401,8 +408,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // after this point still finds the whole response in the pipe.
         let json = serde_json::to_vec(&resp)?;
         let mut out = std::io::stdout();
-        out.write_all(&json)?;
-        out.flush()?;
+        frames::write_frame(&mut out, frames::FrameType::Reply, &json)
+            .map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
         Ok(())
     })
     .join()

@@ -952,3 +952,62 @@ fn a_large_frame_arrives_whole_through_small_reads() {
     let f = read_frame(&mut Dribble(Cursor::new(wire)), cap(1 << 20)).unwrap();
     assert_eq!(f.payload, body);
 }
+
+// ================= the wiring with no query kind enabled =================
+
+/// The caps the worker wiring sets until a kind is enabled: nothing a worker asks can be answered.
+fn closed_limits() -> ExchangeLimits {
+    ExchangeLimits { reply_cap: 64 * 1024, pairwise_answer_cap: 0, artifact_answer_cap: 0 }
+}
+
+#[test]
+fn a_worker_that_stalls_before_replying_ends_at_the_deadline() {
+    let (r, w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(300);
+    // `w` stays open and silent: the worker is alive but sends neither a query nor a reply.
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, deadline, &closed_limits(), |_| unreachable!("no query was sent"));
+        drop(w);
+        res
+    });
+    assert!(matches!(out, Err(ExchangeError::Deadline)), "{out:?}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "returned at the deadline, not at some later event");
+}
+
+#[test]
+fn a_worker_that_dies_mid_reply_is_an_error_not_a_short_reply() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    // The header promises 100 payload bytes; ten arrive and the worker is gone.
+    w.write_all(&header(101, FrameType::Reply.byte())).unwrap();
+    w.write_all(&[b'x'; 10]).unwrap();
+    drop(w);
+    let out = bounded(move || {
+        serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &closed_limits(), |_| unreachable!("no query was sent"))
+    });
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Io(ref e))) if e.kind() == io::ErrorKind::UnexpectedEof), "{out:?}");
+}
+
+#[test]
+fn a_query_while_the_answer_caps_are_zero_is_refused_and_nothing_reaches_the_worker() {
+    for kind in [QueryKind::Pairwise, QueryKind::Artifact] {
+        let (r, mut w) = pipe();
+        let (mut stdin_r, stdin_w) = pipe();
+        write_frame(&mut w, FrameType::Query, &encode_query(1, kind, &json!({})).unwrap()).unwrap();
+        // The worker waits for its answer, as a real one does.
+        let out = bounded(move || {
+            let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &closed_limits(), |q| Answer::Err {
+                id: q.id,
+                code: "internal".into(),
+            });
+            drop(w);
+            res
+        });
+        assert!(matches!(out, Err(ExchangeError::BadAnswer(_))), "{kind:?}: {out:?}");
+        let mut got = Vec::new();
+        stdin_r.read_to_end(&mut got).unwrap();
+        assert!(got.is_empty(), "{kind:?}: an answer reached the worker");
+    }
+}
