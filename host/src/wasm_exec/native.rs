@@ -2,8 +2,8 @@
 //! handed to a native (host-implemented) verb (ADR-0052).
 //!
 //! It wraps a [`HostState`] and exposes the SAME object / compose / event / identity
-//! behavior the wasm capability host impls provide — by delegating straight to them —
-//! so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
+//! behavior the wasm capability host impls provide — by delegating to them, or for the writes to the same
+//! inner write they call (a native frame has no wall to trap at) — so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
 //! like a wasm verb (there is ONE implementation of each behavior). It additionally
 //! exposes the ordered `query` primitive (the platform's queryable surface for
 //! composing verbs, e.g. `feed:candidates`).
