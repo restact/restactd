@@ -1,9 +1,9 @@
 ---
 status: accepted
-amends: [62, 83, 96, 110, 111, 131, 143]
+amends: [62, 83, 96, 110, 111, 131, 143, 175]
 summary: >-
   An event published before the latest change to the authority governing reads of its object is never
-  replayed, counted in missed, or delivered late. A $policy or $owner change on the object or its
+  replayed, counted in missed, or delivered after that change. A $policy or $owner change on the object or its
   governing ancestors, or a marked anchor's deletion, records the event sequence's epoch and high-water
   mark. A cursor resume that loses events gets a gap without missed.
 ---
@@ -11,7 +11,7 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floor applies to an HTTP frame's events, which wait for the commit.
 
-Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). On 2026-11-11 he accepted a third: the isolation republish dates a run by a sequence value reserved at its dispatch on both backends, and a run's own `pending` commit holds back its events like any other change during the run (D7, D10). From the design for restactd#1278. He approved the behaviour on 2026-11-10
+Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). On 2026-11-11 he accepted a third: the isolation republish dates a run by a sequence value reserved at its dispatch on both backends, and a run's own `pending` commit holds back its events like any other change during the run (D7, D10). A fourth amendment is proposed (2026-11-17) and **awaits a maintainer's ruling**: every delivery gate holds an event to the floor, not only one drained from the shared log, and reads the floor itself after its read check, so an event published before a change and judged after it is withheld on every store and both backends (D7, D8, D10). From the design for restactd#1278. He approved the behaviour on 2026-11-10
 (stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
 
@@ -19,8 +19,9 @@ and replay decided at open). Amends:
 - ADR-0096: a cursorless replay starts after that change;
 - ADR-0062: deleting a marked anchor leaves a tombstone and can now be refused `503`;
 - ADR-0111 and ADR-0131: the one object owner write records the mark, online and offline;
-- ADR-0083 and ADR-0110: subtree and verb-subscription deliveries that arrive late are held to the
-  same floor.
+- ADR-0083 and ADR-0110: subtree and verb-subscription deliveries decided after an authorization change are held
+  to the same floor;
+- ADR-0175: an open stream's per-event gate also reads the floor of an event its read check admits.
 
 The draft text is stackumi/restact#112, which needs a maintainer's approval like any change to the
 standard. It composes with ADR-0156, the deletion floor of restactd#1020, which is in flight. **No
@@ -44,23 +45,26 @@ The same holds for every input to the read decision the host controls:
 - the deletion of a marked anchor, which hands its descendants to the default `read=[public]`, so
   anyone can replay their history.
 
-Two delivery paths have the same flaw for live events:
+Three delivery paths have the same flaw for live events:
 
+- **A stream that has not reached the event.** An SSE stream judges each event when it reaches it, against the
+  object as it is then. A client that stops reading, a gate that waits for a read permit (ADR-0175), or the
+  subscription loop's backlog can put that long after the publish.
 - **PostgreSQL drain.** On PostgreSQL every event reaches a node through the LISTEN-driven drain
   (`deliver_since`, `host/src/pg/events.rs`). After a reconnect, that drain can deliver events minutes
   old to SSE streams and to verb subscriptions.
 - **Isolation republish.** Under process isolation, the parent republishes a worker's events after the
   run.
 
-Both decide authorization at delivery time, about events produced earlier.
+All three decide authorization at delivery time, about events produced earlier.
 
 ## Decisions
 
 ### D1. The rule
 
-A server never replays, counts in a gap's `missed`, or delivers late an event published at or before
-the most recent **authorization change** for the event's object. That point is the object's floor. An
-authorization change is any of these:
+A server never replays, counts in a gap's `missed`, or delivers an event published at or before the most
+recent **authorization change** for the event's object, once that change has committed. That point is the
+object's floor. An authorization change is any of these:
 
 - **(a)** A change of the object's stored `$policy`. This covers setting, changing and removing it,
   and creating the object with one.
@@ -230,17 +234,35 @@ incarnation rule. Gap frames:
 The bus API is unchanged. `subscribe_with_gap(topic, cursor)` returns what it does today, and
 `sse_subscribe` applies the floor.
 
-### D7. Late deliveries
+### D7. Deliveries decided after the publish
 
-The floor also bounds deliveries decided after the event was produced. Two terms decide such a delivery, in this
-order: ADR-0156's deletion term, then the authorization floor. One predicate holds both (D8).
+The floor also bounds every delivery decided after the event was published: a stream or the subscription loop
+that reaches the event late, an event drained from the shared log, a worker's events republished after its run.
+Two terms decide such a delivery, in this order: ADR-0156's deletion term, then the authorization floor. One
+predicate holds both (D8).
 
-- **PostgreSQL drain.** Every event a node receives through `deliver_since` carries an internal "late"
-  mark, an `Event` field that is never serialized. `event_read_gate` first applies the read gate and refuses an
-  event the subscriber may not read. Only then does it refuse a late event whose `seq <= floor(topic)`. An
-  `onDelete` is not held to the floor: its read set, taken under the delete lock (ADR-0159), already describes
-  the authority just before the deletion. That one gate serves exact-topic SSE live delivery, subtree delivery
-  (ADR-0083) and verb-subscription delivery (ADR-0110). Each consumer handles the refusal its own way:
+- **The delivery gate.** `event_read_gate` serves exact-topic SSE live delivery, subtree delivery (ADR-0083) and
+  verb-subscription delivery (ADR-0110), on every store and both executor backends. It first applies the read gate
+  and refuses an event the subscriber may not read. Only then does it read `floor(topic)` and refuse an event whose
+  `seq <= floor(topic)`. A floor that cannot be read refuses.
+
+  Each gate reads the floor itself, for its own subscriber, when it judges the event, so a stream that reaches an
+  event after a later change is held to that change. The floor is read after the read check: a change is written
+  in the same record as its mark, and marks only grow, so any change the read check saw is in the floor the gate
+  reads next. Read the other way round, a change landing between the two reads could widen the read check's answer
+  and be missing from the floor. The comparison includes the mark itself, because a mark is the highest seq
+  allocated when the change read it, so the event at the mark was published before the change.
+
+  An event judged before a change that follows its publish commits is delivered under the authority it was
+  published under. One judged after such a change commits is withheld, whichever way the change went.
+
+  Three kinds of event are not held to the floor:
+  - an `onDelete`, whose read set, taken under the delete lock (ADR-0159), already describes the authority just
+    before the deletion;
+  - a host topic's (`@host/…`) events, since a host topic has no object and no floor (D5);
+  - a seq-0 `gap`, which has no seq to compare.
+
+  Each consumer handles the refusal its own way:
 
   | Consumer | On a refusal |
   |---|---|
@@ -248,9 +270,9 @@ order: ADR-0156's deletion term, then the authorization floor. One predicate hol
   | Subtree delivery | Suppressed with no frame (ADR-0083's no-stand-in rule). |
   | Verb subscription | Skipped and logged as `not-readable`. ADR-0110 D3's closed reason set does not grow. |
 
-  The floor is read in the gate, which already does blocking store reads on the stream's task. It is
-  not read in the drain, which runs on the PostgreSQL runtime, where a blocking store call would stall
-  that runtime.
+  The floor is read in the gate, never in the PostgreSQL drain, which runs on the PostgreSQL runtime, where a
+  blocking store call would stall that runtime. An SSE stream's gate runs its reads on the blocking pool under a
+  read permit (ADR-0175).
 - **Isolation republish.** Before it starts a worker, the parent reserves a sequence value `S0`: the next value
   of the bus counter in-process, and `nextval` of the event sequence on PostgreSQL. No event is ever given that
   value. Marks are read from the same counter (D2), so a mark stamped before the dispatch is below `S0` and one
@@ -260,18 +282,21 @@ order: ADR-0156's deletion term, then the authorization floor. One predicate hol
   streams get nothing, and verb subscriptions never see the events. If the reservation fails, `S0` is 0, which
   drops the run's events on every marked topic.
 
+  The republished events take new seqs, above any mark stamped during the run, so the delivery gate cannot see a
+  change the run overlapped; this check can. The delivery gate then covers the time from the republish to each
+  stream's gate.
+
   This includes the run's own commit. A worker's `pending` mark (D11) reads as above `S0`, so a run that changes
   a property a `prop:` matcher reads loses its events on every topic that mark governs, its own `onChange` among
-  them. The in-process executor delivers those events at publish (D10).
-- **In-process live delivery** fans out at publish, so no later change can precede it except by the
-  race in residual 4. It gets no check. Verb subscriptions on Mem and Fs read the same in-process tap.
+  them. The in-process executor dates each event by its own seq instead (D10).
 
 ### D8. Composing with ADR-0143 and ADR-0156
 
 Replay starts after `max(cursor, deletion floor, authorization floor)` and then applies ADR-0143's
-incarnation rule. Late deliveries test both floors with one predicate. The republish applies the deletion term and then the floor
-to each topic. The drain gate applies the deletion term before the read gate and the floor after it (D7). Neither
-floor's withheld events are counted.
+incarnation rule. Every delivery decided after the publish tests both floors with one predicate. The republish
+applies the deletion term and then the floor to each topic. The delivery gate applies the deletion term before the
+read gate and the floor after it (D7), and an SSE stream applies the deletion term again after the gate's reads,
+since those reads judge the object as it is by then. Neither floor's withheld events are counted.
 
 ### D9. Optional-feature contract
 
@@ -296,11 +321,12 @@ The in-process and isolation backends apply the same floor:
 - the floor is computed in the parent;
 - the republish check runs in the parent.
 
-They differ, on purpose, in one place. An in-process verb's events are delivered at publish, so none waits for a
-floor check. An isolated run's events are delivered after the run and are held to the floor at its dispatch, so
-an authorization change the run itself commits drops its events where the in-process executor delivers them, its
-own `onChange` included. ADR-0156 D8 makes the same trade for a deletion during a run. The difference only ever
-withholds more.
+They differ, on purpose, in what an event is dated by. The in-process executor dates each event by its seq, so a
+delivery gate that judges it before a later change delivers it, and one that judges it after withholds it. An
+isolated run's events are delivered after the run and are dated by `S0`, its dispatch, so an authorization change
+the run itself commits drops all of its events, its own `onChange` included, while in-process the events published
+before that commit reach the streams that judge them before it. ADR-0156 D8 makes the same trade for a deletion
+during a run. The difference only ever withholds more.
 
 Isolation needs Fs or PostgreSQL, so Mem never meets a worker.
 
@@ -321,8 +347,8 @@ committed write that changes such a property is an authorization change under D1
 
 ## Threat model
 
-- **A subscriber who regains read** cannot replay, or receive late, an event published before the
-  change, or see it counted. It learns only that a gap exists between its cursor and the change, with
+- **A subscriber who regains read** cannot replay, or receive in a delivery judged after the change, an
+  event published before it, or see it counted. It learns only that a gap exists between its cursor and the change, with
   no content and no count, which is what the standard's SHOULD-gap rule accepts.
 - **A verb author** cannot write `$replay-floor` (verbs refuse `$` names) or a tombstone (`@` paths are
   not addressable), and cannot forge the lifecycle events (ADR-0120).
@@ -380,7 +406,13 @@ committed write that changes such a property is an authorization change under D1
 - **Storage.** Objects whose policy or owner changed carry one more reserved attribute. Each deleted
   marked anchor keeps a small key for as long as its events are retained.
 - **PostgreSQL cost.** Each `$policy` or `$owner` change costs one sequence read, and each isolated invocation
-  one `nextval`. The gate reads floors for drained events.
+  one `nextval`.
+- **Gate cost.** A delivery gate that admits an event then reads its floor: the object, and under inheritance each
+  ancestor the walk reads and the tombstone at each. That roughly doubles the gate's store reads for an admitted
+  event, for each subscriber, under the same read permit (ADR-0175). A refused event costs no floor read.
+- **Live delivery.** A stream that has not reached an event when a change to its object's authority commits gets
+  one `gap` without `missed` for the run of events published before the change, harmless edits included, and
+  refetches. A stream that keeps up sees no difference. A verb subscription skips those events as `not-readable`.
 - **Isolation.** An action that changes a property a `prop:` matcher reads loses its events on the topics the
   change governs, its own `onChange` included. A reader of the object gets one `gap` and refetches. A verb
   subscription is not run for that change.
@@ -394,7 +426,7 @@ committed write that changes such a property is an authorization change under D1
 
 ## Channel reach
 
-- **HTTP API:** directly, through SSE replay, the gap frame and late delivery.
+- **HTTP API:** directly, through SSE replay, the gap frame and live delivery.
 - **`restact mcp` bridge:** no change. It has no SSE surface, and the subscriptions it registers follow
   D7.
 - **`restact events tail`:** prints the gap and needs no change.
@@ -410,19 +442,27 @@ committed write that changes such a property is an authorization change under D1
    inside the critical section.
 3. A restore of an older checkpoint can bring back older marks while a durable log remains. A restore
    is a maintainer action the host does not mark.
-4. An in-process event allocated before a change but fanned out after it reaches streams opened
-   earlier. The per-event gate admits it under the new state. The window is the fan-out itself.
+4. A mark that withholds everything silences live delivery as well as replay. A worker's `pending` mark withholds
+   every event judged on its object, and on the subtree it governs, until the parent replaces it after the run.
+   One the parent never replaces, because the parent stopped first or the run stamped more than
+   `MAX_PENDING_MARKS` objects, withholds until the object's next authorization change; on PostgreSQL and on a
+   durable Fs host the epoch survives a restart, so a restart does not end it. An unparseable mark, which only
+   store corruption produces, does the same. Only a writer of a property a `prop:` read matcher names can leave a
+   `pending` mark, and that writer can already change who reads the object. These lose events and never leak them.
 5. A durable Fs log resumes its counter at the highest persisted seq. That can be below existing marks, when the
    last persists were lost or when values reserved for isolated runs (D7) were never used by an event. The first
    events after such a restart sit at or below those marks, and replay withholds them until the counter passes.
-   A floor read that fails on a late path withholds. All of these lose events and never leak them.
+   The same events are withheld from live delivery until the counter passes the marks.
+   A floor read that fails in a delivery gate or the republish withholds. All of these lose events and never leak them.
 6. The delegation-grant re-issue residual on the subscriber side stays as it is.
 7. A change reads its mark inside the object's critical section, before its write commits. An event accepted for
-   the topic between that read and the commit gets a seq above the mark and stays replayable to readers the change
-   admits. Under isolation the same holds when a worker publishes in that window after `S0` was reserved. The window
-   is one store write.
-8. The drain gate reads a drained event's floor once and keeps it for every local subscriber. A subscriber whose
-   delivery is decided after a later change is judged against the earlier floor and the current read state.
+   the topic between that read and the commit gets a seq above the mark and stays replayable, and deliverable to a
+   stream that reaches it later, to readers the change admits. Under isolation the same holds when a worker
+   publishes in that window after `S0` was reserved. The window is one store write.
+8. Every change counts, so a harmless edit withholds from a stream every event published before it that the stream
+   had not yet judged. Two streams on one topic can disagree: one that keeps up receives an event, one that lags
+   gets a `gap` for it. Under read saturation (ADR-0175) streams lag more, so more of them see such gaps, and the
+   floor read lengthens each gate's hold on its permit.
 9. The republish reads each topic's floor once, before it publishes the run's events. A change that commits
    between that read and a publish is not seen: its mark is below the republished seqs, so those events reach
    live streams and replay to readers it admits. The window is one reply's republish.

@@ -1371,9 +1371,9 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
     fired
 }
 
-/// The internal refusal for a late event at or below the authorization floor; a delivery path logs it as
+/// The internal refusal for an event at or below the authorization floor; a delivery path logs it as
 /// `not-readable`, so ADR-0110 D3's skip set does not grow.
-pub(crate) const LATE_BELOW_FLOOR: &str = "below-floor";
+pub(crate) const BELOW_FLOOR: &str = "below-floor";
 
 /// ADR-0110 D3: the ONE read gate for an event delivered to a principal, shared
 /// by `deliver_event` (the verb-subscription gate) and the subtree SSE branch so
@@ -1401,14 +1401,12 @@ pub(crate) fn event_read_gate(
     if !exec.object_directly_readable(&ev.topic, principal) {
         return Err("not-readable");
     }
-    // ADR-0158 D7: an event drained from the shared log may predate an authorization change this node has
-    // since seen; it is read against the topic's floor, which fails closed. The floor is tested after the
-    // read gate, so only a reader is told of it. The floor read is shared by every local subscriber.
-    if let Some(cell) = ev.late.as_ref().filter(|_| ev.seq > 0) {
-        let floor = *cell.get_or_init(|| exec.replay_floor(&ev.topic).ok());
-        if crate::replay_floor::withheld_by_floor(floor.map(Some).ok_or(()), ev.seq) {
-            return Err(LATE_BELOW_FLOOR);
-        }
+    // ADR-0158 D7: an event may be judged after a change that followed its publish, so every event with a
+    // seq is read against the topic's floor, which fails closed. It is read here, per subscriber and after
+    // the read check: a change written in between would otherwise widen the check and miss the floor, and
+    // only a reader is told of a withheld event.
+    if ev.seq > 0 && crate::replay_floor::withheld_by_floor(exec.replay_floor(&ev.topic).map(Some).map_err(drop), ev.seq) {
+        return Err(BELOW_FLOOR);
     }
     Ok(())
 }
@@ -1430,7 +1428,7 @@ fn delivery_gate_refusal(
         }
         return None;
     }
-    event_read_gate(&*state.exec, ev, &registrant).err().map(|r| if r == LATE_BELOW_FLOOR { "not-readable" } else { r })
+    event_read_gate(&*state.exec, ev, &registrant).err().map(|r| if r == BELOW_FLOOR { "not-readable" } else { r })
 }
 
 /// Deliver one published event to its matching subscriptions: exact topic match

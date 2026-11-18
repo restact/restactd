@@ -434,9 +434,9 @@ pub(crate) async fn sse_subscribe(
     // Whether an event past the snapshot head has arrived: before that, a lag count can include rows the
     // replay already delivered, cut or counted, so it cannot be told as a number (ADR-0156 D6).
     let mut past_head = false;
-    // A run of late events held back by the authorization floor is told as one `gap` without a count
+    // A run of events held back by the authorization floor is told as one `gap` without a count
     // (ADR-0158 D7): the subscriber may have missed events it could not have been shown.
-    let mut in_late_gap = false;
+    let mut in_floor_gap = false;
     let live_gate = gate.clone();
     let live = rx
         .into_stream()
@@ -461,11 +461,11 @@ pub(crate) async fn sse_subscribe(
                 past_head |= ev.seq > snapshot_head;
                 match verdict {
                     Ok(()) => {
-                        in_late_gap = false;
+                        in_floor_gap = false;
                         event_to_sse(ev)
                     }
-                    Err(crate::registrations::LATE_BELOW_FLOOR) => {
-                        if std::mem::replace(&mut in_late_gap, true) {
+                    Err(crate::registrations::BELOW_FLOOR) => {
+                        if std::mem::replace(&mut in_floor_gap, true) {
                             None
                         } else {
                             Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX))))
@@ -601,23 +601,24 @@ struct EventGate {
 
 impl EventGate {
     /// Whether deciding `ev` needs no store read: a host topic has no backing object, the trim gap says
-    /// nothing about any object (a floor gap carries a `late` cell and does need the read), and an
+    /// nothing about any object (a floor gap does need the read), and an
     /// `onDelete` is decided from the read set it carries (ADR-0159).
     fn needs_no_read(&self, ev: &crate::events::Event) -> bool {
-        self.host_topic || (ev.name == "gap" && ev.seq == 0 && ev.late.is_none()) || ev.name == "onDelete"
+        self.host_topic || (ev.name == "gap" && ev.seq == 0 && !ev.floor_gap) || ev.name == "onDelete"
     }
 
     /// The verdict of an event that [`Self::needs_no_read`], on the calling thread.
     fn decide_in_memory(&self, ev: &crate::events::Event) -> Result<(), &'static str> {
         debug_assert!(self.needs_no_read(ev), "an event that reads the store was decided on the runtime");
-        if self.host_topic || (ev.name == "gap" && ev.seq == 0 && ev.late.is_none()) {
+        if self.host_topic || (ev.name == "gap" && ev.seq == 0 && !ev.floor_gap) {
             return Ok(());
         }
         crate::registrations::event_read_gate(&*self.exec, ev, &self.who)
     }
 
-    /// One live event through the stream's gate: the floor before the wait and again after the read, a permit
-    /// wait with no deadline, the read on the blocking pool (ADR-0175). A failed read withholds the event.
+    /// One live event through the stream's gate: the deletion floor before the wait and again after the read, a
+    /// permit wait with no deadline, the read on the blocking pool (ADR-0175). That one closure runs the read
+    /// check and then reads the authorization floor (ADR-0158 D7); a failed read withholds the event.
     async fn gate_live(self: Arc<Self>, ev: crate::events::Event, below_floor: impl Fn(&crate::events::Event) -> bool) -> Gated {
         if below_floor(&ev) {
             return Gated::Skip;

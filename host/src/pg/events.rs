@@ -307,10 +307,9 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                         }
                         set.map(Arc::new)
                     });
-                    // Drained rather than published here: the delivery gates hold it to the topic's floor, which the
-                    // drain does not read (it runs on the PostgreSQL runtime and a store call would stall it).
-                    let late = Some(Arc::new(std::sync::OnceLock::new()));
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late, trimmed_to: 0 });
+                    // The delivery gates hold it to the topic's floor; the drain runs on the PostgreSQL runtime,
+                    // where a store call would stall it.
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, floor_gap: false, trimmed_to: 0 });
                     *last_seen = seq;
                 }
             }

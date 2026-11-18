@@ -340,7 +340,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 ```
 
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream. Each
-  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events.
+  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events, and an
+  event published before a later change to who may read the object is withheld.
   The topic's own `onDelete` is checked against the read policy the object had when it was deleted, on every
   store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
@@ -374,8 +375,10 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
   internal store key that no request can address, list or write (`400`), and a delete that cannot record it
   is refused `503`.
-  The floor also holds back an event that reaches a stream late, which is any event on PostgreSQL (it arrives
-  through the shared log) and the events of an isolated verb whose run overlapped the change. An isolated verb
+  The floor also holds back an event that a stream reaches only after the change: a stream judges each event when
+  it gets to it, so a client that pauses reading, a server under load, or the shared log on PostgreSQL can put that
+  after a change that followed the event's publish. An isolated verb's events are held back whenever its run
+  overlapped the change. An isolated verb
   that itself changes a property a `prop:` matcher reads loses its events on that object and on the objects
   whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame without
   `missed` for a run of events withheld that way,

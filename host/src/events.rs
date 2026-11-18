@@ -113,12 +113,10 @@ pub struct Event {
     /// gate decides from instead of a store read. Never serialized, never held by the ring or durable log.
     #[serde(skip, default)]
     pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
-    /// ADR-0158 D7: set on an event drained from the shared log rather than published on this node. Its
-    /// delivery gates hold it to the topic's authorization floor, computed once for all subscribers (`None`
-    /// inside the cell is a failed floor read, which refuses). An empty cell on a seq-0 `gap` instead marks
-    /// a floor gap, as distinct from a trim gap (`late` is `None`). Never serialized.
+    /// ADR-0158 D7: set only on the seq-0 `gap` that tells a topic's readers a floor withheld events, as
+    /// distinct from a trim gap. Never serialized.
     #[serde(skip, default)]
-    pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
+    pub floor_gap: bool,
     /// On a catch-up `gap` only: the newest seq the shared log had already trimmed. A stream that was owed
     /// nothing at or below it (see [`live_head_for`]) drops the gap. Never serialized.
     #[serde(skip, default)]
@@ -1121,7 +1119,7 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
-                late: None,
+                floor_gap: false,
                 trimmed_to: 0,
             }, true);
         }
@@ -1137,13 +1135,13 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
-                late: None,
+                floor_gap: false,
                 trimmed_to: 0,
             }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None, trimmed_to: 0 };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, floor_gap: false, trimmed_to: 0 };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1284,14 +1282,13 @@ impl EventBus {
     /// Tell `topic`'s live exact subscribers that events on it were withheld because an authorization change
     /// overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained, and never on a subtree
     /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries an empty
-    /// `late` cell, which marks it as a floor gap so a stream sends it only to a reader of the topic.
+    /// `floor_gap` flag, which a stream sends only to a reader of the topic.
     pub fn signal_topic_gap(&self, topic: &str) {
         let data = with_host_publisher(serde_json::json!({})).to_string();
         let max = self.live_window_max();
         let mut rings = self.topics.lock_safe();
         if rings.map.get(topic).and_then(|t| t.tx.as_ref()).is_some_and(|tx| tx.receiver_count() > 0) {
-            let late = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
-            let held = rings.hold(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, late, ..Default::default() }, max);
+            let held = rings.hold(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, floor_gap: true, ..Default::default() }, max);
             if let Some(tx) = rings.map.get(topic).and_then(|t| t.tx.as_ref()) {
                 let _ = tx.send(std::sync::Arc::downgrade(&held));
             }
@@ -1453,7 +1450,7 @@ impl EventBus {
                 }
             };
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None, trimmed_to: 0 };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, floor_gap: false, trimmed_to: 0 };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 

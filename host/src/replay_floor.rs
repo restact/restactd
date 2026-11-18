@@ -51,7 +51,7 @@ pub(crate) enum LateVerdict {
     Withheld,
 }
 
-/// The authorization-floor term of a late delivery: whether a floor read for a topic withholds an event dated
+/// The authorization-floor term of a delivery decided after the publish: whether a floor read for a topic withholds an event dated
 /// `dated`. An unreadable floor withholds; no governing mark never does.
 pub(crate) fn withheld_by_floor(floor: Result<Option<u64>, ()>, dated: u64) -> bool {
     match floor {

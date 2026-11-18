@@ -8899,7 +8899,7 @@ mod tests {
             name: "onDelete".into(),
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
-            late: None,
+            floor_gap: false,
             trimmed_to: 0,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);

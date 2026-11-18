@@ -80,9 +80,10 @@ per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of 
   the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one
   `replay_start` function takes every floor as a term. Live delivery asks one function, `EventBus::live_floor_refusal`,
   from the exact and subtree SSE streams and the subscription loop: it drops an event below the topic's deletion floor
-  (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already covered. A late event is then held
-  to the floor in `event_read_gate`, after the read check, and a withheld one reaches an exact stream as a floor
-  `gap` only if the subscriber can read the topic (ADR-0158 D7).
+  (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already covered. Every event with a seq, except an
+  `onDelete`, is then held to the topic's floor in `event_read_gate`, which each gate reads itself after its read
+  check, and a withheld one reaches an exact stream as a floor `gap` only if the subscriber can read the topic
+  (ADR-0158 D7).
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under
