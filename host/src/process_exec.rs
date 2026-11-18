@@ -697,6 +697,10 @@ pub struct ProcessExecutor {
     stdout_limit: usize,
     /// The most lifecycle-event bytes one reply may carry.
     lifecycle_limit: usize,
+    /// Every worker pid this executor spawned, so a test can signal its own worker: a non-dumpable worker's
+    /// `/proc/<pid>/environ` is unreadable, so nothing else tells it apart from a concurrent test's.
+    #[cfg(test)]
+    spawned_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -741,6 +745,8 @@ impl ProcessExecutor {
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
+            #[cfg(test)]
+            spawned_pids: std::sync::Arc::default(),
         })
     }
 
@@ -766,6 +772,12 @@ impl ProcessExecutor {
     #[cfg(test)]
     pub(crate) fn set_worker_timeout_ms(&mut self, ms: u64) {
         self.worker_timeout_ms = ms;
+    }
+
+    /// The pids of the workers this executor spawned, in spawn order (test-only).
+    #[cfg(test)]
+    pub(crate) fn spawned_pids(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u32>>> {
+        self.spawned_pids.clone()
     }
 
     /// Spawn a worker, run the verb tree in it, and return `(result, fuel
@@ -981,6 +993,8 @@ impl ProcessExecutor {
         // every exit from this function must retire the parent's cached parse of it
         // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
+        #[cfg(test)]
+        self.spawned_pids.lock().unwrap().push(child.id());
         let mut reap = ReapGuard {
             store: self.inner.store().as_ref(),
             fired: false,
@@ -3434,29 +3448,19 @@ mod tests {
         std::fs::write(&stranger_tmp, b"not a worker's").unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watcher = {
-            let (blobs, worker_tmp, stop) = (blobs.clone(), worker_tmp.clone(), stop.clone());
-            let (sha, data_dir) = (sha.clone(), format!("RESTACT_DATA_DIR={}", dir.path().display()));
+            let (blobs, worker_tmp, stop, pids) = (blobs.clone(), worker_tmp.clone(), stop.clone(), pe.spawned_pids());
+            let sha = sha.clone();
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    if blobs.join(format!("{sha}.wasm")).exists() {
-                        // A child is listed under the thread that spawned it, so read every thread's list.
-                        let mut kids = String::new();
-                        for t in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
-                            kids.push_str(&std::fs::read_to_string(t.path().join("children")).unwrap_or_default());
-                            kids.push(' ');
-                        }
-                        for pid in kids.split_whitespace() {
-                            let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-                            if env.split(|b| *b == 0).any(|kv| kv == data_dir.as_bytes()) {
-                                let tmp = blobs.join(crate::store::temp_file_name(&format!("{sha}.wasm"), pid.parse().unwrap(), 0));
-                                std::fs::write(&tmp, b"half-written").unwrap();
-                                *worker_tmp.lock().unwrap() = Some(tmp);
-                                // Killed as if mid-write: a worker that exits on its own has finished its writes.
-                                let killed = std::process::Command::new("kill").args(["-KILL", pid]).status();
-                                assert!(killed.is_ok_and(|s| s.success()), "could not kill the worker {pid}");
-                                return;
-                            }
-                        }
+                    let pid = pids.lock().unwrap().last().copied();
+                    if let (Some(pid), true) = (pid, blobs.join(format!("{sha}.wasm")).exists()) {
+                        let tmp = blobs.join(crate::store::temp_file_name(&format!("{sha}.wasm"), pid, 0));
+                        std::fs::write(&tmp, b"half-written").unwrap();
+                        *worker_tmp.lock().unwrap() = Some(tmp);
+                        // Killed as if mid-write: a worker that exits on its own has finished its writes.
+                        let killed = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+                        assert!(killed.is_ok_and(|s| s.success()), "could not kill the worker {pid}");
+                        return;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
