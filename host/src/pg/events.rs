@@ -323,10 +323,9 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                         }
                         set.map(Arc::new)
                     });
-                    // Drained rather than published here: the delivery gates hold it to the topic's floor, which the
-                    // drain does not read (it runs on the PostgreSQL runtime and a store call would stall it).
-                    let late = Some(Arc::new(std::sync::OnceLock::new()));
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late, trimmed_to: 0 });
+                    // The delivery gates hold it to the topic's floor; the drain runs on the PostgreSQL runtime,
+                    // where a store call would stall it.
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, floor_gap: false, trimmed_to: 0 });
                     *last_seen = seq;
                 }
             }
@@ -3024,6 +3023,41 @@ mod tests {
                     "the late event {late} is skipped as not-readable: {lines:?}"
                 );
             }
+        })
+        .await;
+    }
+
+    /// Each local subscriber's gate reads the floor for itself. A drained event A was admitted against is held
+    /// back from B when a change committed between the two gates, though B shares A's event.
+    /// Kills: a floor read shared by the subscribers of one event (B is given the event on A's old answer).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_second_subscribers_gate_reads_the_floor_after_a_change_the_first_did_not_see() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            bus.set_transport(pg.event_transport.clone());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+            let topic = "pgfloor/shared";
+            assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v","$policy":{"read":["public"]}}"#).await, axum::http::StatusCode::CREATED);
+            let mut a = open_stream(&st, &format!("/v1/{topic}")).await;
+            let mut b = open_stream(&st, &format!("/v1/{topic}")).await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut a)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut b)).await;
+            pg.event_transport.publish(topic, "note", "{\"m\":\"SHARED\"}", None);
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let text_a = read_quiet(&mut a).await;
+            assert!(text_a.contains("SHARED"), "control: the first subscriber's gate ran before the change and admits the event: {text_a:?}");
+            assert_eq!(
+                http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2","$policy":{"read":["public","owner"]}}"#).await,
+                axum::http::StatusCode::NO_CONTENT,
+                "setup: the harmless change commits"
+            );
+            let text_b = read_quiet(&mut b).await;
+            assert!(!text_b.contains("SHARED"), "the second subscriber was given an event published before a change its gate ran after: {text_b:?}");
+            assert_eq!(text_b.matches("event: gap").count(), 1, "one gap for the withheld event: {text_b:?}");
         })
         .await;
     }

@@ -19583,6 +19583,12 @@ fn rg_event(topic: &str, name: &str, seq: u64) -> crate::events::Event {
     }
 }
 
+/// A hand-made event's seq `n`, counted from `topic`'s floor: a published event is dated after the changes that
+/// precede it, and the authorization floor withholds one at or below a mark.
+fn rg_dated(st: &Arc<AppState>, topic: &str, n: u64) -> u64 {
+    st.exec.replay_floor(topic).unwrap_or(0) + n
+}
+
 fn rg_live_len(st: &Arc<AppState>) -> usize {
     st.regs.live.read().unwrap().len()
 }
@@ -19925,7 +19931,7 @@ async fn delivery_tracks_revocation_and_regrant() {
     let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    let ev = |seq| rg_event("alice/shared", "onChange", rg_dated(&st, "alice/shared", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
     st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
@@ -20104,7 +20110,7 @@ async fn delivery_tracks_anchor_policy_changes() {
     let (s, b) = rg_subscribe(&st, &bob, "alicews/doc", "bobw:mark", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    let ev = |seq| rg_event("alicews/doc", "onChange", seq);
+    let ev = |seq| rg_event("alicews/doc", "onChange", rg_dated(&st, "alicews/doc", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
     st.regs.firings_idle().await;
     rg_put(&st, "alicews", &alice, "a2", Some(shut)).await;
@@ -20211,7 +20217,7 @@ async fn events_after_delete_and_on_recreation_follow_the_new_object() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(delete_as(&st, "/v1/alice/re", &alice).await, StatusCode::NO_CONTENT);
 
-    let ev = |seq| rg_event("alice/re", "onChange", seq);
+    let ev = |seq| rg_event("alice/re", "onChange", rg_dated(&st, "alice/re", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "absent path");
     st.regs.firings_idle().await;
     rg_put(&st, "alice/re", &alice, "2", Some(RG_OWNER_ONLY)).await;
@@ -20286,7 +20292,7 @@ async fn skip_does_not_consume_the_min_gap() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
 
-    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    let ev = |seq| rg_event("alice/shared", "onChange", rg_dated(&st, "alice/shared", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "revoked: skipped");
     st.regs.firings_idle().await;
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
@@ -21107,7 +21113,7 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
     st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "1", "member's schedule firing landed");
     let ev = |topic: &str, seq: u64| crate::events::Event {
-        seq,
+        seq: rg_dated(&st, topic, seq),
         topic: topic.into(),
         name: "say".into(),
         data: "hi".into(),
