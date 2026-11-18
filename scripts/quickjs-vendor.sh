@@ -82,7 +82,9 @@ for p in "$VDIR"/patches/*.patch; do
   # Binary hunks hide their content from review, and a mode line can turn an allowed path into a symlink.
   grep -Eq '^(GIT binary patch|Binary files |(old|new|new file|deleted file) mode )' "$p" \
     && bad "patch $(basename "$p") has a binary hunk or a mode change: only text edits to existing files are allowed"
-  ( cd "$EXP" && git apply --directory=quickjs "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "patch $(basename "$p") does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
+  # The ceiling stops git apply from finding a repository that encloses TMPDIR, which would resolve the patch
+  # paths against that repository and skip the patch (restactd#1680).
+  ( cd "$EXP" && GIT_CEILING_DIRECTORIES="$W:$(cd "$W" && pwd -P)" git apply --directory=quickjs "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "patch $(basename "$p") does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
 done
 ( cd "$W/pristine" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p0"
 ( cd "$EXP" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p1"
