@@ -45,7 +45,10 @@ fn with_store<T>(
         return open_pg(f);
     }
     let dir = data_dir(what, false)?;
-    let fresh = may_create && std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(true);
+    // A missing or empty directory is fine for `create` (the key is made before the first boot), and so is a fresh
+    // volume holding only `lost+found`; anything else must be a complete store, so a mistyped RESTACT_DATA_DIR is
+    // refused instead of gaining a store layout and a key.
+    let fresh = may_create && std::fs::read_dir(&dir).map(|d| d.flatten().all(|e| e.file_name() == "lost+found")).unwrap_or(true);
     if !fresh {
         super::checkpoint::check_offline_root(&dir, doing, who)?;
     }
