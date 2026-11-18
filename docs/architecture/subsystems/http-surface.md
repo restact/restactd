@@ -67,7 +67,7 @@ per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of 
   callers of `SecretsBackend::resolve()`; the others are the deploy-time verify check (`http_verb/verify_deploy.rs`, ADR-0161 D22) and the webhook key cache (`http_verb/webhook/keys.rs`, ADR-0161 D17).
 
 - `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `sse.rs`) and the authorization floor
-  of replay (ADR-0158). Live delivery holds each event once in a bus-wide window bounded by the larger of the two event budgets; the channels carry weak references, and `LiveReceiver` turns an expired one into a coalesced lag, which the SSE streams send as a `gap` (ADR-0169). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
+  of replay (ADR-0158). Live delivery holds each event once in a bus-wide window bounded by the larger of the two event budgets; the channels carry weak references, and `LiveReceiver` turns an expired one into a coalesced lag, which the SSE streams send as a `gap`; no `gap` in the surface, a resume's replay gap included, carries a count (ADR-0169). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
   high-water)`, in the same write, as does a committed change to a property the object's own `$policy.read` names with
   `prop:` (`ReadProps` compares the values around the write). An isolation worker stores `pending:<parent epoch>` and
   reports the paths; `mark_seq` reads that mark as above every event, or as the boot's history when it is of another

@@ -39,14 +39,13 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 - **Read-gated** exactly like a data-plane `GET`.
 - Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed (neither replay nor a live stream includes events from before the object was last deleted); a `gap` event means you fell
-  behind the replay window, or behind the host's live delivery window (a node-wide event flood can do this on any topic) — its data is `{"$publisher":{"kind":"host"}}`; only a resume's replay gap carries `missed:<n>` (absent when the count is
-  unknown or the authorization floor withheld the events); reconcile with a full `GET`, then resume.
+  behind the replay window, or behind the host's live delivery window (a node-wide event flood can do this on any topic) — its data is `{"$publisher":{"kind":"host"}}` and never carries a count; reconcile with a full `GET`, then resume.
 - Replay also stops at an authorization change: events published before the latest edit of the object's
   `$policy`, a change to a property its own `$policy.read` names with `prop:`, a reown of it, any of these on
   an ancestor whose `$policy` governs it, or the deletion of such an ancestor are never
   replayed, even if you can read the
-  object now. A resume the edit cut starts with a `gap` that has no `missed`; refetch, then continue. A `gap`
-  without `missed` can also arrive mid-stream, when the stream reaches an event only after an edit that
+  object now. A resume the edit cut starts with a `gap`; refetch, then continue. A `gap`
+  can also arrive mid-stream, when the stream reaches an event only after an edit that
   followed it (you paused reading, the server was busy, or it came through a multi-node log).
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.

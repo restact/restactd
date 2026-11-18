@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [166, 159]
+amends: [166, 159, 156, 50]
 summary: >-
   A per-node byte budget for response bodies over 64 KiB, held until written to the socket: a safe request
   that does not fit gets 503 unavailable, any other method waits. SSE replay is charged lazily, live events
@@ -326,12 +326,30 @@ trim gap (`EventBus::signal_gap` no longer takes a count). The Events draft make
 change. A client's response to any gap is unchanged: refetch, or reconnect with `Last-Event-ID`. The count still goes
 to the operator: the dropped-events metric records it, and the PostgreSQL drain logs how many rows were trimmed.
 
-**The open-time replay gap stays counted.** A resume that finds events evicted from the ring or the log is told how
-many, as before. The topic's authorization floor is a high-water mark of every change that could affect who reads it
-(ADR-0158), so the events evicted after max(cursor, floor) were readable by anyone who can read the topic now: the
-count discloses nothing the subscriber could not have read. ADR-0158 already drops the count whenever the floor cut
-the replay. A replay whose count is unknown (a failed read) stays count-less. A later reader should not extend this
-section to the replay gap.
+**Extension: no gap carries a count, the open-time replay gap included.** *Awaiting the maintainer's ruling.*
+
+A resume that finds events evicted from the ring or trimmed from the log was told how many. That figure is an upper
+bound, not an exact count, and its terms reach events the authorization floor hid:
+
+- The in-process ring adds every eviction since the topic's last deletion that it no longer tracks, wherever it sits
+  relative to the cursor, and the distance from the cursor to the bus-wide drop watermark.
+- The PostgreSQL log adds every row of the topic trimmed since its last deletion, and the distance to the cluster-wide
+  marks floor.
+
+A subscriber that resumes at the floor, or shortly after it, can read those terms as how many events were published
+on the topic while it could not read it. The Events draft forbids counting an event the floor hides in a gap's
+`missed`, and no cursor choice makes these terms exact. ADR-0158 already drops the count when the floor is above the
+cursor, so only a cursor at or above the floor received the figure.
+
+The extension sends every gap as the host's stamp alone: the exact-topic and subtree lag gaps, the trim gap, the floor
+gap and the open-time replay gap. `missed` stays optional in the draft, which this host never sends. The bus and the
+log transport now answer only whether a cursor lost events, since nothing else uses the number. What triggers a gap
+and how many are sent for one run are unchanged. A client's response is the same for a gap with or without a count:
+refetch, or reconnect with `Last-Event-ID`. The operator still sees counts, in the dropped-events metric and in the
+PostgreSQL drain's log line.
+
+If the maintainer rules against the extension, the replay gap returns to carrying `missed` only when the figure is
+exact (no untracked eviction and no distance term in it), and every other gap stays count-less.
 
 ## References
 
