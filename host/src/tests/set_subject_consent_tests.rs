@@ -150,8 +150,23 @@ async fn hook_frame_needs_no_consent(fx: &Fx, n: &str) {
     assert_ne!(v, fx.fay_s, "[{n}] not the unscoped writer who fired it");
 }
 
-/// A delegated credential never consents, even though its grant snapshot holds the scope.
+/// A delegated credential's scope never consents: on a verb the grantor does not own, the snapshot's
+/// `identity:disclose` does not let a delegate store the grantor's subject.
 async fn delegated_never_consents(fx: &Fx, n: &str) {
+    let deleg = delegated_for_alice(fx, n).await;
+    deploy_probe_as(fx, &fx.bob, "dbob", "").await;
+    let home = seeded(fx, "d-home", ANON_RW).await;
+    let r = fx.call("POST", &format!("{home}:scp"), Some(&deleg), None, b"go".to_vec()).await;
+    assert!(r.text.contains("identity:disclose"), "[{n}] precondition: the delegated principal holds the scope: {}", r.text);
+    let out = fx.run(Some(&deleg), "dbob", &home, "set note v\nsetsubject for\nsetsubjectat x for").await;
+    assert_eq!(out[0], "ok", "[{n}] control: the delegated credential may write: {out:?}");
+    assert_consent_refusal(&out[1], fx, &format!("[{n}] delegated"));
+    assert_consent_refusal(&out[2], fx, &format!("[{n}] delegated, at"));
+    assert!(fx.for_of(&home).await.is_none(), "[{n}] nothing stored");
+}
+
+/// A delegated credential minted by alice (grantor) for fay, plus the scope probe verb.
+async fn delegated_for_alice(fx: &Fx, n: &str) -> String {
     let g = create(&fx.st, &fx.alice, &fx.fay_s, json!({"read_only": false})).await;
     let id = g["id"].as_str().expect("grant id").to_string();
     let r = ok(xchg(&fx.st, &id, &token(&fx.fay_s), ACCESS_TYPE).await);
@@ -159,14 +174,28 @@ async fn delegated_never_consents(fx: &Fx, n: &str) {
     let q = format!("verb={}/{{id}}:scp&kind=action&exec=public&lang=text/javascript&wall_ms=30000", fx.root);
     let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("text/javascript"), b"function invoke(i){ return JSON.stringify(caller.scopes()); }".to_vec()).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy the scope probe: {}", r.text);
-    let home = seeded(fx, "d-home", ANON_RW).await;
-    let r = fx.call("POST", &format!("{home}:scp"), Some(&deleg), None, b"go".to_vec()).await;
-    assert!(r.text.contains("identity:disclose"), "[{n}] precondition: the delegated principal holds the scope: {}", r.text);
-    let out = fx.run(Some(&deleg), "run", &home, "set note v\nsetsubject for\nsetsubjectat x for").await;
-    assert_eq!(out[0], "ok", "[{n}] control: the delegated credential may write: {out:?}");
-    assert_consent_refusal(&out[1], fx, &format!("[{n}] delegated"));
-    assert_consent_refusal(&out[2], fx, &format!("[{n}] delegated, at"));
-    assert!(fx.for_of(&home).await.is_none(), "[{n}] nothing stored");
+    deleg
+}
+
+/// A delegated caller at the root of the grantor's own verb stores the grantor's subject: the grantor is the
+/// verb's owner, so it tells her nothing new.
+async fn delegated_root_own_verb(fx: &Fx, n: &str) {
+    let deleg = delegated_for_alice(fx, n).await;
+    let (home, other) = (seeded(fx, "dr-home", ANON_RW).await, seeded(fx, "dr-other", ANON_RW).await);
+    let out = fx.run(Some(&deleg), "run", &home, &format!("setsubject for\nsetsubjectat {other} for")).await;
+    assert_eq!(out, ["ok", "ok"], "[{n}] the grantor's own verb: {out:?}");
+    assert_eq!(fx.for_of(&home).await.unwrap_or_default(), fx.alice_s, "[{n}] the grantor's subject, bound");
+    assert_eq!(fx.for_of(&other).await.unwrap_or_default(), fx.alice_s, "[{n}] the grantor's subject, foreign");
+}
+
+/// A delegated caller of a runs_as=owner set-subject verb stores the owner's subject.
+async fn delegated_runs_as_owner(fx: &Fx, n: &str) {
+    let deleg = delegated_for_alice(fx, n).await;
+    let (home, other) = (seeded(fx, "do-home", ANON_RW).await, seeded(fx, "do-other", ANON_RW).await);
+    let out = fx.run(Some(&deleg), "owner", &home, &format!("setsubject for\nsetsubjectat {other} for")).await;
+    assert_eq!(out, ["ok", "ok"], "[{n}] a delegated caller of a runs_as=owner verb: {out:?}");
+    assert_eq!(fx.for_of(&home).await.unwrap_or_default(), fx.alice_s, "[{n}] the owner's subject, bound");
+    assert_eq!(fx.for_of(&other).await.unwrap_or_default(), fx.alice_s, "[{n}] the owner's subject, foreign");
 }
 
 /// The anonymous caller's answer is the existing one: no subject to write.
@@ -298,6 +327,33 @@ async fn own_verb_needs_no_consent(fx: &Fx, n: &str) {
     assert_eq!(fx.for_of(&other).await.unwrap_or_default(), fx.eve_s, "[{n}] eve's own subject, foreign");
 }
 
+/// A third party's verb composing the owner's verb does not put the owner's verb on an owner-rooted chain: the
+/// caller is the owner of the composed verb, but Bob's frame above it chose the route and input.
+async fn third_party_steers_owner_verb(fx: &Fx, n: &str) {
+    deploy_probe_as(fx, &fx.eve, "evadd", "").await;
+    deploy_probe_as(fx, &fx.bob, "bprox", "&calls=*:evadd").await;
+    let (p, tgt) = (seeded(fx, "st-home", ANON_RW).await, seeded(fx, "st-target", ANON_RW).await);
+    let ops = format!("call {p}:evadd setsubject for\ncall {p}:evadd setsubjectat {tgt} for");
+    let out = fx.run(Some(&fx.eve), "bprox", &p, &ops).await;
+    assert_eq!(out.len(), 2, "[{n}] the proxy ran and composed (else the cell is vacuous): {out:?}");
+    for l in &out {
+        assert_consent_refusal(l, fx, &format!("[{n}] eve's own verb below bob's frame"));
+    }
+    assert!(fx.for_of(&p).await.is_none() && fx.for_of(&tgt).await.is_none(), "[{n}] nothing stored for bob's chosen targets");
+}
+
+/// Control: an owner-rooted chain (eve's own verb composing eve's own verb) stores eve's subject.
+async fn owner_chain_stores(fx: &Fx, n: &str) {
+    deploy_probe_as(fx, &fx.eve, "evadd", "").await;
+    deploy_probe_as(fx, &fx.eve, "evtop", "&calls=*:evadd").await;
+    let (p, tgt) = (seeded(fx, "oc-home", ANON_RW).await, seeded(fx, "oc-target", ANON_RW).await);
+    let ops = format!("call {p}:evadd setsubject for\ncall {p}:evadd setsubjectat {tgt} for");
+    let out = fx.run(Some(&fx.eve), "evtop", &p, &ops).await;
+    assert_eq!(out, ["ok", "ok"], "[{n}] {out:?}");
+    assert_eq!(fx.for_of(&p).await.unwrap_or_default(), fx.eve_s, "[{n}] eve's own subject, bound");
+    assert_eq!(fx.for_of(&tgt).await.unwrap_or_default(), fx.eve_s, "[{n}] eve's own subject, foreign");
+}
+
 async fn exemption(process: bool, cell: &str) {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
@@ -306,6 +362,10 @@ async fn exemption(process: bool, cell: &str) {
                 "hook" => caller_after_hook_refused(&fx, &n).await,
                 "compose" => caller_after_owner_compose_refused(&fx, &n).await,
                 "own" => own_verb_needs_no_consent(&fx, &n).await,
+                "steer" => third_party_steers_owner_verb(&fx, &n).await,
+                "chain" => owner_chain_stores(&fx, &n).await,
+                "deleg_runs_as_owner" => delegated_runs_as_owner(&fx, &n).await,
+                "deleg_root_own" => delegated_root_own_verb(&fx, &n).await,
                 _ => owner_frame_composing_verbs(&fx, &n).await,
             }
         }
@@ -350,6 +410,46 @@ async fn set_subject_consent_an_owner_frame_is_refused_a_third_partys_verb_in_pr
 #[tokio::test(flavor = "multi_thread")]
 async fn set_subject_consent_an_owner_frame_is_refused_a_third_partys_verb_under_process_isolation() {
     exemption(true, "owner_frame").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_third_partys_verb_above_the_owners_verb_cannot_steer_it_in_process() {
+    exemption(false, "steer").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_third_partys_verb_above_the_owners_verb_cannot_steer_it_under_process_isolation() {
+    exemption(true, "steer").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_an_owner_rooted_chain_stores_the_owners_subject_in_process() {
+    exemption(false, "chain").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_an_owner_rooted_chain_stores_the_owners_subject_under_process_isolation() {
+    exemption(true, "chain").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_delegated_caller_of_a_runs_as_owner_verb_stores_the_owners_subject_in_process() {
+    exemption(false, "deleg_runs_as_owner").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_delegated_caller_of_a_runs_as_owner_verb_stores_the_owners_subject_under_process_isolation() {
+    exemption(true, "deleg_runs_as_owner").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_delegated_caller_of_the_grantors_own_verb_stores_the_grantors_subject_in_process() {
+    exemption(false, "deleg_root_own").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_delegated_caller_of_the_grantors_own_verb_stores_the_grantors_subject_under_process_isolation() {
+    exemption(true, "deleg_root_own").await;
 }
 
 // ---- JavaScript and Python -----------------------------------------------------------------------
@@ -418,7 +518,10 @@ async fn scripted_own_verb(process: bool, only: &str) {
             assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {lang}: {}", r.text);
             let (home, other) = (seeded(&fx, &format!("{lang}-ohome"), ANON_RW).await, seeded(&fx, &format!("{lang}-oother"), ANON_RW).await);
             let r = fx.call("POST", &format!("{home}:{lang}own"), Some(&fx.fay), None, other.clone().into_bytes()).await;
-            for l in r.text.trim_matches('"').lines() {
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {lang} fay: {}", r.text);
+            let lines: Vec<&str> = r.text.trim_matches('"').lines().collect();
+            assert_eq!(lines.len(), 2, "[{n}] {lang} fay got one line per op: {}", r.text);
+            for l in lines {
                 assert!(l.starts_with("ERR:") && l.contains(CONSENT), "[{n}] {lang} another unscoped caller: {l}");
             }
             assert!(fx.for_of(&home).await.is_none(), "[{n}] {lang}: nothing stored for fay");

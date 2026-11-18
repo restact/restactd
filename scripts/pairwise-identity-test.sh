@@ -369,7 +369,7 @@ consent_matrix() {
   case "$body" in *"set-subject needs the caller's consent"*) ok "[$LABEL] the firing was refused with the consent message";; *) bad "[$LABEL] the firing's refusal is not the consent message: $body";; esac
 
   # The same pair under a schedule.
-  local S1 S2 id1 id2
+  local S1 S2 S3 id1 id2
   S1="$(sch_to pwco/21:mark)"; S2="$(sch_to pwbob/22:mark)"
   case "$S1$S2" in *'"id"'*'"id"'*) ok "[$LABEL] both schedules registered";; *) bad "[$LABEL] schedule registration: $S1 $S2";; esac
   body="$(fired pwco/21)"; case "$body" in *'"for":"'*) ok "[$LABEL] a schedule firing alice's own verb stores her subject";; *) bad "[$LABEL] the schedule's own verb stored nothing: $body";; esac
@@ -377,6 +377,35 @@ consent_matrix() {
   case "$body" in *'"for"'*) bad "[$LABEL] a schedule firing bob's verb stored alice's subject for bob: $body";; *) ok "[$LABEL] a schedule firing another owner's verb stores no subject";; esac
   case "$body" in *"set-subject needs the caller's consent"*) ok "[$LABEL] the schedule firing was refused with the consent message";; *) bad "[$LABEL] the schedule's refusal is not the consent message: $body";; esac
   for id1 in $(printf '%s\n%s' "$S1" "$S2" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); do curl -gs -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$id1"; done
+
+  # A third party's public verb composing alice's own set-subject-at verb steers it: the composed frame's principal
+  # owns its verb, but bob's frame above it chose the route and the input, so alice's subject must not be stored.
+  # The proxy reads its target from its bound object's `target` member and records the compose result in `ran`.
+  local ADD_SRC='function invoke(i){ obj.setSubjectAt(i, "for"); return "ok"; }'
+  local PROXY_SRC='function invoke(i){ var r; try { r = compose("pwco/1:add", obj.get("target")); } catch(e) { r = "ERR:" + String(e && e.message); } obj.set("ran", String(r)); return r; }'
+  [ "$(deploy_js 'pwco/%7Bid%7D:add' '&object=allow' "$ADD_SRC")" = 201 ] && ok "[$LABEL] alice's set-subject-at verb deployed" || bad "[$LABEL] alice's add verb deploy failed"
+  [ "$(deploy_js 'pwbob/%7Bid%7D:proxy' '&object=allow&calls=*:add' "$PROXY_SRC" "$BOB")" = 201 ] && ok "[$LABEL] bob's public proxy deployed" || bad "[$LABEL] bob's proxy deploy failed"
+  for n in 31 32 33; do
+    curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"a\":\"1\",$POL}" "$B/v1/pwbob/$n"                    # bob's steered target
+    curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $BOB" --data-binary "{\"target\":\"pwbob/$n\",$POL}" "$B/v1/pwbob/4$n"    # its proxy object
+  done
+  local PRX
+  PRX="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary x "$B/v1/pwbob/431:proxy")"
+  case "$PRX" in *"set-subject needs the caller's consent"*) ok "[$LABEL] alice calling bob's proxy: the composed set-subject-at is refused with the consent message";; *) bad "[$LABEL] alice calling bob's proxy was not refused for consent: $PRX";; esac
+  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/v1/pwbob/31")" in *'"for"'*) bad "[$LABEL] bob's proxy collected alice's subject in his object";; *) ok "[$LABEL] bob's object holds no subject of alice";; esac
+  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"x\",$POL}" "$B/v1/pwco/60"
+  SUB="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"topic":"pwco/60","target":"pwbob/432:proxy"}' "$B/v1/subscriptions")"
+  case "$SUB" in *'"id"'*) ok "[$LABEL] subscription at bob's proxy registered";; *) bad "[$LABEL] subscription registration: $SUB";; esac
+  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary "{\"body\":\"tick\",$POL}" "$B/v1/pwco/60"
+  body="$(fired pwbob/432)" && ok "[$LABEL] the subscription fired bob's proxy (the cell is not vacuous)" || bad "[$LABEL] the subscription never fired bob's proxy"
+  case "$body" in *"set-subject needs the caller's consent"*) ok "[$LABEL] the subscription's composed set-subject-at was refused with the consent message";; *) bad "[$LABEL] the subscription's compose result is not the consent refusal: $body";; esac
+  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/v1/pwbob/32")" in *'"for"'*) bad "[$LABEL] a subscription steered alice's verb into bob's object";; *) ok "[$LABEL] the subscription stored no subject of alice for bob";; esac
+  S3="$(sch_to pwbob/433:proxy)"
+  case "$S3" in *'"id"'*) ok "[$LABEL] schedule at bob's proxy registered";; *) bad "[$LABEL] schedule registration: $S3";; esac
+  body="$(fired pwbob/433)" && ok "[$LABEL] the schedule fired bob's proxy (the cell is not vacuous)" || bad "[$LABEL] the schedule never fired bob's proxy"
+  case "$body" in *"set-subject needs the caller's consent"*) ok "[$LABEL] the schedule's composed set-subject-at was refused with the consent message";; *) bad "[$LABEL] the schedule's compose result is not the consent refusal: $body";; esac
+  case "$(curl -gs -H "Authorization: Bearer $BOB" "$B/v1/pwbob/33")" in *'"for"'*) bad "[$LABEL] a schedule steered alice's verb into bob's object";; *) ok "[$LABEL] the schedule stored no subject of alice for bob";; esac
+  for id1 in $(printf '%s' "$S3" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); do curl -gs -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$id1"; done
   stop_host
 }
 
