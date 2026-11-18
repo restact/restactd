@@ -42,8 +42,8 @@ want() {
 
 # The shapes a boot takes: env prefix, a start-helper argument, a conditional word, export, docker -e, quoted, variable.
 fx env_prefix "env $V=process ./restactd";                         want env_prefix fire 2
-fx helper_arg "run_conf process-isolation $V=process FOO=1";       want helper_arg fire     # the pre-fix release smoke
-fx cond_word  "env \${2:+$V=process} ./restactd";                  want cond_word fire      # the pre-fix egress suite
+fx helper_arg "run_conf process-isolation $V=process FOO=1";       want helper_arg fire     # a start-helper argument
+fx cond_word  "env \${2:+$V=process} ./restactd";                  want cond_word fire      # a ${2:+...} word
 fx export_it  "export $V=process";                                 want export_it fire
 fx docker_e   "docker run -e $V=process \"\$IMAGE\"";                      want docker_e fire
 fx quoted     "env $V=\"process\" ./restactd";                     want quoted fire
@@ -88,5 +88,11 @@ printf '%s\n' "$out" | grep -q 'stale allowlist entry' && ok "the stale entry is
 # A Makefile or workflow cannot source anything, so a hit there needs an entry.
 printf 'run:\n\tenv %s=process ./restactd\n' "$V" >"$tmp/Makefile"
 "$chk" "$tmp/Makefile" >/dev/null 2>&1; eq "a Makefile recipe booting under isolation fails" 1 "$?"
+# The default scan must keep the Makefile and the workflows, which cannot be passed as fixtures.
+dl="$("$chk" --list)"
+for want_f in Makefile .github/workflows/ci.yml scripts/release/smoke.sh; do
+  printf '%s\n' "$dl" | grep -qx "$want_f" && ok "the default scan includes $want_f" || bad "the default scan lacks $want_f"
+done
+printf '%s\n' "$dl" | grep -q '^\.github/actions/.*\.yml$' && ok "the default scan includes the composite actions" || bad "the default scan lacks .github/actions"
 [ "$fail" -eq 0 ] && echo "check-confinement-default selftest: ok"
 exit "$fail"

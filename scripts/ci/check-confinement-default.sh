@@ -4,15 +4,18 @@
 # sourcing lib/confinement-default.sh AND calling confinement_apply or confinement_value. Anything else needs a reasoned
 # entry in confinement-default.allow; a Makefile or workflow cannot source, so every hit there is an entry.
 # Usage: check-confinement-default.sh [--allow FILE] [FILE...]   (default: every tracked script, the Makefile, workflows)
+#        check-confinement-default.sh --list   (print the default file list, for the selftest)
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 allow=scripts/ci/confinement-default.allow
 if [ "${1:-}" = --allow ]; then [ $# -ge 2 ] || exit 2; allow="$2"; shift 2; fi
 default_scan=""
+list=""; if [ "${1:-}" = --list ]; then list=1; shift; fi
 if [ $# -gt 0 ]; then files=("$@"); else
   default_scan=1
   mapfile -t files < <(git ls-files -- 'scripts/*.sh' 'cli/scripts/*.sh' Makefile '.github/workflows/*.yml' '.github/actions/*.yml' ':!scripts/ci/testdata')
 fi
+if [ -n "$list" ]; then printf '%s\n' "${files[@]}"; exit 0; fi
 [ ${#files[@]} -gt 0 ] || { echo "check-confinement-default: no files to scan" >&2; exit 2; }
 [ -f "$allow" ] || { echo "check-confinement-default: allowlist $allow not found" >&2; exit 2; }
 
