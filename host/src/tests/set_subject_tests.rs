@@ -131,7 +131,7 @@ impl Fx {
                     return None;
                 };
                 let d = tempfile::tempdir().expect("tempdir");
-                let s: Arc<dyn Store> = Arc::new(crate::store::FsStore::open_with_object_cap(d.path(), cap).expect("FsStore"));
+                let s: Arc<dyn Store> = Arc::new(crate::store::FsStore::open_with_object_cap(crate::store::fs_store_root(d.path()), cap).expect("FsStore"));
                 (s, Some(d), Some(host))
             }
         };

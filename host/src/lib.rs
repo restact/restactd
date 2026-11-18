@@ -82,6 +82,9 @@ mod discovery;
 mod egress;
 mod events;
 mod identity;
+// The parent-worker query/answer frame layer; wired in when the worker channel lands.
+#[cfg_attr(not(test), allow(dead_code))]
+mod frames;
 mod keyfile;
 mod executors;
 // ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).

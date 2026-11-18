@@ -57,7 +57,13 @@ A host bound beyond loopback with no authentication would let anyone who reaches
 fatal: cannot open RESTACT_DATA_DIR=/data: Permission denied (os error 13)
 ```
 
-The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 65532, so the data directory must be owned by it: a fresh, empty named volume is, and a bind mount or a volume holding files from another uid needs the `chown` in [Run it](docker.md#run-it).
+The directory is not writable by the server's user, or its `store/deployments.json`, `store/registrations.json` or `store/format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 65532, so the data directory must be owned by it: a fresh, empty named volume is, and a bind mount or a volume holding files from another uid needs the `chown` in [Run it](docker.md#run-it).
+
+### The data directory has the old layout
+
+The host (or an offline command such as `restactd audit`, `checkpoint` or `restore`) exits on a data directory whose top level holds `format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/`. The filesystem store keeps its files in `<data-dir>/store/` (format `restact-fsstore/2`), and nothing migrates a directory written by an older release. The host exits 1 and the offline commands exit 2, before they change anything.
+
+Start the host on a new, empty data directory, or restore a snapshot written by this release with `restactd restore --from <snapshot>`. A snapshot of the older format is refused. If the message says the directory is the store directory, point `RESTACT_DATA_DIR` at its parent. See [Filesystem](storage.md#filesystem).
 
 ### The data directory is in use
 

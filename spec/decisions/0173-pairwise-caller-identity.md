@@ -124,7 +124,7 @@ id (D2) recording which key the data was written under.
 | Store | Key | Key id |
 |---|---|---|
 | Mem | a `Mutex<Option<[u8; 32]>>` on the `MemStore` | the same shape |
-| Fs | `<RESTACT_DATA_DIR>/identity.key`, through `keyfile.rs` exactly as `page-token.key` (0600 `create_new` temp file hard-linked into place; read `O_NOFOLLOW` and checked: regular file, the server's user, no group or other bits, exactly 32 octets). A replacement renames a checked temp file over it. | `<RESTACT_DATA_DIR>/identity.key-id`, written with `write_atomic`, an optional member of `STORE_ARTIFACTS` |
+| Fs | `<RESTACT_DATA_DIR>/identity.key`, beside `store/` (only the parent reads it, and a worker is granted `store/`, never the key; D8), through `keyfile.rs` as `page-token.key` is (0600 `create_new` temp file hard-linked into place; read `O_NOFOLLOW` and checked: regular file, the server's user, no group or other bits, exactly 32 octets). A replacement renames a checked temp file over it. | `<RESTACT_DATA_DIR>/store/identity.key-id`, written with `write_atomic`, an optional member of `STORE_ARTIFACTS` |
 | PostgreSQL | the `host_keys` row `identity` (table and its 32-octet `CHECK` exist since migration 0007; no migration) | the `host_keys` row `identity-id` |
 
 `Store` gains four methods with no default bodies (so every store, test wrappers included, forwards them):
@@ -134,7 +134,7 @@ any object (`query` with prefix `""` and limit 1). Objects (including `@shared/<
 verb data keyed by pairwise subjects can live; registrations, grants and blobs alone cannot hold it.
 
 **The recorded mode.** The store also holds the mode the data was written under, `pairwise` or `real`: Fs
-`<RESTACT_DATA_DIR>/identity.mode` (the word and an optional newline, an optional member of `STORE_ARTIFACTS`),
+`<RESTACT_DATA_DIR>/store/identity.mode` (the word and an optional newline, an optional member of `STORE_ARTIFACTS`),
 PostgreSQL a one-row table `identity_mode` (migration 0021), Mem a field. A record that is not one of the two words
 refuses boot, with data or without. The host writes the configured mode after the boot is accepted, when it differs
 from the record.
@@ -158,6 +158,11 @@ cannot see each other's bootstrap rows without also seeing the key. The mode row
 | data | present | differs | refuse: this data was written under another key |
 | data | absent | present | refuse (disclosing: run keyless, with a warning): the key is lost |
 | data | absent | absent | refuse (disclosing: run keyless): this store never had a key |
+
+A restore of a snapshot taken before the store had a key id, beside a live key, lands in the key-present, key-id-absent row:
+the next boot adopts the data under that key. That is acceptable because only data from before pairwise identity can lack
+an id in a snapshot `checkpoint` wrote, and such data holds no identifier the key could contradict. A hand copy that
+leaves `store/identity.key-id` out lands in the same row, which is why the storage guide says to keep it.
 
 A key file that fails a check refuses boot in every row, disclosing or not, as a bad `page-token.key` does. Each refusal
 is `fatal:` on the boot target with `BootError::refused`, and names its case and its remedy:
@@ -194,9 +199,9 @@ key, or over none, and says that every identifier changes. It does not repair a 
 or type): the existing key is read first, so that is refused with exit `1`, and the operator fixes it (`chmod`) or
 removes it first.
 
-**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key, `identity.key-id` and the recorded mode
-beside it on every store, as it keeps the page-token key. A checkpoint carries the
-key id and `identity.mode` but not the key. `restactd restore` installs the snapshot's key id and mode with the other
+**Lifecycle.** `wipe_all` (the admin reset, `POST /admin/reset`) keeps the key, its id (`store/identity.key-id`) and the
+recorded mode (`store/identity.mode`) on every store, as it keeps the page-token key. A checkpoint carries the
+key id and `store/identity.mode` but not the key. `restactd restore` installs the snapshot's key id and mode with the other
 artifacts (a snapshot without a mode leaves the target's unrecorded, and the next boot writes it), leaves the live key
 in place, and accepts a data directory that holds only `identity.key` (one more entry in ADR-0125 D3 step 2's list), so
 an operator can place a deployment's key before restoring its snapshot elsewhere. A restore that pairs data with the

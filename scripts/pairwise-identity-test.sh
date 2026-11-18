@@ -130,7 +130,7 @@ matrix() {
   SEED="$(fresh_dir)"
   seed "$SEED" || return 1
   [ -f "$SEED/identity.key" ] && ok "[$LABEL] identity.key created at first boot" || bad "[$LABEL] identity.key missing"
-  [ -f "$SEED/identity.key-id" ] && ok "[$LABEL] identity.key-id recorded" || bad "[$LABEL] identity.key-id missing"
+  [ -f "$SEED/store/identity.key-id" ] && ok "[$LABEL] identity.key-id recorded" || bad "[$LABEL] identity.key-id missing"
   [ "$(file_size "$SEED/identity.key" 2>/dev/null)" = 32 ] && ok "[$LABEL] the key is 32 octets" || bad "[$LABEL] the key is not 32 octets"
   [ "$(file_mode "$SEED/identity.key" 2>/dev/null)" = 600 ] && ok "[$LABEL] the key is mode 0600" || bad "[$LABEL] the key is not mode 0600"
   if [ "$HAVE_JS" = 1 ]; then
@@ -177,7 +177,7 @@ matrix() {
   fi
 
   say "($LABEL) boot over data refuses by case, and each remedy works"
-  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/identity.key-id"
+  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"
   refuses "[$LABEL] never had a key" 'has never had an identity key' "$W"
   refuses "[$LABEL] never had a key names its remedy" 'identity-key create' "$W"
   ctl "$W" identity-key create; want_rc "[$LABEL] identity-key create over data with no key" 0
@@ -211,12 +211,12 @@ matrix() {
 
   W="$(copy_dir "$SEED")"; chmod 644 "$W/identity.key"
   refuses "[$LABEL] a key file with group/other bits" 'identity key:' "$W"
-  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/identity.key-id"; head -c 7 /dev/urandom > "$W/identity.key"; chmod 600 "$W/identity.key"
-  rm -f "$W/identity.mode"   # a store from before the mode, so the key file is what refuses
+  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"; head -c 7 /dev/urandom > "$W/identity.key"; chmod 600 "$W/identity.key"
+  rm -f "$W/store/identity.mode"   # a store from before the mode, so the key file is what refuses
   refuses "[$LABEL] a key file of the wrong size refuses even when disclosing" 'identity key:' "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
 
   say "($LABEL) the stored identity mode: a mismatched boot refuses, and the operator command switches it"
-  [ "$(tr -d '[:space:]' <"$SEED/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the first boot recorded identity.mode as pairwise" || bad "[$LABEL] identity.mode is missing or not pairwise"
+  [ "$(tr -d '[:space:]' <"$SEED/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the first boot recorded identity.mode as pairwise" || bad "[$LABEL] identity.mode is missing or not pairwise"
   W="$(copy_dir "$SEED")"
   refuses "[$LABEL] a disclosing boot over a pairwise store refuses naming the command" 'identity-key mode' "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
   grep -qF 'RESTACT_IDENTITY_DISCLOSE_REAL' "$LOG" && grep -qF pairwise "$LOG" && grep -qF real "$LOG" && ok "[$LABEL] the refusal names both modes and the variable" || bad "[$LABEL] the mode refusal lacks a mode or the variable: $(tail -3 "$LOG")"
@@ -236,14 +236,14 @@ matrix() {
   runs "[$LABEL] after switching back a pairwise boot runs" "$W"
   [ "$HAVE_JS" = 1 ] && { [ "$(read_as "$ALICE" pwid:who)" = "$ID_A" ] && ok "[$LABEL] the key was kept, so alice reads the identifier she read before" || bad "[$LABEL] alice's identifier changed across mode real and back"; }
   stop_host
-  W="$(copy_dir "$SEED")"; rm -f "$W/identity.mode"
+  W="$(copy_dir "$SEED")"; rm -f "$W/store/identity.mode"
   runs "[$LABEL] a store from before the mode boots and learns it" "$W"; stop_host
-  [ "$(tr -d '[:space:]' <"$W/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the boot wrote identity.mode" || bad "[$LABEL] the boot left no identity.mode"
-  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/identity.key-id"
+  [ "$(tr -d '[:space:]' <"$W/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the boot wrote identity.mode" || bad "[$LABEL] the boot left no identity.mode"
+  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"
   ctl "$W" identity-key mode real; want_rc "[$LABEL] mode real over a store with no key" 0
   ctl "$W" identity-key mode pairwise; want_rc "[$LABEL] mode pairwise over a store with no key refuses" 1
   case "$CTL_OUT" in *'identity-key create'*) ok "[$LABEL] and says to create a key first";; *) bad "[$LABEL] the refusal does not name identity-key create: $CTL_OUT";; esac
-  [ "$(tr -d '[:space:]' <"$W/identity.mode")" = real ] && [ ! -e "$W/identity.key" ] && ok "[$LABEL] the refusal changed nothing" || bad "[$LABEL] the refusal changed the mode or made a key"
+  [ "$(tr -d '[:space:]' <"$W/store/identity.mode")" = real ] && [ ! -e "$W/identity.key" ] && ok "[$LABEL] the refusal changed nothing" || bad "[$LABEL] the refusal changed the mode or made a key"
   ctl "$W" identity-key mode sideways; want_rc "[$LABEL] mode with an unknown mode is a usage error" 2
   CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key mode real 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] mode on an in-memory host" 2
 
@@ -264,11 +264,11 @@ matrix() {
   W="$(fresh_dir)"; ctl "$W" identity-key create; want_rc "[$LABEL] create in an empty directory" 0
   [ -f "$W/identity.key" ] && ok "[$LABEL] the key is in the directory" || bad "[$LABEL] no key written"
   W="$(fresh_dir)"; echo x > "$W/notes.txt"; ctl "$W" identity-key create; want_rc "[$LABEL] create in a non-empty directory that is not a store" 2
-  [ ! -e "$W/identity.key" ] && [ ! -e "$W/format.json" ] && ok "[$LABEL] ... and it created nothing there" || bad "[$LABEL] create wrote into a directory that is not a store"
+  [ ! -e "$W/store" ] && [ ! -e "$W/format.json" ] && ok "[$LABEL] ... and it created nothing there" || bad "[$LABEL] create wrote into a directory that is not a store"
   CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key create 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] create on an in-memory host" 2
 
   say "($LABEL) a disclosing boot over data with no key"
-  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/identity.key-id" "$W/identity.mode"   # a store from before pairwise identity
+  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id" "$W/store/identity.mode"   # a store from before pairwise identity
   runs "[$LABEL] RESTACT_IDENTITY_DISCLOSE_REAL=1 runs keyless" "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
   case "$(discovery)" in *'"identity-real"'*) ok "[$LABEL] discovery advertises identity-real";; *) bad "[$LABEL] discovery lacks identity-real";; esac
   grep -q 'RESTACT_IDENTITY_DISCLOSE_REAL' "$LOG" && ok "[$LABEL] the boot log says identities are real" || bad "[$LABEL] no boot warning about disclosure"
@@ -297,11 +297,11 @@ matrix() {
   SNAP="$(printf '%s' "$resp" | sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p')"
   [ -n "$SNAP" ] && ok "[$LABEL] checkpoint taken ($SNAP)" || bad "[$LABEL] no snapshot in: $resp"
   stop_host
-  [ -f "$W/snapshots/$SNAP/identity.key-id" ] && ok "[$LABEL] the snapshot carries identity.key-id" || bad "[$LABEL] snapshot lacks identity.key-id"
-  [ -e "$W/snapshots/$SNAP/identity.key" ] && bad "[$LABEL] the snapshot carries the key" || ok "[$LABEL] the snapshot does not carry the key"
+  [ -f "$W/snapshots/$SNAP/store/identity.key-id" ] && ok "[$LABEL] the snapshot carries identity.key-id" || bad "[$LABEL] snapshot lacks identity.key-id"
+  [ -n "$(find "$W/snapshots/$SNAP" -name identity.key 2>/dev/null)" ] && bad "[$LABEL] the snapshot carries the key" || ok "[$LABEL] the snapshot does not carry the key"
   R="$(fresh_dir)"
   ctl "$R" restore --from "$W/snapshots/$SNAP"; want_rc "[$LABEL] restore into a fresh directory" 0
-  [ -f "$R/identity.key-id" ] && ok "[$LABEL] restore installed identity.key-id" || bad "[$LABEL] restore left no identity.key-id"
+  [ -f "$R/store/identity.key-id" ] && ok "[$LABEL] restore installed identity.key-id" || bad "[$LABEL] restore left no identity.key-id"
   refuses "[$LABEL] the restored store with no key refuses (lost)" 'identity key that is missing' "$R"
   cp -p "$SEED/identity.key" "$R/identity.key"
   runs "[$LABEL] the restored store boots once the key is placed" "$R"
@@ -316,13 +316,13 @@ matrix() {
   runs "[$LABEL] host with reset and checkpoints on" "$W" RESTACT_ADMIN_RESET=role:wizard RESTACT_ADMIN_CHECKPOINT=role:wizard
   code "[$LABEL] a write before the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"1"}' "$B/v1/rst/one"
   code "[$LABEL] POST /admin/reset" 200 -X POST -H "Authorization: Bearer $WIZ" "$B/admin/reset"
-  [ -f "$W/identity.key-id" ] && ok "[$LABEL] the reset kept identity.key-id" || bad "[$LABEL] the reset removed identity.key-id"
+  [ -f "$W/store/identity.key-id" ] && ok "[$LABEL] the reset kept identity.key-id" || bad "[$LABEL] the reset removed identity.key-id"
   code "[$LABEL] a write after the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"2"}' "$B/v1/rst/two"
   resp="$(curl -gs -X POST -H "Authorization: Bearer $WIZ" "$B/admin/checkpoint")"
   SNAP="$(printf '%s' "$resp" | sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p')"
   [ -n "$SNAP" ] && ok "[$LABEL] checkpoint after the reset ($SNAP)" || bad "[$LABEL] no snapshot in: $resp"
   stop_host
-  [ -f "$W/snapshots/$SNAP/identity.key-id" ] && ok "[$LABEL] the post-reset snapshot carries identity.key-id" || bad "[$LABEL] the post-reset snapshot lacks identity.key-id"
+  [ -f "$W/snapshots/$SNAP/store/identity.key-id" ] && ok "[$LABEL] the post-reset snapshot carries identity.key-id" || bad "[$LABEL] the post-reset snapshot lacks identity.key-id"
   R="$(fresh_dir)"; (umask 077; head -c 32 /dev/urandom >"$R/identity.key")
   ctl "$R" restore --from "$W/snapshots/$SNAP"; want_rc "[$LABEL] restore beside a different key" 0
   refuses "[$LABEL] the post-reset restore beside a different key refuses" 'different identity key' "$R"

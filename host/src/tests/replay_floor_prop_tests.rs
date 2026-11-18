@@ -538,7 +538,7 @@ async fn the_parent_replaces_pending_with_a_real_mark_after_the_run() {
     for op in ops() {
         let n = format!("fs isolation verb={}", op.verb);
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
         let bus = inner.event_bus();
         let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");

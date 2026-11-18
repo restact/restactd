@@ -337,12 +337,13 @@ fn a_worker_process_never_sweeps() {
     let mut key = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
     // A worker only LOADS the server's page-token key (ADR-0071 A4); stand in for the server's boot.
-    let pt = data.path().join("page-token.key");
+    std::fs::create_dir_all(data.path().join("store")).unwrap();
+    let pt = data.path().join("store").join("page-token.key");
     std::fs::write(&pt, key).unwrap();
     std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
     // Likewise the lock-stripe seed: a worker only loads what the server creates.
-    std::fs::create_dir_all(data.path().join("locks")).unwrap();
-    let ss = data.path().join("locks/stripe.key");
+    std::fs::create_dir_all(data.path().join("store/locks")).unwrap();
+    let ss = data.path().join("store/locks/stripe.key");
     std::fs::write(&ss, key).unwrap();
     std::fs::set_permissions(&ss, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
@@ -394,7 +395,8 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
     let data = private_tempdir::private_tempdir();
     let mut key = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
-    let pt = data.path().join("page-token.key");
+    std::fs::create_dir_all(data.path().join("store")).unwrap();
+    let pt = data.path().join("store").join("page-token.key");
     std::fs::write(&pt, key).unwrap();
     std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
@@ -434,7 +436,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
     assert!(!status.success(), "a worker with no stripe seed must exit non-zero");
     assert!(text(&stdout).is_empty(), "worker stdout carries only a response; got: {}", text(&stdout));
     assert!(text(&stderr).contains("stripe.key"), "stderr must name the seed file:\n{}", text(&stderr));
-    assert!(!data.path().join("locks/stripe.key").exists(), "a worker never creates the seed");
+    assert!(!data.path().join("store/locks/stripe.key").exists(), "a worker never creates the seed");
 }
 
 // ------------------------------------------- review findings (restact#323): links and FIFOs

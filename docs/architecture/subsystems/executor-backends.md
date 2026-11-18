@@ -73,10 +73,10 @@ execution. Two implementations exist, and **every observable behavior must hold 
   (ADR-0164 D4; `compile_cache/{instance,slots,markers}.rs`).
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
-(`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
+(`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
-fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`locks/stripe.key` under
+fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store/locks/stripe.key` under
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
@@ -105,7 +105,7 @@ class, because a killed worker cannot report what it wrote.
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
   both derived, written under the index flock and rebuilt at boot. A live checkpoint creates
-  `locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
+  `store/locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
   advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
@@ -128,7 +128,7 @@ the shared rules: the holder token, the caps, and `ReplayTable`, the exact in-me
 own cap is tested before the host's, and an identity already present answers before either.
 
 - **Mem:** a `ReplayTable` under a mutex. A pending claim never lapses; it ends with its outcome.
-- **Fs:** the same table plus `webhook-replay.log` (`host/src/webhook_replay_fs.rs`), loaded and
+- **Fs:** the same table plus `webhook-replay.log` at the data-directory root (`host/src/webhook_replay_fs.rs`), loaded and
   compacted when the parent builds its `SharedState`, never in `FsStore::open`, so a worker leaves it alone.
   Pending claims are not written, so a restart forgets them.
 - **PostgreSQL:** the `webhook_replay` table (migrations 0019 and 0020). Every time is the database's `now()`:
@@ -144,6 +144,6 @@ The worker computes pairwise subjects itself with the same `identity::Host` code
 meets frames of owners the parent cannot know in advance. `WireRequest` carries the identity key (`identity_key_b64`,
 on stdin like the compile-cache key, never in the environment), `identity_disclose_real` and `identity_claims`; the key
 is absent when the host discloses, and the worker never loads it from the store. A request without these fields fails
-closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `identity.key` and
-`identity.key-id` in the Fs data directory beside `page-token.key`, the `host_keys` rows on PostgreSQL). A store that
-holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set. The store also records the identity mode (`identity.mode`, a PostgreSQL `identity_mode` row); data written under the other mode than the configured one refuses until `restactd identity-key mode` runs.
+closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `<data-dir>/identity.key`, beside
+`store/` because only the parent reads it, and `store/identity.key-id` on the filesystem, the `host_keys` rows on PostgreSQL). A store that
+holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set. The store also records the identity mode (`store/identity.mode`, a PostgreSQL `identity_mode` row); data written under the other mode than the configured one refuses until `restactd identity-key mode` runs.

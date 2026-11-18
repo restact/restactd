@@ -64,7 +64,7 @@ The table covers the core modules and the security-relevant ones. It is not an e
 | **`custom_routes.rs`**, **`worker.rs`**, **`demo.rs`** | `custom_routes.rs` is the embedder route surface (`RouteContext`, `RouteResponse`, `RouteHandler`, the `custom_route_handler` adapter). `worker.rs` is the `RESTACT_WORKER` subprocess side of process isolation. `demo.rs` is `configure_host`, the example and demo content wiring. |
 | **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
 | **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (or, for a script verb, the shared runner + a `source_sha256`; or a `native` handle), `imports`, `allowed_calls`, and the `PropertyDef` declarations. Native verbs are defaults registered by the embedder. |
-| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, `registrations.json`, `grants.json`, a `format.json` layout stamp, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
+| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, `registrations.json`, `grants.json`, a `format.json` layout stamp, all under `<data-dir>/store/`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
 | **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`/`prop:`, plus the verb-policy-only `readers:<path>`). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`. A verb deployed through `POST /v1/modules` is born owner-only for every action; an object defaults to public read and owner write. See [Capability confinement](architecture/subsystems/capability-confinement.md). |
 | **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header + HS256 JWT. Absent secret → anonymous-only. |
 | **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT: alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
@@ -156,17 +156,32 @@ platform exposes.
 The `Store` trait abstracts persistence. `RESTACT_DATA_DIR` selects the durable `FsStore`;
 without it the host uses the ephemeral `MemStore`.
 
+The filesystem store's files live in `<data-dir>/store/`, the only part of the data directory an
+isolation worker opens. Files only the server process uses stay at the data-directory root:
+`locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and
+`identity.key`. The names
+below are relative to `store/` unless they say otherwise.
+
 - **`blobs/`** — content-addressed component/module bytes, original source and binary object values (dedup by hash); a data blob is deleted when nothing references it.
 - **`blob-refs/`, `blob-pins/`** — derived reference counts and pending-write pins for `blobs/`; rebuilt at boot, not in snapshots.
 - **`deployments.json`** — the verb registry (route id → binding, kind, code hash, policy, call
   graph).
 - **`registrations.json`** — schedules and topic subscriptions.
 - **`grants.json`** — delegation grants.
-- **`webhook-replay.log`** — the webhook replay guard: one fixed-size record per accepted delivery identity, appended and `fdatasync`ed before the response, compacted when it doubles. Boot drops expired and torn records; pending claims are not stored, so a restart forgets them. It is created at the first accepted identity. A reset leaves it in place; a live snapshot copies it after `state/`, so a delivery that commits during the copy may be missing from the snapshot, and its identity is copied after its effect, so only a delivery caught between its commit and its identity append can replay after a restore; a restore of a snapshot without it starts an empty guard. PostgreSQL keeps the same identities in the `webhook_replay` table, timed by the database's clock.
-- **`format.json`** — the layout stamp the host checks before it loads the directory.
+- **`webhook-replay.log`** (data-directory root, not in `store/`) — the webhook replay guard: one fixed-size record per accepted delivery identity, appended and `fdatasync`ed before the response, compacted when it doubles. Boot drops expired and torn records; pending claims are not stored, so a restart forgets them. It is created at the first accepted identity. A reset leaves it in place; a live snapshot copies it after `state/`, so a delivery that commits during the copy may be missing from the snapshot, and its identity is copied after its effect, so only a delivery caught between its commit and its identity append can replay after a restore; a restore of a snapshot without it starts an empty guard. PostgreSQL keeps the same identities in the `webhook_replay` table, timed by the database's clock.
+- **`format.json`** — the layout stamp the host checks before it loads the store.
 - **`page-token.key`** — the 32-byte key (mode 0600) that seals listing page tokens and verb query
   cursors. The server creates it at first boot; checkpoints do not copy it. On
   PostgreSQL it is the `host_keys` row `page-token`.
+- **`identity.key`** (data-directory root, not in `store/`) — the 32-byte key (mode 0600) that
+  derives pairwise caller identifiers. Checkpoints never copy it and isolation workers never open it.
+  On PostgreSQL it is the `host_keys` row `identity`.
+- **`identity.key-id`** — the id of the key this store's data was written under; checkpoints carry it,
+  so a restore beside a different key refuses to start. On PostgreSQL it is the `host_keys` row
+  `identity-id`.
+- **`identity.mode`** — whether this store's data was written under pairwise or real identifiers;
+  checkpoints carry it, and a boot whose disclosure setting disagrees refuses to start. On PostgreSQL it
+  is the `identity_mode` row.
 - **`locks/stripe.key`** — under `RESTACT_ISOLATION=process`, the 32-byte seed (mode 0600) that
   keys the hash mapping a storage key to its write-lock stripe. The server creates it at first
   boot and isolation workers load it, so every process on the directory maps a key to the same

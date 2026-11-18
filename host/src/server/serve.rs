@@ -205,6 +205,19 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
+    let jwt_max_ttl = match check_jwt_max_ttl_env() {
+        Ok(cap) => cap,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    if jwt_max_ttl.is_none() && jwt_secret.is_some() {
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: RESTACT_JWT_MAX_TTL_SECS is off; an HS256 token may carry any lifetime (exp is still required)"
+        );
+    }
     // restact#186: the sub-token mint switch; unset is on, a bad value refuses boot.
     let sub_tokens_enabled = match env_set("RESTACT_SUB_TOKENS").and_then(|v| v.map_or(Ok(true), |v| parse_switch("RESTACT_SUB_TOKENS", &v))) {
         Ok(on) => on,
@@ -682,6 +695,9 @@ pub(crate) async fn serve(
     // diagnostics only, nothing durable to snapshot).
     let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
     let checkpoint_dir = checkpoint_dir_setting(data_dir.as_deref());
+    if let (Some(dir), false) = (data_dir.as_deref(), pg_active) {
+        crate::boot::refuse_checkpoint_dir_under_store(dir, &checkpoint_dir)?;
+    }
     // A copy cut off by an earlier run left `.partial-*` behind; none can be running yet. Only a
     // filesystem-store host owns its checkpoint directory (the data-dir lock makes it the sole
     // writer); an in-memory host dumps under a shared temp path and must not sweep it.
@@ -778,6 +794,7 @@ pub(crate) async fn serve(
         delegation_enabled,
         exec,
         jwt_secret,
+        jwt_max_ttl,
         trusted_headers,
         subject_rules,
         oidc,
@@ -935,6 +952,7 @@ pub(crate) async fn serve(
     // needs both to fully verify a sub-token bearer (H2), the same source
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
+    let cors_jwt_max_ttl = state.jwt_max_ttl;
     let state_host_configured = state.host_allowlist.is_configured();
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
@@ -958,7 +976,7 @@ pub(crate) async fn serve(
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers);
+    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl);
     let cors_on = cors.is_some();
     let app = if let Some(cors) = cors {
         app.layer(cors)

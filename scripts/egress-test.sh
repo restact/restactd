@@ -66,7 +66,7 @@ reHas(){ if printf '%s\n' "$2" | grep -Eq "$3"; then ok "$1"; else bad "$1 (no l
 b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 jwt() {
   h=$(printf '{"alg":"HS256","typ":"JWT"}' | b64)
-  p=$(printf '{"sub":"%s","exp":9999999999}' "$1" | b64)
+  p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 86400 ))" | b64)
   s=$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64)
   printf '%s.%s.%s' "$h" "$p" "$s"
 }

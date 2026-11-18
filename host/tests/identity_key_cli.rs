@@ -63,7 +63,7 @@ fn key_of(dir: &Path) -> Vec<u8> {
 }
 
 fn id_of(dir: &Path) -> Vec<u8> {
-    std::fs::read(dir.join("identity.key-id")).expect("identity.key-id exists")
+    std::fs::read(dir.join("store/identity.key-id")).expect("identity.key-id exists")
 }
 
 fn assert_no_key(out: &Out, key: &[u8]) {
@@ -81,7 +81,7 @@ fn identity_key_create_exits_0_and_creates_a_0600_key_and_its_id_without_printin
     let key = key_of(t.path());
     assert_eq!(key.len(), 32);
     assert_eq!(std::fs::metadata(t.path().join("identity.key")).unwrap().mode() & 0o777, 0o600);
-    assert!(!id_of(t.path()).is_empty(), "the key id is recorded beside it");
+    assert!(!id_of(t.path()).is_empty(), "the key id is recorded in the store");
     assert_no_key(&o, &key);
 }
 
@@ -167,7 +167,7 @@ fn identity_key_create_exits_1_when_the_lock_cannot_be_taken_and_creates_nothing
     let t = private_tempdir::private_tempdir();
     assert_eq!(create(t.path()).code, 0, "control: a normal directory works");
     std::fs::remove_file(t.path().join("identity.key")).unwrap();
-    std::fs::remove_file(t.path().join("identity.key-id")).unwrap();
+    std::fs::remove_file(t.path().join("store/identity.key-id")).unwrap();
     std::fs::remove_dir_all(t.path().join("locks")).unwrap();
     std::fs::write(t.path().join("locks"), b"not a directory").unwrap();
     let o = create(t.path());
@@ -185,7 +185,7 @@ fn mode(dir: &Path, arg: &str) -> Out {
 }
 
 fn mode_file(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("identity.mode")).expect("identity.mode exists").trim().to_string()
+    std::fs::read_to_string(dir.join("store/identity.mode")).expect("identity.mode exists").trim().to_string()
 }
 
 /// PUT one object to a running host, so the store holds data (a mode flip is refused only over data).
@@ -296,7 +296,7 @@ fn identity_key_mode_exits_3_when_the_store_is_already_that_mode_and_changes_not
 fn identity_key_mode_pairwise_exits_1_when_the_store_holds_no_key_and_changes_nothing() {
     let t = seeded();
     std::fs::remove_file(t.path().join("identity.key")).unwrap();
-    std::fs::remove_file(t.path().join("identity.key-id")).unwrap();
+    std::fs::remove_file(t.path().join("store/identity.key-id")).unwrap();
     assert_eq!(mode(t.path(), "real").code, 0, "control: switching to real needs no key");
     let o = mode(t.path(), "pairwise");
     assert_eq!(o.code, 1, "{}", o.dump());

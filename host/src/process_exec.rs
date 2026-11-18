@@ -2117,7 +2117,7 @@ mod tests {
         cfg: &crate::compile_cache::CompileCacheConfig,
     ) -> Option<ProcessExecutor> {
         let host = host_binary()?;
-        let store = Arc::new(FsStore::open(data).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(data)).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
         pe.set_exe(host);
@@ -2212,7 +2212,7 @@ mod tests {
         use base64::Engine as _;
         let dir = tempfile::tempdir().unwrap();
         let cfg = cc_tiny_cfg(dir.path());
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         // The default key is the 32 bytes in <root>/key.
@@ -2253,7 +2253,7 @@ mod tests {
     #[test]
     fn the_worker_is_spawned_with_no_arguments() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         assert_eq!(pe.worker_command().get_args().count(), 0, "worker takes no argv (restact#478)");
@@ -2277,7 +2277,7 @@ mod tests {
     #[test]
     fn a_filesystem_parents_worker_does_not_inherit_the_database_url() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         assert_eq!(
@@ -2291,7 +2291,7 @@ mod tests {
     #[test]
     fn a_postgres_parents_worker_keeps_the_database_url() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         // `data_dir: None` is how the parent says "I run the PostgreSQL backend".
         let pe = ProcessExecutor::new(inner, None).unwrap();
@@ -2420,7 +2420,7 @@ mod tests {
     /// when the demo component isn't built.
     fn process_executor() -> Option<(ProcessExecutor, tempfile::TempDir)> {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
             .unwrap();
@@ -2654,7 +2654,7 @@ mod tests {
     fn process_executor_with_host() -> Option<(ProcessExecutor, tempfile::TempDir)> {
         let host = host_binary()?;
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -2752,7 +2752,7 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(host);
@@ -3007,7 +3007,7 @@ mod tests {
         };
         let canary = Canary::start();
         let dir = tempfile::tempdir().unwrap();
-        let concrete = Arc::new(FsStore::open(dir.path()).unwrap());
+        let concrete = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let store: Arc<dyn crate::store::Store> = concrete.clone();
 
         // A real, otherwise-usable `llm` connector (ADR-0095 D2) + the secret
@@ -3118,7 +3118,7 @@ mod tests {
             }
         };
         let dir = tempfile::tempdir().unwrap();
-        let concrete = Arc::new(FsStore::open(dir.path()).unwrap());
+        let concrete = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let store: Arc<dyn crate::store::Store> = concrete.clone();
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
@@ -3198,7 +3198,7 @@ mod tests {
             }
         };
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(host);
@@ -3211,7 +3211,7 @@ mod tests {
 
         let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
         let sha = crate::store::sha256_hex(text.as_bytes());
-        let file = dir.path().join("blobs").join(format!("{sha}.wasm"));
+        let file = crate::store::fs_store_root(dir.path()).join("blobs").join(format!("{sha}.wasm"));
         let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watcher = {
@@ -3391,7 +3391,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -3432,7 +3432,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -3479,7 +3479,7 @@ mod tests {
     #[test]
     fn worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -3509,7 +3509,7 @@ mod tests {
     #[test]
     fn worker_span_records_killed_exit_class_when_the_child_dies_by_signal() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -4131,7 +4131,7 @@ mod tests {
         };
         for code in ["forbidden", "quota"] {
             let dir = tempfile::tempdir().unwrap();
-            let store = Arc::new(FsStore::open(dir.path()).unwrap());
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
             let mut pe =
                 ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
@@ -4197,7 +4197,7 @@ mod tests {
         std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // one 1000-fuel hook run is over the cap
         let mut pe =
@@ -4225,7 +4225,7 @@ mod tests {
     #[test]
     fn the_process_parent_root_quota_gate_marks_its_refusal_pre_run() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(None, Some(0));
         let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -4291,7 +4291,7 @@ mod tests {
         let script = dir.path().join("stub-worker.sh");
         std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\n{script_body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(script);
@@ -4471,7 +4471,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(script);
@@ -5140,7 +5140,7 @@ mod tests {
         let script = dir.path().join("stub-worker.sh");
         let flood = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{pad}'\n");
         let quiet = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"ok\":true,\"output_b64\":\"\",\"consumed_fuel\":0}'\n";
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // far below the verb's fuel limit
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -5229,7 +5229,7 @@ mod tests {
         std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
         inner.set_quotas(Some(500), None);
         let mut pe =
@@ -5481,7 +5481,7 @@ mod tests {
         o.grant_event = false;
         o.grant_llm = false;
         let dir = tempfile::tempdir().unwrap();
-        let exec = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let exec = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         exec.deploy("pin:noglobals", &const_globals_component(0), o.clone()).expect("deploy light");
         exec.deploy("pin:manyglobals", &const_globals_component(N4_GLOBALS), o).expect("deploy heavy");
         let who = tenant("n4");
@@ -5509,7 +5509,7 @@ mod tests {
         // The hand-off carries the limits, so the environment must carry none (ADR-0164 D5). `env_remove` is reported
         // whether or not the variable is set in the test's own environment.
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(tmp.path())).unwrap());
         let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
         let pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
         let cmd = pe.worker_command();

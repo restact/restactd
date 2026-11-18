@@ -81,7 +81,7 @@ fn process_world(m: Mode) -> Option<W> {
         return None;
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = executor(&store, config(store.as_ref(), m));
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
     pe.set_exe(host);
@@ -736,7 +736,7 @@ async fn idpw_discovery_and_requires_identity_real() {
 #[tokio::test(flavor = "multi_thread")]
 async fn idpw_identifiers_survive_a_restart_on_fs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let Some(w) = world(store.clone(), Mode::Pairwise) else { return };
     let (alice, carol) = (uniq("alice"), uniq("carol"));
     let (at, ct) = (tok(&alice), tok(&carol));
@@ -744,7 +744,7 @@ async fn idpw_identifiers_survive_a_restart_on_fs() {
     let before = probe(&w, &ct, &route).await;
     assert_eq!(before["s"].as_str(), Some(pw(store.as_ref(), &alice, &carol).as_str()), "setup: the derivation");
     drop(w);
-    let reopened: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("reopen FsStore"));
+    let reopened: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("reopen FsStore"));
     let w = W::from(
         finish(crate::tests::http_tests::mk_state(Arc::new(WasmtimeExecutor::new(reopened.clone()).expect("executor")), Some(SECRET.to_vec()), Default::default()), &reopened),
         reopened.clone(),

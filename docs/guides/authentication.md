@@ -65,7 +65,7 @@ BOB=$(cargo run -q -p restactd -- token mint --sub bob --role viewer)
 
 Inside the container image, `restactd` is on the path: `docker exec <container> restactd token mint --sub alice`. The container needs `RESTACT_JWT_SECRET` in its environment, which it has when you passed it to the host.
 
-`--role`, `--group`, `--scope` and `--claim K=V` repeat. The token lasts one hour unless you pass `--ttl` (`90s`, `5m`, `12h`, `7d`; the longest is `30d`). `--json` prints `{"token": ..., "expiresAt": ...}`, with `expiresAt` in Unix seconds. The command refuses a blank subject, one with leading or trailing whitespace, one with control or format characters (zero-width and bidirectional marks included), `anonymous`, a subject starting `client:`, and claim names the token already uses (`sub`, `exp`, `aud` and the like).
+`--role`, `--group`, `--scope` and `--claim K=V` repeat. The token lasts one hour unless you pass `--ttl` (`90s`, `5m`, `12h`, `7d`; the longest is `7d` unless the server sets a higher `RESTACT_JWT_MAX_TTL_SECS` (or `off`), and never more than `30d`; set the same value in the shell that mints, or the command refuses a `--ttl` over the cap). `--json` prints `{"token": ..., "expiresAt": ...}`, with `expiresAt` in Unix seconds. The command refuses a blank subject, one with leading or trailing whitespace, one with control or format characters (zero-width and bidirectional marks included), `anonymous`, a subject starting `client:`, and claim names the token already uses (`sub`, `exp`, `aud` and the like).
 
 The claims restactd reads:
 
@@ -77,7 +77,7 @@ The claims restactd reads:
 | `groups` | an array of groups |
 | any other scalar | available by name through `caller.claim`, only for names the operator lists in `RESTACT_IDENTITY_CLAIMS` |
 
-A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
+`exp` is required: a token without it is refused, as is one already expired or whose `exp` lies further ahead than `RESTACT_JWT_MAX_TTL_SECS` allows (seven days by default). `nbf`, when present, is honoured. A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
 
 ## 2. Show who is calling
 
@@ -357,7 +357,7 @@ How you cut off a signed-in user depends on the token:
 | Credential | How access ends |
 |---|---|
 | OIDC token | Revoke the session at the provider and keep token lifetimes short. restactd checks `exp` and the signature, not the provider's session, so a token already issued works until it expires. |
-| HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation. |
+| HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation, but unless `RESTACT_JWT_MAX_TTL_SECS` is `off`, a token never outlives it (seven days by default). |
 | Delegated token | The user who made the grant ends it with `DELETE /v1/tokens/grants/{id}`, which answers `204`. restactd looks the grant up on every request, so tokens exchanged from it stop working at once. See the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). |
 | Path-scoped sub-token | There is no revoke call. It lasts at most 15 minutes, and rotating `RESTACT_JWT_SECRET` also ends it. |
 | Trusted header | The proxy's session ends the access; restactd keeps nothing. |

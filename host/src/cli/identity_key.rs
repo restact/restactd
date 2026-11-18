@@ -8,7 +8,7 @@ use super::checkpoint::{data_dir, fail};
 use super::healthcheck::Failure;
 use crate::datadir_lock::{acquire_offline, FlockProbe};
 use crate::identity::IdentityMode;
-use crate::store::{FsStore, Store};
+use crate::store::{fs_store_root, FsStore, Store};
 
 /// What the command did, for its one stderr line.
 pub(super) enum Done {
@@ -53,7 +53,9 @@ fn with_store<T>(
         // `Unsupported` is 3 on the lock, which here means "key already present".
         fail(if e.exit_code() == 6 { 6 } else { 1 }, e.to_string())
     })?;
-    let store = FsStore::open(&dir).map_err(|e| fail(1, format!("cannot open the store: {e}")))?;
+    let store = FsStore::open(fs_store_root(&dir))
+        .map(|s| s.with_identity_key_dir(dir.clone()))
+        .map_err(|e| fail(1, format!("cannot open the store: {e}")))?;
     f(&store)
 }
 
