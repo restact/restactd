@@ -183,11 +183,13 @@ is `fatal:` on the boot target with `BootError::refused`, and names its case and
 The boot is quiet by default (`host/src/server/serve.rs:249-250`): one line only when the host discloses, runs keyless,
 or has just created a key.
 
-**The operator act** is a one-shot command, `restactd identity-key create [--replace]`; its sibling
-`restactd identity-key mode <pairwise|real>`, which records the mode offline under the same lock (or the same PostgreSQL
+**The operator act** is a one-shot command, `restactd identity-key create [--replace]`, with a sibling,
+`restactd identity-key mode <pairwise|real>`, that records the mode offline under the same lock (or the same PostgreSQL
 connection) and never prints the key. `mode` exits `0` switched (stderr says every identifier verbs read has changed),
 `3` already in that mode, `1` pairwise with no key (run `create` first), `2` usage or an in-memory host, `6` busy; it
-needs a complete store root and creates no layout.
+needs a complete store root and creates no layout. A record that fails to parse (a damaged `store/identity.mode`) refuses
+boot naming the command, and `mode` overwrites it; one that cannot be read at all exits `1` and is left as found. On
+PostgreSQL it needs the `identity_mode` table and says to start a node once when the database lacks it.
 
 `create` on the filesystem takes the data
 directory lock offline (ADR-0125 D1). PostgreSQL: it connects as `restactd audit` does and migrates nothing; the docs
@@ -478,9 +480,12 @@ the setting:
   that agree with each other, so the mismatch is not detected.
 - **A key row edited by hand without its id** makes every node refuse at its next boot. (`--replace` while PostgreSQL
   nodes run is under Consequences.)
-- **A flipped disclosure setting on an empty store** is not detected: with no data there is no recorded mode to
-  disagree with, so the setting flips freely until the first write. A PostgreSQL node that is not restarted after
-  `identity-key mode` keeps serving under the setting it booted with; the record is read only at boot.
+- **A flipped disclosure setting on an empty store** is not detected: a record may exist on an empty store, and a boot
+  over no data replaces it with the configured mode, because nothing was written under it. A store that holds data
+  but has no record adopts the configured mode at its first boot. The record is written insert-if-absent and read
+  back, so two PostgreSQL nodes first-booting under different settings do not both win: the loser refuses and the
+  winner's record stands. A PostgreSQL node that is not restarted after `identity-key mode` keeps serving under the
+  setting it booted with; the record is read only at boot.
 
 ## References
 

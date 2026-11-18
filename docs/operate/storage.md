@@ -241,7 +241,7 @@ A snapshot has the same shape as the data directory: the store's files under `st
 
 #### Copy by hand
 
-With the host stopped, copying the data directory (or the store files in it: `store/` and `webhook-replay.log`) gives you a valid snapshot. A copy of the whole data directory also holds `identity.key` and `store/page-token.key`, and a copy of `store/` holds `store/page-token.key`; a checkpoint never carries either key and a restore never installs them. Keep such a copy as secret as the keys, or leave those two files out. Keep `store/identity.key-id`: it is what makes a restore beside a different key refuse to start. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
+With the host stopped, copying the data directory (or the store files in it: `store/` and `webhook-replay.log`) gives you a valid snapshot. A copy of the whole data directory also holds `identity.key` and `store/page-token.key`, and a copy of `store/` holds `store/page-token.key`; a checkpoint never carries either key and a restore never installs them. Keep such a copy as secret as the keys, or leave those two files out. Keep `store/identity.key-id`: it is what makes a restore beside a different key refuse to start. Keep `store/identity.mode` too: without it the next boot adopts whatever `RESTACT_IDENTITY_DISCLOSE_REAL` says. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
 
 A damaged `objects.json` is never read as an empty index. The host refuses to start on one and names the file, and a running host answers any request that needs the index (a listing, a query, a write of a new object, a delete) with a `503` `unavailable` problem, leaving the file as it is. A verb's `obj.query` fails the same way instead of returning an empty page. Under process isolation, any verb write is refused while the index is damaged, not only a write of a new object. Under `RESTACT_CONSISTENCY=atomic-invocation`, a verb's write set is discarded and the call answers `503`, as that mode does for any store failure at commit. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.json` is an empty index.
 
@@ -357,19 +357,19 @@ The command never prints the key and writes one stderr line. On the filesystem i
 | 3 | A key is already present; nothing changed. |
 | 6 | Busy: a server or another restactd command holds the data directory. |
 
+`create`'s exit 3 makes it safe to run on every deploy. In a container, run it in a one-off container on the data volume; on Kubernetes, as a Job (or Helm hook) before the Deployment starts, as for [restore](#containers-and-kubernetes):
+
+```sh
+docker run --rm -v restact-data:/data restactd:dev identity-key create
+```
+
 **The identity mode.** The store records whether its data was written under pairwise or real identifiers, and a boot whose `RESTACT_IDENTITY_DISCLOSE_REAL` disagrees with that record over a store that holds data refuses ([troubleshooting](troubleshooting.md#refuses-to-start-over-the-identity-key)). To change the mode on purpose, stop every node and run:
 
 ```sh
 restactd identity-key mode real        # or pairwise
 ```
 
-then set `RESTACT_IDENTITY_DISCLOSE_REAL` to match before starting. Exit `0` switched, `3` already in that mode, `1` for `pairwise` when there is no key (run `identity-key create` first), `2` usage or an in-memory host, `6` busy. Every identifier verbs read changes. A PostgreSQL node that keeps running keeps the setting it booted with until it restarts. The record survives `POST /admin/reset` and is part of a checkpoint.
-
-Exit 3 makes it safe to run on every deploy. In a container, run it in a one-off container on the data volume; on Kubernetes, as a Job (or Helm hook) before the Deployment starts, as for [restore](#containers-and-kubernetes):
-
-```sh
-docker run --rm -v restact-data:/data restactd:dev identity-key create
-```
+then set `RESTACT_IDENTITY_DISCLOSE_REAL` to match before starting. `mode` is the deliberate switch: never run it from the same configuration that sets `RESTACT_IDENTITY_DISCLOSE_REAL`, because that would defeat the refusal that protects the data. Exit `0` switched, `3` already in that mode, `1` for `pairwise` when there is no key (run `identity-key create` first), `2` usage or an in-memory host, `6` busy. A record that cannot be parsed is overwritten, which repairs a store whose boot refuses over it; one that cannot be read at all exits `1` and is left as found. On PostgreSQL the command needs the `identity_mode` table, so start a node once on a database an upgrade has not migrated yet. Every identifier verbs read changes. A PostgreSQL node that keeps running keeps the setting it booted with until it restarts. The record survives `POST /admin/reset` and is part of a checkpoint.
 
 **Restore.** `restactd restore` installs the snapshot's key id and keeps the live key, and accepts a data directory that holds only `identity.key`, so place the deployment's key at `<data-dir>/identity.key` before restoring its snapshot onto a new volume. Data restored beside a different key, or none, refuses at the next boot ([troubleshooting](troubleshooting.md#refuses-to-start-over-the-identity-key)). On PostgreSQL the key and its id are in `host_keys`, which `pg_dump` carries.
 
