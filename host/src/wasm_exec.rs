@@ -140,6 +140,8 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.set-at-if": trappable,
         "rest-act:plugin/object.set-bytes": trappable,
         "rest-act:plugin/object.set-bytes-at": trappable,
+        "rest-act:plugin/object.set-subject": trappable,
+        "rest-act:plugin/object.set-subject-at": trappable,
         // A pairwise subject needs the identity key; a frame without one traps rather than
         // answering the real value (ADR-0173).
         "rest-act:plugin/identity.subject": trappable,
@@ -3670,14 +3672,16 @@ impl rest_act::plugin::object::Host for HostState {
 
     // ADR-0173 D7: the real runs-as subject through the same write paths as `set`/`set-at`; the
     // anonymous principal has none, so it runs the checks of a write of "" and then refuses.
-    fn set_subject(&mut self, name: String) -> std::result::Result<(), InvocationError> {
+    fn set_subject(&mut self, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
         let (v, check_only) = self.subject_write();
-        self.set_value(name, v, check_only)
+        trap_on_probe_timeout(self.set_value(name, v, check_only))
     }
 
-    fn set_subject_at(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
+    fn set_subject_at(&mut self, path: String, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
         let (v, check_only) = self.subject_write();
-        self.set_at_value(path, name, v, check_only)
+        trap_on_probe_timeout(self.set_at_value(path, name, v, check_only))
     }
 
     fn remove_at(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
