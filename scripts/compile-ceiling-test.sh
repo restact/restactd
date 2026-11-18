@@ -48,8 +48,9 @@ PG_ONLY="${RESTACT_COMPILE_CEILING_PG_ONLY:-}"
 ROWS="${RESTACT_COMPILE_CEILING_ROWS:-}"
 want() { [ -z "$ROWS" ] || case " $ROWS " in *" $1 "*) return 0;; *) return 1;; esac; }
 # RESTACT_COMPILE_CEILING_BACKENDS="inproc" or "process" runs one backend's rows (default both), so CI can run the suite as
-# two lane entries; the run-once probe and isolation rows go with process.
+# two lane entries; the run-once probe and isolation rows go with process, the PostgreSQL leg with inproc.
 BACKENDS="${RESTACT_COMPILE_CEILING_BACKENDS:-inproc process}"
+[ -n "${BACKENDS// /}" ] || { echo "RESTACT_COMPILE_CEILING_BACKENDS names no backend (want inproc and/or process)"; exit 2; }
 for b in $BACKENDS; do case "$b" in inproc|process) ;; *) echo "RESTACT_COMPILE_CEILING_BACKENDS: unknown backend '$b' (want inproc and/or process)"; exit 2;; esac; done
 backend() { case " $BACKENDS " in *" $1 "*) return 0;; *) return 1;; esac; }
 
@@ -849,7 +850,9 @@ if [ -z "$PG_ONLY" ]; then
   ISO=
   [ -z "$ROWS" ] && backend process && { probe_rows; isolation_row; }
 fi
-if [ -n "$PG_URL" ]; then
+if [ -n "$PG_URL" ] && ! backend inproc; then
+  : # the inproc entry runs the PostgreSQL leg
+elif [ -n "$PG_URL" ]; then
   PGLEG=1; PSUF="pg$$"; ISO=; charge_rows
   ISO=process; want isocompile && iso_compile_rows; ISO=
   PGLEG=; PSUF=

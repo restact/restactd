@@ -23,11 +23,11 @@ warmup|settle|cargo build -p restactd
 
 # --- lane A: timing-sensitive, CPU-light --------------------------------------------------------
 A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=iso,objbind,httpoff ./scripts/conformance-test.sh
-A|compile-ceiling-process|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh
 A|accessor|RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 A|body-deadline|./scripts/body-deadline-test.sh
 A|connection-limit|./scripts/connection-limit-test.sh
 A|source-validate|./scripts/source-validate-test.sh
+A|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
 A|remove|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
 A|path-cap|./scripts/path-cap-test.sh
 A|attested-codes|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/attested-codes-test.sh
@@ -47,8 +47,9 @@ A|identity-scrub|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/identity-sc
 C|parent-dumpable|./scripts/parent-dumpable-test.sh
 
 # --- lane B: spinners and host boots ------------------------------------------------------------
-B|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
+# compile-ceiling runs as one entry per backend, so each stays well inside lanes.sh's per-entry timeout.
 B|compile-ceiling-inproc|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compile-ceiling-test.sh
+B|compile-ceiling-process|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh
 B|body-budget|./scripts/body-budget-test.sh
 B|read-limit|./scripts/read-limit-test.sh
 B|response-budget|./scripts/response-budget-test.sh

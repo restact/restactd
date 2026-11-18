@@ -71,7 +71,11 @@ check_lanes() {
             grep -qE "RESTACT_COMPILE_CEILING_BACKENDS=$b (\\./)?scripts/$s" <<<"$allcmds" \
               || err "$s is split across entries but none runs RESTACT_COMPILE_CEILING_BACKENDS=$b"
           done
-        else [ "$n" -eq 1 ] || err "$s is not in the manifest"; fi ;;
+        else
+          [ "$n" -eq 1 ] || err "$s is not in the manifest"
+          grep -E "scripts/$s" <<<"$allcmds" | grep -q 'RESTACT_COMPILE_CEILING_BACKENDS=' \
+            && err "$s has one entry and it names one backend; the other backend's rows would go unrun"
+        fi ;;
       *) [ "$n" -eq 1 ] || err "$s appears $n times in the manifest (want exactly 1, or add it to EXCLUDE with a reason)" ;;
     esac
   done
@@ -186,6 +190,10 @@ expect pass "compile-ceiling split into its two backends" "$T/cc-split.txt" "$T/
 { grep -v 'compile-ceiling-test' "$good"; echo "A|cc-p|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh"
   echo "B|cc-p2|RESTACT_COMPILE_CEILING_BACKENDS=process RESTACT_X=1 ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc.txt"
 expect fail "negative: compile-ceiling split with no inproc entry" "$T/neg-cc.txt" "$T/lanes.sh"
+for b in inproc process; do
+  { grep -v 'compile-ceiling-test' "$good"; echo "B|cc-$b|RESTACT_COMPILE_CEILING_BACKENDS=$b ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc-$b.txt"
+  expect fail "negative: compile-ceiling's only entry runs $b alone" "$T/neg-cc-$b.txt" "$T/lanes.sh"
+done
 sed 's/^C|mcp?mcp/A|mcp?mcp/' "$good" >"$T/neg-mcp.txt"
 expect fail "negative: mcp in lane A" "$T/neg-mcp.txt" "$T/lanes.sh"
 sed 's/^C|cli-test/A|cli-test/' "$good" >"$T/neg-cli.txt"
