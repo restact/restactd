@@ -153,6 +153,8 @@ ruled on 2026-11-18 that the fix is option 1, in this crate:
 - On `ENOSYS` or `EINVAL` (kernels before 5.9 and 5.11), or `EPERM` (a seccomp profile that denies the syscall), it walks
   `/proc/self/fd` and sets `FD_CLOEXEC` on every descriptor from 3 up. On macOS it walks `/dev/fd` instead; any other
   platform refuses to start. Any other errno from `close_range` is an error.
+  The `EPERM` fallback goes beyond the ruling above, which names only `ENOSYS` and `EINVAL`. Ruling (Christopher Byrd,
+  2026-11-18): approved. Every other errno, and a walk that fails, still refuses to start.
 - When both methods fail (for example `/proc` is not mounted) the server refuses to start in every executor mode, because
   the compile child runs untrusted modules with or without process isolation.
 - No new crate. The `close_fds` crate was rejected: it carries about 50 `unsafe` uses, has had no release since 2021-06-05,
