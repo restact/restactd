@@ -99,9 +99,13 @@ if [ -s "$ENVF" ]; then
   # The exact set a worker may hold: the names the host's allowlist passes through when the parent holds them
   # (read from the source, so a variable the CI runner or a developer's shell happens to set, RUST_BACKTRACE
   # or SSL_CERT_FILE say, is not a stray), plus what the host hands over itself. Any other name is a stray.
-  INHERITED="$(awk '/^const WORKER_INHERITED: /{f=1;next} f&&/^\];/{exit} f' host/src/process_exec.rs \
-    | sed -nE 's/^ *"([A-Z0-9_]+)",.*/\1/p' | paste -sd'|' -)"
-  case "|$INHERITED|" in *'|RUST_LOG|'*) ok "read the host's inherited-name allowlist from its source";;
+  INHERITED="$(awk '/^const WORKER_INHERITED: /{f=1;next} f{print; if (/\];/) exit}' host/src/process_exec.rs \
+    | sed -nE 's/^ *"([A-Z0-9_]+)"[],].*/\1/p' | paste -sd'|' -)"
+  # RUST_LOG proves the parse found the list; a PostgreSQL-only name proves it stopped at its end (a parse that ran on
+  # into WORKER_INHERITED_PG would widen the stray check without failing).
+  case "|$INHERITED|" in
+    *'|RESTACT_DATABASE_URL|'*) bad "the WORKER_INHERITED parse ran past the list into the PostgreSQL names"; INHERITED='-';;
+    *'|RUST_LOG|'*) ok "read the host's inherited-name allowlist from its source";;
     *) bad "could not read WORKER_INHERITED from host/src/process_exec.rs: the stray check would be wrong"; INHERITED='-';; esac
   ALLOWED='RESTACT_WORKER|RESTACT_DATA_DIR|RESTACT_DELEGATION|RESTACT_ANCESTRY_GUARD|RESTACT_QUOTA_OBJECTS|RESTACT_QUOTA_STORAGE_BYTES|RESTACT_WORKER_DUMPABLE'
   ALLOWED="$ALLOWED|RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES|RESTACT_WASI_MAX_HANDLES|RESTACT_WASI_MAX_POLL_LIST|RESTACT_WASI_MAX_RANDOM_BYTES"

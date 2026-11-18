@@ -30,11 +30,12 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
-# A miss names curl's status and elapsed time, so an empty body says whether the host refused, timed out or answered empty.
+# A miss names curl's exit code, status and elapsed time, so an empty body says whether the host refused (curl 7),
+# timed out (28), dropped the connection (52/56) or answered empty.
 body() {
-  local d="$1" w="$2"; shift 2; local out g meta
-  out="$(curl -gs -m 300 -w '\n%{http_code} %{time_total}' "$@")"; g="${out%$'\n'*}"; meta="${out##*$'\n'}"
-  case "$g" in *"$w"*) ok "$d (got: $g)";; *) bad "$d — wanted *$w*, got '$g' (HTTP ${meta% *} after ${meta#* }s; 000 = no response)";; esac
+  local d="$1" w="$2"; shift 2; local out rc g meta
+  out="$(curl -gs -m 300 -w '\n%{http_code} %{time_total}' "$@")"; rc=$?; g="${out%$'\n'*}"; meta="${out##*$'\n'}"
+  case "$g" in *"$w"*) ok "$d (got: $g)";; *) bad "$d — wanted *$w*, got '$g' (curl exit $rc, HTTP ${meta% *} after ${meta#* }s)";; esac
 }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 
@@ -116,7 +117,8 @@ cc_start() {
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   # Not a verdict by itself (the cells that follow fail), but the reason they fail.
   echo "  note: the host was not healthy $((SECONDS - t0))s after start ($(kill -0 "$HOST" 2>/dev/null && echo running || echo exited)); its log ends:"
-  tail -n 8 "$LOG" | sed 's/^/    | /'
+  # The first panic or fatal line too: under RUST_BACKTRACE the tail can be all backtrace.
+  { grep -m 3 -A 1 -E 'panicked at|fatal' "$LOG"; tail -n 8 "$LOG"; } | sed 's/^/    | /'
   # Which restactd processes exist and what they wait in, and who holds the data-dir lock or the cache: a boot that
   # exited ("is in use") reads differently from one stuck in a compile child. A non-dumpable pid hides its fds and
   # wchan, so RESTACT_PARENT_DUMPABLE=1 makes this complete.
