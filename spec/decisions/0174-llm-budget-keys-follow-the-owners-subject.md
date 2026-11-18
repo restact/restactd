@@ -11,7 +11,8 @@ summary: >-
 
 **Status.** Accepted 2026-11-17 (option (a), approved by Christopher Byrd). **Amends:** ADR-0095 (the envelope table's
 `bySubject` and `principal` members, and the D6.5 billing rule's "the sub-ceiling consulted is the real caller's"),
-ADR-0109 (the sentence "reserve and reconcile key on the real caller's label"). **Relates to:** ADR-0173. **Normative text:** stackumi/restact#174 (the connectors draft's budget key), pending approval.
+ADR-0109 (the sentence "reserve and reconcile key on the real caller's label"). **Relates to:** ADR-0173.
+**Normative text:** the connectors draft's budget key, proposed in stackumi/restact#174.
 **Feature token:** none; the budget object shape is unchanged. **Driven by:** restactd#1549, a residual channel
 found in the #1495 design review.
 
@@ -69,7 +70,7 @@ What the owner keeps:
 What it costs:
 
 - The owner cannot cap a caller by name before that caller's first spend.
-- Three things change every id, so every `subCeilings` entry stops binding until the owner sets it again: a new
+- Three things change every pairwise id, so every `subCeilings` entry keyed by one stops binding until the owner sets it again: a new
   identity key (`restactd identity-key create --replace`), a change of the disclosure setting
   (`RESTACT_IDENTITY_DISCLOSE_REAL`), and an operator's reassignment of the budget's owner (an admin reown). The
   root ceiling still binds.

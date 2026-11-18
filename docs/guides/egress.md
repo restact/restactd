@@ -251,9 +251,7 @@ An `llm` call spends from a budget the connector's owner holds, and the budget k
 
 To cap one caller, wait for its first spend, copy its key from `totals.bySubject`, and put that key in `subCeilings`. A verb of yours can also read the id from `identity.subject()`. There is no way to cap a caller by name before it has spent. A `subCeilings` key that is a real subject binds nobody on a host that does not disclose real identities.
 
-Replacing the identity key (`restactd identity-key create --replace`), changing `RESTACT_IDENTITY_DISCLOSE_REAL`, or reassigning the budget to another owner (an admin reown) changes every id, so each `subCeilings` entry stops binding until you set it again from the new `bySubject` keys. The root ceiling keeps binding throughout.
-
-A host with neither an identity key nor disclosure refuses the call with an `internal` error before it reserves anything.
+Replacing the identity key (`restactd identity-key create --replace`), changing `RESTACT_IDENTITY_DISCLOSE_REAL`, or reassigning the budget to another owner (an admin reown) changes every pairwise id, so each `subCeilings` entry keyed by one stops binding until you set it again from the new `bySubject` keys. The root ceiling keeps binding throughout.
 
 A verb owned by someone else that spends through your connector, and can read the budget's `state`, can see which entry its call changed and so match your id for its caller with its own. Keep `read` on the budget's `state` to yourself if that matters.
 
