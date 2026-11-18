@@ -816,8 +816,8 @@ impl ProcessExecutor {
             .find(|(k, _)| k == crate::boot::PARENT_DUMPABLE)
             .and_then(|(_, v)| crate::boot::parse_switch(crate::boot::PARENT_DUMPABLE, &v.to_string_lossy()).ok())
             .unwrap_or(false);
-        // A PostgreSQL parent without a password in its URL or environment lets sqlx read `$HOME/.pgpass`; the
-        // worker holds no `HOME`, so it is handed that path as `PGPASSFILE`, the file its confinement grants.
+        // A PostgreSQL parent without a password in its URL or environment lets sqlx read `~/.pgpass` in the home
+        // directory `std::env::home_dir` finds; the worker holds no `HOME`, so it is handed that path as `PGPASSFILE`, the file its confinement grants.
         let passfile = if self.data_dir.is_none() {
             // Presence is sqlx's `var(..).ok()`, so an empty value stays `Some("")`.
             let held = |name: &str| vars.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.to_str()).map(str::to_string);
@@ -6273,7 +6273,7 @@ mod tests {
     /// Calls of `env::var`/`var_os` whose argument is not a literal, each with where the name comes from.
     /// The names are literals at the call sites, which the scan reads, so a dynamic read stays covered.
     const DYNAMIC_ENV_READS: &[(&str, &str, &str)] = &[
-        ("boot.rs", "std::env::var(key)", "the boot parsers take each name as a literal from `serve`"),
+        ("boot.rs", "std::env::var(key)", "the boot parsers take each name as a literal from `serve`, and `pg_raw_env` is asked only for the literal `PG*` names sqlx reads"),
         ("boot.rs", "std::env::var_os(key)", "the boot parsers take each name as a literal from `serve`"),
         ("boot.rs", "std::env::var(WORKER_DUMPABLE)", "the constant holds `RESTACT_WORKER_DUMPABLE`, which the scan reads"),
         ("confine.rs", "std::env::var(TEST_SEAM_VAR)", "the constant holds `RESTACT_TEST_CONFINEMENT_UNAVAILABLE`, which the scan reads"),

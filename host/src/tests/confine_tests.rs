@@ -258,6 +258,8 @@ fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     let empty_file = crate::boot::pg_extra_read(url, None, env(&[("PGPASSFILE", "")]), home);
     assert!(empty_file.contains(&PathBuf::from("/home/svc/.pgpass")), "sqlx skips an empty PGPASSFILE and reads the default file: {empty_file:?}");
     assert!(empty_file.iter().all(|p| !p.as_os_str().is_empty()), "an empty PGPASSFILE names no path to grant: {empty_file:?}");
+    let relative = crate::boot::pg_extra_read(url, None, env(&[("PGPASSFILE", "rel/pgpass"), ("PGSSLROOTCERT", "ca.pem")]), || Some(PathBuf::from("home")));
+    assert!(relative.iter().all(|p| p.is_absolute()), "every granted path is absolute: {relative:?}");
     let trust = crate::boot::pg_extra_read(url, None, env(&[("SSL_CERT_FILE", "/etc/ssl/x.pem"), ("SSL_CERT_DIR", "/etc/ssl/certs")]), home);
     assert!(trust.iter().all(|p| !p.starts_with("/etc/ssl")), "the bundled roots need no trust-store variable: {trust:?}");
 }
@@ -286,6 +288,8 @@ fn pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable() {
     }
     let read = crate::boot::pg_extra_read("postgres://u@db/d", None, env(&[("HOME", "/x")]), || None);
     assert!(read.iter().all(|p| !p.ends_with(".pgpass")), "no home directory means no file to grant: {read:?}");
+    let rel = crate::boot::pg_extra_read("postgres://u@db/d", None, env(&[]), || Some(PathBuf::from("relhome")));
+    assert!(rel.iter().all(|p| p.is_absolute()), "a relative home is granted as an absolute path: {rel:?}");
 }
 
 // ---- the boot wiring ----

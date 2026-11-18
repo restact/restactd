@@ -65,7 +65,8 @@ at boot, not per worker.
 - `/dev/null` and `/dev/urandom`;
 - on PostgreSQL, the resolver files (`/etc/resolv.conf`, `hosts`, `nsswitch.conf` and the rest of the lookup files, each by name, never
   all of `/etc`), the TLS files the URL or the `PG*` variables name, a unix-socket path the URL names, and `~/.pgpass` only when
-  neither the URL, `PGPASSWORD` nor `PGPASSFILE` gives a password source (a set `PGPASSFILE` is the only password file read).
+  neither the URL, `PGPASSWORD` nor `PGPASSFILE` gives a password source (a non-empty `PGPASSFILE` is the only password file read;
+  an empty one counts as unset, as it does for sqlx).
 
 Landlock rules attach to inodes and a grant on a directory covers everything beneath it, so no subdirectory can be withheld from
 a worker. The Fs store therefore keeps its files under `<data-dir>/store`, and the host's own files stay at the data-directory
@@ -187,8 +188,9 @@ both executors with the default confinement and is unchanged. In-process hosts c
 - **Descriptors the server inherited.** A descriptor the server's launcher left open without close-on-exec (one passed by
   systemd, a supervisor's lock file) reaches every worker, and Landlock does not revoke an open descriptor. Closing them at boot
   needs a second reviewed `unsafe` site (ADR-0119) and is tracked separately. Start the server with only descriptors 0 to 2 open.
-- **A PostgreSQL URL that names no user or host.** The worker then falls back to the passwd user name and the default socket
-  directories, which a confined worker may not reach. Name the host and the user in the URL.
+- **A PostgreSQL URL that names no user or host.** The worker inherits `PGUSER`, `PGHOST` and the other libpq variables when the
+  parent has them; where neither the URL nor those variables name a user or host, it falls back to the passwd user name and the
+  default socket directories, which a confined worker may not reach. Name the host and the user in the URL or in `PGUSER` and `PGHOST`.
 - **The store and the database credentials.** A worker still opens the store, as ADR-0161 conceded; only a store broker closes it.
 - **Other processes' `/proc`.** `cmdline`, `status` and `/proc/net` stay readable under the `/proc` grant, so a secret on another
   process's command line is visible. Their `environ`, `maps`, `mem` and `fd` are refused.

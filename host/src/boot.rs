@@ -965,11 +965,11 @@ fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
 /// What sqlx reads at connect time: the socket the URL names, the URL's TLS file parameters and the libpq
 /// variables. TLS verifies against bundled roots, so there is no system trust store to list.
 ///
-/// sqlx looks a password up in `$HOME/.pgpass` only when neither the URL nor `PGPASSWORD` carries one, and in
-/// `$PGPASSFILE` when that is set. The default file is granted only in that first case. A set `PGPASSFILE` is the
-/// only password file a worker reads: sqlx falling back to `~/.pgpass` when it holds no matching entry is denied, so
+/// sqlx looks a password up in `~/.pgpass` (the home directory as `std::env::home_dir` finds it) only when neither
+/// the URL nor `PGPASSWORD` carries one, and in `$PGPASSFILE` when that is non-empty. The default file is granted
+/// only when neither is set. A non-empty `PGPASSFILE` is the only password file a worker reads: sqlx falling back to `~/.pgpass` when it holds no matching entry is denied, so
 /// the file `PGPASSFILE` names must hold the entry, and a worker is never granted every database's passwords.
-/// `env` is the variable lookup, injected for tests.
+/// `env` and `home` are the variable and home directory lookups, injected for tests.
 #[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
 pub(crate) fn pg_extra_read(
     url: &str,
@@ -1006,7 +1006,6 @@ fn pg_raw_env(key: &str) -> Option<String> {
 
 /// The home directory sqlx resolves `~/.pgpass` against: the same call, so the two cannot differ. `HOME` when it
 /// is set and non-empty, else the passwd entry, so a service started without `HOME` still has one.
-#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
 pub(crate) fn passwd_home() -> Option<std::path::PathBuf> {
     std::env::home_dir()
 }
@@ -1017,7 +1016,6 @@ pub(crate) fn passwd_home() -> Option<std::path::PathBuf> {
 /// an empty `PGPASSWORD` or an empty `password` parameter counts as a password, while an empty `PGPASSFILE`
 /// names no file and sqlx moves on to the default one. `env` is the raw variable lookup (an empty value is
 /// `Some("")`), `home` the home directory lookup.
-#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
 pub(crate) fn pg_default_passfile(
     url: &str,
     env: &impl Fn(&str) -> Option<String>,
