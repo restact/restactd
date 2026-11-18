@@ -151,7 +151,7 @@ cannot see each other's bootstrap rows without also seeing the key. The mode row
 | data | matches | continue to the key rows |
 | data | none recorded | continue to the key rows; claim the record as for no data |
 | no data | none recorded | continue to the key rows; claim the record insert-if-absent, refuse if another node recorded the other mode first |
-| no data | recorded | continue to the key rows; the record is replaced with the configured mode |
+| no data | recorded | continue to the key rows; a record that differs is replaced with the configured mode |
 
 | Store | Key | Key id | Boot |
 |---|---|---|---|
