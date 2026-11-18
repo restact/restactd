@@ -1253,6 +1253,7 @@ if [ -z "$AID" ]; then bad "K2: no event id captured for alice's first event (th
   g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
   { [ "$g" = 1 ] && [ -z "$m" ]; } && ok "K2: alice's cursor resumed by mallory gets one gap that names no count" \
     || bad "K2: $g gap frame(s), missed='$m' (want 1, none)"
+  case "$(cat "$PF")" in *alice*|*"event: onDelete"*) bad "K2: the earlier incarnation's events reached mallory's resume (got: $(head -c 300 "$PF" | tr '\n' ' '))";; *) ok "K2: nothing of alice's incarnation (subject, onDelete) in mallory's resume";; esac
 fi
 
 # ============================================================================

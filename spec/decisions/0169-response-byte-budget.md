@@ -324,16 +324,16 @@ includes events the stream would have withheld:
 cursor, carries only the host's stamp: no `missed`. This holds for the exact-topic and subtree lag gaps and for the
 trim gap (`EventBus::signal_gap` no longer takes a count). The Events draft makes `missed` optional, so no standard
 change. A client's response to any gap is unchanged: refetch, or reconnect with `Last-Event-ID`. The count still goes
-to the operator: the dropped-events metric records it, and the PostgreSQL drain logs how many rows were trimmed.
+to the operator: the dropped-events metric records it, and the PostgreSQL drain logs up to how many rows were trimmed.
 
 **Extension: no gap carries a count, the open-time replay gap included.** Accepted 2026-11-18 by Chris Byrd.
 
 A resume that finds events evicted from the ring or trimmed from the log was told how many. That figure is an upper
 bound, not an exact count, and its terms reach events the authorization floor hid:
 
-- The in-process ring adds every eviction since the topic's last deletion that it no longer tracks, wherever it sits
+- The in-process ring added every eviction since the topic's last deletion that it no longer tracks, wherever it sits
   relative to the cursor, and the distance from the cursor to the bus-wide drop watermark.
-- The PostgreSQL log adds every row of the topic trimmed since its last deletion, and the distance to the cluster-wide
+- The PostgreSQL log added every row of the topic trimmed since its last deletion, and the distance to the cluster-wide
   marks floor.
 
 A subscriber that resumes at the floor, or shortly after it, can read those terms as how many events were published
@@ -345,8 +345,8 @@ The extension sends every gap as the host's stamp alone: the exact-topic and sub
 gap and the open-time replay gap. `missed` stays optional in the draft, which this host never sends. The bus and the
 log transport now answer only whether a cursor lost events, since nothing else uses the number. What triggers a gap
 and how many are sent for one run are unchanged. A client's response is the same for a gap with or without a count:
-refetch, or reconnect with `Last-Event-ID`. The operator still sees counts, in the dropped-events metric and in the
-PostgreSQL drain's log line.
+refetch, or reconnect with `Last-Event-ID`. The operator still sees counts of lag and trim gaps, in the dropped-events metric and in the
+PostgreSQL drain's log line. The replay gap's figure is computed nowhere.
 
 This holds on every backend (Chris, 2026-11-18).
 

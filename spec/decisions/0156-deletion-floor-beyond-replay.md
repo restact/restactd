@@ -2,14 +2,13 @@
 status: accepted
 amends: [39, 45, 50, 110, 143]
 summary: >-
-  Nothing published on a topic before an object's last deletion, nor a count of it, reaches a subscriber
-  of the re-created object: replay, the gap count, live SSE, subscriptions and the isolation republish
-  stop at a per-topic deletion floor. Write events are recorded inside the write's lock; a delete records
+  Nothing published on a topic before an object's last deletion reaches a subscriber of the re-created
+  object: replay, the gap decision, live SSE, subscriptions and the isolation republish stop at a per-topic deletion floor. Write events are recorded inside the write's lock; a delete records
   its boundary even with events disabled when history persists, and fails closed on Fs too.
 ---
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
-Amended by [ADR-0169](0169-response-byte-budget.md): a gap no longer carries `missed` (D5's count, D6's lag count), and so does the replay gap (accepted 2026-11-18 by Chris Byrd), so D5's gap count and D6's `Lagged` count are no longer sent on any backend.
+Amended by [ADR-0169](0169-response-byte-budget.md): no gap carries `missed`, the replay gap included (accepted 2026-11-18 by Chris Byrd), so D5's gap count and D6's `Lagged` count are not sent on any backend.
 
 **Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) ship in the second.
 

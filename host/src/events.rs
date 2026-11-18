@@ -144,7 +144,8 @@ struct Topic {
     /// completely unaffected by whether anyone, anywhere, opted into subtree
     /// delivery — zero cost while nothing has opted in, per the ADR's own framing.
     subtree_tx: Option<broadcast::Sender<std::sync::Weak<Event>>>,
-    /// Highest seq of an event this topic lost, kept for [`Rings::dropped_watermark`] when the topic leaves the map.
+    /// Highest seq of an event this topic lost: kept for [`Rings::dropped_watermark`] when the topic leaves the map,
+    /// and the resume gap's trigger (`lost_after`) while it stays.
     evicted_max: u64,
     /// The bus-wide dropped watermark when this topic was created: a cursor below it may have missed
     /// events the topic lost before it was recreated.

@@ -1145,8 +1145,7 @@ mod tests {
 
     /// A quiet topic's resume gets no false gap after other topics' rows were trimmed, a resume below its own
     /// topic's mark gets a gap.
-    /// Kills: no mark written; `max` for `min`; `<` for `<=` against the mark; `n` not applied; keeping the
-    /// bus-wide `min(seq)` gap.
+    /// Kills: no mark written; `<` for `<=` against the mark; keeping the bus-wide `min(seq)` gap.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_quiet_topic_resume_has_no_false_gap() {
         with_scratch_db(bounds(1 << 30, 5), |pg, _url| async move {
@@ -1168,7 +1167,7 @@ mod tests {
             assert!(rows.is_empty() && gap, "one Q event after the cursor was trimmed: a gap");
             assert!(!t.replay("pgev/q", 0, 256, 1 << 20).1, "no cursor, no gap");
             assert!(!t.replay("pgev/never", q1, 256, 1 << 20).1, "a topic that never lost a row has no gap");
-            // T lost t1..t3, interleaved with X's rows: the count is T's three, not the seq span.
+            // T lost t1..t3, interleaved with X's rows.
             assert!(t3 - q2 > 3, "the fixture interleaves another topic ({q2}..{t3})");
             assert!(t.replay("pgev/t", q2, 256, 1 << 20).1, "T lost rows after the cursor: a gap");
             assert!(t.replay("pgev/t", t1, 256, 1 << 20).1, "never silence for a cursor below a trimmed row");
@@ -1274,7 +1273,8 @@ mod tests {
 
     /// ADR-0156: a gap is decided by rows after the topic's last `onDelete`, whether or not the replay bounds cut
     /// the rows before it. The cursor is an earlier incarnation's event.
-    /// Kills: gapping for rows at or before the deletion; a floor that ignores the cursor being above it.
+    /// Kills: the count taking rows at or before the deletion (the first assertion); a bound that ignores the
+    /// cursor being above it.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_gap_starts_after_the_topics_last_delete() {
         with_scratch_db(bounds(1 << 30, 100), |pg, _url| async move {
@@ -1282,6 +1282,7 @@ mod tests {
             let a: Vec<u64> = (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
             t.publish("pgev/del", "onDelete", "{}", None);
             let m: Vec<u64> = (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
+            assert!(!t.replay("pgev/del", a[0], 256, 1 << 20).1, "the earlier incarnation's rows are not a gap");
             // Replay bounded to 2 rows: only the one post-delete row it cuts is missed, never alice's.
             let (rows, gap) = t.replay("pgev/del", a[0], 2, 1 << 20);
             assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![m[1], m[2]]);
@@ -1296,7 +1297,8 @@ mod tests {
 
     /// ADR-0156: the floor survives the trimming of the `onDelete` row itself (the prune mark keeps it), and
     /// rows trimmed after the deletion still gap.
-    /// Kills: a floor read only from rows still in the log; a mark that survives the deletion.
+    /// Kills: a floor read only from rows still in the log (the later trims would stop gapping); a mark that
+    /// survives the deletion (the first assertion would gap).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_gap_keeps_the_delete_floor_after_the_delete_row_is_trimmed() {
         with_scratch_db(bounds(1 << 30, 4), |pg, url| async move {
@@ -1319,9 +1321,30 @@ mod tests {
         .await;
     }
 
+    /// ADR-0156: rows trimmed before the deletion, while the `onDelete` row is still in the log, are not the
+    /// re-creator's gap; the prune mark sits above the cursor but below the deletion.
+    /// Kills: a mark compared against the cursor instead of the deletion floor (`after.max(del_floor)`); a count
+    /// that takes rows at or before the deletion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_gap_ignores_rows_trimmed_before_a_retained_delete() {
+        with_scratch_db(bounds(1 << 30, 4), |pg, url| async move {
+            let t = &pg.event_transport;
+            let a: Vec<u64> = (0..3).map(|i| t.publish("pgev/pre", "onChange", &format!("{{\"a\":{i}}}"), None)).collect();
+            let del = t.publish("pgev/pre", "onDelete", "{}", None);
+            let m: Vec<u64> = (0..2).map(|i| t.publish("pgev/pre", "onChange", &format!("{{\"m\":{i}}}"), None)).collect();
+            let mut c = conn(&url).await;
+            assert_eq!(retained_seqs(&mut c).await, vec![a[2], del, m[0], m[1]], "a0 and a1 were trimmed, the delete is kept (setup)");
+            let (rows, gap) = t.replay("pgev/pre", a[0], 256, 1 << 20);
+            assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![m[0], m[1]]);
+            assert!(!gap, "only the earlier incarnation's rows were trimmed: no gap");
+        })
+        .await;
+    }
+
     /// ADR-0156: another topic's rows interleaved around the trimmed `onDelete` are not the re-creator's gap, and
     /// the mark restarts at the deletion (the rows trimmed before it are not carried over).
-    /// Kills: a mark that accumulates across the deletion; a bound (`m.seq - floor`) standing in for the rows lost.
+    /// Kills: a `del_seq` that is not recorded or not read (the cell would stop gapping); a gap for the other
+    /// topic's rows (the final cursor past them).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_gap_ignores_another_topic_interleaved_around_the_delete() {
         with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
@@ -1345,7 +1368,7 @@ mod tests {
 
     /// ADR-0156: with the marks floor above the deletion, a cursor from the earlier incarnation still gaps, and the
     /// prune mark's `del_seq` keeps the deletion known after the delete row is trimmed.
-    /// Kills: `del_seq` not recorded; a mark that survives the deletion.
+    /// Kills: `del_seq` not recorded or not read once the delete row is trimmed (the cell would stop gapping).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_gap_holds_when_the_floor_is_above_the_delete() {
         with_scratch_db(bounds(1 << 30, 3), |pg, url| async move {
