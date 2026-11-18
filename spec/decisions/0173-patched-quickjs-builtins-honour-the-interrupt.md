@@ -259,6 +259,11 @@ README.
 - **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
   decomposition, or the copy of a moved ArrayBuffer or string-buffer realloc, for example) can run one
   heap-bounded pass, under about half a second, without a clock read.
+- **One moved ArrayBuffer copy (accepted, Chris, 2026-11-18).** 0023 charges the copy of a moved `resize` or
+  `transfer` realloc at the exit, so a loop of moves is charged, but the one copy in flight runs inside the
+  allocator first. Measured in the wasm cells, that leaves a gap of about 13.7M fuel for a ping-pong of 12 MiB
+  blocks, and about 15.8M when the grow is zeroed in 1 MiB pieces, against `MAX_GAP_FUEL` of 10M. The gap is one
+  copy and does not grow with the loop.
 - **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
   instance. It grants no authority (every capability is checked host-side against the caller), and each
   invocation gets a fresh instance under both real hosts. An embedder that pools one instance across principals
