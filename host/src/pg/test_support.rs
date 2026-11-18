@@ -298,29 +298,32 @@ pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
     pg.event_transport.backend().clone()
 }
 
-/// Delete every object whose path starts with `tag` in one statement, crediting each owner's count as
-/// `delete_attrs` does (the fixtures hold no blobs, so no bytes), and return the rows left under it.
-/// A row at a time holds the test's connection units long enough to starve the tests waiting for theirs.
-pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str) -> io::Result<i64> {
+/// Delete the objects under `tag` and the exact paths `also` in one statement (a row at a time starves the
+/// tests waiting for connection units), crediting owners as `delete_attrs` does. Returns (deleted under `tag`, left under it).
+pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> io::Result<(i64, i64)> {
     let pool = pg.pool();
-    let tag = tag.to_owned();
+    let (tag, also) = (tag.to_owned(), also.to_vec());
     pg.block(async move {
         let io = |e: sqlx::Error| io::Error::other(e.to_string());
-        sqlx::query(
-            "WITH gone AS (DELETE FROM object_attrs WHERE starts_with(object_path, $1) \
-             RETURNING CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END AS owner), \
-             by_owner AS (SELECT owner, count(*) AS n FROM gone WHERE owner IS NOT NULL GROUP BY owner) \
-             UPDATE object_counts c SET n = GREATEST(c.n - b.n, 0) FROM by_owner b WHERE c.owner = b.owner",
+        let deleted: i64 = sqlx::query_scalar(
+            "WITH gone AS (DELETE FROM object_attrs WHERE starts_with(object_path, $1) OR object_path = ANY($2) \
+             RETURNING object_path, CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END AS owner), \
+             by_owner AS (SELECT owner, count(*) AS n FROM gone WHERE owner IS NOT NULL GROUP BY owner), \
+             credit AS (UPDATE object_counts c SET n = GREATEST(c.n - b.n, 0) FROM by_owner b WHERE c.owner = b.owner RETURNING 1) \
+             SELECT count(*) FROM gone WHERE starts_with(object_path, $1)",
         )
         .bind(&tag)
-        .execute(&pool)
+        .bind(&also)
+        .fetch_one(&pool)
         .await
         .map_err(io)?;
-        sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1)")
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1) OR object_path = ANY($2)")
             .bind(&tag)
+            .bind(&also)
             .fetch_one(&pool)
             .await
-            .map_err(io)
+            .map_err(io)?;
+        Ok((deleted, left))
     })
 }
 

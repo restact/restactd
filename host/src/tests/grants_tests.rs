@@ -59,8 +59,14 @@ impl Backend {
     /// Removes every object whose path starts with `tag` when dropped, on a PostgreSQL backend: that
     /// database outlives the test and later suites list it, while the other stores die with it.
     pub(crate) fn scratch(&self, tag: &str) -> Scratch {
+        self.scratch_also(tag, &[])
+    }
+
+    /// As [`scratch`](Self::scratch), also removing the exact out-of-tag paths `also`.
+    pub(crate) fn scratch_also(&self, tag: &str, also: &[&str]) -> Scratch {
         Scratch {
             tag: tag.to_owned(),
+            also: also.iter().map(|p| (*p).to_owned()).collect(),
             #[cfg(feature = "postgres")]
             pg: self.pg.clone(),
         }
@@ -71,6 +77,8 @@ impl Backend {
 pub(crate) struct Scratch {
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     tag: String,
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    also: Vec<String>,
     #[cfg(feature = "postgres")]
     pg: Option<Arc<crate::pg::PgBackend>>,
 }
@@ -79,9 +87,12 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         #[cfg(feature = "postgres")]
         if let Some(pg) = &self.pg {
-            let left = crate::pg::test_support::remove_tagged(pg, &self.tag);
+            let r = crate::pg::test_support::remove_tagged(pg, &self.tag, &self.also);
             if !std::thread::panicking() {
-                assert_eq!(left.expect("remove the test's rows"), 0, "rows under {:?} outlive the test", self.tag);
+                let (deleted, left) = r.expect("remove the test's rows");
+                // A delete that matched nothing would leave the zero-left check vacuous.
+                assert!(deleted > 0, "the cleanup under {:?} deleted no rows", self.tag);
+                assert_eq!(left, 0, "rows under {:?} outlive the test", self.tag);
             }
         }
     }
