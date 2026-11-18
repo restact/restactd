@@ -493,7 +493,7 @@ struct ReapGuard<'a> {
     blob_scope: &'a str,
     worker_pid: u32,
     /// Set when the worker exited on its own with success: its writes all finished, so it left no
-    /// temp file and the scan of the blob directory is skipped.
+    /// temp file and the scan for temp files is skipped.
     clean_exit: bool,
 }
 
@@ -509,7 +509,7 @@ impl ReapGuard<'_> {
                     self.blob_scope
                 );
             }
-            // A worker killed inside a blob write leaves its temp file, which no pin or reference names.
+            // A worker killed inside a store write leaves its temp file, which no pin or reference names.
             // Only an exit that could have cut a write short pays for the directory scan.
             if self.clean_exit {
                 return;
@@ -517,7 +517,7 @@ impl ReapGuard<'_> {
             if let Err(e) = self.store.discard_writer_temp(self.worker_pid) {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_STORE,
-                    "worker blob temp file removal failed for pid {}: {e}",
+                    "worker temp file removal failed for pid {}: {e}",
                     self.worker_pid
                 );
             }

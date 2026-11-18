@@ -1634,8 +1634,9 @@ pub trait Store: Send + Sync {
     /// a blob unpinned and unreferenced: its pin is still there for the next release or the prune to
     /// find, or the blob is gone.
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
-    /// Remove the half-written blob files a dead worker process `pid` left, which no release or reclaim
-    /// visits. Called once the worker is gone. Only the filesystem store stages blob bytes in files.
+    /// Remove the temp files a dead worker process `pid` left half-written, in the blob directory and the
+    /// store root, which no release or reclaim visits. Called once the worker is gone. Only the filesystem
+    /// store writes through temp files.
     /// No trait default: every store and wrapper decides.
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()>;
     /// Rebuild the blob reference counts and code flags from the rows and the deployments: the repair

@@ -1145,7 +1145,7 @@ fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
 
 /// A writer killed inside `write_atomic` of a store-root file (`objects.json`, `object-counts.json`) leaves a
 /// temp file the size of the whole index. The boot rebuild deletes the ones `write_atomic` names and nothing
-/// else in the root: the real files, the replay log's own temp file and a directory stay.
+/// else in the root: the real files, another `.tmp` file and a directory stay.
 #[test]
 fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     use sc::*;
@@ -1162,9 +1162,9 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     let counts_tmp = temp_of(root, "object-counts.json", 4243, 7);
     std::fs::write(&index_tmp, b"[\"half").unwrap();
     std::fs::write(&counts_tmp, b"{\"half").unwrap();
-    // Not `write_atomic` temp files: the replay log's own (it removes it itself) and a directory.
-    let replay_tmp = root.join("webhook-replay.log.tmp");
-    std::fs::write(&replay_tmp, b"x").unwrap();
+    // Not `write_atomic` temp files: a `.tmp` name without the pid and sequence fields, and a directory.
+    let other_tmp = root.join("other.json.tmp");
+    std::fs::write(&other_tmp, b"x").unwrap();
     let dir_tmp = temp_of(root, "keep.json", 4244, 0);
     std::fs::create_dir(&dir_tmp).unwrap();
     drop(s);
@@ -1174,7 +1174,7 @@ fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
     assert!(!index_tmp.exists() && !counts_tmp.exists(), "a root temp file survived the boot rebuild");
     assert!(root.join("objects.json").is_file(), "the real index must stay");
     assert!(root.join("object-counts.json").is_file(), "the real tally must stay");
-    assert!(replay_tmp.exists(), "the replay log's temp file is not this sweep's");
+    assert!(other_tmp.exists(), "a .tmp file write_atomic did not name is not this sweep's");
     assert!(dir_tmp.is_dir(), "a directory is not a temp file");
     assert_kept(&s2, &b, "the row still names the blob");
 }
