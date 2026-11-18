@@ -356,15 +356,28 @@ pub(crate) async fn sse_subscribe(
     };
     // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
     // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
-    // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
-    // snapshot, so a change racing the subscribe can only withhold more.
-    // The floor read is a store read too, so it takes the permit onto the blocking pool. A `?scope=subtree`
-    // stream's own head read follows, under the same permit, which then returns.
-    let (exec, t) = (state.exec.clone(), topic.to_string());
-    let (floor, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || exec.replay_floor(&t)).await {
+    // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8).
+    // The snapshot fixed the replay's event set, so the read check runs again after it and the floor is read
+    // after that (ADR-0158 D7): a change between the open check and the snapshot must not leave the subscriber
+    // a replay of what was published after he lost read. Both are store reads, so they take the permit onto
+    // the blocking pool; a `?scope=subtree` stream's own head read follows under the same permit.
+    let (exec, who, t, host_topic) = (state.exec.clone(), principal.clone(), topic.to_string(), crate::wasm_exec::is_host_topic(topic));
+    let (checked, read_permit) = match crate::invoke::run_blocking_read_keeping(read_permit, move || {
+        let readable = if host_topic { Ok(true) } else { exec.object_directly_readable_checked(&t, &who) };
+        let floor = exec.replay_floor(&t);
+        (readable, floor)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe floor task failed: {j}"), topic),
     };
+    let (readable, floor) = checked;
+    match readable {
+        Ok(true) => {}
+        Ok(false) => return problem(StatusCode::NOT_FOUND, "not-found", format!("no readable topic at '{topic}'"), topic),
+        Err(_) => return data_plane::store_fault_problem(topic),
+    }
     let floor = match floor {
         Ok(f) => f,
         Err(_) => return data_plane::store_fault_problem(topic),

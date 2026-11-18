@@ -433,3 +433,48 @@ async fn t7_a_subscription_skips_an_event_a_regrant_overtook() {
         fx.st.regs.firings_idle().await;
     }
 }
+
+// ---- the open, exact topic ----------------------------------------------------------------------
+
+/// The replay is read-checked against the same state the floor is read in: a subscriber narrowed out between
+/// the open's read check and the bus snapshot, by a change followed by a write, is not handed that write.
+/// The hook runs the narrowing and the write on the blocking pool right after the open's read check has
+/// answered, which is the window between that check and the snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscriber_narrowed_out_between_the_open_check_and_the_snapshot_gets_no_replay() {
+    for b in backends() {
+        let n = b.name;
+        let fs = FaultStore::new(b.store.clone());
+        let fx = Arc::new(Fx::on(fs.clone(), false));
+        let o = fx.p("m1");
+        fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
+
+        let (hook_fx, hook_o, rt) = (fx.clone(), o.clone(), tokio::runtime::Handle::current());
+        fs.after_next_get_attrs(
+            &o,
+            Box::new(move || {
+                rt.block_on(hook_fx.must_put(&hook_fx.alice, &hook_o, &obj(&["owner"], false)));
+                hook_fx.publish(&hook_o, "SECRET-m1");
+            }),
+        );
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/{o}"))
+            .header(header::ACCEPT, "text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.bob))
+            .body(Body::empty())
+            .unwrap();
+        let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
+        assert!(fx.stored(&o).contains_key("$policy"), "[{n}] setup: the narrowing ran");
+        let status = resp.status();
+        let mut body = resp.into_body().into_data_stream();
+        let mut text = String::new();
+        while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(600), body.next()).await {
+            text.push_str(&String::from_utf8_lossy(&c));
+        }
+        assert!(
+            !text.contains("SECRET-m1"),
+            "[{n}] ADR-0158: a write published after the subscriber lost read reached him in the replay (status {status}): {text}"
+        );
+    }
+}
