@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0175 — A bound on concurrent blocking store reads
 
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md), awaiting a maintainer's ruling: an open stream's per-event gate also reads the authorization floor of an event its read check admits, under the same permit.
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): an open stream's per-event gate also reads the authorization floor of an event its read check admits, under the same permit.
 
 **Status.** Accepted 2026-11-17. **Feature token:** none; this is host capacity, like `RESTACT_MAX_WASM_INFLIGHT`.
 **Driven by:** a pre-release finding that a caller with no credential can start store reads faster than they finish,

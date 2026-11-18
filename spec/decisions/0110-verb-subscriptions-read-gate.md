@@ -10,7 +10,7 @@ summary: >-
 
 Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): D3 gains a third skip reason (`pre-delete`; ADR-0156 D7) for an event below its topic's deletion floor; on PostgreSQL the claim also decides such an event without delivery.
 
-Amended by [ADR-0158](0158-sse-replay-authorization-floor.md), awaiting a maintainer's ruling: a delivery decided after an authorization change that followed the event's publish is skipped as `not-readable`.
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): a delivery decided after an authorization change that followed the event's publish is skipped as `not-readable`.
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `onDelete` deliveries are gated on PostgreSQL too, and an exact-topic `onDelete` takes the same gate (residuals 1 and 3).
 
 Feature token `verb-subscriptions-read-gate`: advertised exactly when `verb-subscriptions` is, and the draft

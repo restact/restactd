@@ -11,7 +11,7 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floor applies to an HTTP frame's events, which wait for the commit.
 
-Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). On 2026-11-11 he accepted a third: the isolation republish dates a run by a sequence value reserved at its dispatch on both backends, and a run's own `pending` commit holds back its events like any other change during the run (D7, D10). A fourth amendment is proposed (2026-11-17) and **awaits a maintainer's ruling**: every delivery gate holds an event to the floor, not only one drained from the shared log, and reads the floor itself after its read check, so an event published before a change and judged after it is withheld on every store and both backends (D7, D8, D10). From the design for restactd#1278. He approved the behaviour on 2026-11-10
+Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). On 2026-11-11 he accepted a third: the isolation republish dates a run by a sequence value reserved at its dispatch on both backends, and a run's own `pending` commit holds back its events like any other change during the run (D7, D10). On 2026-11-18 he accepted a fourth (Chris, 2026-11-18), with verb subscriptions in the same change and the gate's added store reads and the two residual behaviours recorded below: every delivery gate holds an event to the floor, not only one drained from the shared log, and reads the floor itself after its read check, so an event published before a change and judged after it is withheld on every store and both backends (D7, D8, D10). From the design for restactd#1278. He approved the behaviour on 2026-11-10
 (stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
 
@@ -410,6 +410,8 @@ committed write that changes such a property is an authorization change under D1
 - **Gate cost.** A delivery gate that admits an event then reads its floor: the object, and under inheritance each
   ancestor the walk reads and the tombstone at each. That roughly doubles the gate's store reads for an admitted
   event, for each subscriber, under the same read permit (ADR-0175). A refused event costs no floor read.
+  An open exact-topic stream repeats its read check after the bus snapshot, before the floor read, so each open
+  costs one more read check (the object and, under inheritance, each ancestor), under the permit it already holds.
 - **Live delivery.** A stream that has not reached an event when a change to its object's authority commits gets
   one `gap` without `missed` for the run of events published before the change, harmless edits included, and
   refetches. A stream that keeps up sees no difference. A verb subscription skips those events as `not-readable`.
