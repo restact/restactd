@@ -1090,6 +1090,32 @@ fn fs_the_boot_pass_deletes_leftover_blob_temp_files() {
     assert!(s2.get_blob(&orphan.sha).unwrap().is_none(), "the unreferenced blob is reclaimed");
 }
 
+/// A writer killed inside `write_atomic` of a state file leaves a temp file under `state/`. The boot rebuild
+/// already walks that directory, so it deletes every temp file there and keeps the rows.
+#[test]
+fn fs_the_boot_rebuild_deletes_leftover_state_temp_files() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let tag = "tmp3fs";
+    let b = blob(tag, "row");
+    let path = p(tag, "p");
+    let s = FsStore::open(dir.path()).unwrap();
+    commit(&s, &path, &b, &pin(tag, "t1"));
+    release(&s, tag, Some("t1"));
+    let row = format!("{}.json", sha256_hex(path.as_bytes()));
+    assert!(state.join(&row).is_file(), "setup: the row's state file");
+    let leftover = state.join(format!("{row}.4242.0.tmp"));
+    std::fs::write(&leftover, b"{\"half").unwrap();
+    drop(s);
+
+    let s2 = FsStore::open(dir.path()).unwrap();
+    s2.rebuild_derived_state().unwrap();
+    assert!(!leftover.exists(), "a state temp file survived the boot rebuild");
+    assert!(state.join(&row).is_file(), "the row's state file must stay");
+    assert_kept(&s2, &b, "the row still names the blob");
+}
+
 /// The parent's reap removes a dead worker's temp files by the pid in their name, and nothing else:
 /// another writer's temp file (it may still be live) and real blobs stay.
 #[test]

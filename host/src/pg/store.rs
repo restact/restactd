@@ -513,51 +513,56 @@ pub(crate) enum PinSelector<'a> {
     Expired { cutoff: i64 },
 }
 
-impl PinSelector<'_> {
-    fn binds(&self) -> (Option<&str>, Option<&str>, Option<i64>) {
-        match *self {
-            PinSelector::Release { scope, tree } => (Some(scope), tree, None),
-            PinSelector::Expired { cutoff } => (None, None, Some(cutoff)),
-        }
-    }
+/// The blobs the selected pins hold, in sha order. A plain read, so a caller can skip its transaction
+/// when there is nothing to do. One static statement per selector keeps the `blob_pins` indexes usable.
+pub(crate) async fn pinned_shas<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
+    sel: &PinSelector<'_>,
+) -> Result<Vec<String>, sqlx::Error> {
+    let q = match *sel {
+        PinSelector::Release { scope, tree } => sqlx::query_scalar(
+            "SELECT DISTINCT sha256 FROM blob_pins WHERE scope = $1 AND ($2::text IS NULL OR tree = $2) ORDER BY sha256",
+        )
+        .bind(scope)
+        .bind(tree),
+        PinSelector::Expired { cutoff } => sqlx::query_scalar(
+            "SELECT DISTINCT sha256 FROM blob_pins WHERE pinned_at < $1 ORDER BY sha256",
+        )
+        .bind(cutoff),
+    };
+    q.fetch_all(exec).await
 }
 
-/// Delete the selected pins inside the caller's transaction and return the blobs they held, in sha order.
-/// The blobs' `blob_refs` rows are locked first, in sha order, because a pin writer takes that row before
-/// its pin row and a pin deleted first would deadlock with it. A pin added meanwhile for a sha this
-/// read did not see stays, for the next release or the prune.
+/// Delete the selected pins on `shas` (from [`pinned_shas`]) inside the caller's transaction and return
+/// the blobs they held. The blobs' `blob_refs` rows are locked first, in sha order, because a pin writer
+/// takes that row before its pin row and a pin deleted first would deadlock with it. Reading `shas`
+/// before the transaction is safe: a pin added after the read for a sha seen here is deleted or kept by
+/// the same rule as one added after an in-transaction read, and one for an unseen sha stays for the next
+/// release or the prune.
 pub(crate) async fn delete_pins_in(
-    conn: &mut sqlx::PgConnection,
-    sel: PinSelector<'_>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sel: &PinSelector<'_>,
+    shas: &[String],
 ) -> Result<Vec<String>, sqlx::Error> {
-    let (scope, tree, cutoff) = sel.binds();
-    let mut shas: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT sha256 FROM blob_pins WHERE ($1::text IS NULL OR scope = $1) \
-         AND ($2::text IS NULL OR tree = $2) AND ($3::bigint IS NULL OR pinned_at < $3)",
-    )
-    .bind(scope)
-    .bind(tree)
-    .bind(cutoff)
-    .fetch_all(&mut *conn)
-    .await?;
-    if shas.is_empty() {
-        return Ok(shas);
-    }
-    shas.sort();
     sqlx::query("SELECT sha256 FROM blob_refs WHERE sha256 = ANY($1) ORDER BY sha256 FOR UPDATE")
-        .bind(&shas)
-        .fetch_all(&mut *conn)
+        .bind(shas)
+        .fetch_all(&mut **tx)
         .await?;
-    sqlx::query_scalar(
-        "DELETE FROM blob_pins WHERE ($1::text IS NULL OR scope = $1) AND ($2::text IS NULL OR tree = $2) \
-         AND ($3::bigint IS NULL OR pinned_at < $3) AND sha256 = ANY($4) RETURNING sha256",
-    )
-    .bind(scope)
-    .bind(tree)
-    .bind(cutoff)
-    .bind(&shas)
-    .fetch_all(&mut *conn)
-    .await
+    let q = match *sel {
+        PinSelector::Release { scope, tree } => sqlx::query_scalar(
+            "DELETE FROM blob_pins WHERE scope = $1 AND ($2::text IS NULL OR tree = $2) AND sha256 = ANY($3) \
+             RETURNING sha256",
+        )
+        .bind(scope)
+        .bind(tree)
+        .bind(shas),
+        PinSelector::Expired { cutoff } => sqlx::query_scalar(
+            "DELETE FROM blob_pins WHERE pinned_at < $1 AND sha256 = ANY($2) RETURNING sha256",
+        )
+        .bind(cutoff)
+        .bind(shas),
+    };
+    q.fetch_all(&mut **tx).await
 }
 
 /// Delete each of `shas` that nothing holds: no reference, no code mark and no pin. It runs in the
@@ -565,7 +570,7 @@ pub(crate) async fn delete_pins_in(
 /// with them. The rows are locked in sha order, and the check is a separate, later statement so it sees
 /// a pin that committed while the lock was awaited. Returns what was freed.
 pub(crate) async fn reclaim_unheld_blobs_in(
-    conn: &mut sqlx::PgConnection,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     mut shas: Vec<String>,
 ) -> Result<crate::store::Reclaimed, sqlx::Error> {
     shas.sort();
@@ -575,7 +580,7 @@ pub(crate) async fn reclaim_unheld_blobs_in(
     }
     sqlx::query("SELECT sha256 FROM blob_refs WHERE sha256 = ANY($1) ORDER BY sha256 FOR UPDATE")
         .bind(&shas)
-        .fetch_all(&mut *conn)
+        .fetch_all(&mut **tx)
         .await?;
     let (blobs, bytes): (i64, i64) = sqlx::query_as(
         "WITH unheld AS ( \
@@ -586,7 +591,7 @@ pub(crate) async fn reclaim_unheld_blobs_in(
          SELECT count(*), COALESCE(sum(n), 0)::bigint FROM gone",
     )
     .bind(&shas)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut **tx)
     .await?;
     Ok(crate::store::Reclaimed { blobs: blobs.max(0) as u64, bytes: bytes.max(0) as u64 })
 }
@@ -686,6 +691,10 @@ impl Store for PgStore {
         })
     }
 
+    fn discard_writer_temp(&self, _pid: u32) -> io::Result<()> {
+        Ok(())
+    }
+
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
         let pool = self.backend.pool();
         let (scope, tree) = (scope.to_string(), tree.map(String::from));
@@ -699,10 +708,14 @@ impl Store for PgStore {
             }
             // The pins and the reclaim commit together: a release that dies between them leaves the pins
             // for the parent's release or the prune, never an unpinned blob nothing will visit.
+            // Most workers pinned nothing, so an empty release opens no transaction.
+            let sel = PinSelector::Release { scope: &scope, tree: tree.as_deref() };
+            let seen = pinned_shas(&pool, &sel).await.map_err(to_io)?;
+            if seen.is_empty() {
+                return Ok(crate::store::Reclaimed::default());
+            }
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let shas = delete_pins_in(&mut tx, PinSelector::Release { scope: &scope, tree: tree.as_deref() })
-                .await
-                .map_err(to_io)?;
+            let shas = delete_pins_in(&mut tx, &sel, &seen).await.map_err(to_io)?;
             #[cfg(test)]
             release_kill_point(&kill, ReleaseKillPoint::AfterPinDelete, &mut tx).await?;
             let freed = reclaim_unheld_blobs_in(&mut tx, shas).await.map_err(to_io)?;

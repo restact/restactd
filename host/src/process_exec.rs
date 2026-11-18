@@ -485,11 +485,13 @@ const WORKER_POLL_MS: u64 = 5;
 /// invalidation. Dropping without having fired fires it then.
 ///
 /// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
-/// reclaimed on every exit, including a kill that left no report.
+/// reclaimed on every exit, including a kill that left no report. It also removes the worker's blob temp
+/// files, by its pid, once the worker is gone.
 struct ReapGuard<'a> {
     store: &'a dyn crate::store::Store,
     fired: bool,
     blob_scope: &'a str,
+    worker_pid: u32,
 }
 
 impl ReapGuard<'_> {
@@ -502,6 +504,14 @@ impl ReapGuard<'_> {
                     target: crate::telemetry::facade::TARGET_STORE,
                     "worker blob pin release failed for {}: {e}",
                     self.blob_scope
+                );
+            }
+            // A worker killed inside a blob write leaves its temp file, which no pin or reference names.
+            if let Err(e) = self.store.discard_writer_temp(self.worker_pid) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "worker blob temp file removal failed for pid {}: {e}",
+                    self.worker_pid
                 );
             }
         }
@@ -832,7 +842,12 @@ impl ProcessExecutor {
         // every exit from this function must retire the parent's cached parse of it
         // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
-        let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false, blob_scope: &blob_scope };
+        let mut reap = ReapGuard {
+            store: self.inner.store().as_ref(),
+            fired: false,
+            blob_scope: &blob_scope,
+            worker_pid: child.id(),
+        };
 
         // Send the request and close stdin so the worker's `read_to_end` returns.
         match child.stdin.take() {

@@ -661,7 +661,7 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         Ok(None) => {}
         Err(e) => tracing::warn!(
             target: crate::telemetry::facade::TARGET_STORE_PG,
-            "{} reclaim_failed sql=\"expire blob pins\" err={e}",
+            "{} expire_failed sql=\"expire blob pins\" err={e}",
             crate::telemetry::facade::LOG_PG_PRUNE
         ),
     }
@@ -673,8 +673,13 @@ async fn prune_expired_pins(
     conn: &mut sqlx::PgConnection,
     cutoff: i64,
 ) -> Result<Option<crate::store::Reclaimed>, sqlx::Error> {
+    let sel = store::PinSelector::Expired { cutoff };
+    let seen = store::pinned_shas(&mut *conn, &sel).await?;
+    if seen.is_empty() {
+        return Ok(Some(crate::store::Reclaimed::default()));
+    }
     let mut tx = sqlx::Connection::begin(conn).await?;
-    let shas = store::delete_pins_in(&mut tx, store::PinSelector::Expired { cutoff }).await?;
+    let shas = store::delete_pins_in(&mut tx, &sel, &seen).await?;
     #[cfg(test)]
     if prune_kill_point(&mut tx).await {
         return Ok(None);

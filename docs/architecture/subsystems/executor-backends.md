@@ -97,15 +97,19 @@ Binary object values are deleted when nothing references them. The `Store` trait
 `put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
 code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
-on Mem and PostgreSQL). A pin is `(scope, tree)`: the process scope, or in an isolation worker the
+on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written blob
+files). A pin is `(scope, tree)`: the process scope, or in an isolation worker the
 `WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree pinned
-anything, and the parent releases the worker's whole scope after it reaps the worker on every exit
-class, because a killed worker cannot report what it wrote.
+anything, and the parent releases the worker's whole scope and removes its blob temp files after it reaps
+the worker on every exit class, because a killed worker cannot report what it wrote.
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
-  both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims before it removes the index entry, so a kill leaves an
-  entry the parent's scope release still visits. A live checkpoint creates
-  `store/locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
+  both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
+  before it removes the index entry, so a kill leaves an entry the parent's scope release still visits.
+  A worker killed inside a write leaves a `.tmp` file in `blobs/` or `state/`: the parent removes a dead
+  worker's blob temp files by the pid in their name, and the boot pass removes every one in both
+  directories. A live checkpoint creates `store/locks/blob-reclaim.hold`, which every reclaim path obeys
+  until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
   advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
@@ -114,7 +118,7 @@ class, because a killed worker cannot report what it wrote.
   unpinned blob nothing visits again.
 - **Mem:** a `blob_meta` map under its mutex.
 
-Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+Every `Store` wrapper must forward the five methods; the trait has no defaults for them.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
