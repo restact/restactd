@@ -90,6 +90,7 @@ fn drain(s: &dyn Store, parent: &str, after: Option<&str>, limit: usize) -> (Vec
 fn store_children_lists_direct_children_in_byte_order() {
     for b in backends() {
         let t = tag("sc1");
+        let _clean = b.scratch(&t);
         fixture(&*b.store, &t);
         let (got, _) = drain(&*b.store, &t, None, 100);
         assert_eq!(got, expected(&t), "{}: direct children, byte order, grandchildren and over-cap keys excluded", b.name);
@@ -100,6 +101,7 @@ fn store_children_lists_direct_children_in_byte_order() {
 fn store_children_pages_without_loss_or_repeat() {
     for b in backends() {
         let t = tag("sc2");
+        let _clean = b.scratch(&t);
         fixture(&*b.store, &t);
         // Children plus the two child segments that hold descendants (`a`, `s`), plus slack for the final page.
         let max_pages = expected(&t).len() + 2 + 2;
@@ -115,6 +117,7 @@ fn store_children_pages_without_loss_or_repeat() {
 fn store_children_honours_any_after() {
     for b in backends() {
         let t = tag("sc3");
+        let _clean = b.scratch(&t);
         fixture(&*b.store, &t);
         let all = expected(&t);
         let k = |s: &str| format!("{t}/{s}");
@@ -195,6 +198,7 @@ fn store_children_cost_is_children_not_store() {
 fn store_children_page_budget_resumes_after_a_skipped_subtree() {
     for b in backends() {
         let t = tag("sc5");
+        let _clean = b.scratch(&t);
         for i in 0..1030 {
             put(&*b.store, &format!("{t}/d{i:04}/x"));
         }

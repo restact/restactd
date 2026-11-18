@@ -51,6 +51,40 @@ pub(crate) struct Backend {
     _dir: Option<tempfile::TempDir>,
     #[cfg(feature = "postgres")]
     _pg: Option<PgGuard>,
+    #[cfg(feature = "postgres")]
+    pg: Option<Arc<crate::pg::PgBackend>>,
+}
+
+impl Backend {
+    /// Removes every object whose path starts with `tag` when dropped, on a PostgreSQL backend: that
+    /// database outlives the test and later suites list it, while the other stores die with it.
+    pub(crate) fn scratch(&self, tag: &str) -> Scratch {
+        Scratch {
+            tag: tag.to_owned(),
+            #[cfg(feature = "postgres")]
+            pg: self.pg.clone(),
+        }
+    }
+}
+
+/// See [`Backend::scratch`]. The drop runs on a failing test too, and asserts nothing under the tag is left.
+pub(crate) struct Scratch {
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    tag: String,
+    #[cfg(feature = "postgres")]
+    pg: Option<Arc<crate::pg::PgBackend>>,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        #[cfg(feature = "postgres")]
+        if let Some(pg) = &self.pg {
+            let left = crate::pg::test_support::remove_tagged(pg, &self.tag);
+            if !std::thread::panicking() {
+                assert_eq!(left.expect("remove the test's rows"), 0, "rows under {:?} outlive the test", self.tag);
+            }
+        }
+    }
 }
 
 /// The PostgreSQL leg shares ONE database across concurrently running tests, and
@@ -101,10 +135,10 @@ fn backends_with(
 ) -> (Vec<Backend>, Spare) {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut spare: Spare = None;
-    let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None, #[cfg(feature = "postgres")] _pg: None }];
+    let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None, #[cfg(feature = "postgres")] _pg: None, #[cfg(feature = "postgres")] pg: None }];
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = FsStore::open(dir.path()).expect("open FsStore");
-    v.push(Backend { name: "fs", store: Arc::new(fs), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None });
+    v.push(Backend { name: "fs", store: Arc::new(fs), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None, #[cfg(feature = "postgres")] pg: None });
     #[cfg(feature = "postgres")]
     {
         match std::env::var("RESTACT_DATABASE_URL") {
@@ -118,7 +152,8 @@ fn backends_with(
                 let mut all = ts::reserve((1 + spare_nodes) * ts::POOLS_WEIGHT);
                 let pg = ts::connect_in(all.split(ts::POOLS_WEIGHT), &url).expect("connect the PostgreSQL test backend");
                 spare = Some(all);
-                v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard) });
+                let node = crate::pg::test_support::node_of(&pg);
+                v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard), pg: Some(node) });
             }
             _ => {
                 assert!(

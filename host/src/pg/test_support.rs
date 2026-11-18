@@ -293,6 +293,37 @@ pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {
     sqlx::PgConnection::connect(url).await
 }
 
+/// The bare backend under a connected set, for a test that needs the pool.
+pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
+    pg.event_transport.backend().clone()
+}
+
+/// Delete every object whose path starts with `tag` in one statement, crediting each owner's count as
+/// `delete_attrs` does (the fixtures hold no blobs, so no bytes), and return the rows left under it.
+/// A row at a time holds the test's connection units long enough to starve the tests waiting for theirs.
+pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str) -> io::Result<i64> {
+    let pool = pg.pool();
+    let tag = tag.to_owned();
+    pg.block(async move {
+        let io = |e: sqlx::Error| io::Error::other(e.to_string());
+        sqlx::query(
+            "WITH gone AS (DELETE FROM object_attrs WHERE starts_with(object_path, $1) \
+             RETURNING CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END AS owner), \
+             by_owner AS (SELECT owner, count(*) AS n FROM gone WHERE owner IS NOT NULL GROUP BY owner) \
+             UPDATE object_counts c SET n = GREATEST(c.n - b.n, 0) FROM by_owner b WHERE c.owner = b.owner",
+        )
+        .bind(&tag)
+        .execute(&pool)
+        .await
+        .map_err(io)?;
+        sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1)")
+            .bind(&tag)
+            .fetch_one(&pool)
+            .await
+            .map_err(io)
+    })
+}
+
 /// Reserve, and make the thread's scope, `nodes` backends plus `lockers` raw connections.
 pub(crate) fn scope_for(nodes: u32, lockers: u32) -> Scope {
     scope(reserve(nodes * POOLS_WEIGHT + lockers))

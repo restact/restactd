@@ -91,6 +91,7 @@ fn measure(fault: &Arc<FaultStore>, exec: &WasmtimeExecutor, p: &str) -> (Vec<St
 fn shape_cost_does_not_list_the_store() {
     for b in backends() {
         let t = tag("shc");
+        let _clean = b.scratch(&t);
         let p = format!("{t}/p");
         let fault = FaultStore::new(b.store.clone());
         let exec = exec_over(&fault);
@@ -139,6 +140,7 @@ fn shape_cost_bound_skips_grandchildren_on_every_store() {
     // store cells through the shared helper.
     for b in backends().into_iter().filter(|b| b.name != "fs") {
         let t = tag("shb");
+        let _clean = b.scratch(&t);
         let p = format!("{t}/p");
         let fault = FaultStore::new(b.store.clone());
         let exec = exec_over(&fault);
@@ -169,6 +171,7 @@ fn shape_cost_bound_skips_grandchildren_on_every_store() {
 fn shape_cost_past_its_deadline_reads_nothing() {
     for b in backends() {
         let t = tag("shd");
+        let _clean = b.scratch(&t);
         let p = format!("{t}/p");
         let fault = FaultStore::new(b.store.clone());
         let exec = exec_over(&fault);
@@ -251,7 +254,9 @@ fn assert_no_read_after(name: &str, log: &[String], held: &str) {
 #[test]
 fn shape_cost_stops_at_the_deadline_between_children() {
     for b in backends() {
-        let p = format!("{}/p", tag("she"));
+        let t = tag("she");
+        let _clean = b.scratch(&t);
+        let p = format!("{t}/p");
         let fault = FaultStore::new(b.store.clone());
         let exec = Arc::new(exec_over(&fault));
         seed_children(&b, &p, 600);
@@ -270,7 +275,9 @@ fn shape_cost_stops_at_the_deadline_between_children() {
 #[test]
 fn shape_cost_stops_after_the_properties_read() {
     for b in backends() {
-        let p = format!("{}/p", tag("shp"));
+        let t = tag("shp");
+        let _clean = b.scratch(&t);
+        let p = format!("{t}/p");
         let fault = FaultStore::new(b.store.clone());
         let exec = Arc::new(exec_inheriting(&fault));
         seed_children_without_policy(&b, &p, 5);
@@ -287,7 +294,9 @@ fn shape_cost_stops_after_the_properties_read() {
 #[test]
 fn shape_cost_stops_before_evaluating_a_child() {
     for b in backends() {
-        let p = format!("{}/p", tag("shv"));
+        let t = tag("shv");
+        let _clean = b.scratch(&t);
+        let p = format!("{t}/p");
         let fault = FaultStore::new(b.store.clone());
         let exec = Arc::new(exec_inheriting(&fault));
         seed_children_without_policy(&b, &p, 5);

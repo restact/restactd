@@ -156,16 +156,15 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
 fi
 say "Database: $RESTACT_DATABASE_URL"
 
-# Per-process psql (only used to TRUNCATE between phases when we own the container).
+# Empty the database between phases, over pg_sql: our own container, or CI's service container.
 truncate_all() {
-  [ -n "$PG_CONTAINER" ] || return 0
   # blob_refs and blob_pins join the list once their migration has run, in the same statement so a
   # foreign key between them and `blobs` cannot refuse the truncate.
-  docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
+  pg_sql \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
      DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
      BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
-     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
+     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null
 }
 
 # Without a container of our own (CI's service container), a psql on PATH or, failing that, the
@@ -457,8 +456,7 @@ done
 
 # Windowed variant (ADR-0057): the rollover is judged by the DB clock, so a tenant
 # tripped cluster-wide recovers on EVERY node once the window elapses — no restart.
-# Uses its OWN subject: truncate_all is a no-op against a CI service container (no
-# docker exec), so reusing charlie would inherit Phase B's over-cap tally.
+# Uses its OWN subject, so Phase B's over-cap tally for charlie cannot carry over.
 say "Phase B2: windowed cluster-wide quota (cap=2, window=3s; fresh subject 'dora')"
 truncate_all
 DORA=$(mint dora)
@@ -1458,7 +1456,7 @@ if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
 else
   for mode in "" "RESTACT_ISOLATION=process"; do
     lbl="${mode:-in-process}"
-    # truncate_all is a no-op against CI's service container, so each pass uses its own object, topic
+    # Each pass uses its own object, topic
     # and verb: a second pass on the first pass's object would be an update, and a host onChange is
     # then correctly on the stream.
     o_pass=$(( ${o_pass:-0} + 1 )); T="evpg/t$o_pass"; V="evpgv$o_pass"
@@ -1496,7 +1494,7 @@ q_put() { # NODE TOKEN PATH JSON
 }
 for mode in "" "RESTACT_ISOLATION=process"; do
   lbl="${mode:-in-process}"
-  # truncate_all is a no-op against CI's service container, so each pass uses its own paths.
+  # Each pass uses its own paths.
   q_pass=$(( ${q_pass:-0} + 1 )); D="belld$q_pass"; TR="bellt$q_pass"
   truncate_all
   start_two $mode || exit 2
@@ -2029,8 +2027,7 @@ t_blob() { # <desc> <present|absent> <sha>
   local want=0 n; [ "$2" = present ] && want=1; n=$(t_count "$3")
   [ "$n" = "$want" ] && ok "V: $1" || bad "V: $1 (blobs rows for $3: '$n', want $want)"
 }
-# Both checks look at this phase's own rows only: CI supplies the database, truncate_all is then a no-op,
-# and Phase P (restactd#999) deliberately leaves media/p999 naming a deleted blob.
+# Both checks look at this phase's own rows only, because Phase P (restactd#999) deliberately leaves media/p999 naming a deleted blob.
 t_closed() { # I1: no object this phase wrote names a blob that has no row
   local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.object_path LIKE 'gct/%' AND o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
   [ "$n" = 0 ] && ok "V: I1 $1: every stored reference has its blob row" || bad "V: I1 $1: $n reference(s) name an absent blob ($n)"
