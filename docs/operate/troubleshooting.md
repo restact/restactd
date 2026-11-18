@@ -79,6 +79,44 @@ If the lock file itself cannot be opened (wrong permissions, or a directory or s
 
 A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore --from <source>`, with the snapshot directory the interrupted restore used, to complete or roll it back. The refusal message names that directory.
 
+### Refuses to start over the identity key
+
+Pairwise caller identity needs a per-store key ([Identity key](../configuration.md#identity-key)). A store with no data creates it and boots. Otherwise the boot refuses in these cases, each with a `fatal:` line that names its remedy.
+
+The store's data was written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for:
+
+```text
+fatal: identity mode: this store's data was written under the pairwise identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for real. Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run `restactd identity-key mode real`, which changes every identifier verbs read.
+```
+
+Put the setting back, or switch the record on purpose with the server stopped ([The identity key](storage.md#the-identity-key)). Switching changes every identifier verbs read.
+
+The store holds data but never had a key (written by a build before the feature):
+
+```text
+fatal: identity key: this store holds data but has never had an identity key (it was written by a build before pairwise identity). Stop the server and run `restactd identity-key create`, or set RESTACT_IDENTITY_DISCLOSE_REAL=1 to keep giving verbs the real identity.
+```
+
+Run `restactd identity-key create` ([The identity key](storage.md#the-identity-key)) with the server stopped, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1` to keep real identities. With a new key, verbs read pairwise identifiers, so a verb that stored a real subject and compares it with `subject()` no longer matches; disclose instead if such verbs must keep working.
+
+The key is missing, but a key id shows one existed:
+
+```text
+fatal: identity key: this store's data was written under an identity key that is missing. Put it back from a backup (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key instead, which changes every identifier verbs have stored.
+```
+
+The key present is not the one the data was written under:
+
+```text
+fatal: identity key: this store's data was written under a different identity key than the one present. Put the matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every identifier verbs have stored.
+```
+
+Restore the right key from your backup; `--replace` is the last resort, since every identifier a verb stored under its caller changes. A key file that is not a regular file owned by the server's user, with no group or other permission bits and exactly 32 bytes, refuses boot in every case. With `RESTACT_IDENTITY_DISCLOSE_REAL=1` a missing key does not refuse on a store recorded as real or with no recorded mode: the host boots without one and logs a `warning:`. On a store recorded as pairwise, run `restactd identity-key mode real` first.
+
+A mode record that is neither `pairwise` nor `real` (a damaged `store/identity.mode`) refuses boot too, and the line names `restactd identity-key mode <pairwise|real>`, which overwrites it with the mode the data was written under.
+
+A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
+
 ### Refuses to start over an authentication setting
 
 A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:
@@ -212,7 +250,7 @@ With `RESTACT_SEND_BUFFER_BYTES` at its default of 64 KiB the kernel no longer g
 
 ### Event streams report a `gap`
 
-A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
+A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. No `gap` says how many events were missed. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
 
 ### `414` on a deploy
 
@@ -281,7 +319,7 @@ With the ancestor-creation guard on, nobody may create an object above something
 3. For a claimed ancestor or an orphan definition in the audit, `POST /admin/reown` the ancestor to its rightful owner. With the server stopped, or no `RESTACT_ADMIN_REOWN` subject, run `restactd reown` instead (see [Move ownership offline](storage.md#move-ownership-offline)). An orphan definition is reowned with `subtree: true`, or by reowning its anchor path, which also selects the deployments anchored there. Reown pauses the object's lifecycle hooks and withdraws runs-as-owner.
 4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
 
-A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer.
+A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer. On the filesystem store the check reads each object below the path, so a create above very many existing objects can also answer `504` `timeout` when the check outlives the request or verb deadline; the remedy is the same as for the bound.
 
 ### `500 verb-unlinkable` when invoking a verb
 
@@ -300,6 +338,10 @@ The stored component imports an interface this host no longer provides, or provi
 A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component.
 
 A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
+
+### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
+
+A call to a verb that worked before answers `503 unavailable` with `Retry-After`, or a write succeeds but its `onCreate`, `onChange` or `onDelete` hook logged a failure. The host keeps compiled components loaded only up to `RESTACT_LOADED_COMPONENTS_MAX_BYTES` and drops the least recently used for space, so a verb or hook that was dropped is loaded again at its next use. With the disk compile cache on that is a quick open that takes no compile slot. With `RESTACT_COMPILE_CACHE_DIR=off`, or the entry gone from disk, the reload compiles, takes a turn in the deploy queue and, if no slot comes free before the request deadline, answers the same busy `503`; a hook that waited too long is logged and the write stays committed. Retry, then check the boot line `loaded components: up to N bytes per process; runners pinned: M bytes` against how many verbs you deploy and call (see [Performance](performance.md#sizing)); raise the variable, or turn the disk cache on. A reload is never charged to a fuel or call quota.
 
 ### `500 invalid-verb-response` from an HTTP verb
 
@@ -411,7 +453,7 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 
 | Status | `restact_code` | Cause |
 |---|---|---|
-| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled` or `gc types are disallowed`), or declares a component-typed import or an instance-export alias of a component (the detail names the construct), or compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (the detail names which limit fired and both numbers; split the component, raise `RESTACT_MAX_COMPONENT_FUNCTIONS`, or flatten deeply nested instantiation, which a fixed limit of 2048 component instances caps; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
+| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled` or `gc types are disallowed`), or declares a component-typed import or an instance-export alias of a component (the detail names the construct), or compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (the detail names which limit fired and both numbers; split the component, raise `RESTACT_MAX_COMPONENT_FUNCTIONS`, or flatten deeply nested instantiation, which a fixed limit of 2048 component instances caps; see [An invalid component](../reference/errors.md#an-invalid-component)), or compiles to something the host cannot keep loaded within its memory bound for one component, 128 MiB (the detail says `the compiled component needs more memory to keep loaded than this host allows`; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
 | `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
 | `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |
@@ -434,7 +476,7 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up a cap; the `detail` names the dimension. For calls and fuel (`RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL`), `RESTACT_QUOTA_WINDOW_SECS` makes the cap a per-window budget that resets with the window. Without a window the cap is a lifetime total: on the in-memory and filesystem stores it clears when the host restarts, on PostgreSQL it persists in the database until the state is reset. Storage bytes, the object count and the deployed-verb count (`RESTACT_QUOTA_STORAGE_BYTES`, `RESTACT_QUOTA_OBJECTS`, `RESTACT_QUOTA_VERBS`) are never windowed; they cap what an owner holds, so deleting or overwriting objects, blobs or verbs frees budget. A deploy of a new route over the verb cap gets this `429`; redeploying an existing route is never refused. |
 | `429` | `quota` | `too many of this caller's requests are running on this node; retry when one finishes` | The caller already has its maximum number of verbs or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`; `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` for anonymous callers when authentication is configured). It carries `Retry-After: 1`; retry when one of the caller's calls finishes, or raise the cap. |
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
-| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). |
+| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). A JavaScript verb also gets it when it exhausts the runner's own 24 MiB script heap, with `script heap limit exceeded` (or `memory limit exceeded` when the store limit binds first); raising `mem_mb` does not raise that heap, so shrink what the script holds. |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
 | `429` | `quota` | `too many requests from unauthenticated callers are in progress; retry later` | Authentication is configured and unauthenticated requests already hold their share of the request slots (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, half of `RESTACT_MAX_INFLIGHT` by default). The request did nothing, so retry after `Retry-After: 1`. A request with a bad or expired token counts as unauthenticated and can get this instead of a `401`. If your real clients are unauthenticated, raise the share or set it to `off`. |
 | `429` | `quota` | `the server's buffer for request bodies from unauthenticated callers is full; retry later` | The same, for the body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`, half of the budget by default). |

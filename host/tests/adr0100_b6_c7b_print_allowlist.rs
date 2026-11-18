@@ -142,6 +142,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli.rs", r#"eprintln!("restactd checkpoint: {msg}")"#, "checkpoint failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd restore: {msg}")"#, "restore failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli/audit.rs", r#"eprintln!("restactd audit: warning: RESTACT_ADMIN_REOWN refused: {reason}; no owner is marked exempt")"#, "audit ancestry warning line (restact#392), a one-shot subcommand with no subscriber"),
+    ("src/cli.rs", r#"eprintln!("restactd identity-key: {msg}")"#, "identity-key create and mode result and refusal line (ADR-0173 D3), never key bytes, a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd audit: {msg}")"#, "audit ancestry failure line (restact#392), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprintln!("restactd reown: {msg}")"#, "reown failure, declined-prompt, secrets-mount and nothing-matched lines (restact#392, ADR-0131 D7), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprint!("Move {}"#, "reown confirmation prompt on a terminal (restact#392, ADR-0131 D1)"),
@@ -177,6 +178,9 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} fds="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} read {path}: "#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{who} confinement probe: fds={}", open_fds())"#, "debug-builds-only descriptor line a compile or probe child prints first, for the inherited-descriptor tests (ADR-0177)"),
+    ("src/confine.rs", r#"eprintln!("{l}")"#, "debug-builds-only: the server passes on the boot probe child's descriptor line from the stderr it drains (ADR-0177)"),
+    ("src/main.rs", r#"eprintln!("fatal: {e}")"#, "rule P: the binary cannot mark inherited descriptors close-on-exec, before the CLI or any subscriber exists (ADR-0119 D7)"),
     (
         "src/telemetry.rs",
         ".with_writer(std::io::stderr)",

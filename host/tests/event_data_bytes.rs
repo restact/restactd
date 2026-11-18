@@ -211,7 +211,7 @@ fn gap_on_resume(isolation: bool) {
     let data = resumed.lines().find_map(|l| l.strip_prefix("data:")).unwrap();
     let v: Value = serde_json::from_str(data.trim()).unwrap();
     assert_eq!(v["$publisher"]["kind"], "host");
-    assert!(v["missed"].as_u64().unwrap() > 0, "{v}");
+    assert!(v.get("missed").is_none(), "no gap carries a count: {v}");
 }
 both_backends!(resume_behind_the_ring_gets_a_gap_frame, gap_on_resume);
 

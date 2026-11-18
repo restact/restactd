@@ -14,6 +14,7 @@ sources:
   - path: host/src/worker.rs
   - path: host/src/process_exec.rs
   - path: host/cwasm/src/lib.rs
+  - path: host/cwasm/src/inherited_fds.rs
   - path: host/src/wasm_exec/lifecycle.rs
   - path: host/src/wasm_exec/component_count.rs
   - path: host/src/boot.rs
@@ -28,8 +29,12 @@ sources:
 (`Component::from_binary`, ADR-0119). Around it are two layers.
 
 **The sealed cache.** `restact-cwasm` (`host/cwasm`) seals a serialized artifact under an HMAC key and opens it
-only after the tag verifies; it holds the workspace's one `unsafe` call. The tag covers the label, an engine
-fingerprint, the SHA-256 of the component bytes and the artifact. The fingerprint is Wasmtime's compatibility
+only after the tag verifies; it holds the workspace's two reviewed `unsafe` sites: that open, and the startup step that marks inherited descriptors close-on-exec (`inherited_fds.rs`). An entry is `RACWCC2\n`, the tag, a
+two-byte census length, the census (at most 1,024 bytes) and the artifact. The tag covers the header, a versioned label, an engine
+fingerprint, the SHA-256 of the component bytes, the length, the census and the artifact. `seal` hands its own
+serialization to a census closure and refuses the entry when the closure refuses; `open` runs an admit closure on the
+verified census before it deserializes anything. An entry in the old format has another header and is rejected, so it
+recompiles. The fingerprint is Wasmtime's compatibility
 hash plus the dense-image guarantee, which changes the artifact but sits outside that hash. `reseal` re-tags an
 entry under a second key in place, and only after the first tag verified.
 
@@ -44,7 +49,9 @@ in-process it is best-effort, and only an explicit `off` removes it. A failed `r
 and a memory map that cannot be read exits it with 9. Not covered: MPTCP, UDP and SCTP, since the seccomp filter is the
 worker's and the server's own compile child has none. A worker's child follows the worker's decision (`Apply` is `required`,
 `Skip` is off, `Undecided` is `required`). It runs the function count, compiles, refuses an artifact over
-the 64 MiB entry cap, seals under a key made for that one compile and writes one frame. The parent reads the
+the 64 MiB artifact cap, takes the census of its artifact and refuses a component charged above the ceiling (reason
+byte 6, `charge`; ADR-0168), seals under a key made for that one compile and writes one frame. A sealed entry may be
+1,066 bytes longer than the artifact cap, and every length check of one adds that. The parent reads the
 frame length-first, reseals it under the cache key, opens it and writes the entry only if it opens, so the parent parses none of
 the upload. The driver holds the child in a guard that kills and reaps it on any unwind, before the slot lease
 is released. A breach ends the child and the deploy answers `400 invalid-component` naming the limit.
@@ -53,7 +60,9 @@ An executor built directly compiles in-process; `CompileMode::Child` is the seam
 parent runs the child twice in probe mode (`boot::decide_compile_probe`): a loose probe must commit memory, a
 tight one must be refused it, and the fingerprints must match.
 
-**A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha and the others wait for it up to their own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. A refusal is remembered in a lazy negative cache apart from the deploy one (`lazy::Negative`: `Memory` in an executor of its own, `Files` for an isolation worker): refused and memory for ten minutes, cpu for a minute after two in a row, and a cpu refusal never replaces a live refused or memory one. The entry is written after the executor's cache is updated and the followers are released, and before the leader's slot frees, so a worker that waited for the slot finds the entry.
+**A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha and the others wait for it up to their own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. A refusal is remembered in a lazy negative cache apart from the deploy one (`lazy::Negative`: `Memory` in an executor of its own, `Files` for an isolation worker): refused and memory for ten minutes, cpu for a minute after two in a row, and a cpu refusal never replaces a live refused or memory one. The entry is written after the executor's cache is updated, before the leader's slot frees and before the followers are released, so a worker that waited for the slot or a follower whose lookup misses finds it.
+
+**A reload.** A component the loaded-component cache once held and let go is a reload, not a first use. One that must compile takes no priority: it is one shared item in the scheduler, queued in the FIFO of every key waiting on that sha and exempt from the queue bounds. In the first of those keys' turns, that key's waiter with the most time left runs the compile and the entry is charged to the key. Pick, leave and removal are one critical section, so a picked waiter runs to its end. A built, refused, memory or cpu outcome goes to every waiter. A crash or a deadline end shares nothing: the item goes to the back of the failing key's FIFO only and keeps its place in the others. A waiter gives up by the same wait rule as a deploy, except that one waiting on a compile already running waits up to its deadline. The disk open that precedes a compile is single-flighted too. A reload's run holds its slot until its entry is stored. A waiter past its wait rule is never picked to run the item, so when a run fails unshared and nobody left can run it, the item leaves the queues and those waiters answer busy at once.
 
 **Isolation workers.** Under `RESTACT_ISOLATION=process` the parent makes an instance (`compile_cache/instance.rs`): `slots/<id>/` and `refused/<id>/` under the cache root, kept alive by an exclusive `flock` on `slots/<id>/alive` and swept at the next boot once the owner has exited (an `alive` file that cannot be opened is skipped, never swept). An unusable root refuses boot (ADR-0164 amendment). The parent's `Scheduler::with_slot_files` gives each `Lease` a lock on one of `slots/<id>/compile-<i>.lock` (`compile_cache/slots.rs`), so a worker's compile and the parent's draw from one pool. Each request hands the worker a `WireCompile` (limits, pool size, instance id, the compile-child binary the parent resolved, the request deadline); `worker.rs` installs the child mode, a `SlotFiles` pool and `markers::Markers` over `refused/<id>/`, and refuses a hand-over it cannot install rather than compiling in its own process. A worker's first-use compile stops at the earlier of the request's and its own deadline.
 

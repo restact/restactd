@@ -656,6 +656,8 @@ const PROBE_WALL: std::time::Duration = std::time::Duration::from_secs(15);
 /// The probe child's entry. It never returns; stdout carries the one report line and nothing else.
 pub(crate) fn probe_child_main() -> ! {
     use std::io::{Read, Write};
+    #[cfg(debug_assertions)]
+    crate::worker::print_fds_probe("boot probe child");
     // The parent kills the child at its deadline; this covers a parent that dies first.
     die_with_parent();
     let outcome = (|| -> Result<ApplyStatus, String> {
@@ -694,6 +696,10 @@ pub(crate) fn probe_apply(exe: &Path, plan: &ConfinePlan) -> Result<(), String> 
     if let Some(v) = std::env::var_os(TEST_SEAM_VAR) {
         cmd.env(TEST_SEAM_VAR, v);
     }
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os(crate::worker::TEST_PROBE_VAR) {
+        cmd.env(crate::worker::TEST_PROBE_VAR, v);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("cannot start the boot probe ({}): {e}", exe.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         // A write error means the child already exited; its status below says why.
@@ -730,6 +736,11 @@ pub(crate) fn probe_apply(exe: &Path, plan: &ConfinePlan) -> Result<(), String> 
     };
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
+    // The child's stderr is drained here, so a test probe's line is passed on to the server's own.
+    #[cfg(debug_assertions)]
+    if std::env::var_os(crate::worker::TEST_PROBE_VAR).is_some() {
+        err.lines().filter(|l| l.starts_with("boot probe child confinement probe:")).for_each(|l| eprintln!("{l}"));
+    }
     let status = status?;
     let why = err.trim();
     if !status.success() {

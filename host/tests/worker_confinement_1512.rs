@@ -99,9 +99,11 @@ fn refuses(env: &[(&str, &str)], needle: &str) {
     assert!(text.contains(needle), "the refusal names {needle:?} for {env:?}; log: {text}");
 }
 
-/// Landlock present on the machine running the test (the same probe the host uses, seen from outside).
+/// Landlock present on the machine running the test.
 fn landlock_here() -> bool {
-    std::fs::read_to_string("/sys/kernel/security/lsm").map(|s| s.contains("landlock")).unwrap_or(false)
+    // Asks the kernel, as the host's own probe does, rather than reading securityfs, which a container rarely mounts.
+    use landlock::{Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, ABI};
+    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_all(ABI::V1)).is_ok()
 }
 
 #[test]
@@ -125,7 +127,7 @@ fn worker_line(log: &str) -> Option<&str> {
 #[test]
 fn required_under_process_isolation_boots_and_the_boot_line_lists_the_rights() {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "required")]);
@@ -140,7 +142,7 @@ fn required_under_process_isolation_boots_and_the_boot_line_lists_the_rights() {
 #[test]
 fn the_default_under_process_isolation_is_required() {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process")]);
@@ -186,7 +188,7 @@ const PROBE_APPLY_FAILS: (&str, &str) = ("RESTACT_TEST_CONFINEMENT_UNAVAILABLE",
 #[test]
 fn required_refuses_when_the_boot_probe_cannot_apply_the_real_plan() {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return;
     }
     refuses(&[("RESTACT_ISOLATION", "process"), (VAR, "required"), PROBE_APPLY_FAILS], VAR);
@@ -196,7 +198,7 @@ fn required_refuses_when_the_boot_probe_cannot_apply_the_real_plan() {
 #[test]
 fn best_effort_warns_and_boots_unconfined_when_the_boot_probe_cannot_apply() {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), PROBE_APPLY_FAILS]);
@@ -221,7 +223,7 @@ const SECCOMP_UNAVAILABLE: (&str, &str) = ("RESTACT_TEST_CONFINEMENT_UNAVAILABLE
 #[test]
 fn required_refuses_when_the_socket_filter_cannot_install() {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return;
     }
     refuses(&[("RESTACT_ISOLATION", "process"), (VAR, "required"), SECCOMP_UNAVAILABLE], "seccomp");
@@ -231,7 +233,7 @@ fn required_refuses_when_the_socket_filter_cannot_install() {
 #[test]
 fn best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it() {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), SECCOMP_UNAVAILABLE]);
@@ -246,7 +248,7 @@ fn best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it() {
 #[test]
 fn a_filter_that_installs_is_named_on_the_boot_line() {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return;
     }
     let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "required")]);

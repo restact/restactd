@@ -196,7 +196,7 @@ fn first_load_writes_a_private_entry_under_a_private_root_with_a_32_byte_key() {
     let comp = exec.compile(&wasm).unwrap();
     let engine = comp.engine().clone();
     let fpr = restact_cwasm::Fingerprint::of(&engine);
-    restact_cwasm::open(&engine, cfg.key(), &fpr, &sha_raw(&wasm), &std::fs::read(&entry).unwrap())
+    restact_cwasm::open(&engine, cfg.key(), &fpr, &sha_raw(&wasm), &std::fs::read(&entry).unwrap(), |_, _| Ok::<_, String>(()))
         .expect("the stored entry verifies under the resolved key");
 }
 
@@ -337,7 +337,7 @@ fn an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a() {
             let engine = executor(tempfile::tempdir().unwrap().path(), &cfg).compile(&b).unwrap().engine().clone();
             let comp_b = wasmtime::component::Component::from_binary(&engine, &b).unwrap();
             let fpr = restact_cwasm::Fingerprint::of(&engine);
-            let sealed = restact_cwasm::seal(cfg.key(), &fpr, &sha_raw(&b), &comp_b).unwrap();
+            let sealed = restact_cwasm::seal(cfg.key(), &fpr, &sha_raw(&b), &comp_b, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
             std::fs::write(&pa, sealed).unwrap();
         }
         let e2 = executor(data.path(), &cfg);
@@ -361,7 +361,7 @@ fn an_entry_sealed_under_another_key_is_rejected_and_recompiled() {
     let fpr = restact_cwasm::Fingerprint::of(&engine);
     let attacker: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(13).wrapping_add(1)).collect();
     let attacker = restact_cwasm::CacheKey::from_bytes(&attacker).unwrap();
-    let planted = restact_cwasm::seal(&attacker, &fpr, &sha_raw(&wasm), &comp).unwrap();
+    let planted = restact_cwasm::seal(&attacker, &fpr, &sha_raw(&wasm), &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
     let path = entry_path(cfg.root(), &wasm);
     std::fs::write(&path, &planted).unwrap();
 
@@ -387,19 +387,29 @@ fn a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal() {
         use hmac::{Hmac, KeyInit, Mac};
         let garbage = b"not a serialized component";
         let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(cfg.key().as_bytes()).unwrap();
-        mac.update(b"restact-compile-cache-v1");
+        // A census the host admits, so wasmtime is what refuses the artifact.
+        let census = crate::wasm_exec::component_charge::census_of(&comp.serialize().unwrap()).unwrap().encode();
+        let len = (census.len() as u16).to_le_bytes();
+        mac.update(b"RACWCC2\n");
+        mac.update(b"restact-compile-cache-v2");
         mac.update(fpr.as_bytes());
         mac.update(&sha_raw(&wasm));
+        mac.update(&len);
+        mac.update(&census);
         mac.update(garbage);
-        let mut v = b"RACWCC1\n".to_vec();
+        let mut v = b"RACWCC2\n".to_vec();
         v.extend_from_slice(&mac.finalize().into_bytes());
+        v.extend_from_slice(&len);
+        v.extend_from_slice(&census);
         v.extend_from_slice(garbage);
         v
     };
-    // Prove the forgery is what the test claims: the tag verifies and only the artifact is refused.
+    // Prove the forgery is what the test claims: the tag verifies, the host's admit accepts the census, and only
+    // the artifact is refused.
+    let admit = crate::wasm_exec::component_charge::CensusPolicy::default();
     assert!(
         matches!(
-            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed),
+            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed, |c, n| admit.admit(c, n).map(|_| ())),
             Err(restact_cwasm::Error::Artifact(_))
         ),
         "the hand-forged entry must pass the tag check and fail in wasmtime"
@@ -459,7 +469,7 @@ fn an_operator_key_is_used_instead_of_the_default_and_no_default_key_is_created(
     let fpr = restact_cwasm::Fingerprint::of(comp.engine());
     let entry = std::fs::read(entry_path(&root, &wasm)).unwrap();
     let operator = restact_cwasm::CacheKey::from_bytes(&(0..64u8).collect::<Vec<_>>()).unwrap();
-    restact_cwasm::open(comp.engine(), &operator, &fpr, &sha_raw(&wasm), &entry).expect("sealed under the operator key");
+    restact_cwasm::open(comp.engine(), &operator, &fpr, &sha_raw(&wasm), &entry, |_, _| Ok::<_, String>(())).expect("sealed under the operator key");
 }
 
 #[test]
@@ -567,7 +577,7 @@ fn two_hosts_resolving_one_new_root_at_once_agree_on_one_key() {
     let engine = wasmtime::Engine::default();
     let fpr = restact_cwasm::Fingerprint::of(&engine);
     let comp = wasmtime::component::Component::from_binary(&engine, &tiny("probe")).unwrap();
-    let probe = |c: &CompileCacheConfig| restact_cwasm::seal(c.key(), &fpr, &[9u8; 32], &comp).unwrap();
+    let probe = |c: &CompileCacheConfig| restact_cwasm::seal(c.key(), &fpr, &[9u8; 32], &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
     let first = probe(&cfgs[0]);
     assert!(cfgs.iter().all(|c| probe(c) == first), "the loser reads the winner's key file");
     let mut names: Vec<String> = std::fs::read_dir(&root)
@@ -1316,7 +1326,7 @@ mod bound {
     }
 
     pub(super) fn load(cache: &CompileCache, engine: &wasmtime::Engine, bytes: &[u8]) -> Component {
-        let c = load_component(Some(cache), engine, bytes).expect("a bound never fails the call");
+        let (c, _) = load_component(Some(cache), engine, bytes).expect("a bound never fails the call");
         let exports: Vec<String> = c.component_type().exports(engine).map(|(n, _)| n.to_string()).collect();
         assert_eq!(exports.len(), 1, "the call got a working component: {exports:?}");
         c
@@ -2376,7 +2386,7 @@ mod bound {
     /// `bytes` sealed for `cache`, as a compile with no cache seals it.
     fn seal_for(cfg: &CompileCacheConfig, cache: &CompileCache, engine: &wasmtime::Engine, bytes: &[u8]) -> Vec<u8> {
         let component = Component::from_binary(engine, bytes).unwrap();
-        restact_cwasm::seal(cfg.key(), cache.fingerprint(), &sha_raw(bytes), &component).unwrap()
+        restact_cwasm::seal(cfg.key(), cache.fingerprint(), &sha_raw(bytes), &component, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap()
     }
 
     #[test]
@@ -2707,7 +2717,7 @@ mod needs_new_api {
         let dir = fpd(&first);
         let path = path_of(&dir, &w);
         let component = wasmtime::component::Component::from_binary(&engine, &w).unwrap();
-        let sealed = restact_cwasm::seal(cfg.key(), first.fingerprint(), &sha_raw(&w), &component).unwrap();
+        let sealed = restact_cwasm::seal(cfg.key(), first.fingerprint(), &sha_raw(&w), &component, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
         let hex = sha_hex(&w);
 
         // The caller missed, but the entry exists by the time the write takes the lock: skip.

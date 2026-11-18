@@ -1,12 +1,14 @@
 ---
 status: accepted
 summary: >-
-  Listings, ?meta, discovery, /openapi.json, :verb property reads, event subscribes, a webhook's pre-signature
-  reads and the /mcp facet's list tools take a read permit before their blocking store read and keep it until the
-  read ends, even if the request is dropped. RESTACT_MAX_BLOCKING_READS, 64 per node; a 1 s wait, then 503. Under
-  authentication anonymous callers share half, 429 when full.
+  Listings, ?meta, discovery, /openapi.json, :verb property reads, event subscribes (an open stream's per-event
+  gate reads too, which wait), a webhook's pre-signature reads and the /mcp list tools take a read permit before
+  their blocking store read. RESTACT_MAX_BLOCKING_READS, 64 per node; a 1 s wait, then 503. Anonymous callers
+  share half under authentication, 429 when full.
 ---
 # ADR-0175 — A bound on concurrent blocking store reads
+
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): an open stream's per-event gate also reads the authorization floor of an event its read check admits, under the same permit.
 
 **Status.** Accepted 2026-11-17. **Feature token:** none; this is host capacity, like `RESTACT_MAX_WASM_INFLIGHT`.
 **Driven by:** a pre-release finding that a caller with no credential can start store reads faster than they finish,
@@ -70,7 +72,17 @@ early after too many ancestor reads) does not limit how many reads run at once.
      the replay-floor read and, with `?scope=subtree`, the subtree stream's head read are held under one permit, taken
      once before the gate and released when the last of them returns, not when the stream ends. A host topic
      (`@host/...`) has no object to gate, but its head and floor reads hit the same shared log, so it takes a permit
-     too, after its authentication check, so an unauthenticated caller learns nothing of how busy the node is;
+     too, after its authentication check, so an unauthenticated caller learns nothing of how busy the node is. An open
+     stream's per-event gate reads (a `get_attrs` per delivered event and the ancestor walk under inheritance, then, for
+     an event the read admits, the authorization floor: the object again, the same walk and a tombstone read per walked
+     ancestor; for the object topic and for `?scope=subtree`) each run on the blocking pool under their own permit. A stream cannot
+     be refused mid-body, so it waits for its permit (and an anonymous stream for its share slot) with no deadline, one event at a time, and the wait holds no
+     thread. An event that needs no store read (a host topic, a trim gap, an `onDelete`, which is decided from the read
+     set it carries, an event the deletion floor (ADR-0156) drops, and a lag signal) takes no permit, and neither
+     does the replay's `onDelete` re-gate. The deletion floor is tested again after the gate's read, since the
+     read judges the event against the object as it is by then, which a re-creator may own after a delete; the
+     deletion boundary is recorded before a delete removes anything, so a read that saw the object gone or re-created
+     finds the floor already raised. A gate read that fails withholds its event and the stream gets a `gap`;
    - a webhook delivery's reads before its signature is verified: the execute check (its `readers:` matchers read the
      store) and the secret-reference read. Both run under one permit, held across the two hops and released before
      the signature check and the run. A delivery is anonymous until its signature verifies, and any sender can start
@@ -84,8 +96,8 @@ early after too many ancestor reads) does not limit how many reads run at once.
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
    listing, delegation and sub-tokens at the facet), immediately before the hop. The data-plane `GET` of one object
-   and the facet's `get_object` keep their wasm permit. An open event stream holds no permit after its subscribe
-   reads. Invocations keep theirs. The management writes keep what they
+   and the facet's `get_object` keep their wasm permit. An open event stream holds no permit between its events.
+   Invocations keep theirs. The management writes keep what they
    have: a wasm permit for the three that validate a source (ADR-0123), none for the rest, and all of them are refused
    to an anonymous caller once authentication is configured. The `/readyz` ping takes no permit, since one ping at a
    time serves every concurrent probe.
@@ -93,9 +105,11 @@ early after too many ancestor reads) does not limit how many reads run at once.
    `unavailable`, `Retry-After: 1` and a detail that names no number. One second absorbs a burst of healthy reads: at
    64 permits and 5 ms a read, about 12,800 reads a second clear. It is also short enough that a caller learns quickly
    that the node is saturated. The validating management writes wait 5 s and then answer `503` the same way; a read
-   is cheaper to retry, so its wait is shorter. The wait is a constant, not a variable.
+   is cheaper to retry, so its wait is shorter. The wait is a constant, not a variable. An open
+   stream's per-event gate is the exception (decision 2): it waits without a deadline.
 4. **The anonymous share.** When authentication is configured, an anonymous read also takes a slot from an anonymous
-   share, without waiting, before it waits for a permit. A full share answers `429` `quota` with `Retry-After: 1`, as
+   share, without waiting (an open stream's per-event gate waits for its slot, decision 2), before it waits for a
+   permit. A full share answers `429` `quota` with `Retry-After: 1`, as
    ADR-0170's shares do, so a proxy that ejects a node on `5xx` keeps it. The slot goes into the blocking task with the
    permit, so a dropped anonymous request cannot free its slot while its read runs. The class comes from the principal
    the handler has already authenticated, by the rule ADR-0144 uses: anonymous on a host with authentication
@@ -191,7 +205,7 @@ prints them as it prints any problem. The `restact mcp` bridge reads discovery a
 with the operator's token, so under authentication it is never anonymous and meets only the node limit, and a `503`
 reaches its agent as a tool error. The `/mcp` facet returns both refusals as structured tool errors and stops a
 cancelled read tool before it takes capacity. A subscribe is a covered read at its gate, so it gets the same two
-answers before the stream opens, and a webhook delivery gets the same two before its signature is checked. The configuration, operations and error-code docs and the `plugins/`
+answers before the stream opens (its later per-event gates wait instead), and a webhook delivery gets the same two before its signature is checked. The configuration, operations and error-code docs and the `plugins/`
 cheat-sheets for host configuration and error codes carry the variables and the two answers.
 
 ## Residual risk
@@ -202,9 +216,16 @@ cheat-sheets for host configuration and error codes carry the variables and the 
   leave no access line.
 - A subscribe holds its permit through the gate, the live subscription, the replay-floor read and a subtree head
   read only. Once the stream is open the permit is back, so the number of open streams is bounded by the subscription
-  caps, not by this limiter. An open stream's per-event read gates (a `get_attrs` per delivered event, and the
-  ancestor walk under inheritance) run on runtime workers, not the blocking pool, and are not covered: the request
-  slot returns at the response head, so only `RESTACT_MAX_SSE_STREAMS` bounds them.
+  caps, not by this limiter; each event's gate read then takes a permit of its own for the length of that read.
+- A stream that waits for a permit falls behind the event bus, so under saturation its events arrive late, and an event whose object's authorization changed after its publish is withheld with a `gap` (ADR-0158 D7), or the
+  bus's bounded queue overflows and the stream gets a `gap` that the client repairs by resuming with `Last-Event-ID`.
+  Waiting gates hold no thread, but they queue for permits in arrival order beside request reads. One publish costs
+  one gate read per open stream on that topic, up to two waiting gates per open stream (a `?scope=subtree` stream
+  has a second gate), so on a slow store a publish can put every open stream's gate ahead of the next request reads,
+  and those answer `503` when their 1 s wait ends first. The queue is bounded by the number of open streams, which
+  `RESTACT_MAX_SSE_STREAMS` and the connection cap bound. An anonymous stream takes its share slot before it queues
+  for a node permit and keeps it while it waits, so under node saturation the share can fill with waiting streams
+  and anonymous request reads answer `429` at once.
 - A read cannot be stopped once it has started. A flood of slow reads keeps the limit full for up to one read's length
   after it stops (the statement timeout on PostgreSQL), and the covered surfaces answer `503` for that long. Other
   routes are not affected.
@@ -218,9 +239,8 @@ cheat-sheets for host configuration and error codes carry the variables and the 
   waits on the blocking pool for an in-flight key fetch, up to the fetch's 10 s ceiling, and keeps waiting after its
   request is dropped. A webhook delivery's claim and key resolution after the signature check: only a sender that
   holds the secret gets that far.
-- A store read made on a runtime worker rather than the blocking pool is outside this limiter. A stream's per-event
-  gates are the case that matters, since the request slot that would bound them returned at the response head; the
-  reads of a request still in flight are bounded by its slot, but park a runtime worker while they run.
+- A store read made on a runtime worker rather than the blocking pool is outside this limiter. The reads of a
+  request still in flight are bounded by its slot, but park a runtime worker while they run.
 - A legitimate webhook delivery gets `503` or `429` while the node's reads are saturated or the anonymous share is full,
   before its signature is checked. A sender that does not retry loses the delivery until it is redelivered.
 - A cancelled facet call that has entered `invoke_verb` still waits for its wasm permit and runs, bounded by the wasm

@@ -268,7 +268,7 @@ fn apply_stamp(
 pub struct PreparedDeploy(Prepared);
 
 enum Prepared {
-    Wasm { pre: Option<VerbPre>, imports: Vec<String> },
+    Wasm { pre: Option<VerbPre>, imports: Vec<String>, charge: u64 },
     Source { runtime: ScriptRuntime },
 }
 
@@ -283,7 +283,7 @@ enum ReplaceKind {
     Prepared { key: ReplaceKey, result: std::result::Result<PreparedDeploy, DeployError> },
     /// Compiled under the compile scheduler from bytes with this sha256; only the option and import checks
     /// are left for the commit, so a registration change does not recompile (ADR-0164 D4).
-    Compiled { sha256: String, outcome: std::result::Result<Component, DeployError> },
+    Compiled { sha256: String, outcome: std::result::Result<crate::compile_cache::Loaded, DeployError> },
     /// The write was planned and carries nothing: a gate refused it then, or it is source.
     NoPlan,
     /// A rollback the plan found no component for. A component target compiles nothing at the commit.
@@ -299,7 +299,7 @@ pub(crate) const WRITE_RACE_DETAIL: &str = "the verb changed while this write wa
 
 impl PreparedReplace {
     /// A component compiled (or refused) under the scheduler from the bytes whose sha256 is `sha256`.
-    pub(crate) fn compiled(sha256: String, outcome: std::result::Result<Component, DeployError>) -> Self {
+    pub(crate) fn compiled(sha256: String, outcome: std::result::Result<crate::compile_cache::Loaded, DeployError>) -> Self {
         PreparedReplace(ReplaceKind::Compiled { sha256, outcome })
     }
 
@@ -494,8 +494,8 @@ impl WasmtimeExecutor {
         edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
-            PreparedDeploy(Prepared::Wasm { pre, imports }) => {
-                self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, imports, opts, edges)
+            PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
+                self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, charge, imports, opts, edges)
             }
             PreparedDeploy(Prepared::Source { runtime }) => {
                 self.commit_source(route, bytes, runtime, opts, edges)
@@ -556,14 +556,15 @@ impl WasmtimeExecutor {
         route: &str,
         wasm: &[u8],
         opts: &DeployOptions,
-        compiled: Option<Component>,
+        compiled: Option<crate::compile_cache::Loaded>,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         let kind = opts.kind;
         self.precheck_deploy(route, opts)?;
-        let (component, imports) = match compiled {
-            Some(c) => {
+        let (component, imports, charge) = match compiled {
+            Some((c, census)) => {
                 let imports = self.import_names(&c);
-                (c, imports)
+                let charge = component_charge::component_charge(&c, &census);
+                (c, imports, charge)
             }
             None => {
                 // Past the cheap name and call-graph checks: the compile below is validation work.
@@ -621,7 +622,7 @@ impl WasmtimeExecutor {
         // caught fast at deploy rather than left to the runtime refusal alone).
         validate_function_llm_purity(kind, &imports)?;
         let pre = self.link_check(&component, &imports)?;
-        Ok(PreparedDeploy(Prepared::Wasm { pre, imports }))
+        Ok(PreparedDeploy(Prepared::Wasm { pre, imports, charge }))
     }
 
     /// Whether the advertised set carries the HTTP-handler token, the predicate that answers a
@@ -662,18 +663,21 @@ impl WasmtimeExecutor {
         edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
-            PreparedDeploy(Prepared::Wasm { pre, imports }) => self.commit_wasm(route, sha256.to_string(), None, pre, imports, opts, edges),
+            PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
+                self.commit_wasm(route, sha256.to_string(), None, pre, charge, imports, opts, edges)
+            }
             PreparedDeploy(Prepared::Source { .. }) => Err(DeployError::Internal("a stored-code commit takes a component".into())),
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // the persisted-code inputs and the edge mode are one commit
+    #[allow(clippy::too_many_arguments)] // the persisted-code inputs, the charge and the edge mode are one commit
     fn commit_wasm(
         &self,
         route: &str,
         sha256: String,
         wasm: Option<&[u8]>,
         pre: Option<VerbPre>,
+        charge: u64,
         imports: Vec<String>,
         opts: DeployOptions,
         edges: EdgeKinds,
@@ -798,13 +802,15 @@ impl WasmtimeExecutor {
 
         // We linked the component to validate it; warm the lazy pre-cache with the result so
         // the first invocation after deploy doesn't recompile (PERF-C2).
-        if let Some(pre) = pre {
-            self.ctx.pre_cache.lock_safe().insert(sha256.clone(), pre);
+        // Charged to the deployer, so one principal's deploys fill its own share first.
+        if let Some(pre) = pre.filter(|_| self.ctx.warm_on_deploy) {
+            let key = crate::wasm_exec::scoped_load_key().unwrap_or_else(|| deployer_key(writer.as_deref()));
+            self.ctx.cache_insert(&sha256, pre, charge, &key);
         }
 
         // Index in memory.
         let (object_path, verb) = split_route(route);
-        self.ctx.registry.insert(
+        let gone = self.ctx.registry.insert(
             object_path,
             verb,
             DeployedVerb {
@@ -834,6 +840,7 @@ impl WasmtimeExecutor {
                 http,
             },
         );
+        self.ctx.drop_unreferenced(gone);
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
         // No-op on the single-node coordinator.
         self.ctx.coordinator.notify_registry_change(&store_route);
@@ -881,6 +888,7 @@ impl WasmtimeExecutor {
             kind: VerbKind::Function,
             principal: Principal::anonymous(),
             invoker: Principal::anonymous(),
+            owner: "anonymous".to_string(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
             http: None,
@@ -1128,7 +1136,7 @@ impl WasmtimeExecutor {
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
         let (object_path, verb) = split_route(route);
-        self.ctx.registry.insert(
+        let gone = self.ctx.registry.insert(
             object_path,
             verb,
             DeployedVerb {
@@ -1158,6 +1166,7 @@ impl WasmtimeExecutor {
                 http,
             },
         );
+        self.ctx.drop_unreferenced(gone);
         // Tell peer nodes to reload this route (ADR-0050); no-op single-node.
         self.ctx.coordinator.notify_registry_change(&store_route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
@@ -1179,6 +1188,7 @@ impl WasmtimeExecutor {
     pub fn withdraw_script_runtime(&self, media_type: &str) {
         self.ctx.withdrawn_runtimes.lock_safe().insert(media_type.to_string());
         self.ctx.script_runners.lock_safe().remove(media_type);
+        self.ctx.unpin_runners(media_type, None);
     }
 
     /// Register the shared interpreter runtime for a source media type
@@ -1196,29 +1206,35 @@ impl WasmtimeExecutor {
         // Re-registration of a runner this executor already compiled (the post-`reset`
         // bootstrap, restact#381): the content hash fixes the bytes, so its import list and
         // warm pre-instantiation are still valid and the multi-second load is skipped.
-        let warm = self.ctx.pre_cache.lock_safe().contains_key(&sha256);
+        let warm = self.ctx.pre_cache.lock_safe().is_pinned(&sha256);
         let known = if warm { self.ctx.runner_imports.lock_safe().get(&sha256).cloned() } else { None };
         let imports = match known {
             Some(imports) => {
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
                 self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+                // Already pinned (a reset keeps pins): the pin gains this language.
+                if let Some(pre) = self.ctx.cached(&sha256) {
+                    self.ctx.pin_loaded(&sha256, pre, 0, media_type);
+                }
                 imports
             }
             None => {
                 // A non-component upload fails in compile_code as InvalidComponent.
-                let (component, imports) = self.compile_code(wasm)?;
+                let (component, imports, charge) = self.compile_code(wasm)?;
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
                 // Refuse a runner that does not link before anything is stored; then warm the
                 // lazy pre-cache so the first script invocation doesn't compile.
                 let pre = self.link_check(&component, &imports)?;
                 self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
                 if let Some(pre) = pre {
-                    self.ctx.pre_cache.lock_safe().insert(sha256.clone(), pre);
+                    self.ctx.pin_loaded(&sha256, pre, charge, media_type);
                 }
                 self.ctx.runner_imports.lock_safe().insert(sha256.clone(), imports.clone());
                 imports
             }
         };
+        // A language holds one runner: the one it held before stops being pinned and is dropped with a ghost.
+        self.ctx.unpin_runners(media_type, Some(&sha256));
         self.ctx
             .script_runners
             .lock_safe()
@@ -1323,14 +1339,14 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let wasm = component_importing("rest-act:plugin/llm@0.1.0");
-        let (_component, imports) = exec.compile_code(&wasm).expect("compiles");
+        let (_component, imports, _) = exec.compile_code(&wasm).expect("compiles");
         assert!(
             declares_llm(&imports),
             "a REAL compiled component's own import list must be seen by declares_llm: {imports:?}"
         );
 
         let wasm_no_llm = component_importing("rest-act:plugin/event@0.1.0");
-        let (_component, imports) = exec.compile_code(&wasm_no_llm).expect("compiles");
+        let (_component, imports, _) = exec.compile_code(&wasm_no_llm).expect("compiles");
         assert!(!declares_llm(&imports), "{imports:?}");
     }
 

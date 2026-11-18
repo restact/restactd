@@ -41,10 +41,10 @@ fn who(s: &str) -> Principal {
 fn rig() -> WasmtimeExecutor {
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     let e = WasmtimeExecutor::new(store).expect("executor");
-    let component = crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
-    e.ctx.pre_cache.lock_safe().insert(SHA.to_string(), pre);
+    e.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     e
 }
 
@@ -383,6 +383,18 @@ fn a_header_value_is_checked_at_the_call_and_a_disposition_is_rebuilt() {
     let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=report.csv")]));
     let cd = header(&o, "content-disposition").expect("sent");
     assert!(cd.starts_with("attachment") && cd.contains("report.csv"), "{cd}");
+}
+
+/// An empty file name is no name: the field is the type alone, and the call leaves no refusal behind.
+#[test]
+fn an_empty_file_name_through_the_setter_sends_the_type_alone() {
+    let e = rig();
+    let r = http_action(&e, "pb/hv");
+    let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), body("x")]));
+    assert_eq!(o.status, 200);
+    assert_eq!(header(&o, "content-disposition"), Some("attachment"));
+    let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), hdr("content-language", "en")]));
+    assert_eq!(header(&o, "content-language"), Some("en"), "a later setter call still works");
 }
 
 // ---- content type ----

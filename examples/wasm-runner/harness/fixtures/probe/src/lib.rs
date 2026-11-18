@@ -83,6 +83,8 @@ impl Guest for Probe {
             }
             "obj-remove" => return unit(object::remove(a)),
             "obj-remove-at" => return unit(object::remove_at(a, b)),
+            "obj-set-subject" => return unit(object::set_subject(a)),
+            "obj-set-subject-at" => return unit(object::set_subject_at(a, b)),
             "obj-shape" => shape(&object::shape()),
             "obj-shape-at" => shape(&object::shape_at(a)),
             "obj-get-bytes" => opt(object::get_bytes(), |(ct, d)| format!("{ct}:{}", hex(d))),
@@ -111,6 +113,7 @@ impl Guest for Probe {
             "claim" => opt(identity::claim(a), |s| s.clone()),
             "invoker" => opt(identity::invoker(), |s| s.clone()),
             "actor" => opt(identity::actor(), |s| s.clone()),
+            "subject-kind" => format!("{:?}", identity::subject_kind()),
             // `llm <connector> <prompt>`
             "llm" => {
                 let req = llm::CompletionRequest {

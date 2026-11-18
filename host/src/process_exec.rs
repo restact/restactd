@@ -65,6 +65,21 @@ pub struct WireRequest {
     /// ADR-0172 D2: the parent's lock probe failed, so the worker writes nothing either.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compile_cache_read_only: bool,
+    /// ADR-0168 D7: the parent's loaded-component bound; the worker builds its cache with it, unchecked.
+    /// A payload without it means the default, never 0.
+    #[serde(default = "default_loaded_bound")]
+    pub loaded_components_max_bytes: u64,
+    /// ADR-0173 D8: the identity key, base64. Like the cache key it travels on stdin only, and the worker never
+    /// reads it from the store or its environment. Absent when the host discloses real identities (the worker has no use for it) or holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// ADR-0173 D8: the host discloses real identities. Absent is false, so a request without the identity
+    /// fields makes the worker trap `subject()` rather than disclose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_disclose_real: bool,
+    /// ADR-0173 D5: the claim names a verb may read while identities are pairwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_claims: Vec<String>,
     /// What each lifecycle-hook registrant may still spend under the parent's caps. The worker
     /// holds no caps, so it refuses a registrant's hook once that registrant's usage in this
     /// invocation reaches the remainder. Absent when no fuel or calls cap is configured.
@@ -111,6 +126,10 @@ pub struct WireRequest {
     /// anything else, and refuses a request that carries no decision.
     #[serde(default)]
     pub confinement: crate::confine::WireConfinement,
+}
+
+fn default_loaded_bound() -> u64 {
+    crate::wasm_exec::component_charge::default_bound()
 }
 
 /// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
@@ -456,6 +475,11 @@ fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
     now.saturating_add(timeout_ms - wasm_deadline_margin_ms(timeout_ms))
 }
 
+/// The identity key a worker request carries: none when the host discloses real identities (ADR-0173 D8).
+fn identity_key_wire(ic: &crate::identity::IdentityConfig) -> Option<zeroize::Zeroizing<String>> {
+    ic.key.as_ref().filter(|_| !ic.disclose_real).map(|k| zeroize::Zeroizing::new(b64(&k[..])))
+}
+
 /// The unix-epoch milliseconds at which the monotonic `at` falls.
 fn unix_ms_of(at: std::time::Instant) -> u64 {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -584,6 +608,7 @@ const WORKER_NEVER: &[&str] = &[
     "RESTACT_COMPILE_CACHE_DIR",
     "RESTACT_COMPILE_CACHE_KEY_FILE",
     "RESTACT_COMPILE_CACHE_MAX_BYTES",
+    "RESTACT_LOADED_COMPONENTS_MAX_BYTES",
     "RESTACT_COMPILE_MAX_MEMORY_MB",
     "RESTACT_COMPILE_CPU_SECONDS",
     "RESTACT_COMPILE_CONCURRENCY",
@@ -687,6 +712,8 @@ pub struct ProcessExecutor {
     stdout_limit: usize,
     /// The most lifecycle-event bytes one reply may carry.
     lifecycle_limit: usize,
+    /// The loaded-component bound this parent resolved at boot; every worker request carries it.
+    loaded_bound: u64,
     /// What every worker does with its confinement plan (ADR-0177); decided once at boot.
     confinement: crate::confine::WireConfinement,
 }
@@ -716,6 +743,8 @@ impl ProcessExecutor {
             }
             _ => None,
         };
+        inner.set_warm_on_deploy(false);
+        let loaded_bound = inner.loaded_bound();
         let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
@@ -733,6 +762,7 @@ impl ProcessExecutor {
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
+            loaded_bound,
             confinement: crate::confine::WireConfinement::Undecided,
         })
     }
@@ -886,6 +916,61 @@ impl ProcessExecutor {
         cmd
     }
 
+    /// The request a worker is handed; the bound it carries is this parent's resolved one, never an environment read.
+    fn wire_request(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: &[u8],
+        http: Option<&HttpRun>,
+        blob_scope: &str,
+    ) -> WireRequest {
+        let cache_wire = self.inner.compile_cache_for_worker();
+        let bound_wire = self.inner.compile_cache_bound_for_worker();
+        let hook_allowance = self.inner.hook_allowances();
+        let (egress_connector_prefix, secrets_mount_pattern) = self.inner.worker_hand_over();
+        WireRequest {
+            root: route.to_string(),
+            input_b64: b64(input),
+            principal: principal.subject.clone(),
+            required: required.map(|k| k.as_str().to_string()),
+            scopes: principal.scopes.clone(),
+            roles: principal.roles.clone(),
+            groups: principal.groups.clone(),
+            claims: principal.claims.clone(),
+            actor: crate::delegation::invoke_actor(),
+            compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
+            compile_cache_key_b64: cache_wire.map(|(_, k)| k),
+            compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
+            compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+            compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
+            loaded_components_max_bytes: self.loaded_bound,
+            identity_key_b64: identity_key_wire(self.inner.identity()),
+            identity_disclose_real: self.inner.identity().disclose_real,
+            identity_claims: self.inner.identity().claims.clone(),
+            hook_allowance,
+            deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
+            advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
+            blob_scope: blob_scope.to_string(),
+            replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
+            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
+                exe,
+                memory_mb,
+                cpu_seconds,
+                artifact_cap,
+                slots,
+                instance: self.instance.as_ref().map(|i| i.id().to_string()),
+                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
+            }),
+            egress_connector_prefix,
+            secrets_mount_pattern,
+            http_entry: http.map(|r| r.wire.clone()),
+            parent_pid: std::process::id(),
+            confinement: self.confinement.clone(),
+        }
+    }
+
     fn run_in_worker_inner(
         &self,
         route: &str,
@@ -906,58 +991,21 @@ impl ProcessExecutor {
         Option<crate::telemetry::facade::InvokeOutcome>,
     ) {
         use crate::telemetry::facade::WorkerExit;
-        let cache_wire = self.inner.compile_cache_for_worker();
-        let bound_wire = self.inner.compile_cache_bound_for_worker();
-        let hook_allowance = self.inner.hook_allowances();
-        let hook_allowance_present = hook_allowance.is_some();
-        let spawn_owners: std::collections::HashSet<String> = hook_allowance
-            .iter()
-            .flatten()
-            .map(|a| a.owner.clone())
-            .collect();
         static WORKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let blob_scope = format!(
             "{}/w{}",
             crate::store::process_blob_scope(),
             WORKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let (egress_connector_prefix, secrets_mount_pattern) = self.inner.worker_hand_over();
-        let req = WireRequest {
-            root: route.to_string(),
-            input_b64: b64(&input),
-            principal: principal.subject.clone(),
-            required: required.map(|k| k.as_str().to_string()),
-            scopes: principal.scopes.clone(),
-            roles: principal.roles.clone(),
-            groups: principal.groups.clone(),
-            claims: principal.claims.clone(),
-            actor: crate::delegation::invoke_actor(),
-            compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
-            compile_cache_key_b64: cache_wire.map(|(_, k)| k),
-            compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
-            compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
-            compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
-            hook_allowance,
-            deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
-            advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
-            blob_scope: blob_scope.clone(),
-            replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
-            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
-                exe,
-                memory_mb,
-                cpu_seconds,
-                artifact_cap,
-                slots,
-                instance: self.instance.as_ref().map(|i| i.id().to_string()),
-                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
-            }),
-            egress_connector_prefix,
-            secrets_mount_pattern,
-            http_entry: http.as_deref().map(|r| r.wire.clone()),
-            parent_pid: std::process::id(),
-            confinement: self.confinement.clone(),
-        };
-        // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
+        let req = self.wire_request(route, required, principal, &input, http.as_deref(), &blob_scope);
+        let hook_allowance_present = req.hook_allowance.is_some();
+        let spawn_owners: std::collections::HashSet<String> = req
+            .hook_allowance
+            .iter()
+            .flatten()
+            .map(|a| a.owner.clone())
+            .collect();
+        // The serialized request carries the cache and identity keys, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
         // unwiped copy of the key behind in a freed buffer.
         let req_json = {
@@ -1463,6 +1511,9 @@ fn over_limit_err(limit: usize) -> InvokeError {
 }
 
 impl Executor for ProcessExecutor {
+    fn identity_disclosed(&self) -> bool {
+        self.inner.identity_disclosed()
+    }
     // State + management plane stay in the parent process.
     fn deploy(
         &self,
@@ -1503,7 +1554,7 @@ impl Executor for ProcessExecutor {
         route: &str,
         bytes: &[u8],
         opts: &DeployOptions,
-        component: wasmtime::component::Component,
+        component: crate::compile_cache::Loaded,
     ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
         self.inner.prepare_deploy_compiled(route, bytes, opts, component)
     }
@@ -2127,9 +2178,13 @@ mod tests {
             actor: None,
             compile_cache_root: None,
             compile_cache_key_b64: None,
+            identity_key_b64: None,
+            identity_disclose_real: false,
+            identity_claims: Vec::new(),
             compile_cache_max_bytes: None,
             compile_cache_pins: Vec::new(),
             compile_cache_read_only: false,
+            loaded_components_max_bytes: default_loaded_bound(),
             hook_allowance: None,
             deadline_unix_ms: None,
             advertised_features: None,
@@ -2377,6 +2432,105 @@ mod tests {
         assert!(v.get("compile_cache_read_only").is_none_or(|x| x == &serde_json::json!(false)), "writable: {v}");
     }
 
+    const LOADED_BOUND_WIRE: &str = "loaded_components_max_bytes";
+    const LOADED_BOUND_DEFAULT: u64 = 512 * 1024 * 1024;
+
+    /// ADR-0168 D7: the worker's loaded-component bound rides the request, and a payload without the field
+    /// means the default, never 0 (a 0 would make a worker keep nothing).
+    #[test]
+    fn the_worker_request_carries_the_loaded_component_bound() {
+        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
+            "loaded_components_max_bytes":123456789}"#;
+        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(json).unwrap()).unwrap();
+        assert_eq!(v[LOADED_BOUND_WIRE], 123456789, "the bound survives a decode and re-encode: {v}");
+        let back = serde_json::to_value(serde_json::from_value::<WireRequest>(v).unwrap()).unwrap();
+        assert_eq!(back[LOADED_BOUND_WIRE], 123456789, "and a second trip");
+
+        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
+        assert_eq!(v[LOADED_BOUND_WIRE], LOADED_BOUND_DEFAULT, "no field means 512 MiB, not 0: {v}");
+    }
+
+    /// The parent fills the wire field from its own resolved bound, not the default.
+    #[test]
+    fn the_parent_fills_the_wire_bound_from_its_resolved_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new_with_loaded_bound(store, None, 123_456_789).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let req = pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "");
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v[LOADED_BOUND_WIRE], 123_456_789, "the request a worker is handed carries the parent's bound: {v}");
+    }
+
+    /// The worker reads its bound from the request only: a parent that holds the variable does not hand it over.
+    #[test]
+    fn the_spawned_worker_environment_does_not_contain_the_loaded_component_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
+        let held = [(std::ffi::OsString::from("RESTACT_LOADED_COMPONENTS_MAX_BYTES"), std::ffi::OsString::from("1"))];
+        let cmd = pe.worker_command_from(held.into_iter());
+        let var = cmd.get_envs().find(|(k, _)| *k == "RESTACT_LOADED_COMPONENTS_MAX_BYTES");
+        assert!(var.is_none_or(|(_, v)| v.is_none()), "the worker command hands the variable over: {var:?}");
+    }
+
+    /// ADR-0168 D7: the isolation parent runs data-plane hook trees and loads them through its bounded cache under
+    /// the writer's key, but never warms its cache with a deploy (it runs an upload only when a write fires it).
+    /// Runs on every store `backends()` offers, PostgreSQL included when `RESTACT_DATABASE_URL` is set.
+    #[test]
+    fn x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key() {
+        use crate::tests::compile_deploy_tests::wat_unique;
+        use crate::wasm_exec::loaded_cache_tests::{charge_of, probe};
+        let who = |s: &str| Principal { subject: Some(s.to_string()), scopes: vec![], roles: vec![], groups: vec![], claims: Default::default(), sub_scope: None };
+        let hook_opts = || crate::wasm_exec::DeployOptions { deployed_by: Some("bob".to_string()), grant_data: true, ..crate::tests::wasi_wall_tests::wait_opts() };
+        for (leg, hooks_on) in [("hooks on", true), ("RESTACT_LIFECYCLE_HOOKS=off", false)] {
+            for b in crate::tests::grants_tests::backends() {
+                let what = format!("[{} / {leg}]", b.name);
+                let dir = tempfile::tempdir().unwrap();
+                let cfg = cc_tiny_cfg(dir.path());
+                let mut inner = WasmtimeExecutor::new_with_compile_cache(b.store.clone(), Some(cfg)).unwrap();
+                inner.set_hooks_enabled(hooks_on);
+                let pinned = probe::pinned_bytes(&inner);
+                let pe = ProcessExecutor::new(inner, None).unwrap();
+
+                let root = format!("x2{}", crate::tests::grants_tests::uniq("o").replace('-', ""));
+                let mut hooks = Vec::new();
+                for (i, kind) in ["onCreate", "onChange"].iter().enumerate() {
+                    let bytes = wat_unique(900 + i);
+                    pe.deploy(&format!("{root}:{kind}"), &bytes, hook_opts()).unwrap_or_else(|e| panic!("{what} deploy {kind}: {e:?}"));
+                    hooks.push(bytes);
+                }
+                assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: deploys alone leave nothing retained in the parent");
+                assert_eq!(probe::pinned_bytes(&pe.inner), pinned, "{what}: and pin only what the runners pinned");
+
+                let before = pe.inner.compile_cache_stats();
+                for n in 0..2 {
+                    let attrs = std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(n))]);
+                    pe.object_put(&format!("{root}/o1"), &who("carol"), attrs, None).unwrap_or_else(|e| panic!("{what} carol's put {n}: {e:?}"));
+                }
+                let after = pe.inner.compile_cache_stats();
+                if !hooks_on {
+                    assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: with hooks off no write loads a hook");
+                    assert_eq!((after.hits, after.misses), (before.hits, before.misses), "{what}: nor opens one from disk");
+                    continue;
+                }
+                let fired: Vec<&Vec<u8>> = hooks.iter().filter(|h| probe::contains(&pe.inner, &crate::store::sha256_hex(h))).collect();
+                assert!(!fired.is_empty(), "{what}: no hook ran, so the write did not reach the load under test");
+                let mut charge = 0;
+                for h in &fired {
+                    assert_eq!(probe::key_of(&pe.inner, &crate::store::sha256_hex(h)).as_deref(), Some("principal:carol"), "{what}: the writer pays, not the registrant");
+                    charge += charge_of(&pe.inner, h);
+                }
+                assert_eq!(probe::retained_bytes(&pe.inner), charge, "{what}: the parent retains exactly the fired hooks' charge");
+                assert_eq!(after.misses, before.misses, "{what}: the load was an open, not a compile");
+                assert_eq!(after.hits - before.hits, fired.len() as u64, "{what}: one disk open per hook that fired");
+            }
+        }
+    }
+
     /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
     /// the cache key, so it is held in `Zeroizing` and wiped when the request drops. Pinned on
     /// the type: this stops compiling if the field goes back to a plain `String`.
@@ -2554,13 +2708,21 @@ mod tests {
             use sha2::{Digest, Sha256};
             Sha256::digest(&demo).into()
         };
-        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp).unwrap();
+        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
         std::fs::write(&path, &planted).unwrap();
         let out = pe
             .invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
             .expect("worker invoke");
         assert!(String::from_utf8_lossy(&out).contains("hi"));
         assert_ne!(std::fs::read(&path).unwrap(), planted, "the planted entry was rejected and replaced");
+    }
+
+    #[test]
+    fn identity_key_travels_only_while_pairwise() {
+        let key = Some(zeroize::Zeroizing::new([7u8; 32]));
+        let mk = |disclose_real| crate::identity::IdentityConfig { key: key.clone(), disclose_real, claims: Vec::new() };
+        assert!(identity_key_wire(&mk(true)).is_none(), "a disclosing host holding a key must not send it");
+        assert_eq!(identity_key_wire(&mk(false)).as_deref().map(|k| unb64(k)), Some(vec![7u8; 32]));
     }
 
     #[test]
@@ -3276,7 +3438,8 @@ mod tests {
         pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
         assert!(Executor::verb_info(&pe, "wrk:llm").expect("deployed").granted_llm, "the verb must be granted llm");
 
-        let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
+        // The caller's subject is a marker the budget's state must never come to hold.
+        let alice = Principal { subject: Some("zzmark1549".to_string()), ..Default::default() };
         let err = pe
             .invoke("wrk:llm", Some(VerbKind::Action), &alice, Vec::new())
             .expect_err("a worker must refuse llm.complete");
@@ -3290,6 +3453,19 @@ mod tests {
         // Decoration, not the proof — see this test's own doc comment (I-3/m-4).
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(canary.hit_count(), 0, "the stub must see ZERO connections under process isolation");
+
+        // The refusal comes before any budget step: the state is as seeded and no ledger row exists.
+        let state = crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/state").expect("state readable");
+        assert_eq!(
+            state.get("totals").and_then(|v| v.as_str()),
+            Some(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#),
+            "a worker's refused llm call must leave the budget's totals untouched"
+        );
+        assert!(!format!("{state:?}").contains("zzmark1549"), "the caller's subject is nowhere in the state");
+        assert!(
+            crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/ledger/1").map_or(true, |a| a.is_empty()),
+            "no ledger row"
+        );
     }
 
     /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
@@ -6108,6 +6284,8 @@ mod tests {
         "RESTACT_EXAMPLES",
         "RESTACT_EXTERNAL_SUBJECT_ALLOW",
         "RESTACT_HEADER_READ_TIMEOUT_MS",
+        "RESTACT_IDENTITY_CLAIMS",
+        "RESTACT_IDENTITY_DISCLOSE_REAL",
         "RESTACT_JS_RUNNER_SHA",
         "RESTACT_JS_RUNNER_WASM",
         "RESTACT_JWT_MAX_TTL_SECS",
@@ -6319,6 +6497,8 @@ mod tests {
         ("boot.rs", "std::env::var(key)", "the boot parsers take each name as a literal from `serve`, and `pg_raw_env` is asked only for the literal `PG*` names sqlx reads"),
         ("boot.rs", "std::env::var_os(key)", "the boot parsers take each name as a literal from `serve`"),
         ("boot.rs", "std::env::var(WORKER_DUMPABLE)", "the constant holds `RESTACT_WORKER_DUMPABLE`, which the scan reads"),
+        ("compile_child.rs", "std::env::var_os(crate::worker::TEST_PROBE_VAR)", "the constant holds `RESTACT_TEST_WORKER_PROBE`, which the scan reads"),
+        ("confine.rs", "std::env::var_os(crate::worker::TEST_PROBE_VAR)", "the constant holds `RESTACT_TEST_WORKER_PROBE`, which the scan reads"),
         ("confine.rs", "std::env::var(TEST_SEAM_VAR)", "the constant holds `RESTACT_TEST_CONFINEMENT_UNAVAILABLE`, which the scan reads"),
         ("confine.rs", "std::env::var_os(TEST_SEAM_VAR)", "the constant holds `RESTACT_TEST_CONFINEMENT_UNAVAILABLE`, which the scan reads"),
         ("events.rs", "std::env::var(var)", "the caller passes the one literal name it reads"),
@@ -6410,11 +6590,14 @@ mod tests {
         ("RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES", "mediated_call runs only in the server"),
         ("RESTACT_EGRESS_MAX_RESPONSE_BYTES", "mediated_call runs only in the server"),
         ("RESTACT_EGRESS_MAX_WALL_MS", "mediated_call runs only in the server"),
+        ("RESTACT_IDENTITY_CLAIMS", "the parent resolves the identity settings at boot; a worker takes them from its request"),
+        ("RESTACT_IDENTITY_DISCLOSE_REAL", "the parent resolves the identity settings at boot; a worker takes them from its request"),
         ("RESTACT_ISOLATION", "the parent's switch; a worker's cache comes from the request"),
         ("RESTACT_JS_RUNNER_SHA", "the runner pin is resolved by the parent at boot; a worker loads the runner it is told"),
         ("RESTACT_JS_RUNNER_WASM", "the runner location is resolved by the parent at boot"),
         ("RESTACT_JWT_MAX_TTL_SECS", "authentication settings; only the parent verifies tokens"),
         ("RESTACT_JWT_SECRET", "a credential; only the parent authenticates, and a worker runs as the caller the request names"),
+        ("RESTACT_LOADED_COMPONENTS_MAX_BYTES", "the parent resolves the bound at boot; a worker takes it from its request"),
         ("RESTACT_MAX_VERB_WALL_MS", "the wall limit is enforced by the parent and travels in the request; this read is the boot check"),
         ("RESTACT_OBJECT_BINDING", "the parent resolves the binding mode; a worker is handed the bound object"),
         ("RESTACT_OIDC_AUDIENCE", "authentication settings; only the parent verifies tokens"),

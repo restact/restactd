@@ -119,6 +119,11 @@ impl Fx {
         fx
     }
 
+    /// What a verb owned by `owner` sees for `caller` under this fixture's key.
+    fn pw(&self, owner: &str, caller: &str) -> String {
+        crate::tests::test_support::pw(self.st.store.as_ref(), owner, caller)
+    }
+
     /// The hook object root, e.g. `pw<tag>`.
     fn root(&self, base: &str) -> String {
         format!("{base}{}", self.tag)
@@ -249,7 +254,7 @@ async fn paused_hook_direct_invocation_runs_as_caller() {
         fx.assert_paused(&route, "h", &p1).await;
         let r = raw(&fx.st, "POST", &format!("/v1/{}/9:onCreate", fx.root("pw")), &token("carol"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "a direct invocation still works: {}", r.text);
-        assert!(r.text.contains("carol"), "and runs as the caller: {}", r.text);
+        assert!(r.text.contains(&fx.pw("bob", "carol")), "and runs as the caller (as bob's hook names carol): {}", r.text);
     });
 }
 
@@ -269,7 +274,7 @@ async fn paused_hook_scheduled_invocation_unaffected() {
         assert_eq!(crate::registrations::fire_due_schedules(&fx.st, t0 + 10).await, 1);
         fx.st.regs.firings_idle().await;
         assert!(fx.fired("h", &target).await, "the schedule ran the paused hook as its registrant: {}", fx.hits().await);
-        assert!(fx.hits().await.contains("bob"), "as bob: {}", fx.hits().await);
+        assert!(fx.hits().await.contains(&fx.pw("bob", "bob")), "as bob: {}", fx.hits().await);
     });
 }
 
@@ -287,7 +292,7 @@ async fn paused_hook_composed_invocation_unaffected() {
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
         let r = raw(&fx.st, "POST", &format!("/v1/cp{}:wrap", fx.tag), &fx.bob, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert!(r.text.contains("ran:bob"), "composition gets the paused hook's result: {}", r.text);
+        assert!(r.text.contains(&format!("ran:{}", fx.pw("bob", "bob"))), "composition gets the paused hook's result: {}", r.text);
     });
 }
 

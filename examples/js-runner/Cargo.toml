@@ -8,20 +8,8 @@ publish = false
 
 [dependencies]
 wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
-# Embedded QuickJS. rquickjs-sys vendors the QuickJS C source and compiles it in
-# its build script; for the wasm32-wasip2 target it fetches a WASI SDK to
-# cross-compile. (The engine is always bundled — there is no opt-in feature.)
-#
-# Pinned exactly (=0.14.0; vendors quickjs-ng 0.16.2, watched weekly by scripts/quickjs-watch.sh, restact#207) and feature-trimmed: this is the untrusted-JS TCB, so
-# the dep tree must be reproducible (the runner's content hash is its identity —
-# see the committed Cargo.lock) and its surface minimal. `default = ["std"]` is
-# all we want. DO NOT enable `rust-alloc`/`allocator`: they move QuickJS onto the
-# Rust allocator and silently NO-OP `Runtime::set_memory_limit`, the one bound that
-# holds the script heap at 24 MiB whatever `mem_mb` a verb has, and the only bound
-# on a host with no store limiter. src/heap_cap_tests.rs and the heap-cap check in
-# scripts/spike-smoke.sh fail if it goes away. The resolved feature set must stay
-# exactly `std` — check it with `cargo tree -e features --target wasm32-wasip2` on
-# every bump.
+# Embedded QuickJS, pinned exactly; features stay `std` (check with `cargo tree -e features --target wasm32-wasip2` on a bump).
+# Never call `set_memory_limit`: the heap cap is the counting allocator's (src/heap.rs, ADR-0179).
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
 
 [lib]

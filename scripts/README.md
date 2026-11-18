@@ -19,12 +19,17 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   with no registered pid is reported and left alone, never guessed at from its parentage.
   `test_host_kill_locked` stops one through `$RESTACT_DATA_DIR/locks/data-dir.lock`, only when
   `/proc/locks` shows the recorded pid holding that file's flock; that is what `make kill` falls back
-  to. `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills
+  to; it prints a `note:` for every path that returns without signalling. The port is read with `ss`, else
+  `/proc/net/tcp{,6}` (lsof cannot see a non-dumpable listener, and the CI runner image has no `ss`), and the
+  lock's `/proc/locks` key comes from `findmnt`, else a flock probe beside the lock file.
+  `test_host_lock_held PID LOCK [ROWS]` takes a rows file for synthetic `/proc/locks` input in a suite.
+  `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills
   any `restactd` left in that group.
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
   that is not a restactd, instead of the suite waiting out its healthz timeout against it.
-- On macOS the helper defaults `RESTACT_WORKER_CONFINEMENT=off` (there is no Landlock; the isolation default `required` would refuse to start). An explicit value wins.
+- On macOS the helper defaults `RESTACT_WORKER_CONFINEMENT=off` (there is no Landlock; the isolation default `required` would refuse to start). An explicit value wins. The rule lives in `scripts/lib/confinement-default.sh`, which a script that must not source the whole helper (the release smoke) sources alone; `make check-confinement-default` fails a script that sets `RESTACT_ISOLATION=process` without one of the two.
 - `postgres-test.sh` starts its throwaway PostgreSQL on host port `RESTACT_PG_TEST_PORT` (default 5433) when `RESTACT_DATABASE_URL` is unset.
+- `postgres-test.sh` empties the database `RESTACT_DATABASE_URL` names between phases, so point it only at a disposable one.
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
   `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
   `spike-smoke.sh`'s delegation host = `RESTACT_TEST_PORT+1` (override `RESTACT_SPIKE_DELEG_PORT`);

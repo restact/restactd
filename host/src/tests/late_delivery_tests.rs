@@ -68,7 +68,7 @@ async fn revoke_bob(fx: &Fx, topic: &str) -> u64 {
     fx.mark(topic).expect("the narrowing stamps a mark").1
 }
 
-/// A late event is one drained from the shared log, held to the topic's floor at delivery.
+/// An event on `topic` with a seq, held to the topic's floor when a gate judges it.
 fn late(topic: &str, seq: u64, marker: &str) -> Event {
     Event {
         seq,
@@ -77,7 +77,7 @@ fn late(topic: &str, seq: u64, marker: &str) -> Event {
         data: format!(r#"{{"m":"{marker}"}}"#),
         pre_delete_read: None,
         trimmed_to: 0,
-        late: Some(Arc::new(std::sync::OnceLock::new())),
+        floor_gap: false,
     }
 }
 
@@ -91,7 +91,7 @@ async fn the_late_gate_refuses_an_unreadable_subscriber_as_not_readable() {
     let floor = revoke_bob(&fx, &topic).await;
     assert!(floor > 0, "setup: the narrowing's mark is above zero");
     let gate = |ev: &Event, who: &str| crate::registrations::event_read_gate(&*fx.st.exec, ev, &principal(who));
-    assert_eq!(gate(&late(&topic, floor, "L"), "alice"), Err(crate::registrations::LATE_BELOW_FLOOR), "control: a reader is held to the floor");
+    assert_eq!(gate(&late(&topic, floor, "L"), "alice"), Err(crate::registrations::BELOW_FLOOR), "control: a reader is held to the floor");
     assert_eq!(gate(&late(&topic, floor, "L"), "bob"), Err("not-readable"), "a subscriber who cannot read the topic is not told of a floor");
     assert_eq!(gate(&late(&topic, floor + 1, "L"), "alice"), Ok(()), "control: above the floor a reader is admitted");
     assert_eq!(gate(&late(&topic, floor + 1, "L"), "bob"), Err("not-readable"), "and bob still is not");

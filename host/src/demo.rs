@@ -39,6 +39,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             } else {
                 ctx.set_content_type("application/json");
             }
+            // Demo only: what a native verb returns reaches every verb that composes it, so the real
+            // subject is safe here only because this is a demo (ADR-0173 D9).
             let body = serde_json::json!({ "objects": objects, "subject": ctx.subject() });
             Ok(serde_json::to_vec(&body).unwrap_or_default())
         });
@@ -167,7 +169,8 @@ pub(crate) fn configure_host() -> HostBuilder {
                 .exec
                 .query_objects("", None, false, None, 1000, None, &Principal::anonymous())
                 .map_err(|e| match e {
-                    crate::PageTokenError::StoreUnavailable => RouteError::new(503, e.to_string()),
+                    // No deadline is passed here, so DeadlinePassed cannot occur; it reads as unavailable.
+                    crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => RouteError::new(503, e.to_string()),
                     _ => RouteError::new(500, e.to_string()),
                 })?;
             let body = serde_json::json!({

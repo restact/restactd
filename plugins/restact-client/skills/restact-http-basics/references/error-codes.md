@@ -36,7 +36,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `501` | `unsupported-feature` | feature not supported by this host (or disabled: schedules/subscriptions off), or a needed setting is absent (no HS256 secret to issue a token), or an HTTP verb whose `request_headers` the host's ceiling no longer covers (names the field, unless the host now denies it) | gate on `service.features` before using an optional feature |
 | `503` | `unavailable` | the store is unreachable or refuses a write, at capacity (e.g. SSE stream cap, the outbound-call concurrency cap, the request-body budget, the blocking-read limit (`RESTACT_MAX_BLOCKING_READS`: a listing, discovery or subscribe read that waited 1 s; `Retry-After: 1`), the response budget for a large `GET`/`OPTIONS` reply: nothing was done, `Retry-After: 1`; any other method waits for response room and gets `504` past the deadline), an SSE stream whose event log cannot be read, a store failure while a verb's buffered writes commit (under `conditional` a retry can re-apply writes that already landed), too many requests waiting for the identity provider's keys (`Retry-After: 1`), a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`Retry-After`) | retry with backoff; do not rewrite the source |
 | `504` | — | wall-clock limit hit mid-invocation (sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code), the request deadline (`RESTACT_REQUEST_TIMEOUT_MS`), or a stored component's first use still compiling at the deadline | optimize the verb or raise `?wall_ms=` (server-clamped); in a call tree the root's `wall_ms` bounds the whole tree, so raise the root's |
-| `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
+| `507` | — | verb exceeded its memory limit; a JS verb also gets it past the runner's 24 MiB script heap | reduce memory use or raise `?mem_mb=` (server-clamped; it does not raise a JS verb's heap) |
 | `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
 
 A node at its connection cap resets a new connection before any byte, so the client sees a connection error and no status; the request never ran, so retrying later or on another node is safe.
@@ -45,7 +45,9 @@ A node at its connection cap resets a new connection before any byte, so the cli
 
 A deployed JS/Python verb that throws/raises at invoke returns `script-error`
 with the exception message in `detail` (source location included). That text is
-caller-visible by design — treat it as the debugging channel.
+caller-visible by design — treat it as the debugging channel. A JS verb that
+exhausts the script heap is `507` `memory-limit`, not `script-error`; Python's
+heap limit still raises `MemoryError`, a `422` `script-error`.
 
 A verb may raise only `invalid-input`, `forbidden`, `not-found` and `conflict` (plus codes of its own).
 Any other host-reserved code it returns (`unauthorized`, `quota`, `cpu-budget`, `timeout`, `egress-*`)

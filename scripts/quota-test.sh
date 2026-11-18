@@ -302,15 +302,15 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   code "[$p] bob has his own count: his creation -> 201" 201 -X PUT -H "$Bo" -H "$J" -d '{"k":"v"}' "$B/v1/objs/b1"
 
   # A verb creating past the cap: the guest sees the code at the call.
-  local MK='function invoke(i){ obj.setAt("objs/vmade-" + caller.subject(),"k","v"); return "ok"; }'
-  local TRY='function invoke(i){ try { obj.setAt("objs/vtried-" + caller.subject(),"k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
+  local MK='function invoke(i){ obj.setAt("objs/vmade-" + i,"k","v"); return "ok"; }'
+  local TRY='function invoke(i){ try { obj.setAt("objs/vtried-" + i,"k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
   code "[$p] alice deploys objmk:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$MK" "$B/v1/modules?verb=objmk:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
   code "[$p] alice deploys objtry:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$TRY" "$B/v1/modules?verb=objtry:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
-  refused "[$p] alice's verb creating at her cap, uncaught" -X POST -H "$A" --data-binary x "$B/v1/objmk:go"
-  body "[$p] a verb that catches sees the code quota" 'caught:quota' -X POST -H "$A" --data-binary x "$B/v1/objtry:go"
+  refused "[$p] alice's verb creating at her cap, uncaught" -X POST -H "$A" --data-binary alice "$B/v1/objmk:go"
+  body "[$p] a verb that catches sees the code quota" 'caught:quota' -X POST -H "$A" --data-binary alice "$B/v1/objtry:go"
   code "[$p] nothing the refused verbs wrote is stored" 404 -H "$A" "$B/v1/objs/vmade-alice"
   code "[$p] ... nor the catching verb's object" 404 -H "$A" "$B/v1/objs/vtried-alice"
-  code "[$p] control: bob runs the same verb below his cap -> 200" 200 -X POST -H "$Bo" --data-binary x "$B/v1/objmk:go"
+  code "[$p] control: bob runs the same verb below his cap -> 200" 200 -X POST -H "$Bo" --data-binary bob "$B/v1/objmk:go"
   code "[$p] control: bob's verb creation is stored" 200 -H "$Bo" "$B/v1/objs/vmade-bob"
 
   code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/v1/objs/a1"
@@ -341,12 +341,10 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_QUOTA_OBJECTS=abc ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local waited=0
-  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
-  if kill -0 "$HOST" 2>/dev/null; then bad "[$p] RESTACT_QUOTA_OBJECTS=abc must stop the host"; else ok "[$p] RESTACT_QUOTA_OBJECTS=abc stops the host"; fi
+  if ! test_host_wait_exit "$HOST" 60 curl -sf -m 2 "$B/healthz"; then bad "[$p] RESTACT_QUOTA_OBJECTS=abc must stop the host: $(test_host_not_refused "$LOG")"
+  elif [ "$TEST_HOST_EXIT" = 0 ]; then bad "[$p] RESTACT_QUOTA_OBJECTS=abc exited 0"
+  else ok "[$p] RESTACT_QUOTA_OBJECTS=abc stops the host (exit $TEST_HOST_EXIT)"; fi
   grep -q 'RESTACT_QUOTA_OBJECTS' "$LOG" && ok "[$p] and names the variable" || bad "[$p] the refusal does not name RESTACT_QUOTA_OBJECTS"
-  # Reap it either way: a host that wrongly kept serving would hold the port for the next leg.
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$OBJ_DATA"
 }
@@ -381,11 +379,10 @@ sq_junk() { # sq_junk <value>: the host refuses to start and names the variable
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_QUOTA_STORAGE_BYTES="$val" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local waited=0
-  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
-  if kill -0 "$HOST" 2>/dev/null; then bad "RESTACT_QUOTA_STORAGE_BYTES=$val must stop the host"; else ok "RESTACT_QUOTA_STORAGE_BYTES=$val stops the host"; fi
+  if ! test_host_wait_exit "$HOST" 60 curl -sf -m 2 "$B/healthz"; then bad "RESTACT_QUOTA_STORAGE_BYTES=$val must stop the host: $(test_host_not_refused "$LOG")"
+  elif [ "$TEST_HOST_EXIT" = 0 ]; then bad "RESTACT_QUOTA_STORAGE_BYTES=$val exited 0"
+  else ok "RESTACT_QUOTA_STORAGE_BYTES=$val stops the host (exit $TEST_HOST_EXIT)"; fi
   grep -q 'RESTACT_QUOTA_STORAGE_BYTES' "$LOG" && ok "... and names the variable" || bad "the refusal does not name RESTACT_QUOTA_STORAGE_BYTES"
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
 }
 
@@ -597,11 +594,10 @@ pi_junk() { # pi_junk <var> <value>: the host refuses to start and names the var
   local data; data="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-junk.XXXXXX")"
   env RESTACT_DATA_DIR="$data" RESTACT_JWT_SECRET="$SECRET" "$var=$val" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local waited=0
-  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
-  if kill -0 "$HOST" 2>/dev/null; then bad "$var=$val must stop the host"; else ok "$var=$val stops the host"; fi
+  if ! test_host_wait_exit "$HOST" 60 curl -sf -m 2 "$B/healthz"; then bad "$var=$val must stop the host: $(test_host_not_refused "$LOG")"
+  elif [ "$TEST_HOST_EXIT" = 0 ]; then bad "$var=$val exited 0"
+  else ok "$var=$val stops the host (exit $TEST_HOST_EXIT)"; fi
   grep -q "$var" "$LOG" && ok "... and names $var" || bad "the refusal does not name $var"
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$data"
 }

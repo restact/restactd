@@ -2600,6 +2600,8 @@ name = "restact-cwasm"
 version = "0.0.0"
 dependencies = [
  "hmac 0.13.0",
+ "libc",
+ "rustix",
  "sha2 0.11.1",
  "wasmtime",
  "wat",
@@ -2628,6 +2630,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "percent-encoding",
+ "postcard",
  "rcgen",
  "reqwest",
  "restact-cwasm",
@@ -2658,6 +2661,7 @@ dependencies = [
  "url",
  "wasmparser 0.261.0",
  "wasmtime",
+ "wasmtime-environ",
  "wasmtime-wasi",
  "wat",
  "zeroize",

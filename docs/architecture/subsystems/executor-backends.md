@@ -28,6 +28,7 @@ sources:
   - path: scripts/isolation-test.sh
   - path: scripts/conformance-test.sh
   - path: scripts/postgres-test.sh
+  - path: host/src/identity.rs
 ---
 
 # Executor and store backends
@@ -89,8 +90,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   first, since a non-dumpable process cannot write its own), non-dumpable, reading the request, a strict check that its
   parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
   `socket()` filter on every thread. The
-  data-directory lock is close-on-exec, like every descriptor the server opens; a descriptor the server inherited
-  without close-on-exec still reaches the worker, so start the server with only descriptors 0 to 2 open. The filter refuses every socket for a
+  data-directory lock is close-on-exec, like every descriptor the server opens, and startup marks every inherited
+  descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
   filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
   `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
   killed by the filter's architecture check, which no code in the worker reaches. The compile child a worker spawns gets
@@ -108,6 +109,14 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tuple's hex, with the in-process cache's lifetimes. A boot removes another instance's directories only when its
   `alive` lock is free and the file is more than a minute old. Hosts that share a root therefore never share a pool
   (ADR-0164 D4; `compile_cache/{instance,slots,markers}.rs`).
+
+  **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
+  boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`
+  (512 MiB when the field is absent); the worker's environment allowlist does not name the variable, so a value the parent holds never reaches it. The worker
+  builds its cache from the wired value without the floor check, with one key (the request's principal), so the same
+  charge rule bounds what one request's tree keeps loaded. The parent itself retains only the pinned runners and the
+  data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
+  upload it will not run; every invocation and capability-write hook runs in a worker (ADR-0168, `wasm_exec/pre_cache.rs`).
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
@@ -150,6 +159,11 @@ class, because a killed worker cannot report what it wrote.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
 
+**Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
+order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index
+`object_attrs_parent_path` (migration 0021) over keys of at most 1,024 bytes. Store-parity tests pin that every store
+returns the same children in the same order.
+
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
@@ -174,3 +188,13 @@ own cap is tested before the host's, and an identity already present answers bef
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
+
+## Identity under isolation (ADR-0173)
+
+The worker computes pairwise subjects itself with the same `identity::Host` code as the in-process backend, because it
+meets frames of owners the parent cannot know in advance. `WireRequest` carries the identity key (`identity_key_b64`,
+on stdin like the compile-cache key, never in the environment), `identity_disclose_real` and `identity_claims`; the key
+is absent when the host discloses, and the worker never loads it from the store. A request without these fields fails
+closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `<data-dir>/identity.key`, beside
+`store/` because only the parent reads it, and `store/identity.key-id` on the filesystem, the `host_keys` rows on PostgreSQL). A store that
+holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set. The store also records the identity mode (`store/identity.mode`, a PostgreSQL `identity_mode` row); data written under a mode that differs from the configured one refuses until `restactd identity-key mode` runs.

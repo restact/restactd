@@ -141,10 +141,13 @@ pub(crate) trait Executor: Send + Sync {
         route: &str,
         bytes: &[u8],
         opts: &DeployOptions,
-        _component: wasmtime::component::Component,
+        _component: crate::compile_cache::Loaded,
     ) -> Result<PreparedDeploy, DeployError> {
         self.prepare_deploy(route, bytes, true, opts)
     }
+
+    /// Whether verbs are given real caller identities (ADR-0173 D1); drives discovery's `identity-real`.
+    fn identity_disclosed(&self) -> bool;
 
     /// Test seam: park inside the deploy's blocking closure.
     #[cfg(test)]

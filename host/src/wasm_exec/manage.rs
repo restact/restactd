@@ -552,7 +552,8 @@ impl WasmtimeExecutor {
         if let Err(e) = self.store.delete_deployment(&canon) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
-        self.ctx.registry.remove_exact(op, v);
+        let (_, gone) = self.ctx.registry.remove_exact_gone(op, v);
+        self.ctx.drop_unreferenced(gone);
         // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.
         self.ctx.coordinator.notify_registry_change(&canon);
         Some(Ok(()))

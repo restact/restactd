@@ -123,7 +123,7 @@ fn import_names(c: &Component, engine: &Engine) -> Vec<String> {
     c.component_type().imports(engine).map(|(n, _)| n.to_string()).collect()
 }
 
-fn failure(r: Result<Component, CompileFailure>) -> CompileFailure {
+fn failure(r: Result<(Component, crate::wasm_exec::component_charge::Census), CompileFailure>) -> CompileFailure {
     match r {
         Ok(_) => panic!("the compile was expected to fail"),
         Err(f) => f,
@@ -539,7 +539,7 @@ fn compile_child_a_compile_past_the_memory_ceiling_is_classed_memory_and_writes_
 fn compile_child_an_honest_component_compiles_under_the_same_small_ceiling() {
     let engine = parent_engine();
     let mode = child_mode(|c| c.memory_mb(256));
-    let c = load_component_with(&mode, None, &engine, &tiny()).unwrap_or_else(|f| panic!("{f:?}"));
+    let (c, _) = load_component_with(&mode, None, &engine, &tiny()).unwrap_or_else(|f| panic!("{f:?}"));
     assert_eq!(import_names(&c, &engine), vec!["restact:test/host".to_string()]);
 }
 
@@ -808,9 +808,9 @@ fn compile_child_a_child_compile_opens_with_the_same_imports_and_writes_an_entry
     let engine = parent_engine();
     let wasm = tiny();
 
-    let in_process = load_component_with(&CompileMode::InProcess, None, &engine, &wasm).expect("in-process");
+    let (in_process, _) = load_component_with(&CompileMode::InProcess, None, &engine, &wasm).expect("in-process");
     let cache = CompileCache::for_engine(cfg.clone(), &engine);
-    let via_child =
+    let (via_child, _) =
         load_component_with(&child_mode(|c| c), Some(&cache), &engine, &wasm).unwrap_or_else(|f| panic!("{f:?}"));
     assert_eq!(import_names(&via_child, &engine), import_names(&in_process, &engine));
     assert_eq!(cache.stats().misses, 1);
@@ -820,7 +820,7 @@ fn compile_child_a_child_compile_opens_with_the_same_imports_and_writes_an_entry
     assert_eq!(std::fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777, 0o600);
     // Re-tagged under the long-lived key, so it opens under it.
     let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&wasm).into();
-    restact_cwasm::open(&engine, cfg.key(), &Fingerprint::of(&engine), &digest, &std::fs::read(&entries[0]).unwrap())
+    restact_cwasm::open(&engine, cfg.key(), &Fingerprint::of(&engine), &digest, &std::fs::read(&entries[0]).unwrap(), |_, _| Ok::<_, String>(()))
         .expect("the entry the child's artifact became opens under the cache key");
 
     // The next boot: a fresh cache over the same root takes the entry and compiles nothing.
@@ -833,7 +833,7 @@ fn compile_child_a_child_compile_opens_with_the_same_imports_and_writes_an_entry
 #[test]
 fn compile_child_with_the_cache_off_the_parent_opens_the_artifact_without_a_cache_key() {
     let engine = parent_engine();
-    let c = load_component_with(&child_mode(|c| c), None, &engine, &tiny()).unwrap_or_else(|f| panic!("{f:?}"));
+    let (c, _) = load_component_with(&child_mode(|c| c), None, &engine, &tiny()).unwrap_or_else(|f| panic!("{f:?}"));
     assert_eq!(import_names(&c, &engine), vec!["restact:test/host".to_string()]);
 }
 

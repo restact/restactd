@@ -36,6 +36,8 @@ request" for isolation hosts; a host without isolation keeps that behavior.
 **No draft, `wit/`, x-restact schema, registry or discovery change.** Every response uses an
 existing code, and the ceiling is the host's resource policy, not something a client or a verb can ask for.
 
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** a reload that must compile, of a component the loaded-component cache let go, takes a deploy-class turn as one shared ring item, not the lazy priority class or single-flight leadership; a compile charged above twice the artifact cap is refused with the reason `charge`; and a worker takes its loaded-component bound from the request.
+
 ## Context
 
 An uploaded component is compiled by Cranelift inside the host process. ADR-0082's amendment put a count in front of

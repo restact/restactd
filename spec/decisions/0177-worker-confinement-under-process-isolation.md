@@ -124,8 +124,8 @@ start, `best-effort` warns and runs with Landlock only, and `off` skips it. Land
 8. the seccomp filter.
 
 The data-directory lock descriptor, like every descriptor the server opens, is close-on-exec, so a worker cannot release or
-reuse the lock. A worker holds descriptors 0 to 2 plus any descriptor the server was itself started with that is not
-close-on-exec (see Residual risk).
+reuse the lock. Startup also marks every descriptor from 3 up close-on-exec, including ones the server inherited, so a
+worker holds only descriptors 0 to 2 (see Residual risk).
 
 *Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* step 4 reads one `Request` frame instead of stdin to the end, and a worker sends no query until step 8 is done.
 
@@ -188,7 +188,9 @@ which also closes the start-up window ADR-0178 D2 leaves open.
   syscalls; gVisor does not.
 - A new path or socket a worker must use is added to the plan in `confine.rs`, with a test; a new environment variable a worker
   reads is classified in `process_exec.rs`.
-- The suites run on Linux with the default and set `off` on macOS.
+- A cache entry cannot be published across directories on Landlock ABI 1 (no `REFER`), which ends as a cache miss and not a failed
+  request.
+- The suites and the release smoke run on Linux with the default and set `off` on macOS; `make check-confinement-default` fails a script that boots under process isolation without that rule.
 
 ## Channel reach
 
@@ -199,9 +201,11 @@ both executors with the default confinement and is unchanged. In-process hosts c
 
 ## Residual risk
 
-- **Descriptors the server inherited.** A descriptor the server's launcher left open without close-on-exec (one passed by
-  systemd, a supervisor's lock file) reaches every worker, and Landlock does not revoke an open descriptor. Closing them at boot
-  needs a second reviewed `unsafe` site (ADR-0119) and is tracked separately. Start the server with only descriptors 0 to 2 open.
+- **Descriptors the server inherited.** Landlock does not revoke an open descriptor, so a descriptor the server's launcher left
+  open (one passed by systemd, a supervisor's lock file) would reach every child. Startup closes that gap: it marks every
+  descriptor from 3 up close-on-exec before anything else runs (ADR-0119 D7, amended 2026-11-18), so a worker, the compile
+  child and the boot probe child hold only descriptors 0 to 2. The server refuses to start if it cannot do so. An embedder
+  that calls `run` has any descriptor it deliberately left inheritable re-marked.
 - **A PostgreSQL URL that names no user or host.** The worker inherits `PGUSER`, `PGHOST` and the other libpq variables when the
   parent has them; where neither the URL nor those variables name a user or host, it falls back to the passwd user name and the
   default socket directories, which a confined worker may not reach. Name the host and the user in the URL or in `PGUSER` and `PGHOST`.

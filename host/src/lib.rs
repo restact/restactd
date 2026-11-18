@@ -82,6 +82,7 @@ mod discovery;
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
+mod identity;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
 #[cfg_attr(not(test), allow(dead_code))]
 mod frames;
@@ -471,7 +472,20 @@ pub fn run_default() -> Result<(), BootError> {
 ///     Err(e) => e.into(),
 /// };
 /// ```
+///
+/// # Inherited descriptors
+///
+/// `run` first marks every descriptor numbered 3 or higher close-on-exec, so a worker, the compile child and the
+/// boot probe child do not inherit one. A descriptor the embedder opened without `FD_CLOEXEC` on purpose, for a
+/// child of its own to inherit, is re-marked and no longer inherited. If neither `close_range` nor the descriptor
+/// directory walk works, `run` refuses to start in every executor mode, because the compile child runs untrusted
+/// modules in all of them.
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
+    // Idempotent after `main`'s own call (ADR-0177).
+    #[cfg(unix)]
+    if let Err(e) = restact_cwasm::inherited_fds::mark_inherited_fds_cloexec() {
+        return Err(BootError::refused(e.to_string()));
+    }
     // The compile child (ADR-0164) is this binary re-executed with the marker: it sets its limits
     // before it reads the module, so nothing else may run first.
     if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
