@@ -16,3 +16,16 @@ pub fn private_tempdir() -> tempfile::TempDir {
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
     dir
 }
+
+/// Like [`private_tempdir`], but on tmpfs (`/dev/shm`) when it is writable, so a test that issues
+/// hundreds of durable writes does not queue behind the disk's fsync latency (restact#1669).
+pub fn private_tempdir_fast() -> tempfile::TempDir {
+    let shm = std::path::Path::new("/dev/shm");
+    if cfg!(target_os = "linux") && shm.is_dir() {
+        if let Ok(dir) = tempfile::Builder::new().prefix("restactd-test-").tempdir_in(shm) {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+            return dir;
+        }
+    }
+    private_tempdir()
+}
