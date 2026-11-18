@@ -958,7 +958,7 @@ fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
 fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
     use std::str::FromStr;
     let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|_| "RESTACT_DATABASE_URL is not a valid PostgreSQL URL".to_string())?;
-    let extra_read = pg_extra_read(url, opts.get_socket().map(|s| s.as_path()), env_opt);
+    let extra_read = pg_extra_read(url, opts.get_socket().map(|s| s.as_path()), pg_raw_env, passwd_home);
     Ok(confine::StoreInputs::Pg { port: opts.get_port(), extra_read })
 }
 
@@ -971,7 +971,12 @@ fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
 /// the file `PGPASSFILE` names must hold the entry, and a worker is never granted every database's passwords.
 /// `env` is the variable lookup, injected for tests.
 #[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
-pub(crate) fn pg_extra_read(url: &str, socket: Option<&std::path::Path>, env: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+pub(crate) fn pg_extra_read(
+    url: &str,
+    socket: Option<&std::path::Path>,
+    env: impl Fn(&str) -> Option<String>,
+    home: impl Fn() -> Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
     let mut extra_read: Vec<std::path::PathBuf> = Vec::new();
     if let Some(sock) = socket {
         extra_read.push(sock.to_path_buf());
@@ -985,26 +990,44 @@ pub(crate) fn pg_extra_read(url: &str, socket: Option<&std::path::Path>, env: im
         }
     }
     for var in ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE"] {
-        if let Some(v) = env(var) {
+        if let Some(v) = env(var).filter(|v| !v.is_empty()) {
             extra_read.push(v.into());
         }
     }
-    extra_read.extend(pg_default_passfile(url, &env));
+    extra_read.extend(pg_default_passfile(url, &env, &home));
     extra_read.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect()
 }
 
-/// The default password file sqlx reads, `$HOME/.pgpass`, when it applies: neither the URL, `PGPASSWORD` nor
-/// `PGPASSFILE` carries a password source. The one resolver for both the worker's grant and the `PGPASSFILE` a
-/// worker is handed, since a worker holds no `HOME` and so could not find the file itself.
+/// A libpq variable as sqlx reads it (`var(..).ok()`): an empty value is `Some("")`, unlike `env_opt`.
 #[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
-pub(crate) fn pg_default_passfile(url: &str, env: &impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+fn pg_raw_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// The home directory sqlx resolves `~/.pgpass` against: the same call, so the two cannot differ. `HOME` when it
+/// is set and non-empty, else the passwd entry, so a service started without `HOME` still has one.
+#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
+pub(crate) fn passwd_home() -> Option<std::path::PathBuf> {
+    std::env::home_dir()
+}
+
+/// The default password file sqlx reads, `~/.pgpass`, when it applies: neither the URL, `PGPASSWORD` nor
+/// `PGPASSFILE` carries a password source. The one resolver for both the worker's grant and the `PGPASSFILE` a
+/// worker is handed, since a worker holds no `HOME` and so could not find the file itself. Presence is sqlx's:
+/// an empty `PGPASSWORD` or an empty `password` parameter counts as a password, while an empty `PGPASSFILE`
+/// names no file and sqlx moves on to the default one. `env` is the raw variable lookup (an empty value is
+/// `Some("")`), `home` the home directory lookup.
+#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
+pub(crate) fn pg_default_passfile(
+    url: &str,
+    env: &impl Fn(&str) -> Option<String>,
+    home: &impl Fn() -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
     let url_password = url::Url::parse(url).is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
-    if env("PGPASSFILE").is_some() || env("PGPASSWORD").is_some() || url_password {
+    if env("PGPASSFILE").is_some_and(|f| !f.is_empty()) || env("PGPASSWORD").is_some() || url_password {
         return None;
     }
-    // An unset or empty HOME names no file: joining onto it would name the working directory's `.pgpass`.
-    let home = env("HOME").filter(|h| !h.is_empty())?;
-    let path = std::path::Path::new(&home).join(".pgpass");
+    let path = home()?.join(".pgpass");
     Some(std::path::absolute(&path).unwrap_or(path))
 }
 

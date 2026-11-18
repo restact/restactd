@@ -200,7 +200,8 @@ start_two() { # $1... extra env for both hosts
   # hit a stale binary.
   stop_hosts
   ports_free || echo "warning: node ports still held after stop_hosts"
-  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
+  # A caller's PGPASSWORD or PGPASSFILE must not stand in for a password the leg says comes from elsewhere.
+  env -u PGPASSWORD -u PGPASSFILE "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
   env "$@" ${PG_B_URL:+RESTACT_DATABASE_URL="$PG_B_URL"} RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
   local hb=$!; PG_PIDS+=("$hb")
@@ -557,6 +558,30 @@ if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.ex
   if printf '%s' "$p1" | grep -q '"count":1' && printf '%s' "$p2" | grep -q '"count":2'; then
     ok "a confined worker authenticated from ~/.pgpass alone ($p1 -> $p2)"
   else bad "a confined worker could not use ~/.pgpass: $p1 / $p2; log:"; tail -5 "$LOGA"; fi
+  # Negative control: the same boot with an empty home. The URL names no password, so the leg above passed only
+  # because of the `.pgpass` under HOME; without one the host must not authenticate.
+  say "Phase C2 control: the same boot with no ~/.pgpass"
+  NOPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-nohome.XXXXXX")"
+  stop_hosts
+  ports_free || echo "warning: node ports still held after stop_hosts"
+  env -u PGPASSWORD -u PGPASSFILE RESTACT_ISOLATION=process RESTACT_WORKER_CONFINEMENT=required RESTACT_DATA_DIR="$PHASE_C_DATA" \
+    RESTACT_DATABASE_URL="$PGPASS_URL" HOME="$NOPASS_HOME" RESTACT_PG_CONNECT_ATTEMPTS=1 RESTACT_PG_CONNECT_TIMEOUT_SECS=10 \
+    RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
+  np=$!; PG_PIDS+=("$np"); disown "$np" 2>/dev/null || true
+  np_up=""
+  for _ in $(seq 1 600); do
+    kill -0 "$np" 2>/dev/null || break
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { np_up=1; break; }
+    sleep 0.1
+  done
+  np_out=""
+  if [ -n "$np_up" ]; then
+    nodes_ready "$A"
+    np_out=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  fi
+  if [ -z "$np_out" ]; then ok "without a ~/.pgpass the same boot does not authenticate (host up: ${np_up:-no})"
+  else bad "the control authenticated with no ~/.pgpass, so the leg above proves nothing: $np_out"; fi
+  rm -rf "$NOPASS_HOME"
 else bad "Phase C2 could not build a password-free URL"; fi
 rm -rf "$PGPASS_HOME"
 

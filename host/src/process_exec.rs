@@ -799,6 +799,16 @@ impl ProcessExecutor {
     /// [`worker_command`](Self::worker_command) over an explicit parent environment, so a test names the
     /// variables the parent holds instead of mutating its own.
     fn worker_command_from(&self, vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Command {
+        self.worker_command_with(vars, crate::boot::passwd_home)
+    }
+
+    /// [`worker_command_from`](Self::worker_command_from) with the home directory lookup injected, so a test
+    /// names the home sqlx would find instead of depending on the machine's.
+    fn worker_command_with(
+        &self,
+        vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+        home: impl Fn() -> Option<std::path::PathBuf>,
+    ) -> Command {
         let vars: Vec<_> = vars.collect();
         // The parent's debugging opt-out, read from the same environment the worker's is built from.
         let keep_dumpable = vars
@@ -809,8 +819,9 @@ impl ProcessExecutor {
         // A PostgreSQL parent without a password in its URL or environment lets sqlx read `$HOME/.pgpass`; the
         // worker holds no `HOME`, so it is handed that path as `PGPASSFILE`, the file its confinement grants.
         let passfile = if self.data_dir.is_none() {
-            let held = |name: &str| vars.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.to_str()).filter(|v| !v.is_empty()).map(str::to_string);
-            held("RESTACT_DATABASE_URL").and_then(|url| crate::boot::pg_default_passfile(&url, &held))
+            // Presence is sqlx's `var(..).ok()`, so an empty value stays `Some("")`.
+            let held = |name: &str| vars.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.to_str()).map(str::to_string);
+            held("RESTACT_DATABASE_URL").filter(|u| !u.is_empty()).and_then(|url| crate::boot::pg_default_passfile(&url, &held, &home))
         } else {
             None
         };
@@ -5942,36 +5953,45 @@ mod tests {
         assert_eq!(database_url_in(&pg.worker_command_from(vars())).as_deref(), Some("postgres://x/db"), "a PostgreSQL parent's worker takes the URL");
     }
 
-    /// What `worker_command_from` hands a PostgreSQL parent's worker for `PGPASSFILE` and `HOME`, given the
-    /// parent's variables.
-    fn pg_worker_passfile(vars: &[(&str, &str)]) -> (Option<String>, bool) {
+    /// What `worker_command_with` hands a PostgreSQL parent's worker for `PGPASSFILE` and `HOME`, given the
+    /// parent's variables and the home directory sqlx would find (`home`, `None` when it finds none).
+    fn pg_worker_passfile(vars: &[(&str, &str)], home: Option<&str>) -> (Option<String>, bool) {
         let dir = tempfile::tempdir().unwrap();
         let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
         let pg = ProcessExecutor::new(inner, None).unwrap();
-        let cmd = pg.worker_command_from(os(vars).into_iter());
+        let cmd = pg.worker_command_with(os(vars).into_iter(), || home.map(std::path::PathBuf::from));
         let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name)).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
         (env("PGPASSFILE"), env("HOME").is_some())
     }
 
-    /// sqlx finds the default password file through `HOME`, which a worker does not hold, so the parent hands
-    /// over the path it resolved: the file the confinement plan grants.
+    /// sqlx finds the default password file through the home directory, which a worker does not hold, so the
+    /// parent hands over the path it resolved: the file the confinement plan grants.
     #[test]
     fn a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not() {
         let url = "postgres://u@db/d";
-        let (file, home) = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url)]);
+        let (file, home) = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url)], Some("/x"));
         assert_eq!(file.as_deref(), Some("/x/.pgpass"));
         assert!(!home, "HOME stays off the worker");
-        let held = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "/run/secrets/pgpass")]).0;
+        let held = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "/run/secrets/pgpass")], Some("/x")).0;
         assert_eq!(held.as_deref(), Some("/run/secrets/pgpass"), "a PGPASSFILE the parent holds is left as it is");
+        // sqlx asks the platform for the home directory: an unset or empty HOME falls back to the passwd entry.
         for (why, vars) in [
-            ("a password in the URL", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u:pw@db/d")]),
-            ("a password query parameter", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=pw")]),
-            ("PGPASSWORD", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "pw")]),
             ("an empty HOME", vec![("HOME", ""), ("RESTACT_DATABASE_URL", url)]),
             ("no HOME", vec![("RESTACT_DATABASE_URL", url)]),
-            ("no URL", vec![("HOME", "/x")]),
+            ("an empty PGPASSFILE, which sqlx skips before the default file", vec![("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "")]),
         ] {
-            assert_eq!(pg_worker_passfile(&vars).0, None, "{why}: no passfile is looked up, so none is handed over");
+            assert_eq!(pg_worker_passfile(&vars, Some("/pw")).0.as_deref(), Some("/pw/.pgpass"), "{why}: the home sqlx finds");
+        }
+        for (why, vars, home) in [
+            ("a password in the URL", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u:pw@db/d")], Some("/x")),
+            ("a password query parameter", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=pw")], Some("/x")),
+            ("an empty password query parameter, which sqlx also counts as set", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=")], Some("/x")),
+            ("PGPASSWORD", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "pw")], Some("/x")),
+            ("an empty PGPASSWORD, which sqlx counts as set", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "")], Some("/x")),
+            ("no home directory at all", vec![("RESTACT_DATABASE_URL", url)], None),
+            ("no URL", vec![("HOME", "/x")], Some("/x")),
+        ] {
+            assert_eq!(pg_worker_passfile(&vars, home).0, None, "{why}: no passfile is looked up, so none is handed over");
         }
     }
 

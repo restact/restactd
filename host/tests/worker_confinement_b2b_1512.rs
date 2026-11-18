@@ -156,12 +156,16 @@ fn boot(dir: &Path, runner: &Path, env: &[(&str, &str)]) -> Host {
     boot_with(dir, runner, env, false)
 }
 
-/// `clean_fds` starts the host through `sh` with descriptors 3 to 9 closed, so a descriptor the test harness's own
-/// parent leaked (a CI runner's or `flock`'s lock file) is not mistaken for one the host passed to its workers.
+/// `clean_fds` starts the host through `sh` with every descriptor from 3 up closed, so a descriptor the test
+/// harness's own parent leaked (a CI runner's or `flock`'s lock file) is not mistaken for one the host passed to
+/// its workers. The glob lists the shell's open descriptors; the `-e` test skips the one the glob itself held to
+/// read the directory, which is already closed by the time the loop runs.
+const CLOSE_FDS: &str = r#"for f in /proc/$$/fd/*; do n=${f##*/}; if [ "$n" -gt 2 ] && [ -e "/proc/$$/fd/$n" ]; then eval "exec $n>&-"; fi; done; exec "$0""#;
+
 fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -> Host {
     let mut cmd = if clean_fds {
         let mut c = Command::new("sh");
-        c.args(["-c", "exec \"$0\" 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-", env!("CARGO_BIN_EXE_restactd")]);
+        c.args(["-c", CLOSE_FDS, env!("CARGO_BIN_EXE_restactd")]);
         c
     } else {
         Command::new(env!("CARGO_BIN_EXE_restactd"))

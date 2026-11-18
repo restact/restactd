@@ -249,13 +249,43 @@ fn a_pg_plan_grants_no_trust_store() {
 #[test]
 fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    let home = || Some(PathBuf::from("/home/svc"));
     let url = "postgres://u@db:5432/d?sslrootcert=/run/secrets/ca.pem";
-    let with_home = crate::boot::pg_extra_read(url, None, env(&[("HOME", "/home/svc")]));
+    let with_home = crate::boot::pg_extra_read(url, None, env(&[]), home);
     assert!(with_home.contains(&PathBuf::from("/home/svc/.pgpass")) && with_home.contains(&PathBuf::from("/run/secrets/ca.pem")), "{with_home:?}");
-    let with_file = crate::boot::pg_extra_read(url, None, env(&[("HOME", "/home/svc"), ("PGPASSFILE", "/run/secrets/pgpass")]));
+    let with_file = crate::boot::pg_extra_read(url, None, env(&[("PGPASSFILE", "/run/secrets/pgpass")]), home);
     assert!(with_file.contains(&PathBuf::from("/run/secrets/pgpass")) && !with_file.contains(&PathBuf::from("/home/svc/.pgpass")), "{with_file:?}");
-    let trust = crate::boot::pg_extra_read(url, None, env(&[("SSL_CERT_FILE", "/etc/ssl/x.pem"), ("SSL_CERT_DIR", "/etc/ssl/certs")]));
+    let empty_file = crate::boot::pg_extra_read(url, None, env(&[("PGPASSFILE", "")]), home);
+    assert!(empty_file.contains(&PathBuf::from("/home/svc/.pgpass")), "sqlx skips an empty PGPASSFILE and reads the default file: {empty_file:?}");
+    assert!(empty_file.iter().all(|p| !p.as_os_str().is_empty()), "an empty PGPASSFILE names no path to grant: {empty_file:?}");
+    let trust = crate::boot::pg_extra_read(url, None, env(&[("SSL_CERT_FILE", "/etc/ssl/x.pem"), ("SSL_CERT_DIR", "/etc/ssl/certs")]), home);
     assert!(trust.iter().all(|p| !p.starts_with("/etc/ssl")), "the bundled roots need no trust-store variable: {trust:?}");
+}
+
+#[test]
+fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
+    let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    let pgpass = PathBuf::from("/home/svc/.pgpass");
+    let granted = |url: &str, vars: &'static [(&'static str, &'static str)]| {
+        crate::boot::pg_extra_read(url, None, env(vars), || Some(PathBuf::from("/home/svc"))).contains(&pgpass)
+    };
+    assert!(granted("postgres://u@db/d", &[]), "control: no password anywhere, so sqlx reads the default file");
+    assert!(!granted("postgres://u:pw@db/d", &[]), "a password in the URL is never looked up");
+    assert!(!granted("postgres://u@db/d?password=pw", &[]));
+    assert!(!granted("postgres://u@db/d?password=", &[]), "sqlx counts an empty password parameter as set");
+    assert!(!granted("postgres://u@db/d", &[("PGPASSWORD", "pw")]));
+    assert!(!granted("postgres://u@db/d", &[("PGPASSWORD", "")]), "sqlx counts an empty PGPASSWORD as set");
+}
+
+#[test]
+fn pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable() {
+    let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+    for (why, vars) in [("an empty HOME", &[("HOME", "")][..]), ("no HOME", &[][..])] {
+        let read = crate::boot::pg_extra_read("postgres://u@db/d", None, env(vars), || Some(PathBuf::from("/pw")));
+        assert!(read.contains(&PathBuf::from("/pw/.pgpass")), "{why}: sqlx falls back to the passwd home: {read:?}");
+    }
+    let read = crate::boot::pg_extra_read("postgres://u@db/d", None, env(&[("HOME", "/x")]), || None);
+    assert!(read.iter().all(|p| !p.ends_with(".pgpass")), "no home directory means no file to grant: {read:?}");
 }
 
 // ---- the boot wiring ----
@@ -394,21 +424,6 @@ fn a_plan_that_does_not_apply_is_decided_by_the_mode() {
     assert_eq!(decide_after_probe(ConfinementMode::Required, 6, Ok(())), ConfinementDecision::Enforce { abi: 6 });
     assert_eq!(decide_after_probe(ConfinementMode::BestEffort, 6, Ok(())), ConfinementDecision::Enforce { abi: 6 });
     assert_eq!(decide_after_probe(ConfinementMode::Off, 6, bad()), ConfinementDecision::Off, "off never probes, and never refuses");
-}
-
-#[test]
-fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
-    let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
-    let pgpass = PathBuf::from("/home/svc/.pgpass");
-    let granted = |url: &str, vars: &'static [(&'static str, &'static str)]| crate::boot::pg_extra_read(url, None, env(vars)).contains(&pgpass);
-    assert!(granted("postgres://u@db/d", &[("HOME", "/home/svc")]), "control: no password anywhere, so sqlx reads the default file");
-    assert!(!granted("postgres://u:pw@db/d", &[("HOME", "/home/svc")]), "a password in the URL is never looked up");
-    assert!(!granted("postgres://u@db/d?password=pw", &[("HOME", "/home/svc")]));
-    assert!(!granted("postgres://u@db/d", &[("HOME", "/home/svc"), ("PGPASSWORD", "pw")]));
-    assert!(!granted("postgres://u@db/d", &[("HOME", "")]), "an empty HOME names no file");
-    assert!(!granted("postgres://u@db/d", &[]), "no HOME names no file");
-    let rel = crate::boot::pg_extra_read("postgres://u@db/d", None, env(&[]));
-    assert!(rel.iter().all(|p| p.is_absolute() && !p.ends_with(".pgpass")), "{rel:?}");
 }
 
 // ---- the real kernel domain ----
