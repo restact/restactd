@@ -77,10 +77,10 @@ fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![])).unwrap();
     for g in &plan.fs {
         assert_ne!(g.path, Path::new("/"), "a grant on / confines nothing");
-        // procfs is granted read-only as `/proc` itself (the compile child's own `/proc/<pid>`); the domain's
-        // ptrace rule still hides every other process, which the probe tests below pin by reading the parent's environ.
+        // A worker reads only its own procfs: `/proc/self` resolves to the applying process, so no grant
+        // lets it read another process's `/proc/<pid>`.
         if covers(Path::new("/proc"), &g.path) {
-            assert!(g.path == Path::new("/proc") && g.read && !g.write && !g.exec, "procfs is read-only and only as /proc: {g:?}");
+            assert!(g.path == Path::new("/proc/self") && g.read && !g.write && !g.exec, "procfs is read-only and only as /proc/self: {g:?}");
         } else {
             assert!(!covers(&g.path, Path::new("/proc/1/environ")), "no grant covers another process's procfs: {:?}", g.path);
         }
@@ -177,22 +177,31 @@ fn d5_is_a_path_prefix_check_not_a_string_prefix_check() {
 }
 
 #[test]
-fn compile_cache_root_is_read_write_and_also_checked_against_secrets() {
+fn the_worker_plan_grants_nothing_under_the_compile_cache_root() {
+    // A worker never reads or writes the compile cache (the parent answers its component queries), so neither the
+    // entries nor the key file beside them are reachable from a worker.
     let mut i = inputs(10, StoreInputs::Mem, vec![]);
     i.compile_cache_root = Some("/var/cache/restactd".into());
-    let plan = ConfinePlan::for_worker(&i).unwrap();
-    let g = plan.fs.iter().find(|g| g.path == Path::new("/var/cache/restactd")).expect("cache grant");
-    assert!(g.read && g.write);
-    i.withheld = vec!["/var/cache/restactd/key".into()];
-    assert!(matches!(ConfinePlan::for_worker(&i), Err(PlanError::SecretUnderGrant { .. })), "the cache key file must not sit under the cache grant");
+    let plan = ConfinePlan::for_worker(&i).expect("a root away from every grant is a valid plan");
+    assert!(!any_grant_covers(&plan, Path::new("/var/cache/restactd")), "no grant at or beneath the cache root: {:?}", plan.fs);
+    assert!(!any_grant_covers(&plan, Path::new("/var/cache/restactd/key")), "the key file is unreachable");
 }
 
 #[test]
-fn the_worker_binary_is_executable_and_not_writable() {
+fn a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan() {
+    // The root is withheld: one inside the store grant would hand the key and the entries to every worker.
+    let mut i = inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![]);
+    i.compile_cache_root = Some("/srv/data/store/cc".into());
+    let r = ConfinePlan::for_worker(&i);
+    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{r:?}");
+}
+
+#[test]
+fn the_worker_plan_grants_no_execute_right() {
+    // A worker spawns nothing (the parent compiles), so no grant carries execute and the binary is not granted.
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
-    let covering: Vec<_> = plan.fs.iter().filter(|g| covers(&g.path, Path::new("/usr/bin/restactd"))).collect();
-    assert!(covering.iter().any(|g| g.read && g.exec), "the compile child is the same binary");
-    assert!(covering.iter().all(|g| !g.write), "no write grant over the binary");
+    assert!(plan.fs.iter().all(|g| !g.exec), "no execute right: {:?}", plan.fs.iter().filter(|g| g.exec).map(|g| &g.path).collect::<Vec<_>>());
+    assert!(!any_grant_covers(&plan, Path::new("/usr/bin/restactd")), "the worker binary is not granted at all");
 }
 
 // ---- PG ----
@@ -295,7 +304,7 @@ fn pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable() {
 // ---- the boot wiring ----
 
 #[test]
-fn boot_hands_the_workers_a_plan_whose_first_grant_is_the_compile_child_binary() {
+fn boot_hands_the_workers_a_plan_with_no_execute_right() {
     if kernel_abi().is_none() {
         eprintln!("SKIP: Landlock is not available on this kernel");
         return;
@@ -305,8 +314,8 @@ fn boot_hands_the_workers_a_plan_whose_first_grant_is_the_compile_child_binary()
     let plan = crate::boot::plan_worker_confinement(ConfinementMode::Required, data.path().to_str(), None, None, exe.clone())
         .expect("plan")
         .expect("required with Landlock present returns the plan the workers apply");
-    assert_eq!(plan.fs[0].path, exe, "the compile handoff's binary is the first grant, so the child's exec and the grant name one file");
-    assert!(plan.fs[0].read && plan.fs[0].exec && !plan.fs[0].write);
+    assert!(plan.fs.iter().all(|g| !g.exec), "no execute right in the boot's plan");
+    assert!(!any_grant_covers(&plan, &exe), "the binary the boot was given is not granted");
 }
 
 // ---- Mem ----
@@ -876,5 +885,15 @@ mod socket_filter {
         let Some(r) = run_socket_probe("pg") else { return };
         assert_eq!(r["before:resolve_localhost"], "ok", "baseline: this sandbox resolves localhost");
         assert_eq!(r["after:resolve_localhost"], "ok", "the filter must leave name resolution working");
+    }
+}
+
+#[test]
+fn the_worker_plan_reads_only_its_own_procfs() {
+    // The workers share one plan, and `/proc/self` resolves to whichever worker applies it.
+    let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
+    assert!(!plan.fs.iter().any(|g| g.path == Path::new("/proc") || Path::new("/proc").starts_with(&g.path)), "no grant is or covers /proc: {:?}", plan.fs);
+    for g in plan.fs.iter().filter(|g| g.path.starts_with("/proc")) {
+        assert!(g.path == Path::new("/proc/self") && g.read && !g.write && !g.exec, "only /proc/self, read-only: {g:?}");
     }
 }

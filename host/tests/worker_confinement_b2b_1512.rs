@@ -351,3 +351,45 @@ fn a_confined_worker_holds_only_the_three_standard_descriptors() {
     let lines = h.probe_lines_at_least(4);
     assert_eq!(fact(&lines, "fds="), "0,1,2", "a worker inherited a descriptor from the server: {lines:?}");
 }
+
+/// Runs the bump verb once with the probe reading `path` and returns the `read` line for it, under `mode`.
+/// `cache` puts the compile cache in a directory of its own, which the worker is not meant to reach.
+fn probe_read(runner: &Path, mode: &str, cache: Option<&Path>, path: &str) -> String {
+    let d = private_tempdir::private_tempdir();
+    let cc = cache.map(|c| c.display().to_string());
+    let mut env: Vec<(&str, &str)> = vec![(VAR, mode), (PROBE, path)];
+    if let Some(cc) = &cc {
+        env.push(("RESTACT_COMPILE_CACHE_DIR", cc));
+    }
+    let h = boot(d.path(), runner, &env);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let want = format!("read {path}: ");
+    h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&want)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()))
+}
+
+/// The parent alone holds the compile-cache key: a confined worker cannot read the file, while an unconfined one
+/// can (so the probe really reads it and the key file exists).
+#[test]
+fn a_confined_worker_cannot_read_the_compile_cache_key() {
+    let Some(runner) = prerequisites() else { return };
+    let cc_dir = private_tempdir::private_tempdir();
+    let cc = cc_dir.path().join("cc");
+    let key = cc.join("key").display().to_string();
+    let off = probe_read(&runner, "off", Some(&cc), &key);
+    assert!(cc.join("key").is_file(), "the host wrote its key under the cache root");
+    assert_eq!(off, format!("read {key}: allowed"), "baseline: an unconfined worker reads the key");
+    let req = probe_read(&runner, "required", Some(&cc), &key);
+    assert_eq!(req, format!("read {key}: denied"), "a confined worker must not read the compile-cache key");
+}
+
+/// A worker spawns nothing, so it holds no right to read or run the host binary.
+#[test]
+fn a_confined_worker_cannot_read_the_host_binary() {
+    let Some(runner) = prerequisites() else { return };
+    let exe = env!("CARGO_BIN_EXE_restactd");
+    let off = probe_read(&runner, "off", None, exe);
+    assert_eq!(off, format!("read {exe}: allowed"), "baseline: an unconfined worker reads the binary");
+    let req = probe_read(&runner, "required", None, exe);
+    assert_eq!(req, format!("read {exe}: denied"), "a confined worker must not read the host binary");
+}

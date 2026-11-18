@@ -2305,26 +2305,26 @@ mod tests {
     }
 
     #[test]
-    fn wire_request_round_trips_the_cache_root_and_key_and_defaults_to_none() {
-        // The key travels on the worker's stdin, never in its environment (D3). Built from JSON so
-        // this pins the WIRE names, not a struct literal.
+    fn the_wire_request_has_no_compile_cache_member() {
+        // A worker holds no compile-cache key, root or compile hand-off (the parent answers its component
+        // queries), so none of those members may exist on the wire, whatever a payload carries.
         let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
             "scopes":[],"roles":[],"claims":{},
-            "compile_cache_root":"/some/cache/root","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+            "compile_cache_root":"/some/cache/root","compile_cache_key_b64":"a2V5LWJ5dGVz",
+            "compile_cache_max_bytes":123456,"compile_cache_pins":["ab"],"compile_cache_read_only":true,
+            "compile":{"exe":"/usr/bin/restactd","memory_mb":256,"cpu_seconds":60,"artifact_cap":1048576,"slots":2}}"#;
         let req: WireRequest = serde_json::from_str(json).unwrap();
-        let again: serde_json::Value = serde_json::to_value(&req).unwrap();
-        assert_eq!(again["compile_cache_root"], "/some/cache/root");
-        assert_eq!(again["compile_cache_key_b64"], "a2V5LWJ5dGVz");
-        let back: WireRequest = serde_json::from_value(again).unwrap();
-        let again2 = serde_json::to_value(&back).unwrap();
-        assert_eq!(again2["compile_cache_root"], "/some/cache/root");
-        // A payload without them (cache off) still decodes: the worker compiles without a disk cache.
-        let legacy = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
-            "scopes":[],"roles":[],"claims":{}}"#;
-        let req: WireRequest = serde_json::from_str(legacy).unwrap();
-        let v = serde_json::to_value(&req).unwrap();
-        assert!(v.get("compile_cache_root").is_none_or(|x| x.is_null()));
-        assert!(v.get("compile_cache_key_b64").is_none_or(|x| x.is_null()));
+        let again = serde_json::to_value(&req).unwrap();
+        for member in [
+            "compile_cache_root",
+            "compile_cache_key_b64",
+            "compile_cache_max_bytes",
+            "compile_cache_pins",
+            "compile_cache_read_only",
+            "compile",
+        ] {
+            assert!(again.get(member).is_none(), "the worker request must not carry `{member}`: {again}");
+        }
     }
 
     #[test]
@@ -6554,5 +6554,166 @@ mod tests {
                 "{name} is both parent-only and given to the worker"
             );
         }
+    }
+
+    // ---- the worker holds no compile-cache key: what its stdin carries and how it answers ----
+
+    /// A `#!/bin/sh` worker stand-in: the shell script `body` under `dir`. The worker environment is cleared,
+    /// so the script uses absolute paths only.
+    fn fake_worker(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-worker.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn abs_cat() -> &'static str {
+        ["/usr/bin/cat", "/bin/cat"].into_iter().find(|p| std::path::Path::new(p).exists()).expect("a cat binary")
+    }
+
+    /// Invokes the deployed demo against a worker that copies its stdin to a file, and returns those bytes.
+    /// The worker is killed at the short deadline, so a parent that keeps stdin open still yields a capture.
+    fn capture_worker_stdin(mut pe: ProcessExecutor, dir: &std::path::Path, demo: &[u8]) -> Option<Vec<u8>> {
+        let out = dir.join("captured");
+        pe.set_exe(fake_worker(dir, &format!("exec {} > {}", abs_cat(), out.display())));
+        pe.set_worker_timeout_ms(2000);
+        if pe.deploy("ccw:echo", demo, opts()).is_err() {
+            eprintln!("SKIP: the deploy did not complete here");
+            return None;
+        }
+        let _ = pe.invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec());
+        Some(std::fs::read(&out).expect("the fake worker captured its stdin"))
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn the_worker_request_on_stdin_carries_no_cache_key() {
+        use base64::Engine as _;
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let key = std::fs::read(cfg.root().join("key")).unwrap();
+        assert_eq!(key.len(), 32);
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let needles: Vec<Vec<u8>> = vec![
+            key.clone(),
+            hex.into_bytes(),
+            base64::engine::general_purpose::STANDARD.encode(&key).into_bytes(),
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(&key).into_bytes(),
+            base64::engine::general_purpose::URL_SAFE.encode(&key).into_bytes(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key).into_bytes(),
+        ];
+        let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+        assert!(!bytes.is_empty(), "the capture saw the request (so the check below is not vacuous)");
+        assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
+        for n in &needles {
+            assert!(!contains(&bytes, n), "the request carries the compile-cache key");
+        }
+        for member in ["compile_cache_root", "compile_cache_key_b64", "compile_cache_max_bytes", "compile_cache_pins", "compile_cache_read_only"] {
+            assert!(!contains(&bytes, member.as_bytes()), "the request carries `{member}`");
+        }
+    }
+
+    #[test]
+    fn the_worker_request_carries_no_compile_hand_off() {
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg)).unwrap();
+        inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host.clone())));
+        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
+        let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+        assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
+        assert!(!contains(&bytes, b"\"compile\""), "the request carries a compile hand-off");
+        assert!(!contains(&bytes, host.to_string_lossy().as_bytes()), "the request names the compile child's binary");
+    }
+
+    #[test]
+    fn the_worker_request_is_one_request_frame() {
+        let Some(demo) = demo_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let Some(b) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+        assert!(b.len() > 5, "the capture holds a frame header and a payload: {} bytes", b.len());
+        let len = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, b.len() - 4, "the length prefix counts the type byte and the payload, and nothing follows");
+        assert_eq!(b[4], crate::frames::FrameType::Request.byte(), "the first frame is a request");
+        let v: serde_json::Value = serde_json::from_slice(&b[5..]).expect("the payload is the request JSON");
+        assert!(v.is_object(), "{v}");
+    }
+
+    /// Runs the demo against a worker that prints `reply` (a file the test wrote) and exits.
+    fn invoke_against_canned_reply(reply: &[u8]) -> Option<Result<Vec<u8>, InvokeError>> {
+        let demo = demo_bytes().or_else(|| {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+            None
+        })?;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(mut pe) = cc_process_executor(dir.path(), &cfg) else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return None;
+        };
+        let canned = dir.path().join("canned-reply");
+        std::fs::write(&canned, reply).unwrap();
+        pe.set_exe(fake_worker(dir.path(), &format!("exec {} {}", abs_cat(), canned.display())));
+        pe.set_worker_timeout_ms(5000);
+        pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
+        Some(pe.invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec()))
+    }
+
+    fn canned_response() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "ok": true, "output_b64": b64(b"framed ok"), "status": null, "code": null, "detail": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_unframed_worker_reply_fails_internal() {
+        // Only a typed reply frame is a reply: a worker that writes bare JSON (as the old format did) is a
+        // protocol fault, never a success.
+        let Some(r) = invoke_against_canned_reply(&canned_response()) else { return };
+        match r {
+            Err(InvokeError::Remote { status: 500, code, .. }) => assert_eq!(code, "internal"),
+            other => panic!("an unframed reply must fail 500 internal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reply_frame_from_the_worker_is_accepted() {
+        let mut framed = Vec::new();
+        crate::frames::write_frame(&mut framed, crate::frames::FrameType::Reply, &canned_response()).unwrap();
+        let Some(r) = invoke_against_canned_reply(&framed) else { return };
+        let out = r.expect("a reply frame around a valid response is the worker's answer");
+        assert_eq!(out, b"framed ok");
     }
 }
