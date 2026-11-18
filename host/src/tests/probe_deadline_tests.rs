@@ -379,6 +379,7 @@ fn run_creating(what: &'static str, cell: Cell, js_src: Option<&'static str>, in
         let exec: Arc<dyn Executor> = if let Some(bin) = bin {
             FsStore::open(&d).unwrap().page_token_key(&[7u8; 32]).unwrap();
             let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
             pe.set_exe(bin);
             pe.set_worker_timeout_ms(10_000);
             if let Some(r) = &runner {
