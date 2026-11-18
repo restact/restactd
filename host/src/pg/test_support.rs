@@ -254,13 +254,31 @@ pub(crate) fn connect_with_bounds(url: &str, bounds: EventLogBounds) -> io::Resu
 /// [`connect`] with environment variables set around the connect, restored after it, all under the
 /// environment lock: for tests that set a variable the connect reads.
 pub(crate) fn connect_with_env(url: &str, vars: &[(&str, &str)]) -> io::Result<PgBackends> {
+    connect_with_env_and_bounds(url, vars, None)
+}
+
+/// The limits for a test that queues more writers than a test pool holds. A writer's acquire wait counts
+/// the others' appends ahead of it, and a machine under load stretched one past the production 10 s default
+/// (statement below op, as in the host).
+pub(crate) const PATIENT_LIMITS: &[(&str, &str)] = &[
+    ("RESTACT_PG_OP_TIMEOUT_MS", "120000"),
+    ("RESTACT_PG_STATEMENT_TIMEOUT_MS", "115000"),
+    ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "110000"),
+];
+
+/// [`connect_with_bounds`] under [`PATIENT_LIMITS`].
+pub(crate) fn connect_patient_with_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
+    connect_with_env_and_bounds(url, PATIENT_LIMITS, Some(bounds))
+}
+
+fn connect_with_env_and_bounds(url: &str, vars: &[(&str, &str)], bounds: Option<EventLogBounds>) -> io::Result<PgBackends> {
     let budget = backend_budget();
     let env = allow_plaintext();
     let saved: Vec<_> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
     for (k, v) in vars {
         std::env::set_var(k, v);
     }
-    let r = open(&env, budget, url, None);
+    let r = open(&env, budget, url, bounds);
     for (k, old) in saved {
         match old {
             Some(v) => std::env::set_var(k, v),
