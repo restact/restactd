@@ -1217,8 +1217,8 @@ mod tests {
         .await;
     }
 
-    /// A resume reports exactly the rows of its own topic that were trimmed, with the retained ones replayed.
-    /// (Replaces the test that deleted rows by hand: a topic with no trimmed rows no longer gaps.)
+    /// A resume gaps for its own topic's trimmed rows and replays the retained ones; a topic with no trimmed
+    /// rows does not gap.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_signals_a_gap_for_rows_the_bound_removed() {
         with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
@@ -1297,8 +1297,8 @@ mod tests {
 
     /// ADR-0156: the floor survives the trimming of the `onDelete` row itself (the prune mark keeps it), and
     /// rows trimmed after the deletion still gap.
-    /// Kills: a floor read only from rows still in the log (the later trims would stop gapping); a mark that
-    /// survives the deletion (the first assertion would gap).
+    /// Pins: once the `onDelete` row is trimmed, a cursor from the earlier incarnation still gets no gap for
+    /// that incarnation's rows, and does get one when rows after the deletion are trimmed.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_gap_keeps_the_delete_floor_after_the_delete_row_is_trimmed() {
         with_scratch_db(bounds(1 << 30, 4), |pg, url| async move {
@@ -1311,7 +1311,7 @@ mod tests {
             assert_eq!(retained_seqs(&mut c).await, m, "only the topic's post-delete rows remain (setup)");
             // Nothing after the deletion was trimmed yet: alice's trimmed rows are not mallory's gap.
             assert!(!t.replay("pgev/trim", a[0], 256, 1 << 20).1);
-            // Two more rows push m[0], m[1] out: exactly those two, still not alice's.
+            // Two more rows push m[0], m[1] out: a gap for the topic's own trimmed rows, none for alice's.
             let n: Vec<u64> = (0..2).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"n\":{i}}}"), None)).collect();
             assert_eq!(retained_seqs(&mut c).await, vec![m[2], m[3], n[0], n[1]], "setup");
             assert!(t.replay("pgev/trim", a[0], 256, 1 << 20).1, "m0 and m1 were trimmed after the deletion: a gap");
@@ -1343,8 +1343,8 @@ mod tests {
 
     /// ADR-0156: another topic's rows interleaved around the trimmed `onDelete` are not the re-creator's gap, and
     /// the mark restarts at the deletion (the rows trimmed before it are not carried over).
-    /// Kills: a `del_seq` that is not recorded or not read (the cell would stop gapping); a gap for the other
-    /// topic's rows (the final cursor past them).
+    /// Pins: with another topic's rows between the deletion and the topic's next row, a trimmed post-deletion
+    /// row still gaps a cursor from the earlier incarnation.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_gap_ignores_another_topic_interleaved_around_the_delete() {
         with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
@@ -1368,7 +1368,7 @@ mod tests {
 
     /// ADR-0156: with the marks floor above the deletion, a cursor from the earlier incarnation still gaps, and the
     /// prune mark's `del_seq` keeps the deletion known after the delete row is trimmed.
-    /// Kills: `del_seq` not recorded or not read once the delete row is trimmed (the cell would stop gapping).
+    /// Pins: a marks floor above the deletion does not hide the topic's own trimmed post-deletion row.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_gap_holds_when_the_floor_is_above_the_delete() {
         with_scratch_db(bounds(1 << 30, 3), |pg, url| async move {
