@@ -75,7 +75,7 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 | Allocating interpreted loops: 20M-69M fuel between polls | [#1490](https://github.com/stackumi/restactd/issues/1490) |
 | Short back-references and long literal runs in a regexp | [#1504](https://github.com/stackumi/restactd/issues/1504) |
 | Compiling a script reads no clock (a regexp's forward references compile in linear time) | [#1505](https://github.com/stackumi/restactd/issues/1505) |
-| Map or Set keys crafted to share one bucket (the public finalizer of 0022 can be inverted): bucket chain walks | [#1674](https://github.com/stackumi/restactd/issues/1674) |
+| Map or Set keys crafted to share one bucket (the mix of 0022 is public and can be inverted): bucket chain walks | [#1674](https://github.com/stackumi/restactd/issues/1674) |
 | A garbage-collection pass grows with live objects | [#1473](https://github.com/stackumi/restactd/issues/1473) |
 
 ## Residuals the cells do not close

@@ -54954,17 +54954,14 @@ static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
     }
 }
 
-/* A double with a short mantissa has its low word zero, so folding the words kept every such key in a few buckets
-   and a chain walk (which reads no clock) cost the bucket's length. fmix64 starts with a right shift, so the high bits
-   reach the bucket bits. The seed stays out of the mix: chain lengths, and so fuel, must not vary from run to run. */
+/* A double with a short mantissa has its low word zero, so folding the words kept every such key in a few buckets,
+   and a chain walk (which reads no clock) cost the bucket's length. The fold goes into the high half of a multiply,
+   which spreads the high bits down to the bucket bits. The seed stays out of the mix: chain lengths, and so fuel,
+   must not vary from run to run. */
 static inline uint32_t map_mix_float64(uint64_t x)
 {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return (uint32_t)x;
+    x ^= x >> 32;
+    return (uint32_t)((x * 0x9E3779B97F4A7C15ULL) >> 32);
 }
 
 /* A key map_key_costly names is hashed by map_hash_key_charged, never here. */
@@ -55007,9 +55004,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
             d = NAN;
     hash_float64:
         u.d = d;
-        h = map_mix_float64(u.u64);
-        tag = JS_TAG_FLOAT64;
-        break;
+        return map_mix_float64(u.u64) ^ ctx->hash_seed ^ hash32(JS_TAG_FLOAT64);
     default:
         h = 0;
         break;
@@ -61478,7 +61473,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
 {
     JSArrayBuffer *abuf;
     uint8_t *data;
-    int64_t len, grown = 0, moved = 0;
+    int64_t len, grown = 0;
 
     abuf = JS_GetOpaque2(ctx, this_val, class_id);
     if (!abuf)
@@ -61518,8 +61513,9 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
                                   max_int(len, 1));
         if (!data)
             return JS_ThrowOutOfMemory(ctx);
+        /* the bytes a moved realloc copied join the zeroed ones in the one charge below */
         if ((uintptr_t)data != old_data)
-            moved = min_int64(abuf->byte_length, len);
+            grown = min_int64(abuf->byte_length, len);
         abuf->data = data;
         if (len - abuf->byte_length > JS_POLL_BULK_CHUNK && len > abuf->byte_length) {
             /* zeroed a chunk at a time, the buffer growing by what is zeroed so that every poll sees a consistent one */
@@ -61535,13 +61531,13 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
             }
         } else if (len > abuf->byte_length) {
             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
-            grown = len - abuf->byte_length;
+            grown += len - abuf->byte_length;
         }
         abuf->byte_length = len;
     }
     js_array_buffer_update_typed_arrays(abuf);
     /* the bytes zeroed above and the bytes a moved realloc copied, charged once the buffer is consistent */
-    if (js_poll_work(ctx, (grown + moved) * JS_POLL_FUEL_COPY))
+    if (js_poll_work(ctx, grown * JS_POLL_FUEL_COPY))
         return JS_EXCEPTION;
     return JS_UNDEFINED;
 }
