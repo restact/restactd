@@ -165,7 +165,7 @@ run_in_repo_tmp() { # run_in_repo_tmp DIR -> OUT ERR RC, with TMPDIR inside a gi
 gitstyle() { printf 'From: selftest\n\nUpstream: none yet\nLicense: MIT\n---\ndiff --git a/quickjs.c b/quickjs.c\n%s\n' "$PATCH_BODY" > "$1/repo/quickjs/patches/0001-one-line.patch"; commit "$1"; }
 fresh; gitstyle "$TMP/m"
 run "$TMP/m" --check
-if [ "$RC" -eq 0 ]; then ok "a git-style series passes --check with TMPDIR outside any repo"; else bad "a git-style series passes --check with TMPDIR outside any repo" "rc=$RC stderr=[$ERR]"; fi
+if [ "$RC" -eq 0 ]; then ok "a git-style series passes --check with the caller's TMPDIR"; else bad "a git-style series passes --check with the caller's TMPDIR" "rc=$RC stderr=[$ERR]"; fi
 run_in_repo_tmp "$TMP/m"
 if [ "$RC" -eq 0 ] && ! printf '%s%s' "$OUT" "$ERR" | grep -qi 'differs'; then ok "--check passes on a good tree when TMPDIR is inside a git work tree"
 else bad "--check passes on a good tree when TMPDIR is inside a git work tree" "rc=$RC stderr=[$ERR]"; fi

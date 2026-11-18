@@ -42,6 +42,8 @@ URL="https://static.crates.io/crates/$CRATE/$CRATE-$VERSION.crate"
 printf %s "$SHA" | grep -Eq '^[0-9a-f]{64}$' || die2 "SOURCE has no valid SHA256 (64 hex digits)"
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-vendor.XXXXXX")" || die2 "cannot make a temp dir"
+# Absolute and physical, so it can serve as the git ceiling below whatever form TMPDIR takes.
+W="$(cd "$W" && pwd -P)" || die2 "cannot resolve the temp dir"
 trap 'rm -rf "$W"' EXIT
 
 # The pristine crate: a given file, else the cargo cache, else a download. Every source is verified.
@@ -83,8 +85,8 @@ for p in "$VDIR"/patches/*.patch; do
   grep -Eq '^(GIT binary patch|Binary files |(old|new|new file|deleted file) mode )' "$p" \
     && bad "patch $(basename "$p") has a binary hunk or a mode change: only text edits to existing files are allowed"
   # The ceiling stops git apply from finding a repository that encloses TMPDIR, which would resolve the patch
-  # paths against that repository and skip the patch (restactd#1680).
-  ( cd "$EXP" && GIT_CEILING_DIRECTORIES="$W:$(cd "$W" && pwd -P)" git apply --directory=quickjs "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "patch $(basename "$p") does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
+  # paths against that repository and skip the patch. A TMPDIR with a colon defeats it and fails closed.
+  ( cd "$EXP" && GIT_CEILING_DIRECTORIES="$W" git apply --directory=quickjs "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "patch $(basename "$p") does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
 done
 ( cd "$W/pristine" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p0"
 ( cd "$EXP" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p1"
