@@ -22,10 +22,11 @@ cd "$(dirname "$0")/../.." || exit 2
 fail=0
 
 # Black-box scripts/*-test.sh that are NOT lane suites. Each needs a reason.
-EXCLUDE="postgres-test.sh check-verb-types-test.sh js-runner-repro-test.sh"
+EXCLUDE="postgres-test.sh check-verb-types-test.sh js-runner-repro-test.sh quickjs-upstream-test.sh"
 #   postgres-test.sh          own CI job (postgres), needs a database service
 #   check-verb-types-test.sh  a static-gate self-test (Makefile check-verb-types), starts no host
 #   js-runner-repro-test.sh   builds the JS runner twice from source and starts no host (make js-runner-repro)
+#   quickjs-upstream-test.sh  a native ASan+UBSan build of the vendored QuickJS, starts no host (make quickjs-upstream-test)
 
 suites() { # the expected placed set: every scripts/*-test.sh minus EXCLUDE, plus spike-smoke.sh
   local f b
