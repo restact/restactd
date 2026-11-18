@@ -12,6 +12,8 @@
 #   (3) /mcp refuses a forged Host and a foreign Origin, and answers a plain initialize;
 #   (4) the #215(b) exploit: a cross-site unsafe request carrying the identity header a
 #       cookie-session proxy would forward is refused, same-origin passes.
+# A request the host answers without reading its body (a 405, a 404) leaves the connection reusable
+# or says `Connection: close` (RFC 9112 9.6), the body arriving after the response head.
 # Each backend also asserts a verb's stored source (GET :verb/code, JavaScript, Python and Wasm)
 # carries X-Content-Type-Options: nosniff and the strict Content-Security-Policy, as verb output does.
 # Then the boot cells (one backend): a non-loopback bind without RESTACT_ALLOWED_HOSTS is
@@ -101,6 +103,67 @@ source_matrix() {
   source_headers "[$p] Wasm component" "$B/v1/src:wasm/code"
 }
 
+# unread_body <desc> <method> <path> <want status>: the body follows the response head, so the host
+# has already answered; the connection must then serve a second request or have announced its close.
+unread_body() {
+  local d="$1" m="$2" path="$3" want="$4" out
+  out="$(python3 -I - "$PORT" "$m" "$path" <<'PY'
+import socket, sys, time
+port, method, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+body = b'{"a":1}'
+s = socket.create_connection(("127.0.0.1", port)); s.settimeout(5)
+head = "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (method, path, len(body))
+s.sendall(head.encode())
+first = b""
+while b"\r\n\r\n" not in first:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    first += chunk
+time.sleep(0.1)
+status = first.split(b"\r\n")[0].decode(errors="replace")
+announced = b"connection: close" in first.lower().split(b"\r\n\r\n")[0]
+reusable = False
+try:
+    s.sendall(body)
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    reusable = s.recv(100).startswith(b"HTTP/1.1 200")
+except OSError:
+    pass
+print(status.split(" ")[1] if " " in status else status, "reusable" if reusable else ("announced" if announced else "dropped"))
+PY
+)"
+  case "$out" in
+    "$want reusable"|"$want announced") ok "$d (HTTP ${out%% *}, connection ${out##* })" ;;
+    "$want dropped") bad "$d: the connection was dropped after the response without Connection: close" ;;
+    *) bad "$d: wanted HTTP $want, got '$out'" ;;
+  esac
+}
+
+# preflight <declared body bytes> [Host]: prints the response head of a CORS preflight (or, with a forged
+# Host, a plain POST) that declares that many body bytes (never sent), lower-cased.
+preflight() {
+  python3 -I - "$PORT" "$1" "${2:-localhost}" <<'PY'
+import socket, sys
+port, n, host = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+s = socket.create_connection(("127.0.0.1", port)); s.settimeout(5)
+if host == "localhost":
+    h = "OPTIONS /v1/x HTTP/1.1\r\nHost: localhost\r\nOrigin: http://a.example\r\nAccess-Control-Request-Method: PUT\r\n"
+else:  # a forged Host is refused by the guard inside CORS, so it is a plain request
+    h = "POST /v1/x:act HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n" % host
+if n:
+    h += "Content-Length: %d\r\n" % n
+s.sendall((h + "\r\n").encode())
+buf = b""
+while b"\r\n\r\n" not in buf:
+    c = s.recv(65536)
+    if not c:
+        break
+    buf += c
+print(buf.split(b"\r\n\r\n")[0].decode(errors="replace").lower())
+PY
+}
+
 matrix() {
   local p="$1"
   say "[$p] Host guard"
@@ -109,6 +172,10 @@ matrix() {
   nbody "[$p] refusal does not echo the Host" 'evil.example' -H 'Host: evil.example' "$B/v1"
   code "[$p] /healthz exempt for a forged Host" 200 -H 'Host: evil.example' "$B/healthz"
   code "[$p] Host 127.0.0.1:1 admitted" 200 -H 'Host: 127.0.0.1:1' "$B/v1"
+  say "[$p] a request answered without reading its body keeps the connection honest"
+  unread_body "[$p] PUT to a schedule item (405)" PUT /v1/schedules/abc 405
+  unread_body "[$p] PATCH to a subscription item (405)" PATCH /v1/subscriptions/abc 405
+  unread_body "[$p] POST to an unrouted path (404)" POST /nonexistent/x 404
   csrf_matrix "$p"
   source_matrix "$p"
 }
@@ -128,6 +195,19 @@ say "Process-isolation backend"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
 stop_host
+
+for BE in inproc isolation; do
+  say "[$BE] a CORS preflight that declares a body announces the close"
+  if [ "$BE" = isolation ]; then start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example RESTACT_ISOLATION=process || exit 1; else start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example || exit 1; fi
+  h="$(preflight 7)"
+  case "$h" in *"connection: close"*) ok "[$BE] preflight with a 7-byte body carries Connection: close" ;; *) bad "[$BE] preflight with a body lacks Connection: close: $h" ;; esac
+  h="$(preflight 0)"
+  case "$h" in *"access-control-allow-origin"*) ok "[$BE] the control preflight is answered by CORS" ;; *) bad "[$BE] the control preflight was not answered by CORS: $h" ;; esac
+  case "$h" in *"connection: close"*) bad "[$BE] a bodiless preflight carries Connection: close" ;; *) ok "[$BE] a bodiless preflight keeps its connection" ;; esac
+  h="$(preflight 7 evil.example)"
+  case "$h" in "http/1.1 403"*"connection: close"*) ok "[$BE] a forged Host with a 7-byte body is refused 403 and announces the close" ;; *) bad "[$BE] forged Host with a body: wanted 403 + Connection: close, got: $h" ;; esac
+  stop_host
+done
 
 for BE in inproc isolation; do
   say "[$BE] /mcp (RESTACT_MCP=1)"
@@ -151,7 +231,7 @@ boot_fail() {  # $1 desc, $2 stderr needle, env assignments...
     -u RESTACT_TRUSTED_IDENTITY_HEADER -u RESTACT_ALLOW_UNAUTHENTICATED_BIND RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$out" 2>&1 &
   local pid=$! t=0 listened=
   while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 150 ]; do
-    [ -n "$(test_host_listeners "$PORT")" ] && listened=1
+    test_host_port_in_use "$PORT" && listened=1
     sleep 0.1; t=$((t+1))
   done
   if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; test_host_kill_port "$PORT"; bad "$d — still running after 15 s"; rm -f "$out"; return; fi

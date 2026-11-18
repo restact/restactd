@@ -53,6 +53,8 @@
 #   spec/decisions/0100-observability-tracing-otlp.md   the adr0100_c9_table test reads it
 #   cli/**/*.md         cli/src/mcp/guide.rs include_str!s its guide
 # and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
+# The wasm-runner job is gated by classify-jobs.sh's `wasm_runner`; a path it names that is not nested (Makefile,
+# Cargo.lock, rust-toolchain.toml) is not skippable either, so it stays heavy here.
 set -eu
 
 skippable() {

@@ -1,9 +1,10 @@
-# Release build container (restactd release cut, T5). Today one stage:
+# Release build container (restactd release cut, T5). The runner stages:
 #   runners  - the two trusted runner components (QuickJS JS tier, monty Python tier) built from
 #              pinned inputs: the Rust image by digest (the FROM line below), cargo-component and a
 #              WASI SDK checked against a sha256 (release/versions.env). Dependencies are `--locked`; the
 #              sources sit at the fixed path /src, so two builds give identical bytes. The steps are
 #              scripts/release/runners-inner.sh, shared with the development Dockerfile.
+#   wasm-runner - the WebAssembly runner pair (compiler and runtime builds), cargo on the same toolchain, each build with its declared memory maximum.
 # The `linux-x86_64` and `linux-aarch64` stages are the toolchains for the Linux release binaries: manylinux_2_28 (glibc 2.28,
 # so the binaries run on anything from RHEL 8 / Debian 10 up) with the Rust toolchain of the pinned rust image copied in (rustup's
 # dist toolchain itself runs on glibc 2.17). Nothing compiles in the image: scripts/release/build-linux.sh runs the
@@ -35,6 +36,7 @@ RUN rustup target add wasm32-wasip1
 COPY examples/demo ./examples/demo
 COPY examples/word-count ./examples/word-count
 COPY examples/netizen ./examples/netizen
+COPY examples/http-probe ./examples/http-probe
 COPY scripts/release/fixtures-inner.sh /usr/local/bin/fixtures-inner.sh
 RUN fixtures-inner.sh /fixtures
 
@@ -43,6 +45,17 @@ COPY --from=fixtures /fixtures/ /
 
 # The Rust toolchain source for the linux-x86_64 and linux-aarch64 stages: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
 FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS rust-toolchain
+
+# The WebAssembly runner pair (ADR-0162): cargo on the pinned toolchain, no WASI SDK or cargo-component.
+FROM rust-toolchain AS wasm-runner
+RUN rustup target add wasm32-wasip2
+WORKDIR /src
+COPY wit ./wit
+COPY examples/wasm-runner ./examples/wasm-runner
+# The runner includes restactd's count source by `#[path]`, so the stage needs that one file at its tree path.
+COPY host/src/wasm_exec/component_count.rs ./host/src/wasm_exec/component_count.rs
+COPY scripts/release/wasm-runner-inner.sh /usr/local/bin/wasm-runner-inner.sh
+RUN wasm-runner-inner.sh /out/wasm-runner
 
 FROM quay.io/pypa/manylinux_2_28_x86_64:2026.11.01-2@sha256:7e41b1c7fd64dfc69703a1124b43c404382973ee06ec5d764b85c34d2221fded AS linux-x86_64
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
@@ -60,3 +73,4 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 # Only the artifacts leave the build: `docker build --target runners-export --output type=local,dest=DIR`.
 FROM scratch AS runners-export
 COPY --from=runners /out/ /
+COPY --from=wasm-runner /out/wasm-runner /wasm-runner/

@@ -17,6 +17,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 export RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_SDK=1
+# The test hosts are debug builds, whose unoptimized compile child can take more than the default 30 CPU-seconds
+# to compile the Python runner on a loaded node, which turns the tier off (#1461). Tests that need a limit set their own.
+export RESTACT_COMPILE_CPU_SECONDS=300
 
 # shellcheck source=scripts/ci/thread-pins.sh
 . scripts/ci/thread-pins.sh

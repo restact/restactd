@@ -144,6 +144,10 @@ fn client_tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
     Ok(cfg)
 }
 
+/// Below the host's 75 s keep-alive idle close and an AWS ALB's 60 s client idle timeout, so a
+/// pooled connection is dropped before the other side can close it under a reused request.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+
 /// Builds a client from `b`, with its own preconfigured rustls config (see [`client_tls_config`]).
 /// TLS options already set on `b` (`min_tls_version`, `tls_sni`, `add_root_certificate`, `danger_*`)
 /// are ignored: the client always uses that preconfigured config.
@@ -160,16 +164,19 @@ pub fn build_client(b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<re
         }
     };
     let tls = client_tls_config(https).map_err(fail)?;
-    b.tls_backend_preconfigured(tls).build().map_err(|e| {
-        let mut chain = e.to_string();
-        let mut src = std::error::Error::source(&e);
-        while let Some(s) = src {
-            chain.push_str(": ");
-            chain.push_str(&s.to_string());
-            src = s.source();
-        }
-        fail(chain)
-    })
+    b.pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
+        .tls_backend_preconfigured(tls)
+        .build()
+        .map_err(|e| {
+            let mut chain = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain.push_str(": ");
+                chain.push_str(&s.to_string());
+                src = s.source();
+            }
+            fail(chain)
+        })
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error
@@ -280,6 +287,23 @@ impl std::fmt::Display for DiscoveryHttpFailure {
 
 impl std::error::Error for DiscoveryHttpFailure {}
 
+/// The `calls` query value: each entry percent-encoded on its own (an inner `,` becomes `%2C`)
+/// and the entries joined by a raw `,`, which is how the host splits the list (ADR-0043).
+pub fn encode_calls<I, S>(entries: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = String::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&crate::cmdargs::query_component(entry.as_ref()));
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct HostClient {
     base_url: String,
@@ -315,6 +339,8 @@ pub enum Invocation {
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
         content_type: Option<String>,
+        /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
+        location: Option<String>,
     },
     Problem(Problem),
 }
@@ -631,9 +657,9 @@ impl HostClient {
     /// [&produces=<media>]` — deploy a NEW route (management surface bridging
     /// `deploy_verb`; draft §Addressing). `verb` is REST:ACT's own query parameter name
     /// for the target route (distinct from `VerbDescriptor.name`). Query values can
-    /// contain `:`/`/` (the route) or `/` (media types), so these go through reqwest's
-    /// `.query()` — which percent-encodes via `serde_urlencoded` — rather than raw
-    /// string interpolation, same posture as `list_objects`'s `pageToken`. The
+    /// contain `:`/`/` (the route) or `/` (media types), so they are percent-encoded rather
+    /// than interpolated, same posture as `list_objects`'s `pageToken`; `calls` is appended
+    /// with each entry encoded on its own and the entries joined by a raw `,` (ADR-0043). The
     /// `Content-Type` header carries `language` too (matching `put_code` and
     /// `scripts/lib.sh deploy_js`'s existing convention) even though the host reads the
     /// media type from `lang=`, so the request stays truthful about its own body.
@@ -649,22 +675,37 @@ impl HostClient {
         produces: Option<&str>,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/modules", self.base_url);
-        let mut params: Vec<(&str, &str)> =
-            vec![("verb", route), ("kind", kind), ("lang", language)];
+        let mut params: Vec<(String, String)> = vec![
+            ("verb".into(), route.into()),
+            ("kind".into(), kind.into()),
+            ("lang".into(), language.into()),
+        ];
         if let Some(calls) = calls {
-            params.push(("calls", calls));
+            params.push(("calls".into(), encode_calls(calls.split(','))));
         }
         if let Some(produces) = produces {
-            params.push(("produces", produces));
+            params.push(("produces".into(), produces.into()));
         }
         let request = self
             .client
-            .post(&url)
-            .query(&params)
+            .post(self.module_url(&params)?)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
+    }
+
+    /// The `POST /v1/modules` URL with `params` as its query, built once so the length check
+    /// and the request use the same bytes. A `calls` value is already `encode_calls` output and is
+    /// appended as is: the host splits it on a raw comma before it decodes (ADR-0043).
+    fn module_url(&self, params: &[(String, String)]) -> anyhow::Result<reqwest::Url> {
+        let (calls, rest): (Vec<_>, Vec<_>) = params.iter().partition(|(k, _)| k == "calls");
+        let mut url =
+            reqwest::Url::parse_with_params(&format!("{}/v1/modules", self.base_url), rest)?;
+        if let Some((_, calls)) = calls.last() {
+            let q = url.query().map_or(String::new(), |q| format!("{q}&"));
+            url.set_query(Some(&format!("{q}calls={calls}")));
+        }
+        Ok(url)
     }
 
     /// `POST {base}/v1/modules?<params>` with an explicit query (the deploy), which
@@ -677,11 +718,10 @@ impl HostClient {
         source: &str,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/modules", self.base_url);
+        let url = self.module_url(params)?;
         let request = self
             .client
-            .post(&url)
-            .query(params)
+            .post(url)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
@@ -892,6 +932,7 @@ impl HostClient {
             .map(str::to_string);
         // Both reads are bounded: a success body at the caller's cap (one byte more proves it
         // is over), a problem body at PROBLEM_BODY_CAP.
+        let mut truncated = false;
         let bytes = if status.is_success() {
             if response.content_length().is_some_and(|len| len > ctx.max_body as u64) {
                 return Err(anyhow::Error::new(BodyTooLarge { cap: ctx.max_body }));
@@ -904,9 +945,13 @@ impl HostClient {
             }
             bytes
         } else {
-            read_capped(&mut response, PROBLEM_BODY_CAP)
+            // One byte more than the cap proves a cut, so the answer can say so.
+            let mut b = read_capped(&mut response, PROBLEM_BODY_CAP + 1)
                 .await
-                .map_err(|err| self.classify(err))?
+                .map_err(|err| self.classify(err))?;
+            truncated = b.len() > PROBLEM_BODY_CAP;
+            b.truncate(PROBLEM_BODY_CAP);
+            b
         };
 
         if status.is_success() {
@@ -931,6 +976,7 @@ impl HostClient {
                 warnings,
                 bytes,
                 content_type,
+                location,
             })
         } else if status.is_redirection() {
             Ok(Invocation::Problem(Problem::redirect(
@@ -939,11 +985,9 @@ impl HostClient {
                 content_type.as_deref(),
             )))
         } else {
-            Ok(Invocation::Problem(Problem::from_http(
-                status.as_u16(),
-                content_type.as_deref(),
-                &bytes,
-            )))
+            let mut p = Problem::from_http(status.as_u16(), content_type.as_deref(), &bytes);
+            p.body_truncated = truncated;
+            Ok(Invocation::Problem(p))
         }
     }
 }
@@ -1154,6 +1198,20 @@ impl HostCall<'_> {
         self.host
             .post_module(route, kind, language, source, calls, produces, &self.ctx())
             .await
+    }
+
+    /// The refusal for a deploy whose `POST /v1/modules` request would exceed the request-target
+    /// limit; it measures the same URL `post_module_params` sends.
+    pub fn check_module_target(
+        &self,
+        params: &[(String, String)],
+    ) -> Result<(), crate::cmdargs::TargetTooLong> {
+        let Ok(url) = self.host.module_url(params) else {
+            return Ok(());
+        };
+        let full = url.as_str();
+        let target = &full[url.origin().ascii_serialization().len().min(full.len())..];
+        crate::cmdargs::check_request_url(&full[..full.len() - target.len()], target)
     }
 
     pub async fn post_module_params(
@@ -1792,7 +1850,8 @@ mod tests {
             .await
             .unwrap();
         let captured = handle.await.unwrap();
-        assert!(captured.path.contains("calls=demo%3Agreet%2Cdemo%3Awave"));
+        // Each entry is encoded and the entries join on a raw comma: the host splits before it decodes.
+        assert!(captured.path.contains("calls=demo%3Agreet,demo%3Awave"), "{}", captured.path);
         assert!(captured.path.contains("produces=text%2Fplain"));
     }
 

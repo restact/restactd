@@ -81,6 +81,29 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
 #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, ($3::text IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) IS NULL OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) = 'anonymous' OR ((CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END)) <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
+/// The parent of a key: the key minus its last `/segment` (NULL for a key with no `/`). The index of
+/// migration 0021 is built on this expression, and the planner uses an expression index only when the
+/// query holds the same expression, so the migration and the page query below must not drift from it.
+macro_rules! children_parent_expr {
+    () => {
+        "CASE WHEN strpos(object_path, '/') > 0 THEN left(object_path, length(object_path) - strpos(reverse(object_path), '/')) END"
+    };
+}
+
+/// One page of the direct children of a parent: `$1` = the parent, `$2` = the lower bound (exclusive,
+/// never below `parent/`, which also drops a stored `parent/` key), `$3` = the page size. The partial
+/// predicate is repeated so the planner can prove migration 0021's index applies; it also holds the
+/// 1,024-byte path cap every store applies (the assert below only pins the cap's value, so a change to
+/// the cap must edit this literal and the migration's predicate with it, the latter by a new migration
+/// once 0021 has shipped). The index supplies the order, so there is no Sort.
+pub(super) const CHILDREN_PAGE_SQL: &str = concat!(
+    "SELECT object_path FROM object_attrs WHERE (",
+    children_parent_expr!(),
+    ") = $1 AND octet_length(object_path) <= 1024 AND object_path ~>~ $2 ORDER BY object_path USING ~<~ LIMIT $3"
+);
+// The SQL's literal 1024 and the migration's partial predicate are this cap; Mem and Fs apply the constant.
+const _: () = assert!(crate::wasm_exec::MAX_OBJECT_PATH_BYTES == 1024);
+
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BindValue {
@@ -258,6 +281,34 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 }
 
 impl PgStore {
+    /// A `host_keys` row by name, `None` when absent.
+    fn load_host_key(&self, name: &'static str) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let got: Option<Vec<u8>> = sqlx::query_scalar("SELECT key FROM host_keys WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            got.map(|v| host_key_32(&zeroize::Zeroizing::new(v))).transpose()
+        })
+    }
+
+    /// Insert a `host_keys` row, or overwrite it when `replace`.
+    fn put_host_key(&self, name: &'static str, key: &[u8; 32], replace: bool) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let key = zeroize::Zeroizing::new(key.to_vec());
+        let sql = if replace {
+            "INSERT INTO host_keys (name, key) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET key = EXCLUDED.key"
+        } else {
+            "INSERT INTO host_keys (name, key) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING"
+        };
+        self.backend.block(async move {
+            sqlx::query(sql).bind(name).bind(&key[..]).execute(&pool).await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
     /// Build over an already-connected backend, so the store + coordinator share one
     /// runtime + pool (the `pg::connect` path), with a per-owner object cap fixed for the
     /// store's life (`None`: no cap).
@@ -1026,6 +1077,7 @@ impl Store for PgStore {
         bound: usize,
     ) -> io::Result<Probe> {
         crate::store::check_probe_prefix(prefix)?;
+        crate::store::check_probe_deadline()?;
         if bound == 0 {
             return Ok(Probe::BoundReached);
         }
@@ -1049,6 +1101,37 @@ impl Store for PgStore {
                 Some((_, true, path, owner)) => Probe::Foreign { path, owner },
                 Some(_) => Probe::BoundReached,
             })
+        })
+    }
+
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        if parent.is_empty() || limit == 0 || has_nul(parent) || after.is_some_and(has_nul) {
+            return Ok((Vec::new(), None));
+        }
+        let pool = self.backend.pool();
+        let parent = parent.to_string();
+        let floor = format!("{parent}/");
+        // Byte order is the contract, and Rust's `str` order is bytewise like the `~>~` bound.
+        let lower = match after {
+            Some(a) if a > floor.as_str() => a.to_string(),
+            _ => floor,
+        };
+        let n = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.backend.block(async move {
+            let rows: Vec<String> = sqlx::query_scalar(CHILDREN_PAGE_SQL)
+                .bind(&parent)
+                .bind(&lower)
+                .bind(n)
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)?;
+            let resume = if rows.len() >= limit { rows.last().cloned() } else { None };
+            Ok((rows, resume))
         })
     }
 
@@ -1757,6 +1840,23 @@ impl Store for PgStore {
         })
     }
 
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.load_host_key("identity")
+    }
+
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.put_host_key("identity", key, replace)?;
+        self.load_host_key("identity")?.ok_or_else(|| io::Error::other("identity key: the row vanished"))
+    }
+
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        Ok(self.load_host_key("identity-id")?.map(|k| *k))
+    }
+
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        self.put_host_key("identity-id", id, true)
+    }
+
     fn checkpoint(&self, _dest: &Path) -> io::Result<()> {
         // Postgres has its own point-in-time backup story (pg_dump, WAL archiving,
         // managed snapshots) that is far better than copying state through the host.
@@ -2163,6 +2263,7 @@ mod tests {
             predicate: Some(("p".to_string(), "v".to_string())),
             limit: 51,
             cursor: Some(Cursor::new("m", "ws/5")),
+            deadline: None,
         };
         for (label, q) in [("path order", &path_order), ("property order desc", &prop_desc)] {
             let built = build_query(q);
@@ -2405,6 +2506,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The production children page (`CHILDREN_PAGE_SQL`) reads the parent index: under a forced
+    /// generic plan it is an index scan on `object_attrs_parent_path`, with no Sort, and over
+    /// 5,000 grandchildren it visits only the children. A page query whose parent expression
+    /// differs from the migration's loses the index, so this is the pin on the two agreeing.
+    /// The index is partial: a roughly 2,030-byte `@shared/` key with a roughly 2,027-byte parent (the tag adds to the round numbers) must still insert.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_lp_children_page_uses_the_parent_index() {
+        use sqlx::Row;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
+        else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!(
+                "SKIP pg_lp_children_page_uses_the_parent_index: RESTACT_DATABASE_URL unset"
+            );
+            return;
+        };
+        let _lockers = with_lockers();
+        let _pg = lp_connect(&url);
+        let tag = format!(
+            "lc{}x{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let parent = format!("{tag}/x");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        let run = async {
+            sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
+            let seed = format!(
+                "INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '@shared/{tag}/' || (SELECT string_agg(chr(48 + (random() * 74)::int), '') \
+                     FROM generate_series(1, 1990)) || '/c', '{{}}'::jsonb; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{parent}/c' || n, '{{}}'::jsonb FROM generate_series(1, 3) n; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{parent}/c1/g' || n, '{{}}'::jsonb FROM generate_series(1, 5000) n; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{tag}/other/' || n, '{{}}'::jsonb FROM generate_series(1, 2000) n"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut conn).await?;
+            sqlx::raw_sql("ANALYZE object_attrs").execute(&mut conn).await?;
+            sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+                .execute(&mut conn)
+                .await?;
+            sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut conn).await?;
+            let name = format!("lc_{}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "PREPARE {name}(text, text, int8) AS {}",
+                super::CHILDREN_PAGE_SQL
+            )))
+            .execute(&mut conn)
+            .await?;
+            let explain = format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}('{parent}', '{parent}/', 100)"
+            );
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut conn).await?;
+            let plan: serde_json::Value = rows[0].try_get(0)?;
+            Ok::<_, sqlx::Error>(plan)
+        };
+        let result = run.await;
+        // Always roll back: the shared CI database must not keep these rows.
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
+        let plan = result.expect("seed + explain");
+
+        let root = plan
+            .get(0)
+            .and_then(|p| p.get("Plan"))
+            .unwrap_or_else(|| panic!("unexpected EXPLAIN shape: {plan}"));
+        let mut nodes = Vec::new();
+        plan_nodes(root, &mut nodes);
+        let scans: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
+            .collect();
+        assert_eq!(scans.len(), 1, "one object_attrs node: {plan}");
+        let scan = scans[0];
+        let kind = scan["Node Type"].as_str().unwrap_or("");
+        assert!(
+            kind == "Index Scan" || kind == "Index Only Scan",
+            "children page read as {kind}, not an index scan: {plan}"
+        );
+        assert_eq!(
+            scan["Index Name"].as_str().unwrap_or(""),
+            "object_attrs_parent_path",
+            "the page must use the parent index: {plan}"
+        );
+        assert!(
+            nodes.iter().all(|n| {
+                let t = n["Node Type"].as_str().unwrap_or("");
+                t != "Sort" && t != "Incremental Sort" && t != "Seq Scan"
+            }),
+            "the index supplies the order: no Sort, no Seq Scan: {plan}"
+        );
+        // 3 children, plus at most one boundary tuple; the 5,000 grandchildren are never read.
+        let read = scan["Actual Rows"].as_f64().unwrap_or(f64::MAX)
+            + scan["Rows Removed by Filter"].as_f64().unwrap_or(0.0)
+            + scan["Rows Removed by Index Recheck"].as_f64().unwrap_or(0.0);
+        assert!(read <= 4.0, "the page read {read} rows for 3 children: {plan}");
     }
 
     /// restact#378 / ADR-0028 L7: DESCENDING property order, paged by keyset across several

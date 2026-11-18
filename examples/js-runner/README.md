@@ -1,0 +1,68 @@
+# js-runner
+
+The trusted QuickJS component behind the JavaScript tier ([ADR-0024](../../spec/decisions/0024-js-scripting-embed-interpret.md)).
+Build it with `scripts/build-js-runner.sh`. The frame it takes is described in `src/lib.rs` and
+`host/src/wasm_exec/frame.rs`; the optional heap cap is below.
+
+## Hosting the runner
+
+The runner expects an empty `wasi:cli/environment` apart from the value below.
+
+### `RESTACT_JS_MAX_TICKS`
+
+A host with no wasm fuel can lower the runner's CPU bound by presenting this one environment value.
+A tick is one call of the QuickJS interrupt handler, about every 10,000 poll points.
+
+| Value | Result |
+|---|---|
+| unset, or empty after trimming ASCII whitespace | the built-in cap (4,000,000 ticks) |
+| a positive integer (`[0-9]+`, leading zeros fine) | the lower of the value and the built-in cap; a value above it is clamped, never raised |
+| `0`, a sign, a decimal point, an exponent, a hex prefix, a non-ASCII digit, or anything else | every frame, run and validate, fails with `internal`; the script is never evaluated |
+
+- Set the value at most once; with duplicates the libc takes the first.
+- A trip is reported as `cpu-budget`, as for the built-in cap.
+- The value is read on each frame, but the WASI libc caches the environment per instance, so present the
+  same environment for an instance's whole life. A fresh instance per invocation satisfies this.
+- Ticks are not time. One tick costs roughly 50 microseconds on a simple loop under jco, and up to about
+  15 times more per tick on a call-heavy loop. Measure on your platform. Builtins that loop natively
+  without polling still escape, so keep a wall-clock bound too.
+- Never forward the host process's own environment to the instance.
+- restactd gives every guest an empty environment, so the value has no effect there; tune
+  `RESTACT_MAX_VERB_FUEL` instead.
+
+### A per-call heap cap
+
+The runner's QuickJS heap is 24 MiB. A host that serves many verbs from one instance and has no memory limiter
+of its own can lower the heap for one call by adding an options block to the frame
+([ADR-0171](../../spec/decisions/0171-js-runner-per-call-heap-cap.md)). Bit `0x80` of the mode byte says a heap cap follows it:
+
+```
+[0x52 0x41] [mode | 0x80] [u32 LE heap cap, bytes] [u32 LE script length] [script] [input]
+```
+
+The low seven bits are the mode (`0x01` run, `0x02` validate, `0x03` HTTP run). Without the bit the frame is the
+unchanged `[0x52 0x41] [mode] [u32 LE script length] [script] [input]`.
+
+- The cap only lowers. A cap above 24 MiB gives 24 MiB; it is not an error.
+- The floor is 1 MiB (1,048,576 bytes). A smaller cap, including 0, makes the frame malformed and the runner
+  answers `internal`. Refuse a deploy limit below 1 MiB.
+- The cap applies to that call alone. Validate mode applies it to its compile too.
+- A script that exhausts the heap fails with `script-error` and the message `Error: out of memory`, the same as
+  at the default heap.
+- Any other option bit, or an unknown mode, is a malformed frame. Pin the runner build you encode against.
+- restactd sends no cap. Its memory limiter binds a verb below 160 MiB, and the runner's declared maximum (next
+  section) binds above it.
+
+### Linear-memory maximum
+
+The runner's core module declares a maximum of 2560 pages (160 MiB) on its linear memory, set by `build.rs`
+(ADR-0171 D9). The heap cap bounds only the QuickJS heap; the frame, the copy of the input, the result and
+allocator fragmentation live beside it. The figure is the largest peak of any successful call measured, a
+roughly 47 MiB Latin-1 input that only `compose` can deliver (119 MiB), plus at least 25%.
+
+- A call that reaches the maximum ends in `script-error` with `Error: out of memory`, or in a wasm trap
+  (`unreachable`). The embedder's process is unaffected.
+- An embedder may bound a call lower with its own limiter. restactd does, at the verb's `mem_mb`.
+- An embedder that reuses one instance across calls should discard it after a trap or an out-of-memory error:
+  a call whose result fails to convert leaves memory behind that a later call on the instance cannot use.
+- Check a build with `wasm-tools print js_runner.wasm | rg '^\s*\(memory'`; it prints `19 2560`.

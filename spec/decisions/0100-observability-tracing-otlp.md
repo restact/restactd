@@ -517,10 +517,11 @@ class and fuel from `WireResponse`. The same holds for metrics: the child builds
 anything a worker-side path would increment (e.g. `restact.guest.log.dropped`) never reaches the
 exporter, and the parent's `restact.worker.spawn.duration` point is the whole metric-side story.
 
-The spawn's `env_remove` chain gains **nine** names: `OTEL_EXPORTER_OTLP_ENDPOINT`, the three per-signal
-endpoint spellings, `OTEL_EXPORTER_OTLP_HEADERS` and its three per-signal spellings, and
-`OTEL_SDK_DISABLED`. That is **defence in depth**, not the mechanism: the mechanism is D2's
-`RESTACT_WORKER` gate. An inherited `TRACEPARENT` is removed and then re-set (D7, D8).
+The worker's environment is an allowlist (`env_clear`, then the names it reads), so none of the **nine** OTEL
+names reaches it: `OTEL_EXPORTER_OTLP_ENDPOINT`, the three per-signal endpoint spellings,
+`OTEL_EXPORTER_OTLP_HEADERS` and its three per-signal spellings, and `OTEL_SDK_DISABLED`. That is **defence
+in depth**, not the mechanism: the mechanism is D2's `RESTACT_WORKER` gate. The names appear in the code
+only in test-only lists. An inherited `TRACEPARENT` is never passed on; the parent sets its own (D7, D8).
 
 **Honest cost.** On the hardened posture the invocation tree is **one span**: no sub-invocation spans,
 store timings or per-call egress span from inside the child. The child's stderr carries a trace id only
@@ -578,8 +579,7 @@ failure.
 
 **Residuals.** The line carries the concrete path and subject in plain text on stderr, by design. The
 invocation extension makes the access log the **unsampled per-route record** D5's overflow fold relies
-on, so with `RESTACT_ACCESS_LOG_INVOCATIONS` off that control is not armed. `egress-audit:`/`llm-audit:`
-still interpolate `principal.label()` raw while `secrets-audit:` escapes it (see Context).
+on, so with `RESTACT_ACCESS_LOG_INVOCATIONS` off that control is not armed.
 
 ### D11 — Surfacing a trace id to a user: `Server-Timing: trace`, phase 3, errors only
 

@@ -14,7 +14,7 @@ fn embedder_child() {
     if std::env::var("BOOT_LOG_CHILD").as_deref() != Ok("1") {
         return;
     }
-    if let Err(e) = restactd::run(HostBuilder::new()) {
+    if let Err(e) = restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd"))) {
         let _code: std::process::ExitCode = e.into();
         std::process::exit(1);
     }

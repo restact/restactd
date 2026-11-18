@@ -41,7 +41,7 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
 - A repeat while the first request is still running → `409`; once it has
   finished, a repeat replays its result whatever the body. A request whose
   client timed out or disconnected keeps its key until its verb ends: `409`
-  meanwhile, then a replay.
+  meanwhile, then a replay. Under process isolation a worker lost without a reply leaves its key at `409` ("lost before it answered"), and so does a store fault at the commit when the host can't tell what was written: send a new key.
 - `503` `unavailable` while the whole server's table of in-flight keys is full;
   `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
   Retry with backoff.

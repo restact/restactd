@@ -155,7 +155,7 @@ impl W {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn Store> =
-            Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         let mut pe = crate::process_exec::ProcessExecutor::new(
             inner,
@@ -1223,6 +1223,8 @@ async fn deleg_stamp_site_registration_firing_under_process_isolation() {
 /// "denied"). Control: the hop works before any stamp exists.
 async fn function_and_hop(w: &W) {
     let (alice, at, bob, bt) = pair();
+    // The function runs as its owner, so it reads `pw(alice, alice)` rather than her name.
+    let alice_seen = crate::tests::test_support::pw(w.store.as_ref(), &alice, &alice);
     let (f, hop) = (uniq("fn"), uniq("hop"));
     w.must_deploy(
         &at,
@@ -1251,12 +1253,12 @@ async fn function_and_hop(w: &W) {
     // The function was deployed by alice's own bearer: no stamp. Control.
     assert_eq!(
         get(Some(bt.clone())).await.text,
-        alice,
+        alice_seen,
         "control: unstamped, bob's GET"
     );
     assert_eq!(
         w.hit(&at, &format!("{hop}:run")).await.text,
-        alice,
+        alice_seen,
         "control: the hop"
     );
 
@@ -1280,18 +1282,18 @@ async fn function_and_hop(w: &W) {
         let r = get(Some(bt.clone())).await;
         assert_eq!(
             (r.status, r.text.as_str()),
-            (StatusCode::OK, alice.as_str()),
+            (StatusCode::OK, alice_seen.as_str()),
             "{label}: bob's GET"
         );
         let r = get(None).await;
         assert_eq!(
             (r.status, r.text.as_str()),
-            (StatusCode::OK, alice.as_str()),
+            (StatusCode::OK, alice_seen.as_str()),
             "{label}: anonymous GET of a public function"
         );
         assert_eq!(
             w.hit(&at, &format!("{hop}:run")).await.text,
-            alice,
+            alice_seen,
             "{label}: the hop"
         );
     }
@@ -3711,6 +3713,14 @@ mod prov;
 // ADR-0109 D11 `identity.actor()` tests (child module).
 #[path = "delegation_actor_tests.rs"]
 mod act;
+
+// ADR-0173 pairwise caller identity (child module).
+#[path = "identity_pairwise_tests.rs"]
+mod idpw;
+
+// ADR-0173 D10: no guest-visible engine detail names the caller (child module).
+#[path = "refusal_detail_tests.rs"]
+mod rdt;
 
 // restact#266: a guest-returned `delegation-bound` needs a host-recorded refusal.
 #[path = "delegation_bound_gate_tests.rs"]

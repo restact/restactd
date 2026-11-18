@@ -125,8 +125,9 @@ running instance first.
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
+| `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
-| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
+| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`, whose database the suite empties between phases: point it only at a disposable one). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
@@ -234,7 +235,7 @@ top-level Markdown and licence files. Test hosts seed fixture pages rather than 
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.
 
-The otel and PostgreSQL jobs, and the MCP bridge and plugin end-to-end suites inside the `suites` job,
+The otel, PostgreSQL and wasm-runner jobs, and the MCP bridge and plugin end-to-end suites inside the `suites` job,
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or

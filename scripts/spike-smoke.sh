@@ -115,6 +115,7 @@ build_guest component summarize || { echo "summarize build failed"; exit 2; }
 build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
 build_guest component render-html || { echo "render-html build failed"; exit 2; }
 build_guest component render-pdf || { echo "render-pdf build failed"; exit 2; }
 # The shared JavaScript runtime (ADR-0024); if it can't build, the JS checks SKIP.
@@ -142,6 +143,11 @@ DPORT="${RESTACT_SPIKE_DELEG_PORT:-$((RESTACT_TEST_PORT + 1))}"
 DPORT_KNOB=RESTACT_TEST_PORT; [ -n "${RESTACT_SPIKE_DELEG_PORT:-}" ] && DPORT_KNOB=RESTACT_SPIKE_DELEG_PORT
 test_host_kill_port "$DPORT"
 test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"
+# The HTTP-verbs section's host binds RESTACT_TEST_PORT+2 (or RESTACT_SPIKE_HTTP_PORT).
+HPORT="${RESTACT_SPIKE_HTTP_PORT:-$((RESTACT_TEST_PORT + 2))}"
+HPORT_KNOB=RESTACT_TEST_PORT; [ -n "${RESTACT_SPIKE_HTTP_PORT:-}" ] && HPORT_KNOB=RESTACT_SPIKE_HTTP_PORT
+test_host_kill_port "$HPORT"
+test_host_preflight "$HPORT" 'restactd*' "$HPORT_KNOB"
 # Every per-run file lives in one private directory, so concurrent runs never share one.
 run_dir_init spike; LOG="$RUN_DIR/host.log"
 # RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
@@ -152,7 +158,7 @@ HOST=$!
 # SIGTERM (graceful) on exit, then WAIT for the host to finish draining and writing its profraw, so the log
 # is closed and an instrumented binary's coverage counters are flushed (a not-waited or SIGKILL'd host leaves
 # a 0-byte profraw).
-spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
+spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; [ -n "${EXTERNREF_PROBE:-}" ] && rm -f "$EXTERNREF_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; [ -n "${HHOST:-}" ] && kill "$HHOST" 2>/dev/null; wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
 trap spike_cleanup EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
@@ -334,15 +340,37 @@ check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H '
 check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once&$WALL"
 check_code "other If-None-Match on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once&$WALL"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net&$WALL"
-# ADR-0082: the accepted wasm proposal surface is PINNED — a component whose
-# core module uses the gc proposal (default-on in wasmtime 47+) is refused as
-# invalid-component, like any malformed upload. The probe is the wat-compiled
-# binary of `(component (core module (func (result anyref) unreachable)))`,
-# embedded base64 so the check needs no toolchain at run time.
+# ADR-0082: the accepted wasm proposal surface is PINNED: a component whose core module uses
+# the gc proposal (default-on in wasmtime 47+) is refused as invalid-component, like any
+# malformed upload. The probe is a complete verb (it exports `invoke`) whose only fault is an
+# extra core module declaring a struct type, a construct only the gc proposal gates (it is not
+# a reference-type refusal like externref); without `invoke` it would be refused for the
+# missing export, a vacuous pass. Wat-compiled, embedded base64 so the check needs no toolchain.
 GC_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
-printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbgMCAQAKBQEDAAAL" | base64 -d > "$GC_PROBE"
+printf '%s' "AGFzbQ0AAQABDwBhc20BAAAAAQUBXwF/AAFaAGFzbQEAAAABDwJgBH9/f38Bf2ACf38BfwMDAgABBQMBAAEHHQMGbWVtb3J5AgAHcmVhbGxvYwAABmludm9rZQABCgsCBABBAAsEAEEACwAJBG5hbWUAAgFtAgQBAAEABxIBcgIEY29kZXMHbWVzc2FnZXMLFgEAEGludm9jYXRpb24tZXJyb3IDAAAHFQRwfXB9agEDAQFAAQVpbnB1dAIABAYjAwAAAQAGaW52b2tlAAIBAAZtZW1vcnkAAAEAB3JlYWxsb2MICgEAAAACAwAEAQULDAEABmludm9rZQEAAAAxDmNvbXBvbmVudC1uYW1lAQYAEQEBAW0BBgASAQABaQEQAwMABGVycjABA2VycgUBZg==" | base64 -d > "$GC_PROBE"
 check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
+# The engine names the feature it refused, which a missing `invoke` export never does.
+check_body "gc-proposal rejection names the gc feature" "without the gc feature" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
+# GC reference types are a surface of their own beside the gc proposal: a core module using
+# `externref` is refused too. The probe is a complete verb (it exports `invoke`) whose only
+# fault is an extra core module with `(func (result externref) unreachable)`; without `invoke`
+# it would be refused for the missing export, a vacuous pass. Wat-compiled, embedded base64.
+EXTERNREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
+printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbwMCAQAKBQEDAAALAVoAYXNtAQAAAAEPAmAEf39/fwF/YAJ/fwF/AwMCAAEFAwEAAQcdAwZtZW1vcnkCAAdyZWFsbG9jAAAGaW52b2tlAAEKCwIEAEEACwQAQQALAAkEbmFtZQACAW0CBAEAAQAHEgFyAgRjb2RlcwdtZXNzYWdlcwsWAQAQaW52b2NhdGlvbi1lcnJvcgMAAAcVBHB9cH1qAQMBAUABBWlucHV0AgAEBiMDAAABAAZpbnZva2UAAgEABm1lbW9yeQAAAQAHcmVhbGxvYwgKAQAAAAIDAAQBBQsMAQAGaW52b2tlAQAAADEOY29tcG9uZW50LW5hbWUBBgARAQEBbQEGABIBAAFpARADAwAEZXJyMAEDZXJyBQFm" | base64 -d > "$EXTERNREF_PROBE"
+check_code "externref upload rejected (ADR-0082)" 400 -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
+check_body "externref rejection names the gc-types check" "gc types are disallowed" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
+# GC reference types are pinned off too: `externref` needs no proposal beyond them and would bring
+# a GC heap into reach. The probe is the demo verb with one extra core module appended (a module
+# section holding `(table 1 externref)`), so it is a deployable verb apart from the type and a refusal
+# cannot be the missing verb export.
+EXTREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
+{ cat "$DEMO"; printf '\x01\x0e\x00asm\x01\x00\x00\x00\x04\x04\x01\x6f\x00\x01'; } > "$EXTREF_PROBE"
+check_code "externref (gc types) upload rejected" 400 -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
+check_body "externref rejection names gc types" "gc types are disallowed" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
+rm -f "$EXTREF_PROBE"
 # A component's import name is attacker text and reaches the refusal detail: the detail a client
 # decodes must hold no control, format or line-separator character, and the visible word stays.
 # Fixture: the wasm-tools parse of
@@ -402,6 +430,16 @@ check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/
 # Unbound verb at the service root (/:verb).
 check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing&$WALL"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
+# `/a/:x` is the route `/a:x` (restactd#1482): the same verb, bound or {id}-bound, and a second `:verb` is 501.
+check_body "alias /a/:x invokes a:x"          "ok"        -X GET  --data-binary 'echo ok' "$B/v1/docs/:ping"
+check_body "alias on an {id}-bound route"     "bound-ok"  -X GET  --data-binary 'echo bound-ok' "$B/v1/docs/42/:wc"
+check_code "alias /a/:x/meta = a:x/meta"      200         -X GET  "$B/v1/docs/:ping/meta"
+check_code "second :verb after a verb -> 501"       501 -X GET  "$B/v1/docs:ping/:y"
+check_code "second :verb via the alias -> 501"      501 -X GET  "$B/v1/docs/:ping/:y"
+check_code "second :verb after a property -> 501"   501 -X GET  "$B/v1/docs:ping/meta/:y"
+check_code "two verbs in one segment -> 501"        501 -X POST "$B/v1/docs:ping:y"
+check_code "second :verb on PUT -> 501"             501 -X PUT  -H "$JA" --data-binary '{}' "$B/v1/docs:ping/:y"
+check_body "second :verb names unsupported-feature" "unsupported-feature" -X GET "$B/v1/docs/:ping/:y"
 
 say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
 # This host is anonymous-open, so the principal is anonymous: a reader is admitted
@@ -674,31 +712,22 @@ if [ -f "$RUNNER" ]; then
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
   check_code_any "js deep recursion bounded -> 507" "507" --max-time 10 "$B/v1/jr:rec?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
-  # A JS HEAP BOMB is contained and the host survives it. Until now nothing
-  # asserted this for the SCRIPT tier at all — the "memory bomb denied -> 507"
-  # check above is the hand-written *wasm* demo verb.
-  #
-  # Read what this does and does NOT pin, because the difference was measured, not
-  # assumed (rquickjs 0.13.0 / quickjs-ng 0.16.x bump, 2026-09-15):
-  #   * It DOES pin that an unbounded JS allocation fails as a CATCHABLE
-  #     `Error: out of memory` -> 422 script-error, not a host trap or a crash,
-  #     and that the host keeps serving afterwards.
-  #   * It does NOT pin `new_runtime`'s 24 MiB `rt.set_memory_limit`. That cap is
-  #     MASKED by the host's outer ~32 MiB wasm memory ceiling: a runner built with
-  #     the cap raised to 1 GiB was measured to behave IDENTICALLY on every axis
-  #     tried (largest Uint8Array total that succeeds: 28 MiB either way; first
-  #     failure 32 MiB -> the same 422 `out of memory` either way). So no cheap
-  #     black-box check can distinguish the engine cap from the wasm ceiling, and
-  #     one that claimed to would be vacuous. The engine cap remains worthwhile
-  #     defense-in-depth (it is what makes the failure a catchable JS error rather
-  #     than a wasm trap for allocation shapes the accounting does reach), but its
-  #     guard is the resolved-feature-set review in examples/js-runner/Cargo.toml
-  #     — `rust-alloc`/`allocator` must stay off — not this check.
+  # A JS heap bomb is contained and the host survives it: an unbounded allocation is a catchable
+  # `out of memory` -> 422 script-error, not a host trap. The catching bomb below pins the engine's
+  # own 24 MiB cap: the host's wasm limiter alone would let it reach about 30 chunks at the default
+  # memory and all 64 at mem_mb=128.
   check_code "deploy jm:heap (unbounded allocation)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "UNBOUNDED-"+a.length; }' "$M?verb=jm:heap&kind=function&lang=text/javascript&$WALL"
   check_code "js heap bomb contained -> 422"         422 --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "js heap bomb is a catchable OOM"       "out of memory" --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "js heap bomb surfaces as script-error" "script-error"  --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
+  HEAPCAP='function invoke(i){ var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} return "HEAPCAP-"+a.length+"-"; }'
+  check_code "deploy jm:cap (catching bomb)"         201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jm:cap128 (catching bomb, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
+  for v in jm:cap jm:cap128; do
+    n=$(curl -s --max-time 30 "$B/v1/$v?input=x" | sed -n 's/.*HEAPCAP-\([0-9]*\)-.*/\1/p')
+    if [ -n "$n" ] && [ "$n" -ge 16 ] && [ "$n" -lt 24 ]; then ok "js engine heap cap stops the bomb at $v ($n MiB)"; else bad "js engine heap cap at $v (got '${n:-none}' MiB, want 16..23)"; fi
+  done
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
   BIGJS="$RUN_DIR/big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
@@ -979,6 +1008,10 @@ rm -f "$CAPMOD" "$CAPBODY" "$CAPMOD.at"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
+# A grant parameter takes only allow or deny: any other value is refused, never read as a grant.
+check_code "object=no is refused, not a grant"       400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_body "the refusal names the parameter"         "object must be 'allow' or 'deny'" -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_code "object=allow is accepted"                201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:yes&kind=action&object=allow&$WALL"
 # Review M-sec1: a property name declared by one verb cannot be re-declared by a
 # different verb on the same object (deterministic ACL resolution).
 check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:a&kind=action&$WALL"
@@ -1104,6 +1137,11 @@ check_json "who:me world is plugin-identity (scoped)" \
   "any(v['route']=='who:me' and v['verb']['capabilities']['world']=='plugin-identity' for v in d['verbs'])" \
   "$B/.well-known/restact"
 check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-known/restact"
+# ADR-0173: identities are pairwise by default, so the kind token is advertised with caller-identity, the real
+# identity is not, and set-subject (for prop: matchers) is offered.
+check_body "discovery advertises identity-subject-kind" '"identity-subject-kind"' "$B/.well-known/restact"
+check_body "discovery advertises object-set-subject" '"object-set-subject"' "$B/.well-known/restact"
+check_nbody "discovery does not advertise identity-real by default" '"identity-real"' "$B/.well-known/restact"
 # identity.groups() (ADR-0027 addendum): advertised as its own token so a client
 # can probe before depending on it; anonymous has no groups -> empty list.
 check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
@@ -1275,6 +1313,21 @@ else
     check_json "discovery advertises delegated-tokens when signing is possible" \
       "'delegated-tokens' in d['service']['features'] and d['service']['delegation']['revocationLatencySeconds'] == 0" \
       "$DB/.well-known/restact"
+    # Pairwise caller identity (ADR-0173): an authenticated caller reads a 43-character base64url identifier that is
+    # not its name, a second caller reads another one, and the same caller reads the same one again.
+    curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H "Content-Type: application/json" --data-binary "{}" "$DB/v1/pwspike"   # the default binding mode deploys onto an existing object
+    check_code "deploy who:me for the authenticated identity probe" 201 -X POST -H "Authorization: Bearer $DA" \
+      --data-binary @"$IDP" "$DB/v1/modules?verb=pwspike:me&kind=action&exec=public&$WALL"
+    PW_A="$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/v1/pwspike:me")"
+    PW_B="$(curl -gs -X POST -H "Authorization: Bearer $DBOB" --data-binary whoami "$DB/v1/pwspike:me")"
+    printf '%s' "$PW_A" | grep -Eq '^[A-Za-z0-9_-]{43}$' && ok "authenticated subject is 43 characters of base64url" \
+      || bad "authenticated subject is not a 43-character pairwise identifier (got: $PW_A)"
+    [ "$PW_A" != alice ] && [ "$PW_A" != "$PW_B" ] && [ "$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/v1/pwspike:me")" = "$PW_A" ] \
+      && ok "pairwise identifiers: stable per caller, different between callers, not the name" \
+      || bad "pairwise identifiers: alice read '$PW_A', bob '$PW_B'"
+    check_json "discovery advertises identity-subject-kind and object-set-subject, not identity-real" \
+      "{'identity-subject-kind','object-set-subject'} <= set(d['service']['features']) and 'identity-real' not in d['service']['features']" \
+      "$DB/.well-known/restact"
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
       --data-binary '{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$DB/v1/dgspike/priv"
     # A caller who may not read an object gets the same answer from every data-plane method as for
@@ -1383,6 +1436,94 @@ else
 fi
 # ---- END delegated tokens ---------------------------------------------------------------
 
+# ---- HTTP-shaped verbs (ADR-0161, feature verb-http-handler) ------------------------------------------
+# A second host with the switch on, so the section runs whether or not the default host offers the token.
+# The refusals are the point: a verb that sets a status, header or Location the draft refuses is answered 500
+# invalid-verb-response, and a status of 400 or more leaves no write behind.
+say "HTTP-shaped verbs (ADR-0161)"
+HPROBE=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm
+if [ ! -f "$HPROBE" ]; then
+  bad "the http-probe fixture is missing ($HPROBE)"
+else
+  # While the default host does not offer the token, it refuses every parameter the token covers.
+  case "$(curl -gs "$B/.well-known/restact")" in
+    *'"verb-http-handler"'*) echo "  (the default host offers verb-http-handler; the absent-token refusal is covered by the conformance suite)" ;;
+    *)
+      A="$(curl -gs -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/v1/modules?verb=httpabs:fn&kind=function&http=true")"
+      case "$A" in *"'http'"*invalid-input*|*invalid-input*"'http'"*) ok "http-verbs: with the token not offered, ?http=true is refused 400 naming http" ;; *) bad "http-verbs: ?http=true was not refused as an unrecognized parameter (got: $A)" ;; esac
+      check_code "http-verbs: with the token not offered, a component importing request/response is refused at upload" 403 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HPROBE" "$B/v1/modules?verb=httpabs:probe&kind=function"
+      ;;
+  esac
+  HLOG="$RUN_DIR/http.log"
+  RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
+  HHOST=$!
+  HB="localhost:$HPORT"
+  for _ in $(seq 1 3000); do curl -sf "$HB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  if ! curl -sf "$HB/healthz" >/dev/null 2>&1; then
+    bad "http-verbs: the host with RESTACT_VERB_HTTP_HANDLERS=1 did not start on :$HPORT (log: $HLOG)"
+  else
+    check_json "http-verbs: discovery advertises verb-http-handler and lists the request-header ceiling" \
+      "'verb-http-handler' in d['service']['features'] and isinstance(d['service']['httpVerbs']['requestHeaders'], list)" "$HB/.well-known/restact"
+    HM='Content-Type: application/wasm'
+    HJ='Content-Type: application/json'
+    # No `http` declaration: the component is refused, naming the parameter.
+    HNO="$(curl -gs -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-no:act&kind=action")"
+    case "$HNO" in *invalid-input*"http"*|*"http"*invalid-input*) ok "http-verbs: a component importing request/response without http=true is refused 400 naming http" ;; *) bad "http-verbs: no http=true was not refused (got: $HNO)" ;; esac
+    check_code "http-verbs: request_headers without http=true -> 400" 400 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-no:act&kind=action&request_headers=accept"
+    check_code "http-verbs: deploy the probe as an HTTP action -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk:act&kind=action&http=true"
+    check_code "http-verbs: deploy the probe as an HTTP function -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk:fn&kind=function&http=true"
+    check_code "http-verbs: deploy the probe with a same-origin redirect grant -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-red:act&kind=action&http=true&redirects=same-origin"
+    # Happy path: the verb's status, Location and body are the response.
+    HC='[{"op":"set-status","value":201},{"op":"set-header","name":"Location","value":"/httpsmk/1"},{"op":"body","value":"made"}]'
+    check_code "http-verbs: an action answers the status it set (201)" 201 -X POST -H "$HJ" --data-binary "$HC" "$HB/v1/httpsmk:act"
+    check_body "http-verbs: the verb's body is the response body" "made" -X POST -H "$HJ" --data-binary "$HC" "$HB/v1/httpsmk:act"
+    check_header "http-verbs: the Location the verb set is sent" "ocation: /httpsmk/1" -X POST -H "$HJ" --data-binary "$HC" "$HB/v1/httpsmk:act"
+    check_code "http-verbs: an action answers 204 with no body" 204 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":204}]' "$HB/v1/httpsmk:act"
+    check_code "http-verbs: an action answers 409 as the verb set it" 409 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":409},{"op":"body","value":"taken"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: the 409's body is the verb's own" "taken" -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":409},{"op":"body","value":"taken"}]' "$HB/v1/httpsmk:act"
+    check_code "http-verbs: a function answers 404 as the verb set it (ops as ?input=)" 404 -G --data-urlencode 'input=[{"op":"set-status","value":404}]' "$HB/v1/httpsmk:fn"
+    check_code "http-verbs: a function with no status set answers 200" 200 -G --data-urlencode 'input=[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:fn"
+    check_header "http-verbs: a function's 200 carries an entity tag" "tag:" -G --data-urlencode 'input=[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:fn"
+    check_header "http-verbs: a function's response is no-cache" "no-cache" -G --data-urlencode 'input=[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:fn"
+    check_header "http-verbs: an action's response is no-store" "no-store" -X POST -H "$HJ" --data-binary '[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: the request method reaches the verb" "POST" -X POST -H "$HJ" --data-binary '[{"op":"method"}]' "$HB/v1/httpsmk:act"
+    # Refusals: what a verb may not set, with the writes it made.
+    for _S in 101 401 429 500 304 301 307 308 206 302; do
+      check_body "http-verbs: an action that sets status $_S is answered 500 invalid-verb-response" "invalid-verb-response" -X POST -H "$HJ" --data-binary "[{\"op\":\"set-status\",\"value\":$_S}]" "$HB/v1/httpsmk:act"
+    done
+    check_code "http-verbs: a refused status is a 500" 500 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":401}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: a function that sets 303 is refused" "invalid-verb-response" -G --data-urlencode 'input=[{"op":"set-status","value":303}]' "$HB/v1/httpsmk:fn"
+    check_body "http-verbs: a 204 with a body is refused" "invalid-verb-response" -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":204},{"op":"body","value":"x"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: a refused status is sticky, whatever the verb then sets" "invalid-verb-response" -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":101},{"op":"set-status","value":200}]' "$HB/v1/httpsmk:act"
+    for _H in Set-Cookie Content-Length Access-Control-Allow-Origin Strict-Transport-Security Refresh WWW-Authenticate ETag X-Accel-Redirect; do
+      check_body "http-verbs: a verb may not set $_H" "invalid-verb-response" -X POST -H "$HJ" --data-binary "[{\"op\":\"set-header\",\"name\":\"$_H\",\"value\":\"zz-9\"}]" "$HB/v1/httpsmk:act"
+    done
+    check_nbody "http-verbs: a refused header's value is not repeated in the refusal" "zz-9" -X POST -H "$HJ" --data-binary '[{"op":"set-header","name":"Set-Cookie","value":"zz-9"}]' "$HB/v1/httpsmk:act"
+    check_nbody "http-verbs: a header injected through a value never reaches the response" "injected=1" -D - -o /dev/null -X POST -H "$HJ" --data-binary '[{"op":"set-header","name":"Content-Language","value":"en\r\nSet-Cookie: injected=1"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: a function's Cache-Control may only add no-store or must-revalidate" "invalid-verb-response" -G --data-urlencode 'input=[{"op":"set-header","name":"Cache-Control","value":"public, max-age=60"}]' "$HB/v1/httpsmk:fn"
+    # Location: the vectors that redirect to another origin are refused, on a grant that admits redirects.
+    for _L in '//evil.example/' '/\\evil.example/' '/%5Cevil.example/' '/%2F%2Fevil.example/' '/.//evil.example/' 'https:evil.example' 'javascript:alert(1)' 'https://partner.example/cb'; do
+      _LJ="$(python3 -c 'import json,sys; print(json.dumps([{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":sys.argv[1]}]))' "$_L" 2>/dev/null)"
+      [ -n "$_LJ" ] && check_body "http-verbs: a Location of $_L is refused" "invalid-verb-response" -X POST -H "$HJ" --data-binary "$_LJ" "$HB/v1/httpsmk-red:act"
+    done
+    check_code "http-verbs: a same-origin Location with a 303 is served" 303 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":"/a/b"}]' "$HB/v1/httpsmk-red:act"
+    check_code "http-verbs: a 303 under the default grant (none) is refused" 500 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":"/a/b"}]' "$HB/v1/httpsmk:act"
+    # Commit predicate: a status below 400 commits the verb's write, a status of 400 or more discards it.
+    check_code "http-verbs: deploy the commit probe -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-cm:act&kind=action&http=true"
+    check_code "http-verbs: an action that writes and answers 201" 201 -X POST -H "$HJ" --data-binary '[{"op":"set","value":"committed-9"},{"op":"set-status","value":201}]' "$HB/v1/httpsmk-cm:act"
+    check_body "http-verbs: a status below 400 commits the write" "committed-9" "$HB/v1/httpsmk-cm"
+    check_code "http-verbs: deploy the discard probe -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-dc:act&kind=action&http=true"
+    check_code "http-verbs: an action that writes and answers 409" 409 -X POST -H "$HJ" --data-binary '[{"op":"set","value":"discarded-9"},{"op":"set-status","value":409}]' "$HB/v1/httpsmk-dc:act"
+    check_nbody "http-verbs: a status of 400 or more discards the write" "discarded-9" "$HB/v1/httpsmk-dc"
+    check_code "http-verbs: an undeclared request header is an error to the verb, not none" 200 -X POST -H "$HJ" --data-binary '[{"op":"header","name":"x-undeclared"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: ... and it names request_headers" "request_headers" -X POST -H "$HJ" --data-binary '[{"op":"header","name":"x-undeclared"}]' "$HB/v1/httpsmk:act"
+    check_code "http-verbs: a request header on the fixed deny cannot be declared" 400 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-deny:fn&kind=function&http=true&request_headers=authorization"
+    check_code "http-verbs: an HTTP verb may not declare a call to an action" 400 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-call:fn&kind=function&http=true&calls=httpsmk:act"
+  fi
+  [ -n "${HHOST:-}" ] && { kill "$HHOST" 2>/dev/null; wait "$HHOST" 2>/dev/null; HHOST=; }
+fi
+# ---- END HTTP-shaped verbs ----------------------------------------------------------------------------
+
 # ---- Events: a verb publishes only on topics it has authority over, and every frame says who published it ----
 say "Events: publisher stamp and reserved names (restact#311)"
 if [ -f "$RUNNER" ]; then
@@ -1400,6 +1541,44 @@ if [ -f "$RUNNER" ]; then
   case "$EVS" in *"event: onDelete"*) bad "events: a forged onDelete reached the stream";; *) ok "events: the forged onDelete never reached the stream";; esac
 else
   skip_or_fail "events publisher stamp — JS runner unavailable (run scripts/build-js-runner.sh)"
+fi
+
+
+# ---- A call edge's kind is recorded when its caller is written (ADR-0043) ----
+say "Calls: a stale function edge is refused until the caller is written again; the list splits before it decodes"
+if [ -f "$RUNNER" ]; then
+  EKJS='Content-Type: text/javascript'
+  EKM="$B/v1/modules"
+  EK_TFN='function invoke(i){ return "t-fn-ran"; }'
+  EK_TACT='function invoke(i){ obj.set("ran", "marker-yes"); return "t-act-ran"; }'
+  EK_CALLER='function invoke(i){ return compose("ekt:run", "{}"); }'
+  EKQ='lang=text/javascript&exec=public'
+  check_code "calls: deploy ekt:run as a function -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_TFN" "$EKM?verb=ekt:run&kind=function&$EKQ&$WALL"
+  check_code "calls: deploy eka:run as an action calling it -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=eka:run&kind=action&calls=ekt:run&$EKQ&$WALL"
+  check_body "calls: control, the call runs while the target is a function" "t-fn-ran" -X POST -d '{}' "$B/v1/eka:run"
+  check_code "calls: redeploy ekt:run as an action -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_TACT" "$EKM?verb=ekt:run&kind=action&$EKQ&$WALL"
+  check_code "calls: the stale function edge is refused -> 403" 403 -X POST -d '{}' "$B/v1/eka:run"
+  check_body "calls: ... as forbidden-side-effect" "forbidden-side-effect" -X POST -d '{}' "$B/v1/eka:run"
+  check_nbody "calls: ... and the target did not run" "t-act-ran" -X POST -d '{}' "$B/v1/eka:run"
+  check_nbody "calls: ... nor wrote its object" "marker-yes" "$B/v1/ekt"
+  check_json "calls: discovery keeps the recorded kind across the flip" \
+    "any(e['route'] == 'eka:run' and e['verb']['callGraph'] == [{'verb': 'ekt:run', 'kind': 'function'}] for e in d['verbs'])" \
+    "$B/.well-known/restact"
+  check_code_any "calls: a policy write on the caller is accepted" "200|204" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/eka:run/policy"
+  check_code "calls: ... still refused after the policy write" 403 -X POST -d '{}' "$B/v1/eka:run"
+  check_code "calls: deploy eka:run again -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=eka:run&kind=action&calls=ekt:run&$EKQ&$WALL"
+  check_body "calls: the redeployed caller reaches the action" "t-act-ran" -X POST -d '{}' "$B/v1/eka:run"
+  check_json "calls: discovery now records the edge as an action" \
+    "any(e['route'] == 'eka:run' and e['verb']['callGraph'] == [{'verb': 'ekt:run', 'kind': 'action'}] for e in d['verbs'])" \
+    "$B/.well-known/restact"
+  # The list is split on a literal comma before an entry is decoded: %2C stays inside its entry.
+  check_code "calls: calls=ek%2Cx:go,ekt:run -> 201" 201 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=ekc:run&kind=action&calls=ek%2Cx:go,ekt:run&$EKQ&$WALL"
+  check_json "calls: ... declares two edges, one holding a comma" \
+    "any(e['route'] == 'ekc:run' and sorted(c['verb'] for c in e['verb']['callGraph']) == ['ek,x:go', 'ekt:run'] for e in d['verbs'])" \
+    "$B/.well-known/restact"
+  check_code "calls: an entry that is not UTF-8 -> 400" 400 -X POST -H "$EKJS" --data-binary "$EK_CALLER" "$EKM?verb=ekb:run&kind=action&calls=ekt:run,%FF&$EKQ&$WALL"
+else
+  skip_or_fail "calls edge kinds — JS runner unavailable (run scripts/build-js-runner.sh)"
 fi
 
 

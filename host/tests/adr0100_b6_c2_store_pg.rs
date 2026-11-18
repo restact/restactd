@@ -159,7 +159,7 @@ struct HostProc {
 
 impl HostProc {
     /// Spawn against a CALLER-PREPARED data dir — the store.rs pins below
-    /// pre-populate `objects.json`/`format.json` before boot, since
+    /// pre-populate `store/objects.json`/`store/format.json` before boot, since
     /// `read_object_index` and the pre-stamp-adoption check both run inside
     /// `FsStore::open`, which happens at process startup (`lib.rs`'s
     /// `data_dir` branch), not lazily.
@@ -284,9 +284,11 @@ fn is_root() -> bool {
 /// skips `FsStore::open`'s pre-stamp-adoption branch entirely, isolating the
 /// corrupt/unreadable-`objects.json` pins from the adoption-notice pin.
 fn write_valid_format_stamp(dir: &std::path::Path) {
+    let root = dir.join("store");
+    std::fs::create_dir_all(&root).expect("mkdir store");
     std::fs::write(
-        dir.join("format.json"),
-        serde_json::json!({ "format": "restact-fsstore/1", "createdAt": 0 }).to_string(),
+        root.join("format.json"),
+        serde_json::json!({ "format": "restact-fsstore/2", "createdAt": 0 }).to_string(),
     )
     .expect("write format.json");
 }
@@ -352,7 +354,7 @@ fn run_to_exit(
 fn seed_corrupt_index() -> (tempfile::TempDir, PathBuf) {
     let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
+    let objects_path = data.path().join("store").join("objects.json");
     std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
     (data, objects_path)
 }
@@ -363,7 +365,7 @@ fn seed_unreadable_index() -> (tempfile::TempDir, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
+    let objects_path = data.path().join("store").join("objects.json");
     std::fs::write(&objects_path, b"[]").expect("write objects.json");
     std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o000))
         .expect("chmod objects.json unreadable");
@@ -465,8 +467,9 @@ fn b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal() {
 fn b6c2_store_adopting_prestamp_stderr_byte_identical() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
-    std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
-    let root_display = data.path().display().to_string();
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    let root_display = data.path().join("store").display().to_string();
     let expected =
         format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -579,8 +582,9 @@ fn b6c2_json_format_unreadable_objects_index_is_an_error_event_on_restact_boot()
 fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
-    std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
-    let root_display = data.path().display().to_string();
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    let root_display = data.path().join("store").display().to_string();
     let expected_msg =
         format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -600,8 +604,9 @@ fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
 fn b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
-    std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
-    let root_display = data.path().display().to_string();
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    let root_display = data.path().join("store").display().to_string();
     let expected =
         format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 

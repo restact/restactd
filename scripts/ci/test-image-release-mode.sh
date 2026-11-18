@@ -185,13 +185,6 @@ if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -qi '^FAIL.*docs'; then ok "dev 
 smoke_ok "a good slim image passes (installed layout, no docs line, refuses the database url)" slim "$SLIM_V" "${REL_SLIM[@]}"
 smoke_ok "a good full image passes (installed layout, fails on the database connection)" full "$FULL_V" "${REL_FULL[@]}"
 
-# -- the fake refuses what the real binary refuses: an unauthenticated 0.0.0.0 bind comes before the gate, so a
-# gate cell that omitted the secret would fail with this line and never see the gate's.
-n=$((n + 1)); mkdir -p "$TMP/state-$n"
-OUT="$(env PATH="$FAKEBIN:$PATH" FAKE_DOCKER_STATE="$TMP/state-$n" docker run --rm -e RESTACT_VERB_HTTP_HANDLERS=on restactd:fake 2>&1)"; RC=$? # image-pin: local
-if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'no authentication is configured' && ! printf '%s' "$OUT" | grep -q 'not finished in this release'; then ok "an unfinished switch without a secret meets the unauthenticated-bind refusal, not the gate"
-else bad "the fake's unauthenticated-bind refusal" "rc=$RC out=[$OUT]"; fi
-
 # -- release mode: --version tokens -------------------------------------------------------------------
 smoke_bad "a wrong version token is reported"           'version' slim "$(vline 0.1.1 "$C12" none "$JS" "$PY")" "${REL_SLIM[@]}"
 smoke_bad "a wrong commit token is reported"            'commit'  slim "$(vline $VER aaaaaaaaaaaa none "$JS" "$PY")" "${REL_SLIM[@]}"
@@ -213,7 +206,6 @@ smoke_bad "a slim image that tries to connect (postgres compiled in) is reported
 smoke_bad "a slim refusal that does not point at -full is reported" 'full' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse-nohint
 smoke_bad "a full image that refuses the database url (postgres not compiled in) is reported" 'database|postgres' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse
 smoke_bad "a full image whose log merely mentions a connection is not a database failure" 'database|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=noise
-smoke_bad "an image that boots with an unfinished switch on is reported (the release gate)" 'gate|finished' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse FAKE_GATE=ignore
 smoke_bad "a full image that ignores the database url is reported" 'database|postgres|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=ignore
 
 # -- usage ----------------------------------------------------------------------------------------------

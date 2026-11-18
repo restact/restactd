@@ -4,8 +4,8 @@
 //! - an operator key file that is missing or the wrong size refuses boot (D3), naming the variable;
 //! - a cache root that fails the D2 checks does NOT stop the host: it serves with the disk cache off
 //!   and says so on stderr (an optimization must not become a denial-of-service lever);
-//! - no `HOME`/`XDG_CACHE_HOME` and no `RESTACT_COMPILE_CACHE_DIR`: boots, warns once, names the
-//!   variable that fixes it, under both executor backends;
+//! - no `HOME`/`XDG_CACHE_HOME` and no `RESTACT_COMPILE_CACHE_DIR`: in process it boots, warns once and names
+//!   the variable that fixes it; under process isolation the cache is the compile hand-off, so boot is refused;
 //! - a healthy boot with the JS runner present writes sealed entries under the configured root and
 //!   never lets `$HOME/.config/wasmtime/config.toml` redirect compiled code (D1);
 //! - the boot sweep (D6) removes a stale foreign fingerprint directory.
@@ -222,7 +222,7 @@ fn a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host() {
 }
 
 #[test]
-fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() {
+fn no_home_or_xdg_warns_in_process_and_refuses_under_isolation() {
     for isolation in ["inprocess", "process"] {
         let data = private_tempdir::private_tempdir();
         let mut env: Vec<(&str, &str)> = Vec::new();
@@ -230,7 +230,17 @@ fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() 
             env.push(("RESTACT_ISOLATION", "process"));
         }
         let o = boot(data.path(), &env, &["HOME", "XDG_CACHE_HOME"], Duration::from_millis(200));
-        let Outcome::Served(stderr) = o else { panic!("[{isolation}] no cache directory must not stop the host") };
+        // Under process isolation the compile child's cache is the hand-off, so no cache directory refuses boot
+        // naming the variable (ADR-0164 D2); in-process the host serves with the cache off.
+        let stderr = match (isolation, o) {
+            ("process", Outcome::Exited(st, stderr)) => {
+                assert!(!st.success(), "[process] boot is refused:\n{stderr}");
+                stderr
+            }
+            ("process", Outcome::Served(stderr)) => panic!("[process] no cache directory must refuse boot:\n{stderr}"),
+            (_, Outcome::Served(stderr)) => stderr,
+            (_, Outcome::Exited(_, stderr)) => panic!("[{isolation}] no cache directory must not stop the host:\n{stderr}"),
+        };
         let lc = stderr.to_lowercase();
         let n = lc.matches("compile cache").count();
         assert!(n >= 1, "[{isolation}] boot warns that the compile cache is off:\n{stderr}");
@@ -327,12 +337,13 @@ fn a_worker_process_never_sweeps() {
     let mut key = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
     // A worker only LOADS the server's page-token key (ADR-0071 A4); stand in for the server's boot.
-    let pt = data.path().join("page-token.key");
+    std::fs::create_dir_all(data.path().join("store")).unwrap();
+    let pt = data.path().join("store").join("page-token.key");
     std::fs::write(&pt, key).unwrap();
     std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
     // Likewise the lock-stripe seed: a worker only loads what the server creates.
-    std::fs::create_dir_all(data.path().join("locks")).unwrap();
-    let ss = data.path().join("locks/stripe.key");
+    std::fs::create_dir_all(data.path().join("store/locks")).unwrap();
+    let ss = data.path().join("store/locks/stripe.key");
     std::fs::write(&ss, key).unwrap();
     std::fs::set_permissions(&ss, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
@@ -384,7 +395,8 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
     let data = private_tempdir::private_tempdir();
     let mut key = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
-    let pt = data.path().join("page-token.key");
+    std::fs::create_dir_all(data.path().join("store")).unwrap();
+    let pt = data.path().join("store").join("page-token.key");
     std::fs::write(&pt, key).unwrap();
     std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
@@ -424,7 +436,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
     assert!(!status.success(), "a worker with no stripe seed must exit non-zero");
     assert!(text(&stdout).is_empty(), "worker stdout carries only a response; got: {}", text(&stdout));
     assert!(text(&stderr).contains("stripe.key"), "stderr must name the seed file:\n{}", text(&stderr));
-    assert!(!data.path().join("locks/stripe.key").exists(), "a worker never creates the seed");
+    assert!(!data.path().join("store/locks/stripe.key").exists(), "a worker never creates the seed");
 }
 
 // ------------------------------------------- review findings (restact#323): links and FIFOs

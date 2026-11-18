@@ -10,6 +10,10 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
 
+Amended by [ADR-0167](0167-js-runner-tick-cap-from-the-embedder.md): an embedder without wasm fuel can lower the tick cap in sub-decision 4 through one WASI environment value.
+
+Amended by [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gains an options flag (bit `0x80` of the mode byte) that adds a per-call heap cap, which can only lower the 24 MiB heap.
+
 ## Context
 
 [ADR-0010](0010-language-agnostic-via-mime.md) reserved the language-agnostic story: the upload

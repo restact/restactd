@@ -906,7 +906,7 @@ fn u13_fs_a_live_checkpoint_defers_reclaim_until_the_copy_ends() {
 
     std::fs::write(park.path().join("release"), b"").unwrap();
     copier.join().unwrap().expect("the checkpoint succeeds");
-    if let Err(e) = crate::store::verify_store_root(&snap) {
+    if let Err(e) = crate::store::verify_snapshot(&snap) {
         panic!("the snapshot is not reference-closed: {e}");
     }
     assert_gone(&*s, &h1, "after the checkpoint the deferred reclaim removes H1");

@@ -1,9 +1,6 @@
 //! HTTP-shaped verbs, the configuration half (ADR-0161 D1, D2, D4-D7): the two switches, the
 //! request-header ceiling and its fixed deny, the redirect origins, the deployment record's `http`
 //! member, the token-dependent deploy parameters and their refusals.
-//!
-//! `http_import_without_declaration_is_refused` is ignored until the `request`/`response`
-//! interfaces exist in `wit/`.
 
 use std::sync::Arc;
 
@@ -36,8 +33,10 @@ fn cfg(v: &EnvValues<'_>) -> HttpVerbsConfig {
 }
 
 #[test]
-fn both_switches_default_off() {
-    assert!(config_from_values(&EnvValues::default()).expect("parses").is_none());
+fn the_handlers_switch_defaults_on_and_webhook_needs_a_mount() {
+    assert!(config_from_values(&EnvValues::default()).expect("parses").is_some());
+    let cfg = config_from_values(&EnvValues { secrets_mount: true, ..Default::default() }).expect("parses").expect("on");
+    assert!(cfg.webhooks.is_some());
 }
 
 #[test]
@@ -65,6 +64,14 @@ fn a_bad_boolean_refuses_boot_naming_the_variable() {
             assert!(e.contains(ENV_WEBHOOK), "names the variable: {e}");
         }
     }
+}
+
+#[test]
+fn a_malformed_switch_value_names_its_variable() {
+    let e = config_from_values(&EnvValues { handlers: Some("maybe"), ..Default::default() }).expect_err("refuses");
+    assert!(e.contains("RESTACT_VERB_HTTP_HANDLERS"), "{e}");
+    let e = config_from_values(&EnvValues { webhook: Some("maybe"), ..Default::default() }).expect_err("refuses");
+    assert!(e.contains("RESTACT_WEBHOOK_VERIFICATION"), "{e}");
 }
 
 /// The reference host's default ceiling (draft, "Reference-host defaults"; ADR-0161 D12).
@@ -98,10 +105,13 @@ fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
     // No mount is not an error: the token is just not advertised.
     assert!(got(mk(Some("1"), Some("1"), false)).expect("on").webhooks.is_none());
     assert!(got(mk(Some("1"), Some("0"), true)).expect("on").webhooks.is_none());
-    assert!(got(mk(Some("1"), None, true)).expect("on").webhooks.is_none());
+    // Unset is on.
+    assert!(got(mk(Some("1"), None, true)).expect("on").webhooks.is_some());
+    assert!(got(mk(Some("1"), None, false)).expect("on").webhooks.is_none());
     // Webhooks without the first switch leave no configuration at all.
     assert!(got(mk(Some("0"), Some("1"), true)).is_none());
-    assert!(got(mk(None, Some("1"), true)).is_none());
+    // The first switch unset is on, so the second still decides.
+    assert!(got(mk(None, Some("1"), true)).expect("on").webhooks.is_some());
 }
 
 #[test]
@@ -563,17 +573,6 @@ async fn an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern() {
     assert_eq!(r.status, StatusCode::CREATED, "an HTTP verb may call a function: {}", r.text);
 }
 
-/// A component that imports `request` or `response` is an HTTP verb only if it says so.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the `request` and `response` interfaces in wit/"]
-async fn http_import_without_declaration_is_refused() {
-    // Build a component importing `rest-act:plugin/request@0.1.0` once `wit/` declares it, then:
-    // without `http=true` it is `400 invalid-input` naming `http`, nothing deployed; with
-    // `http=true` and the token on it deploys; with the token off the import is one the host does
-    // not grant.
-    unimplemented!("needs the `request` and `response` interfaces in wit/");
-}
-
 // ---- the record ---------------------------------------------------------------------------
 
 #[test]
@@ -609,10 +608,17 @@ async fn the_record_round_trips_on_every_backend() {
             request_headers: vec!["x-a".into(), "x-b".into()],
             produces: vec!["text/csv".into()],
             redirects: Redirects::ListedOrigins,
+            ..Default::default()
         });
         be.store.put_deployment(&plain).expect("put");
         let got = be.store.deployments().expect("list").into_iter().find(|r| r.route == route).expect("stored");
         assert_eq!(got.http, plain.http, "[{}] the declaration survives the store", be.name);
+
+        plain.allowed_calls = vec!["rt:a".into(), "rt:b".into()];
+        plain.action_calls = vec!["rt:b".into()];
+        be.store.put_deployment(&plain).expect("put");
+        let got = be.store.deployments().expect("list").into_iter().find(|r| r.route == route).expect("stored");
+        assert_eq!(got.action_calls, plain.action_calls, "[{}] the recorded action edges survive the store", be.name);
     }
 }
 
@@ -822,7 +828,8 @@ fn the_switches_and_lists_are_read_from_their_own_variables() {
     assert_eq!(ENV_WEBHOOK, "RESTACT_WEBHOOK_VERIFICATION");
     assert_eq!(ENV_REQUEST_HEADERS, "RESTACT_VERB_HTTP_REQUEST_HEADERS");
     assert_eq!(ENV_REDIRECT_ORIGINS, "RESTACT_VERB_HTTP_REDIRECT_ORIGINS");
-    assert!(with_env(&[], || crate::http_verb::config_from_env(true, Vec::new())).expect("parses").is_none(), "unset is off");
+    assert!(with_env(&[], || crate::http_verb::config_from_env(true, Vec::new())).expect("parses").is_some(), "unset is on");
+    assert!(with_env(&[(ENV_HANDLERS, "0")], || crate::http_verb::config_from_env(true, Vec::new())).expect("parses").is_none());
 }
 
 /// A deployment may not declare the header the OIDC token travels in, said in the shared words.
@@ -992,5 +999,76 @@ async fn a_policy_write_keeps_the_declaration_of_a_script_verb() {
         let before = record(&st, &route).expect("record").http.expect("declared");
         rewrite_policy(&st, &tok, &route).await;
         assert_eq!(record(&st, &route).expect("record").http, Some(before), "[{}] PUT :policy keeps a script verb's declaration", be.name);
+    }
+}
+
+// ---- a component that imports the HTTP interfaces never sits under a plain record ---------------
+
+/// A state whose executor advertises `verb-http-handler`, so an HTTP import is granted rather than 403.
+fn advertising(store: Arc<dyn Store>) -> Arc<AppState> {
+    let st = state_on(store, http_ceiling(&["x-a"], &[]));
+    crate::discovery::refresh_advertised_features(&st);
+    st
+}
+
+fn importing_response() -> Vec<u8> {
+    crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/response@0.1.0" (instance))"#)
+}
+
+fn assert_refused_naming_http(r: &R, what: &str) {
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: {}", r.text);
+    assert_eq!(r.json["restact_code"], "invalid-input", "{what}: {}", r.text);
+    assert!(r.json["detail"].as_str().unwrap_or("").contains("http"), "{what}: the detail names http: {}", r.text);
+}
+
+// The control is the same upload under `http=true`, so the refusal is the missing declaration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_replacement_that_imports_response_without_http_is_refused() {
+    for be in backends() {
+        let st = advertising(be.store.clone());
+        let tok = token("alice");
+        let route = format!("{}:plainput", uniq("t3"));
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=function")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup: {}", be.name, r.text);
+        let before = record(&st, &route).expect("record");
+        assert!(before.http.is_none(), "[{}] setup is a plain record", be.name);
+
+        let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", importing_response()).await;
+        assert_refused_naming_http(&r, &format!("[{}] PUT :code", be.name));
+        let after = record(&st, &route).expect("record");
+        assert_eq!(after.sha256, before.sha256, "[{}] the refused replacement changed nothing", be.name);
+
+        let ctl = format!("{}:declared", uniq("t3"));
+        let r = send(&st, "POST", &format!("/v1/modules?verb={ctl}&kind=function&http=true"), &tok, "application/wasm", importing_response()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] control: the same component deploys under http=true: {}", be.name, r.text);
+    }
+}
+
+// A redeploy without `http` redeclares the record, so history still holds the HTTP component.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_to_http_code_under_a_plain_record_is_refused() {
+    for be in backends() {
+        let st = advertising(be.store.clone());
+        let tok = token("alice");
+        let route = format!("{}:plainrb", uniq("t3"));
+        let r = send(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&http=true"), &tok, "application/wasm", importing_response()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] v1: {}", be.name, r.text);
+        let v1 = record(&st, &route).expect("record");
+        assert!(v1.http.is_some(), "[{}] v1 is an HTTP verb", be.name);
+
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=function")).await;
+        assert!(r.status.is_success(), "[{}] v2 redeclares without http: {} {}", be.name, r.status, r.text);
+        let v2 = record(&st, &route).expect("record");
+        assert!(v2.http.is_none(), "[{}] v2 is a plain record", be.name);
+        assert_ne!(v2.sha256, v1.sha256, "[{}] v2 is other code", be.name);
+
+        let hist = send(&st, "GET", &format!("/v1/{route}/history"), &tok, "application/json", Vec::new()).await;
+        assert!(hist.text.contains(&v1.sha256), "[{}] the history holds v1, so the rollback below is a real attempt: {}", be.name, hist.text);
+        let body = serde_json::json!({ "sha256": v1.sha256 }).to_string();
+        let r = send(&st, "POST", &format!("/v1/{route}/rollback"), &tok, "application/json", body.into_bytes()).await;
+        assert_refused_naming_http(&r, &format!("[{}] rollback", be.name));
+        let after = record(&st, &route).expect("record");
+        assert_eq!(after.sha256, v2.sha256, "[{}] the record is still v2", be.name);
+        assert!(after.http.is_none(), "[{}] still plain", be.name);
     }
 }

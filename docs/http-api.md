@@ -32,6 +32,8 @@ A verb's binding determines what `<obj>` looks like:
 | **Collection** | `docs:bulkImport` | `docs:bulkImport` |
 | **Unbound** (service root) | `:bulkImport` | `/v1/:bulkImport` (operator-only to deploy on an auth host) |
 
+`/v1/docs/:wordCount` is the same route as `/v1/docs:wordCount`; the host rewrites it to the second form first, on a request, a deployment's `verb=` and a `calls=` entry alike.
+
 Invocation **resolves up the path hierarchy**: `:ping` on `docs/42` searches `docs/42`, then
 `docs`, then the root, and runs the first match — bound to the original target.
 
@@ -63,6 +65,9 @@ curl -X GET --data-binary 'count a b c'        localhost:8080/v1/text:wc      # 
 curl -X GET 'localhost:8080/v1/text:wc?input=count%20a%20b'                   # query string
 ```
 
+`?input=` is part of the request target, which is limited to 64 KiB (path and query together, as sent),
+so larger input goes in the body. See [Request line and header limits](#request-line-and-header-limits).
+
 ### Run an action
 
 ```sh
@@ -76,6 +81,38 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 [Async operations](#async-operations); an anonymous caller on a host with authentication configured
 is the exception and gets the synchronous result).
 
+### HTTP verbs
+
+A verb deployed with `http=true` (feature `verb-http-handler`, offered when discovery lists the token) answers
+with a status, header fields and content type of its own; [Authoring verbs](authoring-verbs.md#http-verbs-status-header-fields-and-redirects)
+shows how to write one. What a client sees:
+
+- **Status.** A function answers `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415` or `422`, and `302` when
+  deployed with a `redirects` grant. An action may also answer `201`, `202` and, with a grant, `303`. The host
+  refuses every other status the verb sets (`1xx`, `401`, `407`, `408`, `429`, `5xx`, `304`, `412`, ranges, other
+  redirects) with `500` `invalid-verb-response`, whose detail names the rule and never the verb's value. An
+  accessor narrows the table by its name (`201` from `create`, `204` from `create`, `update`, `set` and `delete`,
+  never `302` or `303`).
+- **Header fields.** The verb may set only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
+  `no-store` and `must-revalidate` only), `Content-Language` and `Location`, at most 8192 bytes together. It reads
+  only the request header fields it declared in `request_headers`, inside the ceiling in
+  `service.httpVerbs.requestHeaders`.
+- **`Location`.** Sent only with `201`, `302` or `303`, and required by the last two. A path, or with
+  `redirects=listed-origins` an absolute `https` URL to an origin the operator listed. The host sends the
+  serialization it checked.
+- **Caching.** A function answers `Cache-Control: private, no-cache` (plus the verb's `no-store` or
+  `must-revalidate`) and `Vary: Authorization` with the declared request header names. An `ETag`, `If-None-Match`
+  and `If-Match` apply to a function's `200` only. An action answers `no-store`. `Prefer: respond-async` is ignored.
+- **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.
+  A composed HTTP verb that answers `400` or more fails the caller with the `invalid-input`, `forbidden`,
+  `not-found` or `conflict` code its status names.
+- **Discovery and OpenAPI.** The verb's descriptor carries `httpVerb` (`requestHeaders`, `produces`, `redirects`),
+  and `/openapi.json` lists the statuses its kind and grant admit, its declared request header fields as header
+  parameters (not `Accept`, `Content-Type` or `Authorization`) and a `Location` response header on `302` and `303`.
+- **MCP facet.** `invoke_verb` answers with `structuredContent` `{status, location?, body?}` at every status; `400`
+  and above is a tool error that opens "the verb answered NNN". A body that is not UTF-8 has no `body` member and
+  follows as one base64 content item.
+
 ### Store failures at commit
 
 A store failure while a verb's buffered writes commit (a reload, a write, or a write lock that cannot be
@@ -88,6 +125,10 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
   committed at its call. A retry can therefore re-apply writes that already landed.
 - Composed frames commit per frame in both modes.
+- An HTTP verb (`http=true`) commits like `atomic-invocation` at every level, and a status of 400 or more discards the
+  write set, the hooks and the events it buffered. A composed HTTP verb, or one fired by a hook, schedule or subscription, that
+  answers 400 or more fails with `invalid-input`, `forbidden`, `not-found` or `conflict` (the status names which), and an
+  accessor that is an HTTP verb answers the data plane with its own status and header fields and sees the request's method.
 - Policy discards at commit (a `final` property, a `$policy` veto, a size cap) are not store failures; the
   call answers as it would without them.
 
@@ -312,7 +353,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
   `missed` counting the evicted events after the cursor and after the topic's last deletion (an upper bound when many have been evicted or when
   the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
-  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`. A `gap` frame carries
+  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`, and so does an event the server could not finish checking before delivery: the event is withheld and the `gap` carries no `missed`. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of
@@ -346,7 +387,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
   `widget/{id}:notify`, never the concrete route.
-- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
+- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, `503` when the retained replay does not fit `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
   request falls through to the normal data-plane representation (the complete kill-switch). A delete still
@@ -369,7 +410,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&http=true][&request_headers=<name,...>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -379,6 +420,11 @@ A query parameter outside this list is refused `400 invalid-input`, naming it in
 deployed. Names are case-sensitive (`Kind` is unknown) and are matched after percent-decoding. A
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
+
+All of a deploy's metadata travels in the query string, so a deploy whose schemas, `description` and
+`calls` push the request target past 64 KiB once encoded is refused `414` even when each field is within
+its own limit; shorten them. A proxy in front may allow far less: nginx accepts an 8 KiB request line by
+default and an AWS ALB 16 KiB. See [Request line and header limits](#request-line-and-header-limits).
 
 `description` is deployer-authored prose, for people and models — documentation, not a
 declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
@@ -411,7 +457,9 @@ A verb whose required token this host does not advertise is also left out of dis
 `/openapi.json` and the `/mcp` facet's `list_verbs`; it comes back when the token is advertised
 again.
 
-`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
+`calls` is split on a literal `,` before each entry is percent-decoded, so a `,` inside a route is written `%2C`; a client encodes each entry and joins them with a raw comma. Entries are recorded in canonical form (`a/:x` is recorded as `a:x`), and an empty value declares no calls. Each edge's kind is recorded when the verb's code or declarations are written (a deploy, a code replacement, a rollback); the `…/meta` `callGraph` shows the recorded kinds. A call over an edge recorded as a function call whose target is now an action is refused `403` `forbidden-side-effect` until the verb is written again, and an exact declared edge wins over a matching `*:<verb>` pattern.
+
+`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry, once decoded, is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
 `input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's
 input and output as JSON Schema 2020-12, each the percent-encoded JSON text of one schema, at most
@@ -439,7 +487,8 @@ grant can only withhold, never add) — `event` is the event-publish capability;
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
 that declares `llm` at all. A source-language verb is never refused at deploy time; its
 effective `llm` grant is withheld instead. Either way `llm=deny` has no effect on a `function`,
-since it never has the grant `deny` would withhold.
+since it never has the grant `deny` would withhold. `object`, `compose`, `event` and `llm` each take
+exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
@@ -465,7 +514,7 @@ since it never has the grant `deny` would withhold.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
+`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none).
 
 **`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
 
@@ -532,6 +581,14 @@ curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
      'localhost:8080/v1/modules?verb=docs:summarize&kind=function&lang=text/x-python'   # -> 201
 ```
 
+`http=true` declares an HTTP verb (feature `verb-http-handler`, offered when discovery lists the token). The
+other three parameters are refused without it: `request_headers` names the request header fields the verb reads
+(at most 16, each in the ceiling listed in discovery as `service.httpVerbs.requestHeaders` and off the host's deny list), `http_produces` the media types it may set besides `produces` (at most 16, none
+that only the server writes), and `redirects` the redirect grant (`none` by default; `none` only on an accessor).
+On a host that does not offer the token these are unknown parameters (`400`). The server adds `verb-http-handler` to
+the verb's `requires`. A code replacement and a rollback keep the declaration; a profile deployment states it again,
+and omitting it declares none, with a warning.
+
 ### Verb properties
 
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
@@ -576,7 +633,7 @@ ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreow
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
 code bytes); it needs `write` on the verb. `POST …:verb/rollback`, naming a history entry by its full
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
-kept). It is gated like `PUT …/code`.
+kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
 † **Conditional management (feature `verb-conditional-requests`).** `code`, `policy` and
 `props` each carry their own `ETag`, and a policy change never invalidates a code tag (or the
@@ -638,7 +695,7 @@ OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
-declared capabilities, and call graph. It lists only the verbs the caller may read, invoke or
+declared capabilities, and call graph (each edge with the kind recorded when the caller was written). It lists only the verbs the caller may read, invoke or
 manage, so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and one computed for a signed-in caller is `Cache-Control: private, no-cache`.
@@ -701,25 +758,31 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | Code | Meaning |
 |---|---|
 | `200` / `202` | success / accepted (async) |
-| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export (nothing is stored) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or uses GC types (nothing is stored) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and `not-declared` for a call edge the verb did not declare) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
-| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
+| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, or whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
+| `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`) |
-| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
+| `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
+| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table among them), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
-| `504` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts) or the request timeout (`restact_code: timeout`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
+| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
+
+A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
+composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation
+actor's identity.
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
 `403 forbidden` (`/healthz` and `/readyz` are exempt); a duplicate, non-text or malformed `Host` gets
@@ -744,6 +807,20 @@ parse error). A disabled schedule or subscription surface still answers `501`. A
 before any lookup (the detail never echoes the value); a `$policy` matcher or a secrets-mount `value`
 holding it is refused too. Verb input is not parsed by
 the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
+
+### Request line and header limits
+
+The request target (path and query together) may be at most 64 KiB; a longer one is answered `414` with no
+body. The request line plus all headers may be at most 128 KiB, with at most 100 header fields; a larger or
+longer head is answered `431` with no body and the connection closes. Neither limit is configurable.
+Query strings are what reach the target limit: `?input=` on a function call and the metadata of a deploy
+(see [Deploy a verb](#deploy-a-verb)). A proxy in front can answer either status with a lower limit of its
+own, so a bare `414` or `431` does not say which hop refused.
+
+A node holding `RESTACT_MAX_CONNECTIONS` open connections resets new ones before any byte is exchanged, so a
+client sees a connection error, not a status; retrying later, or on another node, is safe. Connections that
+do not send a complete request head within `RESTACT_HEADER_READ_TIMEOUT_MS` are closed without a response,
+which also closes an idle keep-alive connection. A response sent before the request body was read to the end, a `405` or `408` for example, carries `Connection: close` on HTTP/1.x, so the client knows the connection ends and does not reuse it. See [Configuration](configuration.md).
 
 ### Conditional requests
 
@@ -835,13 +912,19 @@ runs normally. With `Prefer: respond-async` the first request's `202` (its `Loca
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
 a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
-meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
+meanwhile answers `409`, then replays the result. Under `RESTACT_ISOLATION=process`, a worker lost without a reply (killed, or no readable output) may have committed, so its key keeps answering `409` `conflict` with the detail "lost before it answered" until the entry ages out and the action is not run again: send a new key. A store fault at the commit of an atomic invocation does the same, in process or isolated, because the host can't tell what was written. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
 `quota` with `Retry-After: 1` while the caller already holds its share of them (a quarter of the table).
 Once the table is full, a new key evicts the oldest stored result of the caller holding the most of
 them. Each caller keeps about an even share of the stored results among the callers holding them, so a
 caller with many identities counts as many callers. Stored results are best-effort: once one is evicted, a
 retry with its key runs the action again.
+
+The claim key is the caller, the route and the `Idempotency-Key` value, not the method. So when two methods reach
+the same route, one key replays the first response to the other: a `PUT /v1/o` and a `PATCH /v1/o` that both
+dispatch to an `update` accessor, or `POST /v1/o:update` and `PUT /v1/o`. This follows from the host ignoring the
+body: it never compares a repeat's content with the first request's. An HTTP verb's stored response is its whole
+response (status, header fields, content type and body); only a status below `400` is stored.
 
 ### Async operations
 
@@ -961,8 +1044,15 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 `POST` is `401` (the anonymous-mutation rule) and a non-matching principal `403`.
 
 ```sh
-POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs
+POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs; 503 `unavailable` (`Retry-After: 1`) when the host is busy compiling and the reset changed nothing
 ```
+
+The reset takes the compile scheduler's priority lease after it has drained running invocations and before it wipes
+anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
+releases everything, wipes nothing and answers `503` "the host is busy compiling; the reset changed nothing; run it
+again". Once it holds the lease it keeps it through the reseed. The reset is exempt from `RESTACT_REQUEST_TIMEOUT_MS`,
+like a checkpoint. Its full bound is the drain (10 s), plus the lease wait, plus the wipe, plus the reseed, in which
+each built-in compile is cut at one backstop.
 
 Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_ADMIN_REOWN`, below),
 one that is used for nothing else. The gate matches the caller's subject, so any full bearer minted

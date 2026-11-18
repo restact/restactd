@@ -15,8 +15,13 @@
 #       switch on, when it runs;
 #   (5) refuse and hide a record planted without the stamp the same way (the union with the shape).
 # Every cell has its control in the switch-on state, so a renamed route or a moved check breaks it
-# loudly instead of passing vacuously. Composition and accessor dispatch need a script verb and are
-# covered by the in-crate tests and the m-suites that own those paths.
+# loudly instead of passing vacuously.
+#
+# Composition and accessor dispatch (needs the JS runner; RESTACT_REQUIRE_JS=1 fails without it), each
+# with its switch-on control:
+#   (6) a plain verb composing a stored HTTP verb gets the mapped 501 naming verb-http-handler, and the
+#       composed verb does not run;
+#   (7) a GET dispatched to a stored HTTP `get` accessor answers 501 the same way, without running it.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -124,7 +129,7 @@ matrix() {
 
   say "[$p] a record planted without the stamp is refused and hidden the same way"
   stop_host
-  python3 - "$DATA/deployments.json" <<'PY'
+  python3 - "$DATA/store/deployments.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 recs = json.load(open(p))
@@ -145,12 +150,54 @@ PY
   nbody "[$p] ... and is hidden from discovery" "\"$run\"" "$B/.well-known/restact"
 }
 
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+JSH='Content-Type: text/javascript'
+
+matrix_script() {
+  local p="$1" ns="offs$$" r
+  rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-http-verb-off-switch.XXXXXX")"
+  local inner="${ns}i:run" outer="${ns}o:run" acc="${ns}a"
+
+  say "[$p] switch on: a composed HTTP verb and an HTTP accessor run (the controls)"
+  start_host 1 ${ISO:+RESTACT_ISOLATION=process} || return 1
+  code "[$p] deploy the inner HTTP verb" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ return "inner-ran"; }' \
+    "$B/v1/modules?verb=$inner&kind=function&lang=text/javascript&http=true&exec=public&$WALL"
+  code "[$p] deploy a plain outer verb that composes it" 201 -X POST -H "$JSH" \
+    --data-binary "function invoke(i){ return compose(\"$inner\", \"{}\"); }" \
+    "$B/v1/modules?verb=$outer&kind=action&lang=text/javascript&exec=public&calls=$inner&$WALL"
+  code "[$p] deploy an HTTP get accessor" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ return "accessor-ran"; }' \
+    "$B/v1/modules?verb=$acc/%7Bid%7D:get&kind=function&lang=text/javascript&http=true&redirects=none&object=allow&exec=public&$WALL"
+  body "[$p] control: the composition runs with the switch on" inner-ran -X POST -H "$JA" -d '{}' "$B/v1/$outer"
+  body "[$p] control: the accessor dispatches with the switch on" accessor-ran "$B/v1/$acc/x1"
+
+  say "[$p] restart with the switch off"
+  start_host 0 ${ISO:+RESTACT_ISOLATION=process} || return 1
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "$JA" -d '{}' "$B/v1/$outer")"
+  [ "${r##*$'\n'}" = 501 ] && ok "[$p] the composing verb answers 501" || bad "[$p] the composing verb: wanted 501, got $r"
+  case "$r" in *unsupported-feature*) ok "[$p] ... as unsupported-feature";; *) bad "[$p] the 501 lacks unsupported-feature: $r";; esac
+  case "$r" in *verb-http-handler*) ok "[$p] ... naming verb-http-handler";; *) bad "[$p] the 501 does not name the token: $r";; esac
+  case "$r" in *inner-ran*) bad "[$p] the composed verb ran: $r";; *) ok "[$p] the composed verb did not run";; esac
+  r="$(curl -gs -w '\n%{http_code}' "$B/v1/$acc/x1")"
+  [ "${r##*$'\n'}" = 501 ] && ok "[$p] GET through the accessor answers 501" || bad "[$p] the accessor: wanted 501, got $r"
+  case "$r" in *verb-http-handler*) ok "[$p] ... naming verb-http-handler";; *) bad "[$p] the accessor 501 does not name the token: $r";; esac
+  case "$r" in *accessor-ran*) bad "[$p] the accessor verb ran: $r";; *) ok "[$p] the accessor verb did not run";; esac
+}
+
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 build_guest component lifecycle-hook || { echo "lifecycle-hook build failed"; exit 2; }
 
 ISO= matrix "in-proc"
 ISO=1 matrix "iso"
+
+if [ -f "$JS_RUNNER" ]; then
+  ISO= matrix_script "in-proc script"
+  ISO=1 matrix_script "iso script"
+elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
+  echo "FAIL: JS runner not built ($JS_RUNNER) but RESTACT_REQUIRE_JS=1: scripts/build-js-runner.sh" >&2; exit 1
+else
+  echo "skip: JS runner not built, composition and accessor cells not run (scripts/build-js-runner.sh)"
+fi
 
 echo; echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

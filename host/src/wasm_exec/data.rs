@@ -93,7 +93,8 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> Option<crate::store::Attrs> {
-        self.ctx.read_object(object_path, principal)
+        // The public accessor has no error channel, so a store fault reads as absent here.
+        self.ctx.read_object_checked(object_path, principal).ok().flatten()
     }
 
     /// Every client-addressable object path that has stored data, sorted (ADR-0028).
@@ -307,7 +308,7 @@ impl WasmtimeExecutor {
         }
         let actor = crate::delegation::request_actor();
         self.ctx
-            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0)
+            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0, false)
             .map(|(created, _)| created)
     }
 
@@ -702,10 +703,7 @@ impl WasmtimeExecutor {
                 if !may_read {
                     return Err(InvokeError::NotFound);
                 }
-                return Err(InvokeError::Forbidden(format!(
-                    "'{}' may not delete object '{object_path}'",
-                    principal.label()
-                )));
+                return Err(InvokeError::Forbidden(format!("may not delete object '{object_path}'")));
             }
             // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
             // `If-Match` / `If-None-Match` run inside the lock, after the
@@ -937,7 +935,7 @@ impl WasmtimeExecutor {
 
             // Refusals independent of stored state come first, so they answer alike
             // for an existing slot and an absent path.
-            write_stateless_refusal(&self.ctx.registry, object_path, principal, &other)?;
+            write_stateless_refusal(&self.ctx.registry, object_path, &other)?;
 
             let mut probe = other.clone();
             probe.insert("version".to_string(), serde_json::Value::from(String::new()));
@@ -1177,9 +1175,8 @@ filled: delete and recreate the slot as the anchor owner"
     }
 }
 
-/// Max direct children a single `shape`/`shape-at` call enumerates (MOD-D3) —
-/// bounds the per-call `read_object` store I/O, which a host call (not interrupted
-/// by the epoch deadline) would otherwise run unbounded over a huge child set.
+/// Max addressable direct children one `shape`/`shape-at` call examines. It bounds the per-call
+/// `read_object` store I/O, which the epoch deadline does not interrupt mid host call.
 const MAX_SHAPE_CHILDREN: usize = 10_000;
 
 /// Hard per-call page cap for the VERB-TIER `object.query` binding (ADR-0071,
@@ -1266,11 +1263,9 @@ impl ExecCtx {
         token: Option<&str>,
         principal: &Principal,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
-        // The per-request candidate-scan cap (review Perf-C1) — `MAX_QUERY_SCAN` >> any
-        // sane page, so a well-permissioned query is unaffected. It is a PARAMETER on the
-        // inner method below so a test can drive the short-page-with-cursor path without
-        // seeding 10k objects.
-        const MAX_QUERY_SCAN: usize = 10_000;
+        // `MAX_QUERY_SCAN` >> any sane page, so a well-permissioned query is unaffected. It is a
+        // PARAMETER on the inner method below so a test can drive the short-page-with-cursor path
+        // without seeding 10k objects.
         self.query_objects_capped(
             plane, prefix, order_by, descending, predicate, limit, token, principal, MAX_QUERY_SCAN,
         )
@@ -1299,13 +1294,26 @@ impl ExecCtx {
         limit: u32,
         token: Option<&str>,
         principal: &Principal,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         let limit = if limit == 0 {
             MAX_VERB_QUERY_LIMIT
         } else {
             (limit as usize).min(MAX_VERB_QUERY_LIMIT)
         };
-        self.query_objects(TokenPlane::Query, prefix, order_by, descending, predicate, limit, token, principal)
+        self.query_objects_until(
+            TokenPlane::Query,
+            prefix,
+            order_by,
+            descending,
+            predicate,
+            limit,
+            token,
+            principal,
+            MAX_QUERY_SCAN,
+            MAX_QUERY_ANCESTOR_READS,
+            deadline,
+        )
     }
 
     /// [`query_objects`](Self::query_objects) with an explicit candidate-scan cap: ACL
@@ -1327,6 +1335,61 @@ impl ExecCtx {
         principal: &Principal,
         max_scan: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.query_objects_bounded(
+            plane, prefix, order_by, descending, predicate, limit, token, principal, max_scan, MAX_QUERY_ANCESTOR_READS, None,
+        )
+    }
+
+    /// [`query_objects_capped`](Self::query_objects_capped) with an explicit ancestor-read bound and a wall
+    /// `deadline`: the seam the verb tier and its tests share.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_objects_until(
+        &self,
+        plane: TokenPlane,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        max_scan: usize,
+        max_ancestor_reads: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.query_objects_bounded(
+            plane, prefix, order_by, descending, predicate, limit, token, principal, max_scan, max_ancestor_reads, deadline,
+        )
+    }
+
+    /// [`query_objects_capped`](Self::query_objects_capped) with an explicit bound on the ancestor store
+    /// reads one call may spend (a parameter so a test needs no 20k reads). Past it the page ends like the
+    /// scan cap does: short, with a cursor at the last examined row.
+    ///
+    /// `deadline` is the calling frame's wall limit: a host call is not interrupted by the epoch, so it is
+    /// checked before every store batch and every row, and past it the call fails with
+    /// [`PageTokenError::DeadlinePassed`], never a short page. The store scan checks it too (Mem and Fs
+    /// before each row read), so the overrun is one store read plus one row's memoised ancestor walk (path
+    /// depth); on PostgreSQL, which ignores it inside a batch, one LIMIT-bounded round trip.
+    #[allow(clippy::too_many_arguments)]
+    fn query_objects_bounded(
+        &self,
+        plane: TokenPlane,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        max_scan: usize,
+        max_ancestor_reads: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        // One memo for the whole scan: rows under a shared prefix share an ancestor read while it is still
+        // fresh for the record they judge (see `AncestorMemo`).
+        let _memo = AncestorMemoScope::open();
+        let reads_at_start = ancestor_memo_misses();
         // The log lines name the plane, never the (caller- or guest-chosen) prefix.
         let plane_label = match plane {
             TokenPlane::Listing => "listing",
@@ -1377,7 +1440,10 @@ impl ExecCtx {
         let mut last_seen: Option<(u8, String, String)> = None;
         let pred = predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
         let mut capped = false;
+        // Fixed text only, never a prefix: which bound ended the page.
+        let mut reason = "scan";
         'fetch: loop {
+            wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
             let q = crate::store::Query {
                 prefix: prefix.to_string(),
                 order_by: order_by.map(str::to_string),
@@ -1385,6 +1451,7 @@ impl ExecCtx {
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
                 limit: batch,
                 cursor: cur.clone(),
+                deadline,
             };
             // ADR-0100 D4: `restact.store.op` (`op="list"`) wraps ONLY the
             // raw store batch fetch — scoped tightly so it exits BEFORE the
@@ -1406,6 +1473,8 @@ impl ExecCtx {
                 match query_result {
                     Ok(r) => r,
                     Err(e) => {
+                        // A scan the deadline cut short is a timeout, not a store fault.
+                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
                         // A store error is an error, not a short page: a first page with no rows
                         // and no token cannot be told apart from an empty listing. It is logged
                         // with its cause. Stdout is sacred on the worker path, so this is a
@@ -1420,15 +1489,24 @@ impl ExecCtx {
                     }
                 }
             };
+            // The memo must not outlive the batch: every ancestor read below follows this row fetch.
+            ancestor_memo_clear();
             if rows.is_empty() {
                 break 'fetch;
             }
             for row in &rows {
+                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
                 // restact#458: every row the store hands back spends the scan cap and
                 // advances the resume point, addressable or not (a prefix scan over
                 // host-reserved rows must not walk them for free).
                 if scanned >= max_scan {
                     capped = true;
+                    reason = "scan";
+                    break 'fetch;
+                }
+                if scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads {
+                    capped = true;
+                    reason = "ancestor_reads";
                     break 'fetch;
                 }
                 scanned += 1;
@@ -1512,7 +1590,7 @@ impl ExecCtx {
             // hitting the cap is observable rather than a silent latency floor.
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "{} scan_cap_hit plane={} scanned={scanned} returned={}",
+                "{} scan_cap_hit plane={} reason={reason} scanned={scanned} returned={}",
                 crate::telemetry::facade::LOG_QUERY,
                 plane_label,
                 out.len()
@@ -1539,18 +1617,8 @@ impl ExecCtx {
     /// never-created path (the `attrs.is_empty()` guard), so the data plane agrees
     /// with the `GET /v1` listing on what exists.
     ///
-    /// Lossy by signature: a store fault is logged and reads as `None`. A caller that must tell a
-    /// fault from "absent" uses [`read_object_checked`](Self::read_object_checked) (restact#1011).
-    pub(crate) fn read_object(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<crate::store::Attrs> {
-        self.read_object_checked(object_path, principal).ok().flatten()
-    }
-
-    /// [`read_object`](Self::read_object) that reports a store fault: `Err` is `Unavailable`
-    /// (503), never "absent". Absent and read-denied are `Ok(None)`.
+    /// `Err` is a store fault (`Unavailable`, 503), never "absent": absent and read-denied are
+    /// `Ok(None)`.
     pub(crate) fn read_object_checked(
         &self,
         object_path: &str,
@@ -1589,6 +1657,28 @@ impl ExecCtx {
         }
     }
 
+    /// A strict ancestor's raw attrs: a memo hit only when stamped after `floor`, the record judged so far,
+    /// else a fresh store read (see [`AncestorMemo`]). A plain read with no [`AncestorMemoScope`] open;
+    /// faults are never memoised, so they fail closed on every call.
+    fn ancestor_attrs(&self, path: &str, floor: &mut u64) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
+        if let Some((stamp, hit)) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned())) {
+            if stamp > *floor {
+                *floor = stamp;
+                return Ok(hit);
+            }
+        }
+        let fresh = std::rc::Rc::new(self.store.get_attrs(path)?);
+        ANCESTOR_MEMO.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.misses += 1;
+                m.next += 1;
+                m.attrs.insert(path.to_string(), (m.next, fresh.clone()));
+                *floor = m.next;
+            }
+        });
+        Ok(fresh)
+    }
+
     /// Value inheritance (ADR-0031) gated at the HOLDING ancestor (ADR-0112
     /// Amendment A1, restact#407): the nearest ancestor `H` of `object_path` that
     /// stores `decl.name` AND whose value `principal` could read by a direct `GET` of
@@ -1607,18 +1697,22 @@ impl ExecCtx {
         decl: &PropertyDef,
         principal: &Principal,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
+        let mut floor = ancestor_memo_stamp(object_path);
         for ancestor in ancestor_paths(object_path) {
-            // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
-            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
-                continue;
-            }
-            match self.store.get_attrs(&ancestor) {
+            // Read before the mount skip, as an unmemoised walk does, so a fault on the
+            // slot fails closed and the slot's read refreshes the anchors above it.
+            match self.ancestor_attrs(&ancestor, &mut floor) {
                 Ok(attrs) => {
-                    let Some(v) = attrs.get(&decl.name) else { continue };
-                    if !self.object_read_allowed_checked(&ancestor, &attrs, principal)? {
+                    // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
+                    if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
                         continue;
                     }
-                    let h_owner = acl_owner_of(&attrs, None);
+                    let attrs = &*attrs;
+                    let Some(v) = attrs.get(&decl.name) else { continue };
+                    if !self.object_read_allowed_checked(&ancestor, attrs, principal)? {
+                        continue;
+                    }
+                    let h_owner = acl_owner_of(attrs, None);
                     // Condition 2: `prop:x` in the child's declaration resolves only
                     // against members of `H` that `principal` can read on `H`, so a
                     // declaration chosen at the child is no oracle on hidden members.
@@ -1626,7 +1720,7 @@ impl ExecCtx {
                     for s in &decl.acl.read {
                         if let Subject::Prop(x) = s {
                             if let Some(xv) = attrs.get(x) {
-                                if self.member_read_permitted(&ancestor, &attrs, &h_owner, x, principal) {
+                                if self.member_read_permitted(&ancestor, attrs, &h_owner, x, principal) {
                                     ctx.insert(x.clone(), xv.clone());
                                 }
                             }
@@ -1636,7 +1730,7 @@ impl ExecCtx {
                         continue;
                     }
                     // Condition 3: a normal direct read of `H`.
-                    if !self.member_read_permitted(&ancestor, &attrs, &h_owner, &decl.name, principal) {
+                    if !self.member_read_permitted(&ancestor, attrs, &h_owner, &decl.name, principal) {
                         continue;
                     }
                     return Ok(Some((ancestor, v.clone())));
@@ -1647,7 +1741,7 @@ impl ExecCtx {
         Ok(None)
     }
 
-    /// The read-ACL filter core of [`read_object`](Self::read_object), operating on
+    /// The read-ACL filter core of [`read_object_checked`](Self::read_object_checked), operating on
     /// an ALREADY-LOADED attribute map — so a caller that has the attrs in hand (the
     /// `query_objects` candidate rows) filters without a second `get_attrs`. The
     /// caller must have confirmed `object_path` is addressable; the same
@@ -1685,6 +1779,8 @@ impl ExecCtx {
         if attrs.is_empty() {
             return Ok(None);
         }
+        // Ancestor records are shared by the policy and value-inheritance walks below.
+        let _memo = AncestorMemoScope::open();
         // Object-level read gate (ADR-0031 baseline, ADR-0062 resolution): the
         // effective `$policy.read` — the object's own, else the nearest marked
         // ancestor anchor's, else the global default — gates the WHOLE object,
@@ -1767,6 +1863,7 @@ impl ExecCtx {
     /// applied per object by the caller.
     ///
     /// `Err` is a store fault listing the objects (`Unavailable`), never an empty list.
+    #[cfg(test)]
     pub(crate) fn object_paths_checked(&self) -> std::result::Result<Vec<String>, InvokeError> {
         let mut paths: Vec<String> = self
             .store
@@ -1804,6 +1901,7 @@ impl ExecCtx {
         actor: Option<&str>,
         origin: CreateOrigin,
         pending: u64,
+        check_only: bool,
     ) -> std::result::Result<(bool, bool), InvokeError> {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
@@ -1818,7 +1916,7 @@ impl ExecCtx {
         // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
         // Refusals independent of stored state come first, so they answer alike
         // for an existing unreadable object and an absent path.
-        write_stateless_refusal(&self.registry, object_path, principal, &with_removals(incoming, removals, false))?;
+        write_stateless_refusal(&self.registry, object_path, &with_removals(incoming, removals, false))?;
         let mut fresh = self
             .store
             .get_attrs(object_path)
@@ -2010,6 +2108,10 @@ impl ExecCtx {
         check_object_size(&fresh)?;
         // The ancestor-creation guard: after every authorization and size check, before commit.
         self.admit_creation_pending(object_path, principal, was_created, origin, origin_site(origin), pending)?;
+        // ADR-0173 D7: the anonymous `set-subject` stops after the last check, before anything is staged.
+        if check_only {
+            return Err(InvokeError::Forbidden(NO_SUBJECT_REFUSAL.into()));
+        }
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
         // on every backend; a refusal above returned before this line. The
@@ -2080,6 +2182,23 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_mode(object_path, principal, incoming, removals, verb_remove, precondition, origin, pending, false)
+    }
+
+    /// [`Self::write_object_props_as`]; `check_only` runs every check and refuses where the write would commit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_object_props_mode(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: crate::store::Attrs,
+        removals: &BTreeSet<String>,
+        verb_remove: bool,
+        precondition: Option<WritePrecondition>,
+        origin: CreateOrigin,
+        pending: u64,
+        check_only: bool,
+    ) -> std::result::Result<bool, InvokeError> {
         // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
             return Err(InvokeError::Refused { code: "invalid-input".into(), detail: "a property name contains U+0000, which is not allowed".into() });
@@ -2123,7 +2242,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending)?;
+            (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending, check_only)?;
             if wrote {
                 publish_write_event(self, object_path, was_created, principal.subject.as_deref());
             }
@@ -2228,7 +2347,6 @@ impl ExecCtx {
         blob_len: u64,
         inflight: InflightOf<'_>,
     ) -> std::result::Result<(), InvokeError> {
-        let caller = principal.label();
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
         // ADR-0085): a first write under a marked anchor needs the anchor's
         // `write` policy. A binary write can never carry `$policy` (it has no
@@ -2271,7 +2389,7 @@ impl ExecCtx {
                     };
                     return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending, Some((blob_len, inflight))));
                 }
-                return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
+                return Err(InvokeError::Forbidden(format!("may not write '{path}'")));
             }
         }
         // `If-Match` / `If-None-Match` against the object's tag, after the two
@@ -2365,7 +2483,7 @@ impl ExecCtx {
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
-        write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
+        write_stateless_refusal(&self.registry, path, &BTreeMap::new())?;
         let caller = principal.label().to_string();
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
@@ -2703,27 +2821,40 @@ impl ExecCtx {
         ObjectRepr::Fault
     }
 
-    /// The shape of `object_path` for the `object.shape`/`shape-at` capability
-    /// (ADR-0033): readable property names + readable direct children + invokable
-    /// verb names, all evaluated against the runs-as-caller `principal`.
-    ///
-    /// Cost: O(total objects) for the `object_paths()` scan + one `read_object` per
-    /// direct child. This runs INSIDE a metered verb invocation (fuel/epoch), so a
-    /// verb that spams `shape` burns its own budget — keep it off any unmetered
-    /// path. Fine at reference scale; a prefix-scoped store query would replace the
-    /// full scan if object counts grow.
-    ///
-    /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
-    /// an empty or short shape (restact#1011); absent and read-denied stay empty.
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until) with no wall deadline.
+    /// Test fixtures only; the capability always passes its frame's deadline.
+    #[cfg(test)]
     pub(crate) fn object_shape_checked(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<ObjShape, InvokeError> {
+        self.object_shape_checked_until(object_path, principal, None)
+    }
+
+    /// The shape of `object_path` for the `object.shape`/`shape-at` capability
+    /// (ADR-0033): readable property names + readable direct children + invokable
+    /// verb names, all evaluated against the runs-as-caller `principal`.
+    ///
+    /// Cost: pages of `Store::object_children` of at most 256 children each, plus one `read_object` per examined
+    /// child, at most `MAX_SHAPE_CHILDREN` of them, never a scan of the store. A host call is not
+    /// interrupted by the epoch, so `deadline` (the frame's armed wall deadline) is checked before every
+    /// store operation and `Err(Timeout)` ends the call, the same outcome as any other overrun.
+    ///
+    /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
+    /// an empty or short shape; absent and read-denied stay empty.
+    pub(crate) fn object_shape_checked_until(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> std::result::Result<ObjShape, InvokeError> {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
+        wall_check(deadline)?;
         let properties = if is_addressable_object_path(object_path) {
             let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            wall_check(deadline)?;
             self.read_object_from_attrs_held(object_path, &attrs, principal)?
                 .map(|(m, holders)| {
                     // restact#449: the listed names include inherited members.
@@ -2740,40 +2871,40 @@ impl ExecCtx {
         // child with ≥1 caller-readable property is listed; one with no readable
         // property only to its owner; a read-denied object (read_object → None)
         // never.
-        let prefix = format!("{object_path}/");
-        // MOD-D3: cap the number of children enumerated. Each kept child costs a
-        // `read_object` (store I/O), and a host call is NOT interrupted by the epoch
-        // deadline mid-call — so without a bound, `shape` on an object with a huge
-        // child set is an unmetered I/O amplification (cheap guest call → O(children)
-        // host reads). `take` stops the per-child reads once the cap is reached; a
-        // truncated result is acceptable (shape is advisory enumeration).
+        //
+        // The first MAX_SHAPE_CHILDREN addressable children in path order are examined; a truncated
+        // result is acceptable (shape is advisory enumeration). Pages never exceed what the current
+        // chunk still needs, so a chunk is always 256 consecutive examined children.
         let mut children: Vec<String> = Vec::new();
-        for p in self
-            .object_paths_checked()?
-            .into_iter()
-            .filter(|p| matches!(p.strip_prefix(&prefix), Some(rest) if !rest.is_empty() && !rest.contains('/')))
-            // Cap the CANDIDATES (a cheap in-memory prefix filter, no I/O) before the
-            // per-child `read_object`, so the I/O is bounded to ≤ MAX_SHAPE_CHILDREN
-            // reads regardless of how many candidates are read-denied.
-            .take(MAX_SHAPE_CHILDREN)
-        {
-            let keep = match self.read_object_checked(&p, principal)? {
-                Some(readable) if !readable.is_empty() => true,
-                Some(_) => self
-                    .store
-                    .get_attrs(&p)
-                    .map_err(|e| store_fault(&p, "read", &e))?
-                    .str_of("$owner")
-                    .map(|o| o == principal.label())
-                    .unwrap_or(false),
-                None => false,
-            };
-            if keep {
-                children.push(p);
+        let mut chunk: Vec<String> = Vec::with_capacity(SHAPE_CHUNK);
+        let mut examined = 0usize;
+        let mut after: Option<String> = None;
+        loop {
+            wall_check(deadline)?;
+            let want = (SHAPE_CHUNK - chunk.len()).min(MAX_SHAPE_CHILDREN - examined);
+            let (keys, resume) = self
+                .store
+                .object_children(object_path, after.as_deref(), want)
+                .map_err(|e| store_fault(object_path, "read", &e))?;
+            for k in keys {
+                if examined < MAX_SHAPE_CHILDREN && is_addressable_object_path(&k) {
+                    chunk.push(k);
+                    examined += 1;
+                }
             }
+            let done = resume.is_none() || examined >= MAX_SHAPE_CHILDREN;
+            if chunk.len() >= SHAPE_CHUNK || done {
+                self.shape_chunk(&chunk, principal, deadline, &mut children)?;
+                chunk.clear();
+            }
+            if done {
+                break;
+            }
+            after = resume;
         }
         // ADR-0139 D4: only the verbs the frame's principal could list in discovery.
         // One store read per distinct `readers:` path for this call (fail closed as before).
+        wall_check(deadline)?;
         let ctx_readers: &dyn crate::policy::ReadersResolver = self;
         let readers = crate::discovery::RequestReaders::new(ctx_readers);
         let verbs = self.registry.visible_resolvable_verbs(object_path, principal, &readers);
@@ -2784,8 +2915,40 @@ impl ExecCtx {
         })
     }
 
+    /// Reads one chunk's children first, then walks their ancestors under one memo, so siblings
+    /// share ancestor reads and every ancestor read follows its chunk's child reads. The chunk
+    /// bounds how many child records are held at once.
+    fn shape_chunk(
+        &self,
+        chunk: &[String],
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        children: &mut Vec<String>,
+    ) -> std::result::Result<(), InvokeError> {
+        let mut loaded: Vec<(&String, crate::store::Attrs)> = Vec::with_capacity(chunk.len());
+        for p in chunk {
+            wall_check(deadline)?;
+            let attrs = self.store.get_attrs(p).map_err(|e| store_fault(p, "read", &e))?;
+            loaded.push((p, attrs));
+        }
+        let _memo = AncestorMemoScope::open();
+        for (p, attrs) in loaded {
+            wall_check(deadline)?;
+            let keep = match self.read_object_from_attrs(p, &attrs, principal)? {
+                Some(readable) if !readable.is_empty() => true,
+                Some(_) => attrs.str_of("$owner").map(|o| o == principal.label()).unwrap_or(false),
+                None => false,
+            };
+            if keep {
+                children.push(p.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// [`object_shape_checked`](Self::object_shape_checked) read as lossy: a store fault is an
-    /// empty shape. Test fixtures only; every production caller uses the checked form.
+    /// empty shape. Test fixtures only; production calls
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until).
     #[cfg(test)]
     pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
         self.object_shape_checked(object_path, principal).unwrap_or_else(|_| ObjShape {
@@ -3207,7 +3370,7 @@ impl ExecCtx {
             InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
             InvokeError::NotFound => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
             InvokeError::Forbidden(_) if existing => {
-                Deny::Forbidden(format!("'{}' may not write '{object_path}'", principal.label()))
+                Deny::Forbidden(format!("may not write '{object_path}'"))
             }
             InvokeError::Forbidden(m) => Deny::Forbidden(m),
             other => Deny::Forbidden(other.to_string()),
@@ -3252,10 +3415,7 @@ impl ExecCtx {
         // restact#257 / ADR-0109 D12: a bound `set` on a reserved delegation path
         // (reached through compose; the HTTP route is shadowed) is a policy denial.
         if crate::grants::is_reserved_object_path(object_path) {
-            return Err(Deny::Forbidden(format!(
-                "'{}' may not write '{object_path}' (reserved path)",
-                principal.label()
-            )));
+            return Err(Deny::Forbidden(format!("may not write '{object_path}' (reserved path)")));
         }
         // ADR-0087 R1 — see `object_set_at`'s identical check. This is the BOUND
         // `object.set` path (and bound `object.set-at`, which routes through it),
@@ -3307,10 +3467,7 @@ impl ExecCtx {
                         principal,
                         &mut None,
                     ) {
-                        return Err(Deny::Forbidden(format!(
-                            "'{}' may not write '{object_path}'",
-                            principal.label()
-                        )));
+                        return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
                     }
                     acl_owner_of(
                         instance_attrs,
@@ -3344,10 +3501,7 @@ impl ExecCtx {
                 let write_allowed =
                     data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
-                    return Err(Deny::Forbidden(format!(
-                        "'{}' may not write '{object_path}'",
-                        principal.label()
-                    )));
+                    return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
                 }
                 Ok(false)
             }
@@ -3362,6 +3516,7 @@ impl ExecCtx {
     /// properties are rejected inside `write_object_props_held`.
     /// `pending` is the creations the calling verb frame has staged that the owner's count has
     /// not seen yet (the bound object's buffered create): the count check adds them.
+    #[cfg(test)]
     pub(crate) fn object_set_at(
         &self,
         path: &str,
@@ -3369,6 +3524,19 @@ impl ExecCtx {
         value: serde_json::Value,
         principal: &Principal,
         pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        self.object_set_at_mode(path, name, value, principal, pending, false)
+    }
+
+    /// [`Self::object_set_at`] with the check-only flag of `set-subject-at` (ADR-0173 D7).
+    pub(crate) fn object_set_at_mode(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        principal: &Principal,
+        pending: u64,
+        check_only: bool,
     ) -> std::result::Result<(), InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
@@ -3386,8 +3554,8 @@ impl ExecCtx {
         // mediation-owned (a write-granted verb could otherwise desync the
         // reference from the backend). Checked here (not just at the data
         // plane) so a verb-tier foreign write is refused identically whether it
-        // runs in-process or inside a RESTACT_ISOLATION=process worker (both
-        // read the SAME `secrets_mount_pattern`, inherited via env).
+        // runs in-process or inside a RESTACT_ISOLATION=process worker (a worker
+        // is handed the parent's resolved `secrets_mount_pattern`).
         if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
         {
             return Err(InvokeError::Forbidden(format!(
@@ -3397,7 +3565,7 @@ impl ExecCtx {
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
-        self.write_object_props_as(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending)
+        self.write_object_props_mode(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending, check_only)
             .map(|_| ())
     }
 
@@ -3593,19 +3761,19 @@ impl ExecCtx {
     }
 
     /// The caller-readable map and its tag from ONE `get_attrs` snapshot (ADR-0148 D6).
-    pub(crate) fn read_object_tagged(
+    pub(crate) fn read_object_tagged_checked(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<(crate::store::Attrs, String)> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, String)>, InvokeError> {
         if !is_addressable_object_path(object_path) {
-            return None;
+            return Ok(None);
         }
-        let attrs = self.store.get_attrs(object_path).unwrap_or_default();
-        self.read_object_tagged_from(object_path, &attrs, principal).ok().flatten()
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        self.read_object_tagged_from(object_path, &attrs, principal)
     }
 
-    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged`
+    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged_checked`
     /// (ADR-0148 D1/D2). The basis is the caller-readable map (the same read gate for JSON and
     /// binary), plus `$blob`/`$blob-type` for a binary value, plus the object's own stored
     /// `$owner` and `$policy`, verbatim. Reserved names never appear in a readable map, so the
@@ -3721,9 +3889,11 @@ impl ExecCtx {
         if !self.policy_inheritance {
             return Ok(None);
         }
+        let mut floor = ancestor_memo_stamp(object_path);
         for anc in ancestor_paths(object_path) {
-            let a_attrs = self.store.get_attrs(&anc).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
-            visit(&anc, &a_attrs);
+            let a_attrs = self.ancestor_attrs(&anc, &mut floor).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
+            let a_attrs = &*a_attrs;
+            visit(&anc, a_attrs);
             if let Some(raw) = a_attrs.get("$policy") {
                 // A present but malformed `$policy` is "cannot complete the
                 // evaluation", never "not an anchor". Fixed text: no record content.
@@ -3740,7 +3910,7 @@ impl ExecCtx {
                     if a_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
                         return Err(AnchorWalkError::Malformed("an ancestor's stored $owner is malformed"));
                     }
-                    return Ok(Some((anc, a_attrs)));
+                    return Ok(Some((anc, a_attrs.clone())));
                 }
                 // Unmarked ancestor policy → governs only itself; keep walking.
             }
@@ -4079,7 +4249,8 @@ impl ExecCtx {
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
-    /// the object at `path` right now? Fresh store reads on every call, and every
+    /// the object at `path` right now? Store reads are fresh per call, shared
+    /// only within one listing batch, shape chunk or read, and every
     /// failure is a non-match with one `warn` line carrying only `path` (the
     /// verb policy's own named object, no caller identity): an unreadable object
     /// record, an unreadable record anywhere on the governing-anchor walk, and a
@@ -4296,10 +4467,7 @@ impl ExecCtx {
         // not READ under the anchor, return NotFound (indistinguishable from an
         // empty namespace); otherwise a truthful Forbidden.
         if policy.allows_read_ctx(principal, &owner, Some(&a_attrs)) {
-            Err(InvokeError::Forbidden(format!(
-                "'{}' may not create objects under governed prefix '{anchor}'",
-                principal.label()
-            )))
+            Err(InvokeError::Forbidden(format!("may not create objects under governed prefix '{anchor}'")))
         } else {
             Err(InvokeError::NotFound)
         }
@@ -4550,6 +4718,86 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
     }
 }
 
+/// The per-request candidate-scan cap.
+const MAX_QUERY_SCAN: usize = 10_000;
+
+/// Most ancestor store reads one listing page may spend before it ends short with a cursor, like the
+/// scan cap. The memo shares reads between rows with common ancestors; this bounds rows that share none.
+const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
+
+/// Children `object.shape` loads before walking their ancestors under one memo.
+const SHAPE_CHUNK: usize = 256;
+
+/// `Timeout` once the frame's wall deadline has passed (the predicate of `WallGuard::expired`), for the shape
+/// and query loops.
+fn wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), InvokeError> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(InvokeError::Timeout);
+    }
+    Ok(())
+}
+
+/// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
+/// nearest-first walk does. Entries carry a growing stamp and a walk keeps a floor, the stamp of the record
+/// judged so far, using a cached ancestor only above it. A batch row or direct read starts at floor 0, or at
+/// its own memo stamp when an earlier row memoised it as an ancestor, which only costs re-reads.
+#[derive(Default)]
+struct AncestorMemo {
+    attrs: std::collections::HashMap<String, (u64, std::rc::Rc<crate::store::Attrs>)>,
+    next: u64,
+    misses: usize,
+}
+
+thread_local! {
+    /// Raw ancestor records of the one read-only operation running on this thread; `None` outside one.
+    static ANCESTOR_MEMO: std::cell::RefCell<Option<AncestorMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the ancestor memo for a read-only operation unless an outer one is open, and drops it on exit.
+/// Never held across a write, a thread, a request or a store batch: a record memoised before a row was
+/// fetched must not judge that row. The guard lives inside one synchronous read call.
+pub(super) struct AncestorMemoScope(bool);
+
+impl AncestorMemoScope {
+    pub(super) fn open() -> Self {
+        AncestorMemoScope(ANCESTOR_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.is_some() {
+                return false;
+            }
+            *m = Some(AncestorMemo::default());
+            true
+        }))
+    }
+}
+
+impl Drop for AncestorMemoScope {
+    fn drop(&mut self) {
+        if self.0 {
+            ANCESTOR_MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
+}
+
+/// Forget the memoised records, keeping the miss count so a page's read bound still spans batches.
+fn ancestor_memo_clear() {
+    ANCESTOR_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.attrs.clear();
+        }
+    });
+}
+
+/// The memo's stamp for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
+/// before every memo entry, so any cached ancestor is fresh for it.
+fn ancestor_memo_stamp(path: &str) -> u64 {
+    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).map(|(stamp, _)| *stamp)).unwrap_or(0))
+}
+
+fn ancestor_memo_misses() -> usize {
+    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.misses))
+}
+
 /// One captured `store_fault`: the fully rendered (escaped) stderr record, the bare io cause, and
 /// the log target it rides.
 type FaultRecord = (String, String, &'static str);
@@ -4746,6 +4994,9 @@ pub(crate) struct WriteFlags {
 /// The step [`WasmtimeExecutor::object_delete_locked`] runs once a delete is authorized.
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;
 
+/// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).
+pub(crate) const NO_SUBJECT_REFUSAL: &str = "the anonymous caller has no subject to write";
+
 /// The write refusals that never depend on what is stored at the path: a reserved path, a
 /// reserved-namespace name, a shared-scoped member. They are answered `403` whether or not the
 /// object exists, so callers run this BEFORE any step that could answer not-found for a
@@ -4753,18 +5004,14 @@ type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<
 pub(crate) fn write_stateless_refusal(
     registry: &Registry,
     object_path: &str,
-    principal: &Principal,
     incoming: &crate::store::Attrs,
 ) -> std::result::Result<(), InvokeError> {
-    let caller = principal.label();
     // restact#257 / ADR-0109 D12: the delegation paths are reserved on every server.
     // The data plane already answers them 404; this is the wasm host-import write
     // paths' (set-at, set-at-if, the atomic foreign buffer and commit) refusal,
     // surfaced like a policy denial and naming nothing about the path's contents.
     if crate::grants::is_reserved_object_path(object_path) {
-        return Err(InvokeError::Forbidden(format!(
-            "'{caller}' may not write '{object_path}' (reserved path)"
-        )));
+        return Err(InvokeError::Forbidden(format!("may not write '{object_path}' (reserved path)")));
     }
     for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
@@ -4824,7 +5071,7 @@ pub(crate) fn check_object_write(
 ) -> std::result::Result<(), InvokeError> {
     let WriteFlags { policy_write_authorized, pending_create } = flags;
     let caller = principal.label();
-    write_stateless_refusal(registry, object_path, principal, incoming)?;
+    write_stateless_refusal(registry, object_path, incoming)?;
     let object_owner = current.str_of("$owner").map(String::from);
     // `effective.allows_write(principal)` does
     // NOT depend on `name` — cached after the FIRST property that needs it,
@@ -4842,7 +5089,7 @@ pub(crate) fn check_object_write(
         let current_owner = object_owner.as_deref().unwrap_or("anonymous");
         if current_owner != caller || incoming_owner != current_owner {
             return Err(InvokeError::Forbidden(format!(
-                "'{caller}' may not change the owner of '{object_path}' (ownership is fixed)"
+                "may not change the owner of '{object_path}' (ownership is fixed)"
             )));
         }
     }
@@ -4853,7 +5100,7 @@ pub(crate) fn check_object_write(
         && !current.is_empty()
         && !data_member_object_grant(current, Some(effective), principal, &mut object_write_allowed)
     {
-        return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
+        return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
     }
     for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
@@ -4872,7 +5119,7 @@ pub(crate) fn check_object_write(
                     principal,
                     &mut object_write_allowed,
                 ) {
-                    return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
+                    return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
                 }
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(
@@ -4880,9 +5127,7 @@ pub(crate) fn check_object_write(
                     (pending_create || current.is_empty()).then_some(caller),
                 );
                 if !p.acl.allows_write_ctx(principal, &acl_owner, Some(current)) {
-                    return Err(InvokeError::Forbidden(format!(
-                        "'{caller}' may not write property '{name}'"
-                    )));
+                    return Err(InvokeError::Forbidden(format!("may not write property '{name}'")));
                 }
                 if p.final_ && current.contains_key(name) {
                     return Err(InvokeError::PropertyFinal(format!(
@@ -4931,7 +5176,7 @@ pub(crate) fn check_object_write(
                             principal,
                         );
                         if !write_allowed {
-                            return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
+                            return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
                         }
                     }
                 }
@@ -5106,6 +5351,7 @@ mod tests {
             limits: Limits::default(),
             imports: vec![],
             allowed_calls: HashSet::new(),
+            action_calls: Default::default(),
             policy: Policy::default_for("anonymous"),
             granted_compose: false,
             granted_data: false,
@@ -6202,11 +6448,11 @@ mod tests {
 
     /// The object's current tag (ADR-0148 D6), from one snapshot with the readable map.
     fn etag_of(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> String {
-        exec.ctx().read_object_tagged(path, who).map(|(_, tag)| tag).expect("a readable object")
+        exec.ctx().read_object_tagged_checked(path, who).expect("no fault").map(|(_, tag)| tag).expect("a readable object")
     }
 
     /// A blob object that later gains a JSON member keeps a blob-basis tag, so the tag
-    /// `read_object_tagged` returns is the one `GET` serves and a ledger `IfMatch` commits.
+    /// `read_object_tagged_checked` returns is the one `GET` serves and a ledger `IfMatch` commits.
     #[test]
     fn read_object_tagged_on_a_blob_object_matches_the_get_tag_and_satisfies_if_match() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -6216,7 +6462,7 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("note".to_string(), serde_json::Value::from("x".to_string()));
         exec.object_put("bl/1", &anon, m, None).expect("member put onto the blob object");
-        let (_, tag) = exec.ctx().read_object_tagged("bl/1", &anon).expect("readable");
+        let (_, tag) = exec.ctx().read_object_tagged_checked("bl/1", &anon).expect("no fault").expect("readable");
         match crate::Executor::object_get_repr(&exec, "bl/1", &anon) {
             crate::executors::ObjectRepr::Binary { etag, .. } => assert_eq!(tag, etag),
             _ => panic!("expected the binary representation"),
@@ -6535,7 +6781,7 @@ mod tests {
 
         // `0` is NOT "unbounded" at the verb tier — it means the cap.
         let (page, cursor) =
-            exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon).expect("first page");
+            exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon, None).expect("first page");
         assert_eq!(
             page.len(),
             MAX_VERB_QUERY_LIMIT,
@@ -6550,7 +6796,7 @@ mod tests {
         // still progresses rather than the call failing).
         let (page, cursor) = exec
             .ctx
-            .verb_query("rows/", None, false, None, 100_000, None, &anon)
+            .verb_query("rows/", None, false, None, 100_000, None, &anon, None)
             .expect("first page");
         assert_eq!(
             page.len(),
@@ -6561,7 +6807,7 @@ mod tests {
 
         // A modest limit is honored exactly.
         let (page, _) =
-            exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon).expect("first page");
+            exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon, None).expect("first page");
         assert_eq!(page.len(), 7, "a within-cap limit is honored exactly");
     }
 
@@ -6579,13 +6825,13 @@ mod tests {
 
         let (mine, _) = exec
             .ctx
-            .verb_query("vault/", None, false, None, 50, None, &alice())
+            .verb_query("vault/", None, false, None, 50, None, &alice(), None)
             .expect("first page");
         assert_eq!(mine.len(), 3, "the owner sees the whole tree");
 
         let (theirs, _) = exec
             .ctx
-            .verb_query("vault/", None, false, None, 50, None, &bob())
+            .verb_query("vault/", None, false, None, 50, None, &bob(), None)
             .expect("first page");
         let paths: Vec<&str> = theirs.iter().map(|o| o.path.as_str()).collect();
         assert_eq!(paths, vec!["vault/3"], "a non-owner sees only the public object");
@@ -6601,12 +6847,12 @@ mod tests {
         // oracle: it matches nothing rather than confirming the hidden value.
         let (probe, _) = exec
             .ctx
-            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob())
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob(), None)
             .expect("first page");
         assert!(probe.is_empty(), "a denied property never matches the predicate");
         let (owner_probe, _) = exec
             .ctx
-            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice())
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice(), None)
             .expect("first page");
         assert_eq!(owner_probe.len(), 1, "the owner's identical predicate does match");
     }
@@ -6634,6 +6880,7 @@ mod tests {
                     2,
                     token.as_deref(),
                     &anon,
+                    None,
                 )
                 .expect("a token this executor issued is accepted");
             seen.extend(page.iter().map(|o| o.path.clone()));
@@ -6660,6 +6907,7 @@ mod tests {
                 50,
                 None,
                 &anon,
+                None,
             )
             .expect("first page");
         let desc_paths: Vec<&str> = desc.iter().map(|o| o.path.as_str()).collect();
@@ -6739,6 +6987,730 @@ mod tests {
             page2_reads <= 80,
             "page 2 (resumed) read attrs {page2_reads} times — expected O(window) \
              (~1 batch, <= 80), not O(collection) (500 rows); the ACL loop is re-scanning"
+        );
+    }
+
+    // ---- request-scoped ancestor reads: one raw read per ancestor per listing ----
+
+    /// `prefix` + `depth` filler segments + `leaf`; the filler is shared by every row of one prefix.
+    fn deep_path(prefix: &str, depth: usize, leaf: &str) -> String {
+        format!("{prefix}{}{leaf}", "s/".repeat(depth))
+    }
+
+    /// Declare `n` unset-by-default `inherit` properties on `prefix` (one verb each).
+    fn declare_inherit_props(exec: &WasmtimeExecutor, prefix: &str, n: usize) {
+        for i in 0..n {
+            let mut pd = acl_pdef(&format!("p{i}"), PropScope::Instance, Subject::Public, Subject::Public);
+            pd.inherit = true;
+            exec.ctx.registry.insert(prefix, &format!("decl{i}"), verb_owned_by("alice", pd));
+        }
+    }
+
+    fn list_all(
+        exec: &WasmtimeExecutor,
+        prefix: &str,
+        predicate: Option<(&str, &str)>,
+        who: &Principal,
+        bound_scan: usize,
+    ) -> (Vec<crate::store::QueryObject>, Option<String>) {
+        exec.ctx
+            .query_objects_capped(TokenPlane::Listing, prefix, None, false, predicate, 1000, None, who, bound_scan)
+            .expect("listing")
+    }
+
+    /// Rows that share every ancestor under one denying anchor: the governing-policy walk reads each
+    /// shared ancestor once per listing, not once per row.
+    #[test]
+    fn listing_under_a_denying_anchor_reads_each_shared_ancestor_once() {
+        const N: usize = 50;
+        const D: usize = 40;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        for i in 0..N {
+            seed(&exec, &deep_path("ws/", D, &format!("r{i:03}")), "alice", &[("body", "x")]);
+        }
+        let before = mem.read_calls();
+        let (rows, _) = list_all(&exec, "ws/", None, &bob(), 10_000);
+        let reads = mem.read_calls() - before;
+        assert!(rows.is_empty(), "the anchor denies bob every row");
+        assert!(reads <= N + D + 20, "{reads} store reads for {N} rows at depth {D}; shared ancestors must be read once");
+    }
+
+    /// Value inheritance with policy inheritance off: P unset inherit properties cost one ancestor
+    /// walk, not P.
+    #[test]
+    fn single_read_walks_ancestors_once_however_many_inherit_properties_are_unset() {
+        const D: usize = 40;
+        const P: usize = 8;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", P);
+        let path = deep_path("t/", D, "leaf");
+        seed(&exec, &path, "alice", &[("body", "x")]);
+        let before = mem.read_calls();
+        let got = exec.ctx.read_object_checked(&path, &bob()).expect("no fault").expect("readable");
+        let reads = mem.read_calls() - before;
+        assert_eq!(got.get("body").and_then(|v| v.as_str()), Some("x"));
+        assert!(reads <= D + 10, "{reads} store reads for one object at depth {D} with {P} unset inherit properties");
+    }
+
+    #[test]
+    fn listing_with_unset_inherit_properties_reads_each_shared_ancestor_once() {
+        const N: usize = 50;
+        const D: usize = 40;
+        const P: usize = 8;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", P);
+        for i in 0..N {
+            seed(&exec, &deep_path("t/", D, &format!("r{i:03}")), "alice", &[("body", "x")]);
+        }
+        let before = mem.read_calls();
+        let (rows, _) = list_all(&exec, "t/", Some(("body", "never")), &bob(), 10_000);
+        let reads = mem.read_calls() - before;
+        assert!(rows.is_empty(), "the predicate matches nothing");
+        assert!(reads <= 2 * N + D + 20, "{reads} store reads for {N} rows at depth {D} with {P} unset inherit properties");
+    }
+
+    /// Rows with disjoint deep ancestries share no memo entry, so the per-listing read bound is what
+    /// ends the page: a short page with a token, and the pages together are the unbounded listing.
+    #[test]
+    fn listing_with_disjoint_deep_ancestries_ends_the_page_at_the_read_bound() {
+        const N: usize = 80;
+        const D: usize = 450;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 1);
+        let mut want: Vec<String> = Vec::new();
+        for i in 0..N {
+            let p = deep_path(&format!("t/d{i:03}/"), D, "leaf");
+            assert!(p.len() <= 1024, "fixture path within the path cap");
+            seed(&exec, &p, "alice", &[("body", "x")]);
+            want.push(p);
+        }
+        want.sort();
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let before = mem.read_calls();
+            let (page, next) = exec
+                .ctx
+                .query_objects_capped(TokenPlane::Listing, "t/", None, false, None, 1000, token.as_deref(), &bob(), 10_000)
+                .expect("page");
+            let reads = mem.read_calls() - before;
+            pages += 1;
+            if pages == 1 {
+                assert!(next.is_some(), "the first page must end at the read bound with a token ({} rows, {reads} reads)", page.len());
+                assert!(page.len() < N, "the first page is short, got {}", page.len());
+            }
+            assert!(!page.is_empty() || next.is_none(), "every page examines at least one row");
+            seen.extend(page.iter().map(|o| o.path.clone()));
+            token = next;
+            if token.is_none() || pages > 200 {
+                break;
+            }
+        }
+        assert!(token.is_none(), "pagination terminates");
+        assert!(pages > 1, "the bound split the listing");
+        assert_eq!(seen, want, "same rows, same order, no duplicates");
+    }
+
+    /// The memo shares raw reads only; the ACL verdict stays per row and per caller.
+    #[test]
+    fn listing_and_single_read_agree_on_inherited_values_and_denied_holders() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut pd = acl_pdef("x", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("a/", "decl", verb_owned_by("alice", pd.clone()));
+        exec.ctx.registry.insert("g/", "decl", verb_owned_by("alice", pd));
+        // `a` holds x but denies carol; `g` holds x and is public.
+        put_protected(&exec, "a", "alice", r#"{"read":["owner"]}"#, &[("x", "ancestor-secret")]);
+        put_protected(&exec, "g", "alice", r#"{"read":["public"]}"#, &[("x", "granted")]);
+        for p in ["a/b", "a/c", "g/b", "g/c"] {
+            put_protected(&exec, p, "bob", r#"{"read":["public"]}"#, &[("note", "n")]);
+        }
+        for (prefix, who, expect) in [
+            ("a/", carol(), None),
+            ("a/", alice(), Some("ancestor-secret")),
+            ("g/", carol(), Some("granted")),
+        ] {
+            let (rows, _) = list_all(&exec, prefix, None, &who, 10_000);
+            assert_eq!(rows.len(), 2, "{prefix} {:?}", who.subject);
+            for r in &rows {
+                assert_eq!(r.readable.str_of("x"), expect, "listing {} as {:?}", r.path, who.subject);
+                let single = exec.ctx.read_object_checked(&r.path, &who).expect("no fault").expect("readable");
+                assert_eq!(single.get("x").and_then(|v| v.as_str()), expect, "single read {} as {:?}", r.path, who.subject);
+            }
+        }
+    }
+
+    /// A store fault on an ancestor never reads as "no holder": the single read is `Unavailable`
+    /// and the listing omits the row.
+    #[test]
+    fn ancestor_store_fault_still_fails_closed_for_listing_and_single_read() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut pd = acl_pdef("x", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("h/", "decl", verb_owned_by("alice", pd));
+        put_protected(&exec, "h", "alice", r#"{"read":["public"]}"#, &[("x", "held")]);
+        for p in ["h/r1", "h/r2"] {
+            seed(&exec, p, "alice", &[("note", "n")]);
+        }
+        let (rows, _) = list_all(&exec, "h/", None, &bob(), 10_000);
+        assert_eq!(rows.len(), 2, "control: both rows list");
+        assert_eq!(rows[0].readable.str_of("x"), Some("held"), "control: the held value is inherited");
+
+        fs.fail_get_attrs("h");
+        let (rows, _) = list_all(&exec, "h/", None, &bob(), 10_000);
+        assert!(rows.is_empty(), "a faulted ancestor omits the rows: {:?}", rows.iter().map(|r| &r.path).collect::<Vec<_>>());
+        let single = exec.ctx.read_object_checked("h/r1", &bob());
+        assert!(matches!(single, Err(InvokeError::Unavailable(_))), "single read is Unavailable, got {single:?}");
+        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+    }
+
+    /// A policy narrowed between two store batches of one listing must govern a row fetched in the
+    /// second batch: an ancestor record memoised while judging batch one predates that row.
+    #[test]
+    fn listing_does_not_judge_a_later_batch_row_by_an_ancestor_memoised_earlier() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        // More than one store batch (batch = max(2*(limit+1), 64) = 64) of rows the filter skips.
+        for i in 0..70 {
+            seed(&exec, &format!("ws/r{i:03}"), "alice", &[("kind", "plain")]);
+        }
+        let hook_mem = mem.clone();
+        let narrowed = policy_json(true, &["owner"], &["owner"], &["owner"]);
+        fs.before_query_after(
+            1,
+            Box::new(move || {
+                let mut ws = BTreeMap::new();
+                ws.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+                ws.insert("$policy".to_string(), serde_json::Value::from(narrowed));
+                hook_mem.put_attrs("ws", &ws).expect("narrow the anchor");
+                let mut zz = BTreeMap::new();
+                zz.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+                zz.insert("kind".to_string(), serde_json::Value::from("secret".to_string()));
+                hook_mem.put_attrs("ws/zz", &zz).expect("write the secret row");
+            }),
+        );
+        let (rows, _) = exec
+            .ctx
+            .query_objects_capped(TokenPlane::Listing, "ws/", None, false, Some(("kind", "secret")), 1, None, &bob(), 10_000)
+            .expect("listing");
+        assert!(
+            mem.get_attrs("ws/zz").map(|a| a.contains_key("kind")).unwrap_or(false),
+            "the hook never ran, so the cell proves nothing"
+        );
+        assert!(
+            rows.iter().all(|r| r.path != "ws/zz"),
+            "bob listed ws/zz under an anchor narrowed to owner-only: {:?}",
+            rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+    }
+
+    /// Seeds anchor `ws/w1/secrets`, mount slot `ws/w1/secrets/k` (stores `p`) and child
+    /// `ws/w1/secrets/k/c`, declaring each of `decls` inheritable in the order given. The child's
+    /// own `$policy` keeps its object-level gate from walking ancestors.
+    fn mount_slot_under_anchor(decls: &[&str]) -> (WasmtimeExecutor, Arc<crate::tests::fault_store_tests::FaultStore>, crate::store::Attrs) {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        for name in decls {
+            let mut pd = acl_pdef(name, PropScope::Instance, Subject::Public, Subject::Public);
+            pd.inherit = true;
+            exec.ctx.registry.insert("ws/", &format!("decl-{name}"), verb_owned_by("alice", pd));
+        }
+        seed(&exec, "ws/w1/secrets", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/w1/secrets/k", "alice", &[("p", "slot-p")]);
+        seed(&exec, "ws/w1/secrets/k/c", "alice", &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"]))]);
+        let attrs = exec.ctx.store.get_attrs("ws/w1/secrets/k/c").expect("child attrs");
+        (exec, fs, attrs)
+    }
+
+    /// The inherit walk reads every ancestor it passes, in the unmemoised order, even a mount slot
+    /// whose `value` is never inherited: a later pass in the same read judges that slot by the
+    /// anchor above it, so the anchor may not be fetched first.
+    #[test]
+    fn inherit_walk_reads_a_mount_slot_before_the_anchor_above_it() {
+        let (exec, fs, attrs) = mount_slot_under_anchor(&["value", "p"]);
+        let before = fs.get_attrs_log().len();
+        exec.ctx.read_object_from_attrs_held("ws/w1/secrets/k/c", &attrs, &bob()).expect("no fault");
+        let log = fs.get_attrs_log()[before..].to_vec();
+        let at = |p: &str| log.iter().position(|x| x == p);
+        let (slot, anchor) = (at("ws/w1/secrets/k"), at("ws/w1/secrets"));
+        assert!(slot.is_some() && anchor.is_some(), "both ancestors must be read: {log:?}");
+        assert!(slot < anchor, "the anchor was read before the mount slot: {log:?}");
+    }
+
+    /// A store fault on the mount slot fails the read closed, never as the anchor's value or a
+    /// farther holder's. Only `value` is declared, so nothing else reads the slot.
+    #[test]
+    fn store_fault_on_a_mount_slot_fails_the_inherit_walk_closed() {
+        let (exec, fs, attrs) = mount_slot_under_anchor(&["value"]);
+        seed(&exec, "ws/w1/secrets", "alice", &[
+            ("$policy", &policy_json(true, &["public"], &["owner"], &["owner"])),
+            ("value", "anchor-value"),
+            ("p", "anchor-p"),
+        ]);
+        fs.fail_get_attrs("ws/w1/secrets/k");
+        let got = exec.ctx.read_object_from_attrs_held("ws/w1/secrets/k/c", &attrs, &bob());
+        assert!(matches!(got, Err(InvokeError::Unavailable(_))), "a faulted mount slot must be Unavailable, got {got:?}");
+        assert!(fs.injected() > 0, "the injected fault on the mount slot was never exercised");
+    }
+
+    /// Rows read under one memo scope: an anchor memoised for row one may not judge row two, whose
+    /// holder is read fresh after the anchor was narrowed.
+    #[test]
+    fn a_later_row_is_not_judged_by_an_anchor_memoised_for_an_earlier_row() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mut pd = acl_pdef("p", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("ws/", "decl-p", verb_owned_by("alice", pd));
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/a", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k/c", "alice", &[("note", "n")]);
+        let attrs_of = |path: &str| exec.ctx.store.get_attrs(path).expect("attrs");
+        let (a, c) = (attrs_of("ws/g/a"), attrs_of("ws/g/k/c"));
+
+        let scope = AncestorMemoScope::open();
+        let first = exec.ctx.read_object_from_attrs_held("ws/g/a", &a, &bob()).expect("no fault");
+        assert!(first.is_some(), "control: row one is readable while the anchor is public");
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/k", "alice", &[("p", "secret-written-after-narrowing")]);
+        let memoised = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        drop(scope);
+
+        let fresh = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        assert!(fresh.is_none(), "control: a fresh read is denied under the narrowed anchor, got {fresh:?}");
+        assert!(
+            memoised.is_none(),
+            "bob read ws/g/k/c under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
+        );
+    }
+
+    /// A holder read fresh is judged by an anchor read after it, not by one memoised for an earlier
+    /// row. The holder's own gate walks to the anchor, and that walk starts above the holder's stamp.
+    /// The row has its own `$policy`, so only the inherit walk touches ancestors.
+    #[test]
+    fn a_holder_read_fresh_is_not_judged_by_an_anchor_memoised_earlier() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mut pd = acl_pdef("p", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("ws/", "decl-p", verb_owned_by("alice", pd));
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/a", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k/c", "alice", &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"]))]);
+        let attrs_of = |path: &str| exec.ctx.store.get_attrs(path).expect("attrs");
+        let (a, c) = (attrs_of("ws/g/a"), attrs_of("ws/g/k/c"));
+
+        let scope = AncestorMemoScope::open();
+        let first = exec.ctx.read_object_from_attrs_held("ws/g/a", &a, &bob()).expect("no fault");
+        assert!(first.is_some(), "control: row one is readable while the anchor is public");
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/g/k", "alice", &[("p", "secret-after-narrowing")]);
+        let memoised = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        drop(scope);
+
+        let fresh = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        let has_p = |r: &Option<(crate::store::Attrs, Vec<String>)>| r.as_ref().is_some_and(|(a, _)| a.contains_key("p"));
+        assert!(!has_p(&fresh), "control: a fresh read hides p under the narrowed anchor, got {fresh:?}");
+        assert!(
+            !has_p(&memoised),
+            "bob read p from ws/g/k under an anchor narrowed to owner-only, judged by the stale memo: {memoised:?}"
+        );
+    }
+
+    /// A record memoised as an earlier row's holder, whose own walk stopped there, still reads the
+    /// anchor above it fresh when it is later read as a row: the anchor's memo entry predates it.
+    #[test]
+    fn a_record_memoised_as_a_holder_reads_its_anchor_fresh_as_a_row() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mut pd = acl_pdef("p", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("ws/", "decl-p", verb_owned_by("alice", pd));
+        let own = policy_json(false, &["public"], &["owner"], &["owner"]);
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"])), ("p", "anchor-old")]);
+        seed(&exec, "ws/g/a", "alice", &[("note", "n")]);
+        seed(&exec, "ws/g/k", "alice", &[("$policy", &own), ("p", "holder-p")]);
+        seed(&exec, "ws/g/k/c", "alice", &[("$policy", &own)]);
+        let attrs_of = |path: &str| exec.ctx.store.get_attrs(path).expect("attrs");
+        let (a, c) = (attrs_of("ws/g/a"), attrs_of("ws/g/k/c"));
+
+        let scope = AncestorMemoScope::open();
+        let first = exec.ctx.read_object_from_attrs_held("ws/g/a", &a, &bob()).expect("no fault");
+        assert!(first.is_some(), "control: row one is readable while the anchor is public");
+        let via_holder = exec.ctx.read_object_from_attrs_held("ws/g/k/c", &c, &bob()).expect("no fault");
+        assert!(
+            via_holder.as_ref().is_some_and(|(a, _)| a.get("p").and_then(|v| v.as_str()) == Some("holder-p")),
+            "control: c inherits p from the holder k, got {via_holder:?}"
+        );
+        seed(&exec, "ws/g", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"])), ("p", "anchor-secret")]);
+        seed(&exec, "ws/g/k", "alice", &[("$policy", &own)]);
+        let k = attrs_of("ws/g/k");
+        let memoised = exec.ctx.read_object_from_attrs_held("ws/g/k", &k, &bob()).expect("no fault");
+        drop(scope);
+
+        let fresh = exec.ctx.read_object_from_attrs_held("ws/g/k", &k, &bob()).expect("no fault");
+        let has_p = |r: &Option<(crate::store::Attrs, Vec<String>)>| r.as_ref().is_some_and(|(a, _)| a.contains_key("p"));
+        assert!(!has_p(&fresh), "control: a fresh read hides the anchor's p once it is owner-only, got {fresh:?}");
+        assert!(
+            !has_p(&memoised),
+            "bob read the anchor's p after it was narrowed to owner-only, judged by the stale memo: {memoised:?}"
+        );
+    }
+
+    /// Siblings under one parent share the parent and the anchor above it: each is read once, because
+    /// each cached record was read after the sibling it judges (the rows came from a batch, before the memo).
+    #[test]
+    fn siblings_under_one_parent_read_the_shared_parent_and_anchor_once() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        declare_inherit_props(&exec, "ws/", 1);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/p", "alice", &[("note", "n")]);
+        let rows = ["ws/p/a", "ws/p/b", "ws/p/c"];
+        for r in rows {
+            seed(&exec, r, "alice", &[("note", "n")]);
+        }
+        let attrs: Vec<_> = rows.iter().map(|r| exec.ctx.store.get_attrs(r).expect("attrs")).collect();
+
+        let before = fs.get_attrs_log().len();
+        let scope = AncestorMemoScope::open();
+        for (r, a) in rows.iter().zip(&attrs) {
+            let got = exec.ctx.read_object_from_attrs_held(r, a, &bob()).expect("no fault");
+            assert!(got.is_some(), "{r} is readable under the public anchor");
+        }
+        drop(scope);
+        let log = fs.get_attrs_log()[before..].to_vec();
+        let count = |p: &str| log.iter().filter(|x| *x == p).count();
+        assert_eq!((count("ws/p"), count("ws")), (1, 1), "shared parent and anchor read once each: {log:?}");
+    }
+
+    /// Two nested rows `t/x1/x2/rA/leaf` and `t/x1/x2/rB/leaf` under no anchor, one inheritable property.
+    /// Row A: the policy walk reads rA, x2, x1, t (4 reads); the inherit walk hits all four. Row B: its
+    /// policy walk reads rB fresh, and x2, x1 and t were memoised before rB, so each is read again
+    /// after it (4 reads); the inherit walk then hits all four. Eight reads in all; a memo that let the
+    /// earlier x2, x1 and t judge rB would read five.
+    #[test]
+    fn nested_rows_reread_a_shared_ancestor_after_a_nearer_record() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        declare_inherit_props(&exec, "t/", 1);
+        let rows = ["t/x1/x2/rA/leaf", "t/x1/x2/rB/leaf"];
+        for r in rows {
+            seed(&exec, r, "alice", &[("note", "n")]);
+        }
+        let attrs: Vec<_> = rows.iter().map(|r| exec.ctx.store.get_attrs(r).expect("attrs")).collect();
+
+        let before = fs.get_attrs_log().len();
+        let scope = AncestorMemoScope::open();
+        for (r, a) in rows.iter().zip(&attrs) {
+            let got = exec.ctx.read_object_from_attrs_held(r, a, &bob()).expect("no fault");
+            assert!(got.is_some(), "{r} is readable with no policy anywhere");
+        }
+        drop(scope);
+        let log = fs.get_attrs_log()[before..].to_vec();
+        assert_eq!(log.len(), 8, "four ancestors per row, none judged by an earlier row's read: {log:?}");
+        let count = |p: &str| log.iter().filter(|x| *x == p).count();
+        assert_eq!((count("t/x1/x2/rA"), count("t/x1/x2/rB")), (1, 1), "each row's parent is read once: {log:?}");
+        assert_eq!((count("t/x1/x2"), count("t/x1"), count("t")), (2, 2, 2), "each shared ancestor is read once per row: {log:?}");
+    }
+
+    /// An explicit small read bound ends the page short with a cursor; the pages together are the
+    /// whole listing, in order, each (but the last) non-empty.
+    #[test]
+    fn explicit_read_bound_pages_a_small_fixture() {
+        const N: usize = 20;
+        const D: usize = 10;
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 1);
+        let mut want: Vec<String> = Vec::new();
+        for i in 0..N {
+            let p = deep_path(&format!("t/d{i:03}/"), D, "leaf");
+            seed(&exec, &p, "alice", &[("body", "x")]);
+            want.push(p);
+        }
+        want.sort();
+        let mut seen: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        let mut pages: Vec<usize> = Vec::new();
+        for _ in 0..100 {
+            let (page, next) = exec
+                .ctx
+                .query_objects_bounded(TokenPlane::Listing, "t/", None, false, None, 1000, token.as_deref(), &bob(), 10_000, 50, None)
+                .expect("page");
+            pages.push(page.len());
+            seen.extend(page.iter().map(|o| o.path.clone()));
+            token = next;
+            if token.is_none() {
+                break;
+            }
+        }
+        assert!(token.is_none(), "pagination terminates");
+        assert!(pages.len() > 1 && pages[0] < N, "a bound of 50 reads must split {N} rows of depth {D}: {pages:?}");
+        assert!(pages[..pages.len() - 1].iter().all(|n| *n > 0), "every page but the last has a row: {pages:?}");
+        assert_eq!(seen, want, "same rows, same order, no duplicates");
+    }
+
+    /// `shape` reads each child's attrs, then walks ancestors once for the whole call.
+    #[test]
+    fn shape_over_many_children_reads_each_shared_ancestor_once() {
+        const N: usize = 50;
+        const D: usize = 40;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 8);
+        let parent = deep_path("t/", D, "parent");
+        seed(&exec, &parent, "alice", &[("body", "x")]);
+        for i in 0..N {
+            seed(&exec, &format!("{parent}/c{i:03}"), "alice", &[("body", "x")]);
+        }
+        let before = mem.read_calls();
+        let shape = exec.ctx.object_shape_checked(&parent, &bob()).expect("no fault");
+        let reads = mem.read_calls() - before;
+        assert_eq!(shape.children.len(), N, "every child is listed");
+        assert!(reads <= 2 * N + 3 * D + 20, "{reads} store reads for {N} children at depth {D}; shared ancestors must be read once");
+    }
+
+    /// A policy narrowed after chunk one's ancestor walks must govern chunk two's children: the memo
+    /// of one chunk may not outlive it into the next chunk's child reads.
+    #[test]
+    fn shape_does_not_judge_a_later_chunk_by_an_ancestor_memoised_earlier() {
+        const CHILDREN: usize = 300;
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/p", "alice", &[("body", "x")]);
+        for i in 0..CHILDREN {
+            seed(&exec, &format!("ws/p/c{i:03}"), "alice", &[("kind", "secret")]);
+        }
+        // c256 is the first child of the second chunk (256 per chunk, in path order).
+        let park = fs.park_next_get_attrs("ws/p/c256");
+        let shape = std::thread::scope(|s| {
+            let h = s.spawn(|| exec.ctx.object_shape_checked("ws/p", &bob()).expect("no fault"));
+            assert!(park.wait_reached(std::time::Duration::from_secs(20)), "shape never reached the second chunk, so the cell proves nothing");
+            let mut ws = BTreeMap::new();
+            ws.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+            ws.insert("$policy".to_string(), serde_json::Value::from(policy_json(true, &["owner"], &["owner"], &["owner"])));
+            mem.put_attrs("ws", &ws).expect("narrow the anchor");
+            park.release();
+            h.join().expect("shape thread")
+        });
+        assert!(
+            shape.children.iter().any(|c| c == "ws/p/c000"),
+            "control: the first chunk was judged before the narrowing"
+        );
+        assert!(
+            !shape.children.iter().any(|c| c.as_str() >= "ws/p/c256"),
+            "bob listed second-chunk children under an anchor narrowed to owner-only: {} of them",
+            shape.children.iter().filter(|c| c.as_str() >= "ws/p/c256").count()
+        );
+    }
+
+    // ---- the invocation snapshot's inherit loop shares one ancestor memo ----
+
+    /// A verb declaring `n` unset-by-default `inherit` properties `p0..`, public to read.
+    fn snapshot_dv(n: usize) -> DeployedVerb {
+        let props = (0..n)
+            .map(|i| inh_def(&format!("p{i}"), vec![Subject::Public], vec![Subject::Public]))
+            .collect();
+        verb_with("alice", props)
+    }
+
+    /// Seed `leaf` and every strict ancestor of it, so each ancestor read finds a record.
+    fn seed_chain(exec: &WasmtimeExecutor, leaf: &str) {
+        for a in ancestor_paths(leaf) {
+            seed(exec, &a, "alice", &[("body", "x")]);
+        }
+        seed(exec, leaf, "alice", &[("body", "x")]);
+    }
+
+    /// One snapshot reads each ancestor once however many declared `inherit` properties are unset.
+    #[test]
+    fn snapshot_reads_each_ancestor_once_however_many_inherit_properties_are_unset() {
+        const D: usize = 64;
+        const P: usize = 16;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", P);
+        let path = deep_path("t/", D, "leaf");
+        seed_chain(&exec, &path);
+        let dv = snapshot_dv(P);
+        let before = mem.read_calls();
+        let d = super::try_load_object_snapshot(&exec.ctx, &path, &path, &dv, &alice()).expect("snapshot");
+        let reads = mem.read_calls() - before;
+        assert!(d.inherited.is_empty(), "nothing holds any property: {:?}", d.inherited);
+        assert_eq!(d.inherit_checked.len(), P, "control: every declared property was resolved as inherit");
+        assert!(reads <= D + 20, "{reads} store reads for one snapshot at depth {D} with {P} unset inherit properties");
+    }
+
+    /// The memo ends with the snapshot: a later invocation judges the ancestor as stored then.
+    #[test]
+    fn snapshot_sees_an_ancestor_narrowed_or_emptied_since_the_previous_snapshot() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert("h", "decl", verb_with("alice", vec![inh_def("pub", vec![Subject::Public], vec![Subject::Public])]));
+        let dv = verb_with("alice", vec![inh_def("pub", vec![Subject::Public], vec![Subject::Public])]);
+        put_protected(&exec, "h", "alice", r#"{"read":["public"]}"#, &[("pub", "OPEN")]);
+        put_protected(&exec, "h/c", "bob", r#"{"read":["public"]}"#, &[("x", "1")]);
+        let snap = |who: &Principal| super::load_object_snapshot(&exec.ctx, "h/c", "h/{id}", &dv, who).inherited;
+        // Two principals in a row, as a compose chain's snapshots are: both see the open value.
+        assert_eq!(snap(&alice()).get("pub").map(|v| v.0.as_str()), Some("h"), "control: alice inherits");
+        assert_eq!(snap(&bob()).get("pub").map(|v| v.0.as_str()), Some("h"), "control: bob inherits");
+        put_protected(&exec, "h", "alice", r#"{"read":["owner"]}"#, &[("pub", "OPEN")]);
+        assert!(snap(&bob()).is_empty(), "the holder's narrowed $policy.read must refuse bob on the next snapshot");
+        assert_eq!(snap(&alice()).get("pub").map(|v| v.0.as_str()), Some("h"), "the owner still inherits");
+        put_protected(&exec, "h", "alice", r#"{"read":["public"]}"#, &[]);
+        assert!(snap(&alice()).is_empty(), "a removed held value must not be served from an earlier snapshot");
+    }
+
+    /// No memo stays open on the thread after a snapshot, whether it returned or faulted on an ancestor.
+    #[test]
+    fn snapshot_leaves_no_ancestor_memo_open_on_return_or_fault() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 3);
+        let path = deep_path("t/", 4, "leaf");
+        seed_chain(&exec, &path);
+        let dv = snapshot_dv(3);
+        let probe = |label: &str| {
+            let a = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+            let mut changed = (*a).clone();
+            changed.insert("probe".into(), serde_json::Value::from(label.to_string()));
+            mem.put_attrs("t", &changed).expect("change the ancestor");
+            let b = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+            assert_eq!(
+                b.get("probe").and_then(|v| v.as_str()),
+                Some(label),
+                "{label}: a memo is still open on the thread, a plain read would see the change"
+            );
+            assert_eq!(super::ancestor_memo_misses(), 0, "{label}: misses are only counted inside a scope");
+        };
+        super::try_load_object_snapshot(&exec.ctx, &path, &path, &dv, &alice()).expect("snapshot");
+        probe("after-ok");
+        fs.fail_get_attrs("t/s/s");
+        let err = super::try_load_object_snapshot(&exec.ctx, &path, &path, &dv, &alice());
+        assert!(err.is_err(), "control: the ancestor fault fails the snapshot");
+        probe("after-fault");
+    }
+
+    /// A secrets-mount slot S is read before the anchor G above it, as an unmemoised walk reads it, so a
+    /// fault on S fails closed. When G is reached S turns unreadable: a snapshot that had read S reuses it.
+    #[test]
+    fn snapshot_reads_a_mount_slot_before_the_anchor_above_it() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        let props = vec![
+            inh_def("value", vec![Subject::Public], vec![Subject::Public]),
+            inh_def("p", vec![Subject::Public], vec![Subject::Public]),
+        ];
+        exec.ctx.registry.insert("ws", "decl", verb_with("alice", props.clone()));
+        let dv = verb_with("alice", props);
+        let slot = "ws/w1/secrets/k";
+        let bound = "ws/w1/secrets/k/c";
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        seed(&exec, slot, "alice", &[("p", "P")]);
+        seed(&exec, bound, "alice", &[("body", "x")]);
+        let park = fs.park_next_get_attrs("ws");
+        let got = std::thread::scope(|s| {
+            let h = s.spawn(|| super::try_load_object_snapshot(&exec.ctx, bound, bound, &dv, &alice()));
+            assert!(park.wait_reached(std::time::Duration::from_secs(20)), "the snapshot never read the anchor, so the cell proves nothing");
+            fs.fail_get_attrs(slot);
+            park.release();
+            h.join().expect("snapshot thread")
+        });
+        let d = got.expect("the slot was read before the anchor, so its later read is the snapshot's own memo");
+        assert_eq!(d.inherited.get("p").map(|v| v.0.as_str()), Some(slot), "control: p is inherited from the slot");
+    }
+
+    /// The inherited values a snapshot reports over a mixed ancestry: held at several depths, one holder
+    /// refused by its `$policy`, one member refused by the declaration's ACL.
+    #[test]
+    fn snapshot_reports_the_same_inherited_values_over_a_mixed_ancestry() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let own = || vec![Subject::Owner];
+        let props = vec![
+            inh_def("a", vec![Subject::Public], own()),
+            inh_def("b", vec![Subject::Public], own()),
+            inh_def("c", own(), own()),
+            inh_def("d", vec![Subject::Public], own()),
+            inh_def("e", vec![Subject::Public], own()),
+        ];
+        exec.ctx.registry.insert("m", "decl", verb_with("alice", props.clone()));
+        let dv = verb_with("alice", props);
+        let open = r#"{"read":["public"]}"#;
+        put_protected(&exec, "m", "alice", open, &[("a", "Am"), ("b", "Bm")]);
+        put_protected(&exec, "m/x", "alice", open, &[("c", "Cx")]);
+        put_protected(&exec, "m/x/y", "alice", r#"{"read":["owner"]}"#, &[("b", "By"), ("d", "Dy")]);
+        put_protected(&exec, "m/x/y/z", "bob", open, &[("body", "1")]);
+        let held = |who: &Principal| -> BTreeMap<String, (String, String)> {
+            super::load_object_snapshot(&exec.ctx, "m/x/y/z", "m/{id}", &dv, who)
+                .inherited
+                .into_iter()
+                .map(|(k, (holder, v))| (k, (holder, v.as_str().unwrap_or_default().to_string())))
+                .collect()
+        };
+        let pair = |h: &str, v: &str| (h.to_string(), v.to_string());
+        // bob: b skips the owner-only holder m/x/y for m; c is refused by the declaration's owner ACL at m/x;
+        // d sits on the owner-only holder with nothing farther; e is held nowhere.
+        assert_eq!(
+            held(&bob()),
+            BTreeMap::from([("a".to_string(), pair("m", "Am")), ("b".to_string(), pair("m", "Bm"))])
+        );
+        assert_eq!(
+            held(&alice()),
+            BTreeMap::from([
+                ("a".to_string(), pair("m", "Am")),
+                ("b".to_string(), pair("m/x/y", "By")),
+                ("c".to_string(), pair("m/x", "Cx")),
+                ("d".to_string(), pair("m/x/y", "Dy")),
+            ])
         );
     }
 
@@ -6864,7 +7836,7 @@ mod tests {
         let listing_tok = listing_tok.expect("a listing token");
         assert!(
             matches!(
-                exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon),
+                exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon, None),
                 Err(crate::PageTokenError::Refused)
             ),
             "a listing token must not resume a verb query"
@@ -6872,7 +7844,7 @@ mod tests {
 
         let (_, query_tok) = exec
             .ctx
-            .verb_query("", None, false, None, 2, None, &anon)
+            .verb_query("", None, false, None, 2, None, &anon, None)
             .expect("first query page");
         let query_tok = query_tok.expect("a query token");
         assert!(
@@ -6884,7 +7856,7 @@ mod tests {
         );
         // Controls: each is accepted on its own plane.
         assert!(exec.query_objects("", None, false, None, 2, Some(&listing_tok), &anon).is_ok());
-        assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon).is_ok());
+        assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon, None).is_ok());
     }
 
     /// restact#261 x #291: the token binds the EFFECTIVE ordering. Minted while `m` is
@@ -6900,11 +7872,11 @@ mod tests {
         let bob = bob();
         let (_, tok) = exec
             .ctx
-            .verb_query("ord/", Some("m"), false, None, 1, None, &bob)
+            .verb_query("ord/", Some("m"), false, None, 1, None, &bob, None)
             .expect("first page");
         let tok = tok.expect("a token");
         assert!(
-            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob).is_ok(),
+            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None).is_ok(),
             "control: the token resumes while `m` is statically readable"
         );
 
@@ -6918,7 +7890,7 @@ mod tests {
         );
         assert!(
             matches!(
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob),
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None),
                 Err(crate::PageTokenError::Refused)
             ),
             "after `m` became owner-only the effective order is path: the m-order token is stale"
@@ -6960,7 +7932,7 @@ mod tests {
                 let bob = bob();
                 let run = |limit: u32, token: Option<&str>| {
                     if plane_is_query {
-                        exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob)
+                        exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob, None)
                     } else {
                         exec.query_objects("ord/", Some("m"), descending, None, limit as usize, token, &bob)
                     }
@@ -7011,7 +7983,7 @@ mod tests {
             );
             let bob = bob();
             let (rows, _) = if plane_is_query {
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob)
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob, None)
             } else {
                 exec.query_objects("ord/", Some("m"), false, None, 10, None, &bob)
             }
@@ -7036,7 +8008,7 @@ mod tests {
         let anon = Principal::anonymous();
         let (rows, next) = exec
             .ctx
-            .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon)
+            .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon, None)
             .expect("an empty page, not a refusal");
         assert!(rows.is_empty() && next.is_none());
         let (rows, next) = exec
@@ -7134,7 +8106,7 @@ mod tests {
                 let who = Principal::anonymous();
                 for _ in 0..PER_WRITER {
                     loop {
-                        let (cur, tag) = exec.ctx().read_object_tagged("ctr/1", &who).expect("readable");
+                        let (cur, tag) = exec.ctx().read_object_tagged_checked("ctr/1", &who).expect("no fault").expect("readable");
                         let n: u64 = cur.str_of("n").unwrap().parse().unwrap();
                         let mut next = BTreeMap::new();
                         next.insert("n".to_string(), serde_json::Value::from((n + 1).to_string()));
@@ -8064,6 +9036,7 @@ mod tests {
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
             late: None,
+            trimmed_to: 0,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
         assert_eq!(gate(&ev(None), &bob()), Err("no-pre-delete-snapshot"), "no set: withheld, named as ADR-0110 D3 fixed it");
@@ -8273,7 +9246,7 @@ mod tests {
             d.instance_attrs.insert("ip".into(), "i".into());
             d.wrote_instance.insert("ip".into());
             arm(&probe);
-            super::persist_object_data_checked(&exec.ctx, &d, &bob()).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
+            super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
             assert_write_event_precedes_delete(&probe, "onChange");
         }
     }
@@ -10277,7 +11250,7 @@ mod tests {
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let sub = tracing_subscriber::registry().with(layer.clone());
         tracing::subscriber::with_default(sub, || {
-            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice());
+            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice(), exec.ctx.atomic_invocation);
         });
         assert_eq!(store.injected(), 1, "the commit reload fault must fire");
         layer
@@ -11005,7 +11978,7 @@ mod tests {
                 d.instance_attrs.remove(name);
                 d.wrote_instance.insert(name.into());
                 let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
                 assert!(
                     matches!(&r, Err(InvokeError::Forbidden(m)) if *m == format!("'{name}' is in a reserved namespace")),
                     "[atomic={atomic}] {name}: {r:?}"
@@ -11041,7 +12014,7 @@ mod tests {
             },
         );
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(
             matches!(&r, Err(InvokeError::Forbidden(m)) if m == "'$policy' is in a reserved namespace"),
             "{r:?}"
@@ -11071,7 +12044,7 @@ mod tests {
         d.wrote_instance.insert("ip".into());
         d.shared_attrs.insert("sp".into(), "s".into());
         d.wrote_shared.insert("sp".into());
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(
             matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "ancestor-claim"),
             "the commit's creation is refused: {r:?}"
@@ -11420,7 +12393,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m1/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "nothing committed");
     }
@@ -11493,7 +12466,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m2/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m2/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m2/1").expect("attrs"), before, "nothing committed");
     }
@@ -11662,7 +12635,7 @@ mod tests {
             }
             exec.ctx.store.put_attrs("m3/1", &cur).expect("corrupt");
             let before = exec.ctx.store.get_attrs("m3/1").expect("attrs");
-            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{shape}] {r:?}");
             assert_eq!(exec.ctx.store.get_attrs("m3/1").expect("attrs"), before, "[{shape}] nothing committed");
         }

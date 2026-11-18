@@ -350,15 +350,15 @@ fn boot_as(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Host {
 // ---- file helpers ------------------------------------------------------------------------------
 
 /// Every file under `dir` as relative path to bytes; a directory is an empty entry, so a stray
-/// directory shows up in a comparison. `skip_locks` leaves out `locks/`, whose holder text is
-/// rewritten by any command that takes the lock.
+/// directory shows up in a comparison. `skip_locks` leaves out `locks/` (the data-directory lock, whose
+/// holder text any command that takes it rewrites) and `store/locks/`.
 fn tree(dir: &Path, skip_locks: bool) -> BTreeMap<String, Option<Vec<u8>>> {
     fn walk(root: &Path, cur: &Path, skip_locks: bool, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
         for e in std::fs::read_dir(cur).unwrap() {
             let e = e.unwrap();
             let p = e.path();
             let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
-            if skip_locks && (rel == "locks" || rel.starts_with("locks/")) {
+            if skip_locks && ["locks", "store/locks"].iter().any(|l| rel == *l || rel.starts_with(&format!("{l}/"))) {
                 continue;
             }
             if e.file_type().unwrap().is_dir() {
@@ -375,6 +375,9 @@ fn tree(dir: &Path, skip_locks: bool) -> BTreeMap<String, Option<Vec<u8>>> {
 }
 
 fn copy_tree(from: &Path, to: &Path) {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     let st = Command::new("cp").arg("-a").arg(from).arg(to).status().unwrap();
     assert!(st.success(), "cp -a {} {}", from.display(), to.display());
 }
@@ -441,9 +444,18 @@ fn seed(f: &Fixtures, dir: &Path, value: &str, rich: bool, env: &[(&str, &str)])
     ids
 }
 
-/// The artifact names a snapshot or store root holds (the shared list, minus `page-token.key`).
-const ARTIFACTS: &[&str] =
-    &["blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"];
+/// The store artifacts a snapshot or data directory holds, by path under it (the shared list, minus
+/// `store/page-token.key`; the webhook replay log is not seeded by these tests).
+const ARTIFACTS: &[&str] = &[
+    "store/blobs",
+    "store/state",
+    "store/deployments.json",
+    "store/objects.json",
+    "store/registrations.json",
+    "store/grants.json",
+    "store/format.json",
+];
+const PAGE_KEY: &str = "store/page-token.key";
 
 // ---- case 9 -----------------------------------------------------------------------------------
 
@@ -465,11 +477,16 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     let stamp = read_json(&s.join("CHECKPOINT.json"));
     assert_eq!(stamp["reason"], "offline", "CHECKPOINT.json says offline: {stamp}");
     let in_snapshot = names(&s);
-    for a in ["blobs", "state", "deployments.json", "objects.json", "format.json", "CHECKPOINT.json"] {
-        assert!(in_snapshot.iter().any(|n| n == a), "snapshot holds {a}: {in_snapshot:?}");
+    assert!(in_snapshot.iter().any(|n| n == "CHECKPOINT.json"), "snapshot holds CHECKPOINT.json: {in_snapshot:?}");
+    let in_store = names(&s.join("store"));
+    for a in ["blobs", "state", "deployments.json", "objects.json", "format.json"] {
+        assert!(in_store.iter().any(|n| n == a), "snapshot holds store/{a}: {in_store:?}");
     }
     for stray in ["locks", "page-token.key", "keep-me.txt", "snapshots"] {
-        assert!(!in_snapshot.iter().any(|n| n == stray), "snapshot must not hold {stray}: {in_snapshot:?}");
+        assert!(
+            !in_snapshot.iter().any(|n| n == stray) && !in_store.iter().any(|n| n == stray),
+            "snapshot must not hold {stray}: {in_snapshot:?} {in_store:?}"
+        );
     }
 
     // Change the directory: overwrite the object, deploy one more verb.
@@ -481,7 +498,7 @@ fn offline_round_trip(env: &[(&str, &str)]) {
         assert_eq!(h.put_json("/v1/extra/1", r#"{"o":"1"}"#) / 100, 2);
         assert_eq!(h.deploy_js("extra/1:hello", JS_TICK), 201);
         h.stop();
-        changed_page_key = std::fs::read(d.path().join("page-token.key")).ok();
+        changed_page_key = std::fs::read(d.path().join(PAGE_KEY)).ok();
     }
     let before_restore = tree(d.path(), true);
 
@@ -502,8 +519,8 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     );
     assert!(!pre.join("keep-me.txt").exists(), "and is not moved aside");
     assert!(
-        !d.path().join("page-token.key").exists(),
-        "page-token.key is moved aside by the restore (the host makes a fresh one at boot)"
+        !d.path().join(PAGE_KEY).exists(),
+        "store/page-token.key is moved aside by the restore (the host makes a fresh one at boot)"
     );
     for leftover in [".restore-staging-", "RESTORE-IN-PROGRESS"] {
         assert!(
@@ -530,10 +547,10 @@ fn offline_round_trip(env: &[(&str, &str)]) {
         assert!(c == 200 && b.contains(&ids["schedule"]), "the schedule is back: {b}");
         let (c, b) = h.get("/v1/tokens/grants");
         assert!(c == 200 && b.contains(&ids["grant"]), "the grant is back: {b}");
-        assert!(d.path().join("page-token.key").is_file(), "a page-token.key exists after boot");
+        assert!(d.path().join(PAGE_KEY).is_file(), "a store/page-token.key exists after boot");
         if let Some(prev) = &changed_page_key {
             assert_ne!(
-                &std::fs::read(d.path().join("page-token.key")).unwrap(),
+                &std::fs::read(d.path().join(PAGE_KEY)).unwrap(),
                 prev,
                 "the restored host made a fresh page-token key"
             );
@@ -627,7 +644,7 @@ fn live_checkpoint(env: &[(&str, &str)]) {
         "the snapshot lands under D/snapshots: {}",
         ok.dump()
     );
-    assert!(snap.join("deployments.json").is_file() || snap.join("format.json").is_file(), "it is a store root: {}", snap.display());
+    assert!(snap.join("store/deployments.json").is_file() || snap.join("store/format.json").is_file(), "it is a store root: {}", snap.display());
     let seen = events.recv_timeout(Duration::from_secs(20));
     assert!(seen.is_ok(), "the SSE subscriber on @host/checkpoint saw checkpoint-finished (the live path ran)");
     assert_eq!(read_json(&snap.join("CHECKPOINT.json"))["reason"], "live", "a live snapshot is stamped live");
@@ -641,7 +658,7 @@ fn live_checkpoint(env: &[(&str, &str)]) {
     assert!(v["durationMs"].is_u64(), "{v}");
     assert!(same_dir(Path::new(v["snapshot"].as_str().unwrap()), &s2), "snapshot is the --out path: {v}");
     let copied = tree(&s2, false);
-    assert!(copied.keys().any(|k| k == "format.json"), "the copy is a store root: {:?}", copied.keys().collect::<Vec<_>>());
+    assert!(copied.keys().any(|k| k == "store/format.json"), "the copy is a store root: {:?}", copied.keys().collect::<Vec<_>>());
     assert_eq!(read_json(&s2.join("CHECKPOINT.json"))["reason"], "live", "the --out copy of a live snapshot is stamped live");
 
     // Refusals. A control (the pass above) ran with the same arguments, so these are the server's answer.
@@ -733,24 +750,26 @@ fn corrupt_fixture(f: &Fixtures) -> (tempfile::TempDir, PathBuf, tempfile::TempD
     assert_eq!(cp.code, 0, "fixture snapshot: {}", cp.dump());
     let d = private_tempdir::private_tempdir();
     seed(f, d.path(), "A", false, INPROC);
+    // A snapshot carries its key id, not the key: the restoring directory holds the deployment's key (ADR-0173 D3).
+    std::fs::copy(src.join("identity.key"), d.path().join("identity.key")).unwrap();
     (work, s, d)
 }
 
 fn blob_of_deployment(s: &Path) -> PathBuf {
-    let recs = read_json(&s.join("deployments.json"));
+    let recs = read_json(&s.join("store/deployments.json"));
     let sha = recs.as_array().and_then(|a| a.first()).and_then(|r| r["sha256"].as_str()).expect("a deployment record with a sha256");
-    let p = s.join("blobs").join(format!("{sha}.wasm"));
+    let p = s.join("store/blobs").join(format!("{sha}.wasm"));
     assert!(p.is_file(), "setup: the deployment's blob {} exists", p.display());
     p
 }
 
 fn blob_ref_of_object(s: &Path) -> PathBuf {
-    for e in std::fs::read_dir(s.join("state")).unwrap() {
+    for e in std::fs::read_dir(s.join("store/state")).unwrap() {
         let p = e.unwrap().path();
         let v = read_json(&p);
         let found = v.get("attrs").unwrap_or(&v).get("$blob").and_then(|b| b.as_str()).map(str::to_string);
         if let Some(sha) = found {
-            let b = s.join("blobs").join(format!("{sha}.wasm"));
+            let b = s.join("store/blobs").join(format!("{sha}.wasm"));
             assert!(b.is_file(), "setup: the $blob target {} exists", b.display());
             return b;
         }
@@ -780,10 +799,10 @@ fn case12_corrupt_snapshots_are_refused_before_anything_is_replaced() {
                 std::fs::write(b, bytes).unwrap();
             }),
         ),
-        ("deployments.json that is not JSON", Box::new(|s| std::fs::write(s.join("deployments.json"), "this is not json").unwrap())),
+        ("deployments.json that is not JSON", Box::new(|s| std::fs::write(s.join("store/deployments.json"), "this is not json").unwrap())),
         (
             "a foreign format.json",
-            Box::new(|s| std::fs::write(s.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap()),
+            Box::new(|s| std::fs::write(s.join("store/format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap()),
         ),
         ("a deployment naming a missing blob", Box::new(|s| std::fs::remove_file(blob_of_deployment(s)).unwrap())),
         ("a $blob reference to a missing blob", Box::new(|s| std::fs::remove_file(blob_ref_of_object(s)).unwrap())),
@@ -846,15 +865,15 @@ fn case13_usage_refusals_exit_2() {
         o
     };
     let ok_s = ok_out.to_str().unwrap();
-    let inside_blobs = d.path().join("blobs").join("new-snapshot");
-    let inside_state = d.path().join("state").join("new-snapshot");
+    let inside_blobs = d.path().join("store/blobs").join("new-snapshot");
+    let inside_state = d.path().join("store/state").join("new-snapshot");
     refuse("--out exists", &["checkpoint", "--out", ok_s], Some(d.path()));
     refuse("--out inside blobs/", &["checkpoint", "--out", inside_blobs.to_str().unwrap()], Some(d.path()));
     refuse("--out inside state/", &["checkpoint", "--out", inside_state.to_str().unwrap()], Some(d.path()));
     assert!(!inside_blobs.exists() && !inside_state.exists(), "a refused --out is not created");
     refuse("--from equal to D", &["restore", "--from", d.path().to_str().unwrap()], Some(d.path()));
-    refuse("--from inside blobs/", &["restore", "--from", d.path().join("blobs").to_str().unwrap()], Some(d.path()));
-    refuse("--from inside state/", &["restore", "--from", d.path().join("state").to_str().unwrap()], Some(d.path()));
+    refuse("--from inside blobs/", &["restore", "--from", d.path().join("store/blobs").to_str().unwrap()], Some(d.path()));
+    refuse("--from inside state/", &["restore", "--from", d.path().join("store/state").to_str().unwrap()], Some(d.path()));
     let nodir = refuse("checkpoint with no RESTACT_DATA_DIR", &["checkpoint", "--out", work.path().join("x").to_str().unwrap()], None);
     assert!(nodir.stderr.contains("RESTACT_DATA_DIR") || nodir.stderr.contains("in-memory"), "{}", nodir.dump());
     refuse("restore with no RESTACT_DATA_DIR", &["restore", "--from", ok_s], None);
@@ -872,9 +891,9 @@ fn case14_interrupted_restore_rolls_back_and_finishes() {
     // The directory's artifacts in state "A", as a restore would find them.
     let a_state: BTreeMap<String, Option<Vec<u8>>> = tree(dp, true)
         .into_iter()
-        .filter(|(k, _)| ARTIFACTS.iter().any(|a| k == a || k.starts_with(&format!("{a}/"))) || k == "page-token.key")
+        .filter(|(k, _)| ARTIFACTS.iter().any(|a| k == a || k.starts_with(&format!("{a}/"))) || k == PAGE_KEY)
         .collect();
-    assert!(a_state.contains_key("deployments.json"), "setup: D holds a store");
+    assert!(a_state.contains_key("store/deployments.json"), "setup: D holds a store");
 
     // Build the half-replaced state by hand: the staged copy of S is complete, the index files
     // and the key have been moved aside, blobs/ and state/ are still the old ones.
@@ -883,9 +902,10 @@ fn case14_interrupted_restore_rolls_back_and_finishes() {
     std::fs::create_dir(&previous).unwrap();
     copy_tree(&s, &staging);
     let _ = std::fs::remove_file(staging.join("CHECKPOINT.json"));
-    for n in ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json", "page-token.key"] {
-        if dp.join(n).exists() {
-            std::fs::rename(dp.join(n), previous.join(n)).unwrap();
+    std::fs::create_dir(previous.join("store")).unwrap();
+    for n in ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json", "page-token.key"].map(|n| format!("store/{n}")) {
+        if dp.join(&n).exists() {
+            std::fs::rename(dp.join(&n), previous.join(&n)).unwrap();
         }
     }
     std::fs::write(
@@ -1000,16 +1020,32 @@ const SERVER_TEXT: &str = "{\"holder\":\"server\",\"pid\":1,\"since\":1,\"build\
 const TS: &str = "1000000000";
 const MARKER: &str = "RESTORE-IN-PROGRESS.json";
 /// The order phase A may move artifacts aside in (any order is legal; the key moves with them).
-const A_ORDER: [&str; 8] =
-    ["blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json", "format.json", "page-token.key"];
-/// Phase B installs `format.json` first; the rollback puts it back last.
-const B_ORDER: [&str; 7] = ["format.json", "blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json"];
+const A_ORDER: [&str; 8] = [
+    "store/blobs",
+    "store/state",
+    "store/deployments.json",
+    "store/objects.json",
+    "store/registrations.json",
+    "store/grants.json",
+    "store/format.json",
+    "store/page-token.key",
+];
+/// Phase B installs `store/format.json` first; the rollback puts it back last.
+const B_ORDER: [&str; 7] = [
+    "store/format.json",
+    "store/blobs",
+    "store/state",
+    "store/deployments.json",
+    "store/objects.json",
+    "store/registrations.json",
+    "store/grants.json",
+];
 
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
 // ---- fixtures: a store without the JS runner ----------------------------------------------------
 
-/// A stopped store root with every artifact and a page-token key, built once per test run.
+/// A stopped data directory with every store artifact and a page-token key, built once per test run.
 fn base_store() -> &'static Path {
     static BASE: OnceLock<PathBuf> = OnceLock::new();
     BASE.get_or_init(|| {
@@ -1023,19 +1059,20 @@ fn base_store() -> &'static Path {
         assert_eq!(h.put_binary("/v1/blobs/b", b"binary-base") / 100, 2);
         h.stop();
         let _ = std::fs::remove_dir_all(p.join("locks"));
+        let _ = std::fs::remove_dir_all(p.join("store/locks"));
         for n in ["deployments.json", "objects.json", "registrations.json", "grants.json"] {
-            if !p.join(n).exists() {
-                std::fs::write(p.join(n), "[]").unwrap();
+            if !p.join("store").join(n).exists() {
+                std::fs::write(p.join("store").join(n), "[]").unwrap();
             }
         }
-        if !p.join("page-token.key").exists() {
-            std::fs::write(p.join("page-token.key"), [7u8; 32]).unwrap();
+        if !p.join(PAGE_KEY).exists() {
+            std::fs::write(p.join(PAGE_KEY), [7u8; 32]).unwrap();
         }
         p
     })
 }
 
-/// A private copy of the base store with no `locks/` directory.
+/// A private copy of the base data directory with no `locks/` directory.
 fn fresh_store() -> tempfile::TempDir {
     let d = private_tempdir::private_tempdir();
     let st = Command::new("cp")
@@ -1049,15 +1086,15 @@ fn fresh_store() -> tempfile::TempDir {
 }
 
 fn with_extra(d: &Path, name: &str) {
-    std::fs::write(d.join("state").join(format!("{name}.json")), r#"{"x":"1"}"#).unwrap();
+    std::fs::write(d.join("store/state").join(format!("{name}.json")), r#"{"x":"1"}"#).unwrap();
 }
 
 fn is_art(k: &str, with_key: bool) -> bool {
-    (with_key && k == "page-token.key")
+    (with_key && k == PAGE_KEY)
         || ARTIFACTS.iter().any(|a| k == *a || k == format!("{a}/") || k.starts_with(&format!("{a}/")))
 }
 
-/// The store artifacts under `dir` (and `page-token.key` with `with_key`).
+/// The store artifacts under `dir` (and `store/page-token.key` with `with_key`).
 fn art(dir: &Path, with_key: bool) -> Tree {
     tree(dir, true).into_iter().filter(|(k, _)| is_art(k, with_key)).collect()
 }
@@ -1114,6 +1151,7 @@ fn tree_nf(dir: &Path) -> Tree {
 
 fn mv(from: &Path, to: &Path) {
     if exists(from) {
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::rename(from, to).unwrap_or_else(|e| panic!("setup rename {} -> {}: {e}", from.display(), to.display()));
     }
 }
@@ -1295,11 +1333,11 @@ fn build_state(dp: &Path, s: &Path, st: &St) {
             mv(&staging.join(n), &dp.join(n));
         }
     };
-    // The rollback undoes phase B: everything but format.json, newest first, then format.json.
+    // The rollback undoes phase B: everything but store/format.json, newest first, then store/format.json.
     let unwind = |j: usize, m: usize| {
-        let mut order: Vec<&str> = staged.iter().copied().take(j).filter(|n| *n != "format.json").rev().collect();
+        let mut order: Vec<&str> = staged.iter().copied().take(j).filter(|n| *n != "store/format.json").rev().collect();
         if j > 0 {
-            order.push("format.json");
+            order.push("store/format.json");
         }
         for n in order.iter().take(m) {
             mv(&dp.join(n), &staging.join(n));
@@ -1659,7 +1697,8 @@ fn i3_restore_into_a_directory_that_is_neither_a_store_nor_empty_is_exit_2() {
     std::fs::create_dir(allowed.path().join("snapshots")).unwrap();
     std::fs::create_dir(allowed.path().join("pre-restore-5")).unwrap();
     std::fs::create_dir(allowed.path().join(".restore-staging-5")).unwrap();
-    std::fs::write(allowed.path().join("page-token.key"), [1u8; 32]).unwrap();
+    std::fs::create_dir(allowed.path().join("store")).unwrap();
+    std::fs::write(allowed.path().join(PAGE_KEY), [1u8; 32]).unwrap();
     let ok = restore(allowed.path(), &s);
     assert_eq!(ok.code, 0, "control: only allowed entries: {}", ok.dump());
 
@@ -1691,7 +1730,14 @@ fn i3_restore_creates_a_missing_data_directory() {
     assert!(!dp.exists(), "checkpoint does not create the data directory");
     let o = restore(&dp, &s);
     assert_eq!(o.code, 0, "{}", o.dump());
-    assert!(dp.join("format.json").is_file(), "the store is in place: {:?}", names(&dp));
+    assert!(dp.join("store/format.json").is_file(), "the store is in place: {:?}", names(&dp));
+    // Without the key the data refuses, naming the case (ADR-0173 D3).
+    match spawn(&dp, INPROC, None) {
+        Outcome::Booted(_) => panic!("a host booted over restored data with no identity key"),
+        Outcome::Exited { stderr, .. } => assert!(stderr.contains("identity key that is missing"), "{stderr}"),
+    }
+    // The key is not in the snapshot; the operator puts the deployment's key on the new volume (ADR-0173 D3).
+    std::fs::copy(base_store().join("identity.key"), dp.join("identity.key")).unwrap();
     let h = boot(&dp, INPROC);
     let (c, b) = h.get("/v1/things/a");
     assert!(c == 200 && b.contains("base"), "the restored data is served: {c} {b}");
@@ -1913,11 +1959,11 @@ fn m9_the_commands_use_the_servers_477_message() {
 fn m10_the_checkpoint_directory_is_checked_before_it_is_created() {
     let d = fresh_store();
     for sub in ["blobs/ckpt", "state/a/b"] {
-        let bad = d.path().join(sub);
+        let bad = d.path().join("store").join(sub);
         let o = run(&["checkpoint"], Some(d.path()), &[("RESTACT_CHECKPOINT_DIR", bad.to_str().unwrap())], None);
         assert_eq!(o.code, 2, "{sub}: {}", o.dump());
         assert!(!bad.exists(), "{sub}: the directory was created inside the store artifacts");
-        assert!(!d.path().join(sub.split('/').next().unwrap()).join(sub.split('/').nth(1).unwrap()).exists());
+        assert!(!d.path().join("store").join(sub.split('/').next().unwrap()).join(sub.split('/').nth(1).unwrap()).exists());
     }
 }
 
@@ -1952,7 +1998,7 @@ fn m11_checkpoint_escapes_the_paths_it_prints() {
     let o = run(&["checkpoint", "--out", evil.to_str().unwrap()], Some(d.path()), &[], None);
     assert_eq!(o.code, 2, "{}", o.dump());
     one_clean_line("checkpoint --out existing", &o);
-    let o = run(&["checkpoint"], Some(d.path()), &[("RESTACT_CHECKPOINT_DIR", d.path().join("blobs").join("evil\nX\u{1b}[0m").to_str().unwrap())], None);
+    let o = run(&["checkpoint"], Some(d.path()), &[("RESTACT_CHECKPOINT_DIR", d.path().join("store/blobs").join("evil\nX\u{1b}[0m").to_str().unwrap())], None);
     assert_eq!(o.code, 2, "{}", o.dump());
     one_clean_line("checkpoint dir inside the artifacts", &o);
 }
@@ -1986,7 +2032,7 @@ fn partial_a_snapshot_is_named_only_when_it_is_whole() {
     for use_out in [false, true] {
         let d = fresh_store();
         for n in 0..8000 {
-            std::fs::write(d.path().join("state").join(format!("filler-{n}.json")), r#"{"a":"b"}"#).unwrap();
+            std::fs::write(d.path().join("store/state").join(format!("filler-{n}.json")), r#"{"a":"b"}"#).unwrap();
         }
         let work = private_tempdir::private_tempdir();
         let (watch, out) = if use_out {
@@ -2008,7 +2054,7 @@ fn partial_a_snapshot_is_named_only_when_it_is_whole() {
                             i2.store(true, Ordering::SeqCst);
                         } else if n.starts_with("checkpoint-") || n == "S" {
                             let p = e.path();
-                            if !p.join("CHECKPOINT.json").is_file() || !p.join("format.json").is_file() {
+                            if !p.join("CHECKPOINT.json").is_file() || !p.join("store/format.json").is_file() {
                                 b2.lock().unwrap().push(format!("{n} was visible without its stamp"));
                             }
                         }
@@ -2225,7 +2271,7 @@ fn m3_an_in_memory_host_does_not_sweep_partials() {
 fn endpoint_names_a_snapshot_only_when_whole(env: &[(&str, &str)]) {
     let d = fresh_store();
     for n in 0..8000 {
-        std::fs::write(d.path().join("state").join(format!("filler-{n}.json")), r#"{"a":"b"}"#).unwrap();
+        std::fs::write(d.path().join("store/state").join(format!("filler-{n}.json")), r#"{"a":"b"}"#).unwrap();
     }
     let cfg: Vec<(&str, &str)> = env.iter().chain([("RESTACT_ADMIN_CHECKPOINT", "public")].iter()).copied().collect();
     let h = boot(d.path(), &cfg);

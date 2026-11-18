@@ -53,6 +53,11 @@ nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g"
 # Exact-match: the self path is a single scalar, so most assertions can pin the WHOLE
 # response rather than a substring (`sp/a1` is a substring of `sp/a12`).
 exact() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
+# A verb reads a principal as a pairwise identifier, not the real name (ADR-0173 D4): relations, not literals.
+jf() { python3 -c 'import sys,json; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1"; }
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
+same() { [ "$2" = "$3" ] && ok "$1" || bad "$1 — '$2' vs '$3'"; }
+differ() { [ "$2" != "$3" ] && ok "$1" || bad "$1 — both are '$2'"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
@@ -169,8 +174,14 @@ else
   RAO='function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }'
   code "alice deploys rao/{id}:where runs_as=owner" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner&exec=public&$WALL"
   # bob invokes: the principal becomes alice (setuid), the bound object stays bob's URL.
-  exact "bob's invoke runs as alice but reads rao/x1" '{"p":"rao/x1","as":"alice"}' "${BOB[@]}" "$B/v1/rao/x1:where"
-  exact "alice's own invoke reads rao/x2"             '{"p":"rao/x2","as":"alice"}' "${A[@]}"  "$B/v1/rao/x2:where"
+  code "alice deploys rao/{id}:plain (no switch)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:plain&kind=function&lang=text/javascript&exec=public&$WALL"
+  r1="$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:where")"; r2="$(curl -gs "${A[@]}" "$B/v1/rao/x2:where")"; rp="$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:plain")"
+  same "bob's invoke reads rao/x1" 'rao/x1' "$(jf p <<<"$r1")"
+  same "alice's own invoke reads rao/x2" 'rao/x2' "$(jf p <<<"$r2")"
+  is_pw "bob's switched frame reads a pairwise identifier" "$(jf as <<<"$r1")"
+  same "bob's switched frame reads what alice reads" "$(jf as <<<"$r2")" "$(jf as <<<"$r1")"
+  is_pw "bob's unswitched call reads a pairwise identifier" "$(jf as <<<"$rp")"
+  differ "control: bob unswitched reads other than the owner's frame" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"

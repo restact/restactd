@@ -21,7 +21,7 @@
 //! `405 Method Not Allowed` — no bespoke handling needed here for that half of D2.
 //!
 //! Authentication (D3) is the host's OWN identity chain, run per call inside
-//! [`RestactMcpServer::call_tool_impl`] via `authenticate_request` — the exact
+//! [`RestactMcpServer::call_tool_core`] via `authenticate_request` — the exact
 //! function `handle_v1`'s HTTP dispatch calls for every `/v1` request — over
 //! headers recovered from the HTTP request `rmcp` threads into
 //! `RequestContext::extensions` (`extract_headers`). Path-scoped sub-tokens
@@ -120,20 +120,25 @@ const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// A `POST /mcp` JSON-RPC body that repeats a member name in any object (a tool call's
 /// `arguments` included) is refused before rmcp parses it, with HTTP 400 and a JSON-RPC
 /// parse error: rmcp would otherwise keep the last of a repeated name. The validator builds
-/// no value. It scans only a request that would reach rmcp's parse (`Content-Type:
-/// application/json`, an `Accept` naming both JSON and an event stream, a body within
-/// `MCP_MAX_BODY_BYTES`); anything else goes to rmcp unchanged, so it answers its own
-/// 406/415/413. A body that is not JSON at all is left to rmcp's own answer.
+/// no value. Every `POST` is scanned whatever its headers say (rmcp matches media types and
+/// `Accept` values more loosely than a header test here could, so a narrower scan would leave
+/// bodies rmcp still parses unchecked); rmcp still answers 406/415 from the headers, and a
+/// body that is not JSON is left to its own answer. A declared length over `MCP_MAX_BODY_BYTES`
+/// is a 413 here, and so is a body that outgrows it, so a read failure never reaches rmcp
+/// (which would answer it with a 500).
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::header;
-    let h = req.headers();
-    let text = |n| h.get(n).and_then(|v| v.to_str().ok());
-    let reaches_parse = req.method() == axum::http::Method::POST
-        && text(header::ACCEPT).is_some_and(|a| a.contains("application/json") && a.contains("text/event-stream"))
-        && text(header::CONTENT_TYPE).is_some_and(|c| c.starts_with("application/json"))
-        && text(header::CONTENT_LENGTH).and_then(|l| l.parse::<usize>().ok()).is_none_or(|l| l <= MCP_MAX_BODY_BYTES);
-    if !reaches_parse {
+    if req.method() != axum::http::Method::POST {
         return next.run(req).await;
+    }
+    let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|l| l.parse::<usize>().ok());
+    if declared.is_some_and(|l| l > MCP_MAX_BODY_BYTES) {
+        return crate::http_util::problem(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "payload-too-large",
+            "request body too large".into(),
+            "mcp",
+        );
     }
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
@@ -208,6 +213,15 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
         .unwrap_or_default()
 }
 
+/// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
+fn cancelled() -> McpError {
+    McpError::internal_error("the request was cancelled", None)
+}
+
+fn cancelled_result() -> CallToolResult {
+    CallToolResult::structured_error(problem_value(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the request was cancelled".into(), ""))
+}
+
 /// Convert a host HTTP response into an MCP tool result (D6.3: host refusals
 /// surface as tool errors carrying the `problem+json` machinery's own
 /// information, never fabricated success or silent empties) — the ONE
@@ -223,7 +237,8 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
 /// `audio` block for those types, otherwise an embedded blob resource at `uri`, the URL of the
 /// equivalent HTTP request. A failure whose body is a JSON object is a structured tool error;
-/// any other failure body is a text error.
+/// any other failure body is a text error. A response marked `HttpVerbResponse` takes
+/// `http_verb_result`'s envelope instead (ADR-0161 D15).
 async fn response_to_tool_result(
     resp: axum::response::Response,
     version: Option<&ProtocolVersion>,
@@ -231,6 +246,8 @@ async fn response_to_tool_result(
 ) -> CallToolResult {
     let status = resp.status();
     let undeclared = resp.extensions().get::<crate::invoke::UndeclaredMediaType>().is_some();
+    let http_verb = resp.extensions().get::<crate::invoke::HttpVerbResponse>().is_some();
+    let location = resp.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
     let content_type = resp
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -239,6 +256,9 @@ async fn response_to_tool_result(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
+    if http_verb {
+        return http_verb_result(status, location, content_type.filter(|_| !undeclared), &bytes, uri);
+    }
     if status.is_success() {
         return success_result(&bytes, content_type.as_deref(), undeclared, version, uri);
     }
@@ -251,14 +271,88 @@ async fn response_to_tool_result(
     }
 }
 
-fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
+fn media_essence(content_type: &str) -> String {
+    content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn is_json_essence(essence: &str) -> bool {
+    essence == "application/json" || essence.ends_with("+json")
+}
+
+/// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
+/// `{status, location?, body?}` at every status, a tool error from 400, the lead sentence, then the body
+/// as text, or as one base64 item when it is not UTF-8.
+fn http_verb_result(status: StatusCode, location: Option<String>, content_type: Option<String>, bytes: &[u8], uri: &str) -> CallToolResult {
+    let code = status.as_u16();
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = &location {
+        envelope.insert("location".into(), serde_json::json!(l));
+    }
+    // A body that is not UTF-8 has no `body` member; its bytes ride base64 in a second content item.
+    let utf8 = std::str::from_utf8(bytes).ok();
+    if let (false, Some(text)) = (bytes.is_empty(), utf8) {
+        let is_json = content_type.as_deref().map(media_essence).is_some_and(|e| is_json_essence(&e));
+        // A repeated member name leaves `body` as the exact text, so no two readers of one result disagree.
+        let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
+        envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.to_string())));
+    }
+    let error = code >= 400;
+    let mut lead = format!("the verb answered {code}");
+    if let Some(l) = &location {
+        lead.push_str(&format!("; Location: {l}"));
+    }
+    if error {
+        lead.push_str("; its content follows (the verb's own, not a refusal of the server)");
+    }
+    let mut content = vec![ContentBlock::text(lead)];
+    match (bytes.is_empty(), utf8) {
+        (true, _) => {}
+        (false, Some(text)) => content.push(ContentBlock::text(text.to_string())),
+        (false, None) => content.push(binary_block(bytes, content_type.as_deref(), uri)),
+    }
+    let mut result = if error { CallToolResult::error(content) } else { CallToolResult::success(content) };
+    result.structured_content = Some(Value::Object(envelope));
+    let mut meta = serde_json::Map::new();
+    meta.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = location {
+        meta.insert("location".into(), serde_json::json!(l));
+    }
+    if let Some(c) = content_type {
+        meta.insert("contentType".into(), serde_json::json!(c));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("restact/http-response".into(), Value::Object(meta));
+    result.meta = Some(rmcp::model::MetaObject(m));
+    result
+}
+
+/// The base64 item for bytes that are not UTF-8: image and audio by media type, else a blob resource at the
+/// route's URI. As the bridge's `body_result` does, an octet-stream type of any spelling is the bare type.
+fn binary_block(bytes: &[u8], content_type: Option<&str>, uri: &str) -> ContentBlock {
     use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
+    let mime = essence.as_deref().unwrap_or("application/octet-stream");
+    if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
+        ContentBlock::image(data, mime)
+    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
+        ContentBlock::audio(data, mime)
+    } else {
+        // Any other declared type keeps its own Content-Type, parameters included.
+        let mime = match essence.as_deref() {
+            None | Some("application/octet-stream") => "application/octet-stream",
+            Some(_) => content_type.map(str::trim).unwrap_or("application/octet-stream"),
+        };
+        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
+    }
+}
+
+fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
     // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
     let content_type = if undeclared { None } else { content_type };
-    let essence = content_type
-        .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty());
-    let is_json = undeclared || essence.as_deref().is_some_and(|e| e == "application/json" || e.ends_with("+json"));
+    let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
+    let is_json = undeclared || essence.as_deref().is_some_and(is_json_essence);
     let textual = match essence.as_deref() {
         None => true,
         Some(e) => {
@@ -284,18 +378,7 @@ fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, ve
             return CallToolResult::success(vec![ContentBlock::text(text)]);
         }
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mime = essence.as_deref().unwrap_or("application/octet-stream");
-    let block = if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
-        ContentBlock::image(data, mime)
-    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
-        ContentBlock::audio(data, mime)
-    } else {
-        // The resource keeps the response's own Content-Type, parameters included.
-        let mime = content_type.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("application/octet-stream");
-        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
-    };
-    CallToolResult::success(vec![block])
+    CallToolResult::success(vec![binary_block(bytes, content_type, uri)])
 }
 
 /// Percent-encode a route or object path for a resource uri: everything a URL path cannot carry
@@ -528,7 +611,28 @@ impl RestactMcpServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let headers = extract_headers(&context.extensions);
-        let version = context.protocol_version();
+        let deadline = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
+            .map(|d| d.0);
+        self.call_tool_core(params, headers, context.protocol_version(), deadline, &context.ct).await
+    }
+
+    /// The body of `tools/call` without the rmcp context, so a test can drive it with a token of its own.
+    /// `ct` is cancelled when the client's `POST /mcp` is dropped (ADR-0175 decision 7).
+    async fn call_tool_core(
+        &self,
+        params: CallToolRequestParams,
+        headers: axum::http::HeaderMap,
+        version: Option<ProtocolVersion>,
+        deadline: Option<std::time::Instant>,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        // A call cancelled before it starts takes no permit and reads nothing; its result goes nowhere.
+        if ct.is_cancelled() {
+            return Err(cancelled());
+        }
 
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
@@ -573,14 +677,19 @@ impl RestactMcpServer {
         // carries onto it via the log appender's own extension walk.
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
+        // The refusals above can await, so look again before the first tool runs.
+        if ct.is_cancelled() {
+            return Err(cancelled());
+        }
         match name {
             INVOKE_VERB_TOOL => {
                 let origin = request_origin(&headers);
-                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin).await
+                // `ct` is not passed on: an invocation that has started runs to its own end.
+                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
             }
-            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
-            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
-            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers)).await),
+            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers), ct).await),
+            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
+            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
             other => Err(McpError::invalid_params(
                 format!("unknown tool '{other}'"),
                 None,
@@ -588,6 +697,7 @@ impl RestactMcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_verb(
         &self,
         args: JsonObject,
@@ -596,6 +706,7 @@ impl RestactMcpServer {
         deleg: Option<crate::delegation::Delegation>,
         version: Option<&ProtocolVersion>,
         origin: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -607,7 +718,8 @@ impl RestactMcpServer {
                 None,
             ));
         };
-        let route = route.to_string();
+        // The `a/:x` spelling is the route `a:x`, as on `/v1`.
+        let route = crate::registry::join_verb_alias(route).into_owned();
 
         // HTTP parity (ADR-0138 D7): a dot segment is `400 invalid-input`, an unaddressable route
         // `404 not-found`, a route that resolves to no verb `404 verb-not-deployed`.
@@ -649,8 +761,16 @@ impl RestactMcpServer {
         // `deleg` is always `None` here today (D7 refuses the facet under delegation
         // above); it is threaded so that relaxing that refusal (#265, the single
         // /mcp program) cannot hand a native verb the raw delegated bearer.
-        let header_vec = crate::collect_request_headers(&headers, &deleg);
-        let resp = if kind == VerbKind::Function {
+        // An HTTP verb runs through its own path and sees none of this request's header fields: the
+        // synthetic request carries only the kind's method (ADR-0161 D15).
+        let resp = if crate::invoke::is_http_route(&self.state, &route) {
+            let actor = deleg.as_ref().map(|d| d.actor.clone());
+            if kind == VerbKind::Function {
+                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor, deadline).await
+            } else {
+                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor, deadline).await
+            }
+        } else if kind == VerbKind::Function {
             invoke_op(
                 &self.state,
                 &route,
@@ -658,30 +778,55 @@ impl RestactMcpServer {
                 principal,
                 body,
                 crate::Preconditions::default(),
-                header_vec,
+                crate::collect_request_headers(&headers, &deleg),
                 deleg.as_ref().map(|d| d.actor.clone()),
+                deadline,
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
+            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }
 
-    fn list_verbs(&self, principal: &Principal) -> CallToolResult {
-        let verbs: Vec<Value> = crate::discovery::visible_descriptors(&self.state, principal)
-            .iter()
-            .map(|vi| {
-                serde_json::json!({
-                    "route": vi.route,
-                    "verb": crate::discovery::verb_descriptor_redacted(&self.state, vi),
+    async fn list_verbs(&self, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
+        // ADR-0175: the read permit moves into the blocking task; a refusal is a structured tool error.
+        let permit = tokio::select! {
+            biased;
+            _ = ct.cancelled() => return cancelled_result(),
+            r = self.state.acquire_read(principal, "") => match r {
+                Ok(p) => p,
+                Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/.well-known/restact")).await,
+            },
+        };
+        let (st, pr) = (self.state.clone(), principal.clone());
+        let verbs: Vec<Value> = match crate::invoke::run_blocking_read(permit, move || {
+            crate::discovery::visible_descriptors(&st, &pr)
+                .iter()
+                .map(|vi| {
+                    serde_json::json!({
+                        "route": vi.route,
+                        "verb": crate::discovery::verb_descriptor_redacted(vi),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(j) => {
+                return CallToolResult::structured_error(problem_value(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("verb-listing task failed: {j}"),
+                    "",
+                ))
+            }
+        };
         CallToolResult::structured(serde_json::json!({ "verbs": verbs }))
     }
 
-    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
+    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
         let prefix = args
             .get("prefix")
             .and_then(Value::as_str)
@@ -701,15 +846,35 @@ impl RestactMcpServer {
             Some(i) => prefix.split_at(i + 1),
             None => ("", prefix.as_str()),
         };
-        let resp = list_objects_op(
-            &self.state,
-            principal,
-            page_size,
-            page_token.as_deref(),
-            None,
-            None,
-            (!head.is_empty()).then_some(head),
-        );
+        let permit = tokio::select! {
+            biased;
+            _ = ct.cancelled() => return cancelled_result(),
+            r = self.state.acquire_read(principal, "") => match r {
+                Ok(p) => p,
+                Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/v1")).await,
+            },
+        };
+        let (st, pr, head_owned) = (self.state.clone(), principal.clone(), head.to_string());
+        let resp = crate::invoke::run_blocking_read(permit, move || {
+            list_objects_op(
+                &st,
+                &pr,
+                page_size,
+                page_token.as_deref(),
+                None,
+                None,
+                (!head_owned.is_empty()).then_some(head_owned.as_str()),
+            )
+        })
+        .await
+        .unwrap_or_else(|j| {
+            crate::http_util::problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("object-listing task failed: {j}"),
+                "",
+            )
+        });
         let result = response_to_tool_result(resp, version, &format!("{origin}/v1")).await;
         if tail.is_empty() {
             result
@@ -718,7 +883,7 @@ impl RestactMcpServer {
         }
     }
 
-    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
+    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return CallToolResult::structured_error(problem_value(
                 StatusCode::BAD_REQUEST,
@@ -727,18 +892,42 @@ impl RestactMcpServer {
                 "",
             ));
         };
-        let resp = data_plane_op(
-            &self.state,
-            path,
-            &Method::GET,
-            principal,
-            Bytes::new(),
-            crate::Preconditions::default(),
-            None,
-            false,
-            crate::ancestry_guard::CreateOrigin::REQUEST,
-        );
-        response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')))).await
+        // The same admission as a data-plane GET (ADR-0144): the per-principal slot first, then a wasm
+        // permit, with the read on the blocking pool holding both until it ends.
+        let route_uri = format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')));
+        let slot = match self.state.principal_inflight.try_acquire(&self.state, principal, path) {
+            Ok(s) => s,
+            Err(resp) => return response_to_tool_result(resp, version, &route_uri).await,
+        };
+        let (st, p, pr) = (self.state.clone(), path.to_string(), principal.clone());
+        // Only the wait for the permit ends on cancellation; a taken permit runs its read to the end.
+        let Some(permit) = crate::invoke::acquire_wasm_permit_cancellable(&self.state.wasm_limiter, ct).await else {
+            return cancelled_result();
+        };
+        let resp = crate::invoke::run_with_permit(permit, move || {
+            let _slot = slot;
+            data_plane_op(
+                &st,
+                &p,
+                &Method::GET,
+                &pr,
+                Bytes::new(),
+                crate::Preconditions::default(),
+                None,
+                false,
+                crate::ancestry_guard::CreateOrigin::REQUEST,
+            )
+        })
+        .await
+        .unwrap_or_else(|j| {
+            crate::http_util::problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("data-plane task failed: {j}"),
+                path,
+            )
+        });
+        response_to_tool_result(resp, version, &route_uri).await
     }
 }
 
@@ -779,6 +968,8 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::tests::http_tests::{fresh_state, mk_state, with_mcp_enabled};
+    use super::RestactMcpServer;
+    use rmcp::model::{CallToolRequestParams, ProtocolVersion};
     use crate::policy::Policy;
     use crate::store::MemStore;
     use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
@@ -1732,6 +1923,33 @@ mod tests {
         );
     }
 
+    /// A call whose token is already cancelled does not dispatch: no store read, no permit taken. An rmcp
+    /// `RequestContext` cannot be built in a test, so this drives the core `call_tool_impl` hands off to.
+    #[tokio::test]
+    async fn a_call_cancelled_before_dispatch_reads_nothing_and_takes_no_permit() {
+        let (state, store) = crate::tests::read_limiter_tests::built(false, 2, None, std::time::Duration::from_secs(1));
+        let server = RestactMcpServer { state: state.clone(), recognises_delegation: false };
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let wasm_free = state.wasm_limiter.available_permits();
+        store.record_reads();
+        for (name, args) in [
+            ("list_objects", json!({})),
+            ("list_verbs", json!({})),
+            ("get_object", json!({"path": "doc"})),
+            ("invoke_verb", json!({"route": "gate:run"})),
+        ] {
+            let params = CallToolRequestParams::new(name.to_string()).with_arguments(args.as_object().unwrap().clone());
+            let r = server
+                .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, &ct)
+                .await;
+            assert!(r.is_err(), "{name}: a cancelled call must not dispatch");
+        }
+        assert!(store.recorded_reads().is_empty(), "a cancelled call read the store: {:?}", store.recorded_reads());
+        assert_eq!(state.read_limiter.available().0, 2);
+        assert_eq!(state.wasm_limiter.available_permits(), wasm_free);
+    }
+
     // ---- D4: list_objects / get_object -----------------------------------
 
     #[tokio::test]
@@ -2024,5 +2242,66 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "listed origin: {b}");
         let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://evil.example")]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "unlisted origin: {b}");
+    }
+
+    /// A state whose request-body budget is `cap` bytes.
+    fn with_budget(state: Arc<AppState>, cap: usize) -> Arc<AppState> {
+        let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+        st.body_budget = Some(Arc::new(crate::body_budget::BodyBudget::new(cap)));
+        Arc::new(st)
+    }
+
+    fn mcp_post(content_type: &str, accept: &[&str], body: Body, len: Option<usize>) -> Request<Body> {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, content_type)
+            .header("mcp-protocol-version", TEST_PROTOCOL_VERSION);
+        for a in accept {
+            b = b.header(header::ACCEPT, *a);
+        }
+        if let Some(n) = len {
+            b = b.header(header::CONTENT_LENGTH, n);
+        }
+        b.body(body).unwrap()
+    }
+
+    const REPEATED: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"a":1,"a":2}}}"#;
+
+    #[tokio::test]
+    async fn mcp_post_declaring_over_the_cap_is_413_without_reaching_rmcp() {
+        let state = with_mcp_enabled(fresh_state());
+        let req = mcp_post("application/json", &["application/json, text/event-stream"], Body::from(vec![b' '; 16]), Some(super::MCP_MAX_BODY_BYTES + 1));
+        let (s, v) = send(&state, req).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    }
+
+    #[tokio::test]
+    async fn mcp_repeated_member_is_refused_whatever_the_header_casing_or_accept_layout() {
+        let state = with_mcp_enabled(fresh_state());
+        for (ct, accept) in [
+            ("Application/JSON", vec!["application/json, text/event-stream"]),
+            ("application/json", vec!["Application/JSON", "Text/Event-Stream"]),
+            ("application/json", vec!["application/json", "text/event-stream"]),
+        ] {
+            let (s, v) = send(&state, mcp_post(ct, &accept, Body::from(REPEATED), None)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{ct} {accept:?}: {v}");
+            assert_eq!(v["error"]["code"], -32700, "{ct} {accept:?}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_body_refused_part_way_by_the_budget_is_503_not_500() {
+        let state = with_budget(with_mcp_enabled(fresh_state()), 64 * 1024);
+        let held = state.body_budget.clone().unwrap().charge();
+        assert!(held.try_add(60 * 1024));
+        for ct in ["application/json", "Application/JSON"] {
+            let frames: Vec<Result<axum::body::Bytes, std::io::Error>> =
+                (0..4).map(|_| Ok(axum::body::Bytes::from(vec![b' '; 8 * 1024]))).collect();
+            let body = Body::from_stream(futures_util::stream::iter(frames));
+            let (s, v) = send(&state, mcp_post(ct, &["application/json, text/event-stream"], body, None)).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ct}: {v}");
+        }
     }
 }

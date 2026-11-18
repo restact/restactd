@@ -10,6 +10,9 @@ use super::*;
 use crate::executors::Executor;
 
 impl Executor for WasmtimeExecutor {
+    fn identity_disclosed(&self) -> bool {
+        self.ctx.identity.disclose_real
+    }
     fn deploy(
         &self,
         route: &str,
@@ -37,6 +40,25 @@ impl Executor for WasmtimeExecutor {
         opts: &DeployOptions,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         WasmtimeExecutor::prepare_deploy(self, route, bytes, want_wasm, opts)
+    }
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        WasmtimeExecutor::deploy_compiler(self)
+    }
+    fn precheck_deploy(&self, route: &str, opts: &DeployOptions) -> std::result::Result<(), DeployError> {
+        WasmtimeExecutor::precheck_deploy(self, route, opts)
+    }
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        component: wasmtime::component::Component,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        WasmtimeExecutor::prepare_wasm_with(self, route, bytes, opts, Some(component))
+    }
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {
+        self.ctx.seams.pass(crate::compile_cache::GateStage::InClosure);
     }
     fn commit_deploy(
         &self,
@@ -77,6 +99,16 @@ impl Executor for WasmtimeExecutor {
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         WasmtimeExecutor::invoke(self, route, required, principal, input)
+    }
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> std::result::Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        WasmtimeExecutor::invoke_http(self, route, required, principal, input, entry)
     }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
@@ -155,6 +187,34 @@ impl Executor for WasmtimeExecutor {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         WasmtimeExecutor::set_policy(self, route, policy, deployed_by, via)
+    }
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        WasmtimeExecutor::set_policy_hinted(self, route, policy, deployed_by, via, hint)
+    }
+    fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
+        self.ctx.compile_sched.clone()
+    }
+    fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        WasmtimeExecutor::plan_policy_digest(self, route)
+    }
+    fn plan_rollback_digest(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
+        WasmtimeExecutor::plan_rollback_digest(self, route, target_sha256, target_source_sha256, target_source_media_type)
+    }
+    fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        WasmtimeExecutor::read_stored_blob(self, digest)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         WasmtimeExecutor::verb_props(self, route)

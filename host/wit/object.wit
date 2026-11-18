@@ -164,6 +164,19 @@ interface object {
     /// `shared`-scoped properties.
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
 
+    /// Set data property `name` of `this` to the text of the runs-as principal's
+    /// REAL subject (feature `object-set-subject`). It is a `set` of that value
+    /// by the same code: the same grant, purity (`forbidden-side-effect`), ACL,
+    /// `final`, size and quota checks apply. Nothing of the subject is returned,
+    /// but the property then holds it for every reader of it, this verb included.
+    /// An anonymous principal has no subject: the call answers the first refusal
+    /// a `set` of an empty text would, else `forbidden`, and writes nothing.
+    set-subject: func(name: string) -> result<_, invocation-error>;
+
+    /// `set-subject` for ANOTHER object by path, under the same cross-object
+    /// write-policy intersection as `set-at`.
+    set-subject-at: func(path: string, name: string) -> result<_, invocation-error>;
+
     /// The shape of an object as visible to this verb: the data property names it
     /// may read, the direct child object paths it may read, and the verb names
     /// invokable on it. See `shape`/`shape-at` (`list` is a reserved WIT keyword).

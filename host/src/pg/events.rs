@@ -291,7 +291,7 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
         Ok(rows) => {
             let trimmed_to = rows.first().map(|r| r.0).unwrap_or(0);
             if *last_seen > 0 && trimmed_to > *last_seen {
-                bus.signal_gap((trimmed_to - *last_seen) as u64);
+                bus.signal_gap((trimmed_to - *last_seen) as u64, trimmed_to as u64);
             }
             *last_seen = (*last_seen).max(trimmed_to);
             for (_, seq, topic, name, data, read) in rows {
@@ -310,7 +310,7 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                     // Drained rather than published here: the delivery gates hold it to the topic's floor, which the
                     // drain does not read (it runs on the PostgreSQL runtime and a store call would stall it).
                     let late = Some(Arc::new(std::sync::OnceLock::new()));
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late });
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late, trimmed_to: 0 });
                     *last_seen = seq;
                 }
             }
@@ -854,9 +854,24 @@ mod tests {
         v.into_iter().map(|s| s as u64).collect()
     }
 
+    /// What `drain` reads from: the bus's live receiver or the global tap.
+    trait Recv {
+        async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError>;
+    }
+    impl Recv for crate::events::LiveReceiver {
+        async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError> {
+            crate::events::LiveReceiver::recv(self).await
+        }
+    }
+    impl Recv for tokio::sync::broadcast::Receiver<Event> {
+        async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError> {
+            tokio::sync::broadcast::Receiver::recv(self).await
+        }
+    }
+
     /// Everything a live receiver gets until `last` arrives (plus a short grace for a trailing frame):
     /// whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
-    async fn drain(rx: &mut tokio::sync::broadcast::Receiver<Event>, last: u64) -> (bool, Vec<u64>) {
+    async fn drain(rx: &mut impl Recv, last: u64) -> (bool, Vec<u64>) {
         use tokio::sync::broadcast::error::RecvError;
         let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
         loop {
@@ -1054,6 +1069,38 @@ mod tests {
                     }
                 }
             }
+        })
+        .await;
+    }
+
+    /// A stream that opens on a node whose drain has not caught up with the log gets each retained event
+    /// once, from its replay, and no `gap` for the rows the log trimmed before the stream's snapshot: the
+    /// drain's catch-up reaches the stream's receiver afterwards, and every frame in it is already covered.
+    /// Kills: no snapshot-head filter on live delivery; a drain gap that ignores what the replay covered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_late_drain_adds_nothing_to_a_stream_whose_replay_covers_the_log() {
+        with_scratch_db_nodes(2, bounds(1 << 30, 3), |pg, url| async move {
+            let other = node(&url, bounds(1 << 30, 3));
+            let bus = EventBus::new();
+            bus.set_transport(pg.event_transport.clone());
+            let pool = pg.event_transport.backend.pool();
+            // This node is caught up to a seed event, then the peer publishes past the cap.
+            let seed = other.event_transport.publish("pgev/seed", "e", "{}", None);
+            let mut last_seen = seed as i64;
+            let topic = "pgev/late";
+            for i in 0..6 {
+                other.event_transport.publish(topic, &format!("e{i}"), "{}", None);
+            }
+            let mut sub = bus.subscribe_live(topic, 0).expect("head");
+            assert_eq!(sub.replay.len(), 3, "the replay is the retained rows");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let mut shown = Vec::new();
+            while let Ok(ev) = sub.rx.try_recv() {
+                if bus.live_floor_refusal(&ev, crate::events::live_head_for(&ev, sub.head, sub.pre_head)).is_none() {
+                    shown.push((ev.seq, ev.name));
+                }
+            }
+            assert!(shown.is_empty(), "the drain repeated or gapped what the replay covered: {shown:?}");
         })
         .await;
     }
@@ -1969,11 +2016,27 @@ mod tests {
                 .execute(&mut admin)
                 .await
                 .expect("deadlock_timeout");
-            let pg = node(&url, big_bounds());
+            // A reset holds the pool's other connections behind its locks, and a loaded machine stretches it. So
+            // the acquire, statement and op limits are all raised (statement below op, as in the host); a deadlock
+            // still fails in 20 ms.
+            let pg = crate::pg::test_support::connect_with_env(
+                &url,
+                &[
+                    ("RESTACT_PG_OP_TIMEOUT_MS", "120000"),
+                    ("RESTACT_PG_STATEMENT_TIMEOUT_MS", "115000"),
+                    ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "110000"),
+                ],
+            )
+            .expect("connect scratch database");
+            // The watchdog's own connection, opened inside the reserved budget before any round starts.
+            let mut probe = conn(&url).await;
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
             let stop = Arc::new(AtomicBool::new(false));
             let next = Arc::new(AtomicU64::new(1));
             let started = std::time::Instant::now();
+            // The running round and when it began (ms since `started`), for the watchdog; u64::MAX = no round.
+            let round_no = Arc::new(AtomicU64::new(0));
+            let round_began = Arc::new(AtomicU64::new(u64::MAX));
             let claimers: Vec<_> = (0..12)
                 .map(|t| {
                     let (co, stop, next, layer) = (pg.coordinator.clone(), stop.clone(), next.clone(), layer.clone());
@@ -2005,34 +2068,85 @@ mod tests {
                 })
                 .collect();
             let store = pg.store.clone();
-            let wipes = tokio::task::spawn_blocking(move || {
+            let (rn, rb) = (round_no.clone(), round_began.clone());
+            let wipes_task = tokio::task::spawn_blocking(move || {
                 let mut failed = Vec::new();
                 let mut committed = 0usize;
                 for r in 0..ROUNDS {
-                    for i in 0..4 {
-                        store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race")).expect("register");
-                    }
-                    std::thread::sleep(Duration::from_millis(30));
-                    match store.wipe_all() {
+                    // The timer covers the register step too, so a stall there is captured.
+                    rn.store(r as u64, Ordering::SeqCst);
+                    rb.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    let res = (0..4)
+                        .try_for_each(|i| store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race")).map_err(|e| format!("register: {e}")))
+                        .and_then(|()| {
+                            std::thread::sleep(Duration::from_millis(30));
+                            store.wipe_all().map_err(|e| e.to_string())
+                        });
+                    rb.store(u64::MAX, Ordering::SeqCst);
+                    match res {
                         Ok(()) => committed += 1,
-                        Err(e) => failed.push(format!("round {r}: {e}")),
+                        Err(e) => {
+                            failed.push(format!("round {r}: {e}"));
+                            // A stall that persists would otherwise cost every remaining round its full ceiling.
+                            break;
+                        }
                     }
                 }
                 (failed, committed)
-            })
-            .await
-            .expect("wipes");
+            });
+            // Once a round passes 5 s, capture who holds or awaits what, so a failing round names its blocker.
+            let watchdog_stop = Arc::new(AtomicBool::new(false));
+            let blockers = Arc::new(std::sync::Mutex::new(String::new()));
+            let watchdog = {
+                let (rn, rb, ws, blockers) = (round_no.clone(), round_began.clone(), watchdog_stop.clone(), blockers.clone());
+                tokio::spawn(async move {
+                    let mut captured: Option<u64> = None;
+                    while !ws.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let began = rb.load(Ordering::SeqCst);
+                        let round = rn.load(Ordering::SeqCst);
+                        if began == u64::MAX || captured == Some(round) || (started.elapsed().as_millis() as u64).saturating_sub(began) < 5_000 {
+                            continue;
+                        }
+                        captured = Some(round);
+                        let probe_query = sqlx::query_scalar::<_, String>(
+                            "SELECT 'activity:' || E'\\n' || coalesce((SELECT string_agg(row_to_json(a)::text, E'\\n' ORDER BY a.pid) FROM (\
+                                 SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS blocked_by, \
+                                        now() - xact_start AS xact_age, left(query, 160) AS query \
+                                 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()) a), '') \
+                              || E'\\nlocks:\\n' || coalesce((SELECT string_agg(row_to_json(k)::text, E'\\n' ORDER BY k.granted, k.relation, k.pid) FROM (\
+                                 SELECT l.pid, c.oid::regclass::text AS relation, l.mode, l.granted \
+                                 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                                 WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                                   AND l.pid <> pg_backend_pid()) k), '')",
+                        )
+                        .fetch_one(&mut probe);
+                        let text = match tokio::time::timeout(Duration::from_secs(5), probe_query).await {
+                            Ok(Ok(t)) => t,
+                            Ok(Err(e)) => format!("blocker query failed: {e}"),
+                            Err(_) => "blocker query timed out".to_string(),
+                        };
+                        blockers.lock().unwrap().push_str(&format!("round {round} still running after 5s:\n{text}\n"));
+                    }
+                })
+            };
+            let wipes = wipes_task.await;
             stop.store(true, Ordering::SeqCst);
+            watchdog_stop.store(true, Ordering::SeqCst);
+            let wipes = wipes.expect("wipes");
+            watchdog.await.expect("watchdog");
             let claims: u64 = claimers.into_iter().map(|h| h.join().expect("claimer")).sum();
-            assert!(claims > 100, "the claimers ran ({claims} claims)");
+            // The reset assert goes first: a failed round ends the loop early, so the claim count can be low too,
+            // and only this message carries the error and the blockers.
             let (wipes, committed) = wipes;
-            assert!(wipes.is_empty(), "every reset completes: {wipes:?}");
+            assert!(wipes.is_empty(), "every reset completes: {wipes:?}\n{}", blockers.lock().unwrap());
+            assert!(claims > 100, "the claimers ran ({claims} claims)");
             assert_eq!(committed, ROUNDS, "control: every reset committed");
             let text = layer.all_text();
-            assert!(!text.contains("claim failed"), "a claim failed during a reset: {}", &text[..text.len().min(600)]);
+            assert!(!text.contains("claim failed"), "a claim failed during a reset: {}\n{}", &text[..text.len().min(600)], blockers.lock().unwrap());
             // A hang guard only: `deadlock_timeout` (20ms) turns a deadlock into a reset error or a "claim
             // failed" line above. Generous because CI runs the `pg_` tests in parallel.
-            assert!(started.elapsed() < Duration::from_secs(90), "took {:?}", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(240), "took {:?}\n{}", started.elapsed(), blockers.lock().unwrap());
         })
         .await;
     }
@@ -2653,6 +2767,66 @@ mod tests {
         assert_eq!(ondelete_frames_after_a_delete(true).await, 1, "the stream must receive the racing onDelete exactly once");
     }
 
+    /// A delete that commits between a stream's first head read and its replay, and that the log then trims
+    /// while the node's drain lags, is in neither the replay nor the live rows: the stream must at least get the
+    /// catch-up gap.
+    /// Kills: dropping every catch-up gap; measuring a gap against the replay's head rather than the earlier one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_trimmed_racing_ondelete_leaves_the_stream_a_gap() {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt as _;
+        if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
+            return;
+        }
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            let wrapper = Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
+            bus.set_transport(wrapper.clone());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+            assert_eq!(http(&st, "PUT", "/v1/pgrace/y", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            // The delete and three rows on another topic commit inside the stream's open: the log trims through the delete.
+            let commit = |t: &PgEventTransport| {
+                let set = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Everyone]);
+                t.publish("pgrace/y", "onDelete", "{}", Some(&set));
+                for i in 0..3 {
+                    t.publish("pgrace/other", &format!("e{i}"), "{}", None);
+                }
+            };
+            *wrapper.armed.lock().unwrap() = Some(Box::new(commit) as Box<dyn FnOnce(&PgEventTransport) + Send>);
+            let resp = crate::grants::test_router(&st)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/pgrace/y")
+                        .header(axum::http::header::ACCEPT, "text/event-stream")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            assert!(wrapper.armed.lock().unwrap().is_none(), "setup: the commit ran inside the stream's open");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let mut stream = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            while !text.contains("event: gap") {
+                match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                    _ => break,
+                }
+            }
+            assert!(text.contains("event: gap"), "the delete was trimmed unseen, so the stream must be told: {text:?}");
+        })
+        .await;
+    }
+
     /// Control: a delete committed after the stream is open arrives once.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_stream_gets_a_later_ondelete_exactly_once() {
@@ -2976,6 +3150,50 @@ mod tests {
             assert!(!v.is_empty() && !crate::replay_floor::is_pending(&v), "setup: the parent replaced the pending mark with a dated one: {v:?}");
             let missing = undelivered(&n, &topic, ["Q1", "Q2", "Q3"]).await;
             assert!(missing.is_empty(), "isolated runs after the parent dated a pending mark lost their events: {missing:?}");
+        })
+        .await;
+    }
+
+    // ---- ADR-0161 D10: an HTTP frame reserves its sequence value before it starts -------------------------
+
+    /// An HTTP frame's buffered event is dropped, with a seq-0 gap, when a `$policy` change lands on its topic
+    /// mid-frame, and kept when the change came first: the frame's `S0` is reserved from the cluster's
+    /// sequence, so a mark stamped before it is strictly below it even on a quiet log.
+    /// Kills: an `S0` read from the sequence's `last_value` (equal to the earlier change's mark, so it drops the
+    /// event the earlier change does not govern), and a frame that publishes its buffer without the floor check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_an_http_frame_reserves_its_floor_mark_and_drops_events_a_mid_frame_change_governs() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let e = crate::wasm_exec::http_commit_tests::rig_on(pg.store.clone(), false);
+            e.event_bus().set_transport(pg.event_transport.clone());
+            let t = pg.event_transport.clone();
+            let (run, before_topic) = tokio::task::block_in_place(|| crate::wasm_exec::http_commit_tests::floor_cells_on(&e));
+            let kept = |topic: &str| t.replay(topic, 0, 256, 1 << 20).0.into_iter().filter(|ev| ev.name == "note").count();
+            assert_eq!(kept(&run.topic), 0, "the event built before the mid-frame change was published across it");
+            assert!(run.topic_live.iter().any(|f| f.0 == 0 && f.1 == "gap"), "its subscriber got no seq-0 gap: {:?}", run.topic_live);
+            assert_eq!(kept(&run.other), 1, "control: the topic no change touched keeps its event");
+            assert_eq!(kept(&before_topic), 1, "control: a change made before the frame started does not drop its event");
+        })
+        .await;
+    }
+
+    /// Under isolation the parent reserves the frame's mark from the cluster's sequence before it starts the
+    /// worker, and the worker's buffered event is dropped, with a seq-0 gap, when a `$policy` change lands
+    /// between the two. The worker reaches the same database.
+    /// Kills: a parent that reserves nothing (or reads the sequence's high-water) and republishes the
+    /// worker's events unchecked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_an_isolated_http_frame_reserves_its_mark_before_the_worker_starts_and_drops_a_governed_event() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let r = crate::wasm_exec::http_isolation_tests::Rig::held_on_pg(pg.store.clone(), &url);
+            r.set_transport(pg.event_transport.clone());
+            let t = pg.event_transport.clone();
+            let f = tokio::task::block_in_place(|| crate::wasm_exec::http_isolation_tests::floor_across_a_policy_change(&r));
+            let kept = |topic: &str| t.replay(topic, 0, 256, 1 << 20).0.into_iter().filter(|ev| ev.name == "note").count();
+            assert_eq!(kept(&f.topic), 0, "the worker's event built before the mid-frame change was published across it");
+            assert!(f.topic_live.iter().any(|x| x.0 == 0 && x.1 == "gap"), "its subscriber got no seq-0 gap: {:?}", f.topic_live);
+            assert_eq!(kept(&f.other), 1, "control: the topic no change touched keeps its event");
+            assert_eq!(kept(&f.before), 1, "control: a change made before the frame started does not drop its event");
         })
         .await;
     }

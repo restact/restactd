@@ -62,7 +62,7 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 | `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` | The secrets backend, and the object-path pattern where secrets are written, for example `ws/{ws}/secrets/{name}`. Both must be set together. |
 | `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. |
 
-An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`.
+An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`. On the in-memory store that host also logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`, because [webhook verification](webhooks.md) is on by default and keeps its replay guard in the store; the line is harmless here and goes away with `RESTACT_DATA_DIR` (as in section 3) or `RESTACT_WEBHOOK_VERIFICATION=off`.
 
 Each of these refusals is easy to reproduce. Create an empty secrets file the host can use, then start the host three ways:
 

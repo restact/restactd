@@ -96,7 +96,9 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_GOVERNED_CREATION")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ISOLATION")
-        .env_remove("RESTACT_JWT_SECRET");
+        .env_remove("RESTACT_JWT_SECRET")
+        // CI raises it above the request timeout, which adds a boot line the allowlist rejects.
+        .env_remove("RESTACT_COMPILE_CPU_SECONDS");
 }
 
 struct HostProc {
@@ -268,9 +270,12 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
         1,
         "exactly one telemetry: boot line expected; full stderr:\n{stderr}"
     );
-    // ADR-0119: exactly one compile-cache boot line, of the boot shape. A request-path line such
+    // ADR-0119: exactly one compile-cache root line, of the boot shape. A request-path line such
     // as `compile cache: could not serialize a component: ..` must not pass for it.
-    let cache_lines = lines_starting_with(&stderr, "compile cache: ");
+    // ADR-0172 D8: with the cache on, the boot pass adds its one info line beside it.
+    let all_cache_lines = lines_starting_with(&stderr, "compile cache: ");
+    let (pass_lines, cache_lines): (Vec<&str>, Vec<&str>) =
+        all_cache_lines.iter().copied().partition(|l| l.contains(" entries, ") && l.contains(" bytes of a "));
     assert_eq!(
         cache_lines.len(),
         1,
@@ -283,6 +288,22 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
          got {:?}\nfull stderr:\n{stderr}",
         cache_lines[0]
     );
+    if rest.starts_with("off") {
+        assert!(pass_lines.is_empty(), "no boot pass line with the cache off: {pass_lines:?}");
+    } else {
+        assert_eq!(pass_lines.len(), 1, "exactly one boot pass line expected; full stderr:\n{stderr}");
+        let shape = pass_lines[0].strip_prefix("compile cache: ").unwrap_or_default();
+        let ok = shape.split_once(" entries, ").is_some_and(|(n, r)| {
+            n.parse::<u64>().is_ok()
+                && r.split_once(" bytes of a ").is_some_and(|(b, r)| {
+                    b.parse::<u64>().is_ok()
+                        && r.split_once("-byte cap (").is_some_and(|(c, r)| {
+                            c.parse::<u64>().is_ok() && r.strip_suffix(" bytes pinned)").is_some_and(|p| p.parse::<u64>().is_ok())
+                        })
+                })
+        });
+        assert!(ok, "the boot pass line is `N entries, B bytes of a C-byte cap (P bytes pinned)`: {:?}", pass_lines[0]);
+    }
     let guest_lines = lines_starting_with(&stderr, "[guest stderr:logger log");
     assert_eq!(
         guest_lines.len(),
@@ -307,6 +328,24 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 && !l.starts_with("compile cache: ")
                 // ADR-0144: the per-principal and anonymous in-flight caps, one boot line.
                 && !l.starts_with("wasm in-flight caps: ")
+                // ADR-0164: the compile ceiling's one boot line, printed by the parent at boot.
+                && !l.starts_with("compile ceiling: ")
+                // ADR-0165: the per-node request-body budget, one boot line.
+                && !l.starts_with("request-body budget: ")
+                // ADR-0169: the per-node response budget, one boot line.
+                && !l.starts_with("response budget: ")
+                // ADR-0169: the send buffer's boot line.
+                && !l.starts_with("send buffer: ")
+                && !l.starts_with("anonymous shares: ")
+                // ADR-0173 D3: the one line of a boot that has just created the identity key.
+                && !l.starts_with("identity key: ")
+                // ADR-0175: the blocking-read limit, one boot line.
+                && !l.starts_with("blocking reads: ")
+                // ADR-0166: the connection limits boot line and the open-file raise line.
+                && !l.starts_with("connection limits: ")
+                && !l.starts_with("open-file limit raised ")
+                // ADR-0161 D12: the HTTP-verb request-header ceiling, one boot line now that the switch defaults on.
+                && !l.starts_with("HTTP verbs: ")
                 && !l.starts_with("[guest ")
                 // A fixed, environment-fact boot warning: this worktree has no
                 // built wasm DEMO artifact (confirmed before writing this

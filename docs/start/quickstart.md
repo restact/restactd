@@ -236,5 +236,6 @@ Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. 
 - Build a multi-user app with object data, queries, authentication and a lifecycle hook: [Tutorial: build a small app](tutorial.md).
 - Understand the pieces: [The model in one page](../concepts/overview.md).
 - Write verbs in depth: [JavaScript](../guides/javascript.md), [Python](../guides/python.md), [Rust](../guides/rust.md).
+- Control a verb's status, headers and redirects: [HTTP verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).
 - Every route, header and status code: [HTTP API](../http-api.md).
 - Turn on authentication: [Add authentication](../guides/authentication.md).

@@ -65,7 +65,7 @@
         as the verb's source and <b>interpreted server-side</b> in a shared WebAssembly sandbox &mdash; no
         build step. Define <code>function invoke(input)</code> (JavaScript) or <code>def invoke(input)</code>
         (Python); host capabilities (<code>log</code>, <code>compose</code>, <code>obj.get/set</code>,
-        <code>caller.subject()</code>) are available either way.</p>
+        <code>caller.subject()</code>, an opaque per-owner id by default) are available either way.</p>
       <div class="quick" style="margin-bottom:14px;">
         <button class="btn ghost" onclick="loadExample('hello')">↻ Hello (function)</button>
         <button class="btn ghost" onclick="loadExample('whoami')">↻ Who am I? (identity)</button>

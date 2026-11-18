@@ -7,7 +7,8 @@
 # visibility, cross-node SSE, and a cluster-wide (not per-node) quota.
 #
 # PostgreSQL: set RESTACT_DATABASE_URL to use an existing server (CI service
-# container); otherwise this `docker run`s a throwaway `postgres:16` and removes it.
+# container); the suite EMPTIES the database it names between phases, so point it only at a
+# disposable one. Otherwise this `docker run`s a throwaway `postgres:16` and removes it.
 # Needs: cargo (build with --features postgres), curl, python3, and — unless
 # RESTACT_DATABASE_URL is set — docker.
 set -u
@@ -106,7 +107,7 @@ nodes_ready() {
 ports_free() {
   local i
   for i in $(seq 1 50); do
-    [ -z "$(test_host_listeners "$PORT_A")$(test_host_listeners "$PORT_B")" ] && return 0
+    test_host_port_in_use "$PORT_A" || test_host_port_in_use "$PORT_B" || return 0
     sleep 0.1
   done
   return 1
@@ -156,16 +157,24 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
 fi
 say "Database: $RESTACT_DATABASE_URL"
 
-# Per-process psql (only used to TRUNCATE between phases when we own the container).
+# Empty the database between phases, over pg_sql: our own container, or CI's service container.
 truncate_all() {
-  [ -n "$PG_CONTAINER" ] || return 0
+  local out
+  if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+    echo "truncate_all: no psql and no docker, the database is not emptied" >&2
+    return 0
+  fi
   # blob_refs and blob_pins join the list once their migration has run, in the same statement so a
   # foreign key between them and `blobs` cannot refuse the truncate.
-  docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
+  out=$(pg_sql \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
      DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
      BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
-     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
+     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;") && return 0
+  # A database no host has booted against has no ledger yet and nothing to empty.
+  case "$out" in *'"event_log_ledger" does not exist'*) return 0 ;; esac
+  echo "truncate_all failed: $out" >&2
+  exit 2
 }
 
 # Without a container of our own (CI's service container), a psql on PATH or, failing that, the
@@ -181,10 +190,10 @@ pg_sql() { # one SQL statement -> stdout, unaligned
 }
 mint() { # $1 = subject -> HS256 JWT signed with $SECRET
   python3 - "$1" "$SECRET" <<'PY'
-import hmac,hashlib,base64,json,sys
+import hmac,hashlib,base64,json,sys,time
 b=lambda x: base64.urlsafe_b64encode(x).rstrip(b'=').decode()
 h=b(json.dumps({"alg":"HS256","typ":"JWT"},separators=(',',':')).encode())
-p=b(json.dumps({"sub":sys.argv[1]},separators=(',',':')).encode())
+p=b(json.dumps({"sub":sys.argv[1],"exp":int(time.time())+86400},separators=(',',':')).encode())
 s=b(hmac.new(sys.argv[2].encode(),(h+'.'+p).encode(),hashlib.sha256).digest())
 print(f"{h}.{p}.{s}")
 PY
@@ -457,8 +466,6 @@ done
 
 # Windowed variant (ADR-0057): the rollover is judged by the DB clock, so a tenant
 # tripped cluster-wide recovers on EVERY node once the window elapses — no restart.
-# Uses its OWN subject: truncate_all is a no-op against a CI service container (no
-# docker exec), so reusing charlie would inherit Phase B's over-cap tally.
 say "Phase B2: windowed cluster-wide quota (cap=2, window=3s; fresh subject 'dora')"
 truncate_all
 DORA=$(mint dora)
@@ -478,6 +485,12 @@ esac
 POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me"; w4=$POLL_GOT
 [ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \
   || bad "windowed recovery: want 200 on B after the window, got $w4"
+
+# alice's pairwise identifier under the shared PG key, read once here and compared in Phase C and Phase L2
+# (the keys table is not truncated between phases; ADR-0173 D3).
+SUBJ_PY='import sys,json; print(json.load(sys.stdin).get("subject") or "")'
+pwA=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+[[ "$pwA" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "node A reads alice as a pairwise identifier" || bad "node A read '$pwA'"
 
 # ============================================================================
 # Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
@@ -500,7 +513,14 @@ else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; f
 # A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
 # whoami:me is a function, so this also exercises the GET + identity-capability path.
 who=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
-printf '%s' "$who" | grep -q "alice" && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+# The verb reads alice as a pairwise identifier, never her name (ADR-0173 D4); the shared PG key makes it the
+# one Phase B2 read, and another caller reads a different one.
+subj() { printf '%s' "$1" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("subject") or "")' 2>/dev/null; }
+whosub=$(subj "$who")
+whoC=$(subj "$(curl -sf -m 30 -H "Authorization: Bearer $CHARLIE" "$A/v1/whoami:me")")
+[[ "$whosub" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+[ -n "$whosub" ] && [ "$whosub" = "$pwA" ] && ok "the isolation parent (decoy data dir) uses the shared PG key: alice reads as on the non-isolated nodes" || bad "isolated read '$whosub', non-isolated '$pwA'"
+[ -n "$whoC" ] && [ "$whoC" != "$whosub" ] && ok "another caller reads a different identifier" || bad "charlie read '$whoC', alice '$whosub'"
 
 # A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
 # subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
@@ -1201,7 +1221,7 @@ sse_events kpr$$/1
 pev=$(grep -ac '^event:' "$PF")
 [ "$pev" = 3 ] \
   && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
-  || bad "bounded log: replay returned $pev events (want exactly 3)"
+  || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -aE '^(event|id):' "$PF" | tr '\n' ' ')"
 # A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets a gap of 1.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/v1/kq$$/1" -o /dev/null
 sse_events kq$$/1
@@ -1340,10 +1360,10 @@ hk() { # $1 = SQL -> scalar from the shared database (container psql, else a loc
   elif command -v psql >/dev/null 2>&1; then psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>/dev/null
   else echo SKIP; fi
 }
-n=$(hk "SELECT count(*) FROM host_keys")
+n=$(hk "SELECT string_agg(name, ',' ORDER BY name) FROM host_keys")
 if [ "$n" = SKIP ]; then echo "  (skip) no psql available to inspect host_keys"
 else
-  [ "$n" = 1 ] && ok "host_keys holds exactly one row after two nodes booted" || bad "host_keys has '$n' rows (want exactly 1)"
+  [ "$n" = "identity,identity-id,page-token" ] && ok "host_keys holds exactly the identity, identity-id and page-token rows after two nodes booted" || bad "host_keys rows are '$n' (want identity,identity-id,page-token)"
   n=$(hk "SELECT count(*) FROM host_keys WHERE name = 'page-token' AND octet_length(key) = 32")
   [ "$n" = 1 ] && ok "the row is 'page-token' with a 32-byte key" || bad "no 32-byte 'page-token' row (count '$n')"
 fi
@@ -1351,6 +1371,8 @@ start_two RESTACT_DEMO_NATIVE=1 || exit 2   # restart BOTH nodes, no truncate
 for node in "$A" "$B"; do
   c=$(code_of -H "Authorization: Bearer $ALICE" "$node/v1?pageSize=1&pageToken=$LT")
   [ "$c" = 200 ] && ok "the pre-restart listing token is accepted by $node after a full restart ($c)" || bad "pre-restart token refused by $node (HTTP $c)"
+  pw=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$node/v1/whoami:me" | python3 -c "$SUBJ_PY" 2>/dev/null)
+  [ -n "$pwA" ] && [ "$pw" = "$pwA" ] && ok "$node reads alice as the same identifier after a full restart (shared key)" || bad "$node read '$pw', earlier '$pwA'"
 done
 
 # ============================================================================
@@ -1458,9 +1480,7 @@ if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
 else
   for mode in "" "RESTACT_ISOLATION=process"; do
     lbl="${mode:-in-process}"
-    # truncate_all is a no-op against CI's service container, so each pass uses its own object, topic
-    # and verb: a second pass on the first pass's object would be an update, and a host onChange is
-    # then correctly on the stream.
+    # Each pass uses its own object, topic and verb.
     o_pass=$(( ${o_pass:-0} + 1 )); T="evpg/t$o_pass"; V="evpgv$o_pass"
     truncate_all
     start_two $mode || exit 2
@@ -1496,7 +1516,6 @@ q_put() { # NODE TOKEN PATH JSON
 }
 for mode in "" "RESTACT_ISOLATION=process"; do
   lbl="${mode:-in-process}"
-  # truncate_all is a no-op against CI's service container, so each pass uses its own paths.
   q_pass=$(( ${q_pass:-0} + 1 )); D="belld$q_pass"; TR="bellt$q_pass"
   truncate_all
   start_two $mode || exit 2
@@ -2029,8 +2048,7 @@ t_blob() { # <desc> <present|absent> <sha>
   local want=0 n; [ "$2" = present ] && want=1; n=$(t_count "$3")
   [ "$n" = "$want" ] && ok "V: $1" || bad "V: $1 (blobs rows for $3: '$n', want $want)"
 }
-# Both checks look at this phase's own rows only: CI supplies the database, truncate_all is then a no-op,
-# and Phase P (restactd#999) deliberately leaves media/p999 naming a deleted blob.
+# Both checks look at this phase's own `gct/` rows only.
 t_closed() { # I1: no object this phase wrote names a blob that has no row
   local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.object_path LIKE 'gct/%' AND o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
   [ "$n" = 0 ] && ok "V: I1 $1: every stored reference has its blob row" || bad "V: I1 $1: $n reference(s) name an absent blob ($n)"
@@ -2091,6 +2109,19 @@ if [ -n "$TOP" ]; then
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'bytes' "$A/v1/gct/t6:probe")
   [ "$c" = 200 ] && ok "V6: the verb still invokes" || bad "V6: invoke: HTTP $c"
   t_closed "after V4-V6"
+  # V8: shape lists a parent's direct children in byte order on PostgreSQL, through the real
+  # binary and migrations. The grandchildren and the unrelated rows must not show.
+  for o in '' /a '/a!' /b /B /a/x /a/y; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/s8$o" >/dev/null
+  done
+  pg_sql "INSERT INTO object_attrs (object_path, attrs) SELECT 'gct/u8/' || n, '{}'::jsonb FROM generate_series(1, 2000) n ON CONFLICT DO NOTHING" >/dev/null
+  # B sorts before a in byte order, after b under en_US.utf8.
+  want='props=[k] children=[gct/s8/B,gct/s8/a,gct/s8/a!,gct/s8/b] verbs=[]'
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: shapeat lists the direct children in byte order" || bad "V8: shapeat answered '$r' (want '$want')"
+  # A leaf the listing would have found by prefix, not by parent, must not appear.
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8/a")
+  case "$r" in *"children=[gct/s8/a/x,gct/s8/a/y]"*) ok "V8: a subtree lists its own children";; *) bad "V8: shapeat gct/s8/a answered '$r'";; esac
 else
   echo "  (skip) obj-probe not built: V4-V6 and the isolation leg's verb cells"
 fi
@@ -2122,6 +2153,8 @@ if [ -n "$TOP" ]; then
   [ -f "$seen" ] && ok "V7: the worker wrote its blob before the kill" || bad "V7: the worker never wrote before the kill (vacuous)"
   rm -f "$seen"
   t_blob "V7: the killed worker's blob is reclaimed" absent "$ssha"
+  r=$(tprobe "$A" "gct/t7:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: the isolated worker lists the same children" || bad "V8: isolated shapeat answered '$r' (want '$want')"
   t_closed "after V7"
   stop_hosts
 fi
@@ -2152,15 +2185,19 @@ for kind in plain anchor; do
   [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
   # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
   PF="$RUN_DIR/wcap.txt"; : > "$PF"
-  ( curl -gN -s -m 4 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
+  ( curl -gN -s -m 30 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
   sleep 0.5
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/v1/$wp")
   [ "$c" = 204 ] && ok "W: ... and changed from node B (HTTP $c)" || bad "W: $kind change at 1024 bytes on B: HTTP $c (want 204)"
+  # A stream that has not read its pre-delete events loses them once the delete reaches its node (ADR-0156 D6).
+  poll_file_has "$PF" '^event: onChange' \
+    || bad "W: $kind: B's stream showed no onChange within ${POLL_CAP}s of the change, so the delete would race it"
   c=$(code_of -X DELETE "${WH[@]}" "$A/v1/$wp")
   [ "$c" = 204 ] && ok "W: ... and deleted (HTTP $c)" || bad "W: $kind delete at 1024 bytes: HTTP $c (want 204)"
   c=$(code_of "${WH[@]}" "$B/v1/$wp")
   [ "$c" = 404 ] && ok "W: ... and gone on node B" || bad "W: $kind read after delete on B: HTTP $c (want 404)"
-  wait "$wr" 2>/dev/null
+  poll_file_has "$PF" '^event: onDelete'   # the stream stays open after a delete, so stop it once the onDelete is in
+  kill "$wr" 2>/dev/null; wait "$wr" 2>/dev/null
   for ev in onCreate onChange onDelete; do
     grep -aq "^event: $ev" "$PF" && ok "W: $kind: the $ev event is in the shared event_log" || bad "W: $kind: no $ev event for a 1024-byte topic (stream: $(head -c 200 "$PF" | tr '\n' ' '))"
   done
@@ -2247,6 +2284,78 @@ else
     bad "X/resurrect setup: B never served t204gone:echo (got '$POLL_GOT')"
   fi
   stop_hosts
+fi
+
+# ============================================================================
+say "Phase Y: webhook replay is shared across nodes (ADR-0161 D21)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase Y: JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase Y"; fi
+else
+  truncate_all
+  Y_KEY="pg-webhook-key-padding-to-32-bytes-or-more"
+  Y_SEC="$RUN_DIR/y-sec"; mkdir -p "$Y_SEC"; chmod 700 "$Y_SEC"; printf '{}' > "$Y_SEC/secrets.json"; chmod 600 "$Y_SEC/secrets.json"
+  # One secrets file for both nodes: each resolves the key from it.
+  start_two RESTACT_SECRETS_URL="file:$Y_SEC/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on || exit 2
+  y_sig() { printf 'sha256=%s' "$(openssl dgst -sha256 -hmac "$Y_KEY" "$1" | sed 's/^.*= //')"; }
+  # y_deliver NODE ROUTE BODYFILE -> sets YS (status), YH (lowercased headers), YB (body)
+  y_deliver() {
+    local out; out=$(curl -gs -m 40 -D "$RUN_DIR/y.h" -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+      -H "x-hub-signature-256: $(y_sig "$3")" --data-binary @"$3" "$1/v1/$2")
+    YS=${out##*$'\n'}; YB=${out%$'\n'*}; YH=$(tr '[:upper:]' '[:lower:]' < "$RUN_DIR/y.h" | tr -d '\r')
+  }
+  y_deploy() { # ROUTE SOURCE [extra query] -> HTTP status, on node A
+    code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$2" \
+      "$A/v1/modules?verb=$1:recv&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/secrets/$1&lang=text/javascript&runs_as=owner&wall_ms=30000${3:-}"
+  }
+  y_secret() { # NAME: the key, listed for NAME:recv owned by alice, written through node A
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary "{\"value\":\"$Y_KEY\",\"verifiers\":\"[{\\\"route\\\":\\\"$1:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" "$A/v1/ws/1/secrets/$1"
+  }
+  y_has_verb() { code_of -H "Authorization: Bearer $ALICE" "$B/v1/$1:recv/policy"; }
+  Y_RUN='function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
+  Y_SLOW='function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } obj.set("n", "1"); return {status: 200, body: "ran:1"}; }'
+
+  c=$(y_secret ydone); case "$c" in 2??) ok "Phase Y setup: key written ($c)";; *) bad "Phase Y setup: PUT key: HTTP $c";; esac
+  c=$(y_deploy ydone "$Y_RUN"); [ "$c" = 201 ] && ok "Phase Y setup: verb deployed ($c)" || bad "Phase Y setup: deploy: HTTP $c"
+  poll_eq 200 y_has_verb ydone && ok "Phase Y: node B holds the verb" || bad "Phase Y: node B never held the verb ($POLL_GOT)"
+  printf '{"pg":"accepted","run":"%s"}' "$$" > "$RUN_DIR/y.done"
+  y_deliver "$A" ydone:recv "$RUN_DIR/y.done"
+  [ "$YS" = 200 ] && ok "Phase Y: a github delivery on node A runs ($YS)" || bad "Phase Y: delivery on A: HTTP $YS $YB"
+  y_deliver "$B" ydone:recv "$RUN_DIR/y.done"
+  [ "$YS" = 200 ] && ok "Phase Y: the same delivery on node B answers 200" || bad "Phase Y: the same delivery on B: HTTP $YS $YB"
+  case "$YH" in *'restact-webhook-replay: 1'*) ok "Phase Y: ... as a replay (accepted on A, replayed on B)";; *) bad "Phase Y: node B ran a delivery node A accepted (no Restact-Webhook-Replay: 1 in: $YH / $YB)";; esac
+  [ -z "$YB" ] && ok "Phase Y: ... with an empty body" || bad "Phase Y: the replay's body must be empty, got '$YB'"
+  n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/ydone" | sed -n 's/.*"n":"\{0,1\}\([0-9][0-9]*\).*/\1/p')
+  [ "$n" = 1 ] && ok "Phase Y: the verb ran once across both nodes" || bad "Phase Y: the verb ran '$n' times (want 1)"
+
+  c=$(y_secret yflight); case "$c" in 2??) ;; *) bad "Phase Y setup: PUT key yflight: HTTP $c";; esac
+  c=$(y_deploy yflight "$Y_SLOW" '&fuel=100000000000'); [ "$c" = 201 ] && ok "Phase Y setup: the slow verb deployed ($c)" || bad "Phase Y setup: deploy slow: HTTP $c"
+  poll_eq 200 y_has_verb yflight || bad "Phase Y: node B never held the slow verb ($POLL_GOT)"
+  code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data-binary '{"release":"0"}' "$A/v1/yflight" >/dev/null
+  printf '{"pg":"flight","run":"%s"}' "$$" > "$RUN_DIR/y.flight"
+  ( y_deliver "$A" yflight:recv "$RUN_DIR/y.flight"; printf '%s' "$YS" > "$RUN_DIR/y.first" ) &
+  yfp=$!
+  sleep 3
+  [ ! -s "$RUN_DIR/y.first" ] && ok "Phase Y: the first delivery is still running on A (the hold is real)" || bad "Phase Y: the first delivery had already answered $(cat "$RUN_DIR/y.first"); the 409 proves nothing"
+  y_deliver "$B" yflight:recv "$RUN_DIR/y.flight"
+  [ "$YS" = 409 ] && ok "Phase Y: the same delivery on node B while A runs it is 409 ($YS)" || bad "Phase Y: the in-flight delivery on B: HTTP $YS $YB (want 409)"
+  code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data-binary '{"release":"1"}' "$A/v1/yflight" >/dev/null
+  wait "$yfp"
+  [ "$(cat "$RUN_DIR/y.first")" = 200 ] && ok "Phase Y: the first delivery commits once released" || bad "Phase Y: the first delivery answered '$(cat "$RUN_DIR/y.first")'"
+  stop_hosts
+fi
+
+# ============================================================================
+# The deploy path's compile charge is a database write here, and it must land without blocking a runtime worker.
+say "Phase: the compile ceiling's charge rows against this database (compile-ceiling-test.sh)"
+truncate_all
+stop_hosts
+if RESTACT_COMPILE_CEILING_PG_ONLY=1 RESTACT_TEST_PORT="$PORT_A" ./scripts/compile-ceiling-test.sh; then
+  ok "compile-ceiling charge rows on PostgreSQL"
+else
+  bad "compile-ceiling charge rows on PostgreSQL (see its output above)"
 fi
 
 # ============================================================================

@@ -71,7 +71,7 @@
 //! | `lib.rs:257` `"fatal: cannot connect to RESTACT_DATABASE_URL: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `sqlx`'s own connection-error Display (host/library text -- no caller/guest bytes ever reach `open_backends`, which runs only from `serve` (post-init, parent-only: `run_worker` returns before `serve` is ever called, `lib.rs:923-925`)). `#[cfg(feature = "postgres")]`-gated in production, but the site_pin structural check is TEXTUAL (reads the file as text, feature-flag-independent), so it is pinned unconditionally; the PROCESS-LEVEL byte pin below is feature-gated (`#[cfg(feature = "postgres")]`) since the branch is only compiled with that feature. |
 //! | `lib.rs:319` `"fatal: RESTACT_DATABASE_URL is set but this binary was built without the \`postgres\` feature; use the \`restactd-full\` download or the \`-full\` image, or build with \`--features postgres\`, or unset RESTACT_DATABASE_URL"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)` (restact#477): an operator who set `RESTACT_DATABASE_URL` asked for the shared store, so a binary that cannot open it refuses rather than falling back. Fully static host text. `#[cfg(not(feature = "postgres"))]`-gated; this is the branch a DEFAULT build compiles, so the process-level byte pin below drives THIS site when the postgres feature is absent. |
 //! | `lib.rs:281-286` (SUPERSEDED by ADR-0100's F-2 amendment, 2026-09-24) `"fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"` + a static second line | ERROR (was WARN) | `TARGET_BOOT` | No longer a degraded fallback -- `fatal:` + `exit(1)`, the SAME shape as the lock-establishment fatal pair below: an operator who set `RESTACT_DATA_DIR` asked for durability, so `FsStore::open` failing for ANY reason (unwritable dir, corrupt `format.json`, corrupt `deployments.json`/`registrations.json`) now refuses to boot rather than silently/loudly falling back to an ephemeral `MemStore`. `{dir}` is the OPERATOR's own `RESTACT_DATA_DIR` env value, `{e}` is `FsStore::open`'s own `io::Result` error (host/library text -- for a corrupt manifest, position-only per ADR-0100's F-2 amendment's `read_manifest_or_refuse`, never the record's own content). Pin brief item 2's named "RESTACT_DATA_DIR unwritable dir" process-level byte pin, now `b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero`; the corrupt-manifest case adds `b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite`. |
-//! | `lib.rs:333-336` `"coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"` | INFO | `TARGET_BOOT` | Reports a SUCCESSFUL outcome (locks established) -- "everything else" (rule 2); `{dir}` is the operator's `RESTACT_DATA_DIR`. **Worker-reachable**: `select_fs_coordinator` (which this line lives inside) is called from BOTH `open_backends` (parent, `serve`, post-init) AND `build_worker_executor` (`lib.rs:2105`, called from `run_worker` -- the `RESTACT_WORKER` re-exec path, ALSO post-init since `run()` calls `telemetry::init` before branching to `run_worker` at `:923-924`). Since the writer is `.with_writer(std::io::stderr)` (unconditionally, matching every other converted site in this tree), this is NOT a worker-stdout violation -- but per pin brief item 7 ("no new pin is needed UNLESS a site is reachable from `run_worker`" -- this one is), a new pin IS added: `b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout` below drives an actual worker spawn and asserts the parent's own stdout stays clean. |
+//! | `lib.rs:333-336` `"coordinator: cross-process advisory locks at {dir}/store/locks (process isolation over a filesystem store; ADR-0072)"` | INFO | `TARGET_BOOT` | Reports a SUCCESSFUL outcome (locks established) -- "everything else" (rule 2); `{dir}` is the operator's `RESTACT_DATA_DIR`. **Worker-reachable**: `select_fs_coordinator` (which this line lives inside) is called from BOTH `open_backends` (parent, `serve`, post-init) AND `build_worker_executor` (`lib.rs:2105`, called from `run_worker` -- the `RESTACT_WORKER` re-exec path, ALSO post-init since `run()` calls `telemetry::init` before branching to `run_worker` at `:923-924`). Since the writer is `.with_writer(std::io::stderr)` (unconditionally, matching every other converted site in this tree), this is NOT a worker-stdout violation -- but per pin brief item 7 ("no new pin is needed UNLESS a site is reachable from `run_worker`" -- this one is), a new pin IS added: `b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout` below drives an actual worker spawn and asserts the parent's own stdout stays clean. |
 //! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open_server`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
 //! | `lib.rs:341-349` (the long `RESTACT_ISOLATION=process ...` explanation, a SECOND `eprintln!` call immediately after `:340`) | ERROR | `TARGET_BOOT` | Same call site/failure as `:340` (the "fatal line, then refuse" precedent the review's m-1 names for `secrets.rs`) but a DISTINCT `eprintln!` call -> a DISTINCT `tracing::error!` event (rule 1 is per-literal, and c34's own `management.rs`/`:663`-style precedent never merges two separate `eprintln!` calls into one event). No interpolation; fully static host text (mentions `$policy`/`RESTACT_ISOLATION` by name, never a caller/guest value). |
 //! | `lib.rs` `"fatal: cross-process object-write locks need their stripe seed: {e}"` + a static second line | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)` for a missing or invalid `locks/stripe.key` (ADR-0072); `{e}` is the coordinator's own seed error, host/library text. The second line gives the seed's remedy; driven by `b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero`. |
@@ -580,7 +580,8 @@ fn b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero() {
 fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite() {
     const SENTINEL: &str = "SENTINEL-BOOT-FATAL-CORRUPT-4d21";
     let data = private_tempdir::private_tempdir();
-    let manifest_path = data.path().join("deployments.json");
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    let manifest_path = data.path().join("store").join("deployments.json");
     let corrupt = format!(
         r#"[{{"route":"z:z","kind":"action","sha256":"z","fuel":"{SENTINEL}","memory_bytes":1,"wall_clock_ms":1}}]"#
     )
@@ -630,7 +631,8 @@ fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_ove
 fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot(
 ) {
     let data = private_tempdir::private_tempdir();
-    let manifest_path = data.path().join("deployments.json");
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    let manifest_path = data.path().join("store").join("deployments.json");
     std::fs::write(&manifest_path, b"not json at all").expect("seed a corrupt deployments.json");
     let data_dir = data.path().display().to_string();
 
@@ -664,7 +666,8 @@ fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_even
 fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_overwrite() {
     const SENTINEL: &str = "SENTINEL-BOOT-FATAL-CORRUPT-REGS-7f13";
     let data = private_tempdir::private_tempdir();
-    let regs_path = data.path().join("registrations.json");
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    let regs_path = data.path().join("store").join("registrations.json");
     let corrupt = format!(
         r#"[{{"id":"z","kind":"schedule","owner":"anonymous","target":"z:z","interval_seconds":"{SENTINEL}","created_at_unix":0,"last_fired_unix":0}}]"#
     )
@@ -711,7 +714,8 @@ fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_o
 #[test]
 fn b6c6_data_dir_corrupt_format_json_fatal_exits_nonzero() {
     let data = private_tempdir::private_tempdir();
-    std::fs::write(data.path().join("format.json"), b"not json at all")
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    std::fs::write(data.path().join("store").join("format.json"), b"not json at all")
         .expect("seed an unparseable format.json");
     let data_dir = data.path().display().to_string();
 
@@ -1019,8 +1023,8 @@ fn b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero() {
 #[test]
 fn b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero() {
     let data = private_tempdir::private_tempdir();
-    std::fs::create_dir(data.path().join("locks")).expect("locks dir");
-    std::fs::write(data.path().join("locks/stripe.key"), b"short").expect("seed a short stripe.key");
+    std::fs::create_dir_all(data.path().join("store/locks")).expect("locks dir");
+    std::fs::write(data.path().join("store/locks/stripe.key"), b"short").expect("seed a short stripe.key");
     let data_dir = data.path().display().to_string();
     let (code, stderr) = run_to_exit(
         &[("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data_dir.as_str())],
@@ -1028,7 +1032,7 @@ fn b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero() {
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let first = format!(
-        "fatal: cross-process object-write locks need their stripe seed: cannot load the lock-stripe seed {data_dir}/locks/stripe.key:"
+        "fatal: cross-process object-write locks need their stripe seed: cannot load the lock-stripe seed {data_dir}/store/locks/stripe.key:"
     );
     let second = "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one.";
     let lines: Vec<&str> = stderr.lines().collect();
@@ -1656,7 +1660,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/boot.rs",
-        fragment: "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)",
+        fragment: "coordinator: cross-process advisory locks at {dir}/store/locks (process isolation over a filesystem store)",
         level: "info",
         target: "TARGET_BOOT",
         args: "",

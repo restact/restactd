@@ -6,6 +6,7 @@ sources:
   - path: host/src/wasm_exec/executor_impl.rs
   - path: host/src/wasm_exec/deploy.rs
   - path: host/src/wasm_exec/lifecycle.rs
+  - path: host/src/wasm_exec/component_count.rs
   - path: host/src/wasm_exec/manage.rs
   - path: host/src/wasm_exec/frame.rs
   - path: host/src/wasm_exec/types.rs
@@ -24,6 +25,7 @@ sources:
   - path: spec/decisions/0002-rust-wasmtime-reference-impl.md
   - path: spec/decisions/0024-js-scripting-embed-interpret.md
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md
+  - path: host/src/identity.rs
 ---
 
 # Execution engine: one wasip2 component path for every verb
@@ -42,15 +44,19 @@ then a per-frame rewrite: an error from a verb that ran is never `verb-not-deplo
 switch AFTER those checks, limits, then dispatch — component or native) and `run_tree`
 (one composition tree under one shared fuel budget, and the tree's record of the codes the host minted: `TreeScope` makes it the thread's current record so `ie` can note every error the host hands a guest, and the root judges its result against it). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
 rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
-shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. The wall-clock deadline is one instant for the whole composition tree, created by `run_tree` from the root verb's limit (a tree started inside another, a lifecycle hook fired by a write in that tree, is also capped by that tree's deadline: `DeadlineScope` makes the deadline the thread's current one, as `TreeScope` does for the record) and started when the root frame is armed (so a wasm root's compile and snapshot load don't spend it), carried in `HostState`: each frame arms the lesser of its own limit and what remains, and a frame that would start after it returns a timeout. `clocks.rs` also caps a `wasi:random` call, `instantiate_and_call` caps the live component handles per verb store, and the linker shadows `wasi:io/streams` `write`, `check-write`, `blocking-write-and-flush`, the zero-fill and splice forms, and `wasi:io/poll.poll` so the guest's list length is checked before it is lifted into host memory. Those caps and the table-element cap are the `RESTACT_WASI_MAX_*` and `RESTACT_WASM_MAX_TABLE_ELEMENTS` settings (`wasi_limits.rs`, defaults 64 KiB, 10,000, 10,000, 64 KiB, 4096 bytes and 100,000), parsed once at boot into `ExecCtx` and handed to each isolation worker by its parent. `HostState` is the per-store state carrying the
+shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. The wall-clock deadline is one instant for the whole composition tree, created by `run_tree` from the root verb's limit (a tree started inside another, a lifecycle hook fired by a write in that tree, is also capped by that tree's deadline: `DeadlineScope` makes the deadline the thread's current one, as `TreeScope` does for the record) and started when the root frame is armed (so a wasm root's compile and snapshot load don't spend it, and under process isolation, where the root frame is armed inside the worker, neither does worker start-up; the parent kills a worker that runs past `RESTACT_WORKER_TIMEOUT_MS`, counted from when it has its request), carried in `HostState`: each frame arms the lesser of its own limit and what remains, and a frame that would start after it returns a timeout. Epoch interruption only fires inside guest code, so `instantiate_and_call` also judges a frame at return: an `Ok` that arrives past the frame's armed deadline (its own limit or the tree's remainder, whichever armed) becomes a timeout before the frame's buffered writes commit, and an error keeps its own code. Native verbs arm no wall and are not judged. `clocks.rs` also caps a `wasi:random` call, `instantiate_and_call` caps the live component handles per verb store, and the linker shadows `wasi:io/streams` `write`, `check-write`, `blocking-write-and-flush`, the zero-fill and splice forms, and `wasi:io/poll.poll` so the guest's list length is checked before it is lifted into host memory. Those caps and the table-element cap are the `RESTACT_WASI_MAX_*` and `RESTACT_WASM_MAX_TABLE_ELEMENTS` settings (`wasi_limits.rs`, defaults 64 KiB, 10,000, 10,000, 64 KiB, 4096 bytes and 100,000), parsed once at boot into `ExecCtx` and handed to each isolation worker by its parent. `HostState` is the per-store state carrying the
 principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
 cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
 
 The inherent `impl WasmtimeExecutor` is split by concern across `host/src/wasm_exec/`
-(`lifecycle`, `deploy` — including `validate_function_call_edges` — `manage`, `data`, `native`),
+(`lifecycle`, `deploy` — including `validate_function_call_edges` — `manage`, `data`, `native`, and `component_count`, the pure compiled-unit count that the wasm-runner shares by `#[path]`),
 with the `Executor` trait impl in `executor_impl.rs` and pure helpers in `types.rs`/`frame.rs`/
 `props.rs`. The JavaScript and Python tiers are NOT per-upload compilation: a shared trusted runner
 component (`examples/js-runner/`, `examples/py-runner/`, outside the workspace and outside the
 graph) interprets the stored source under the same limits (ADR-0024/0025). Native verbs
 (ADR-0052) are a `DeployedVerb` kind dispatched to a host fn through `wasm_exec/native.rs`'s
 `NativeCtx` (`get`/`set`/`get_at`/`set_at` read a non-string as canonical text; the `*_value` siblings carry typed `serde_json::Value`s, ADR-0136), and an uploaded verb at the same key shadows them (`registry.rs` `most_specific`).
+
+Each frame's `identity` answers are derived from the frame's verb owner and runs-as subject (`host/src/identity.rs`,
+ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
+Native verbs read the real `Principal` through `NativeCtx` and are unaffected.

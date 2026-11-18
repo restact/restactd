@@ -16,7 +16,7 @@ fn boot_error_child() {
     if std::env::var("BOOT_ERR_CHILD").as_deref() != Ok("1") {
         return;
     }
-    match restactd::run(HostBuilder::new()) {
+    match restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd"))) {
         Err(e) => println!("{MARKER}{e}"),
         Ok(()) => println!("RUN_RETURNED_OK"),
     }

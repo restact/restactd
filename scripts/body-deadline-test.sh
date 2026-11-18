@@ -83,7 +83,8 @@ while time.time() - t0 < max_wait:
         if mode == "trickle" or b"\r\n\r\n" not in seen:
             # a response while the body is still incomplete is the server giving up on us
             if mode == "trickle":
-                print(f"CUT {time.time()-t0:.1f} {seen.split(chr(13).encode())[0][:60]!r}"); sys.exit(0)
+                closing = int(b"connection: close" in seen.lower().split(b"\r\n\r\n")[0])
+                print(f"CUT {time.time()-t0:.1f} {seen.split(chr(13).encode())[0][:60]!r} close={closing}"); sys.exit(0)
         continue
     if mode == "trickle":
         try:
@@ -153,8 +154,12 @@ matrix() {
   local label="$1"; shift
   say "[$label] trickled body is cut at the deadline (RESTACT_REQUEST_TIMEOUT_MS=$TMO_MS)"
   start_host "$@" || return
-  assert_cut "SSE-subscribe-shaped GET with a trickled body" "$(probe GET /v1/bd-obj 'text/event-stream' trickle 14)" 408
-  assert_cut "ordinary POST action with a trickled body"     "$(probe POST /v1/bd-obj:act '*/*' trickle 14)" 408
+  out="$(probe GET /v1/bd-obj 'text/event-stream' trickle 14)"
+  assert_cut "SSE-subscribe-shaped GET with a trickled body" "$out" 408
+  case "$out" in *close=1) ok "the SSE-shaped 408 announces Connection: close" ;; *) bad "the SSE-shaped 408 lacks Connection: close: $out" ;; esac
+  out="$(probe POST /v1/bd-obj:act '*/*' trickle 14)"
+  assert_cut "ordinary POST action with a trickled body" "$out" 408
+  case "$out" in *close=1) ok "the ordinary 408 announces Connection: close" ;; *) bad "the ordinary 408 lacks Connection: close: $out" ;; esac
 
   say "[$label] a verb that outlives the outer request deadline answers 504, not 408"
   # The verb's own wall (8 s) and fuel are far beyond the 2 s request deadline, so only the outer

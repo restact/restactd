@@ -39,7 +39,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 - **Read-gated** exactly like a data-plane `GET`.
 - Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed (neither replay nor a live stream includes events from before the object was last deleted); a `gap` event means you fell
-  behind the replay window — its data is `{"$publisher":{"kind":"host"},"missed":<n>}` (`missed` is absent when the count is unknown or the authorization floor
+  behind the replay window, or behind the host's live delivery window (a node-wide event flood can do this on any topic) — its data is `{"$publisher":{"kind":"host"},"missed":<n>}` (`missed` is absent when the count is unknown or the authorization floor
   withheld the events); reconcile with a full `GET`, then resume.
 - Replay also stops at an authorization change: events published before the latest edit of the object's
   `$policy`, a change to a property its own `$policy.read` names with `prop:`, a reown of it, any of these on

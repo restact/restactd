@@ -276,9 +276,60 @@ enum Prepared {
 /// [`WasmtimeExecutor::prepare_replace`]): the outcome of the lock-free half, tagged with what it
 /// was computed from. The commit uses it only when the verb's registration still matches the
 /// tag; otherwise it prepares again.
-pub struct PreparedReplace {
-    key: ReplaceKey,
-    result: std::result::Result<PreparedDeploy, DeployError>,
+pub struct PreparedReplace(ReplaceKind);
+
+enum ReplaceKind {
+    /// Prepared in this process, ahead of the locks (source code, or a host that compiles in-process).
+    Prepared { key: ReplaceKey, result: std::result::Result<PreparedDeploy, DeployError> },
+    /// Compiled under the compile scheduler from bytes with this sha256; only the option and import checks
+    /// are left for the commit, so a registration change does not recompile (ADR-0164 D4).
+    Compiled { sha256: String, outcome: std::result::Result<Component, DeployError> },
+    /// The write was planned and carries nothing: a gate refused it then, or it is source.
+    NoPlan,
+    /// A rollback the plan found no component for. A component target compiles nothing at the commit.
+    Unplanned,
+    /// The stored code the plan named (this sha256) was gone once the slot was held. The commit re-checks the
+    /// history and the blob and compiles nothing.
+    Recheck { sha256: String },
+}
+
+/// The answer for a write whose carried result does not fit the verb as the commit finds it. The retry
+/// compiles under the scheduler; the commit never compiles under its locks.
+pub(crate) const WRITE_RACE_DETAIL: &str = "the verb changed while this write was being prepared; retry";
+
+impl PreparedReplace {
+    /// A component compiled (or refused) under the scheduler from the bytes whose sha256 is `sha256`.
+    pub(crate) fn compiled(sha256: String, outcome: std::result::Result<Component, DeployError>) -> Self {
+        PreparedReplace(ReplaceKind::Compiled { sha256, outcome })
+    }
+
+    /// The write went through the plan and nothing was carried.
+    pub(crate) fn no_plan() -> Self {
+        PreparedReplace(ReplaceKind::NoPlan)
+    }
+
+    /// Whether the write went through the scheduler's plan (so the commit must not compile).
+    pub(crate) fn planned(&self) -> bool {
+        !matches!(self.0, ReplaceKind::Prepared { .. } | ReplaceKind::Unplanned)
+    }
+
+    /// A rollback the plan found no component for (ADR-0164 D3).
+    pub(crate) fn unplanned() -> Self {
+        PreparedReplace(ReplaceKind::Unplanned)
+    }
+
+    /// The plan's stored code was gone at the grant; the commit decides what that means.
+    pub(crate) fn recheck(sha256: String) -> Self {
+        PreparedReplace(ReplaceKind::Recheck { sha256 })
+    }
+
+    /// The sha256 of the stored code whose bytes were gone at the plan's grant, for a re-check hint.
+    pub(crate) fn recheck_sha256(&self) -> Option<&str> {
+        match &self.0 {
+            ReplaceKind::Recheck { sha256 } => Some(sha256),
+            _ => None,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -339,10 +390,10 @@ impl WasmtimeExecutor {
         want_wasm: bool,
         opts: &DeployOptions,
     ) -> PreparedReplace {
-        PreparedReplace {
+        PreparedReplace(ReplaceKind::Prepared {
             key: ReplaceKey::new(want_wasm, bytes, opts),
             result: self.prepare_deploy(route, bytes, want_wasm, opts),
-        }
+        })
     }
 
     /// The prepared half for `opts`: the caller's `hint` when it was computed from the same
@@ -356,8 +407,34 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         match hint {
-            Some(h) if h.key == ReplaceKey::new(want_wasm, bytes, opts) => h.result,
+            Some(PreparedReplace(ReplaceKind::Prepared { key, result })) if key == ReplaceKey::new(want_wasm, bytes, opts) => result,
+            Some(PreparedReplace(ReplaceKind::Compiled { sha256, outcome })) if want_wasm => {
+                if sha256 != sha256_hex(bytes) {
+                    return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
+                }
+                self.prepare_wasm_with(route, bytes, opts, Some(outcome?))
+            }
+            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck { .. })) if want_wasm => {
+                Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()))
+            }
             _ => self.prepare_deploy(route, bytes, want_wasm, opts),
+        }
+    }
+
+    /// The prepared half of a policy write from its plan: the carried component, if it was compiled from the
+    /// stored code the record names now. Anything else is the write's race.
+    pub(super) fn prepared_for_stored(
+        &self,
+        route: &str,
+        sha256: &str,
+        opts: &DeployOptions,
+        hint: PreparedReplace,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        match hint.0 {
+            ReplaceKind::Compiled { sha256: planned, outcome } if planned == sha256 => {
+                self.prepare_wasm_with(route, &[], opts, Some(outcome?))
+            }
+            _ => Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string())),
         }
     }
 
@@ -403,12 +480,65 @@ impl WasmtimeExecutor {
         prepared: PreparedDeploy,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
+        self.commit_deploy_with(route, bytes, prepared, opts, EdgeKinds::Record)
+    }
+
+    /// [`Self::commit_deploy`] with the edge-kind mode: a write that carries code or declarations records
+    /// the kinds, one that only restates the stored verb (a policy write) keeps them (ADR-0043).
+    pub(super) fn commit_deploy_with(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+        edges: EdgeKinds,
+    ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
-            PreparedDeploy(Prepared::Wasm { pre, imports }) => self.commit_wasm(route, bytes, pre, imports, opts),
+            PreparedDeploy(Prepared::Wasm { pre, imports }) => {
+                self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, imports, opts, edges)
+            }
             PreparedDeploy(Prepared::Source { runtime }) => {
-                self.commit_source(route, bytes, runtime, opts)
+                self.commit_source(route, bytes, runtime, opts, edges)
             }
         }
+    }
+
+    /// The declared edges to record as action calls (ADR-0043). A function's edges are all function calls.
+    /// An action's edge is a function call only when its route resolves to a function now; one that
+    /// resolves to an action or to nothing, and a `*:` pattern, is an action call. `Keep` carries the
+    /// stored set forward.
+    fn action_edges(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> HashSet<String> {
+        if kind != VerbKind::Action {
+            return HashSet::new();
+        }
+        match edges {
+            EdgeKinds::Keep(kept) => kept.into_iter().filter(|c| allowed_calls.contains(c)).collect(),
+            EdgeKinds::Record => allowed_calls
+                .iter()
+                .filter(|edge| {
+                    if edge.contains('*') {
+                        return true;
+                    }
+                    let (op, v) = split_route(edge);
+                    !matches!(
+                        crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v),
+                        Ok((dv, _, _)) if dv.kind == VerbKind::Function
+                    )
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The refusals that need no bytes and so cost no compile: the name, the kind and the call edges.
+    pub(crate) fn precheck_deploy(&self, route: &str, opts: &DeployOptions) -> std::result::Result<(), DeployError> {
+        let kind = opts.kind;
+        let allowed_calls = &opts.allowed_calls;
+        validate_verb_name(route)?;
+        validate_accessor_kind(route, kind)?;
+        validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
+        validate_call_patterns(kind, allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)
     }
 
     fn prepare_wasm(
@@ -417,17 +547,31 @@ impl WasmtimeExecutor {
         wasm: &[u8],
         opts: &DeployOptions,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
+        self.prepare_wasm_with(route, wasm, opts, None)
+    }
+
+    /// [`Self::prepare_wasm`], with `compiled` when the compile already ran under the scheduler.
+    pub(crate) fn prepare_wasm_with(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        opts: &DeployOptions,
+        compiled: Option<Component>,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
         let kind = opts.kind;
-        let allowed_calls = &opts.allowed_calls;
-        validate_verb_name(route)?;
-        validate_accessor_kind(route, kind)?;
-        validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
-        validate_call_patterns(kind, allowed_calls)?;
-        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)?;
-        // Past the cheap name and call-graph checks: the compile below is validation work.
-        note_validation_spend(0);
-        // Validate + introspect the component.
-        let (component, imports) = self.compile_code(wasm)?;
+        self.precheck_deploy(route, opts)?;
+        let (component, imports) = match compiled {
+            Some(c) => {
+                let imports = self.import_names(&c);
+                (c, imports)
+            }
+            None => {
+                // Past the cheap name and call-graph checks: the compile below is validation work.
+                note_validation_spend(0);
+                // Validate + introspect the component.
+                self.compile_code(wasm)?
+            }
+        };
         // Deny-by-default import allow-list.
         if let Err(bad) = check_imports(&imports) {
             return Err(DeployError::DisallowedImport(bad));
@@ -459,11 +603,17 @@ impl WasmtimeExecutor {
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
         }
-        // ADR-0161 D2/D6: the host does not advertise `verb-http-handler`, so these imports are
-        // not granted. Wasm components only: a script verb's declared imports are the shared
-        // runner's superset world.
+        // ADR-0161 D2/D6: `request` and `response` are granted only while this host advertises
+        // `verb-http-handler`. Wasm components only: a script verb's declared imports are the
+        // shared runner's superset world.
         if let Some(bad) = imports.iter().find(|i| is_http_import(i)) {
-            return Err(DeployError::DisallowedImport(bad.clone()));
+            if !self.http_handlers_advertised() {
+                return Err(DeployError::DisallowedImport(bad.clone()));
+            }
+            // The imports do not make a verb an HTTP one; its deployment does.
+            if opts.http.is_none() {
+                return Err(DeployError::InvalidInput(format!("the component imports {bad} but is deployed without the http parameter (http=true)")));
+            }
         }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
         // typed-connector import — checked against the DECLARED set, beside
@@ -472,6 +622,12 @@ impl WasmtimeExecutor {
         validate_function_llm_purity(kind, &imports)?;
         let pre = self.link_check(&component, &imports)?;
         Ok(PreparedDeploy(Prepared::Wasm { pre, imports }))
+    }
+
+    /// Whether the advertised set carries the HTTP-handler token, the predicate that answers a
+    /// verb requiring it `501` (ADR-0161 D3).
+    fn http_handlers_advertised(&self) -> bool {
+        self.advertised_features().is_some_and(|a| a.contains(crate::http_verb::TOKEN_HANDLERS))
     }
 
     /// Link `component` against the host's world. An import the host does not provide is refused
@@ -495,13 +651,32 @@ impl WasmtimeExecutor {
         Ok(Some(Arc::new(pre)))
     }
 
+    /// [`Self::commit_deploy`] for code the store already holds under `sha256` (a policy write): no bytes are
+    /// read or written, so the commit holds no blob and the record keeps pointing at the blob it had.
+    pub(crate) fn commit_deploy_stored(
+        &self,
+        route: &str,
+        sha256: &str,
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+        edges: EdgeKinds,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        match prepared {
+            PreparedDeploy(Prepared::Wasm { pre, imports }) => self.commit_wasm(route, sha256.to_string(), None, pre, imports, opts, edges),
+            PreparedDeploy(Prepared::Source { .. }) => Err(DeployError::Internal("a stored-code commit takes a component".into())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // the persisted-code inputs and the edge mode are one commit
     fn commit_wasm(
         &self,
         route: &str,
-        wasm: &[u8],
+        sha256: String,
+        wasm: Option<&[u8]>,
         pre: Option<VerbPre>,
         imports: Vec<String>,
         opts: DeployOptions,
+        edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
             kind,
@@ -531,7 +706,6 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
@@ -544,6 +718,8 @@ impl WasmtimeExecutor {
         // `Function` kind can never reach this with `declares_llm(&imports)`
         // true.
         let granted_llm = declares_llm(&imports) && grant_llm;
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
 
         // The record previously stored at THIS exact route, if any (ADR-0089's
         // extension of the pre-existing `prior_props` hook — the one cross-deploy
@@ -567,6 +743,9 @@ impl WasmtimeExecutor {
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
+        recorded_actions.sort();
         let mut rec = DeploymentRecord {
             route: store_route.clone(),
             kind: kind.as_str().to_string(),
@@ -575,6 +754,7 @@ impl WasmtimeExecutor {
             memory_bytes: limits.memory_bytes,
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
+            action_calls: recorded_actions,
             source_media_type: source_media_type.to_string(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -610,7 +790,9 @@ impl WasmtimeExecutor {
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
-        self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+        if let Some(wasm) = wasm {
+            self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+        }
         crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
@@ -631,6 +813,7 @@ impl WasmtimeExecutor {
                 limits,
                 imports: imports.clone(),
                 allowed_calls,
+                action_calls,
                 policy,
                 granted_compose,
                 granted_data,
@@ -690,6 +873,7 @@ impl WasmtimeExecutor {
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(super::CallStack::new()),
             allowed_calls: HashSet::new(),
+            action_calls: HashSet::new(),
             verb: "<validate>".to_string(),
             route_pattern: "<validate>".to_string(),
             // Validation never runs the script and grants no capabilities, so the
@@ -697,9 +881,10 @@ impl WasmtimeExecutor {
             kind: VerbKind::Function,
             principal: Principal::anonymous(),
             invoker: Principal::anonymous(),
+            owner: "anonymous".to_string(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
-            setter_refusal: None,
+            http: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
@@ -723,7 +908,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        self.deploy_source_bound(route, source, opts, None)
+        self.deploy_source_bound(route, source, opts, None, EdgeKinds::Record)
     }
 
     /// `deploy_source`, optionally bound to the runner a verb's own record already names
@@ -736,9 +921,10 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: DeployOptions,
         bound: Option<ScriptRuntime>,
+        edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let prepared = self.prepare_source(route, source, &opts, bound)?;
-        self.commit_deploy(route, source, prepared, opts)
+        self.commit_deploy_with(route, source, prepared, opts, edges)
     }
 
     fn prepare_source(
@@ -816,6 +1002,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         runtime: ScriptRuntime,
         opts: DeployOptions,
+        edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
             kind,
@@ -845,11 +1032,6 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // Store the source (content-addressed); the executable is the shared
-        // runner, already in the blob store + pre-cache.
-        let source_sha = sha256_hex(source);
-        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
-
         // Grants are computed against the RUNNER's imports (its world is the
         // superset); a grant only ever withholds a declared capability, and the
         // host still enforces allowed_calls + ACLs per verb at runtime.
@@ -869,6 +1051,13 @@ impl WasmtimeExecutor {
         // upload handler, bootstrap seeding), so a policy or code re-save carries
         // the stored grant through.
         let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
+
+        // Store the source (content-addressed) only once the record is accepted; the
+        // executable is the shared runner, already in the blob store + pre-cache.
+        let source_sha = sha256_hex(source);
+        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
@@ -889,6 +1078,9 @@ impl WasmtimeExecutor {
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
+        recorded_actions.sort();
         let mut rec = DeploymentRecord {
             route: store_route.clone(),
             kind: kind.as_str().to_string(),
@@ -898,6 +1090,7 @@ impl WasmtimeExecutor {
             memory_bytes: limits.memory_bytes,
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
+            action_calls: recorded_actions,
             source_media_type: source_media_type.clone(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -946,6 +1139,7 @@ impl WasmtimeExecutor {
                 limits,
                 imports: runtime.imports.clone(),
                 allowed_calls,
+                action_calls,
                 policy,
                 granted_compose,
                 granted_data,
@@ -998,6 +1192,8 @@ impl WasmtimeExecutor {
         wasm: &[u8],
     ) -> std::result::Result<String, DeployError> {
         let sha256 = sha256_hex(wasm);
+        // Pinned before any compile, so the bound never evicts what this call writes (ADR-0172 D5).
+        self.ctx.pin_runner(&sha256);
         // Re-registration of a runner this executor already compiled (the post-`reset`
         // bootstrap, restact#381): the content hash fixes the bytes, so its import list and
         // warm pre-instantiation are still valid and the multi-second load is skipped.

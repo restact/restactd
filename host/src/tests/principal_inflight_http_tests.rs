@@ -1,4 +1,4 @@
-//! restact#1026: one principal cannot hold every `RESTACT_MAX_WASM_INFLIGHT` permit.
+//! restact#1026: one principal cannot hold every `RESTACT_MAX_WASM_INFLIGHT` permit, by invocations, data-plane object reads or writes.
 //!
 //! The sleepers are `examples/clock-probe-sdk` in its `sleep:<ms>` mode (restact#976): they hold
 //! a slot for a known wall time while burning no fuel. Every cell here but the `route_executor_invoke`
@@ -227,7 +227,7 @@ async fn a_composed_child_takes_no_second_slot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn data_plane_get_takes_no_slot_but_a_write_does() {
+async fn data_plane_get_and_write_both_take_a_slot() {
     let st = with_caps(true, Some(1), Some(1));
     let put = send(&st, "PUT", "/v1/pi/obj", Some("alice"), Some("application/json"), br#"{"a":1}"#.to_vec()).await;
     assert!(put.status.is_success(), "seed write: {} {}", put.status, put.body);
@@ -236,9 +236,9 @@ async fn data_plane_get_takes_no_slot_but_a_write_does() {
     // A write can fire a lifecycle hook (guest code), so it needs a slot.
     let blocked = send(&st, "PUT", "/v1/pi/obj", Some("alice"), Some("application/json"), br#"{"a":2}"#.to_vec()).await;
     assert_quota_429(&blocked, "a data-plane PUT at the cap");
-    // A GET runs no guest code, so it never takes (or needs) a slot.
+    // A GET holds a wasm permit too, so it is charged like a write.
     let get = send(&st, "GET", "/v1/pi/obj", Some("alice"), None, Vec::new()).await;
-    assert_eq!(get.status, StatusCode::OK, "a data-plane GET at the cap: {}", get.body);
+    assert_quota_429(&get, "a data-plane GET at the cap");
     drop(held);
     let put = send(&st, "PUT", "/v1/pi/obj", Some("alice"), Some("application/json"), br#"{"a":3}"#.to_vec()).await;
     assert!(put.status.is_success(), "released: {} {}", put.status, put.body);

@@ -51,6 +51,9 @@ mod ancestry_guard;
 mod strict_json;
 mod app_state;
 mod auth;
+mod body_budget;
+mod response_budget;
+mod unread_body;
 mod boot_error;
 mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
@@ -65,6 +68,9 @@ mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
+// The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
+#[allow(dead_code)]
+mod compile_child;
 mod coordinator;
 mod data_plane;
 mod datadir_lock;
@@ -75,6 +81,10 @@ mod discovery;
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
+mod identity;
+// The parent-worker query/answer frame layer; wired in when the worker channel lands.
+#[cfg_attr(not(test), allow(dead_code))]
+mod frames;
 mod keyfile;
 mod executors;
 // ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
@@ -101,6 +111,7 @@ mod page_token;
 mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;
+mod read_limiter;
 #[cfg(test)]
 mod tests;
 
@@ -141,6 +152,9 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+mod webhook_replay;
+mod webhook_replay_fs;
+
 #[doc(hidden)]
 pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
@@ -234,6 +248,9 @@ const EXT_VERSION: &str = "0.1.0";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
+/// The largest request body the host buffers: the module cap plus room for the deploy envelope.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = MAX_MODULE_BYTES + 2 * 1024 * 1024;
+
 /// Representative fuel cost debited to a tenant per accepted deploy (wasm or source),
 /// so the validate/compile work + durable storage on the upload path is metered
 /// against the per-tenant quota (security-F1 / MOD-D1). This is the FLOOR: an accepted
@@ -264,6 +281,8 @@ pub struct HostBuilder {
     // Subject prefixes the embedder reserves against external identity sources
     // (restact#325); validated and merged with the environment's in `serve()`.
     reserved_prefixes: Vec<String>,
+    // The binary re-executed as the compile child (ADR-0164 D1); `None` is the running binary.
+    compile_child_exe: Option<std::path::PathBuf>,
 }
 
 impl HostBuilder {
@@ -289,6 +308,17 @@ impl HostBuilder {
     /// End the prefix with its separator (`agent:`, not `agent`).
     pub fn reserve_subject_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.reserved_prefixes.push(prefix.into());
+        self
+    }
+
+    /// The binary restactd re-executes for its compile child, by default the running binary. An embedder
+    /// whose binary cannot enter [`run`] before anything else names one that can, for example a test harness
+    /// naming the stock `restactd`. The boot probe and every compile use it, and the probe checks it exactly as
+    /// it checks the default (ADR-0164 D1). The path is resolved once at boot and a path that does not resolve refuses
+    /// boot. The file must not be replaced while the host runs: a replaced binary fails closed, since its engine
+    /// fingerprint no longer matches.
+    pub fn compile_child_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.compile_child_exe = Some(path.into());
         self
     }
 
@@ -442,6 +472,11 @@ pub fn run_default() -> Result<(), BootError> {
 /// };
 /// ```
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
+    // The compile child (ADR-0164) is this binary re-executed with the marker: it sets its limits
+    // before it reads the module, so nothing else may run first.
+    if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
+        crate::compile_child::child_main();
+    }
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.
     let _ = install_layout::layout();

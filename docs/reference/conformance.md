@@ -26,6 +26,7 @@ RESTACT_BASE_URL=https://your-server.example \
 RESTACT_FIX_DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm \
 RESTACT_FIX_WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm \
 RESTACT_FIX_NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm \
+RESTACT_FIX_HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm \
 ./target/debug/restact-conformance
 ```
 
@@ -39,6 +40,7 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 | `RESTACT_CONFORMANCE_TOKEN` | A bearer token for the default client, which deploys the fixtures and drives most checks. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | Set to `1` to skip fixture deployment and use verbs already deployed. |
 | `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the layout of the release tarball); a variable that is set always wins. A check that needs one is skipped, with the reason, if the variable is unset (with no such directory) or the file is unreadable. |
+| `RESTACT_FIX_HTTP` | The HTTP-verb probe component (`examples/http-probe`, built by `scripts/build-examples.sh`; the tarball carries it as `http_probe.wasm`), with the same fallback. The `HTTPV-*` checks need it; they are skipped when neither is available. |
 | `RESTACT_FIX_COUNTER` | A JavaScript fixture, with the same fallback to `counter.js`. Checks that need it are skipped when neither is available. |
 | `RESTACT_CONFORMANCE_ONLY` | A comma-separated list of check-id prefixes. Only checks whose id starts with one of them run. |
 | `RESTACT_CONFORMANCE_TIMING` | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
@@ -91,6 +93,17 @@ The runner prints the target and the advertised features to stderr, then one lin
 | `SKIP` | The server does not advertise the feature, or a token or fixture was not supplied. |
 
 The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start: the server was unreachable, a fixture deploy failed, or two checks shared an id. A skipped or warned check does not change the exit status.
+
+The result words are coloured only when stdout is a terminal and `NO_COLOR` is unset or empty, so output piped to a file or another program has no escape codes.
+
+For a harness, `--format json` prints one JSON object per line for each check instead of the table, and nothing else on stdout:
+
+```text
+{"id":"CORE/METH-03","result":"PASS","detail":null}
+{"id":"OPT/ASYNC-02","result":"SKIP","detail":"feature 'async-operations' not advertised"}
+```
+
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`, and `detail` is the reason, or `null` for a `PASS`. The exit status and stderr are the same as for the table. Treat exit 2 as an error: the list may be empty or the run may be unusable.
 
 The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `DISCOVERY/`, `IDENT/`, `OPENAPI/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
 

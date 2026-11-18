@@ -7,20 +7,22 @@
 //! (the table in `checkdocs.rs`). Exit code is non-zero on any failure.
 //!
 //! `--profile core` runs only the checks whose defining document is the core, and requires the
-//! core tokens to be advertised. An unknown profile or flag exits 2 before any request.
+//! core tokens to be advertised. `--format json` prints one JSON object per check per line
+//! (`id`, `result`, `detail`) instead of the table. The table is uncoloured when stdout is not a
+//! terminal or `NO_COLOR` is set. An unknown profile, format or flag exits 2 before any request.
 //!
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
 //! deploying fixtures (assume they exist), and fixture component paths
-//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_COUNTER`; unset, each falls back to
-//! `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`, `word_count.wasm`, `netizen.wasm`, `counter.js`).
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_COUNTER`; unset, each falls back to
+//! `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`, `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 mod checkdocs;
 mod client;
-use checkdocs::{check_label, missing_core_tokens, parse_args, skips_for_token, Profile};
+use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
 use client::{Client, Resp, UNAVAILABLE};
@@ -194,6 +196,15 @@ fn stored(r: &Resp) -> Result<(), String> {
         Err(format!("status {} (wanted 200, 201 or 204); body={}", r.status, truncate(&r.body)))
     }
 }
+/// A `PUT :verb/policy` that replaced the policy: the draft names no status, and RFC 9110 9.3.4
+/// allows `200` with a body as well as `204`.
+fn policy_written(r: &Resp) -> Result<(), String> {
+    if [200, 204].contains(&r.status) {
+        Ok(())
+    } else {
+        Err(format!("status {} (wanted 200 or 204); body={}", r.status, truncate(&r.body)))
+    }
+}
 fn contains(hay: &str, needle: &str) -> Result<(), String> {
     if hay.contains(needle) {
         Ok(())
@@ -229,6 +240,56 @@ fn openapi_path_key(route: &str) -> String {
     format!("/v1/{}:{verb}", segs.join("/"))
 }
 
+/// The draft's two MUSTs: `caller-identity` brings `identity-subject-kind`, and a server that gives pairwise
+/// subjects with object data access and `prop:` matchers offers `set-subject` (ADR-0173 D1, D7).
+fn identity_consistency(f: &HashSet<String>) -> Result<(), String> {
+    if !f.contains("caller-identity") {
+        return Ok(());
+    }
+    if !f.contains("identity-subject-kind") {
+        return Err("caller-identity is advertised without identity-subject-kind".into());
+    }
+    if f.contains("prop-matchers") && f.contains("object-data-access") && !f.contains("identity-real") && !f.contains("object-set-subject") {
+        return Err("a pairwise server with prop-matchers and object-data-access needs object-set-subject".into());
+    }
+    Ok(())
+}
+
+/// Whether verbs read real names: a server advertising `identity-real`, or one that does not advertise
+/// `identity-subject-kind` at all (the draft: such a server gives real identity).
+fn reads_real(features: &HashSet<String>) -> bool {
+    features.contains("identity-real") || !features.contains("identity-subject-kind")
+}
+
+/// A principal as a verb reads it (ADR-0173 D4): the name when `real` (see `reads_real`), otherwise a
+/// pairwise identifier (`[A-Za-z0-9_-]`, at most 64 characters, and at least 128 bits of output, hence 22 or more) that is not the name.
+fn reading_of(real: bool, got: &str, name: &str) -> Result<(), String> {
+    let got = got.trim().trim_matches('"');
+    if real {
+        return if got == name { Ok(()) } else { Err(format!("identity-real host: want {name:?}, got {got:?}")) };
+    }
+    let shaped = (22..=64).contains(&got.len()) && got.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !shaped || got == name {
+        return Err(format!("want a pairwise identifier for {name:?}, got {got:?}"));
+    }
+    Ok(())
+}
+
+/// The `{subj, inv}` an `IDENT/INVOKER` probe replies, as (subject, invoker); each is checked as a reading of
+/// the name given (the invoker only when one is named).
+fn invoker_probe_reading(real: bool, body: &str, subj: &str, inv: Option<&str>) -> Result<(String, String), String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("probe JSON: {e}: {}", truncate(body)))?;
+    let (s, i) = (v["subj"].as_str().unwrap_or("").to_string(), v["inv"].as_str().unwrap_or("").to_string());
+    reading_of(real, &s, subj)?;
+    if let Some(n) = inv {
+        reading_of(real, &i, n)?;
+        if !real && s == i {
+            return Err(format!("the invoker is the real caller, not the switched subject: {}", truncate(body)));
+        }
+    }
+    Ok((s, i))
+}
+
 fn truncate(s: &str) -> String {
     if s.len() > 160 {
         // MIN-13: back off to the nearest char boundary ≤ 160 so slicing a multi-byte
@@ -241,6 +302,19 @@ fn truncate(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// `path` with a function's input in `?input=`, percent-encoded; `GET` content is only a MAY.
+fn qin(path: &str, input: &str) -> String {
+    let mut out = format!("{path}?input=");
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Load a wasm fixture. A variable that is unset or names an unreadable file makes the checks
@@ -264,6 +338,7 @@ fn fix_path(var: &str) -> Option<std::path::PathBuf> {
         "RESTACT_FIX_WC" => "word_count.wasm",
         "RESTACT_FIX_NET" => "netizen.wasm",
         "RESTACT_FIX_COUNTER" => "counter.js",
+        "RESTACT_FIX_HTTP" => "http_probe.wasm",
         _ => return None,
     };
     let exe = std::env::current_exe().ok()?;
@@ -985,7 +1060,7 @@ fn setup(c: &Client) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let profile = match parse_args(&args) {
+    let (profile, format) = match parse_args(&args) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1030,7 +1105,7 @@ fn main() {
         });
     }
     checks(&mut r, &disc);
-    report_and_exit(&r.records);
+    report_and_exit(&r.records, format);
 }
 
 /// The path prefix of the base URL, without surrounding slashes; empty for a root server.
@@ -1250,14 +1325,14 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     r.run("CORE/METH-01", Must, |c| {
-        let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/METH-02", Must, |c| {
         status(&c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?, 405)
     });
     r.run("CORE/METH-03", Must, |c| {
-        status(&c.send("GET", "/v1/conf:run", &[], Some(b"echo hi"))?, 405)
+        status(&c.send("GET", "/v1/conf:run", &[], None)?, 405)
     });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
@@ -1304,7 +1379,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         status(&dep, 201)?;
         // Deployed: the runtime MUST refuse when the function composes the action.
-        let r = c.send("GET", "/v1/conf:fnpure", &[], Some(b"call conf:other echo z"))?;
+        let r = c.send("GET", &qin("/v1/conf:fnpure", "call conf:other echo z"), &[], None)?;
         status(&r, 403).and_then(|_| contains(&r.body, "forbidden-side-effect"))
     });
     // Function purity, the OTHER half. METH-05 above pins only the composition edge
@@ -1358,12 +1433,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 201,
             )?;
             // Bound-object write.
-            let bound = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"own"))?;
+            let bound = c.send("GET", &qin("/v1/confpure:fnwrite", "own"), &[], None)?;
             status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden-side-effect"))?;
             let after = c.send("GET", "/v1/confpure", &[], None)?;
             status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))?;
             // Foreign-object write.
-            let fgn = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"at"))?;
+            let fgn = c.send("GET", &qin("/v1/confpure:fnwrite", "at"), &[], None)?;
             status(&fgn, 403).and_then(|_| contains(&fgn.body, "forbidden-side-effect"))?;
             let after_fgn = c.send("GET", "/v1/confpurefgn", &[], None)?;
             status(&after_fgn, 200).and_then(|_| contains(&after_fgn.body, "\"b\":\"1\""))
@@ -1474,19 +1549,22 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 204).and_then(|_| contains(&r.allow.clone().unwrap_or_default(), "POST"))
     });
 
-    // Recommended (SHOULD). Draft §taxonomy (Idempotency-Key).
-    r.run("REC/IDEM-01", Should, |c| {
+    // Draft §taxonomy (Idempotency-Key): honouring the key is optional and has no feature token, so a
+    // server that re-executes is skipped; one that honours it must replay the original.
+    r.run_cond("REC/IDEM-01", |c| {
         let h = &[("idempotency-key", "conf-K1")];
         c.send("POST", "/v1/conf:run", h, Some(b"echo one"))?;
         let replay = c.send("POST", "/v1/conf:run", h, Some(b"echo two"))?;
-        // A repeated key must return the ORIGINAL ("one"), not the new body.
-        contains(&replay.body, "one").and_then(|_| {
-            if replay.body.contains("two") {
-                Err("idempotent replay returned the new body".into())
-            } else {
-                Ok(())
-            }
-        })
+        if replay.status == 200 && replay.body.contains("two") && !replay.body.contains("one") {
+            return Ok(Some("the server does not honour Idempotency-Key (the repeat re-executed)".into()));
+        }
+        // The repeat carries a different payload, which the draft lets a server refuse.
+        if replay.status == 422 {
+            return contains(&replay.body, "invalid-input").map(|_| None);
+        }
+        status(&replay, 200)?;
+        contains(&replay.body, "one")?;
+        Ok(None)
     });
 
     // Optional features, gated on the advertised set. Draft §Conformance.
@@ -1824,6 +1902,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     // The filter literal matches a string byte for byte and a non-string by canonical JSON.
+    if gate(r, "OPT/TYPED-03", "object-query") && gate(r, "OPT/TYPED-03", "object-listing-prefix") {
     r.run("OPT/TYPED-03", Optional("typed-values"), |c| {
         let j = &[("content-type", "application/json")];
         stored(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?)?;
@@ -1844,10 +1923,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    }
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", Optional("object-data-access"), |c| {
-        let r = c.send("GET", "/v1/conf:htmlfn", &[], Some(b"a b c"))?;
+        let r = c.send("GET", &qin("/v1/conf:htmlfn", "a b c"), &[], None)?;
         status(&r, 200)?;
         contains(&r.ctype.clone().unwrap_or_default(), "text/html")?;
         match r.nosniff.as_deref() {
@@ -1887,6 +1967,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("POST", "/v1/modules?verb=conf:evil", &[("content-type", "application/wasm")], Some(&net))?;
         status(&r, 403).and_then(|_| contains(&r.body, "disallowed-import"))
     });
+    // `:verb/code` validators are `verb-conditional-requests` (draft §verb-properties, "Conditional
+    // management"); `conditional-requests` covers the data plane only.
+    if gate(r, "OPT/CODE-01", "verb-conditional-requests") {
     r.run("OPT/CODE-01", Optional("code-management"), |c| {
         let r = c.send("GET", "/v1/conf:wc/code", &[], None)?;
         status(&r, 200).and_then(|_| {
@@ -1897,6 +1980,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
         })
     });
+    }
     r.run("OPT/CODE-02", Optional("code-management"), |c| {
         status(&c.send("PUT", "/v1/conf:wc/code", &[("content-type", "text/plain")], Some(b"x"))?, 415)
     });
@@ -1915,7 +1999,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/QINPUT-02", Must, |c| {
         // Both `?input=` and content is ambiguous under a URL-keyed cache: refused, verb not run.
-        let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send_get_content("/v1/conf:wc?input=alpha%20beta", &[], b"alpha beta gamma")?;
         status(&r, 400).and_then(|_| contains(&r.body, "invalid-input"))
     });
     // Reserved names (#1092 items 1 and 2): the core reserves the Read-Set response headers and
@@ -1994,7 +2078,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         let q = c.send("GET", "/v1/confqa?input=alpha%20beta%20gamma", &[], None)?;
         status(&q, 200).and_then(|_| contains(&q.body, "3")).map_err(|e| format!("accessor GET with ?input=: {e}"))?;
-        let b = c.send("GET", "/v1/confqa?input=alpha%20beta", &[], Some(b"alpha beta gamma delta"))?;
+        let b = c.send_get_content("/v1/confqa?input=alpha%20beta", &[], b"alpha beta gamma delta")?;
         status(&b, 400)
             .and_then(|_| contains(&b.body, "invalid-input"))
             .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
@@ -2031,10 +2115,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         fn_preconditions(c, "/v1/confqc?input=alpha%20beta%20gamma")
     });
 
-    // Hook names (#1092 item 3): `on` + an ASCII uppercase letter names a hook, and a server
-    // accepts a verb under it only as an ACTION. `onCreate`/`onChange`/`onDelete` are the defined
-    // hooks; any other `on[A-Z]...` name is still a hook name, so it is an action too. `on`,
-    // `online` and `onboardUser` are not hook names and deploy as either kind.
+    // Hook names (#1092 item 3, draft §grammar): `on` + an ASCII uppercase letter names a hook, and a
+    // server accepts a verb under it only as the hook it denotes, an ACTION, so a function is refused.
+    // §grammar limits acceptance without requiring it; only a `lifecycle-hooks` server must accept
+    // `onCreate`/`onChange`/`onDelete` as actions (events draft). `on`, `online` and `onboardUser` are
+    // not hook names and deploy as either kind.
+    let has_hooks = r.features.contains("lifecycle-hooks");
     r.run("OPT/HOOKNAME-01", Optional("code-management"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -2043,11 +2129,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let deploy = |verb: &str, kind: &str, wasm: &[u8]| c.send("POST", &format!("/v1/modules?verb=confhook:{verb}&kind={kind}"), &ct, Some(wasm));
         for hook in ["onFoo", "onCreate"] {
             let r = deploy(hook, "function", &wc)?;
-            status(&r, 400).and_then(|_| contains(&r.body, "action")).map_err(|e| format!("{hook} as a function must be refused: {e}"))?;
+            status(&r, 400).map_err(|e| format!("{hook} as a function must be refused: {e}"))?;
         }
-        for name in ["onFoo", "onCreate", "onChange", "onDelete"] {
-            let r = deploy(name, "action", &demo)?;
-            status(&r, 201).map_err(|e| format!("{name} as an action must be accepted: {e}"))?;
+        if has_hooks {
+            for name in ["onCreate", "onChange", "onDelete"] {
+                let r = deploy(name, "action", &demo)?;
+                status(&r, 201).map_err(|e| format!("{name} as an action must be accepted under lifecycle-hooks: {e}"))?;
+            }
         }
         for name in ["on", "online", "onboardUser"] {
             for (kind, wasm) in [("function", &wc), ("action", &demo)] {
@@ -2058,12 +2146,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
-    r.run("OPT/COND-01", Optional("conditional-requests"), |c| {
+    r.run("OPT/COND-01", Optional("verb-conditional-requests"), |c| {
         let g = c.send("GET", "/v1/conf:wc/code", &[], None)?;
         let etag = g.etag.ok_or("no ETag to test If-None-Match")?;
         status(&c.send("GET", "/v1/conf:wc/code", &[("if-none-match", &etag)], None)?, 304)
     });
-    r.run("OPT/COND-02", Optional("conditional-requests"), |c| {
+    r.run("OPT/COND-02", Optional("verb-conditional-requests"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let h = &[("content-type", "application/wasm"), ("if-match", "\"bogus\"")];
         status(&c.send("PUT", "/v1/conf:wc/code", h, Some(&wc))?, 412)
@@ -2571,7 +2659,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             });
             // Data-plane GET applies per-property read ACL: a property the caller
             // may not read is absent from the representation (ADR-0023).
-            r.run("OPT/DATAPLANE-04", Optional("data-plane"), |c| {
+            r.run("OPT/DATAPLANE-04", Optional("data-properties"), |c| {
                 dp_deploy(c, "dp-read/%7Bid%7D:bump", &counter)?;
                 dp_props(
                     c,
@@ -2729,7 +2817,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let fpath = "/v1/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
             status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?, 201)?;
             stored(&c.send("PUT", "/v1/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
-            let f = c.send("GET", "/v1/confrmfn/1:rm", &[], Some(b"rm b"))?;
+            let f = c.send_get_content("/v1/confrmfn/1:rm", &[], b"rm b")?;
             status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             let keep = c.send("GET", "/v1/confrmfn/1", &[], None)?;
             status(&keep, 200)?;
@@ -3065,7 +3153,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-GET", Optional("bare-path-accessor-dispatch"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:get&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send("GET", "/v1/cacc/1", &[], Some(b"alpha beta gamma"))?;
+            let r = c.send_get_content("/v1/cacc/1", &[], b"alpha beta gamma")?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         r.run("OPT/ACCESSOR-CREATE", Optional("bare-path-accessor-dispatch"), |c| {
@@ -3086,7 +3174,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-LIST", Optional("set-list-accessors"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=clst/%7Bid%7D:list&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send("GET", "/v1/clst/1", &[], Some(b"alpha beta gamma"))?;
+            let r = c.send_get_content("/v1/clst/1", &[], b"alpha beta gamma")?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         // PATCH falls back from `set` to `update`.
@@ -3400,7 +3488,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/RES-02", Must, |c| {
         // `conf/{id}:item` matches any concrete entity id.
-        let r = c.send("GET", "/v1/conf/42:item", &[], Some(b"one two"))?;
+        let r = c.send("GET", &qin("/v1/conf/42:item", "one two"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if ROOT_DEPLOY_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3421,7 +3509,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let left_wins = |c: &Client, name: &str, when: &str| -> Result<(), String> {
             for i in 0..3 {
                 let body = format!("echo LEFT{i}");
-                let r = c.send("GET", &format!("/v1/conf/1/p:{name}"), &[], Some(body.as_bytes()))?;
+                let r = c.send("GET", &qin(&format!("/v1/conf/1/p:{name}"), &body), &[], None)?;
                 status(&r, 200).map_err(|e| format!("{name} {when}: {e}"))?;
                 contains(&r.body, &format!("LEFT{i}")).map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
             }
@@ -3442,7 +3530,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             left_wins(c, name, &format!("(after redeploying {route_q})"))?;
         }
         // Each pattern still answers where only it matches.
-        let r = c.send("GET", "/v1/conf/2/p:crossa", &[], Some(b"one two three"))?;
+        let r = c.send("GET", &qin("/v1/conf/2/p:crossa", "one two three"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/RES-04", Must, |c| {
@@ -3456,12 +3544,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // (word-count would instead return a digit count).
         for i in 0..6 {
             let body = format!("echo OVR{i}");
-            let r = c.send("GET", "/v1/conf/7:item", &[], Some(body.as_bytes()))?;
+            let r = c.send("GET", &qin("/v1/conf/7:item", &body), &[], None)?;
             status(&r, 200)?;
             contains(&r.body, &format!("OVR{i}"))?;
         }
         // A non-overridden id still resolves the wildcard (word-count of 3 → "3").
-        let w = c.send("GET", "/v1/conf/8:item", &[], Some(b"one two three"))?;
+        let w = c.send("GET", &qin("/v1/conf/8:item", "one two three"), &[], None)?;
         status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
@@ -3496,7 +3584,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("OPT/POL-02", Optional("code-management"), |c| {
         let body = br#"{"execute":"owner"}"#;
-        status(&c.send("PUT", "/v1/conf:wc/policy", &[("content-type", "application/json")], Some(body))?, 204)?;
+        policy_written(&c.send("PUT", "/v1/conf:wc/policy", &[("content-type", "application/json")], Some(body))?)?;
         let r = c.send("GET", "/v1/conf:wc/policy", &[], None)?;
         contains(&r.body, "\"execute\":\"owner\"")
     });
@@ -3724,6 +3812,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.skip("REG/OUTCOMES", why);
     }
 
+    // The draft's discovery MUSTs on identity (ADR-0173 D1, D7); discovery only, so it needs no tokens.
+    {
+        let f = r.features.clone();
+        r.run("DISC/IDENTITY-CONSISTENCY", Level::Must, move |_| identity_consistency(&f));
+    }
+
     // ADR-0110 / draft §Verb subscriptions: a server that advertises
     // `verb-subscriptions` MUST implement the read gate and MUST advertise
     // `verb-subscriptions-read-gate` alongside it.
@@ -3822,6 +3916,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
 
     vnd_checks(r, has_py, r.features.contains("source-languages"));
+    http_verb_checks(r, disc);
 
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
     // MOD-T9: filter EMPTY tokens (the harness exports `RESTACT_TOKEN_ALICE=""` when
@@ -3866,13 +3961,12 @@ fn dot_segments(c: &Client, normalized: bool, raw: &[&str], served: &[&str]) -> 
         }
         return Ok(());
     }
-    let body = Some(&b"alpha beta gamma"[..]);
-    let clean = c.send("GET", "/v1/conf:wc", &[], body)?;
+    let clean = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
     if !(200..300).contains(&clean.status) {
         return Err(format!("{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared", clean.status));
     }
     for path in served {
-        let r = c.send("GET", path, &[], body)?;
+        let r = c.send("GET", &qin(path, "alpha beta gamma"), &[], None)?;
         if r.status == clean.status && r.body == clean.body {
             continue;
         }
@@ -3903,14 +3997,15 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 
     r.run("OPT/VND-01", vnd, |c| {
         for (method, path) in [("GET", "/v1/vnd1:nosuch"), ("POST", "/v1/vnd1:nosuch"), ("GET", "/v1/vnd1/deep/x:nosuch"), ("POST", "/v1/:vnd1nosuch")] {
-            let r = c.send(method, path, &[], Some(b"x"))?;
+            // A `GET` reads no input; only the `POST` arms carry content.
+            let r = c.send(method, path, &[], (method == "POST").then_some(&b"x"[..]))?;
             vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("{method} {path}: {e}"))?;
         }
         // The same route for an anonymous caller: the answer does not depend on who asks.
         let r = c.anonymous().send("POST", "/v1/vnd1:nosuch", &[], Some(b"x"))?;
         vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("anonymous: {e}"))?;
         // Control: resolution walks up the ancestry, so a deeper route finds `conf:wc`.
-        let r = c.send("GET", "/v1/conf/deep/x:wc", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send("GET", &qin("/v1/conf/deep/x:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("OPT/VND-02", vnd, |c| {
@@ -3920,7 +4015,7 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
         vnd_problem(&r, 405, "method-not-allowed")?;
         // An entity verb resolves for an instance that was never stored.
         status(&c.send("POST", "/v1/modules?verb=vnd2ctr/%7Bid%7D:wc&kind=function", &[("content-type", "application/wasm")], Some(&wc))?, 201)?;
-        let r = c.send("GET", "/v1/vnd2ctr/never-stored:wc", &[], Some(b"a b"))?;
+        let r = c.send("GET", &qin("/v1/vnd2ctr/never-stored:wc", "a b"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if composition {
@@ -4048,6 +4143,1225 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
     }
 }
 
+// ---- HTTP-shaped verbs (HTTP Verbs extension, feature `verb-http-handler`) ---------------------
+//
+// Every check deploys the `http-probe` fixture (`RESTACT_FIX_HTTP`) as an HTTP verb and drives it with a list
+// of ops (see examples/http-probe/src/lib.rs). A function takes its ops as `?input=`, an action as the body.
+// The checks assert only what the draft fixes; a server's own choices (its ceiling, its redirect origins,
+// refusals the draft leaves open) are not asserted.
+
+const HTTPV_TOKEN: &str = "verb-http-handler";
+
+/// `POST /v1/modules` of the probe fixture with `params` (each starting with `&`) and no `http` declaration added.
+fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
+    let wasm = fixture("RESTACT_FIX_HTTP")?;
+    c.send("POST", &format!("/v1/modules?verb={route}&kind={kind}{params}"), &[("content-type", "application/wasm")], Some(&wasm))
+}
+
+/// Deploys the probe as an HTTP verb; `params` adds to `http=true`.
+fn httpv_deploy(c: &Client, route: &str, kind: &str, params: &str) -> Result<(), String> {
+    let r = httpv_upload(c, route, kind, &format!("&http=true{params}"))?;
+    status(&r, 201).map_err(|e| format!("deploying {route}: {e}"))
+}
+
+/// Runs a function probe: its ops travel as `?input=`, never as content of the `GET`.
+fn httpv_fn(c: &Client, route: &str, ops: &serde_json::Value, headers: &[(&str, &str)]) -> Result<Resp, String> {
+    c.send("GET", &format!("/v1/{route}?input={}", form_enc(&ops.to_string())), headers, None)
+}
+
+/// Runs an action probe: its ops are the body.
+fn httpv_act(c: &Client, route: &str, ops: &serde_json::Value, headers: &[(&str, &str)]) -> Result<Resp, String> {
+    let mut h = vec![("content-type", "application/json")];
+    h.extend_from_slice(headers);
+    c.send("POST", &format!("/v1/{route}"), &h, Some(ops.to_string().as_bytes()))
+}
+
+/// The answer a refused verb response gets: `500` `invalid-verb-response`.
+fn httpv_refused(r: &Resp, what: &str) -> Result<(), String> {
+    vnd_problem(r, 500, "invalid-verb-response").map_err(|e| format!("{what}: {e}"))
+}
+
+fn httpv_status(r: &Resp, want: u16, what: &str) -> Result<(), String> {
+    status(r, want).map_err(|e| format!("{what}: {e}"))
+}
+
+/// A `set-status` op, then the ops after it.
+fn httpv_with_status(s: u16, rest: serde_json::Value) -> serde_json::Value {
+    let mut ops = vec![serde_json::json!({"op": "set-status", "value": s})];
+    ops.extend(rest.as_array().cloned().unwrap_or_default());
+    serde_json::Value::Array(ops)
+}
+
+fn httpv_set_header(name: &str, value: &str) -> serde_json::Value {
+    serde_json::json!({"op": "set-header", "name": name, "value": value})
+}
+
+/// The request header names the server's ceiling lists, from the discovery document.
+fn httpv_ceiling(disc: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(disc)
+        .ok()
+        .and_then(|v| v["service"]["httpVerbs"]["requestHeaders"].as_array().cloned())
+        .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// A ceiling name that is a known single-value field, so a repeated field line is an error (Request access).
+/// A field whose definition admits a list is combined by the server instead, so none is chosen by elimination.
+fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
+    const SINGLE: [&str; 5] = ["content-type", "x-hub-signature-256", "stripe-signature", "x-slack-signature", "webhook-signature"];
+    SINGLE.iter().find(|n| ceiling.iter().any(|c| c == *n)).map(|n| n.to_string())
+}
+
+/// A ceiling name a check can declare and send once: the single-value one when there is one, else any name the
+/// client does not add on its own. `None` skips the check.
+fn httpv_readable_name(ceiling: &[String], single: Option<&str>) -> Option<String> {
+    single.map(String::from).or_else(|| ceiling.iter().find(|n| !matches!(n.as_str(), "accept" | "accept-language" | "accept-encoding" | "content-type" | "user-agent")).cloned())
+}
+
+/// The problem's `detail` member, empty when the body is not JSON or has none.
+fn problem_detail(r: &Resp) -> String {
+    serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["detail"].as_str().map(String::from)).unwrap_or_default()
+}
+
+/// The refusal's `detail` names one of `names` as a whole parameter name: `http` is not `https`,
+/// `http_produces` or the `httpv-` of a route, and the problem's other members do not count.
+fn detail_names_any(r: &Resp, names: &[&str]) -> Result<(), String> {
+    let detail = problem_detail(r);
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let bytes = detail.as_bytes();
+    let found = names.iter().any(|name| {
+        detail.match_indices(name).any(|(i, _)| {
+            let end = i + name.len();
+            (i == 0 || !word(bytes[i - 1])) && (end >= bytes.len() || !word(bytes[end]))
+        })
+    });
+    if found {
+        Ok(())
+    } else {
+        Err(format!("the detail must name the parameter {}, got {:?}", names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" or "), truncate(&detail)))
+    }
+}
+
+fn detail_names(r: &Resp, name: &str) -> Result<(), String> {
+    detail_names_any(r, &[name])
+}
+
+/// Discovery lists no `route`: a refused deployment left nothing behind.
+fn httpv_not_deployed(c: &Client, route: &str) -> Result<(), String> {
+    let d = c.send("GET", "/.well-known/restact", &[], None)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+    if v["verbs"].as_array().is_some_and(|a| a.iter().any(|e| e["route"].as_str() == Some(route))) {
+        return Err(format!("a refused deployment left {route} deployed"));
+    }
+    Ok(())
+}
+
+/// The `result` of a JSON-RPC answer, whether the server replied with JSON or a one-event stream.
+fn httpv_mcp_result(r: &Resp) -> Result<serde_json::Value, String> {
+    let json = if r.body.trim_start().starts_with('{') {
+        r.body.clone()
+    } else {
+        r.body.lines().rev().find_map(|l| l.strip_prefix("data:").map(|d| d.trim().to_string())).ok_or_else(|| format!("no JSON-RPC message in {}", truncate(&r.body)))?
+    };
+    let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("not JSON-RPC ({e}): {}", truncate(&json)))?;
+    v.get("result").cloned().ok_or_else(|| format!("no result in {}", truncate(&json)))
+}
+
+fn httpv_invoke_verb(c: &Client, route: &str, ops: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let req = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "invoke_verb", "arguments": {"route": route, "input": {"ops": ops}}}
+    });
+    let h = [("content-type", "application/json"), ("accept", "application/json, text/event-stream")];
+    let r = c.send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))?;
+    status(&r, 200)?;
+    httpv_mcp_result(&r)
+}
+
+/// A key no earlier run used, so an idempotency record from a previous run cannot answer.
+fn httpv_fresh_key(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("httpv-{tag}-{}-{nanos}", std::process::id())
+}
+
+// ---- Webhook verification (feature `webhook-verification`) ------------------------------------------
+//
+// A check writes a key under the secrets mount named by `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` (the mount's
+// path to a secret's parent, such as `ws/1/secrets`) listing the verb and `RESTACT_CONFORMANCE_WEBHOOK_OWNER`
+// (the subject of the configured bearer), deploys the probe fixture as a verify-gated action, and sends
+// deliveries signed here with HMAC-SHA256 as a sender would.
+
+const WEBHOOK_TOKEN: &str = "webhook-verification";
+
+/// The schemes `service.httpVerbs.webhookSchemes` lists, or `None` when it is absent or not a list.
+fn webhook_schemes(disc: &str) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(disc).ok()?;
+    let a = v["service"]["httpVerbs"]["webhookSchemes"].as_array()?;
+    Some(a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    // HMAC takes a key of any length, so the error arm is unreachable; an empty MAC would fail the check anyway.
+    let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key) else { return Vec::new() };
+    for p in parts {
+        m.update(p);
+    }
+    m.finalize().into_bytes().to_vec()
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn to_base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in b.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, x)| n | (u32::from(*x) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A signed delivery: the headers a sender sets for `scheme`, over `body`, with `key`, the timestamp `ts` and
+/// the message id `msg_id` (the schemes without one ignore it).
+fn webhook_headers(scheme: &str, key: &[u8], ts: u64, msg_id: &str, body: &[u8]) -> Vec<(String, String)> {
+    let t = ts.to_string();
+    match scheme {
+        "github" => vec![("x-hub-signature-256".into(), format!("sha256={}", to_hex(&hmac_sha256(key, &[body]))))],
+        "stripe" => {
+            let mac = to_hex(&hmac_sha256(key, &[t.as_bytes(), b".", body]));
+            vec![("stripe-signature".into(), format!("t={t},v1={mac}"))]
+        }
+        "slack" => {
+            let mac = to_hex(&hmac_sha256(key, &[b"v0:", t.as_bytes(), b":", body]));
+            vec![("x-slack-request-timestamp".into(), t), ("x-slack-signature".into(), format!("v0={mac}"))]
+        }
+        _ => {
+            let mac = to_base64(&hmac_sha256(key, &[msg_id.as_bytes(), b".", t.as_bytes(), b".", body]));
+            vec![("webhook-id".into(), msg_id.into()), ("webhook-timestamp".into(), t), ("webhook-signature".into(), format!("v1,{mac}"))]
+        }
+    }
+}
+
+/// One scheme: a correctly signed delivery runs the verb and its redelivery is the replay; a bad signature, a
+/// missing field and (where the scheme has a timestamp) a stale timestamp are `403` `signature-invalid` with
+/// the draft's reason.
+fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>) -> Result<(), String> {
+    let Some(mount) = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH").ok().filter(|p| !p.is_empty()) else {
+        return Err(format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH names no secrets mount path to write a key under"));
+    };
+    let owner = std::env::var("RESTACT_CONFORMANCE_WEBHOOK_OWNER").ok().filter(|p| !p.is_empty()).ok_or_else(|| {
+        format!("{UNAVAILABLE}RESTACT_CONFORMANCE_WEBHOOK_OWNER names no subject for the secret's verifiers member")
+    })?;
+    if listed.as_ref().is_some_and(|l| !l.iter().any(|s| s == scheme)) {
+        return Err(format!("{UNAVAILABLE}webhookSchemes does not list '{scheme}'"));
+    }
+    let nonce = httpv_fresh_key(scheme);
+    let key = format!("conformance-webhook-key-{nonce}-padding").into_bytes();
+    let value = if scheme == "standard-webhooks" { format!("whsec_{}", to_base64(&key)) } else { String::from_utf8_lossy(&key).into_owned() };
+    // The key is under a name per scheme and the verb under a route per scheme, both stable across runs.
+    let name = format!("confwh-{}", scheme.replace('-', ""));
+    let route = format!("{name}:recv");
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    let put = c.send(
+        "PUT",
+        &format!("/v1/{mount}/{name}"),
+        &[("content-type", "application/json")],
+        Some(serde_json::json!({"value": value, "verifiers": verifiers}).to_string().as_bytes()),
+    )?;
+    if !(200..300).contains(&put.status) {
+        return Err(format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", put.status, truncate(&put.body)));
+    }
+    httpv_deploy(c, &route, "action", &format!("&exec=public&runs_as=owner&verify={scheme}&verify_secret={mount}/{name}"))?;
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let ops = serde_json::json!([{"op": "body", "value": format!("ran:{nonce}")}]).to_string();
+    let body = ops.as_bytes();
+    let anon = c.anonymous();
+    let send = |headers: &[(String, String)], body: &[u8]| -> Result<Resp, String> {
+        let mut h: Vec<(&str, &str)> = vec![("content-type", "application/json")];
+        h.extend(headers.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+        anon.send("POST", &format!("/v1/{route}"), &h, Some(body))
+    };
+    let refused = |r: &Resp, reason: &str, what: &str| -> Result<(), String> {
+        status(r, 403).map_err(|e| format!("{what}: {e}"))?;
+        if !r.body.contains("signature-invalid") || !r.body.contains(reason) {
+            return Err(format!("{what}: want a 403 signature-invalid naming '{reason}', got {}", truncate(&r.body)));
+        }
+        if !r.header_values("www-authenticate").is_empty() {
+            return Err(format!("{what}: a WWW-Authenticate field was sent"));
+        }
+        Ok(())
+    };
+
+    // Refusals first: none claims the delivery, so the signed one below is still the first.
+    let good = webhook_headers(scheme, &key, now, &nonce, body);
+    refused(&send(&[], body)?, "missing-header", "no signature field")?;
+    let other = webhook_headers(scheme, b"conformance-webhook-another-key-padding", now, &nonce, body);
+    refused(&send(&other, body)?, "does not match", "a signature made with another key")?;
+    if scheme != "github" {
+        let stale = webhook_headers(scheme, &key, now - 1000, &nonce, body);
+        refused(&send(&stale, body)?, "stale-timestamp", "a timestamp 1000 s in the past, correctly signed")?;
+    }
+
+    let first = send(&good, body)?;
+    httpv_status(&first, 200, "a correctly signed delivery")?;
+    if !first.body.contains(&format!("ran:{nonce}")) || !first.header_values("restact-webhook-replay").is_empty() {
+        return Err(format!("the verb did not run for a correctly signed delivery: {}", truncate(&first.body)));
+    }
+    let again = send(&good, body)?;
+    httpv_status(&again, 200, "the same delivery again")?;
+    if !again.body.is_empty() || again.header_values("restact-webhook-replay") != ["1"] {
+        return Err(format!("a redelivery must be an empty 200 with Restact-Webhook-Replay: 1, got {:?} {}", again.header_values("restact-webhook-replay"), truncate(&again.body)));
+    }
+    Ok(())
+}
+
+fn http_verb_checks(r: &mut Runner, disc: &Resp) {
+    use Level::Optional;
+    let tok = Optional(HTTPV_TOKEN);
+    let has_token = r.features.contains(HTTPV_TOKEN);
+    let has_mcp = r.features.contains("mcp-facet");
+    let has_composition = r.features.contains("composition");
+    let has_webhooks = r.features.contains("webhook-verification");
+    let ceiling = httpv_ceiling(&disc.body);
+
+    // Absent token (Feature tokens and absent servers): the parameters the token covers are refused as
+    // unrecognized, and a component importing the interfaces is refused at upload. Runs only while the token is
+    // not advertised; once it is, the checks below cover the same parameters under the token.
+    r.run_cond("OPT/HTTPV-ABSENT", |c| {
+        if has_token {
+            return Ok(Some(format!("'{HTTPV_TOKEN}' is advertised")));
+        }
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        // The draft says "naming the parameter" and not which of two unrecognized parameters, so a vector with two
+        // accepts either name.
+        let vectors: [(&str, &[&str]); 6] = [
+            ("http=true", &["http"]),
+            ("http=false", &["http"]),
+            ("http=true&request_headers=accept", &["http", "request_headers"]),
+            ("redirects=none", &["redirects"]),
+            ("http_produces=text/csv", &["http_produces"]),
+            ("verify=github", &["verify"]),
+        ];
+        for (q, names) in vectors {
+            let r = c.send("POST", &format!("/v1/modules?verb=httpv-absent:fn&kind=function&{q}"), &ct, Some(&wc))?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("?{q}: {e}"))?;
+            detail_names_any(&r, names).map_err(|e| format!("?{q}: {e}"))?;
+        }
+        // The probe imports `request` and `response`; a server that does not grant them refuses the upload.
+        if fixture_opt("RESTACT_FIX_HTTP").is_some() {
+            let up = httpv_upload(c, "httpv-absent:probe", "function", "")?;
+            vnd_problem(&up, 403, "disallowed-import").map_err(|e| format!("a component importing request/response is refused at upload: {e}"))?;
+        }
+        Ok(None)
+    });
+
+    // Guest contract: a component that imports `request`/`response` is refused without the `http` declaration,
+    // naming `http`.
+    r.run("OPT/HTTPV-GUEST-DECL", tok, |c| {
+        for q in ["", "&http=false"] {
+            let r = httpv_upload(c, "httpv-decl:fn", "function", q)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("without http=true ({q:?}): {e}"))?;
+            detail_names(&r, "http").map_err(|e| format!("({q:?}): {e}"))?;
+        }
+        Ok(())
+    });
+
+    // Setters: a refused setter is sticky, whatever the verb then sets or returns.
+    r.run("OPT/HTTPV-SETTER-STICKY", tok, |c| {
+        httpv_deploy(c, "httpv-sticky:act", "action", "")?;
+        let ops = serde_json::json!([
+            {"op": "set-status", "value": 101},
+            {"op": "set-status", "value": 200},
+            {"op": "body", "value": "fine"}
+        ]);
+        httpv_refused(&httpv_act(c, "httpv-sticky:act", &ops, &[])?, "set-status 101 then 200")?;
+        // A later setter replaces an earlier one's value: the control that the refusal above is the stickiness.
+        let ops = serde_json::json!([{"op": "set-status", "value": 202}, {"op": "set-status", "value": 201}, {"op": "body", "value": "ok"}]);
+        httpv_status(&httpv_act(c, "httpv-sticky:act", &ops, &[])?, 201, "a later set-status replaces an earlier one")
+    });
+
+    // A verb in a source-only language deployed without `http=true` holds neither `request` nor `response`: a call
+    // of any function of either ends that verb's invocation as `500` `trap`; a caller of it catches the `trap` (only where `composition` is advertised). Skips where no source language is advertised.
+    let has_source = r.features.contains("source-languages");
+    let nohttp = |c: &Client| -> Result<(), String> {
+        let route = format!("{}:run", httpv_fresh_key("nohttp").replace('-', ""));
+        // JavaScript when the host has that tier, else Python; `source-languages` means one of them exists.
+        let langs: [(&str, [&str; 4]); 2] = [
+            (
+                "text/javascript",
+                [
+                    "function invoke(i){ return 'RAN_OK ' + request.method(); }",
+                    "function invoke(i){ response.setStatus(201); return 'RAN_OK'; }",
+                    "function invoke(i){ try { request.method(); } catch (e) { return 'RAN_OK'; } return 'RAN_OK'; }",
+                    "function invoke(i){ return 'RAN_OK'; }",
+                ],
+            ),
+            (
+                "text/x-python",
+                [
+                    "def invoke(i):\n    return 'RAN_OK ' + request.method()\n",
+                    "def invoke(i):\n    response.set_status(201)\n    return 'RAN_OK'\n",
+                    "def invoke(i):\n    try:\n        request.method()\n    except Exception:\n        return 'RAN_OK'\n    return 'RAN_OK'\n",
+                    "def invoke(i):\n    return 'RAN_OK'\n",
+                ],
+            ),
+        ];
+        for (lang, [method, setter, caught, control]) in langs {
+            let hs = [("content-type", lang)];
+            let deploy = |src: &str| c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&wall_ms=30000"), &hs, Some(src.as_bytes()));
+            let up = deploy(method)?;
+            if up.status == 415 {
+                continue;
+            }
+            status(&up, 201).map_err(|e| format!("deploying the {lang} verb: {e}"))?;
+            let run = || c.send("POST", &format!("/v1/{route}"), &[("content-type", "application/json")], Some(b"{}"));
+            let r1 = run()?;
+            vnd_problem(&r1, 500, "trap").map_err(|e| format!("{lang} request.method() in a verb without http=true: {e}"))?;
+            if r1.body.contains("RAN_OK") {
+                return Err(format!("the verb completed: {}", truncate(&r1.body)));
+            }
+            status(&deploy(setter)?, 201)?;
+            vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a response setter: {e}"))?;
+            // A catch does not save the invocation.
+            status(&deploy(caught)?, 201)?;
+            vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a caught request.method(): {e}"))?;
+            // Control: the same verb without a call answers.
+            status(&deploy(control)?, 201)?;
+            status(&run()?, 200).map_err(|e| format!("{lang} control: {e}"))?;
+            // A trap ends only the trapping verb's invocation: a verb that composes the trapping one gets `trap`
+            // back as an error it may catch, and answers. Needs `composition`.
+            if !has_composition {
+                return Ok(());
+            }
+            let kid = format!("{}:run", httpv_fresh_key("nohttpkid").replace('-', ""));
+            let kid_src = if lang == "text/javascript" { "function invoke(i){ return request.method(); }" } else { "def invoke(i):\n    return request.method()\n" };
+            let r = c.send("POST", &format!("/v1/modules?verb={kid}&kind=function&lang={lang}&wall_ms=30000"), &hs, Some(kid_src.as_bytes()))?;
+            status(&r, 201).map_err(|e| format!("deploying the {lang} callee: {e}"))?;
+            let caller_src = if lang == "text/javascript" {
+                format!("function hostCode(e){{ var m=String((e&&e.message)||\"\"); return m.indexOf(\"\\u0001restact-host-error\\u0001\")===0 ? m.split(\"\\u0001\")[2] : null; }} function invoke(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return 'CAUGHT:' + hostCode(e); }} return 'RAN_OK'; }}")
+            } else {
+                format!("def invoke(i):\n    try:\n        compose('{kid}', '')\n    except Exception as e:\n        m = str(e)\n        parts = m.split(chr(1))\n        return 'CAUGHT:' + (parts[2] if m.startswith(chr(1) + 'restact-host-error' + chr(1)) and len(parts) > 2 else 'none')\n    return 'RAN_OK'\n")
+            };
+            let r = c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&calls={kid}&wall_ms=30000"), &hs, Some(caller_src.as_bytes()))?;
+            status(&r, 201).map_err(|e| format!("deploying the {lang} caller: {e}"))?;
+            let r = run()?;
+            status(&r, 200).map_err(|e| format!("{lang} a caller that catches its callee's trap: {e}"))?;
+            if !r.body.contains("CAUGHT:trap") || r.body.contains("RAN_OK") {
+                return Err(format!("{lang} the caller did not catch hostCode trap from its callee: {}", truncate(&r.body)));
+            }
+            return Ok(());
+        }
+        Err("the host advertises source-languages but accepts neither JavaScript nor Python".to_string())
+    };
+    if has_source {
+        r.run("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", tok, nohttp);
+    } else {
+        r.skip("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "'source-languages' is not advertised");
+    }
+
+    // Deployment parameters: each rule that names the parameter, deploying nothing on a refusal.
+    r.run("OPT/HTTPV-DEPLOY-PARAMS", tok, |c| {
+        let refused = |params: &str, name: &str| -> Result<(), String> {
+            let r = httpv_upload(c, "httpv-dp:fn", "function", params)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{params}: {e}"))?;
+            detail_names(&r, name).map_err(|e| format!("{params}: {e}"))?;
+            httpv_not_deployed(c, "httpv-dp:fn").map_err(|e| format!("{params}: {e}"))
+        };
+        for (p, n) in [
+            ("&request_headers=accept", "request_headers"),
+            ("&http_produces=text/csv", "http_produces"),
+            ("&redirects=same-origin", "redirects"),
+            ("&http=false&redirects=same-origin", "redirects"),
+            ("&http=true&redirects=sideways", "redirects"),
+            ("&http=true&http_produces=application/problem%2Bjson", "http_produces"),
+            ("&http=true&http_produces=application/problem%2Bxml", "http_produces"),
+            ("&http=true&http_produces=text/event-stream", "http_produces"),
+            ("&http=true&http_produces=text/csv%01", "http_produces"),
+            ("&http=true&http_produces=a/1%2Ca/2%2Ca/3%2Ca/4%2Ca/5%2Ca/6%2Ca/7%2Ca/8%2Ca/9%2Ca/10%2Ca/11%2Ca/12%2Ca/13%2Ca/14%2Ca/15%2Ca/16%2Ca/17", "http_produces"),
+        ] {
+            refused(p, n)?;
+        }
+        // More than 16 names, none of which any ceiling could hold.
+        let many: Vec<String> = (1..=17).map(|i| format!("x-httpv-name-{i}")).collect();
+        refused(&format!("&http=true&request_headers={}", many.join(",")), "request_headers")?;
+        // The same words refuse a name outside the ceiling and a name on the fixed deny.
+        let words = "not in this server's request-header allowlist";
+        for name in ["x-httpv-outside-any-ceiling", "authorization", "cookie", "proxy-authorization", "cookie2"] {
+            let r = httpv_upload(c, "httpv-dp:fn", "function", &format!("&http=true&request_headers={name}"))?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("request_headers={name}: {e}"))?;
+            contains(&problem_detail(&r), words).map_err(|e| format!("request_headers={name}: the detail: {e}"))?;
+            httpv_not_deployed(c, "httpv-dp:fn").map_err(|e| format!("request_headers={name}: {e}"))?;
+        }
+        // An HTTP verb, function or action, may not declare a call to an action.
+        httpv_deploy(c, "httpv-dp:target", "action", "")?;
+        for kind in ["function", "action"] {
+            let r = httpv_upload(c, &format!("httpv-dp:{kind}"), kind, "&http=true&calls=httpv-dp:target")?;
+            vnd_problem(&r, 400, "invalid-call-graph").map_err(|e| format!("an HTTP {kind} declaring a call to an action: {e}"))?;
+            httpv_not_deployed(c, &format!("httpv-dp:{kind}")).map_err(|e| format!("an HTTP {kind} declaring a call to an action: {e}"))?;
+        }
+        // An accessor name takes no redirect grant.
+        let r = httpv_upload(c, "httpv-dp-acc:get", "function", "&http=true&redirects=same-origin")?;
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("redirects on an accessor name: {e}"))?;
+        detail_names(&r, "redirects").map_err(|e| format!("redirects on an accessor name: {e}"))?;
+        httpv_not_deployed(c, "httpv-dp-acc:get").map_err(|e| format!("redirects on an accessor name: {e}"))?;
+        // A comma separates entries, so two types in one value is a valid list, and discovery lists both after `produces`.
+        httpv_deploy(c, "httpv-dp:two", "function", "&produces=text/plain&http_produces=text/csv%2Ctext/html")?;
+        let d = c.send("GET", "/.well-known/restact", &[], None)?;
+        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+        let entry = v["verbs"].as_array().and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-dp:two"))).ok_or("the deployed verb is missing from discovery")?;
+        let produces: Vec<String> = entry["verb"]["httpVerb"]["produces"].as_array().ok_or("httpVerb.produces missing")?.iter().filter_map(|n| n.as_str().map(|s| s.to_ascii_lowercase())).collect();
+        let at = |t: &str| produces.iter().position(|p| p.starts_with(t));
+        if at("text/plain") != Some(0) || at("text/csv").is_none() || at("text/html").is_none() {
+            return Err(format!("httpVerb.produces is {produces:?}; want the produces type, then text/csv and text/html"));
+        }
+        // Controls: a verb with none of these is deployed, so the refusals above are the parameters' doing.
+        httpv_deploy(c, "httpv-dp:ok", "function", "&request_headers=&redirects=none&http_produces=text/csv")
+    });
+
+    // Status: the baseline of each kind is admitted.
+    r.run("OPT/HTTPV-STATUS-BASELINE", tok, |c| {
+        httpv_deploy(c, "httpv-sb:act", "action", "")?;
+        httpv_deploy(c, "httpv-sb:fn", "function", "")?;
+        let body = serde_json::json!([{"op": "body", "value": "ok"}]);
+        httpv_status(&httpv_act(c, "httpv-sb:act", &body, &[])?, 200, "action, no status set")?;
+        httpv_status(&httpv_fn(c, "httpv-sb:fn", &body, &[])?, 200, "function, no status set")?;
+        for (route, is_fn, set) in [
+            ("httpv-sb:act", false, vec![200u16, 201, 202, 204, 400, 403, 404, 409, 410, 415, 422]),
+            ("httpv-sb:fn", true, vec![200, 204, 400, 403, 404, 409, 410, 415, 422]),
+        ] {
+            for s in set {
+                let ops = if s == 204 { httpv_with_status(s, serde_json::json!([])) } else { httpv_with_status(s, body.clone()) };
+                let what = format!("{} {s}", if is_fn { "function" } else { "action" });
+                let r = if is_fn { httpv_fn(c, route, &ops, &[])? } else { httpv_act(c, route, &ops, &[])? };
+                httpv_status(&r, s, &what)?;
+                if s == 204 {
+                    if !r.body.is_empty() {
+                        return Err(format!("{what}: a 204 carries a body: {}", truncate(&r.body)));
+                    }
+                } else if r.body != "ok" {
+                    return Err(format!("{what}: the verb's own body was not sent: {}", truncate(&r.body)));
+                }
+            }
+        }
+        Ok(())
+    });
+
+    // Status: every class the draft refuses answers 500 invalid-verb-response, and a 204 with a body, and a 202
+    // with a Location, and a redirect without a grant or a Location.
+    r.run("OPT/HTTPV-STATUS-REFUSED", tok, |c| {
+        httpv_deploy(c, "httpv-sr:act", "action", "")?;
+        httpv_deploy(c, "httpv-sr:fn", "function", "")?;
+        let body = serde_json::json!([{"op": "body", "value": "x"}]);
+        // 1xx, 401/407, 408/421/425, 429 and 5xx, 304/412, 301/307/308, 206/416, and values outside 100 to 599.
+        let shared = [
+            100u16, 101, 102, 199, 401, 407, 408, 421, 425, 429, 500, 501, 502, 503, 504, 599, 304, 412, 301, 307, 308, 206, 416, 99, 600, 1000, 300,
+        ];
+        for s in shared {
+            httpv_refused(&httpv_act(c, "httpv-sr:act", &httpv_with_status(s, body.clone()), &[])?, &format!("action {s}"))?;
+            httpv_refused(&httpv_fn(c, "httpv-sr:fn", &httpv_with_status(s, body.clone()), &[])?, &format!("function {s}"))?;
+        }
+        // A status outside the kind's baseline: 302 from an action, 303 from a function, and the action-only
+        // statuses from a function.
+        httpv_refused(&httpv_act(c, "httpv-sr:act", &httpv_with_status(302, body.clone()), &[])?, "action 302")?;
+        for s in [303u16, 201, 202] {
+            httpv_refused(&httpv_fn(c, "httpv-sr:fn", &httpv_with_status(s, body.clone()), &[])?, &format!("function {s}"))?;
+        }
+        // 204 with a body; 202 with a Location; 201 without any content is fine (control).
+        httpv_refused(&httpv_act(c, "httpv-sr:act", &httpv_with_status(204, body.clone()), &[])?, "204 with a body")?;
+        let ops = serde_json::json!([{"op": "set-status", "value": 202}, httpv_set_header("Location", "/a/b")]);
+        httpv_refused(&httpv_act(c, "httpv-sr:act", &ops, &[])?, "202 with a Location")?;
+        // A redirect needs a grant, which the default `none` withholds, and a Location.
+        let ops = serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "/a/b")]);
+        httpv_refused(&httpv_act(c, "httpv-sr:act", &ops, &[])?, "303 under redirects=none")?;
+        httpv_deploy(c, "httpv-sr-grant:act", "action", "&redirects=same-origin")?;
+        httpv_refused(&httpv_act(c, "httpv-sr-grant:act", &httpv_with_status(303, serde_json::json!([])), &[])?, "303 without a Location")?;
+        // Control: the baseline status is still served, so the refusals above are the status's.
+        httpv_status(&httpv_act(c, "httpv-sr:act", &httpv_with_status(409, body.clone()), &[])?, 409, "control 409")
+    });
+
+    // Response header fields: the allowed set, the refusals and what a refusal's detail may repeat.
+    r.run("OPT/HTTPV-HEADERS", tok, |c| {
+        httpv_deploy(c, "httpv-hd:act", "action", "")?;
+        httpv_deploy(c, "httpv-hd:fn", "function", "")?;
+        let body = serde_json::json!({"op": "body", "value": "ok"});
+        // Allowed: Content-Language, and Content-Disposition, which the server rebuilds from its parts.
+        let ops = serde_json::json!([httpv_set_header("Content-Language", "en, fr-CA"), body]);
+        let r = httpv_act(c, "httpv-hd:act", &ops, &[])?;
+        httpv_status(&r, 200, "Content-Language")?;
+        if !r.header_values("content-language").iter().any(|v| v.contains("en")) {
+            return Err(format!("Content-Language was not sent: {:?}", r.headers));
+        }
+        let ops = serde_json::json!([httpv_set_header("Content-Disposition", "attachment; filename=\"report.txt\""), body]);
+        let r = httpv_act(c, "httpv-hd:act", &ops, &[])?;
+        httpv_status(&r, 200, "Content-Disposition")?;
+        let cd = r.header_values("content-disposition").join(", ");
+        if !cd.contains("attachment") || !cd.contains("report.txt") {
+            return Err(format!("Content-Disposition was not sent with its parts: {cd:?}"));
+        }
+        // Every other name is refused, and a refusal never repeats the value.
+        let secret = "zz-7731-secret";
+        for name in [
+            "Set-Cookie", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade", "Keep-Alive", "Access-Control-Allow-Origin",
+            "Access-Control-Expose-Headers", "Strict-Transport-Security", "Alt-Svc", "NEL", "Report-To", "Reporting-Endpoints", "Refresh",
+            "WWW-Authenticate", "Proxy-Authenticate", "Clear-Site-Data", "X-Accel-Redirect", "X-Sendfile", "Restact-Read-Set", "ETag",
+            "Last-Modified", "X-Httpv-Custom", "Content-Type-Options",
+        ] {
+            let ops = serde_json::json!([httpv_set_header(name, secret), body]);
+            let r = httpv_act(c, "httpv-hd:act", &ops, &[])?;
+            httpv_refused(&r, &format!("header {name}"))?;
+            if r.body.contains(secret) {
+                return Err(format!("the refusal of {name} repeats the field value: {}", truncate(&r.body)));
+            }
+            if name == "Set-Cookie" && !r.header_values("set-cookie").is_empty() {
+                return Err("a refused Set-Cookie was sent".into());
+            }
+        }
+        // The case of a name does not matter.
+        httpv_refused(&httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("sEt-CoOkIe", "a=b")]), &[])?, "set-cookie in mixed case")?;
+        // Value bytes: visible ASCII, space and tab only, and no line folding or injection.
+        for (what, v) in [("a control character", "en\u{1}"), ("a line break", "en\r\nSet-Cookie: x=1"), ("DEL", "en\u{7f}"), ("a non-ASCII byte", "en\u{e9}")] {
+            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Language", v), body]), &[])?;
+            httpv_refused(&r, what)?;
+            if !r.header_values("set-cookie").is_empty() {
+                return Err(format!("{what}: an injected Set-Cookie was sent"));
+            }
+        }
+        // The fields a verb sets are at most 8192 bytes together; a list of valid tags past it is refused.
+        let long = vec!["en"; 3000].join(",");
+        httpv_refused(&httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Language", &long), body]), &[])?, "fields over 8192 bytes")?;
+        // Content-Disposition: only `inline` and `attachment`, only a file name, nothing that decodes to a path.
+        for (what, v) in [
+            ("another disposition type", "weird; filename=\"a.txt\""),
+            ("another parameter", "attachment; foo=bar"),
+            ("a slash in the file name", "attachment; filename=\"a/b.txt\""),
+            ("a backslash in the file name", "attachment; filename=\"a\\\\b.txt\""),
+            ("a percent in the file name", "attachment; filename=\"a%2e.txt\""),
+            ("an encoded slash", "attachment; filename*=UTF-8''a%2Fb.txt"),
+            ("an unassigned or noncharacter code point (Cn)", "attachment; filename*=UTF-8''a%EF%BF%BEb.txt"),
+            ("a private-use code point (Co)", "attachment; filename*=UTF-8''a%EE%80%80b.txt"),
+            ("a space other than U+0020 (Zs)", "attachment; filename*=UTF-8''a%C2%A0b.txt"),
+            ("a format character (Cf), U+202E", "attachment; filename*=UTF-8''a%E2%80%AEb.txt"),
+            ("a file name over 255 bytes", &format!("attachment; filename=\"{}\"", "a".repeat(256))),
+        ] {
+            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            httpv_refused(&r, what)?;
+        }
+        // An empty file name is no name: it is dropped, never refused, and a non-empty `filename*` still wins.
+        for v in [
+            "attachment; filename=\"\"",
+            "attachment; filename*=UTF-8''",
+            "attachment; filename*=UTF-8'en'",
+            "attachment; filename=\"\"; filename*=UTF-8''",
+            "inline; filename=\"\"",
+        ] {
+            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            httpv_status(&r, 200, &format!("an empty file name {v:?}"))?;
+            let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
+            if !cd.starts_with(v.split(';').next().unwrap_or("")) || cd.contains("filename") {
+                return Err(format!("an empty file name {v:?} was not dropped: {cd:?}"));
+            }
+        }
+        let v = "attachment; filename=\"\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf";
+        let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+        httpv_status(&r, 200, "an empty filename beside a filename*")?;
+        let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
+        if !cd.contains("r%c3%a9sum%c3%a9.pdf") {
+            return Err(format!("the non-empty filename* did not win over an empty filename: {cd:?}"));
+        }
+        // A bad name is refused even when it is not the one sent.
+        for (what, v) in [
+            ("a bad filename beside an empty filename*", "attachment; filename*=UTF-8''; filename=\"a/b\""),
+            ("a bad name the server does not send is still checked", "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt"),
+        ] {
+            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            httpv_refused(&r, what)?;
+        }
+        // Cache-Control: a function's, and only no-store and must-revalidate.
+        let ops = serde_json::json!([httpv_set_header("Cache-Control", "no-store, must-revalidate"), body]);
+        let r = httpv_fn(c, "httpv-hd:fn", &ops, &[])?;
+        httpv_status(&r, 200, "a function's Cache-Control no-store, must-revalidate")?;
+        let cc = r.header_values("cache-control").join(", ").to_ascii_lowercase();
+        if !cc.contains("no-store") || !cc.contains("must-revalidate") {
+            return Err(format!("the verb's Cache-Control directives were not added: {cc:?}"));
+        }
+        for v in ["max-age=60", "public", "no-store, zzcache-7731", "s-maxage=1"] {
+            let r = httpv_fn(c, "httpv-hd:fn", &serde_json::json!([httpv_set_header("Cache-Control", v), body]), &[])?;
+            httpv_refused(&r, &format!("Cache-Control {v}"))?;
+            for want in ["no-store", "must-revalidate"] {
+                contains(&problem_detail(&r), want).map_err(|e| format!("Cache-Control {v}: the detail lists the allowed directives: {e}"))?;
+            }
+            if r.body.contains("zzcache-7731") || r.body.contains("max-age=60") {
+                return Err(format!("Cache-Control {v}: the refusal repeats the verb's value: {}", truncate(&r.body)));
+            }
+        }
+        // An action may not set Cache-Control at all.
+        let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Cache-Control", "no-store"), body]), &[])?;
+        httpv_refused(&r, "an action's Cache-Control")
+    });
+
+    // The Location field: the vectors of the draft, judged on what the server sent. An accepted value is checked
+    // by resolving it against the request URL (RFC 3986 section 5), never by its exact bytes.
+    r.run("OPT/HTTPV-LOCATION", tok, |c| {
+        httpv_deploy(c, "httpv-loc:act", "action", "&redirects=same-origin")?;
+        httpv_deploy(c, "httpv-loc:fn", "function", "&redirects=same-origin")?;
+        let base = url::Url::parse(&client::join_base(c.base(), "/")).map_err(|e| e.to_string())?;
+        let accepted = |r: &Resp, request_path: &str, what: &str| -> Result<(), String> {
+            let loc = r.location.clone().ok_or_else(|| format!("{what}: no Location in the response"))?;
+            if loc.starts_with("//") || loc.starts_with("/\\") {
+                return Err(format!("{what}: the Location sent begins with two slashes: {loc:?}"));
+            }
+            let abs = url::Url::parse(&client::resolve_ref(&client::join_base(c.base(), request_path), &loc)).map_err(|e| format!("{what}: {e}"))?;
+            if abs.origin() != base.origin() {
+                return Err(format!("{what}: the Location {loc:?} resolves to another origin: {abs}"));
+            }
+            if abs.path().starts_with("//") {
+                return Err(format!("{what}: the Location {loc:?} resolves to a path beginning //: {}", abs.path()));
+            }
+            Ok(())
+        };
+        let redirect = |loc: &str| serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", loc)]);
+        for ok in ["/a/b", "/a/b?c=d#e", "/"] {
+            let r = httpv_act(c, "httpv-loc:act", &redirect(ok), &[])?;
+            httpv_status(&r, 303, &format!("Location {ok:?}"))?;
+            accepted(&r, "/v1/httpv-loc:act", &format!("Location {ok:?}"))?;
+        }
+        let r = httpv_fn(c, "httpv-loc:fn", &serde_json::json!([{"op": "set-status", "value": 302}, httpv_set_header("Location", "/a/b")]), &[])?;
+        httpv_status(&r, 302, "a function's 302")?;
+        accepted(&r, "/v1/httpv-loc:fn", "a function's 302")?;
+        // At most 2048 bytes: exactly 2048 is accepted, one more is refused.
+        let at_cap = format!("/{}", "a".repeat(2047));
+        httpv_status(&httpv_act(c, "httpv-loc:act", &redirect(&at_cap), &[])?, 303, "a Location of 2048 bytes")?;
+        httpv_refused(&httpv_act(c, "httpv-loc:act", &redirect(&format!("{at_cap}a")), &[])?, "a Location of 2049 bytes")?;
+        // The refusals: nothing is sent as Location.
+        for (what, v) in [
+            ("two slashes", "//evil.example/"),
+            ("dot segments that resolve to //", "/.//evil.example/"),
+            ("a backslash", "/\\evil.example/"),
+            ("an encoded backslash", "/%5Cevil.example/"),
+            ("an encoded backslash in lower case", "/%5cevil.example/"),
+            ("encoded slashes", "/%2F%2Fevil.example/"),
+            ("an encoded slash in lower case", "/%2fevil.example/"),
+            ("a tab", "/\t/evil.example/"),
+            ("a line feed", "/\n/evil.example/"),
+            ("a space", "/a b"),
+            ("a scheme without an authority", "https:evil.example"),
+            ("javascript", "javascript:alert(1)"),
+            ("a relative reference", "evil.example/x"),
+            ("an absolute URL under same-origin", "https://partner.example/cb"),
+            ("an empty value", ""),
+        ] {
+            let r = httpv_act(c, "httpv-loc:act", &redirect(v), &[])?;
+            httpv_refused(&r, what)?;
+            if let Some(sent) = &r.location {
+                return Err(format!("{what}: the refused value was sent as a Location: {sent:?}"));
+            }
+        }
+        Ok(())
+    });
+
+    // The Location field, by grant: `none` admits only a 201's path; `listed-origins` never admits userinfo,
+    // a backslash or an origin the operator did not list.
+    r.run("OPT/HTTPV-LOCATION-GRANT", tok, |c| {
+        httpv_deploy(c, "httpv-lg-none:act", "action", "")?;
+        let created = |loc: &str| serde_json::json!([{"op": "set-status", "value": 201}, httpv_set_header("Location", loc)]);
+        let r = httpv_act(c, "httpv-lg-none:act", &created("/things/1"), &[])?;
+        httpv_status(&r, 201, "a 201 with a path under redirects=none")?;
+        if r.location.is_none() {
+            return Err("a 201's Location path was not sent".into());
+        }
+        httpv_refused(&httpv_act(c, "httpv-lg-none:act", &created("https://partner.example/cb"), &[])?, "a 201 with an absolute URL under redirects=none")?;
+        httpv_deploy(c, "httpv-lg-same:act", "action", "&redirects=same-origin")?;
+        httpv_refused(&httpv_act(c, "httpv-lg-same:act", &created("https://partner.example/cb"), &[])?, "a 201 with an absolute URL under same-origin")?;
+        let up = httpv_upload(c, "httpv-lg-listed:act", "action", "&http=true&redirects=listed-origins")?;
+        status(&up, 201).map_err(|e| format!("deploying redirects=listed-origins: {e}"))?;
+        for (what, v) in [
+            ("userinfo", "https://user@partner.example/cb"),
+            ("a backslash in the authority", "https://partner.example\\@evil.example/cb"),
+            ("an origin nobody listed", "https://not-listed-7731.invalid/cb"),
+            ("a scheme other than https", "http://partner.example/cb"),
+        ] {
+            let r = httpv_act(c, "httpv-lg-listed:act", &created(v), &[])?;
+            httpv_refused(&r, what)?;
+        }
+        Ok(())
+    });
+
+    // Content type and body: a type the verb sets is one it declared, and exactly one media type.
+    r.run("OPT/HTTPV-CONTENT-TYPE", tok, |c| {
+        httpv_deploy(c, "httpv-ct:act", "action", "&produces=text/plain&http_produces=text/csv")?;
+        let body = serde_json::json!({"op": "body", "value": "a,b"});
+        let r = httpv_act(c, "httpv-ct:act", &serde_json::json!([body]), &[])?;
+        httpv_status(&r, 200, "the produces type")?;
+        if !r.ctype.clone().unwrap_or_default().starts_with("text/plain") {
+            return Err(format!("the content type is not the produces type: {:?}", r.ctype));
+        }
+        for v in ["text/csv", "text/csv; charset=utf-8", "TEXT/CSV", "text/plain"] {
+            let ops = serde_json::json!([{"op": "set-content-type", "value": v}, body]);
+            let r = httpv_act(c, "httpv-ct:act", &ops, &[])?;
+            httpv_status(&r, 200, &format!("content type {v:?}"))?;
+            let want = v.split(';').next().unwrap_or(v).to_ascii_lowercase();
+            if !r.ctype.clone().unwrap_or_default().to_ascii_lowercase().starts_with(&want) {
+                return Err(format!("content type {v:?} was not served: {:?}", r.ctype));
+            }
+        }
+        for (what, v) in [
+            ("an undeclared type", "application/json"),
+            ("two types", "text/csv, text/plain"),
+            ("a control character", "text/csv\u{1}"),
+            ("an empty value", ""),
+            ("a server-only type", "application/problem+json"),
+            ("an event stream", "text/event-stream"),
+        ] {
+            let ops = serde_json::json!([{"op": "set-content-type", "value": v}, body]);
+            httpv_refused(&httpv_act(c, "httpv-ct:act", &ops, &[])?, what)?;
+        }
+        Ok(())
+    });
+
+    // Caching and validators: private and no-cache with Vary on a function, no-store on an action, an entity tag
+    // only for a 200 that covers the headers a verb sets.
+    r.run("OPT/HTTPV-CACHING", tok, |c| {
+        httpv_deploy(c, "httpv-ca:fn", "function", "")?;
+        httpv_deploy(c, "httpv-ca:act", "action", "")?;
+        let body = serde_json::json!({"op": "body", "value": "same"});
+        let r = httpv_fn(c, "httpv-ca:fn", &serde_json::json!([body]), &[])?;
+        httpv_status(&r, 200, "function")?;
+        let cc = r.header_values("cache-control").join(", ").to_ascii_lowercase();
+        if !cc.contains("no-cache") || !(cc.contains("private") || cc.contains("no-store")) {
+            return Err(format!("a function's Cache-Control lacks no-cache and private or no-store: {cc:?}"));
+        }
+        let vary = r.vary.clone().unwrap_or_default().to_ascii_lowercase();
+        if !vary.contains("authorization") {
+            return Err(format!("a function's Vary lacks Authorization: {vary:?}"));
+        }
+        let etag = r.etag.clone().ok_or("a 200 function response carries no entity tag")?;
+        let again = httpv_fn(c, "httpv-ca:fn", &serde_json::json!([body]), &[("if-none-match", etag.as_str())])?;
+        httpv_status(&again, 304, "If-None-Match with the entity tag")?;
+        // The validator covers the header fields a verb sets: same body, different Content-Language, another tag.
+        let en = httpv_fn(c, "httpv-ca:fn", &serde_json::json!([httpv_set_header("Content-Language", "en"), body]), &[])?;
+        let fr = httpv_fn(c, "httpv-ca:fn", &serde_json::json!([httpv_set_header("Content-Language", "fr"), body]), &[])?;
+        match (en.etag, fr.etag) {
+            (Some(a), Some(b)) if a != b => {}
+            (a, b) => return Err(format!("two responses with different Content-Language share a validator: {a:?} / {b:?}")),
+        }
+        // No validator, and no evaluation of a precondition, for a status other than 200.
+        for s in [404u16, 409] {
+            let ops = httpv_with_status(s, serde_json::json!([{"op": "body", "value": "mine"}]));
+            let r = httpv_fn(c, "httpv-ca:fn", &ops, &[("if-none-match", etag.as_str()), ("if-match", "\"never-matches\"")])?;
+            httpv_status(&r, s, &format!("function {s} with preconditions"))?;
+            if r.etag.is_some() {
+                return Err(format!("a {s} response carries an entity tag: {:?}", r.etag));
+            }
+            if r.body != "mine" {
+                return Err(format!("a {s} response is not the verb's own: {}", truncate(&r.body)));
+            }
+        }
+        let r = httpv_fn(c, "httpv-ca:fn", &httpv_with_status(204, serde_json::json!([])), &[])?;
+        httpv_status(&r, 204, "function 204")?;
+        if r.etag.is_some() {
+            return Err(format!("a 204 response carries an entity tag: {:?}", r.etag));
+        }
+        // An action is no-store whatever it set; no verb can set an entity tag.
+        let r = httpv_act(c, "httpv-ca:act", &serde_json::json!([body]), &[])?;
+        httpv_status(&r, 200, "action")?;
+        let cc = r.header_values("cache-control").join(", ").to_ascii_lowercase();
+        if !cc.contains("no-store") {
+            return Err(format!("an action's Cache-Control lacks no-store: {cc:?}"));
+        }
+        Ok(())
+    });
+
+    // The commit predicate: a status of 400 or more discards the frame's writes at the server's consistency
+    // level, and a status below 400 commits them.
+    r.run("OPT/HTTPV-COMMIT", tok, |c| {
+        let read = |path: &str| -> Result<Resp, String> { c.send("GET", &format!("/v1/{path}"), &[], None) };
+        httpv_deploy(c, "httpv-cm-ok:act", "action", "")?;
+        let writes = |tag: &str| {
+            vec![
+                serde_json::json!({"op": "set", "value": format!("kept-{tag}")}),
+                serde_json::json!({"op": "set-at", "path": format!("httpv-cm-{tag}/child"), "value": format!("kept-{tag}")}),
+            ]
+        };
+        // Control: a 201 commits both writes, so the absence below is the status's doing.
+        let ops: Vec<_> = std::iter::once(serde_json::json!({"op": "set-status", "value": 201})).chain(writes("ok")).collect();
+        httpv_status(&httpv_act(c, "httpv-cm-ok:act", &serde_json::Value::Array(ops), &[])?, 201, "a 201 with writes")?;
+        for path in ["httpv-cm-ok", "httpv-cm-ok/child"] {
+            let got = read(path)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "kept-ok")).map_err(|e| format!("control: a 201 did not commit its write to {path}: {e}"))?;
+        }
+        for s in [400u16, 403, 404, 409, 422] {
+            let tag = format!("e{s}");
+            let route = format!("httpv-cm-{tag}:act");
+            httpv_deploy(c, &route, "action", "")?;
+            let ops: Vec<_> = writes(&tag).into_iter().chain([serde_json::json!({"op": "set-status", "value": s})]).collect();
+            httpv_status(&httpv_act(c, &route, &serde_json::Value::Array(ops), &[])?, s, &format!("a {s} with writes"))?;
+            for path in [format!("httpv-cm-{tag}"), format!("httpv-cm-{tag}/child")] {
+                let got = read(&path)?;
+                if got.status == 200 && got.body.contains(&format!("kept-{tag}")) {
+                    return Err(format!("a {s} from the verb left its write to {path} committed: {}", truncate(&got.body)));
+                }
+            }
+        }
+        Ok(())
+    });
+
+    // Other entries, idempotency: a status of 400 or more stores no result under the key; a 2xx result replays as
+    // the verb answered, status included.
+    r.run("OPT/HTTPV-IDEMPOTENCY", tok, |c| {
+        httpv_deploy(c, "httpv-id:act", "action", "")?;
+        let k1 = httpv_fresh_key("fail");
+        let h1 = [("idempotency-key", k1.as_str())];
+        let failed = httpv_with_status(409, serde_json::json!([{"op": "body", "value": "nope"}]));
+        httpv_status(&httpv_act(c, "httpv-id:act", &failed, &h1)?, 409, "the first call")?;
+        let second = httpv_with_status(201, serde_json::json!([{"op": "body", "value": "second"}]));
+        let r = httpv_act(c, "httpv-id:act", &second, &h1)?;
+        if r.status == 409 || r.body.contains("nope") {
+            return Err(format!("a 409 was stored under the Idempotency-Key and replayed: status {}; body={}", r.status, truncate(&r.body)));
+        }
+        httpv_status(&r, 201, "the call after a 409 under the same key")?;
+        let k2 = httpv_fresh_key("ok");
+        let h2 = [("idempotency-key", k2.as_str())];
+        let first = httpv_with_status(201, serde_json::json!([httpv_set_header("Content-Language", "en"), {"op": "body", "value": "one"}]));
+        httpv_status(&httpv_act(c, "httpv-id:act", &first, &h2)?, 201, "the first call under a new key")?;
+        // The same payload again: a replay and a fresh run answer alike, so the answer must be the verb's own.
+        let replay = httpv_act(c, "httpv-id:act", &first, &h2)?;
+        httpv_status(&replay, 201, "the replay")?;
+        if replay.body != "one" {
+            return Err(format!("the replay's body is {:?}; the verb answered \"one\"", replay.body));
+        }
+        if !replay.header_values("content-language").iter().any(|v| v.contains("en")) {
+            return Err(format!("the replay lost the Content-Language the verb set: {:?}", replay.headers));
+        }
+        Ok(())
+    });
+
+    // Composition: a composed call to an HTTP verb returns its body below 400, and otherwise an invocation-error
+    // whose code the status fixes.
+    if has_composition {
+        r.run("OPT/HTTPV-COMPOSE", tok, |c| {
+            httpv_deploy(c, "httpv-cp:child", "function", "")?;
+            httpv_deploy(c, "httpv-cp:parent", "function", "&calls=httpv-cp:child")?;
+            let through = |child_ops: serde_json::Value| -> Result<Resp, String> {
+                let ops = serde_json::json!([{"op": "compose", "route": "httpv-cp:child", "input": child_ops.to_string()}]);
+                httpv_fn(c, "httpv-cp:parent", &ops, &[])
+            };
+            let ok = through(serde_json::json!([{"op": "body", "value": "child-body"}]))?;
+            httpv_status(&ok, 200, "a child that answers 200")?;
+            if ok.body != "child-body" {
+                return Err(format!("the composed body did not reach the caller: {}", truncate(&ok.body)));
+            }
+            let no_content = through(httpv_with_status(204, serde_json::json!([])))?;
+            httpv_status(&no_content, 200, "a child that answers 204")?;
+            if no_content.body.contains("ERR:") {
+                return Err(format!("a 204 child is an error to the caller: {}", truncate(&no_content.body)));
+            }
+            for (s, code) in [
+                (400u16, "invalid-input"), (415, "invalid-input"), (422, "invalid-input"), (403, "forbidden"),
+                (404, "not-found"), (410, "not-found"), (409, "conflict"),
+            ] {
+                let child = httpv_with_status(s, serde_json::json!([{"op": "body", "value": "child-body"}]));
+                let r = through(child)?;
+                httpv_status(&r, 200, &format!("the caller of a child that answers {s}"))?;
+                let want = format!("ERR:{code}:");
+                if !r.body.contains(&want) || !r.body.contains(&s.to_string()) {
+                    return Err(format!("child {s}: the caller did not get code {code} with a message naming {s}: {}", truncate(&r.body)));
+                }
+                if r.body.contains("child-body") {
+                    return Err(format!("child {s}: the child's body reached the caller: {}", truncate(&r.body)));
+                }
+            }
+            Ok(())
+        });
+    } else {
+        r.absent("OPT/HTTPV-COMPOSE", "composition");
+    }
+
+    // Asynchronous handling: `Prefer: respond-async` is ignored for an HTTP verb, and a 202 is the verb's own.
+    r.run("OPT/HTTPV-ASYNC", tok, |c| {
+        httpv_deploy(c, "httpv-as:act", "action", "")?;
+        let prefer = [("prefer", "respond-async")];
+        let ops = httpv_with_status(202, serde_json::json!([{"op": "body", "value": "mine"}]));
+        let r = httpv_act(c, "httpv-as:act", &ops, &prefer)?;
+        httpv_status(&r, 202, "the verb's own 202")?;
+        if r.body != "mine" || r.location.is_some() {
+            return Err(format!("a 202 from the verb is not the verb's own: location {:?}; body={}", r.location, truncate(&r.body)));
+        }
+        let ops = httpv_with_status(201, serde_json::json!([{"op": "body", "value": "made"}]));
+        let r = httpv_act(c, "httpv-as:act", &ops, &prefer)?;
+        httpv_status(&r, 201, "a 201 under respond-async (run synchronously)")?;
+        if r.body != "made" {
+            return Err(format!("the verb's body was not sent: {}", truncate(&r.body)));
+        }
+        Ok(())
+    });
+
+    // Request access: a declared field is read, trimmed, case-insensitively; an undeclared name is an error naming
+    // `request_headers`; a repeated line of a single-value field is a 400.
+    {
+        let single = httpv_single_value_name(&ceiling);
+        let name = httpv_readable_name(&ceiling, single.as_deref());
+        r.run("OPT/HTTPV-REQUEST-ACCESS", tok, |c| {
+            let Some(n) = name else {
+                return Err(format!("{UNAVAILABLE}the server's ceiling holds no field this client can send to declare"));
+            };
+            httpv_deploy(c, "httpv-rq:fn", "function", &format!("&request_headers={n}"))?;
+            httpv_deploy(c, "httpv-rq:act", "action", &format!("&request_headers={n}"))?;
+            let read = serde_json::json!([{"op": "header", "name": n}, {"op": "body", "value": "|"}, {"op": "header", "name": n.to_ascii_uppercase()}]);
+            let r = httpv_fn(c, "httpv-rq:fn", &read, &[(n.as_str(), "  conf-value \t")])?;
+            httpv_status(&r, 200, "a declared header")?;
+            if r.body != "conf-value|conf-value" {
+                return Err(format!("the declared header was not read trimmed and case-insensitively: {:?}", r.body));
+            }
+            let absent = httpv_fn(c, "httpv-rq:fn", &serde_json::json!([{"op": "header", "name": n}, {"op": "body", "value": "."}]), &[])?;
+            httpv_status(&absent, 200, "a declared header the request does not carry")?;
+            if absent.body != "." {
+                return Err(format!("an absent header was not none: {:?}", absent.body));
+            }
+            let undeclared = httpv_fn(c, "httpv-rq:fn", &serde_json::json!([{"op": "header", "name": "x-httpv-undeclared"}]), &[("x-httpv-undeclared", "v")])?;
+            httpv_status(&undeclared, 200, "an undeclared name")?;
+            for want in ["ERR:invalid-input:", "request_headers"] {
+                contains(&undeclared.body, want).map_err(|e| format!("an undeclared name must be an error naming request_headers: {e}"))?;
+            }
+            // The method of the request: GET for a function, POST for an action.
+            let m = httpv_fn(c, "httpv-rq:fn", &serde_json::json!([{"op": "method"}]), &[])?;
+            if m.body != "GET" {
+                return Err(format!("a function's method() is {:?}", m.body));
+            }
+            let m = httpv_act(c, "httpv-rq:act", &serde_json::json!([{"op": "method"}]), &[])?;
+            if m.body != "POST" {
+                return Err(format!("an action's method() is {:?}", m.body));
+            }
+            // A single-value field on two lines is refused, never read as one of them. Only a field the ceiling
+            // makes single-value can show it; any other name has said all the rest above.
+            if single.as_deref() != Some(n.as_str()) {
+                return Ok(());
+            }
+            let twice = httpv_fn(c, "httpv-rq:fn", &read, &[(n.as_str(), "one"), (n.as_str(), "two")])?;
+            vnd_problem(&twice, 400, "invalid-input").map_err(|e| format!("{n} on two field lines: {e}"))
+        });
+    }
+
+    // Request access: only the root frame of a route entry sees the request; a composed call sees the synthetic one.
+    if has_composition {
+        let name = httpv_readable_name(&ceiling, httpv_single_value_name(&ceiling).as_deref());
+        r.run("OPT/HTTPV-REQUEST-FRAMES", tok, |c| {
+            let Some(n) = name else {
+                return Err(format!("{UNAVAILABLE}the server's ceiling holds no field this client can send to declare"));
+            };
+            httpv_deploy(c, "httpv-rf:child", "function", &format!("&request_headers={n}"))?;
+            httpv_deploy(c, "httpv-rf:parent", "function", &format!("&request_headers={n}&calls=httpv-rf:child"))?;
+            let child = serde_json::json!([{"op": "header", "name": n}, {"op": "body", "value": "|m="}, {"op": "method"}]);
+            let ops = serde_json::json!([
+                {"op": "header", "name": n}, {"op": "body", "value": "|"},
+                {"op": "compose", "route": "httpv-rf:child", "input": child.to_string()}
+            ]);
+            let r = httpv_fn(c, "httpv-rf:parent", &ops, &[(n.as_str(), "root-value")])?;
+            httpv_status(&r, 200, "the parent")?;
+            if r.body != "root-value||m=GET" {
+                return Err(format!("the root frame must see the field and a composed frame none, with method GET: {:?}", r.body));
+            }
+            Ok(())
+        });
+    } else {
+        r.absent("OPT/HTTPV-REQUEST-FRAMES", "composition");
+    }
+
+    // Discovery: `service.httpVerbs` carries the ceiling, lowercase, and never a name on the fixed deny.
+    r.run("OPT/HTTPV-DISCOVERY-SERVICE", tok, |c| {
+        let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+        let hv = v["service"]["httpVerbs"].as_object().ok_or("service.httpVerbs is missing or not an object")?;
+        let names = hv.get("requestHeaders").and_then(|a| a.as_array()).ok_or("service.httpVerbs.requestHeaders is missing or not an array")?;
+        for n in names {
+            let n = n.as_str().ok_or("a requestHeaders entry is not a string")?;
+            if n != n.to_ascii_lowercase() {
+                return Err(format!("requestHeaders names {n:?}, which is not lowercase"));
+            }
+            if ["authorization", "proxy-authorization", "cookie", "cookie2", "connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]
+                .contains(&n)
+            {
+                return Err(format!("requestHeaders lists {n:?}, a name on the fixed deny"));
+            }
+        }
+        // `webhookSchemes` is present only while the server advertises webhook-verification.
+        // While it is advertised the list names the schemes the server verifies, each a string.
+        let names_schemes = |s: &serde_json::Value| s.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())));
+        match (hv.get("webhookSchemes"), has_webhooks) {
+            (None, false) => Ok(()),
+            (Some(s), true) if names_schemes(s) => Ok(()),
+            (Some(_), false) => Err("webhookSchemes is present while webhook-verification is not advertised".into()),
+            (other, true) => Err(format!("webhook-verification is advertised and webhookSchemes is {other:?}")),
+        }
+    });
+
+    // Webhook verification (HTTP Verbs extension, feature `webhook-verification`): each scheme the server lists
+    // verifies a signed delivery and refuses the rest. The checks write their own key under the secrets mount
+    // the harness names; with none named they skip.
+    {
+        let wtok = Level::Optional(WEBHOOK_TOKEN);
+        let listed = webhook_schemes(&disc.body);
+        r.run("OPT/WEBHOOK-GITHUB", wtok, |c| webhook_scheme_check(c, "github", &listed));
+        r.run("OPT/WEBHOOK-STRIPE", wtok, |c| webhook_scheme_check(c, "stripe", &listed));
+        r.run("OPT/WEBHOOK-SLACK", wtok, |c| webhook_scheme_check(c, "slack", &listed));
+        r.run("OPT/WEBHOOK-STANDARD", wtok, |c| webhook_scheme_check(c, "standard-webhooks", &listed));
+    }
+
+    // Discovery: an HTTP verb's descriptor carries `httpVerb`, and names the world and interfaces it imports.
+    {
+        let name = httpv_single_value_name(&ceiling);
+        r.run("OPT/HTTPV-DISCOVERY-VERB", tok, |c| {
+            let declared = name.map(|n| format!("&request_headers={n}")).unwrap_or_default();
+            httpv_deploy(c, "httpv-dv:fn", "function", &format!("{declared}&produces=text/plain&http_produces=text/csv&redirects=same-origin"))?;
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-dv:fn")))
+                .ok_or("the deployed verb is missing from discovery")?;
+            let hv = entry["verb"]["httpVerb"].as_object().ok_or_else(|| format!("the verb's descriptor has no httpVerb object: {}", truncate(&entry["verb"].to_string())))?;
+            let names: Vec<&str> = hv.get("requestHeaders").and_then(|a| a.as_array()).ok_or("httpVerb.requestHeaders missing")?.iter().filter_map(|n| n.as_str()).collect();
+            if declared.is_empty() != names.is_empty() || names.iter().any(|n| *n != n.to_ascii_lowercase()) {
+                return Err(format!("httpVerb.requestHeaders is {names:?} for the declaration {declared:?}"));
+            }
+            let produces: Vec<String> = hv.get("produces").and_then(|a| a.as_array()).ok_or("httpVerb.produces missing")?.iter().filter_map(|n| n.as_str().map(|s| s.to_ascii_lowercase())).collect();
+            if produces.first().map(|p| p.starts_with("text/plain")) != Some(true) || !produces.iter().any(|p| p.starts_with("text/csv")) {
+                return Err(format!("httpVerb.produces is {produces:?}; want the produces type first, then text/csv"));
+            }
+            if hv.get("redirects").and_then(|g| g.as_str()) != Some("same-origin") {
+                return Err(format!("httpVerb.redirects is {:?}", hv.get("redirects")));
+            }
+            if hv.contains_key("verify") {
+                return Err("an unverified verb's httpVerb names a verify scheme".into());
+            }
+            let caps = &entry["verb"]["capabilities"];
+            let world = caps["world"].as_str().unwrap_or_default();
+            if !world.ends_with("-http-handler") {
+                return Err(format!("the descriptor's world is {world:?}; an HTTP verb names a -http-handler world"));
+            }
+            let ifaces = caps["interfaces"].to_string();
+            if !ifaces.contains("request") || !ifaces.contains("response") {
+                return Err(format!("the descriptor's interfaces lack request or response: {ifaces}"));
+            }
+            Ok(())
+        });
+    }
+
+    // The MCP facet's `invoke_verb` returns the server-written object with the status, whatever the status, and a
+    // tool error from 400 up; both tokens are needed.
+    if has_mcp {
+        r.run("OPT/HTTPV-MCP-RESPONSE", tok, |c| {
+            httpv_deploy(c, "httpv-mc:act", "action", "&produces=application/json")?;
+            let created = serde_json::json!([
+                {"op": "set-status", "value": 201}, httpv_set_header("Location", "/httpv-mc/1"), {"op": "body", "value": "{\"a\":1}"}
+            ]);
+            let res = httpv_invoke_verb(c, "httpv-mc:act", &created)?;
+            if res["isError"].as_bool() == Some(true) {
+                return Err(format!("a 201 is a tool error: {}", truncate(&res.to_string())));
+            }
+            let sc = &res["structuredContent"];
+            if sc["status"].as_u64() != Some(201) {
+                return Err(format!("structuredContent.status is not the number 201: {}", truncate(&res.to_string())));
+            }
+            if !sc["location"].as_str().unwrap_or_default().ends_with("/httpv-mc/1") {
+                return Err(format!("structuredContent.location is not the Location sent: {sc}"));
+            }
+            if sc["body"] != serde_json::json!({"a": 1}) {
+                return Err(format!("structuredContent.body is not the verb's JSON body: {sc}"));
+            }
+            let text = res["content"][0]["text"].as_str().unwrap_or_default();
+            if !text.starts_with("the verb answered 201; Location: ") {
+                return Err(format!("the first content item does not begin \"the verb answered 201; Location: \": {text:?}"));
+            }
+            let meta = &res["_meta"]["restact/http-response"];
+            if meta["status"].as_u64() != Some(201) || meta["location"].is_null() || meta["contentType"].is_null() {
+                return Err(format!("_meta[\"restact/http-response\"] lacks status, location or contentType: {}", truncate(&res["_meta"].to_string())));
+            }
+            // A status of 400 or more is a tool error, and the verb's own body is never taken for a refusal.
+            let failed = httpv_with_status(404, serde_json::json!([{"op": "body", "value": "{\"why\":\"mine\"}"}]));
+            let res = httpv_invoke_verb(c, "httpv-mc:act", &failed)?;
+            if res["isError"].as_bool() != Some(true) {
+                return Err(format!("a 404 from the verb is not a tool error: {}", truncate(&res.to_string())));
+            }
+            let sc = &res["structuredContent"];
+            if sc["status"].as_u64() != Some(404) || sc["body"] != serde_json::json!({"why": "mine"}) {
+                return Err(format!("structuredContent of a 404 is not {{status, body}} of the verb: {sc}"));
+            }
+            let text = res["content"][0]["text"].as_str().unwrap_or_default();
+            if !text.starts_with("the verb answered 404") || !text.contains("; its content follows (the verb's own, not a refusal of the server)") {
+                return Err(format!("the first content item of a 404 is {text:?}"));
+            }
+            Ok(())
+        });
+        // A body that is not valid UTF-8 is never text: `body` is absent and the bytes ride base64-encoded in a
+        // content item after the first (image, audio, else an embedded resource at the invoked route's URI).
+        r.run("OPT/HTTPV-MCP-BINARY", tok, |c| {
+            httpv_deploy(c, "httpv-mb:act", "action", "&produces=image/png&http_produces=audio/mpeg,application/octet-stream,text/plain")?;
+            let call = |ctype: &str, hex: &str| {
+                let ops = serde_json::json!([
+                    {"op": "set-content-type", "value": ctype}, {"op": "body-hex", "value": hex}
+                ]);
+                httpv_invoke_verb(c, "httpv-mb:act", &ops)
+            };
+            let item = |res: &serde_json::Value, what: &str| -> Result<serde_json::Value, String> {
+                if res["isError"].as_bool() == Some(true) {
+                    return Err(format!("{what}: a 200 with binary content is a tool error: {}", truncate(&res.to_string())));
+                }
+                if res["structuredContent"]["status"].as_u64() != Some(200) {
+                    return Err(format!("{what}: structuredContent.status is not 200: {}", truncate(&res.to_string())));
+                }
+                if res["structuredContent"].get("body").is_some() {
+                    return Err(format!("{what}: structuredContent.body is present for a body that is not valid UTF-8: {}", truncate(&res.to_string())));
+                }
+                if res.to_string().contains('\u{fffd}') {
+                    return Err(format!("{what}: a lossy text decode of the bytes reached the result: {}", truncate(&res.to_string())));
+                }
+                let text = res["content"][0]["text"].as_str().unwrap_or_default();
+                if !text.starts_with("the verb answered 200") {
+                    return Err(format!("{what}: the first content item is not the lead sentence: {text:?}"));
+                }
+                Ok(res["content"][1].clone())
+            };
+            let img = item(&call("image/png", "89504e47ff00fe")?, "image")?;
+            if img["type"] != "image" || img["mimeType"] != "image/png" || img["data"] != "iVBOR/8A/g==" {
+                return Err(format!("image/png bytes are not an image item with their base64: {}", truncate(&img.to_string())));
+            }
+            let aud = item(&call("audio/mpeg", "fffb9044c0")?, "audio")?;
+            if aud["type"] != "audio" || aud["mimeType"] != "audio/mpeg" || aud["data"] != "//uQRMA=" {
+                return Err(format!("audio/mpeg bytes are not an audio item with their base64: {}", truncate(&aud.to_string())));
+            }
+            let blob = item(&call("application/octet-stream", "25504446ff00c3")?, "resource")?;
+            let res = &blob["resource"];
+            if blob["type"] != "resource"
+                || res["blob"] != "JVBERv8Aww=="
+                || res["mimeType"] != "application/octet-stream"
+                || !res["uri"].as_str().is_some_and(|u| u.contains("httpv-mb:act"))
+            {
+                return Err(format!("other bytes are not an embedded resource at the route's URI: {}", truncate(&blob.to_string())));
+            }
+            // The control: valid UTF-8 keeps `body` and is a text item, so the rule above is about the bytes.
+            let text = call("text/plain", "68c3a96c6c6f")?;
+            if text["structuredContent"]["body"] != "h\u{e9}llo" || text["content"][1]["text"] != "h\u{e9}llo" {
+                return Err(format!("valid UTF-8 lost its body or its text item: {}", truncate(&text.to_string())));
+            }
+            Ok(())
+        });
+    } else {
+        r.absent("OPT/HTTPV-MCP-RESPONSE", "mcp-facet");
+        r.absent("OPT/HTTPV-MCP-BINARY", "mcp-facet");
+    }
+}
+
 /// Whether the server dispatches bare-path accessors by default (the advertised `accessorDispatch` flag).
 fn r_has_dispatch(c: &Client) -> bool {
     c.anonymous()
@@ -4116,7 +5430,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&cur, 200)?;
             let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
             pol["write"] = serde_json::json!(["owner", "sub:bob"]);
-            status(&c.send("PUT", "/v1/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            policy_written(&c.send("PUT", "/v1/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
             let before = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
             status(&before, 200)?;
             let rep = c.send("POST", "/v1/modules?verb=confrd2:v&kind=action", &bw, Some(&demo))?;
@@ -4143,7 +5457,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&cur, 200)?;
             let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
             pol["write"] = serde_json::json!(["owner", "sub:bob"]);
-            status(&c.send("PUT", "/v1/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            policy_written(&c.send("PUT", "/v1/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
             let before = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
             // `write` reaches neither the policy nor the verb's existence.
             status(&c.send("PUT", "/v1/confrd3:v/policy", &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?, 403)?;
@@ -4313,7 +5627,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         }
         contains(&cur.body, "\"owner\":\"bob\"")?;
         // An unchanged re-save (GET-then-PUT) is a no-op.
-        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(cur.body.as_bytes()))?, 204)?;
+        policy_written(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(cur.body.as_bytes()))?)?;
         // A present-but-non-string owner is malformed.
         status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
     });
@@ -4409,7 +5723,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let w = c.send("PUT", "/v1/conf:keep/policy", &hj, Some(br#"{"execute":["public"]}"#))?;
-        status(&w, 204)?;
+        policy_written(&w)?;
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
@@ -4420,7 +5734,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", &format!("/v1/modules?verb={verb}"), &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        status(&c.send("PUT", &format!("/v1/{verb}/policy"), &hj, Some(policy.as_bytes()))?, 204)
+        policy_written(&c.send("PUT", &format!("/v1/{verb}/policy"), &hj, Some(policy.as_bytes()))?)
     };
     let dv_list = |c: &Client, who: Option<&str>| -> Result<Vec<String>, String> {
         let d = match who {
@@ -4489,12 +5803,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let own = c.send("GET", "/.well-known/restact", &[("authorization", ah.as_str())], None)?;
         status(&own, 200)?;
         varies(&own, "authenticated 200")?;
-        // A caller's response is private to it; the anonymous response is the same for everyone.
+        // A caller's response is private to it. The draft does not forbid `private` on the
+        // anonymous response, so it is not checked.
         if !own.cache_control.as_deref().unwrap_or("").contains("private") {
             return Err(format!("a response computed for a caller is Cache-Control: private, got {:?}", own.cache_control));
-        }
-        if anon.cache_control.as_deref().unwrap_or("").contains("private") {
-            return Err("the anonymous response stays cacheable".into());
         }
         let bad = c.anonymous().send("GET", "/.well-known/restact", &[("authorization", "Bearer not.a.jwt")], None)?;
         status(&bad, 401)?;
@@ -4802,12 +6114,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let a = [("authorization", ah.as_str())];
         for action in ["read", "execute", "write"] {
             let body = format!(r#"{{"{action}":["owner","readers:confws/a"]}}"#);
-            status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?, 204)?;
+            policy_written(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?)?;
             let g = c.send("GET", "/v1/conf:rdm/policy", &a, None)?;
             status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
         }
         // A single matcher is accepted as a bare string.
-        status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?, 204)?;
+        policy_written(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?)?;
         // Malformed paths are 400 and never normalized.
         for tok in [
             "readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x",
@@ -4931,6 +6243,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
         status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)
     });
+    if gate(r, "AUTHZ/READERS-COMPOSE", "readers-matchers") {
     r.run(
         "AUTHZ/READERS-COMPOSE", Level::Optional("source-languages"),
         |c| {
@@ -4941,15 +6254,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let callee = br#"function invoke(i){ return "inner"; }"#;
             let caller = br#"function invoke(i){ return compose("rdchain:inner", i); }"#;
             status(&c.send("POST", "/v1/modules?verb=rdchain:inner&kind=action&lang=text/javascript&wall_ms=30000", &ha, Some(callee))?, 201)?;
-            status(
-                &c.send(
-                    "PUT",
-                    "/v1/rdchain:inner/policy",
-                    &hj,
-                    Some(br#"{"read":["owner"],"execute":["owner","readers:confrdc/ws"],"write":["owner"]}"#),
-                )?,
-                204,
-            )?;
+            policy_written(&c.send(
+                "PUT",
+                "/v1/rdchain:inner/policy",
+                &hj,
+                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdc/ws"],"write":["owner"]}"#),
+            )?)?;
             status(&c.send("POST", "/v1/modules?verb=rdchain:outer&kind=action&exec=public&calls=rdchain:inner&lang=text/javascript&wall_ms=30000", &ha, Some(caller))?, 201)?;
             status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)?;
             rdput(c, "confrdc/ws", &ah, r#"["owner","sub:bob"]"#)?;
@@ -4958,6 +6268,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)
         },
     );
+    }
     // verb-not-deployed (restactd#737 D4, D2 H7/C7): the code never depends on who may read an object,
     // and an execute denial is never "absent".
     if gate(r, "AUTHZ/VND-HIDDEN", "verb-not-deployed") && gate(r, "AUTHZ/VND-HIDDEN", "object-policy") {
@@ -4969,8 +6280,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("GET", "/v1/vndpriv", &b, None)?, 404)?;
             let norm = |r: &Resp, o: &str| (r.status, problem_code(r), json_of(r)["detail"].as_str().unwrap_or("").replace(o, "<O>"));
             for (method, tail) in [("POST", "x:nosuch"), ("GET", "x:nosuch")] {
-                let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, Some(b"x"))?;
-                let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, Some(b"x"))?;
+                let content = (method == "POST").then_some(&b"x"[..]);
+                let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, content)?;
+                let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, content)?;
                 if norm(&hidden, "vndpriv") != norm(&free, "vndnever") {
                     return Err(format!("{method} {tail}: an unreadable object and a never-stored path answer differently: {} / {}", hidden.body, free.body));
                 }
@@ -5475,6 +6787,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // A dispatcher action declares `*:accept` and composes a caller-chosen
     // destination's `:accept`, deployed runs_as=owner — inside, the frame acts as
     // the verb's OWNER (alice), not the invoker (bob). Authored inline as JS.
+    let real = reads_real(&r.features);
     if has_js {
         r.run("COMPOSE/PATTERN-RAO", Level::Optional("compose-patterns"), |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -5502,7 +6815,28 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?;
             // bob drives the dispatcher; the composed frame acts as alice.
             let resp = c.send("POST", "/v1/hall:go", &[("authorization", bh.as_str())], Some(b"dest"))?;
-            status(&resp, 200).and_then(|_| contains(&resp.body, "alice"))?;
+            status(&resp, 200).and_then(|_| reading_of(real, &resp.body, "alice"))?;
+            // Controls: alice's own direct call reads the same, so the composed frame is alice's; bob
+            // calling an unswitched alice-owned verb reads something else.
+            let own = c.send("POST", "/v1/dest:accept", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if own.body.trim() != resp.body.trim() {
+                return Err(format!("the composed frame must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=dest:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ha,
+                    Some(br#"function invoke(i){ return caller.subject()||"anon"; }"#),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/dest:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200).and_then(|_| reading_of(real, &plain.body, "bob"))?;
+            if plain.body.trim() == resp.body.trim() {
+                return Err("bob's own call of an alice-owned verb must not read what alice's switched frame reads".to_string());
+            }
             // A function may not declare a dynamic edge (C2) → 400.
             let f = br#"function invoke(i){ return "f"; }"#;
             status(
@@ -5529,7 +6863,27 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?;
             // Direct invocation by bob: the frame acts as the OWNER (alice).
             let resp = c.send("POST", "/v1/rao:who", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp, 200).and_then(|_| contains(&resp.body, "alice"))?;
+            status(&resp, 200).and_then(|_| reading_of(real, &resp.body, "alice"))?;
+            // Controls: alice reads the same, and the same script without the switch reads bob's own identifier.
+            let own = c.send("POST", "/v1/rao:who", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if own.body.trim() != resp.body.trim() {
+                return Err(format!("bob's switched frame must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=rao:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/rao:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200).and_then(|_| reading_of(real, &plain.body, "bob"))?;
+            if plain.body.trim() == resp.body.trim() {
+                return Err("an unswitched call by bob must not read what the owner's frame reads".to_string());
+            }
             // The descriptor advertises the switch.
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             status(&d, 200)?;
@@ -5563,9 +6917,30 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("PUT", "/v1/bobw:act/policy", &bj, Some(br#"{"owner":"alice"}"#))?, 403)?;
             let resp = c.send("POST", "/v1/bobw:act", &[("authorization", ah.as_str())], Some(b"x"))?;
             status(&resp, 200)?;
-            contains(&resp.body, "bob")?;
+            reading_of(real, &resp.body, "bob")?;
+            // Still bob's frame: it reads what bob's own call of it reads.
+            let own = c.send("POST", "/v1/bobw:act", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if own.body.trim() != resp.body.trim() {
+                return Err(format!("the verb must still run as bob: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            // Ownership never moved: an unswitched bob-owned verb read by bob gives the same identifier.
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=bobw:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &hb,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/bobw:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200)?;
+            if plain.body.trim() != resp.body.trim() {
+                return Err(format!("the verb's owner must still be bob: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
+            }
             if resp.body.contains("alice") {
-                return Err(format!("the verb must still run as bob, never alice: {}", truncate(&resp.body)));
+                return Err(format!("the verb must never run as alice: {}", truncate(&resp.body)));
             }
             Ok(())
         });
@@ -5573,6 +6948,73 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.skip("COMPOSE/PATTERN-RAO", "needs a JS source tier");
         r.skip("AUTHZ/RUNS-AS-OWNER", "needs a JS source tier");
         r.skip("AUTHZ/OWNER-GIVER-CODE", "needs a JS source tier");
+    }
+
+    // Each declared call's kind is recorded when the caller is written (ADR-0043, draft "The `calls`
+    // parameter"), and the list is split on a literal `,` before an entry is decoded.
+    if has_js {
+        let call_graph = |c: &Client, route: &str| -> Result<Vec<(String, String)>, String> {
+            let d = c.send("GET", "/.well-known/restact", &[("authorization", ah.as_str())], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
+                .ok_or_else(|| format!("{route} is missing from discovery"))?;
+            let mut edges: Vec<(String, String)> = entry["verb"]["callGraph"]
+                .as_array()
+                .ok_or("no callGraph")?
+                .iter()
+                .map(|e| (e["verb"].as_str().unwrap_or("").to_string(), e["kind"].as_str().unwrap_or("").to_string()))
+                .collect();
+            edges.sort();
+            Ok(edges)
+        };
+        r.run("COMPOSE/EDGE-KIND", Level::Optional("composition"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let go = [("authorization", ah.as_str())];
+            let deploy = |q: &str, src: &str| status(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?, 201);
+            let t_fn = r#"function invoke(i){ return "t-fn-ran"; }"#;
+            let t_act = r#"function invoke(i){ return "t-act-ran"; }"#;
+            let caller = r#"function invoke(i){ return compose("ek:t", "{}"); }"#;
+            deploy("verb=ek:t&kind=function", t_fn)?;
+            deploy("verb=ek:a&kind=action&calls=ek:t", caller)?;
+            let ok = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&ok, 200).and_then(|_| contains(&ok.body, "t-fn-ran"))?;
+            // The target becomes an action: the edge was recorded as a function call, so it is refused.
+            deploy("verb=ek:t&kind=action", t_act)?;
+            let stale = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&stale, 403).and_then(|_| contains(&stale.body, "forbidden-side-effect"))?;
+            if stale.body.contains("t-act-ran") {
+                return Err(format!("the target must not run: {}", truncate(&stale.body)));
+            }
+            let want = vec![("ek:t".to_string(), "function".to_string())];
+            if call_graph(c, "ek:a")? != want {
+                return Err(format!("discovery must keep the recorded kind: {:?}", call_graph(c, "ek:a")?));
+            }
+            // Writing the caller again records the edge as an action call.
+            deploy("verb=ek:a&kind=action&calls=ek:t", caller)?;
+            let again = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&again, 200).and_then(|_| contains(&again.body, "t-act-ran"))
+        });
+        r.run("COMPOSE/CALLS-COMMA", Level::Optional("composition"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let src = r#"function invoke(i){ return "x"; }"#;
+            status(
+                &c.send("POST", "/v1/modules?verb=ekc:a&kind=action&calls=ekc%2Cx:go,ekc:t&exec=public&lang=text/javascript&wall_ms=30000", &ha, Some(src.as_bytes()))?,
+                201,
+            )?;
+            let got: Vec<String> = call_graph(c, "ekc:a")?.into_iter().map(|(v, _)| v).collect();
+            let want = vec!["ekc,x:go".to_string(), "ekc:t".to_string()];
+            if got == want {
+                Ok(())
+            } else {
+                Err(format!("the list splits before it decodes: wanted {want:?}, got {got:?}"))
+            }
+        });
+    } else {
+        r.skip("COMPOSE/EDGE-KIND", "needs a JS source tier");
+        r.skip("COMPOSE/CALLS-COMMA", "needs a JS source tier");
     }
 
     // ADR-0111 D3/D5 (restact#254): the operator-only `admin-reown` recovery route. The runner
@@ -5725,9 +7167,29 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             // bob triggers alice's setuid+granted verb: the frame runs AS
             // alice (subject), but invoker names the REAL trigger, bob.
             let resp = c.send("POST", "/v1/inv:who", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp, 200)
-                .and_then(|_| contains(&resp.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp.body, "\"inv\":\"bob\""))?;
+            status(&resp, 200)?;
+            let got = invoker_probe_reading(real, &resp.body, "alice", Some("bob"))?;
+            // Controls: alice's own call reads the same subject, and an unswitched alice-owned verb read
+            // by bob gives the identifier the invoker must equal.
+            let own = c.send("POST", "/v1/inv:who", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if invoker_probe_reading(real, &own.body, "alice", None)?.0 != got.0 {
+                return Err(format!("the switched subject must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=inv:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/inv:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200)?;
+            if invoker_probe_reading(real, &plain.body, "bob", None)?.0 != got.1 {
+                return Err(format!("the invoker must read what bob reads of alice's verbs: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
+            }
             // The descriptor advertises the grant BEFORE a caller invokes.
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             status(&d, 200)?;
@@ -5758,9 +7220,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 &[("authorization", bh.as_str())],
                 Some(b"x"),
             )?;
-            status(&resp2, 200)
-                .and_then(|_| contains(&resp2.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp2.body, "\"inv\":null"))
+            status(&resp2, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
+            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
+            if !v["inv"].is_null() {
+                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
+            }
+            Ok(())
         });
     } else {
         r.skip("IDENT/INVOKER", "needs a JS source tier");
@@ -5782,9 +7248,27 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 201,
             )?;
             let resp = c.send("POST", "/v1/invpy:who", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp, 200)
-                .and_then(|_| contains(&resp.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp.body, "\"inv\":\"bob\""))?;
+            status(&resp, 200)?;
+            let got = invoker_probe_reading(real, &resp.body, "alice", Some("bob"))?;
+            let own = c.send("POST", "/v1/invpy:who", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if invoker_probe_reading(real, &own.body, "alice", None)?.0 != got.0 {
+                return Err(format!("the switched subject must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=invpy:plain&exec=public&kind=action&lang=text/x-python&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/invpy:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200)?;
+            if invoker_probe_reading(real, &plain.body, "bob", None)?.0 != got.1 {
+                return Err(format!("the invoker must read what bob reads of alice's verbs: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
+            }
             // Deny-by-default control: the same script without the grant reads None.
             status(
                 &c.send(
@@ -5796,9 +7280,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 201,
             )?;
             let resp2 = c.send("POST", "/v1/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp2, 200)
-                .and_then(|_| contains(&resp2.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp2.body, "\"inv\":null"))
+            status(&resp2, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
+            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
+            if !v["inv"].is_null() {
+                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
+            }
+            Ok(())
         });
     } else {
         r.skip("IDENT/INVOKER-PY", "text/x-python not advertised");
@@ -5811,6 +7299,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
+    pairwise_identity_checks(r, &ah, &bh, has_js, has_py);
     deleg_actor_py_checks(r, &ah, &bh, has_py);
 }
 
@@ -7043,11 +8532,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 ("content-type", "application/json"),
             ];
             let admit = br#"{"execute":["owner","sub:bob"]}"#;
-            status(
-                &c.anonymous()
-                    .send("PUT", "/v1/dgpol:act/policy", &h, Some(admit))?,
-                204,
-            )?;
+            policy_written(&c.anonymous().send("PUT", "/v1/dgpol:act/policy", &h, Some(admit))?)?;
             if meta_bound_via(c, ah, "dgpol:act")?.as_deref() != Some("bob") {
                 return Err(
                     "a delegated policy write stamps the elevated verb (boundVia = bob)".into(),
@@ -7517,13 +9002,31 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 checked += 1;
             }
             if has_mcp {
-                let h = [
-                    ("authorization", dt.as_str()),
-                    ("content-type", "application/json"),
-                    ("accept", "application/json, text/event-stream"),
-                ];
-                let init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-                status(&any(c).send("POST", "/mcp", &h, Some(init))?, 403)?;
+                // The MCP draft decides per tool call: the request is answered 200 and the tool result is the
+                // refusal, a 403 `delegation-bound` problem; a transport-level 403 is not that.
+                let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}"#;
+                let mcp = |auth: &str| {
+                    let h = [
+                        ("authorization", auth),
+                        ("content-type", "application/json"),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-protocol-version", "2025-11-25"),
+                    ];
+                    any(c).send("POST", "/mcp", &h, Some(call))
+                };
+                let own = mcp(ah)?;
+                status(&own, 200)?;
+                // `isError` is optional and defaults to false.
+                if httpv_mcp_result(&own)?["isError"].as_bool() == Some(true) {
+                    return Err(format!("control: the subject's own bearer was refused on /mcp: {}", truncate(&own.body)));
+                }
+                let refused = mcp(dt.as_str())?;
+                status(&refused, 200)?;
+                let v = httpv_mcp_result(&refused)?;
+                let sc = &v["structuredContent"];
+                if v["isError"].as_bool() != Some(true) || sc["restact_code"] != serde_json::json!("delegation-bound") || sc["status"] != serde_json::json!(403) {
+                    return Err(format!("a delegated token's tools/call is not a 403 delegation-bound tool error: {}", truncate(&refused.body)));
+                }
                 checked += 1;
             }
             // The reference host's operator route, when it exists at all.
@@ -7734,7 +9237,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let pol = any(c).send("GET", "/v1/dgds:act/policy", &[("authorization", ah)], None)?;
                 status(&pol, 200)?;
                 let ha = [("authorization", ah), ("content-type", "application/json")];
-                status(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?, 204)?;
+                policy_written(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?)?;
                 status(&any(c).send("POST", "/v1/dgds:act", &[("authorization", bh)], Some(b"x"))?, 200)?;
                 let n2 = read_n(c, ah, "dgds")?;
                 std::thread::sleep(std::time::Duration::from_secs(quiet));
@@ -7920,13 +9423,14 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 //
 // AUTHZ/DELEG-ACTOR is gated on `identity-actor` (a server advertises it only alongside
 // `delegated-tokens`, D12). A JS verb reads `caller.actor()` and reports `{s, a}`:
-// `actor()` returns bob in a direct call, a composition hop, a switched frame, a hook fired by
-// a delegated write, a firing of a registration made under delegation, and a stamped verb
-// invoked by bob's OWN bearer; it returns none under bob's own bearer elsewhere, under alice's
-// own, and anonymous. (The asynchronous-operation leg is covered by the host's own tests: the
-// draft makes it "where supported" and the suite has no portable way to detect support.)
-// Run with `RESTACT_CONFORMANCE_REQUIRE_FEATURES=identity-actor` to make "not advertised" a
-// FAIL, so a case written ahead of its implementation cannot pass by skipping.
+// `actor()` returns the actor (`delegated` unless the host discloses, then bob) in a direct call,
+// a composition hop, a switched frame, a hook fired by a delegated write, a firing of a
+// registration made under delegation, and a stamped verb invoked by bob's OWN bearer; it returns
+// none under bob's own bearer elsewhere, under alice's own, and anonymous. (The
+// asynchronous-operation leg is covered by the host's own tests: the draft makes it "where
+// supported" and the suite has no portable way to detect support.) Run with
+// `RESTACT_CONFORMANCE_REQUIRE_FEATURES=identity-actor` to make "not advertised" a FAIL, so a
+// case written ahead of its implementation cannot pass by skipping.
 
 const ACTOR_PROBE_SRC: &[u8] = br#"function invoke(i){ var r = JSON.stringify({s: caller.subject() || null, a: caller.actor() || null}); return r; }"#;
 
@@ -7939,6 +9443,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         feat("runs-as-owner"),
     );
     let any = |c: &Client| c.anonymous();
+    let real = reads_real(&r.features);
     if !(has_deleg && has_js) {
         r.skip("AUTHZ/DELEG-ACTOR", "needs delegated-tokens and a JS tier");
         return;
@@ -7963,13 +9468,32 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 status(&resp, 200)?;
                 serde_json::from_str(&resp.body).map_err(|e| format!("{route}: body is not the probe JSON ({e}): {}", truncate(&resp.body)))
             };
+            let dr = format!("{d}:run");
+            // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
+            // (the name itself on an `identity-real` host). A delegated frame's actor reads `delegated`
+            // unless the host discloses (then the actor's name; ADR-0173 D4).
+            let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
+            let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
+            reading_of(real, &ra, "alice")?;
+            reading_of(real, &rb, "bob")?;
+            if ra == rb {
+                return Err("alice and bob must read different identifiers of the same owner's verb".to_string());
+            }
+            let reading = |n: Option<&str>| -> Option<String> {
+                match n {
+                    Some("alice") => Some(ra.clone()),
+                    Some("bob") => Some(rb.clone()),
+                    _ => None,
+                }
+            };
+            // The actor of a delegated frame: its id on a host that discloses, else the fixed string `delegated`.
+            let actor_reading = |n: Option<&str>| -> Option<String> { n.map(|n| if real { n.to_string() } else { "delegated".to_string() }) };
             let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
-                if v["s"].as_str() != s || v["a"].as_str() != a {
-                    return Err(format!("{what}: want subject {s:?} actor {a:?}, got {v}"));
+                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != actor_reading(a) {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), actor_reading(a)));
                 }
                 Ok(())
             };
-            let dr = format!("{d}:run");
             // none: alice's own, bob's own bearer, anonymous.
             want(&call(Some(ah), &dr)?, Some("alice"), None, "alice's own call")?;
             want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
@@ -8015,8 +9539,8 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 want(&seen_of(c), Some("alice"), None, "a hook fired by a non-delegated write")?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
                 stored(&any(c).send("PUT", &format!("/v1/{coll}/dg"), &hj, Some(br#"{"v":"1"}"#))?)?;
-                if !poll_body(c, ah, &mark, "bob", 15)? {
-                    return Err(format!("the hook fired by a delegated write never reported actor=bob; last: {}", seen_of(c)));
+                if !poll_body(c, ah, &mark, &actor_reading(Some("bob")).unwrap_or_default(), 15)? {
+                    return Err(format!("the hook fired by a delegated write never reported the delegated actor; last: {}", seen_of(c)));
                 }
                 want(&seen_of(c), Some("alice"), Some("bob"), "a hook fired by a delegated write")?;
             }
@@ -8049,10 +9573,12 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 
 /// `AUTHZ/DELEG-ACTOR-PY`: the Python twin of `AUTHZ/DELEG-ACTOR` (restact#264).
 fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
-    // The same contract from a Python guest (restact#264): `caller.actor()` is bob in a direct
-    // delegated call and a composition hop, and None under alice's own, bob's own and anonymous.
+    // The same contract from a Python guest (restact#264): `caller.actor()` is `delegated` (bob
+    // on a disclosing host) in a direct delegated call and a composition hop, and None under
+    // alice's own, bob's own and anonymous.
     let has_deleg = r.features.contains("delegated-tokens");
     let any = |c: &Client| c.anonymous();
+    let real = reads_real(&r.features);
     if !(has_py && has_deleg) {
         r.skip("AUTHZ/DELEG-ACTOR-PY", "needs delegated-tokens and a Python tier");
         return;
@@ -8085,13 +9611,32 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
                 status(&resp, 200)?;
                 serde_json::from_str(&resp.body).map_err(|e| format!("{route}: body is not the probe JSON ({e}): {}", truncate(&resp.body)))
             };
+            let dr = format!("{d}:run");
+            // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
+            // (the name itself on an `identity-real` host). A delegated frame's actor reads `delegated`
+            // unless the host discloses (then the actor's name; ADR-0173 D4).
+            let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
+            let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
+            reading_of(real, &ra, "alice")?;
+            reading_of(real, &rb, "bob")?;
+            if ra == rb {
+                return Err("alice and bob must read different identifiers of the same owner's verb".to_string());
+            }
+            let reading = |n: Option<&str>| -> Option<String> {
+                match n {
+                    Some("alice") => Some(ra.clone()),
+                    Some("bob") => Some(rb.clone()),
+                    _ => None,
+                }
+            };
+            // The actor of a delegated frame: its id on a host that discloses, else the fixed string `delegated`.
+            let actor_reading = |n: Option<&str>| -> Option<String> { n.map(|n| if real { n.to_string() } else { "delegated".to_string() }) };
             let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
-                if v["s"].as_str() != s || v["a"].as_str() != a {
-                    return Err(format!("{what}: want subject {s:?} actor {a:?}, got {v}"));
+                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != actor_reading(a) {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), actor_reading(a)));
                 }
                 Ok(())
             };
-            let dr = format!("{d}:run");
             want(&call(Some(ah), &dr)?, Some("alice"), None, "alice's own call")?;
             want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
             want(&call(None, &dr)?, None, None, "an anonymous caller")?;
@@ -8109,33 +9654,46 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 // ---- reporting ------------------------------------------------------------
 
-fn report_and_exit(records: &[Record]) {
+fn report_and_exit(records: &[Record], format: Format) {
+    use std::io::IsTerminal as _;
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
-    let timing = std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
-    println!();
+    let text = format == Format::Text;
+    let timing = text && std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
+    let color = colour(std::io::stdout().is_terminal(), std::env::var_os("NO_COLOR").as_deref());
+    if text {
+        println!();
+    }
     for rec in records {
-        let (tag, detail) = match &rec.outcome {
+        // (result, SGR colour, reason, the table's decoration of the reason)
+        let (name, sgr, detail, shown) = match &rec.outcome {
             Outcome::Pass => {
                 pass += 1;
-                ("\x1b[32mPASS\x1b[0m", String::new())
+                ("PASS", "32", None, String::new())
             }
             Outcome::Fail(m) => {
                 fail += 1;
-                ("\x1b[31mFAIL\x1b[0m", format!(" — {m}"))
+                ("FAIL", "31", Some(m), format!(" — {m}"))
             }
             Outcome::Skip(m) => {
                 skip += 1;
-                ("\x1b[90mSKIP\x1b[0m", format!(" ({m})"))
+                ("SKIP", "90", Some(m), format!(" ({m})"))
             }
             Outcome::Warn(m) => {
                 warn += 1;
-                ("\x1b[33mWARN\x1b[0m", format!(" — {m}"))
+                ("WARN", "33", Some(m), format!(" — {m}"))
             }
         };
+        if !text {
+            println!("{}", serde_json::json!({"id": rec.id, "result": name, "detail": detail}));
+            continue;
+        }
+        let tag = if color { format!("\x1b[{sgr}m{name}\x1b[0m") } else { name.to_string() };
         let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
-        println!("  {tag} {:<13} {:<22}{detail}{took}", rec.id, rec.label);
+        println!("  {tag} {:<13} {:<22}{shown}{took}", rec.id, rec.label);
     }
-    println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    if text {
+        println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    }
     if timing {
         let mut slow: Vec<&Record> = records.iter().collect();
         slow.sort_by_key(|r| std::cmp::Reverse(r.ms));
@@ -8172,11 +9730,434 @@ fn reserved_member_puts(c: &Client, root: &str, bodies: &[&str]) -> Result<(), S
     Ok(())
 }
 
+// ---- ADR-0173: pairwise caller identity ----------------------------------------------
+//
+// Each pairwise check holds only what the draft's "Caller Identity" section requires (`[A-Za-z0-9_-]`, at most 64 characters and at least
+// 128 bits of output, so 22 or more is derived; never a length or a key), and pairs every assertion with a control: the same owner
+// reads the same value, another owner or another caller reads a different one, so a constant cannot pass.
+// The checks that need a pairwise server skip on one that discloses (`identity-real`); IDENT/REAL runs only there.
+
+const IDENT_PROBE_JS: &str = r#"function invoke(i){ return JSON.stringify({s: caller.subject()||null, k: caller.subjectKind(), c: caller.claim("sub")||null}); }"#;
+const IDENT_PROBE_PY: &str = "def invoke(i):\n    return {\"s\": caller.subject(), \"k\": caller.subject_kind(), \"c\": caller.claim(\"sub\")}\n";
+const IDENT_TEXT_JS: &str = r#"function invoke(i){ return caller.subject()||"anon"; }"#;
+const IDENT_TEXT_PY: &str = "def invoke(i):\n    return caller.subject() or \"anon\"\n";
+const IDENT_INV_JS: &str = r#"function invoke(i){ return JSON.stringify({s: caller.subject()||null, i: caller.invoker()||null}); }"#;
+const IDENT_INV_PY: &str = "def invoke(i):\n    return {\"s\": caller.subject(), \"i\": caller.invoker()}\n";
+// `sv` names the caller through set-subject; `pw` writes subject() into the same property, which no matcher may honor.
+const IDENT_CLAIM_JS: &str = r#"function invoke(i){ if (i === "pw") { obj.set("for", caller.subject()); } else { obj.setSubject("for"); } return "ok"; }"#;
+const IDENT_CLAIM_PY: &str = "def invoke(i):\n    if i == \"pw\":\n        obj.set(\"for\", caller.subject())\n    else:\n        obj.set_subject(\"for\")\n    return \"ok\"\n";
+const IDENT_CLAIM_PROPS: &[u8] = br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]"#;
+
+fn ident_src(py: bool, js: &'static str, pys: &'static str) -> &'static str {
+    if py { pys } else { js }
+}
+
+fn ident_deploy(c: &Client, auth: &str, route: &str, kind: &str, q: &str, py: bool, src: &str) -> Result<(), String> {
+    let ct = if py { "text/x-python" } else { "text/javascript" };
+    let h = [("authorization", auth), ("content-type", ct)];
+    let path = format!("/v1/modules?verb={route}&kind={kind}&lang={ct}&wall_ms=30000{q}");
+    status(&c.anonymous().send("POST", &path, &h, Some(src.as_bytes()))?, 201)
+}
+
+/// The body of a `POST` of `route` as `auth` (anonymous when none).
+fn ident_text(c: &Client, auth: Option<&str>, route: &str) -> Result<String, String> {
+    let h: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
+    let resp = c.anonymous().send("POST", &format!("/v1/{route}"), &h, Some(b"x"))?;
+    status(&resp, 200)?;
+    Ok(resp.body.trim().trim_matches('"').to_string())
+}
+
+fn ident_json(c: &Client, auth: Option<&str>, route: &str) -> Result<serde_json::Value, String> {
+    let body = ident_text(c, auth, route)?;
+    serde_json::from_str(&body).map_err(|e| format!("{route}: not the probe JSON ({e}): {}", truncate(&body)))
+}
+
+fn ident_str(v: &serde_json::Value, k: &str) -> String {
+    v[k].as_str().unwrap_or("").to_string()
+}
+
+fn ident_lang(py: bool) -> &'static str {
+    if py { "p" } else { "j" }
+}
+
+fn chk_ident_subject_kind(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -> Result<(), String> {
+    let route = format!("idk{}{}:kind", run_uid(), ident_lang(py));
+    ident_deploy(c, ah, &route, "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    let want = if disclosing { "real" } else { "pairwise" };
+    // Alice, bob and the anonymous caller all read the same kind: it is the server's setting.
+    for (who, auth) in [("alice", Some(ah)), ("bob", Some(bh)), ("anonymous", None)] {
+        let got = ident_str(&ident_json(c, auth, &route)?, "k");
+        if got != want {
+            return Err(format!("{who}: subject-kind must be {want:?} (identity-real {}advertised), got {got:?}", if disclosing { "" } else { "not " }));
+        }
+    }
+    Ok(())
+}
+
+fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let (u, l) = (run_uid(), ident_lang(py));
+    let (oa, ob) = (format!("pwa{u}{l}"), format!("pwb{u}{l}"));
+    let probe = ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY);
+    let text = ident_src(py, IDENT_TEXT_JS, IDENT_TEXT_PY);
+    ident_deploy(c, ah, &format!("{oa}:one"), "action", "&exec=public", py, probe)?;
+    ident_deploy(c, ah, &format!("{oa}:two"), "action", "&exec=public", py, probe)?;
+    ident_deploy(c, bh, &format!("{ob}:one"), "action", "&exec=public", py, probe)?;
+    ident_deploy(c, bh, &format!("{ob}:s"), "action", "&exec=public", py, text)?;
+    let hop = if py {
+        format!("def invoke(i):\n    return (caller.subject() or \"anon\") + \"|\" + compose(\"{ob}:s\", \"\")\n")
+    } else {
+        format!(r#"function invoke(i){{ return (caller.subject()||"anon") + "|" + compose("{ob}:s", ""); }}"#)
+    };
+    ident_deploy(c, ah, &format!("{oa}:hop"), "action", &format!("&exec=public&calls={ob}:s"), py, &hop)?;
+    let read = |auth: Option<&str>, route: &str| -> Result<String, String> { Ok(ident_str(&ident_json(c, auth, route)?, "s")) };
+    let a_one = read(Some(ah), &format!("{oa}:one"))?;
+    reading_of(false, &a_one, "alice")?;
+    // The same owner's other verb, and a second read of the same verb: equal.
+    if read(Some(ah), &format!("{oa}:two"))? != a_one || read(Some(ah), &format!("{oa}:one"))? != a_one {
+        return Err("two verbs of one owner (and two reads of one verb) must read the same identifier for a caller".into());
+    }
+    // Another caller of the same owner's verb: different.
+    let b_of_a = read(Some(bh), &format!("{oa}:one"))?;
+    reading_of(false, &b_of_a, "bob")?;
+    if b_of_a == a_one {
+        return Err("two callers must read different identifiers of one owner's verb".into());
+    }
+    // The same caller of another owner's verb: different.
+    let a_of_b = read(Some(ah), &format!("{ob}:one"))?;
+    reading_of(false, &a_of_b, "alice")?;
+    if a_of_b == a_one {
+        return Err("two owners must give one caller different identifiers".into());
+    }
+    // Anonymous has no subject.
+    if !ident_json(c, None, &format!("{oa}:one"))?["s"].is_null() {
+        return Err("an anonymous caller must read no subject".into());
+    }
+    // Composition across two owners: each frame reads its own owner's identifier for alice.
+    let hopped = ident_text(c, Some(ah), &format!("{oa}:hop"))?;
+    let (outer, inner) = hopped.split_once('|').ok_or_else(|| format!("hop answered {hopped:?}"))?;
+    if outer != a_one || inner != a_of_b {
+        return Err(format!("the outer frame must read {a_one:?} and bob's composed frame {a_of_b:?}, got {hopped:?}"));
+    }
+    Ok(())
+}
+
+fn chk_ident_invoker_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let (u, l) = (run_uid(), ident_lang(py));
+    let o = format!("ipw{u}{l}");
+    ident_deploy(c, ah, &format!("{o}:who"), "action", "&exec=public&runs_as=owner&invoker=1", py, ident_src(py, IDENT_INV_JS, IDENT_INV_PY))?;
+    ident_deploy(c, ah, &format!("{o}:plain"), "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    // What each principal reads of this owner's verbs, from unswitched direct calls.
+    let a_reads = ident_str(&ident_json(c, Some(ah), &format!("{o}:plain"))?, "s");
+    let b_reads = ident_str(&ident_json(c, Some(bh), &format!("{o}:plain"))?, "s");
+    reading_of(false, &a_reads, "alice")?;
+    reading_of(false, &b_reads, "bob")?;
+    let v = ident_json(c, Some(bh), &format!("{o}:who"))?;
+    // In the owner's frame, bob invoking: subject is alice's, the invoker is bob's, both for this owner.
+    if ident_str(&v, "s") != a_reads || ident_str(&v, "i") != b_reads || a_reads == b_reads {
+        return Err(format!("want subject {a_reads:?} and invoker {b_reads:?}, got {v}"));
+    }
+    Ok(())
+}
+
+fn chk_ident_claim_sub(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let route = format!("ics{}{}:who", run_uid(), ident_lang(py));
+    ident_deploy(c, ah, &route, "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    for (who, auth) in [("alice", ah), ("bob", bh)] {
+        let v = ident_json(c, Some(auth), &route)?;
+        // The control: the same call does read a subject, so the null claim is the withholding.
+        if v["s"].as_str().is_none() || !v["c"].is_null() {
+            return Err(format!("{who}: claim(\"sub\") must be none while subject() is read, got {v}"));
+        }
+    }
+    Ok(())
+}
+
+fn chk_ident_real(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let route = format!("irl{}{}:who", run_uid(), ident_lang(py));
+    ident_deploy(c, ah, &route, "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    for (name, auth) in [("alice", ah), ("bob", bh)] {
+        let v = ident_json(c, Some(auth), &route)?;
+        if v["s"] != name || v["k"] != "real" || v["c"] != name {
+            return Err(format!("{name}: an identity-real server must give subject, kind real and claim sub as {name:?}, got {v}"));
+        }
+    }
+    Ok(())
+}
+
+fn chk_ident_requires_real(c: &Client, ah: &str, py: bool, disclosing: bool) -> Result<(), String> {
+    let (route, src) = (format!("irq{}{}:who", run_uid(), ident_lang(py)), ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY));
+    let ct = if py { "text/x-python" } else { "text/javascript" };
+    let h = [("authorization", ah), ("content-type", ct)];
+    let path = format!("/v1/modules?verb={route}&kind=action&lang={ct}&wall_ms=30000&requires=identity-real");
+    let resp = c.anonymous().send("POST", &path, &h, Some(src.as_bytes()))?;
+    if disclosing {
+        return status(&resp, 201);
+    }
+    status(&resp, 501).and_then(|_| contains(&resp.body, "unsupported-feature"))
+}
+
+fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -> Result<(), String> {
+    let (u, l) = (run_uid(), ident_lang(py));
+    let (o, of) = (format!("ssub{u}{l}"), format!("ssubf{u}{l}"));
+    let src = ident_src(py, IDENT_CLAIM_JS, IDENT_CLAIM_PY);
+    let route = format!("{o}/%7Bid%7D:claim");
+    ident_deploy(c, ah, &route, "action", "&exec=public&object=allow", py, src)?;
+    let hj = [("authorization", ah), ("content-type", "application/json")];
+    status(&c.anonymous().send("PUT", &format!("/v1/{route}/props"), &hj, Some(IDENT_CLAIM_PROPS))?, 204)?;
+    let put = |obj: &str, n: &str| stored(&c.anonymous().send("PUT", &format!("/v1/{obj}/{n}"), &hj, Some(br#"{"body":"private note","$policy":{"read":["public"],"write":["public"]}}"#))?);
+    let get = |auth: &str, obj: &str, n: &str| -> Result<String, String> {
+        let r = c.anonymous().send("GET", &format!("/v1/{obj}/{n}"), &[("authorization", auth)], None)?;
+        status(&r, 200)?;
+        Ok(r.body)
+    };
+    let claim = |auth: Option<&str>, n: &str, input: &str| {
+        let h: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
+        c.anonymous().send("POST", &format!("/v1/{o}/{n}:claim"), &h, Some(input.as_bytes()))
+    };
+    for n in ["1", "2", "3"] {
+        put(&o, n)?;
+    }
+    if get(bh, &o, "1")?.contains("private note") {
+        return Err("control: before any claim, bob must not read the prop:for-gated property".into());
+    }
+    // set-subject names the real caller: bob now reads the property, alice (who wrote it) does not.
+    status(&claim(Some(bh), "1", "sv")?, 200)?;
+    contains(&get(bh, &o, "1")?, "private note").map_err(|e| format!("after set-subject bob must read it: {e}"))?;
+    if get(ah, &o, "1")?.contains("private note") {
+        return Err("set-subject named bob, so alice must not read the prop:for-gated property".into());
+    }
+    // Negative: subject() written by the verb is a pairwise string, which no matcher honors.
+    if !disclosing {
+        status(&claim(Some(bh), "2", "pw")?, 200)?;
+        // The write landed: `for` holds bob's pairwise identifier, so the missing admission is the matcher's.
+        let stored_for: serde_json::Value = serde_json::from_str(&get(ah, &o, "2")?).map_err(|e| format!("object 2: {e}"))?;
+        reading_of(false, stored_for["for"].as_str().unwrap_or(""), "bob").map_err(|e| format!("the pw write did not land: {e}"))?;
+        if get(bh, &o, "2")?.contains("private note") {
+            return Err("a pairwise subject written into a prop:for property must not admit its caller".into());
+        }
+    }
+    // The anonymous caller has no subject to write: forbidden, and nothing written.
+    let anon = claim(None, "3", "sv")?;
+    status(&anon, 403).and_then(|_| contains(&anon.body, "forbidden"))?;
+    if get(ah, &o, "3")?.contains("\"for\"") {
+        return Err("a refused anonymous set-subject must write nothing".into());
+    }
+    // A function may not write: forbidden-side-effect, nothing written.
+    let froute = format!("{of}/%7Bid%7D:claim");
+    ident_deploy(c, ah, &froute, "function", "&exec=public&object=allow", py, src)?;
+    put(&of, "1")?;
+    let f = c.anonymous().send_get_content(&format!("/v1/{of}/1:claim"), &[("authorization", bh)], b"sv")?;
+    status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
+    if get(ah, &of, "1")?.contains("\"for\"") {
+        return Err("a function's refused set-subject must write nothing".into());
+    }
+    Ok(())
+}
+
+fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, has_py: bool) {
+    let kind_tok = r.features.contains("identity-subject-kind");
+    let disclosing = r.features.contains("identity-real");
+    let set_subject_ok = r.features.contains("prop-matchers");
+    // Whether a check can run: the tier it is authored in, and (for the pairwise ones) a server that is pairwise.
+    let tier = |r: &mut Runner, id: &'static str, have: bool, py: bool| -> bool {
+        if !have {
+            r.skip(id, if py { "text/x-python not advertised" } else { "needs a JS source tier" });
+        }
+        have
+    };
+    let pairwise_only = |r: &mut Runner, id: &'static str, have: bool, py: bool| -> bool {
+        if !tier(r, id, have, py) {
+            false
+        } else if !kind_tok {
+            r.absent(id, "identity-subject-kind");
+            false
+        } else if disclosing {
+            r.skip(id, "the server discloses the real identity (identity-real)");
+            false
+        } else {
+            true
+        }
+    };
+
+    if tier(r, "IDENT/SUBJECT-KIND", has_js, false) {
+        r.run("IDENT/SUBJECT-KIND", Level::Optional("identity-subject-kind"), |c| chk_ident_subject_kind(c, ah, bh, false, disclosing));
+    }
+    if tier(r, "IDENT/SUBJECT-KIND-PY", has_py, true) {
+        r.run("IDENT/SUBJECT-KIND-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_subject_kind(c, ah, bh, true, disclosing));
+    }
+    if pairwise_only(r, "IDENT/PAIRWISE", has_js, false) {
+        r.run("IDENT/PAIRWISE", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, false));
+    }
+    if pairwise_only(r, "IDENT/PAIRWISE-PY", has_py, true) {
+        r.run("IDENT/PAIRWISE-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, true));
+    }
+    if pairwise_only(r, "IDENT/INVOKER-PAIRWISE", has_js, false) {
+        r.run("IDENT/INVOKER-PAIRWISE", Level::Optional("identity-invoker"), |c| chk_ident_invoker_pairwise(c, ah, bh, false));
+    }
+    if pairwise_only(r, "IDENT/INVOKER-PAIRWISE-PY", has_py, true) {
+        r.run("IDENT/INVOKER-PAIRWISE-PY", Level::Optional("identity-invoker"), |c| chk_ident_invoker_pairwise(c, ah, bh, true));
+    }
+    if pairwise_only(r, "IDENT/CLAIM-SUB", has_js, false) {
+        r.run("IDENT/CLAIM-SUB", Level::Optional("identity-subject-kind"), |c| chk_ident_claim_sub(c, ah, bh, false));
+    }
+    if pairwise_only(r, "IDENT/CLAIM-SUB-PY", has_py, true) {
+        r.run("IDENT/CLAIM-SUB-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_claim_sub(c, ah, bh, true));
+    }
+    if tier(r, "IDENT/REAL", has_js, false) {
+        r.run("IDENT/REAL", Level::Optional("identity-real"), |c| chk_ident_real(c, ah, bh, false));
+    }
+    if tier(r, "IDENT/REAL-PY", has_py, true) {
+        r.run("IDENT/REAL-PY", Level::Optional("identity-real"), |c| chk_ident_real(c, ah, bh, true));
+    }
+    if tier(r, "IDENT/REQUIRES-REAL", has_js, false) {
+        r.run("IDENT/REQUIRES-REAL", Level::Optional("identity-subject-kind"), |c| chk_ident_requires_real(c, ah, false, disclosing));
+    }
+    if tier(r, "IDENT/REQUIRES-REAL-PY", has_py, true) {
+        r.run("IDENT/REQUIRES-REAL-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_requires_real(c, ah, true, disclosing));
+    }
+    for (py, have) in [(false, has_js), (true, has_py)] {
+        let id: &'static str = if py { "OBJ/SET-SUBJECT-PY" } else { "OBJ/SET-SUBJECT" };
+        if !tier(r, id, have, py) {
+            continue;
+        }
+        if !set_subject_ok {
+            r.absent(id, "prop-matchers");
+        } else if !r.features.contains("object-policy") {
+            r.absent(id, "object-policy");
+        } else if py {
+            r.run("OBJ/SET-SUBJECT-PY", Level::Optional("object-set-subject"), |c| chk_set_subject(c, ah, bh, true, disclosing));
+        } else {
+            r.run("OBJ/SET-SUBJECT", Level::Optional("object-set-subject"), |c| chk_set_subject(c, ah, bh, false, disclosing));
+        }
+    }
+}
+
 #[cfg(test)]
 mod profile_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, Resp};
+
+    #[test]
+    fn a_server_without_the_subject_kind_token_reads_real_and_one_advertising_it_does_not() {
+        let set = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
+        assert!(reads_real(&set(&["caller-identity"])));
+        assert!(reads_real(&set(&["identity-subject-kind", "identity-real"])));
+        assert!(!reads_real(&set(&["caller-identity", "identity-subject-kind"])));
+        // On a server advertising the kind token a real name is refused, so the checks go red against it.
+        assert!(reading_of(reads_real(&set(&["identity-subject-kind"])), "alice", "alice").is_err());
+    }
+
+    #[test]
+    fn a_reading_is_the_name_on_a_real_host_and_a_pairwise_identifier_otherwise() {
+        let pw = "A".repeat(43);
+        assert!(reading_of(true, "alice", "alice").is_ok());
+        assert!(reading_of(true, &pw, "alice").is_err());
+        assert!(reading_of(false, &pw, "alice").is_ok());
+        assert!(reading_of(false, "alice", "alice").is_err());
+        assert!(reading_of(false, &format!("{pw}+"), "alice").is_err());
+        assert!(reading_of(false, &"A".repeat(21), "alice").is_err());
+    }
+
+    fn problem(body: &str) -> Resp {
+        Resp {
+            status: 400,
+            etag: None,
+            allow: None,
+            location: None,
+            ctype: None,
+            nosniff: None,
+            csp: None,
+            cache_control: None,
+            vary: None,
+            read_set: None,
+            body: body.to_string(),
+            headers: Vec::new(),
+            body_bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// The parameter must be a whole word of the `detail` member and nothing else in the body.
+    #[test]
+    fn detail_names_matches_a_whole_word_of_the_detail_member_only() {
+        let named = problem(r#"{"detail":"the parameter http is not recognized"}"#);
+        assert!(detail_names(&named, "http").is_ok());
+        for detail in [
+            "the parameter https is not recognized",
+            "the parameter http_produces is not recognized",
+            "the parameter httpv-absent is not recognized",
+            "the parameter xhttp is not recognized",
+            "",
+        ] {
+            let r = problem(&format!(r#"{{"detail":"{detail}"}}"#));
+            assert!(detail_names(&r, "http").is_err(), "{detail:?} does not name `http`");
+        }
+        // `http` at the start and end of the detail, and next to punctuation, is a whole word.
+        for detail in ["http is not recognized", "unrecognized: http", "unrecognized (http=true)", "`http`"] {
+            let r = problem(&format!(r#"{{"detail":"{detail}"}}"#));
+            assert!(detail_names(&r, "http").is_ok(), "{detail:?} names `http`");
+        }
+        // Another member naming it does not count, and neither does a body without a string detail.
+        assert!(detail_names(&problem(r#"{"type":"https://x/http","title":"http","detail":"nothing"}"#), "http").is_err());
+        for body in ["not json", "{}", r#"{"detail":7}"#, r#"{"detail":null}"#] {
+            assert!(detail_names(&problem(body), "http").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn detail_names_any_accepts_any_listed_name_and_says_which_were_wanted() {
+        let r = problem(r#"{"detail":"request_headers is not recognized"}"#);
+        assert!(detail_names_any(&r, &["http", "request_headers"]).is_ok());
+        let e = detail_names_any(&problem(r#"{"detail":"nothing to see"}"#), &["http", "request_headers"]).expect_err("names neither");
+        assert!(e.contains("`http`") && e.contains("`request_headers`"), "{e}");
+    }
+
+    #[test]
+    fn problem_detail_is_the_detail_string_or_empty() {
+        assert_eq!(problem_detail(&problem(r#"{"detail":"x y"}"#)), "x y");
+        for body in ["", "[]", r#"{"detail":1}"#, "{"] {
+            assert_eq!(problem_detail(&problem(body)), "", "{body:?}");
+        }
+    }
+
+    #[test]
+    fn identity_consistency_follows_the_draft_musts() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        assert!(super::identity_consistency(&set(&["prop-matchers", "object-data-access"])).is_ok());
+        assert!(super::identity_consistency(&set(&["caller-identity"])).is_err());
+        assert!(super::identity_consistency(&set(&["caller-identity", "identity-subject-kind"])).is_ok());
+        let pw = ["caller-identity", "identity-subject-kind", "prop-matchers", "object-data-access"];
+        assert!(super::identity_consistency(&set(&pw)).is_err());
+        let mut ok = pw.to_vec();
+        ok.push("object-set-subject");
+        assert!(super::identity_consistency(&set(&ok)).is_ok());
+        let mut real = pw.to_vec();
+        real.push("identity-real");
+        assert!(super::identity_consistency(&set(&real)).is_ok());
+    }
+
+    #[test]
+    fn qin_percent_encodes_the_input_bytes() {
+        assert_eq!(qin("/v1/x:f", "a b"), "/v1/x:f?input=a%20b");
+        assert_eq!(qin("/p", "x:y+z"), "/p?input=x%3Ay%2Bz");
+        assert_eq!(qin("/p", "A-z_0.9~"), "/p?input=A-z_0.9~");
+        assert_eq!(qin("/p", "100%"), "/p?input=100%25");
+        assert_eq!(qin("/p", "é"), "/p?input=%C3%A9");
+    }
+
+    #[test]
+    fn send_refuses_get_content_and_send_get_content_allows_it() {
+        // An unreachable base: the refusal comes before any connection, the allowed path reaches transport.
+        let c = crate::client::Client::new("http://127.0.0.1:9".to_string(), None);
+        let e = c.send("GET", "/v1/x:f", &[], Some(b"in")).err().unwrap_or_default();
+        assert!(e.contains("GET with content"), "{e}");
+        let ok = c.send("GET", "/v1/x:f", &[], Some(b"")).err().unwrap_or_default();
+        assert!(!ok.contains("GET with content"), "{ok}");
+        let allowed = c.send_get_content("/v1/x:f", &[], b"in").err().unwrap_or_default();
+        assert!(allowed.starts_with("transport"), "{allowed}");
+    }
+
     use super::{floor_from_detail, openapi_path_key, quiet_window_secs};
 
     /// The default floor must keep the 10 s schedules and the 16 s quiet window the checks always had.

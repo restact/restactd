@@ -45,6 +45,23 @@ pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathB
         })
 }
 
+/// A checkpoint directory under `<data-dir>/store/` is refused at boot: it would hold snapshots inside
+/// the tree an isolation worker is granted, and a copy would include itself (#1512).
+pub(crate) fn refuse_checkpoint_dir_under_store(data_dir: &str, checkpoint_dir: &std::path::Path) -> Result<(), BootError> {
+    let data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| std::path::PathBuf::from(data_dir));
+    if !crate::store::under_store_root(&crate::store::resolve_loose(checkpoint_dir), &data) {
+        return Ok(());
+    }
+    let msg = format!(
+        "RESTACT_CHECKPOINT_DIR {} lies inside the store directory of RESTACT_DATA_DIR {}; choose a directory outside {}/",
+        datadir_lock::one_line(&checkpoint_dir.display().to_string()),
+        datadir_lock::one_line(data_dir),
+        crate::store::STORE_SUBDIR
+    );
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+    Err(BootError::refused(msg))
+}
+
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
 /// backends over one `PgBackend` (requires the `postgres` feature; a binary built
@@ -112,8 +129,15 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
     let cross_process = env_wants_cross_process_locks(data_dir);
     let data_dir_lock = data_dir.map(|dir| lock_data_dir(dir, cross_process)).transpose()?.flatten();
     let store: Arc<dyn Store> = match data_dir {
-        Some(dir) => match FsStore::open_with_caps(dir, object_cap, storage_cap) {
+        Some(dir) => match refuse_old_layout(dir)
+            .map(|()| FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap))?
+        {
             Ok(s) => {
+                // The replay log and the identity key are parent-only files at the data-directory root; a live
+                // checkpoint carries the log and never the key.
+                let s = s
+                    .with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG))
+                    .with_identity_key_dir(std::path::Path::new(dir).to_path_buf());
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
                 // The counts are derived: a crash or a killed worker can leave one too high, and
@@ -139,7 +163,23 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
         }
     };
     let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone())?;
-    let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
+    // The replay guard's store follows the store type: a file under the data directory on a filesystem
+    // store, memory otherwise (ADR-0161 D21). A bad cap refuses boot.
+    let replay_cfg = match webhook_replay::ReplayConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    let clock = Arc::new(webhook_replay::SystemClock);
+    let shared: Arc<dyn SharedState> = match fs_dir {
+        Some(dir) => match InProcessSharedState::with_replay_fs(std::path::Path::new(dir), replay_cfg, clock) {
+            Ok(s) => Arc::new(s),
+            Err(e) => return Err(fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}"))),
+        },
+        None => Arc::new(InProcessSharedState::with_replay(replay_cfg, clock)),
+    };
     let quotas = Arc::new(Quotas::from_env());
     Ok(Backends {
         store,
@@ -150,6 +190,18 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
         listeners: None,
         data_dir_lock,
     })
+}
+
+/// A data directory holding the store's files at its top level, not under `store/`, is refused: never
+/// migrated, never opened beside (#1512).
+fn refuse_old_layout(dir: &str) -> Result<(), BootError> {
+    match crate::store::old_layout_refusal(std::path::Path::new(dir)) {
+        Some(msg) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+            Err(BootError::refused(msg))
+        }
+        None => Ok(()),
+    }
 }
 
 /// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
@@ -262,7 +314,7 @@ fn fatal_random_source(e: &dyn std::fmt::Display) -> BootError {
     BootError::refused(e)
 }
 
-/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// The fatal pair for a missing or invalid `store/locks/stripe.key` under process isolation; the
 /// remedy is the file's, not the isolation setting (ADR-0072).
 fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(
@@ -318,7 +370,7 @@ pub(crate) fn select_fs_coordinator(
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,
-                        "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)"
+                        "coordinator: cross-process advisory locks at {dir}/store/locks (process isolation over a filesystem store)"
                     );
                     Ok(Arc::new(c))
                 }
@@ -357,12 +409,47 @@ pub(crate) fn single_bind_address(setting: &str, resolved: &[std::net::SocketAdd
     }
 }
 
+/// `RESTACT_PG_OP_TIMEOUT_MS`, defaulting to the statement timeout plus five seconds.
+pub(crate) fn pg_op_timeout_ms_from_env() -> u64 {
+    env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000))
+}
+
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(default)
+}
+
+/// Parse a `u64` env var that refuses to start on a malformed value instead of falling back:
+/// unset is `default`, a whole number (surrounding whitespace allowed) is itself.
+pub(crate) fn env_u64_strict(key: &str, default: u64) -> Result<u64, String> {
+    parse_u64_strict(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()).as_deref(), default)
+}
+
+pub(crate) fn parse_u64_strict(key: &str, raw: Option<&str>, default: u64) -> Result<u64, String> {
+    let Some(raw) = raw else { return Ok(default) };
+    let v = raw.trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = v.parse::<u64>() {
+            return Ok(n);
+        }
+    }
+    Err(format!("{key}='{}' is not a whole number; refusing to start", crate::egress::escape_field(raw)))
+}
+
+/// A strict count that sizes a semaphore: above tokio's permit ceiling is a refusal, not a panic.
+pub(crate) fn env_count_strict(key: &str, default: u64) -> Result<usize, String> {
+    parse_count_strict(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()).as_deref(), default)
+}
+
+pub(crate) fn parse_count_strict(key: &str, raw: Option<&str>, default: u64) -> Result<usize, String> {
+    let n = parse_u64_strict(key, raw, default)?;
+    match usize::try_from(n) {
+        Ok(n) if n <= tokio::sync::Semaphore::MAX_PERMITS => Ok(n),
+        _ => Err(format!("{key}={n} is above {}, the most permits a limit can hold; refusing to start", tokio::sync::Semaphore::MAX_PERMITS)),
+    }
 }
 
 /// Is the boolean env var `key` truthy (`1`/`true`, case-insensitive)? The single source
@@ -509,6 +596,54 @@ pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+pub(crate) const PARENT_DUMPABLE: &str = "RESTACT_PARENT_DUMPABLE";
+
+/// The serving parent turns itself non-dumpable under `RESTACT_ISOLATION=process`, before any worker or
+/// compile child exists; `RESTACT_PARENT_DUMPABLE` set to a true value opts the host and its workers out
+/// (ADR-0178). A bad value refuses boot in both modes.
+pub(crate) fn apply_parent_dumpable() -> Result<(), BootError> {
+    let keep_dumpable = env_switch(PARENT_DUMPABLE).map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })?;
+    if std::env::var("RESTACT_ISOLATION").as_deref() != Ok("process") {
+        return Ok(());
+    }
+    if keep_dumpable {
+        #[cfg(target_os = "linux")]
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: {PARENT_DUMPABLE} is set to a true value, so this process and its workers stay dumpable under RESTACT_ISOLATION=process; a worker that escapes its sandbox can read this process's environment and memory"
+        );
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("could not mark the process non-dumpable under RESTACT_ISOLATION=process: {e}; set {PARENT_DUMPABLE}=1 to run dumpable");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
+/// The worker-side hand-over of `RESTACT_PARENT_DUMPABLE`: the parent sets it on a worker only when it opted out.
+pub(crate) const WORKER_DUMPABLE: &str = "RESTACT_WORKER_DUMPABLE";
+
+/// A worker is non-dumpable before it reads its request, unless the parent handed over `WORKER_DUMPABLE=1`
+/// (ADR-0178). Failure goes to stderr only: stdout carries just the response.
+pub(crate) fn apply_worker_dumpable() -> Result<(), BootError> {
+    if std::env::var(WORKER_DUMPABLE).as_deref() == Ok("1") {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        let line = format!("worker could not mark itself non-dumpable: {e}");
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+        return Err(BootError::refused(line));
+    }
+    Ok(())
+}
+
 /// Read a boolean switch env var: unset is false, a bad value is an `Err`.
 pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
     env_set(key)?.map_or(Ok(false), |v| parse_switch(key, &v))
@@ -553,6 +688,13 @@ pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     Ok(secret.map(String::into_bytes))
 }
 
+/// `RESTACT_JWT_MAX_TTL_SECS`, parsed once at boot, with or without a secret so a typo refuses
+/// start before a secret is added. Not an authentication variable: it is absent from
+/// [`AUTH_ENV`], so setting it alone never satisfies the unauthenticated-bind check.
+pub(crate) fn check_jwt_max_ttl_env() -> Result<Option<u64>, String> {
+    auth::parse_max_ttl(env_set(auth::MAX_TTL_VAR)?.as_deref())
+}
+
 /// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
 /// only for explicit loopback (so the dev/test harness can serve JWKS locally
 /// without TLS). A remote plaintext URL is refused — the JWKS is the trust root.
@@ -587,6 +729,157 @@ pub(crate) fn secure_jwks_url(raw: &str) -> Option<String> {
     secure.then(|| parsed.as_str().to_string())
 }
 
+/// The platform the compile probe's enforcement checks apply to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Platform {
+    Linux,
+    MacOs,
+}
+
+impl Platform {
+    pub(crate) fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Platform::Linux
+        } else {
+            Platform::MacOs
+        }
+    }
+}
+
+/// Which boot probe check failed (ADR-0164 D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeCheck {
+    NotEnforced,
+    CouldNotCommit,
+    Fingerprint,
+    NoAnswer,
+}
+
+impl std::fmt::Display for ProbeCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ProbeCheck::NotEnforced => "not enforced",
+            ProbeCheck::CouldNotCommit => "could not commit",
+            ProbeCheck::Fingerprint => "fingerprint",
+            ProbeCheck::NoAnswer => "no answer",
+        })
+    }
+}
+
+const ALLOW_UNENFORCED: &str = "RESTACT_COMPILE_ALLOW_UNENFORCED";
+
+/// What boot does with the two probe answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProbeDecision {
+    /// Boot; `note` is one line for the boot log.
+    Boot { note: Option<String> },
+    /// Boot on the operator's override: `warning` goes out at error level, and `boot_line` is the
+    /// parenthesis of the boot line's memory figure.
+    BootUnenforced { check: ProbeCheck, warning: String, boot_line: String },
+    /// Refuse to start; `text` is the fatal refusal.
+    Refuse { check: ProbeCheck, text: String },
+}
+
+/// Decide the boot from the loose and tight probe children (ADR-0164 D2). Pure: the caller runs the
+/// probes. The override covers only *not enforced* and *could not commit*: with a fingerprint mismatch
+/// or no answer no compile can succeed, and the cause is the build, not the platform.
+pub(crate) fn decide_compile_probe(
+    loose: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
+    tight: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
+    allow_unenforced: bool,
+    platform: Platform,
+    parent: &restact_cwasm::Fingerprint,
+) -> ProbeDecision {
+    let no_cover = if allow_unenforced { format!("; {ALLOW_UNENFORCED} does not cover this check") } else { String::new() };
+    let refuse = |check: ProbeCheck, why: String| ProbeDecision::Refuse {
+        text: format!("compile child probe failed ({check}): {why}{no_cover}"),
+        check,
+    };
+    let (loose, tight) = match (loose, tight) {
+        (Ok(l), Ok(t)) => (l, t),
+        (Err(crate::compile_child::ProbeError::NoAnswer(e)), _) | (_, Err(crate::compile_child::ProbeError::NoAnswer(e))) => {
+            return refuse(
+                ProbeCheck::NoAnswer,
+                format!("a probe child gave no answer ({e}); this binary cannot be re-executed as the compile child"),
+            );
+        }
+    };
+    if loose.fingerprint.as_ref() != Some(parent) {
+        return refuse(
+            ProbeCheck::Fingerprint,
+            "the compile child's engine does not match this host's, so no artifact it makes would open".to_string(),
+        );
+    }
+    if platform == Platform::MacOs {
+        return ProbeDecision::Boot { note: Some("compile memory ceiling is not enforced on this platform".to_string()) };
+    }
+    let failed = if !(loose.reserve_ok && loose.main_thread_ok && loose.second_thread_ok) {
+        Some((
+            ProbeCheck::CouldNotCommit,
+            "the compile child could not commit 512 MiB beyond its baseline; check the overcommit settings and memory pressure",
+        ))
+    } else if tight.reserve_ok || tight.main_thread_ok || tight.second_thread_ok {
+        Some((ProbeCheck::NotEnforced, "this kernel does not apply RLIMIT_DATA to the compile child's allocations"))
+    } else {
+        None
+    };
+    match failed {
+        None => ProbeDecision::Boot {
+            note: allow_unenforced.then(|| format!("{ALLOW_UNENFORCED} is set but unused: the compile memory ceiling is enforced")),
+        },
+        Some((check, why)) if allow_unenforced => ProbeDecision::BootUnenforced {
+            warning: format!(
+                "compile memory ceiling NOT ENFORCED ({check}): {why}; booting because {ALLOW_UNENFORCED} is set; one compile can use all of this host's memory"
+            ),
+            boot_line: format!("NOT ENFORCED: {check}; override set"),
+            check,
+        },
+        Some((check, why)) => ProbeDecision::Refuse {
+            text: format!(
+                "compile memory ceiling check failed ({check}): {why}; set {ALLOW_UNENFORCED}=1 to boot anyway, at the cost that one compile can then use all of this host's memory"
+            ),
+            check,
+        },
+    }
+}
+
+type ProbeResult = Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>;
+
+/// Debug builds only: `RESTACT_TEST_COMPILE_PROBE_FAIL` bends the probe answers, so a black-box suite can reach
+/// each refusal on a machine whose ceiling works. Absent from a release build.
+#[cfg(debug_assertions)]
+pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResult, ProbeResult) {
+    let Ok(which) = std::env::var("RESTACT_TEST_COMPILE_PROBE_FAIL") else { return (loose, tight) };
+    let (mut loose, mut tight) = (loose, tight);
+    match which.as_str() {
+        "not-enforced" => {
+            if let Ok(t) = tight.as_mut() {
+                t.reserve_ok = true;
+                t.main_thread_ok = true;
+                t.second_thread_ok = true;
+            }
+        }
+        "could-not-commit" => {
+            if let Ok(l) = loose.as_mut() {
+                l.reserve_ok = false;
+            }
+        }
+        "fingerprint" => {
+            if let Ok(l) = loose.as_mut() {
+                l.fingerprint = Some(restact_cwasm::Fingerprint::from_bytes([0xAA; 32]));
+            }
+        }
+        "no-answer" => loose = Err(crate::compile_child::ProbeError::NoAnswer("injected".to_string())),
+        _ => {}
+    }
+    (loose, tight)
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResult, ProbeResult) {
+    (loose, tight)
+}
+
 #[cfg(test)]
 pub(crate) fn jwks_url_is_secure(url: &str) -> bool {
     secure_jwks_url(url).is_some()
@@ -617,17 +910,19 @@ pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
 /// created. The caller has already checked a filesystem root.
 pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     let key = page_token::ephemeral_key()?;
+    // The audit invokes no verb, so it needs no identity key.
+    let identity = crate::identity::IdentityConfig { key: None, disclose_real: false, claims: Vec::new() };
     let quotas = Arc::new(Quotas::for_worker(None));
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default())
 }
 
 /// The auth switches the audit computes from its own environment, through the server's own

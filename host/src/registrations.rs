@@ -75,8 +75,8 @@ pub(crate) struct RegState {
 
 impl RegState {
     /// Production construction: env-configured bounds, registry reloaded from
-    /// the store.
-    pub(crate) fn from_env(store: Arc<dyn Store>) -> Self {
+    /// the store. `wasm_permits` is the boot-parsed `RESTACT_MAX_WASM_INFLIGHT`.
+    pub(crate) fn from_env(store: Arc<dyn Store>, wasm_permits: u64) -> Self {
         let env_u64 = |k: &str, d: u64| {
             std::env::var(k)
                 .ok()
@@ -101,7 +101,12 @@ impl RegState {
             env_u64("RESTACT_MAX_SUBSCRIPTIONS", 32) as usize,
             env_u64("RESTACT_SUB_MIN_GAP_MS", 1000),
         )
-        .with_firing_slots(firing_slots(env_u64("RESTACT_MAX_WASM_INFLIGHT", 256)))
+        .with_firing_slots(firing_slots(wasm_permits))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn firing_slot_count(&self) -> usize {
+        self.pool.slots
     }
 
     /// Replace the (empty) firing pool with one of `slots` slots.
@@ -498,7 +503,7 @@ async fn create_registration(
         }
     }
     let target = match v.get("target").and_then(|t| t.as_str()) {
-        Some(t) if !t.is_empty() => t.to_string(),
+        Some(t) if !t.is_empty() => crate::registry::join_verb_alias(t).into_owned(),
         _ => {
             return problem(
                 StatusCode::BAD_REQUEST,
@@ -617,7 +622,7 @@ async fn create_registration(
         let mut resp = problem(
             StatusCode::TOO_MANY_REQUESTS,
             "quota",
-            format!("'{owner}' already holds {cap} {noun}; delete one first"),
+            format!("the per-owner cap of {cap} {noun} is reached; delete one first"),
             noun,
         );
         resp.headers_mut().remove(axum::http::header::RETRY_AFTER);
@@ -1005,10 +1010,16 @@ fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>
             // escaped before this line prints.
             let target = crate::egress::escape_field(&rec.target);
             let e_str = e.to_string();
+            // A refusal's text names no principal, so the line names the registrant.
+            let registrant = if matches!(e, crate::wasm_exec::InvokeError::Forbidden(_) | crate::wasm_exec::InvokeError::Remote { status: 403, .. }) {
+                format!(" registrant='{}'", crate::egress::escape_field(&rec.owner))
+            } else {
+                String::new()
+            };
             let e = crate::egress::escape_for_audit(&e_str);
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
-                "[{} {} -> {}] firing failed: {e}",
+                "[{} {} -> {}] firing failed: {e}{registrant}",
                 rec.kind, rec.id, target
             );
             let (outcome, code) = outcome_of_error(err);

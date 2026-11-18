@@ -1,0 +1,70 @@
+---
+slug: compile-cache
+name: 'Compile cache and the compile child'
+sources:
+  - path: host/src/compile_cache.rs
+  - path: host/src/compile_child.rs
+  - path: host/src/compile_cache/sched.rs
+  - path: host/src/compile_cache/lazy.rs
+  - path: host/src/compile_cache/charge.rs
+  - path: host/src/compile_cache/bound.rs
+  - path: host/src/compile_cache/slots.rs
+  - path: host/src/compile_cache/markers.rs
+  - path: host/src/compile_cache/instance.rs
+  - path: host/src/worker.rs
+  - path: host/src/process_exec.rs
+  - path: host/cwasm/src/lib.rs
+  - path: host/src/wasm_exec/lifecycle.rs
+  - path: host/src/wasm_exec/component_count.rs
+  - path: host/src/boot.rs
+  - path: spec/decisions/0119-verified-compile-cache.md
+  - path: spec/decisions/0172-runtime-bound-on-the-disk-compile-cache.md
+---
+
+# Compile cache and the compile child
+
+`compile_cache::compile` is the one place the host turns component bytes into a `Component`
+(`Component::from_binary`, ADR-0119). Around it are two layers.
+
+**The sealed cache.** `restact-cwasm` (`host/cwasm`) seals a serialized artifact under an HMAC key and opens it
+only after the tag verifies; it holds the workspace's one `unsafe` call. The tag covers the label, an engine
+fingerprint, the SHA-256 of the component bytes and the artifact. The fingerprint is Wasmtime's compatibility
+hash plus the dense-image guarantee, which changes the artifact but sits outside that hash. `reseal` re-tags an
+entry under a second key in place, and only after the first tag verified.
+
+**The compile child.** A compile in a serving host runs in a re-executed copy of the binary (the running binary, or the one an embedder
+names with `HostBuilder::compile_child_exe`; `compile_child.rs`, entered first in `run()` when `RESTACT_COMPILE_CHILD` is set). The child sets its own limits
+before it reads the module: parent-death signal, first place for the OOM killer, `RLIMIT_DATA` as the memory
+ceiling, `RLIMIT_CPU`, no core dump, not dumpable. It runs the function count, compiles, refuses an artifact over
+the 64 MiB entry cap, seals under a key made for that one compile and writes one frame. The parent reads the
+frame length-first, reseals it under the cache key, opens it and writes the entry only if it opens, so the parent parses none of
+the upload. The driver holds the child in a guard that kills and reaps it on any unwind, before the slot lease
+is released. A breach ends the child and the deploy answers `400 invalid-component` naming the limit.
+
+An executor built directly compiles in-process; `CompileMode::Child` is the seam the server installs. At boot the
+parent runs the child twice in probe mode (`boot::decide_compile_probe`): a loose probe must commit memory, a
+tight one must be refused it, and the fingerprints must match.
+
+**A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha and the others wait for it up to their own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. A refusal is remembered in a lazy negative cache apart from the deploy one (`lazy::Negative`: `Memory` in an executor of its own, `Files` for an isolation worker): refused and memory for ten minutes, cpu for a minute after two in a row, and a cpu refusal never replaces a live refused or memory one. The entry is written after the executor's cache is updated and the followers are released, and before the leader's slot frees, so a worker that waited for the slot finds the entry.
+
+**Isolation workers.** Under `RESTACT_ISOLATION=process` the parent makes an instance (`compile_cache/instance.rs`): `slots/<id>/` and `refused/<id>/` under the cache root, kept alive by an exclusive `flock` on `slots/<id>/alive` and swept at the next boot once the owner has exited (an `alive` file that cannot be opened is skipped, never swept). An unusable root refuses boot (ADR-0164 amendment). The parent's `Scheduler::with_slot_files` gives each `Lease` a lock on one of `slots/<id>/compile-<i>.lock` (`compile_cache/slots.rs`), so a worker's compile and the parent's draw from one pool. Each request hands the worker a `WireCompile` (limits, pool size, instance id, the compile-child binary the parent resolved, the request deadline); `worker.rs` installs the child mode, a `SlotFiles` pool and `markers::Markers` over `refused/<id>/`, and refuses a hand-over it cannot install rather than compiling in its own process. A worker's first-use compile stops at the earlier of the request's and its own deadline.
+
+**Admission and charge.** A component upload resolves in `DeployCompiler::resolve` before it takes a wasm permit:
+free refusals first, then the cache hit, the negative cache and a slot from the scheduler. A slot is a lease
+the compile's blocking thread holds until the child is reaped and the hand-off done, so an abandoned request
+frees it only when nothing of its compile is left. Waiting is bounded by the request deadline minus the CPU
+limit. One holder-counted charge per deploy arms when work starts and debits once, on a blocking thread, when
+its last holder lets go. The boot also refuses `RESTACT_ISOLATION=process` with the cache off.
+
+**The bound.** Every writer, whether the server, an isolation worker or another host on the root, keeps the
+fingerprint directory under `RESTACT_COMPILE_CACHE_MAX_BYTES` through `compile_cache/bound.rs` (ADR-0172). The directory
+holds a `bound` file, which is the lock and a 16-byte running total, and an `inflight/` directory for files being
+written. A write reserves its length under the lock, writes the bytes with no lock held and settles under the lock
+again; `CompileCache::store` is the only path to it. A file counts at its length rounded up to 4 KiB and at least
+1/16,384 of the cap, so a full directory holds at most 16,384 entries and a pass has a fixed bound. When a reservation
+would pass the cap, its writer runs a pass: it rescans, deletes dead in-flight files, and deletes the least recently used
+entries (by modification time, refreshed on use) down to three quarters of the cap. The runners, which the executor
+pins at registration and for every record that names one, are never deleted. Unpinned writes in flight are held to a
+quarter of the cap. A worker's pass stops after half a second, or sooner if its deadline is near, and skips its write. The
+server takes a hold before the bootstrap so nothing is evicted while the runners register, and the boot pass then
+rescans the directory. A write that cannot be made is skipped and the call uses the component it compiled.

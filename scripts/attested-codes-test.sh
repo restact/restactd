@@ -56,7 +56,7 @@ AH="Authorization: Bearer $(mint alice)"
 JA='Content-Type: application/json'
 
 # Reserved codes a verb may not raise. Each is a host-attested status or header source.
-RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error"
+RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error invalid-verb-response signature-invalid"
 
 # call_raise <label> <verb-url> <input> <code>: POST, then assert the answer is the verb's own
 # error. The headers land in $HDR and the body in $BODY.
@@ -162,16 +162,38 @@ own_refusals() {
   done
 }
 
+# restactd's own environment never reaches a guest: with RESTACT_JS_MAX_TICKS=1 set on the host, a
+# script of about 200 interrupt ticks still finishes. The host's environment is read back so
+# the cell cannot pass vacuously if the variable stops being passed to the host.
+JS_BUSY='function invoke(i){ var s = 0; for (var k = 0; k < 1000000; k++) s += k; return s; }'
+host_env_cap_cell() {
+  local p="$1/envcap" body st
+  [ -f "$JS_RUNNER" ] || { [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && bad "[$p] $JS_RUNNER missing but the js tier is required"; return; }
+  if [ ! -r "/proc/$HOST/environ" ]; then
+    echo "  note: [$p] /proc/$HOST/environ unreadable here; the host-environment check is skipped"
+  elif tr '\0' '\n' <"/proc/$HOST/environ" 2>/dev/null | grep -qx 'RESTACT_JS_MAX_TICKS=1'; then
+    ok "[$p] the host runs with RESTACT_JS_MAX_TICKS=1 in its environment"
+  else bad "[$p] RESTACT_JS_MAX_TICKS=1 is not in the host's environment"; fi
+  curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_BUSY" \
+    "$B/v1/modules?verb=$p:busy&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL" || { bad "[$p] busy deploy failed"; return; }
+  body="$(curl -gs -o - -w '\n%{http_code}' -H "$AH" -X POST -d x "$B/v1/$p:busy")"
+  st="${body##*$'\n'}"; body="${body%$'\n'*}"
+  [ "$st" = 200 ] && ok "[$p] a ~200-tick script still answers 200 under the host's tick variable" || bad "[$p] busy wanted 200, got '$st' ($body)"
+  case "$body" in *499999500000*) ok "[$p] ...with its value" ;; *) bad "[$p] busy lost its value ($body)" ;; esac
+}
+
 matrix() {
   wasm_cells "$1"; runner_cells "$1" js; runner_cells "$1" py
   own_refusals "$1/wasm"
+  host_env_cap_cell "$1"
 }
 
 say "In-process"
-start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 || exit 1
 matrix inproc
 say "Under process isolation"
-start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process || exit 1
+# Dumpable, so host_env_cap_cell can read the parent's environment back.
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1 || exit 1
 matrix isolation
 
 # A real quota 429 keeps Retry-After, on both backends.

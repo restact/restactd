@@ -144,7 +144,7 @@ fn open_store(dry_run: bool) -> Result<Opened, Failure> {
         Some(lock)
     };
     let store: Arc<dyn Store> = Arc::new(
-        FsStore::open(&dir).map_err(|e| fail(1, format!("cannot open the store at {}: {}", shown(&dir), one_line(&e.to_string()))))?,
+        FsStore::open(crate::store::fs_store_root(&dir)).map_err(|e| fail(1, format!("cannot open the store at {}: {}", shown(&dir), one_line(&e.to_string()))))?,
     );
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).map_err(|e| fail(1, e.to_string()))?);
     Ok(Opened { store, coordinator, sequence: None, _lock: lock })
