@@ -6,15 +6,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# EXAMPLES="demo word-count" builds only those; unset builds them all.
+want() { [ -z "${EXAMPLES:-}" ] || case " $EXAMPLES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
 for ex in demo render-html render-pdf obj-probe obj-remove-probe identity-probe http-probe word-count summarize lifecycle-hook; do
-  if [ -d "examples/$ex" ]; then
+  if want "$ex" && [ -d "examples/$ex" ]; then
     echo "==> building examples/$ex"
     ( cd "examples/$ex" && cargo component build --release )
   fi
 done
 # netizen imports wasi:sockets on purpose: the upload-rejection tests need a component the
 # host must refuse. It targets wasm32-wasip2 explicitly.
-if [ -d examples/netizen ]; then
+if want netizen && [ -d examples/netizen ]; then
   echo "==> building examples/netizen (wasm32-wasip2)"
   ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 )
 fi
@@ -24,7 +27,7 @@ echo "built Rust example verbs -> examples/*/target/wasm32-wasip1/release/*.wasm
 # carries the wit-bindgen export, and the wasm32-wasip2 target componentizes the
 # cdylib — no cargo-component needed. Output is under wasm32-wasip2/release/.
 for ex in word-count-sdk summarize-sdk clock-probe-sdk obj-probe-sdk bytes-sdk http-sdk; do
-  if [ -d "examples/$ex" ]; then
+  if want "$ex" && [ -d "examples/$ex" ]; then
     echo "==> building examples/$ex (restact-sdk, wasm32-wasip2)"
     ( cd "examples/$ex" && cargo build --release --target wasm32-wasip2 )
   fi

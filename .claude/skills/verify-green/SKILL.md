@@ -22,12 +22,13 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 | One lane entry, or the plan | `RESTACT_LANES_ONLY=<label> scripts/ci/lanes.sh` runs just that entry (labels are in `scripts/ci/lanes.txt`); `RESTACT_LANES_DRY_RUN=1 scripts/ci/lanes.sh` prints the plan and runs nothing | one entry of the `suites` lanes step | see the port caveat below |
 | otel leg | `make ci-otel` | `otel` (path-gated on a ready PR) | yes |
 | PostgreSQL leg | `make postgres-test` (needs docker; builds `--features postgres`) | `postgres` (path-gated on a ready PR) | yes |
+| wasm-runner leg | `make test-wasm-runner` (builds the pair and three example verbs; needs cargo-component) | `wasm-runner` (path-gated on a ready PR) | yes |
 
 Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on the
 PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
 `static`, `plugins-static`, `supply-chain`), so the local tiers carry the iteration. The heavy jobs
-(`lint-test`, `suites`, `postgres`, `otel`) start at `gh pr ready` unless every
-changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`, `postgres`,
+(`lint-test`, `suites`, `postgres`, `otel`, `wasm-runner`) start at `gh pr ready` unless every
+changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`, `postgres`, `wasm-runner`,
 and the suites job's `plugins-e2e` and `mcp` entries run only when the changed paths need them
 (`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change
 that alters observable behaviour needs its black-box suite on **both backends** (the suites run

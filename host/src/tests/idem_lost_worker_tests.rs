@@ -46,10 +46,10 @@ impl Host {
     /// Process isolation over a data directory; `exe` is the worker executable the parent spawns.
     fn isolated(kill_ms: u64, exe: impl FnOnce(&Path) -> PathBuf) -> Host {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("store"));
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
-        crate::store::FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+        crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
         pe.set_exe(exe(dir.path()));
         pe.set_worker_timeout_ms(kill_ms);
         Host { st: state(Arc::new(pe), store), dir: dir.path().to_path_buf(), _dir: dir }

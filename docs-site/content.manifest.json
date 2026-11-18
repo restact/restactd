@@ -245,6 +245,13 @@
     "label": "Errors and status codes"
   },
   {
+    "src": "docs/reference/wasm-runner.md",
+    "slug": "reference/wasm-runner",
+    "group": "Reference",
+    "order": 55,
+    "label": "The wasm-runner"
+  },
+  {
     "src": "docs/reference/conformance.md",
     "slug": "reference/conformance",
     "group": "Reference",

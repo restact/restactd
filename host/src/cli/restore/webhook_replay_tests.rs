@@ -11,9 +11,15 @@ use crate::tests::webhook_replay_tests::{cfg, id, open_fs, owner, ManualClock, L
 
 const RET: Retention = Retention::Until(T0 + 600);
 
+/// A data directory (or a snapshot) holding an empty store in `store/`.
 fn store_root(p: &Path) {
     std::fs::create_dir_all(p).unwrap();
-    drop(crate::store::FsStore::open(p).unwrap());
+    drop(crate::store::FsStore::open(fs_store_root(p)).unwrap());
+}
+
+/// A snapshot of the data directory `data`: its `store/` and the replay log beside it.
+fn snapshot(data: &Path, snap: &Path) {
+    copy_snapshot(&fs_store_root(data), Some(&data.join(LOG)), snap).unwrap();
 }
 
 fn accept(g: &Arc<dyn SharedState>, n: u8) {
@@ -38,7 +44,7 @@ fn a_checkpoint_and_restore_round_trip_carries_an_accepted_identity() {
         let g = open_fs(&src, &clock, cfg(100, None));
         accept(&g, 1);
     }
-    copy_store_root(&src, &snap).unwrap();
+    snapshot(&src, &snap);
     assert!(snap.join(LOG).is_file(), "the snapshot carries the guard file");
     std::fs::create_dir_all(&dst).unwrap();
     restore_locked(&dst, &snap, &snap).map_err(|_| "restore failed").unwrap();
@@ -55,7 +61,7 @@ fn restoring_an_older_snapshot_forgets_a_later_identity() {
         let g = open_fs(&live, &clock, cfg(100, None));
         accept(&g, 1);
     }
-    copy_store_root(&live, &snap).unwrap();
+    snapshot(&live, &snap);
     {
         let g = open_fs(&live, &clock, cfg(100, None));
         accept(&g, 2);
@@ -93,8 +99,8 @@ fn an_accepted_identity_survives_an_operator_reset_and_a_restore() {
         let g = open_fs(&live, &clock, cfg(100, None));
         accept(&g, 1);
     }
-    copy_store_root(&live, &snap).unwrap();
-    let store = crate::store::FsStore::open(&live).unwrap();
+    snapshot(&live, &snap);
+    let store = crate::store::FsStore::open(fs_store_root(&live)).unwrap();
     crate::store::Store::wipe_all(&store).unwrap();
     drop(store);
     assert!(matches!(answer(&live, &clock, 1), WebhookClaim::Accepted), "the reset alone keeps the identity");

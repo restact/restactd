@@ -941,7 +941,7 @@ fn stale_peer_process_isolation_node_syncs_too() {
     // Built before the deploy, so its registry is stale.
     let inner = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server).expect("executor");
     let dir = tempfile::tempdir().expect("tempdir");
-    crate::store::FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+    crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     let st = crate::tests::http_tests::mk_state_bound(Arc::new(pe), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Implicit);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));

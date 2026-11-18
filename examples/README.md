@@ -62,3 +62,8 @@ bindings` does it without compiling.
   ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`; hosting notes are in [`js-runner/README.md`](js-runner/README.md).
 - **`py-runner/`** — the trusted monty component that interprets uploaded Python
   ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)); build it with `scripts/build-py-runner.sh`.
+- **`wasm-runner/`** — a pair of trusted components, a compiler and a runner, that let a host without
+  native Wasmtime run an uploaded Wasm verb on Pulley
+  ([ADR-0162](../spec/decisions/0162-wasm-runner-pulley-artifacts.md)); build it with
+  `make build-wasm-runner`. It ships in the runners tarball and restactd does not load it. The
+  contract is [the reference page](../docs/reference/wasm-runner.md).

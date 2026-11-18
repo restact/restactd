@@ -125,6 +125,7 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
             .map(|s| s.to_string())
             .collect(),
             allowed_calls: calls.into_iter().collect(),
+            action_calls: Default::default(),
             policy: Policy::default_for("alice"),
             granted_compose: true,
             granted_data: true,
@@ -359,6 +360,7 @@ async fn the_cors_layer_exposes_content_disposition() {
         &crate::origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
         None,
         crate::auth::TrustedHeaders::default(),
+        None,
     )
     .expect("CORS on");
     let app = axum::Router::new().route("/v1", axum::routing::get(|| async { "ok" })).layer(layer);

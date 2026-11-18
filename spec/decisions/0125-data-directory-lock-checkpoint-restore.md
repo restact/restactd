@@ -10,6 +10,7 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
 
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
@@ -51,7 +52,7 @@ stripe files.
 
 - The lock is a non-blocking exclusive `flock`, through std's `File::try_lock` or the `rustix` call
   `coordinator.rs` already makes. No `unsafe`, no new crate.
-- `locks/` is not a store artifact. A checkpoint does not copy it, `POST /admin/reset` does not
+- `locks/` is not a store artifact (the store's own lock files are in `store/locks/`). A checkpoint does not copy it, `POST /admin/reset` does not
   remove it and a restore does not replace it.
 - A serving restactd holds the lock for its whole life. It takes it in `open_backends` before
   `FsStore::open`, so the lock is held before the first write. Each offline command (`checkpoint`
@@ -160,12 +161,12 @@ and says on stderr that the server will still finish the snapshot and announce i
 `@host/checkpoint`. The output is the snapshot path alone; `--json` prints
 `{"snapshot": PATH, "mode": "live"|"offline", "durationMs": N}`.
 
-`--out DIR` must not exist and must not lie inside the store artifacts (exit 2). Offline, the copy
+`--out DIR` must not exist and must not lie inside the store directory (exit 2). Offline, the copy
 goes to DIR and no retention runs. Live, the server still writes into its own checkpoint directory,
 because an HTTP caller never chooses a server path, and the command copies that snapshot to DIR and
 verifies the copy.
 
-Both commands verify with one function, `verify_store_root(dir)`. It writes nothing. It checks that
+Both commands verify with one function, `verify_store_root(dir)`, given the store root (`<snapshot>/store/`). It writes nothing. It checks that
 `format.json` names a format this binary reads, every JSON artifact parses with the store's own
 parsers, every blob's SHA-256 equals the hex in its file name (`blobs/<sha>.wasm`, the name every
 blob has, code or data), and every blob that a deployment record or a stored `$blob` reference
@@ -192,32 +193,36 @@ sweep. The endpoint replies only after the rename.
 `restactd restore --from DIR [--json]` replaces a stopped host's store with a snapshot, in place.
 After the store decision (D2):
 
-1. `--from` must be a directory that is neither the data directory nor inside its store artifacts
-   (exit 2), and a filesystem store root rather than an in-memory dump (`memstore.json` without
-   `format.json` is exit 1).
+1. `--from` must be a directory that is neither the data directory nor inside its `store/`
+   (exit 2), and a snapshot of a filesystem store (`store/format.json` naming the current format)
+   rather than an in-memory dump (`memstore.json` without it is exit 1). A snapshot of the
+   `restact-fsstore/1` format is refused (exit 1), and so is one whose `store/` is a symlink.
 2. A missing data directory is created, so a restore onto a fresh volume works. An existing one
-   must be a store root or hold a restore marker (step 4); otherwise it may hold only
-   `lost+found`, `locks/`, `snapshots/`, `page-token.key`, `pre-restore-*` and leftover
-   `.restore-staging-*` directories, and anything else is exit 2.
+   must hold a store (`store/format.json`) or a restore marker (step 4); otherwise it may hold only
+   `lost+found`, `locks/`, `snapshots/`, a `store/` that holds nothing but `locks/` and
+   `page-token.key`, `pre-restore-*` and leftover `.restore-staging-*` directories, and anything
+   else is exit 2. A data directory with the old top-level layout is exit 2, and nothing migrates it.
 3. It takes the lock. Held by a server or by another command: exit 6, nothing touched. The
    filesystem cannot lock: exit 3.
 4. An unreadable `RESTORE-IN-PROGRESS.json`, or one whose staging directory is missing, is exit
    1, nothing touched. A readable one means an earlier restore was cut off, and it rolls that one
    back first (below). A `.restore-staging-*` directory that no marker names is removed.
-5. It copies the snapshot's store artifacts into `<data-dir>/.restore-staging-<ts>/`, created
-   create-new and on the same filesystem as the live artifacts, so the later renames are atomic.
-   `CHECKPOINT.json` and anything else that is not a store artifact stay behind.
+5. It copies the snapshot's artifacts (the store's under `store/`, and `webhook-replay.log`) into
+   `<data-dir>/.restore-staging-<ts>/`, laid out like the data directory, created create-new and on
+   the same filesystem as the live artifacts, so the later renames are atomic. `CHECKPOINT.json`
+   and anything else that is not an artifact stay behind.
 6. It verifies the staged copy. On any failure it removes the staging directory and exits 1, with
    nothing live touched.
 7. It writes the marker atomically and fsyncs it and the data directory. Phase A creates
-   `<data-dir>/pre-restore-<ts>/` create-new and renames every current artifact into it. Phase B
-   renames every staged artifact into place, `format.json` first. Each live path is empty by the
+   `<data-dir>/pre-restore-<ts>/` create-new and renames every current artifact into it, under the same
+   paths (`pre-restore-<ts>/store/blobs`). Phase B
+   renames every staged artifact into place, `store/format.json` first. Each live path is empty by the
    time anything is renamed onto it, so no rename lands on an existing path and a non-empty
    `blobs/` is never a target. Then it removes the marker, which is the commit point, then the
    empty staging directory, and releases the lock. A rename that fails in either phase rolls back
    and exits 1.
-8. It prints the `pre-restore-<ts>` path. When the data directory was a store root, that
-   directory is one too, so `restactd restore --from` it undoes the restore. The command never
+8. It prints the `pre-restore-<ts>` path. When the data directory held a store, that
+   directory has a snapshot's shape, so `restactd restore --from` it undoes the restore. The command never
    deletes it.
 
 The marker holds only `ts` and `from`. The command derives `<data-dir>/.restore-staging-<ts>` and
@@ -228,22 +233,23 @@ counter, and both directories are created create-new, so two restores in the sam
 share one.
 
 Rollback undoes the phases in reverse, and staging tells it which side of phase B it is on. A
-verified staged copy always holds `format.json`; phase B moves it out first and the rollback moves
-it back last, so staging holds `format.json` exactly when no live artifact came from staging. If it
+verified staged copy always holds `store/format.json`; phase B moves it out first and the rollback moves
+it back last, so staging holds `store/format.json` exactly when no live artifact came from staging. If it
 does, every live artifact is an original. Otherwise every live artifact came from staging, and the
-rollback first moves each one back there, `format.json` last. Then it moves each original from
+rollback first moves each one back there, `store/format.json` last. Then it moves each original from
 `pre-restore-<ts>/` back to its live path, and last it removes the marker, then staging and the
 emptied `pre-restore-<ts>/`. Every step is a rename that first checks where its artifact is, so a
 rollback that is itself cut off runs again from the same marker and reads its phase correctly, and
 nothing is deleted until all the originals are back.
 
-`page-token.key` moves aside with the artifacts, so the restored host makes a fresh key: a snapshot
+`store/page-token.key` moves aside with the artifacts, so the restored host makes a fresh key: a snapshot
 never carries one (ADR-0071 A4), and page tokens issued before the restore stop working. The
 artifact list is one constant shared by `checkpoint`, `wipe_all` and `restore`, so the three cannot
-drift: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json`
-and `format.json`, with `page-token.key` added for the move-aside only. Everything else in the data
-directory stays where it is (`locks/`, the default `snapshots/`, earlier `pre-restore-*`
-directories).
+drift: `store/blobs/`, `store/state/`, `store/deployments.json`, `store/objects.json`,
+`store/registrations.json`, `store/grants.json`, `store/format.json` and the root's
+`webhook-replay.log`, with `store/page-token.key` added for the move-aside only. Everything else in
+the data directory stays where it is (`locks/`, `store/locks/`, the default `snapshots/`, earlier
+`pre-restore-*` directories).
 
 The restore works in place rather than by swapping directories because the data directory is often
 a mount point (the images' `/data` volume, a Kubernetes volume), which cannot be renamed, and the
@@ -279,7 +285,7 @@ confined (C1, C2); what their records grant is the trust question. The live path
 it is an ordinary admin request, and a server never writes a snapshot outside its own checkpoint
 directory. The offline path and restore need write access to the data directory, which already lets
 that user rewrite every file in it. `--out` and `--from` are canonicalized and refused when they
-overlap the store artifacts, and the staging and move-aside directories are named by the command
+lie inside `store/`, and the staging and move-aside directories are named by the command
 inside the data directory, never at a path the caller or the marker supplies.
 
 ### D5. The admin-operation lock

@@ -49,7 +49,7 @@ Ambient: every verb gets it.
 
 ### compose
 
-Gated by the `plugin-compose` family of worlds, and by the call graph declared at deploy time with `?calls=`.
+Gated by the `plugin-compose` family of worlds, and by the call graph declared at deploy time with `?calls=`, each edge's kind recorded when the verb is written.
 
 | Function | Meaning |
 |---|---|
@@ -109,7 +109,7 @@ Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedul
 
 ### request and response
 
-Gated by `verb-http-handler`. `request` has `method()` and `header(name)`; `response` has `set-status`, `set-header` and `set-content-type`. A verb that does not declare itself an HTTP verb has its setters refused (`invalid-verb-response`) and `header` answers `invalid-input`. A component that imports either interface is refused at upload (`disallowed-import`) while the host does not advertise the token.
+Gated by `verb-http-handler`. `request` has `method()` and `header(name)`; `response` has `set-status`, `set-header` and `set-content-type`. A script verb that does not declare itself an HTTP verb (`http=true`) ends the call `500` `trap` on any call of either interface, `method()` included; the same holds for every script verb while the host does not advertise the token. A component that imports either interface without `http=true` is refused at upload (`400` `invalid-input`, naming `http`); while the host does not advertise the token, the import is refused as `disallowed-import`.
 
 ### llm
 

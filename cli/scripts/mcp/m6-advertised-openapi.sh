@@ -169,7 +169,7 @@ run_suite() {
   ### from an anonymous caller's tools/list #####################################################
 
   local owner_jwt
-  owner_jwt=$(mint '{"sub":"alice","exp":9999999999}')
+  owner_jwt=$(mint_sub alice)
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
   req PUT "$BASE/v1/mine" '{"s":"anchor"}' "$owner_jwt"
   is_2xx || bad "create mine object as alice ($RC): $BODY"

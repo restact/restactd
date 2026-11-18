@@ -94,6 +94,17 @@ The runner prints the target and the advertised features to stderr, then one lin
 
 The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start: the server was unreachable, a fixture deploy failed, or two checks shared an id. A skipped or warned check does not change the exit status.
 
+The result words are coloured only when stdout is a terminal and `NO_COLOR` is unset or empty, so output piped to a file or another program has no escape codes.
+
+For a harness, `--format json` prints one JSON object per line for each check instead of the table, and nothing else on stdout:
+
+```text
+{"id":"CORE/METH-03","result":"PASS","detail":null}
+{"id":"OPT/ASYNC-02","result":"SKIP","detail":"feature 'async-operations' not advertised"}
+```
+
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`, and `detail` is the reason, or `null` for a `PASS`. The exit status and stderr are the same as for the table. Treat exit 2 as an error: the list may be empty or the run may be unusable.
+
 The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `DISCOVERY/`, `IDENT/`, `OPENAPI/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
 
 When the base URL carries a path prefix, four more core checks run: `CORE/BASE-01` to `CORE/BASE-04` (discovery at the base, the async `Location`, `service.openapi`, `$links` and `$verbs` references resolving to the base's origin and prefix, no route carrying the prefix, a strict Content-Security-Policy on verb output: `default-src` and `form-action` exactly `'none'`, and any script, worker, object or frame directive `'none'`). `CORE/BASE-03` reads discovery after setup and cannot tell a route that carries the prefix from an object that happens to be named like it. At a root base URL they are not recorded.

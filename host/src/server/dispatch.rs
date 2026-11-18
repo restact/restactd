@@ -54,27 +54,26 @@ async fn list_objects_handler_inner(
         .or_else(|| params.get("readMask"))
         .cloned();
     let who = principal.label().to_string();
+    // ADR-0175: the read permit is taken before the hop and moves into the blocking task, so a dropped
+    // request leaves it with the running read. `run_blocking_read` carries the span and the dispatch.
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => {
+            access_log("GET", "/v1", &who, resp.status());
+            return resp;
+        }
+    };
     let st = state.clone();
-    // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
-    // `run_wasm_blocking` doc comment): carry both the span and the dispatch
-    // across the thread hop, or `restact.store.op` (`op="list"`, minted inside
-    // `list_objects_op`'s `query_objects` call) is silently dropped by a
-    // thread-local-only subscriber.
-    let carry_span = tracing::Span::current();
-    let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let resp = tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&carry_dispatch, || {
-            let _entered = carry_span.enter();
-            list_objects_op(
-                &st,
-                &principal,
-                page_size,
-                page_token.as_deref(),
-                filter.as_deref(),
-                read_mask.as_deref(),
-                prefix.as_deref(),
-            )
-        })
+    let resp = invoke::run_blocking_read(permit, move || {
+        list_objects_op(
+            &st,
+            &principal,
+            page_size,
+            page_token.as_deref(),
+            filter.as_deref(),
+            read_mask.as_deref(),
+            prefix.as_deref(),
+        )
     })
     .await
     .unwrap_or_else(|j| {
@@ -147,6 +146,8 @@ async fn handle_v1_inner(
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     body: Bytes,
 ) -> Response {
+    // `/a/:x` is the route `/a:x`: rewritten first, so every later check and log sees one spelling.
+    let path = crate::registry::join_verb_alias(&path).into_owned();
     // An object path with a `.` or `..` segment is not addressable: refused before any other
     // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
     // the path. A `:verb` request is judged on the object part only.
@@ -255,7 +256,7 @@ async fn handle_v1_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
-                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers), is_head);
+                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers), is_head).await;
                 access_log(
                     "GET-SSE",
                     &format!("/v1/{path}"),
@@ -280,32 +281,16 @@ async fn handle_v1_inner(
                         .get("raw")
                         .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                         .unwrap_or(false);
-                    // ADR-0100 D4 "the one non-obvious wiring step": `meta_op`
-                    // now enters a `restact.policy` span (the raw `$policy`
-                    // read's manage-authority gate), so this hop needs the
-                    // SAME span+dispatch carry-over `run_wasm_blocking`
-                    // (`invoke.rs`) already does for the data-plane's own
-                    // blocking hop — a bare `spawn_blocking` resolves the
-                    // AMBIENT dispatcher on the blocking-pool's OS thread,
-                    // which has never entered any span. Under a test's
-                    // thread-local-scoped subscriber (`install_capture()`)
-                    // that silently drops the span from the capture entirely;
-                    // under production's process-global subscriber the span
-                    // is still recorded, but as a SECOND, orphaned root
-                    // (`parent: None`) rather than nested anywhere under this
-                    // request's `http.server` — production is not spared,
-                    // only differently broken (see the sub-token mint's own
-                    // attenuation-read carry in `sub_tokens.rs` for the same
-                    // defect, confirmed under both subscriber shapes).
-                    let span = tracing::Span::current();
-                    let dispatch = tracing::dispatcher::get_default(Clone::clone);
                     let pre = Preconditions::from_headers_deferred(&headers);
-                    let resp = tokio::task::spawn_blocking(move || {
-                        tracing::dispatcher::with_default(&dispatch, || {
-                            let _entered = span.enter();
-                            meta_op(&st, &p2, &facet2, &principal, raw)
-                        })
-                    })
+                    // ADR-0175: the permit is taken before the hop; `run_blocking_read` carries the span.
+                    let permit = match state.acquire_read(&principal, &path).await {
+                        Ok(p) => p,
+                        Err(resp) => {
+                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            return resp;
+                        }
+                    };
+                    let resp = invoke::run_blocking_read(permit, move || meta_op(&st, &p2, &facet2, &principal, raw))
                     .await
                     .unwrap_or_else(|j| {
                         problem(
@@ -393,9 +378,9 @@ async fn handle_v1_inner(
                                 let pre = Preconditions::from_headers_deferred(&headers);
                                 // An HTTP accessor sees the request's own method and answers with its own response (ADR-0161 D15).
                                 if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_function(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                    invoke::invoke_http_function(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                                 } else {
-                                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
+                                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0))
                                         .await
                                 }
                             }
@@ -408,9 +393,9 @@ async fn handle_v1_inner(
                                     }
                                 };
                                 if invoke::is_http_route(&state, &route) {
-                                    invoke::invoke_http_action(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                    invoke::invoke_http_action(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                                 } else {
-                                    invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                    invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                                 }
                             }
                         };
@@ -427,11 +412,10 @@ async fn handle_v1_inner(
                 }
             }
             // No accessor (or dispatch off): serve stored object data. The data
-            // plane does synchronous FsStore I/O; run it off the async runtime
-            // thread, like the invoke handlers (review M1). M2: route it through the
-            // wasm in-flight limiter too — a PUT/DELETE can fire a lifecycle-hook
-            // verb (wasm), so the permit bounds that work alongside the invoke paths
-            // (a write itself is cheap; over-acquiring a permit for it is harmless).
+            // plane does synchronous store I/O; run it off the async runtime thread,
+            // like the invoke handlers. Every method takes the ADR-0144 per-principal
+            // slot and a wasm permit: a PUT/DELETE can fire a lifecycle-hook verb, and
+            // a flood of slow reads would otherwise hold every permit.
             let st = state.clone();
             let delegated = deleg.is_some();
             let origin = ancestry_guard::operator_origin(&state, &headers, &principal, delegated);
@@ -460,23 +444,22 @@ async fn handle_v1_inner(
                 return resp;
             }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
-            // restact#1026: only PUT/DELETE can fire a hook; reads run no guest code.
-            let slot = if matches!(method, Method::PUT | Method::DELETE) {
-                match state.principal_inflight.try_acquire(&state, &principal, &path) {
-                    Ok(s) => s,
-                    Err(r) => {
-                        access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
-                        return r;
-                    }
+            // The slot moves into the blocking closure, so a dropped request keeps it
+            // until the store read ends (ADR-0144).
+            let slot = match state.principal_inflight.try_acquire(&state, &principal, &path) {
+                Ok(s) => s,
+                Err(r) => {
+                    access_log(method.as_str(), &format!("/v1/{path}"), &who, r.status());
+                    return r;
                 }
-            } else {
-                None
             };
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 let _slot = slot;
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
-                delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
+                crate::wasm_exec::with_request_deadline(deadline.map(|d| d.0), || {
+                    delegation::with_request_actor(actor, || {
+                        data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
+                    })
                 })
             })
             .await
@@ -629,6 +612,16 @@ async fn handle_v1_inner(
             } else {
                 None
             };
+            // ADR-0175: a property read (`code`, `policy`, `meta`, `props`, `history`) takes a read permit
+            // before the hop; the validating writes keep their wasm permit and other writes keep the bare hop.
+            let read_permit = if !validates && method == Method::GET {
+                match state.acquire_read(&principal, &route).await {
+                    Ok(p) => Some(p),
+                    Err(r) => return r,
+                }
+            } else {
+                None
+            };
             let run = move || {
                 let _slot = slot;
                 let mut charge = charge;
@@ -638,9 +631,10 @@ async fn handle_v1_inner(
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned)
                 })
             };
-            let joined = match permit {
-                Some(p) => invoke::run_with_permit(p, run).await,
-                None => tokio::task::spawn_blocking(run).await,
+            let joined = match (permit, read_permit) {
+                (Some(p), _) => invoke::run_with_permit(p, run).await,
+                (None, Some(rp)) => invoke::run_blocking_read(rp, run).await,
+                (None, None) => tokio::task::spawn_blocking(run).await,
             };
             joined
                 .unwrap_or_else(|j| {
@@ -676,9 +670,9 @@ async fn handle_v1_inner(
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
                 let resp = if invoke::is_http_route(&state, &route) {
-                    invoke::invoke_http_function(&state, &route, invoke::route_entry(&state, "GET", &headers), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                    invoke::invoke_http_function(&state, &route, invoke::route_entry(&state, "GET", &headers), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                 } else {
-                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await
                 };
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
@@ -706,7 +700,7 @@ async fn handle_v1_inner(
                 // An HTTP verb answers with its own response, so `Prefer: respond-async` is ignored (ADR-0161 D14).
                 if invoke::is_http_route(&state, &route) {
                     let who = principal.label().to_string();
-                    let resp = invoke::invoke_http_action(&state, &route, invoke::route_entry(&state, "POST", &headers), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                    let resp = invoke::invoke_http_action(&state, &route, invoke::route_entry(&state, "POST", &headers), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await;
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
@@ -733,7 +727,7 @@ async fn handle_v1_inner(
                     return resp;
                 }
                 let who = principal.label().to_string();
-                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()), deadline.map(|d| d.0)).await;
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
             }

@@ -125,7 +125,7 @@ pub const STRIPPED_ENV: &[&str] = &[
 pub fn seed_stripe_key(data: &std::path::Path) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let dir = data.join("locks");
+    let dir = data.join("store").join("locks");
     std::fs::create_dir_all(&dir).expect("locks dir");
     let path = dir.join("stripe.key");
     if path.exists() {
@@ -347,6 +347,10 @@ impl Drop for HostProc {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failing test shows why the host misbehaved, e.g. why a runner did not register (#1485).
+        if std::thread::panicking() {
+            eprintln!("--- host stderr ---\n{}", self.stderr_text());
+        }
     }
 }
 

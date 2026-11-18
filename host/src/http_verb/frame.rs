@@ -207,6 +207,7 @@ pub(crate) enum Spelling {
 /// The calls whose refusal details name the caller's spelling.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum HttpCall {
+    Method,
     SetStatus,
     SetHeader,
     SetContentType,
@@ -226,6 +227,7 @@ impl Spelling {
             (Self::Python, SetStatus) => "response.set_status",
             (Self::Python, SetHeader) => "response.set_header",
             (Self::Python, SetContentType) => "response.set_content_type",
+            (_, Method) => "request.method",
             (_, RequestHeader) => "request.header",
         }
     }

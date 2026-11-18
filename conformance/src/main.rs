@@ -7,7 +7,9 @@
 //! (the table in `checkdocs.rs`). Exit code is non-zero on any failure.
 //!
 //! `--profile core` runs only the checks whose defining document is the core, and requires the
-//! core tokens to be advertised. An unknown profile or flag exits 2 before any request.
+//! core tokens to be advertised. `--format json` prints one JSON object per check per line
+//! (`id`, `result`, `detail`) instead of the table. The table is uncoloured when stdout is not a
+//! terminal or `NO_COLOR` is set. An unknown profile, format or flag exits 2 before any request.
 //!
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
@@ -20,7 +22,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
-use checkdocs::{check_label, missing_core_tokens, parse_args, skips_for_token, Profile};
+use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
 use client::{Client, Resp, UNAVAILABLE};
@@ -192,6 +194,15 @@ fn stored(r: &Resp) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("status {} (wanted 200, 201 or 204); body={}", r.status, truncate(&r.body)))
+    }
+}
+/// A `PUT :verb/policy` that replaced the policy: the draft names no status, and RFC 9110 9.3.4
+/// allows `200` with a body as well as `204`.
+fn policy_written(r: &Resp) -> Result<(), String> {
+    if [200, 204].contains(&r.status) {
+        Ok(())
+    } else {
+        Err(format!("status {} (wanted 200 or 204); body={}", r.status, truncate(&r.body)))
     }
 }
 fn contains(hay: &str, needle: &str) -> Result<(), String> {
@@ -999,7 +1010,7 @@ fn setup(c: &Client) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let profile = match parse_args(&args) {
+    let (profile, format) = match parse_args(&args) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1044,7 +1055,7 @@ fn main() {
         });
     }
     checks(&mut r, &disc);
-    report_and_exit(&r.records);
+    report_and_exit(&r.records, format);
 }
 
 /// The path prefix of the base URL, without surrounding slashes; empty for a root server.
@@ -1488,19 +1499,22 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 204).and_then(|_| contains(&r.allow.clone().unwrap_or_default(), "POST"))
     });
 
-    // Recommended (SHOULD). Draft §taxonomy (Idempotency-Key).
-    r.run("REC/IDEM-01", Should, |c| {
+    // Draft §taxonomy (Idempotency-Key): honouring the key is optional and has no feature token, so a
+    // server that re-executes is skipped; one that honours it must replay the original.
+    r.run_cond("REC/IDEM-01", |c| {
         let h = &[("idempotency-key", "conf-K1")];
         c.send("POST", "/v1/conf:run", h, Some(b"echo one"))?;
         let replay = c.send("POST", "/v1/conf:run", h, Some(b"echo two"))?;
-        // A repeated key must return the ORIGINAL ("one"), not the new body.
-        contains(&replay.body, "one").and_then(|_| {
-            if replay.body.contains("two") {
-                Err("idempotent replay returned the new body".into())
-            } else {
-                Ok(())
-            }
-        })
+        if replay.status == 200 && replay.body.contains("two") && !replay.body.contains("one") {
+            return Ok(Some("the server does not honour Idempotency-Key (the repeat re-executed)".into()));
+        }
+        // The repeat carries a different payload, which the draft lets a server refuse.
+        if replay.status == 422 {
+            return contains(&replay.body, "invalid-input").map(|_| None);
+        }
+        status(&replay, 200)?;
+        contains(&replay.body, "one")?;
+        Ok(None)
     });
 
     // Optional features, gated on the advertised set. Draft §Conformance.
@@ -1838,6 +1852,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     // The filter literal matches a string byte for byte and a non-string by canonical JSON.
+    if gate(r, "OPT/TYPED-03", "object-query") && gate(r, "OPT/TYPED-03", "object-listing-prefix") {
     r.run("OPT/TYPED-03", Optional("typed-values"), |c| {
         let j = &[("content-type", "application/json")];
         stored(&c.send("PUT", "/v1/conftypedf/s", j, Some(br#"{"n":"5"}"#))?)?;
@@ -1858,6 +1873,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    }
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", Optional("object-data-access"), |c| {
@@ -1901,6 +1917,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("POST", "/v1/modules?verb=conf:evil", &[("content-type", "application/wasm")], Some(&net))?;
         status(&r, 403).and_then(|_| contains(&r.body, "disallowed-import"))
     });
+    // `:verb/code` validators are `verb-conditional-requests` (draft §verb-properties, "Conditional
+    // management"); `conditional-requests` covers the data plane only.
+    if gate(r, "OPT/CODE-01", "verb-conditional-requests") {
     r.run("OPT/CODE-01", Optional("code-management"), |c| {
         let r = c.send("GET", "/v1/conf:wc/code", &[], None)?;
         status(&r, 200).and_then(|_| {
@@ -1911,6 +1930,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
         })
     });
+    }
     r.run("OPT/CODE-02", Optional("code-management"), |c| {
         status(&c.send("PUT", "/v1/conf:wc/code", &[("content-type", "text/plain")], Some(b"x"))?, 415)
     });
@@ -2045,10 +2065,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         fn_preconditions(c, "/v1/confqc?input=alpha%20beta%20gamma")
     });
 
-    // Hook names (#1092 item 3): `on` + an ASCII uppercase letter names a hook, and a server
-    // accepts a verb under it only as an ACTION. `onCreate`/`onChange`/`onDelete` are the defined
-    // hooks; any other `on[A-Z]...` name is still a hook name, so it is an action too. `on`,
-    // `online` and `onboardUser` are not hook names and deploy as either kind.
+    // Hook names (#1092 item 3, draft §grammar): `on` + an ASCII uppercase letter names a hook, and a
+    // server accepts a verb under it only as the hook it denotes, an ACTION, so a function is refused.
+    // §grammar limits acceptance without requiring it; only a `lifecycle-hooks` server must accept
+    // `onCreate`/`onChange`/`onDelete` as actions (events draft). `on`, `online` and `onboardUser` are
+    // not hook names and deploy as either kind.
+    let has_hooks = r.features.contains("lifecycle-hooks");
     r.run("OPT/HOOKNAME-01", Optional("code-management"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -2057,11 +2079,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let deploy = |verb: &str, kind: &str, wasm: &[u8]| c.send("POST", &format!("/v1/modules?verb=confhook:{verb}&kind={kind}"), &ct, Some(wasm));
         for hook in ["onFoo", "onCreate"] {
             let r = deploy(hook, "function", &wc)?;
-            status(&r, 400).and_then(|_| contains(&r.body, "action")).map_err(|e| format!("{hook} as a function must be refused: {e}"))?;
+            status(&r, 400).map_err(|e| format!("{hook} as a function must be refused: {e}"))?;
         }
-        for name in ["onFoo", "onCreate", "onChange", "onDelete"] {
-            let r = deploy(name, "action", &demo)?;
-            status(&r, 201).map_err(|e| format!("{name} as an action must be accepted: {e}"))?;
+        if has_hooks {
+            for name in ["onCreate", "onChange", "onDelete"] {
+                let r = deploy(name, "action", &demo)?;
+                status(&r, 201).map_err(|e| format!("{name} as an action must be accepted under lifecycle-hooks: {e}"))?;
+            }
         }
         for name in ["on", "online", "onboardUser"] {
             for (kind, wasm) in [("function", &wc), ("action", &demo)] {
@@ -2072,12 +2096,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
-    r.run("OPT/COND-01", Optional("conditional-requests"), |c| {
+    r.run("OPT/COND-01", Optional("verb-conditional-requests"), |c| {
         let g = c.send("GET", "/v1/conf:wc/code", &[], None)?;
         let etag = g.etag.ok_or("no ETag to test If-None-Match")?;
         status(&c.send("GET", "/v1/conf:wc/code", &[("if-none-match", &etag)], None)?, 304)
     });
-    r.run("OPT/COND-02", Optional("conditional-requests"), |c| {
+    r.run("OPT/COND-02", Optional("verb-conditional-requests"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let h = &[("content-type", "application/wasm"), ("if-match", "\"bogus\"")];
         status(&c.send("PUT", "/v1/conf:wc/code", h, Some(&wc))?, 412)
@@ -2585,7 +2609,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             });
             // Data-plane GET applies per-property read ACL: a property the caller
             // may not read is absent from the representation (ADR-0023).
-            r.run("OPT/DATAPLANE-04", Optional("data-plane"), |c| {
+            r.run("OPT/DATAPLANE-04", Optional("data-properties"), |c| {
                 dp_deploy(c, "dp-read/%7Bid%7D:bump", &counter)?;
                 dp_props(
                     c,
@@ -3510,7 +3534,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("OPT/POL-02", Optional("code-management"), |c| {
         let body = br#"{"execute":"owner"}"#;
-        status(&c.send("PUT", "/v1/conf:wc/policy", &[("content-type", "application/json")], Some(body))?, 204)?;
+        policy_written(&c.send("PUT", "/v1/conf:wc/policy", &[("content-type", "application/json")], Some(body))?)?;
         let r = c.send("GET", "/v1/conf:wc/policy", &[], None)?;
         contains(&r.body, "\"execute\":\"owner\"")
     });
@@ -4411,6 +4435,63 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         httpv_status(&httpv_act(c, "httpv-sticky:act", &ops, &[])?, 201, "a later set-status replaces an earlier one")
     });
 
+    // A verb in a source-only language deployed without `http=true` holds neither `request` nor `response`: a call
+    // of any function of either ends the invocation as `500` `trap`. Skips where no source language is advertised.
+    let has_source = r.features.contains("source-languages");
+    let nohttp = |c: &Client| -> Result<(), String> {
+        let route = format!("{}:run", httpv_fresh_key("nohttp").replace('-', ""));
+        // JavaScript when the host has that tier, else Python; `source-languages` means one of them exists.
+        let langs: [(&str, [&str; 4]); 2] = [
+            (
+                "text/javascript",
+                [
+                    "function invoke(i){ return 'RAN_OK ' + request.method(); }",
+                    "function invoke(i){ response.setStatus(201); return 'RAN_OK'; }",
+                    "function invoke(i){ try { request.method(); } catch (e) { return 'RAN_OK'; } return 'RAN_OK'; }",
+                    "function invoke(i){ return 'RAN_OK'; }",
+                ],
+            ),
+            (
+                "text/x-python",
+                [
+                    "def invoke(i):\n    return 'RAN_OK ' + request.method()\n",
+                    "def invoke(i):\n    response.set_status(201)\n    return 'RAN_OK'\n",
+                    "def invoke(i):\n    try:\n        request.method()\n    except Exception:\n        return 'RAN_OK'\n    return 'RAN_OK'\n",
+                    "def invoke(i):\n    return 'RAN_OK'\n",
+                ],
+            ),
+        ];
+        for (lang, [method, setter, caught, control]) in langs {
+            let hs = [("content-type", lang)];
+            let deploy = |src: &str| c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&wall_ms=30000"), &hs, Some(src.as_bytes()));
+            let up = deploy(method)?;
+            if up.status == 415 {
+                continue;
+            }
+            status(&up, 201).map_err(|e| format!("deploying the {lang} verb: {e}"))?;
+            let run = || c.send("POST", &format!("/v1/{route}"), &[("content-type", "application/json")], Some(b"{}"));
+            let r1 = run()?;
+            vnd_problem(&r1, 500, "trap").map_err(|e| format!("{lang} request.method() in a verb without http=true: {e}"))?;
+            if r1.body.contains("RAN_OK") {
+                return Err(format!("the verb completed: {}", truncate(&r1.body)));
+            }
+            status(&deploy(setter)?, 201)?;
+            vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a response setter: {e}"))?;
+            // A catch does not save the invocation.
+            status(&deploy(caught)?, 201)?;
+            vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a caught request.method(): {e}"))?;
+            // Control: the same verb without a call answers.
+            status(&deploy(control)?, 201)?;
+            return status(&run()?, 200).map_err(|e| format!("{lang} control: {e}"));
+        }
+        Err("the host advertises source-languages but accepts neither JavaScript nor Python".to_string())
+    };
+    if has_source {
+        r.run("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", tok, nohttp);
+    } else {
+        r.skip("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "'source-languages' is not advertised");
+    }
+
     // Deployment parameters: each rule that names the parameter, deploying nothing on a refusal.
     r.run("OPT/HTTPV-DEPLOY-PARAMS", tok, |c| {
         let refused = |params: &str, name: &str| -> Result<(), String> {
@@ -4589,6 +4670,10 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("a backslash in the file name", "attachment; filename=\"a\\\\b.txt\""),
             ("a percent in the file name", "attachment; filename=\"a%2e.txt\""),
             ("an encoded slash", "attachment; filename*=UTF-8''a%2Fb.txt"),
+            ("an unassigned or noncharacter code point (Cn)", "attachment; filename*=UTF-8''a%EF%BF%BEb.txt"),
+            ("a private-use code point (Co)", "attachment; filename*=UTF-8''a%EE%80%80b.txt"),
+            ("a space other than U+0020 (Zs)", "attachment; filename*=UTF-8''a%C2%A0b.txt"),
+            ("a format character (Cf), U+202E", "attachment; filename*=UTF-8''a%E2%80%AEb.txt"),
             ("a file name over 255 bytes", &format!("attachment; filename=\"{}\"", "a".repeat(256))),
         ] {
             let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
@@ -5237,7 +5322,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&cur, 200)?;
             let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
             pol["write"] = serde_json::json!(["owner", "sub:bob"]);
-            status(&c.send("PUT", "/v1/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            policy_written(&c.send("PUT", "/v1/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
             let before = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
             status(&before, 200)?;
             let rep = c.send("POST", "/v1/modules?verb=confrd2:v&kind=action", &bw, Some(&demo))?;
@@ -5264,7 +5349,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&cur, 200)?;
             let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
             pol["write"] = serde_json::json!(["owner", "sub:bob"]);
-            status(&c.send("PUT", "/v1/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            policy_written(&c.send("PUT", "/v1/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?)?;
             let before = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
             // `write` reaches neither the policy nor the verb's existence.
             status(&c.send("PUT", "/v1/confrd3:v/policy", &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?, 403)?;
@@ -5434,7 +5519,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         }
         contains(&cur.body, "\"owner\":\"bob\"")?;
         // An unchanged re-save (GET-then-PUT) is a no-op.
-        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(cur.body.as_bytes()))?, 204)?;
+        policy_written(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(cur.body.as_bytes()))?)?;
         // A present-but-non-string owner is malformed.
         status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
     });
@@ -5530,7 +5615,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let w = c.send("PUT", "/v1/conf:keep/policy", &hj, Some(br#"{"execute":["public"]}"#))?;
-        status(&w, 204)?;
+        policy_written(&w)?;
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
@@ -5541,7 +5626,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", &format!("/v1/modules?verb={verb}"), &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        status(&c.send("PUT", &format!("/v1/{verb}/policy"), &hj, Some(policy.as_bytes()))?, 204)
+        policy_written(&c.send("PUT", &format!("/v1/{verb}/policy"), &hj, Some(policy.as_bytes()))?)
     };
     let dv_list = |c: &Client, who: Option<&str>| -> Result<Vec<String>, String> {
         let d = match who {
@@ -5610,12 +5695,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let own = c.send("GET", "/.well-known/restact", &[("authorization", ah.as_str())], None)?;
         status(&own, 200)?;
         varies(&own, "authenticated 200")?;
-        // A caller's response is private to it; the anonymous response is the same for everyone.
+        // A caller's response is private to it. The draft does not forbid `private` on the
+        // anonymous response, so it is not checked.
         if !own.cache_control.as_deref().unwrap_or("").contains("private") {
             return Err(format!("a response computed for a caller is Cache-Control: private, got {:?}", own.cache_control));
-        }
-        if anon.cache_control.as_deref().unwrap_or("").contains("private") {
-            return Err("the anonymous response stays cacheable".into());
         }
         let bad = c.anonymous().send("GET", "/.well-known/restact", &[("authorization", "Bearer not.a.jwt")], None)?;
         status(&bad, 401)?;
@@ -5923,12 +6006,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let a = [("authorization", ah.as_str())];
         for action in ["read", "execute", "write"] {
             let body = format!(r#"{{"{action}":["owner","readers:confws/a"]}}"#);
-            status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?, 204)?;
+            policy_written(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?)?;
             let g = c.send("GET", "/v1/conf:rdm/policy", &a, None)?;
             status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
         }
         // A single matcher is accepted as a bare string.
-        status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?, 204)?;
+        policy_written(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?)?;
         // Malformed paths are 400 and never normalized.
         for tok in [
             "readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x",
@@ -6052,6 +6135,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
         status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)
     });
+    if gate(r, "AUTHZ/READERS-COMPOSE", "readers-matchers") {
     r.run(
         "AUTHZ/READERS-COMPOSE", Level::Optional("source-languages"),
         |c| {
@@ -6062,15 +6146,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             let callee = br#"function invoke(i){ return "inner"; }"#;
             let caller = br#"function invoke(i){ return compose("rdchain:inner", i); }"#;
             status(&c.send("POST", "/v1/modules?verb=rdchain:inner&kind=action&lang=text/javascript&wall_ms=30000", &ha, Some(callee))?, 201)?;
-            status(
-                &c.send(
-                    "PUT",
-                    "/v1/rdchain:inner/policy",
-                    &hj,
-                    Some(br#"{"read":["owner"],"execute":["owner","readers:confrdc/ws"],"write":["owner"]}"#),
-                )?,
-                204,
-            )?;
+            policy_written(&c.send(
+                "PUT",
+                "/v1/rdchain:inner/policy",
+                &hj,
+                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdc/ws"],"write":["owner"]}"#),
+            )?)?;
             status(&c.send("POST", "/v1/modules?verb=rdchain:outer&kind=action&exec=public&calls=rdchain:inner&lang=text/javascript&wall_ms=30000", &ha, Some(caller))?, 201)?;
             status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)?;
             rdput(c, "confrdc/ws", &ah, r#"["owner","sub:bob"]"#)?;
@@ -6079,6 +6160,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)
         },
     );
+    }
     // verb-not-deployed (restactd#737 D4, D2 H7/C7): the code never depends on who may read an object,
     // and an execute denial is never "absent".
     if gate(r, "AUTHZ/VND-HIDDEN", "verb-not-deployed") && gate(r, "AUTHZ/VND-HIDDEN", "object-policy") {
@@ -6695,6 +6777,73 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.skip("COMPOSE/PATTERN-RAO", "needs a JS source tier");
         r.skip("AUTHZ/RUNS-AS-OWNER", "needs a JS source tier");
         r.skip("AUTHZ/OWNER-GIVER-CODE", "needs a JS source tier");
+    }
+
+    // Each declared call's kind is recorded when the caller is written (ADR-0043, draft "The `calls`
+    // parameter"), and the list is split on a literal `,` before an entry is decoded.
+    if has_js {
+        let call_graph = |c: &Client, route: &str| -> Result<Vec<(String, String)>, String> {
+            let d = c.send("GET", "/.well-known/restact", &[("authorization", ah.as_str())], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some(route)))
+                .ok_or_else(|| format!("{route} is missing from discovery"))?;
+            let mut edges: Vec<(String, String)> = entry["verb"]["callGraph"]
+                .as_array()
+                .ok_or("no callGraph")?
+                .iter()
+                .map(|e| (e["verb"].as_str().unwrap_or("").to_string(), e["kind"].as_str().unwrap_or("").to_string()))
+                .collect();
+            edges.sort();
+            Ok(edges)
+        };
+        r.run("COMPOSE/EDGE-KIND", Level::Optional("composition"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let go = [("authorization", ah.as_str())];
+            let deploy = |q: &str, src: &str| status(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?, 201);
+            let t_fn = r#"function invoke(i){ return "t-fn-ran"; }"#;
+            let t_act = r#"function invoke(i){ return "t-act-ran"; }"#;
+            let caller = r#"function invoke(i){ return compose("ek:t", "{}"); }"#;
+            deploy("verb=ek:t&kind=function", t_fn)?;
+            deploy("verb=ek:a&kind=action&calls=ek:t", caller)?;
+            let ok = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&ok, 200).and_then(|_| contains(&ok.body, "t-fn-ran"))?;
+            // The target becomes an action: the edge was recorded as a function call, so it is refused.
+            deploy("verb=ek:t&kind=action", t_act)?;
+            let stale = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&stale, 403).and_then(|_| contains(&stale.body, "forbidden-side-effect"))?;
+            if stale.body.contains("t-act-ran") {
+                return Err(format!("the target must not run: {}", truncate(&stale.body)));
+            }
+            let want = vec![("ek:t".to_string(), "function".to_string())];
+            if call_graph(c, "ek:a")? != want {
+                return Err(format!("discovery must keep the recorded kind: {:?}", call_graph(c, "ek:a")?));
+            }
+            // Writing the caller again records the edge as an action call.
+            deploy("verb=ek:a&kind=action&calls=ek:t", caller)?;
+            let again = c.send("POST", "/v1/ek:a", &go, Some(b"{}"))?;
+            status(&again, 200).and_then(|_| contains(&again.body, "t-act-ran"))
+        });
+        r.run("COMPOSE/CALLS-COMMA", Level::Optional("composition"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let src = r#"function invoke(i){ return "x"; }"#;
+            status(
+                &c.send("POST", "/v1/modules?verb=ekc:a&kind=action&calls=ekc%2Cx:go,ekc:t&exec=public&lang=text/javascript&wall_ms=30000", &ha, Some(src.as_bytes()))?,
+                201,
+            )?;
+            let got: Vec<String> = call_graph(c, "ekc:a")?.into_iter().map(|(v, _)| v).collect();
+            let want = vec!["ekc,x:go".to_string(), "ekc:t".to_string()];
+            if got == want {
+                Ok(())
+            } else {
+                Err(format!("the list splits before it decodes: wanted {want:?}, got {got:?}"))
+            }
+        });
+    } else {
+        r.skip("COMPOSE/EDGE-KIND", "needs a JS source tier");
+        r.skip("COMPOSE/CALLS-COMMA", "needs a JS source tier");
     }
 
     // ADR-0111 D3/D5 (restact#254): the operator-only `admin-reown` recovery route. The runner
@@ -8165,11 +8314,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 ("content-type", "application/json"),
             ];
             let admit = br#"{"execute":["owner","sub:bob"]}"#;
-            status(
-                &c.anonymous()
-                    .send("PUT", "/v1/dgpol:act/policy", &h, Some(admit))?,
-                204,
-            )?;
+            policy_written(&c.anonymous().send("PUT", "/v1/dgpol:act/policy", &h, Some(admit))?)?;
             if meta_bound_via(c, ah, "dgpol:act")?.as_deref() != Some("bob") {
                 return Err(
                     "a delegated policy write stamps the elevated verb (boundVia = bob)".into(),
@@ -8874,7 +9019,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let pol = any(c).send("GET", "/v1/dgds:act/policy", &[("authorization", ah)], None)?;
                 status(&pol, 200)?;
                 let ha = [("authorization", ah), ("content-type", "application/json")];
-                status(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?, 204)?;
+                policy_written(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?)?;
                 status(&any(c).send("POST", "/v1/dgds:act", &[("authorization", bh)], Some(b"x"))?, 200)?;
                 let n2 = read_n(c, ah, "dgds")?;
                 std::thread::sleep(std::time::Duration::from_secs(quiet));
@@ -9249,33 +9394,46 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 // ---- reporting ------------------------------------------------------------
 
-fn report_and_exit(records: &[Record]) {
+fn report_and_exit(records: &[Record], format: Format) {
+    use std::io::IsTerminal as _;
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
-    let timing = std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
-    println!();
+    let text = format == Format::Text;
+    let timing = text && std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
+    let color = colour(std::io::stdout().is_terminal(), std::env::var_os("NO_COLOR").as_deref());
+    if text {
+        println!();
+    }
     for rec in records {
-        let (tag, detail) = match &rec.outcome {
+        // (result, SGR colour, reason, the table's decoration of the reason)
+        let (name, sgr, detail, shown) = match &rec.outcome {
             Outcome::Pass => {
                 pass += 1;
-                ("\x1b[32mPASS\x1b[0m", String::new())
+                ("PASS", "32", None, String::new())
             }
             Outcome::Fail(m) => {
                 fail += 1;
-                ("\x1b[31mFAIL\x1b[0m", format!(" — {m}"))
+                ("FAIL", "31", Some(m), format!(" — {m}"))
             }
             Outcome::Skip(m) => {
                 skip += 1;
-                ("\x1b[90mSKIP\x1b[0m", format!(" ({m})"))
+                ("SKIP", "90", Some(m), format!(" ({m})"))
             }
             Outcome::Warn(m) => {
                 warn += 1;
-                ("\x1b[33mWARN\x1b[0m", format!(" — {m}"))
+                ("WARN", "33", Some(m), format!(" — {m}"))
             }
         };
+        if !text {
+            println!("{}", serde_json::json!({"id": rec.id, "result": name, "detail": detail}));
+            continue;
+        }
+        let tag = if color { format!("\x1b[{sgr}m{name}\x1b[0m") } else { name.to_string() };
         let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
-        println!("  {tag} {:<13} {:<22}{detail}{took}", rec.id, rec.label);
+        println!("  {tag} {:<13} {:<22}{shown}{took}", rec.id, rec.label);
     }
-    println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    if text {
+        println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    }
     if timing {
         let mut slow: Vec<&Record> = records.iter().collect();
         slow.sort_by_key(|r| std::cmp::Reverse(r.ms));

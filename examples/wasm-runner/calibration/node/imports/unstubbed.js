@@ -1,0 +1,9 @@
+// Imports no calibration verb calls: any call is a driver bug, so it throws.
+const refuse = (name) => () => { throw new Error(`calibration stub: ${name} was called`); };
+const family = (iface, names) => Object.fromEntries(names.map((n) => [n, refuse(`${iface}.${n}`)]));
+export const event = family('event', ['publish']);
+export const identity = family('identity', ['actor', 'claim', 'groups', 'invoker', 'isAnonymous', 'roles', 'scopes', 'subject']);
+export const llm = family('llm', ['complete']);
+export const request = family('request', ['header', 'method']);
+export const response = family('response', ['setContentType', 'setHeader', 'setStatus']);
+export const object = family('object', ['get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'remove', 'removeAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'shape', 'shapeAt']);

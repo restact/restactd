@@ -19,9 +19,10 @@
 //! * `fn skips_for_token(profile: Profile, token: &str, advertised: &HashSet<String>) -> bool`:
 //!   whether a check gated on `token` is skipped as unadvertised (today: `!advertised.contains`).
 //! * `enum Profile { Full, Core }` (`Copy`, `PartialEq`, `Debug`), `Profile::includes(self, id)`,
-//!   and `fn parse_args(args: &[String]) -> Result<Profile, String>` (argv without the program
-//!   name): no args is `Full`; `--profile core` is `Core`; an unknown profile value, a missing
-//!   value or an unknown flag is an `Err` that names the offending text.
+//!   and `fn parse_args(args: &[String]) -> Result<(Profile, Format), String>` (argv without the
+//!   program name): no args is `(Full, Text)`; `--profile core` is `Core`; `--format json` is
+//!   `Json` (#1447); an unknown profile or format value, a missing value or an unknown flag is an
+//!   `Err` that names the offending text.
 //!
 //! The headings below were generated once from the split drafts at stackumi/restact-specs commit
 //! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
@@ -29,7 +30,7 @@
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
 //! later is added here with the check that maps to it.
 
-use crate::{check_doc, check_label, missing_core_tokens, parse_args, skips_for_token, Doc, Profile, CHECK_DOCS, CORE_TOKENS};
+use crate::{check_doc, check_label, colour, missing_core_tokens, parse_args, skips_for_token, Doc, Format, Profile, CHECK_DOCS, CORE_TOKENS};
 use std::collections::HashSet;
 
 const SPEC_HEADINGS: &[(&str, &[&str])] = &[
@@ -258,6 +259,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/VND-EXEC",
     "AUTHZ/VND-EXEC-COMPOSE",
     "AUTHZ/VND-HIDDEN",
+    "COMPOSE/CALLS-COMMA",
+    "COMPOSE/EDGE-KIND",
     "COMPOSE/PATTERN-RAO",
     "CONS/ATOMIC-DISCARD",
     "CORE/ADDR-01",
@@ -403,6 +406,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-MCP-RESPONSE",
     "OPT/HTTPV-REQUEST-ACCESS",
     "OPT/HTTPV-REQUEST-FRAMES",
+    "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS",
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
@@ -715,12 +719,12 @@ fn the_table_spans_the_documents_the_checks_cover() {
 
 #[test]
 fn no_arguments_is_the_full_run() {
-    assert_eq!(parse_args(&[]), Ok(Profile::Full));
+    assert_eq!(parse_args(&[]), Ok((Profile::Full, Format::Text)));
 }
 
 #[test]
 fn profile_core_is_accepted() {
-    assert_eq!(parse_args(&args(&["--profile", "core"])), Ok(Profile::Core));
+    assert_eq!(parse_args(&args(&["--profile", "core"])), Ok((Profile::Core, Format::Text)));
 }
 
 #[test]
@@ -738,6 +742,29 @@ fn a_profile_flag_without_a_value_is_rejected() {
 fn an_unknown_flag_is_rejected_and_named() {
     let e = parse_args(&args(&["--no-such-flag"])).expect_err("an unknown flag is a usage error");
     assert!(e.contains("--no-such-flag"), "{e}");
+}
+
+#[test]
+fn format_json_is_accepted_with_or_without_a_profile() {
+    assert_eq!(parse_args(&args(&["--format", "json"])), Ok((Profile::Full, Format::Json)));
+    assert_eq!(parse_args(&args(&["--format", "text"])), Ok((Profile::Full, Format::Text)));
+    assert_eq!(parse_args(&args(&["--format", "json", "--profile", "core"])), Ok((Profile::Core, Format::Json)));
+}
+
+#[test]
+fn an_unknown_or_missing_format_is_rejected() {
+    let e = parse_args(&args(&["--format", "xml"])).expect_err("an unknown format is a usage error");
+    assert!(e.contains("xml"), "the error names the bad format: {e}");
+    assert!(parse_args(&args(&["--format"])).is_err());
+}
+
+#[test]
+fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
+    use std::ffi::OsStr;
+    assert!(!colour(false, None), "a pipe gets no colour");
+    assert!(colour(true, None), "a terminal gets colour");
+    assert!(colour(true, Some(OsStr::new(""))), "an empty NO_COLOR is unset (no-color.org)");
+    assert!(!colour(true, Some(OsStr::new("1"))), "a set NO_COLOR turns colour off");
 }
 
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
@@ -863,7 +890,7 @@ fn only_restactd_rows_are_exempt_from_the_heading_rule() {
 
 /// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00` that
 /// states the rule it asserts.
-const HTTP_VERB_ROWS: [(&str, &str); 21] = [
+const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
     ("OPT/HTTPV-CACHING", "Caching and validators"),
@@ -882,6 +909,7 @@ const HTTP_VERB_ROWS: [(&str, &str); 21] = [
     ("OPT/HTTPV-MCP-RESPONSE", "Other entries"),
     ("OPT/HTTPV-REQUEST-ACCESS", "Request access"),
     ("OPT/HTTPV-REQUEST-FRAMES", "Request access"),
+    ("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "The guest contract"),
     ("OPT/HTTPV-SETTER-STICKY", "The guest contract"),
     ("OPT/HTTPV-STATUS-BASELINE", "Status"),
     ("OPT/HTTPV-STATUS-REFUSED", "Status"),
