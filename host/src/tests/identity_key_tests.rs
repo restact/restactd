@@ -319,6 +319,7 @@ impl Store for RacedStore {
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> { self.inner.put_blob(sha256, bytes) }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> { self.inner.put_data_blob(sha256, bytes, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(sha256) }
