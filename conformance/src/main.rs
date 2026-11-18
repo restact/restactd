@@ -3510,6 +3510,24 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 504).and_then(|_| contains(&r.body, "timeout"))
     });
 
+    // A script engine that runs out of heap is the verb exceeding its memory limit: 507, not a script
+    // error. The draft names the memory limit but not a script heap, so this is a SHOULD. The
+    // verb's `mem_mb` bounds a server that has no separate script heap, so the probe cannot hang.
+    if r.features.contains("source-languages") {
+        r.run("CORE/LIM-05", Should, |c| {
+            let src = br#"function invoke(i){ var keep = []; for (var k = 0; k < 512; k++) { keep.push('x'.repeat(1048576) + k); } return String(keep.length); }"#;
+            let hs = [("content-type", "text/javascript")];
+            status(
+                &c.send("POST", "/v1/modules?verb=conflim5:heap&kind=action&lang=text/javascript&wall_ms=30000&mem_mb=16", &hs, Some(src))?,
+                201,
+            )?;
+            let r = c.send("POST", "/v1/conflim5:heap", &[], Some(b"x"))?;
+            status(&r, 507).and_then(|_| contains(&r.body, "memory-limit"))
+        });
+    } else {
+        r.skip("CORE/LIM-05", "needs a JS source tier to author the probe verb");
+    }
+
     // Composition depth bound → 508 (distinct from the cycle path). Draft
     // §Composition rule 4.
     r.run("OPT/COMP-05", Optional("composition"), |c| {

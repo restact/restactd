@@ -82,11 +82,12 @@ fn guest_code(r: &Outcome) -> (String, String) {
     }
 }
 
-/// Heap exhaustion answers what it answers with no cap: the engine's `script-error`, out of memory.
+/// Heap exhaustion is the verb's memory limit: the runner's `memory-limit` with its fixed text, never the
+/// engine's `script-error` and never a message the script could have written.
 fn assert_out_of_memory(r: &Outcome, what: &str) {
     let (code, message) = guest_code(r);
-    assert_eq!(code, "script-error", "{what}: {message}");
-    assert!(message.contains("out of memory"), "{what}: not an out-of-memory error: {message}");
+    assert_eq!(code, "memory-limit", "{what}: {message}");
+    assert!(message.contains("heap limit exceeded"), "{what}: not the runner's heap-limit text: {message}");
 }
 
 fn assert_frame_error(r: &Outcome, what: &str) {
@@ -321,4 +322,31 @@ fn growth_past_the_runner_maximum_is_a_memory_limit() {
         return;
     };
     assert!(matches!(r[0], Err(InvokeError::OutOfMemory)), "an 80 MiB input must end in memory-limit, got {:?}", r[0]);
+}
+
+/// A store limit that binds before the runner's own 24 MiB cap refuses the linear-memory grow: the call
+/// is still the memory limit, and the store's `oom` flag says the limiter refused it.
+#[test]
+fn a_store_limit_under_the_heap_cap_is_a_memory_limit_with_oom_set() {
+    let Some(r) = run_frames_flagged(16 * MIB, vec![uncapped_frame(frame::FRAME_RUN, &retains(30))]) else {
+        return;
+    };
+    let (outcome, oom) = &r[0];
+    let (code, message) = guest_code(outcome);
+    assert_eq!(code, "memory-limit", "{message}");
+    assert!(*oom, "the store limit refused the grow, so `oom` is set");
+}
+
+/// Guard: a script that only writes the engine's out-of-memory text raised nothing, so it stays its own
+/// `script-error`, at the default store limit and under a cap.
+#[test]
+fn a_forged_out_of_memory_text_stays_a_script_error() {
+    let script = "function invoke(i) { throw new Error('out of memory'); }";
+    let Some(r) = run_frames(vec![uncapped_frame(frame::FRAME_RUN, script), capped_frame(frame::FRAME_RUN, FLOOR, script, b"")]) else {
+        return;
+    };
+    for out in &r {
+        let (code, message) = guest_code(out);
+        assert_eq!(code, "script-error", "{message}");
+    }
 }

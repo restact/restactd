@@ -250,6 +250,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/LIM-01" Core "Resource Limits";
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";
+    "CORE/LIM-05" Core "Resource Limits";
     "CORE/METH-01" Core "HTTP Method Semantics";
     "CORE/METH-02" Core "HTTP Method Semantics";
     "CORE/METH-03" Core "HTTP Method Semantics";

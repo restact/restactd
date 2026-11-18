@@ -41,8 +41,13 @@
 //! guests an empty environment, so the built-in cap always applies there.
 #[allow(warnings)]
 mod bindings;
+mod heap;
+#[cfg(test)]
+mod heap_alloc_tests;
 #[cfg(test)]
 mod heap_cap_tests;
+#[cfg(test)]
+mod heap_code_tests;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
