@@ -2699,6 +2699,12 @@ fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
     )
     .expect("objects.json");
     write_state_file(dir.path(), path, content);
+    // A store with data needs its identity key to boot (ADR-0173 D3); a store from before the key has none.
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.path().join("identity.key")).expect("identity.key");
+        std::io::Write::write_all(&mut f, &[0x42u8; 32]).expect("write identity.key");
+    }
     dir
 }
 
@@ -2959,4 +2965,67 @@ fn sec_947_isolation_atomic_commit_store_failure_answers_unavailable() {
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, "things/plain", NOT_JSON);
     assert_unavailable(host.post("things/plain:touch", ""));
+}
+
+// ADR-0173 D3: no boot line prints the identity key, in any encoding, in either log format.
+
+/// Every spelling of `key` a log line could carry.
+fn key_spellings(key: &[u8]) -> Vec<String> {
+    use base64::Engine;
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    vec![
+        hex,
+        base64::engine::general_purpose::STANDARD.encode(key),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
+        format!("{key:?}"),
+    ]
+}
+
+/// Boot over `data_dir` (a key seeded first when `seed` is set), then check the host held a 32-octet key
+/// and that neither stream carries it.
+fn boot_never_prints_the_identity_key(seed: Option<[u8; 32]>, env: &[(&str, &str)], json: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let data = private_tempdir::private_tempdir();
+    let key_path = data.path().join("identity.key");
+    if let Some(k) = seed {
+        std::fs::create_dir_all(data.path().join("store")).unwrap();
+        std::fs::write(&key_path, k).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut vars: Vec<(&str, &str)> = env.to_vec();
+    if json {
+        vars.push(("RESTACT_LOG_FORMAT", "json"));
+    }
+    let host = HostProc::start_at(data.path(), &vars);
+    let err = host.stderr_when(|_| true);
+    let out = host.stdout_when(|_| true);
+    let key = std::fs::read(&key_path).expect("the host holds an identity key after boot");
+    assert_eq!(key.len(), 32);
+    if let Some(k) = seed {
+        assert_eq!(key, k.to_vec(), "a seeded key is kept, not replaced");
+    }
+    for s in key_spellings(&key) {
+        assert!(!err.contains(&s) && !out.contains(&s), "a boot stream carries the identity key ({s})\nstderr: {err}\nstdout: {out}");
+    }
+}
+
+#[test]
+fn sec_identity_key_fresh_boot_never_prints_the_key() {
+    boot_never_prints_the_identity_key(None, &[], false);
+}
+
+#[test]
+fn sec_identity_key_fresh_boot_never_prints_the_key_in_json_logs() {
+    boot_never_prints_the_identity_key(None, &[], true);
+}
+
+#[test]
+fn sec_identity_key_seeded_boot_never_prints_the_key() {
+    let seed: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+    boot_never_prints_the_identity_key(Some(seed), &[], false);
+}
+
+#[test]
+fn sec_identity_key_disclosing_boot_never_prints_the_key() {
+    boot_never_prints_the_identity_key(None, &[("RESTACT_IDENTITY_DISCLOSE_REAL", "1")], false);
 }

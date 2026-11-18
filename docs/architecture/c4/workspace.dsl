@@ -39,6 +39,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
                 }
                 group "Execution engine" {
+                    identity = component "identity" "Pairwise caller identity: the keyed derivation a verb sees in place of a real subject, the key id that…" "Rust module" "Component"
                     registry = component "registry" "In-memory verb registry." "Rust module" "Component"
                     wasm_exec = component "wasm_exec" "The in-process Wasmtime executor: deploys components and runs verbs under fuel, memory and time limits." "Rust module" "Component"
                 }
@@ -275,6 +276,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_http_verb_sync = restactd.host.http_verb -> restactd.host.sync "uses" "" "Minor"
         r_http_verb_wasm_exec = restactd.host.http_verb -> restactd.host.wasm_exec "uses"
         r_http_verb_webhook_replay = restactd.host.http_verb -> restactd.host.webhook_replay "uses" "" "Minor"
+        r_identity_boot = restactd.host.identity -> restactd.host.boot "uses" "" "Minor"
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_http_verb = restactd.host.invoke -> restactd.host.http_verb "uses"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
@@ -341,6 +343,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_coordinator = restactd.host.pg -> restactd.host.coordinator "uses" "" "Minor"
         r_pg_events = restactd.host.pg -> restactd.host.events "uses" "" "Minor"
         r_pg_http_verb = restactd.host.pg -> restactd.host.http_verb "uses" "" "Minor"
+        r_pg_identity = restactd.host.pg -> restactd.host.identity "uses" "" "Minor"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
         r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
@@ -632,6 +635,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.egress
             include restactd.host.executors
             include restactd.host.http_verb
+            include restactd.host.identity
             include restactd.host.management
             include restactd.host.policy
             include restactd.host.process_exec

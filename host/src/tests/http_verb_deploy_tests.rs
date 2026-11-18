@@ -1001,3 +1001,74 @@ async fn a_policy_write_keeps_the_declaration_of_a_script_verb() {
         assert_eq!(record(&st, &route).expect("record").http, Some(before), "[{}] PUT :policy keeps a script verb's declaration", be.name);
     }
 }
+
+// ---- a component that imports the HTTP interfaces never sits under a plain record ---------------
+
+/// A state whose executor advertises `verb-http-handler`, so an HTTP import is granted rather than 403.
+fn advertising(store: Arc<dyn Store>) -> Arc<AppState> {
+    let st = state_on(store, http_ceiling(&["x-a"], &[]));
+    crate::discovery::refresh_advertised_features(&st);
+    st
+}
+
+fn importing_response() -> Vec<u8> {
+    crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/response@0.1.0" (instance))"#)
+}
+
+fn assert_refused_naming_http(r: &R, what: &str) {
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: {}", r.text);
+    assert_eq!(r.json["restact_code"], "invalid-input", "{what}: {}", r.text);
+    assert!(r.json["detail"].as_str().unwrap_or("").contains("http"), "{what}: the detail names http: {}", r.text);
+}
+
+// The control is the same upload under `http=true`, so the refusal is the missing declaration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_replacement_that_imports_response_without_http_is_refused() {
+    for be in backends() {
+        let st = advertising(be.store.clone());
+        let tok = token("alice");
+        let route = format!("{}:plainput", uniq("t3"));
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=function")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup: {}", be.name, r.text);
+        let before = record(&st, &route).expect("record");
+        assert!(before.http.is_none(), "[{}] setup is a plain record", be.name);
+
+        let r = send(&st, "PUT", &format!("/v1/{route}/code"), &tok, "application/wasm", importing_response()).await;
+        assert_refused_naming_http(&r, &format!("[{}] PUT :code", be.name));
+        let after = record(&st, &route).expect("record");
+        assert_eq!(after.sha256, before.sha256, "[{}] the refused replacement changed nothing", be.name);
+
+        let ctl = format!("{}:declared", uniq("t3"));
+        let r = send(&st, "POST", &format!("/v1/modules?verb={ctl}&kind=function&http=true"), &tok, "application/wasm", importing_response()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] control: the same component deploys under http=true: {}", be.name, r.text);
+    }
+}
+
+// A redeploy without `http` redeclares the record, so history still holds the HTTP component.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_to_http_code_under_a_plain_record_is_refused() {
+    for be in backends() {
+        let st = advertising(be.store.clone());
+        let tok = token("alice");
+        let route = format!("{}:plainrb", uniq("t3"));
+        let r = send(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&http=true"), &tok, "application/wasm", importing_response()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] v1: {}", be.name, r.text);
+        let v1 = record(&st, &route).expect("record");
+        assert!(v1.http.is_some(), "[{}] v1 is an HTTP verb", be.name);
+
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=function")).await;
+        assert!(r.status.is_success(), "[{}] v2 redeclares without http: {} {}", be.name, r.status, r.text);
+        let v2 = record(&st, &route).expect("record");
+        assert!(v2.http.is_none(), "[{}] v2 is a plain record", be.name);
+        assert_ne!(v2.sha256, v1.sha256, "[{}] v2 is other code", be.name);
+
+        let hist = send(&st, "GET", &format!("/v1/{route}/history"), &tok, "application/json", Vec::new()).await;
+        assert!(hist.text.contains(&v1.sha256), "[{}] the history holds v1, so the rollback below is a real attempt: {}", be.name, hist.text);
+        let body = serde_json::json!({ "sha256": v1.sha256 }).to_string();
+        let r = send(&st, "POST", &format!("/v1/{route}/rollback"), &tok, "application/json", body.into_bytes()).await;
+        assert_refused_naming_http(&r, &format!("[{}] rollback", be.name));
+        let after = record(&st, &route).expect("record");
+        assert_eq!(after.sha256, v2.sha256, "[{}] the record is still v2", be.name);
+        assert!(after.http.is_none(), "[{}] still plain", be.name);
+    }
+}

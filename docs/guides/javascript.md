@@ -153,6 +153,7 @@ The `obj` object has these methods:
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. |
+| `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix. See [Store and query object data](object-data.md). |
@@ -168,7 +169,7 @@ function invoke(input) {
 
 ## Read the caller
 
-`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under.
+`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under. By default `caller.subject()` is an opaque pairwise identifier (stable per user per verb owner), `caller.claim()` returns `undefined` except for operator-listed names, and `caller.subjectKind()` tells you which form you have (`"pairwise"` or `"real"`). To record the real subject, call `obj.setSubject(name)`. An older runner lacks `subjectKind`, `setSubject` and `setSubjectAt`; rebuild it with `scripts/build-js-runner.sh`.
 
 ```js
 function invoke(input) {
@@ -178,19 +179,19 @@ function invoke(input) {
     roles: caller.roles(),
     scopes: caller.scopes(),
     groups: caller.groups(),
-    dept: caller.claim("dept"),
+    kind: caller.subjectKind(),
   };
 }
 ```
 
-On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]` and `dept: "eng"`:
+On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]`:
 
 ```sh
 curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```
 
 ```json
-{"subject":"alice","anonymous":false,"roles":["editor"],"scopes":[],"groups":[],"dept":"eng"}
+{"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","anonymous":false,"roles":["editor"],"scopes":[],"groups":[],"kind":"pairwise"}
 ```
 
 [Add authentication](authentication.md) shows how to configure tokens. [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.

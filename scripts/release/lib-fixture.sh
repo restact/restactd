@@ -5,6 +5,8 @@
 #   fx_changelog_file PATH KIND      write a fixture CHANGELOG.md of one KIND (see below)
 #   fx_repo TMP NAME WS_VERSION KIND a work repo + bare origin, on `main`, pushed and fetched;
 #                                    prints the work repo's path
+#   fx_pins_file PATH TAG REV X A D  write a restact-pins.env: a short header and the five assignments (values verbatim)
+#   fx_pins REPO TAG REV X A D       fx_pins_file into REPO's tree, committed, pushed and fetched
 #
 # KINDs of CHANGELOG:
 #   final        empty [Unreleased], a non-empty [0.1.0] section, an older [0.0.9]
@@ -40,6 +42,24 @@ fx_changelog_file() { # PATH KIND
       *) echo "fx_changelog_file: unknown kind $kind" >&2; return 1 ;;
     esac
   } > "$f"
+}
+
+FX_PINS_REL=plugins/restact-client/mcp/restact-pins.env
+fx_pins_file() { # PATH TAG REV X86_LINUX ARM_LINUX ARM_DARWIN : the values are written as given, quoted
+  mkdir -p "$(dirname "$1")"
+  {
+    printf '# Pinned restact release for the restact-client plugin MCP bootstrap (fixture copy).\n\n'
+    printf 'RESTACT_MCP_RELEASE_TAG="%s"            # empty means no release yet\n' "$2"
+    printf 'RESTACT_MCP_RELEASE_REV="%s"\n' "$3"
+    printf 'SHA256_X86_64_UNKNOWN_LINUX_GNU="%s"\n' "$4"
+    printf 'SHA256_AARCH64_UNKNOWN_LINUX_GNU="%s"\n' "$5"
+    printf 'SHA256_AARCH64_APPLE_DARWIN="%s"\n' "$6"
+  } > "$1"
+}
+fx_pins() { # REPO TAG REV X86_LINUX ARM_LINUX ARM_DARWIN : a pins commit on main, pushed
+  fx_pins_file "$1/$FX_PINS_REL" "$2" "$3" "$4" "$5" "$6"
+  ( cd "$1" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "pins" \
+    && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
 }
 
 fx_tree() { # DIR WS_VERSION KIND : a lockstep workspace the real bump-version.sh --check accepts
@@ -87,6 +107,7 @@ dependencies = [
 ]
 LOCK
   fx_changelog_file "$d/CHANGELOG.md" "$kind"
+  fx_pins_file "$d/$FX_PINS_REL" "" "" "" "" ""
   printf '[package]\nname = "restact-sdk"\nversion = "%s"\nedition = "2021"\n' "$s" > "$d/sdk/rust/Cargo.toml"
   printf '# Changelog\n\n## [Unreleased]\n\n- An SDK entry.\n' > "$d/sdk/rust/CHANGELOG.md"
   for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-sdk examples/bytes-sdk examples/http-sdk; do

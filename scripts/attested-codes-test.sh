@@ -192,7 +192,8 @@ say "In-process"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 || exit 1
 matrix inproc
 say "Under process isolation"
-start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_ISOLATION=process || exit 1
+# Dumpable, so host_env_cap_cell can read the parent's environment back.
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1 || exit 1
 matrix isolation
 
 # A real quota 429 keeps Retry-After, on both backends.

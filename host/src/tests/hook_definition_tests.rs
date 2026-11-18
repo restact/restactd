@@ -161,7 +161,8 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
         // Control: with nothing swapped in, bob's definition fires, as bob.
         crate::wasm_exec::fire_hook(exec.ctx(), &o1, "onChange", serde_json::json!({"object": o1}), None, None);
         let h = hits().await;
-        assert!(h.contains(&format!("\"{}\":\"bob\"", key("orig", &o1))), "control: bob's hook fires as bob: {h}");
+        let pw = |o: &str, c: &str| crate::tests::test_support::pw(b.store.as_ref(), o, c);
+        assert!(h.contains(&format!("\"{}\":\"{}\"", key("orig", &o1), pw("bob", "bob"))), "control: bob's hook fires as bob: {h}");
 
         // Arm the seam: carol deploys a more specific hook after the lookup.
         let near = format!("{root}/b/{{id}}:onChange");
@@ -181,7 +182,7 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
         // The swapped-in definition is live: it fires on the next write, under its own owner.
         crate::wasm_exec::fire_hook(exec.ctx(), &o2, "onChange", serde_json::json!({"object": o2}), None, None);
         let h = hits().await;
-        assert!(h.contains(&format!("\"{}\":\"carol\"", key("swap", &o2))), "the new hook fires on the next write, as carol: {h}");
+        assert!(h.contains(&format!("\"{}\":\"{}\"", key("swap", &o2), pw("carol", "carol"))), "the new hook fires on the next write, as carol: {h}");
     }
 }
 
@@ -249,7 +250,8 @@ async fn an_invocation_runs_the_definition_its_kind_was_checked_against() {
             let out = run(Some(VerbKind::Action), &route).expect("action invoke");
             assert_eq!(String::from_utf8_lossy(&out), "ran", "control: the swapped-in action is deployed");
             let h = hits().await;
-            assert!(h.contains(&format!("\"{}\":\"alice\"", key("swap", "direct"))), "the action writes its marker when invoked as an action: {h}");
+            let swap_as_alice = crate::tests::test_support::pw(b.store.as_ref(), "carol", "alice");
+            assert!(h.contains(&format!("\"{}\":\"{swap_as_alice}\"", key("swap", "direct"))), "the action writes its marker when invoked as an action: {h}");
         }
     }
 }
