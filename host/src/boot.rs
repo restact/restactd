@@ -999,7 +999,7 @@ pub(crate) fn pg_extra_read(
 }
 
 /// A libpq variable as sqlx reads it (`var(..).ok()`): an empty value is `Some("")`, unlike `env_opt`.
-#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
+#[cfg(feature = "postgres")]
 fn pg_raw_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
