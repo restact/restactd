@@ -1,22 +1,26 @@
 ---
 status: accepted
-amends: [27, 84, 109, 125]
+amends: [27, 52, 84, 109, 125]
 summary: >-
-  By default a verb reads a pairwise subject: HMAC-SHA-256 under a server-held key over the frame's
-  verb owner and runs-as subject, base64url, 43 characters, the same for every verb of one owner.
-  claim() returns none except operator-listed names. RESTACT_IDENTITY_DISCLOSE_REAL restores the
-  real identity (identity-real). set-subject writes the real subject for prop: matchers.
+  A verb reads a pairwise subject by default: HMAC-SHA-256 under a server-held key over the frame's verb
+  owner and runs-as subject. claim() returns only operator-listed names. RESTACT_IDENTITY_DISCLOSE_REAL
+  restores real identities. Native verbs read the same values; real_* accessors give server code the real one.
 ---
 # ADR-0173 — Pairwise caller identity by default (restactd#1495)
 
 **Status.** Proposed 2026-11-15; accepted 2026-11-16 (approved by Nathan Byrd with the plan, including D3's key id). **Amends:** ADR-0027 (Sub-decision 1 is superseded in its disclosure stance;
 the interface stays ambient), ADR-0084 (the value form of `invoker()`), ADR-0109 D11 (the value form of `actor()`, the fixed string `delegated`,
-and its native-verb parity sentence), ADR-0125 D3 (one more store artifact, one more entry a data directory may hold).
+and its native-verb parity sentence, which D9 now restores), ADR-0052 §2 (the `NativeCtx` identity accessors), ADR-0125 D3 (one more store artifact, one more entry a data directory may hold).
 **Feature tokens:** `identity-subject-kind` (always advertised with `caller-identity`), `identity-real` (advertised
 only when the operator discloses), `object-set-subject` (always advertised). **Driven by:** restactd#1495, which
 implements stackumi/restact#150 (merged as stackumi/restact#152) and stackumi/restact#155 (merged as
 stackumi/restact#156). **Relates to:** [restact#151](https://github.com/stackumi/restact/issues/151), decided by
 [restact#162](https://github.com/stackumi/restact/pull/162) (hook input and event payloads carry real subjects, D11), stackumi/restact-js#100 (the JavaScript host re-pins the runner that bridges `subject-kind`).
+
+**Amended** on 2026-11-18: native verbs read pairwise values by default and the real identity only through
+`real_*` accessors, so a native verb's output no longer carries the real subject to a verb that composes it (D9
+replaced; Alternatives, Consequences, Channel reach and Residual risk follow). Ruled by Christopher Byrd,
+2026-11-17. This also amends ADR-0052 §2.
 
 **Amended** on 2026-11-17: `actor()` reads the fixed string `delegated` when the host does not disclose, never a pairwise form,
 and needs no key (so it no longer traps); the Delegation draft's value-form rule is the source (approved by Christopher Byrd,
@@ -300,13 +304,37 @@ or row. Hiding the caller's subject from `WireRequest` would cost a re-architect
 holds: the guest-facing surface is pairwise on both backends by construction, and the key is not in the worker's
 environment. OS-level confinement of the worker, where the intent becomes achievable, is a follow-up issue.
 
-### D9. Native verbs read the real identity
+### D9. Native verbs read what guest verbs read
 
-`NativeCtx` (`host/src/wasm_exec/native.rs:122-168`) is the server's own code, registered by the embedder, and already
-exposes the whole `Principal` (`principal()`). Its `subject()`, `claim()`, `invoker()` and `actor()` stay real. The
-draft's rule is about what the `identity` interface gives a verb whose author the caller did not choose; a native verb
-does not use the interface. This amends ADR-0109 D11's sentence "native verbs see what guest verbs see": they see the
-same frames, in real form. A native verb that composes an uploaded verb gives that verb's frame pairwise values as usual.
+`NativeCtx` (`host/src/wasm_exec/native.rs`) answers each identity accessor the way the `identity` interface answers
+a guest in the same frame (D4): `subject()` and a granted `invoker()` are pairwise over the native verb's own owner
+(its `NativeVerbSpec` policy owner, `HostState.owner`), `claim()` passes only operator-listed names (D5),
+`actor()` reads `delegated`, and all of them read real values when the operator discloses (D1). The reason is
+composition: whatever a native verb returns reaches every verb that may compose it, so a native verb that returned
+the real subject handed it to uploaded code, as the demo `sys:objects` did. Keying on the native verb's own owner
+keeps D4's rule that a frame's values depend on the verb that runs in it: a native verb and an uploaded verb of one
+owner read one identifier for a caller, and a native verb recognizes a caller the same way whichever verb composed
+it.
+
+Server code keeps the real identity under names that say so: `real_subject()`, `real_claim()`, `real_invoker()`
+(still gated by `invoker_grant`), `real_actor()` and `real_principal()`, the old `principal()`, renamed so that
+`principal().subject` is not a way round the default. Their documentation says the value is for server-side use
+and must never reach a verb an untrusted party wrote: not its output, a property such a verb may read, an event, or
+a composed input. A native verb that names its caller for a `prop:` matcher uses `set_subject` or `set_subject_at`
+(D7). `header()` stays raw; an identity-bearing header falls under the same rule.
+
+`subject()` and `invoker()` return a `Result`. With no key and no disclosure (a fault, after D3) they return
+`internal`, and the invocation fails with `internal` even if the handler ignores the error, so a fault never becomes
+a real value or a misleading none, just as a guest's trap cannot. An anonymous principal reads none and needs no key.
+
+Stock native verbs are owned by `anonymous` and read D2's anonymous-owner form. No credential can name `anonymous`
+and `restactd reown` cannot give a verb to it, so that namespace is shared only with verbs that anonymous callers
+deployed while a host ran without authentication. Changing a native verb's owner in code changes the identifiers it
+reads, as a reown does.
+
+This restores ADR-0109 D11's sentence "native verbs see what guest verbs see", which this ADR first amended, and
+ADR-0052 §2's single implementation of the identity capability. A native verb that composes an uploaded verb gives
+that verb's frame its own pairwise values, as before.
 
 ### D10. No guest-visible detail names a principal
 
@@ -379,8 +407,23 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   answer by construction.
 - **Withholding lists for roles, scopes and groups now.** The draft makes them a MAY and the issue's tests do not need
   them; deferred to a follow-up issue so this change stays one decision.
-- **Native verbs read pairwise values too.** They already hold the whole principal; making four accessors pairwise would
-  protect nothing and break embedders that audit by subject.
+- **Native verbs read the real identity** (D9 until 2026-11-18). Server code needs no protection from itself, but
+  what a native verb returns is read by every verb that may compose it, so the real subject reached uploaded code
+  through `sys:objects`.
+- **Pairwise over the composing verb's owner.** A composer would learn nothing from a native verb's output, but the
+  native verb would see one caller as a different identifier on each path: a per-caller limit it keeps resets when
+  the caller composes it through a verb of their own, data it stores under `subject()` carries a composer's
+  identifiers to other readers, and the rule would depend on the call path, which D4 avoids.
+- **Pairwise over the root frame's owner.** An intermediate verb would read the root owner's identifier for the
+  caller, a link across two owners the caller never made.
+- **A namespace per native route, or one fixed owner for all native verbs.** Changes D2's derivation, which a second
+  implementation matches byte for byte, and breaks parity with uploaded verbs of the same owner; composers of one
+  route still share its identifier.
+- **A `NativeVerbSpec` flag that makes one verb's accessors real.** The flag at the registration site would change
+  what `subject()` means at the call site; a `real_` name is visible where the value is used.
+- **Keep `principal()` with a pairwise subject.** A `Principal` with a substituted subject, handed to a policy check,
+  could match a `sub:` matcher naming a different person whose real subject is that string.
+- **Answer none, not an error, with no key.** A misleading none, which D4 refuses for guests.
 ## Consequences
 
 - **Every verb's per-caller data keyed by `subject()` stops matching** on a host that upgrades with disclosure off: the
@@ -403,6 +446,12 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   pairwise identifiers (the draft scopes identifiers to the verb's owner, not its author).
 - Running PostgreSQL nodes do not re-read the key id, so after a `--replace` while nodes run, two nodes can give one
   caller different identifiers until each restarts. A follow-up issue tracks it.
+- The embedding API changes: `NativeCtx::subject()` and `invoker()` return `Result`, `principal()` is now
+  `real_principal()`, and `claim()` and `actor()` return less with no compile error. A native verb that audits or
+  keys server-side records by the real subject switches to `real_subject()`; one whose identifier a verb may read
+  keeps `subject()`. No alias is kept.
+- Native verb outputs that carry `subject()` change value; the demo `sys:objects` returns the caller's identifier
+  for owner `anonymous`.
 - After release, the registry rows `identity-subject-kind`, `identity-real` and `object-set-subject` move from
   `reserved` to `provisional`, and concepts.md loses its "the reference host does not yet do this" notes
   (a stackumi/restact PR).
@@ -428,12 +477,12 @@ the setting:
 
 - **HTTP API:** discovery gains `identity-subject-kind` and `object-set-subject`, and `identity-real` when disclosing.
   No route, status or body shape changes, except refusal detail text from the shared write core (D10). Verb outputs
-  that echo `subject()` change value.
+  that echo `subject()` change value. Native verb outputs that echo `subject()` change value too (the demo `sys:objects`).
 - **`restact mcp` bridge:** no code change; it builds tools from discovery. Its embedded authoring guide
   (`cli/src/mcp/guide/authoring-js.md`, compiled into the bridge) describes `caller.subject()` and gains
   `subjectKind`/`setSubject`. Its `m11-context` suite reads `subject()` to prove which token was sent.
 - **`plugins/` skills:** the script-verb contract and discovery cheat-sheets, the `whoami` templates, the policy
-  cheat-sheet's `prop:` pattern (use `setSubject`), and the vendored x-restact schema copies.
+  cheat-sheet's `prop:` pattern (use `setSubject`), the vendored x-restact schema copies and the embed-host skill's `NativeCtx` rows.
 
 ## Residual risk
 
@@ -452,6 +501,13 @@ the setting:
   that agree with each other, so the mismatch is not detected.
 - **A key row edited by hand without its id** makes every node refuse at its next boot. (`--replace` while PostgreSQL
   nodes run is under Consequences.)
+- **A native verb that returns an identifier** gives every verb that composes it the same identifier for a caller,
+  so two owners whose verbs compose one native verb can link that caller, as with any verb that returns its
+  `subject()`. Stock native verbs share the `anonymous` namespace with verbs anonymous callers deployed on an
+  unauthenticated host.
+- **The `real_*` accessors and `header()`** are server code's to misuse: a native verb that returns
+  `real_subject()`, `real_principal()`'s fields or a raw identity header hands the real identity to its composers.
+  The names and their documentation are the only guard.
 - **A forgotten disclosure setting:** a deployment that flips `RESTACT_IDENTITY_DISCLOSE_REAL` changes what every verb
   reads from then on, with no error.
 
@@ -463,6 +519,6 @@ the setting:
 - registries/feature-tokens.md rows `caller-identity`, `identity-subject-kind`, `identity-real`, `object-set-subject`,
   `identity-invoker`, `identity-actor`.
 - ADR-0027, ADR-0039, ADR-0042, ADR-0044, ADR-0046, ADR-0071 A4 (the page-token key pattern), ADR-0084, ADR-0109 D11,
-  ADR-0116, ADR-0119 D3 (a secret on the worker's stdin), ADR-0125.
+  ADR-0052 §2, ADR-0116, ADR-0119 D3 (a secret on the worker's stdin), ADR-0125, ADR-0174 (the keyless `internal` precedent).
 - restactd#1495 and its three comments; stackumi/restact#150, #151, #152, #155, #156; stackumi/restact-js#100.
 - RFC 2104 (HMAC), RFC 4648 §5 (base64url).
