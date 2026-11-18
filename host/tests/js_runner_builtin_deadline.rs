@@ -560,6 +560,31 @@ deadline_cases! {
     deadline_ends_arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1);";
 }
 
+// Builtins whose single call walks an unbounded or heap-sized stretch with no poll: a sparse array-like of length 2**53-1
+// that concat and flat visit one index at a time, a rope that a Map or Set key walks without flattening, and a regexp
+// pattern whose forward named back-references each rescan the whole pattern.
+hot_cases! {
+    arraylike_concat => "[].concat({ length: 2 ** 53 - 1, [Symbol.isConcatSpreadable]: true });";
+    arraylike_flat => "Array.prototype.flat.call({ length: 2 ** 53 - 1 });";
+    // 22 doublings: a rope of 8 Mi characters, hashed leaf by leaf without being flattened.
+    map_has_rope_key_in_a_loop => "var r = 'ab'; for (var i = 0; i < 22; i++) r = r + r; var m = new Map(); for (;;) { m.has(r); }";
+    set_add_rope_key_in_a_loop => "var r = 'ab'; for (var i = 0; i < 22; i++) r = r + r; for (;;) { new Set().add(r); }";
+    // A Map key is hashed on every call; one flat key of 16 Mi characters is a single stretch.
+    map_has_flat_long_key_in_a_loop => "var k = 'x'.repeat(1 << 24), m = new Map(); for (;;) { m.has(k); }";
+    // A string is atomised once, so the loop makes a fresh key each time.
+    property_lookup_fresh_long_keys_in_a_loop => "var o = {}; for (;;) { o['x'.repeat(1 << 20)]; }";
+    regexp_forward_named_back_references => r#"var p = '\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p);"#;
+}
+
+deadline_cases! {
+    deadline_ends_arraylike_concat => "[].concat({ length: 2 ** 53 - 1, [Symbol.isConcatSpreadable]: true });";
+    deadline_ends_arraylike_flat => "Array.prototype.flat.call({ length: 2 ** 53 - 1 });";
+    // 28 doublings: 2**29 characters, hashed in one call with no memory beyond the 28 rope nodes.
+    deadline_ends_map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r);";
+    deadline_ends_set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r);";
+    deadline_ends_regexp_forward_named_back_references => r#"var p = '\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p);"#;
+}
+
 /// Building the runner's interrupt error must not run script. A hook that shrinks the array or
 /// detaches the buffer a builtin is walking would otherwise run in the middle of it, so the callbacks
 /// (each logs `cb`) must never run and the call must answer `cpu-budget`.
@@ -969,6 +994,8 @@ fn the_sweep_victims_finish_under_the_tick_cap() {
         ("arguments iterator", "(function () { globalThis.o = (function () { arguments.length = 2 ** 32 - 1; return arguments; })(); return Array.prototype.keys.call(o); })()"),
         ("short back-reference pattern", "(function () { globalThis.re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s; return s; })()"),
         ("4 MiB typed array iterator", "new Uint8Array(1 << 22).values()"),
+        ("forward back-reference pattern", r#"(function () { return '\\k<a>'.repeat(16000) + '(?<a>x)'; })()"#),
+        ("28-doubling rope", "(function () { var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; return r.length; })()"),
         ("array-like iterator", "(function () { globalThis.o = { length: 2 ** 53 - 1 }; return Array.prototype.keys.call(o); })()"),
         ("sparse replacer array", "new Array(300000000)"),
         ("proxy over distinct keys", "(function () { var k = []; for (var i = 0; i < 4000; i++) k.push('' + i); globalThis.k = k; return new Proxy({}, { ownKeys: () => k }); })()"),

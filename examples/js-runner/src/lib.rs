@@ -2483,6 +2483,14 @@ mod builtin_abort_tests {
         // Copies that were one memcpy.
         typedarray_with_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.with(0, 1)";
         typedarray_new_from_typedarray_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) new Uint8Array(u)";
+        // Visited one index at a time with no allocation, so nothing but a poll ends them.
+        arraylike_concat => "[].concat({ length: 2 ** 53 - 1, [Symbol.isConcatSpreadable]: true })";
+        arraylike_flat => "Array.prototype.flat.call({ length: 2 ** 53 - 1 })";
+        // A rope hashed leaf by leaf, unflattened: 2**29 characters from 28 nodes.
+        map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r)";
+        set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
+        // Each forward `\k<a>` rescans the whole pattern twice, so compiling it is quadratic.
+        regexp_forward_named_back_references => "var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p)";
     }
 
     /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build
@@ -2505,6 +2513,7 @@ mod builtin_abort_tests {
             ("regexp text", "var s = 'a'; while (s.length < (1 << 15)) s = s + s; var m = 'a'; while (m.length < (1 << 12)) m = m + m;"),
             ("regexp pattern", "var s = 'a/'; while (s.length < (1 << 15)) s = s + s; var re = new RegExp(s);"),
             ("holey fast array iterator", "var a = []; a.length = 2 ** 32 - 1;"),
+            ("forward back-reference pattern and rope", "var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r;"),
             ("short back-reference pattern", "var re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s;"),
             ("array-like iterator", "var it = Array.prototype.keys.call({ length: 2 ** 53 - 1 }), o = { size: 0, has() {}, keys: () => it };"),
             ("case-ignorable strings", "var t = \"'\"; while (t.length < (1 << 21)) t = t + t; var m = '\\u0301'; while (m.length < (1 << 20)) m = m + m;"),
