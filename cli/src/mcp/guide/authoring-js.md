@@ -40,8 +40,8 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `obj.removeAt(path, name)` | remove a property of another object at `path`; commits IMMEDIATELY like `obj.setAt`; throws `not-found` when no object is stored there |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
 | `obj.shapeAt(path)` | same shape summary for another object at `path` |
-| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, for a caller whose token lacks the `identity:disclose` scope. An older runner lacks these |
-| `caller.subject()` | the caller's id, or `null` if anonymous; an opaque pairwise id (stable per user per verb owner) unless the host discloses, ADR-0173 |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, unless the work runs only as its verbs' owner or the caller's own (not delegated) token carries the `identity:disclose` scope. An older runner lacks these |
+| `caller.subject()` | the caller's id, or `null` if anonymous; an opaque pairwise id (stable per user per verb owner) unless the host discloses |
 | `caller.subjectKind()` | `"pairwise"` or `"real"` (feature `identity-subject-kind`) |
 | `caller.isAnonymous()` | `true` when unauthenticated |
 | `caller.roles()` / `caller.scopes()` / `caller.groups()` | string arrays (may be empty) |
