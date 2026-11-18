@@ -6693,7 +6693,7 @@ mod tests {
 
         // `0` is NOT "unbounded" at the verb tier — it means the cap.
         let (page, cursor) =
-            exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon).expect("first page");
+            exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon, None).expect("first page");
         assert_eq!(
             page.len(),
             MAX_VERB_QUERY_LIMIT,
@@ -6708,7 +6708,7 @@ mod tests {
         // still progresses rather than the call failing).
         let (page, cursor) = exec
             .ctx
-            .verb_query("rows/", None, false, None, 100_000, None, &anon)
+            .verb_query("rows/", None, false, None, 100_000, None, &anon, None)
             .expect("first page");
         assert_eq!(
             page.len(),
@@ -6719,7 +6719,7 @@ mod tests {
 
         // A modest limit is honored exactly.
         let (page, _) =
-            exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon).expect("first page");
+            exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon, None).expect("first page");
         assert_eq!(page.len(), 7, "a within-cap limit is honored exactly");
     }
 
@@ -6737,13 +6737,13 @@ mod tests {
 
         let (mine, _) = exec
             .ctx
-            .verb_query("vault/", None, false, None, 50, None, &alice())
+            .verb_query("vault/", None, false, None, 50, None, &alice(), None)
             .expect("first page");
         assert_eq!(mine.len(), 3, "the owner sees the whole tree");
 
         let (theirs, _) = exec
             .ctx
-            .verb_query("vault/", None, false, None, 50, None, &bob())
+            .verb_query("vault/", None, false, None, 50, None, &bob(), None)
             .expect("first page");
         let paths: Vec<&str> = theirs.iter().map(|o| o.path.as_str()).collect();
         assert_eq!(paths, vec!["vault/3"], "a non-owner sees only the public object");
@@ -6759,12 +6759,12 @@ mod tests {
         // oracle: it matches nothing rather than confirming the hidden value.
         let (probe, _) = exec
             .ctx
-            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob())
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob(), None)
             .expect("first page");
         assert!(probe.is_empty(), "a denied property never matches the predicate");
         let (owner_probe, _) = exec
             .ctx
-            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice())
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice(), None)
             .expect("first page");
         assert_eq!(owner_probe.len(), 1, "the owner's identical predicate does match");
     }
@@ -6792,6 +6792,7 @@ mod tests {
                     2,
                     token.as_deref(),
                     &anon,
+                    None,
                 )
                 .expect("a token this executor issued is accepted");
             seen.extend(page.iter().map(|o| o.path.clone()));
@@ -6818,6 +6819,7 @@ mod tests {
                 50,
                 None,
                 &anon,
+                None,
             )
             .expect("first page");
         let desc_paths: Vec<&str> = desc.iter().map(|o| o.path.as_str()).collect();
@@ -7746,7 +7748,7 @@ mod tests {
         let listing_tok = listing_tok.expect("a listing token");
         assert!(
             matches!(
-                exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon),
+                exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon, None),
                 Err(crate::PageTokenError::Refused)
             ),
             "a listing token must not resume a verb query"
@@ -7754,7 +7756,7 @@ mod tests {
 
         let (_, query_tok) = exec
             .ctx
-            .verb_query("", None, false, None, 2, None, &anon)
+            .verb_query("", None, false, None, 2, None, &anon, None)
             .expect("first query page");
         let query_tok = query_tok.expect("a query token");
         assert!(
@@ -7766,7 +7768,7 @@ mod tests {
         );
         // Controls: each is accepted on its own plane.
         assert!(exec.query_objects("", None, false, None, 2, Some(&listing_tok), &anon).is_ok());
-        assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon).is_ok());
+        assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon, None).is_ok());
     }
 
     /// restact#261 x #291: the token binds the EFFECTIVE ordering. Minted while `m` is
@@ -7782,11 +7784,11 @@ mod tests {
         let bob = bob();
         let (_, tok) = exec
             .ctx
-            .verb_query("ord/", Some("m"), false, None, 1, None, &bob)
+            .verb_query("ord/", Some("m"), false, None, 1, None, &bob, None)
             .expect("first page");
         let tok = tok.expect("a token");
         assert!(
-            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob).is_ok(),
+            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None).is_ok(),
             "control: the token resumes while `m` is statically readable"
         );
 
@@ -7800,7 +7802,7 @@ mod tests {
         );
         assert!(
             matches!(
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob),
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None),
                 Err(crate::PageTokenError::Refused)
             ),
             "after `m` became owner-only the effective order is path: the m-order token is stale"
@@ -7842,7 +7844,7 @@ mod tests {
                 let bob = bob();
                 let run = |limit: u32, token: Option<&str>| {
                     if plane_is_query {
-                        exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob)
+                        exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob, None)
                     } else {
                         exec.query_objects("ord/", Some("m"), descending, None, limit as usize, token, &bob)
                     }
@@ -7893,7 +7895,7 @@ mod tests {
             );
             let bob = bob();
             let (rows, _) = if plane_is_query {
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob)
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob, None)
             } else {
                 exec.query_objects("ord/", Some("m"), false, None, 10, None, &bob)
             }
@@ -7918,7 +7920,7 @@ mod tests {
         let anon = Principal::anonymous();
         let (rows, next) = exec
             .ctx
-            .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon)
+            .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon, None)
             .expect("an empty page, not a refusal");
         assert!(rows.is_empty() && next.is_none());
         let (rows, next) = exec

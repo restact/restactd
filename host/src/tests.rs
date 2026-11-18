@@ -341,6 +341,12 @@ pub(crate) mod shape_cost_tests;
 #[cfg(test)]
 pub(crate) mod shape_wall_tests;
 
+#[cfg(test)]
+pub(crate) mod wall_rig;
+
+#[cfg(test)]
+pub(crate) mod query_wall_tests;
+
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;
