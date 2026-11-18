@@ -331,6 +331,19 @@ consent_matrix() {
   code "[$LABEL] a runs_as=owner verb succeeds for an unscoped caller" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/v1/pwco/3:ownclaim"
   case "$(get_as "$ALICE" 3)" in *'private note'*) ok "[$LABEL] it stored the owner's subject: prop:for admits alice";; *) bad "[$LABEL] the owner's subject was not stored";; esac
   case "$(get_as "$BOB" 3)" in *'private note'*) bad "[$LABEL] the invoker was named instead of the owner";; *) ok "[$LABEL] the unscoped invoker is not named";; esac
+
+  # A subscription delivery runs as its registrant (alice, unscoped): no caller consents, so none is asked for.
+  for n in 4 5; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwco/$n"; done
+  local SUB
+  SUB="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"topic":"pwco/4","target":"pwco/5:claim"}' "$B/v1/subscriptions")"
+  case "$SUB" in *'"id"'*) ok "[$LABEL] subscription registered";; *) bad "[$LABEL] subscription registration failed: $SUB";; esac
+  curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"tick"}' "$B/v1/pwco/4"
+  local seen=0
+  for _ in $(seq 1 50); do
+    case "$(get_as "$ALICE" 5)" in *'private note'*) seen=1; break;; esac
+    sleep 0.2
+  done
+  [ "$seen" = 1 ] && ok "[$LABEL] a subscription delivery stored its registrant's subject without the scope" || bad "[$LABEL] the subscription delivery did not store the registrant's subject"
   stop_host
 }
 
