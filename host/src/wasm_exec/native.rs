@@ -216,12 +216,14 @@ impl NativeCtx {
     /// reading it. An anonymous caller is refused `forbidden`.
     pub fn set_subject(&mut self, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::set_subject(&mut self.inner, name.to_string())
+        let (v, check_only) = self.inner.subject_write();
+        self.inner.set_value(name.to_string(), v, check_only)
     }
     /// [`Self::set_subject`] on ANOTHER object by path (`object.set-subject-at`), ACL-gated.
     pub fn set_subject_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
-        _ObjectHost::set_subject_at(&mut self.inner, path.to_string(), name.to_string())
+        let (v, check_only) = self.inner.subject_write();
+        self.inner.set_at_value(path.to_string(), name.to_string(), v, check_only)
     }
 
     // ---- the real identity (ADR-0173 D9) -----------------------------------------
