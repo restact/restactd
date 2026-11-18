@@ -47,13 +47,33 @@ file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 # the holder belongs to another user, e.g. a docker-proxy).
 test_host_listeners() { lsof -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true; }
 
-# test_host_port_in_use PORT -> status 0 if anything at all listens on PORT.
+# test_host_port_in_use PORT -> status 0 if anything at all listens on PORT. ss first; without it on Linux the
+# kernel's own socket table (/proc/net/tcp{,6}, state 0A = LISTEN), which lists every process's sockets in
+# this network namespace, so it sees a non-dumpable restactd that lsof cannot. lsof last, for macOS.
 test_host_port_in_use() {
   if command -v ss >/dev/null 2>&1; then
     [ -n "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]
+  elif [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
+    test_host_proc_net_listening "$1"
   else
     [ -n "$(test_host_listeners "$1")" ]
   fi
+}
+
+# test_host_proc_net_listening PORT [FILE...] : status 0 if a socket table in the /proc/net/tcp format (default
+# /proc/net/tcp and tcp6) has a LISTEN row (state 0A) whose LOCAL port is PORT; a row that only has PORT as its
+# remote port, or is in another state, does not count.
+test_host_proc_net_listening() {
+  local port="$1"; shift
+  [ "$#" -gt 0 ] || set -- /proc/net/tcp /proc/net/tcp6
+  cat "$@" 2>/dev/null | awk -v h=":$(printf '%04X' "$port")" '$4 == "0A" && substr($2, length($2) - 4) == h { f = 1 } END { exit !f }'
+}
+
+# test_host_port_probe_name -> which tool test_host_port_in_use reads, for a note that says why it saw nothing.
+test_host_port_probe_name() {
+  if command -v ss >/dev/null 2>&1; then echo ss
+  elif [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then echo /proc/net/tcp
+  else echo lsof; fi
 }
 
 # test_host_running PID : status 0 if PID is alive and not a zombie (kill -0 succeeds on a zombie).
@@ -130,30 +150,70 @@ test_host_kill_port() {
   return 0
 }
 
-# test_host_lock_held PID LOCKFILE : status 0 if /proc/locks shows PID holding a write flock on LOCKFILE.
-# The lock file's recorded pid alone is not proof: a crashed host leaves it behind, and the pid may since
-# belong to anything. /proc/locks names a lock by device and inode (device in hex, as the mount's
-# MAJ:MIN, which is not st_dev on btrfs), so both must match: inode numbers repeat across filesystems.
-test_host_lock_held() {
-  local pid="$1" lock="$2" ino mm maj min
-  [ -r /proc/locks ] || return 1
+# test_host_lock_key_probe LOCKFILE : the /proc/locks key (MAJ:MIN:INODE, hex device) of LOCKFILE, read back from the
+# kernel: take our own flock on a fresh file beside it and copy the device the kernel prints on that row. For when
+# findmnt is missing or says nothing usable. The row is told apart by our pid (flock(1) forks unless -F, so the
+# holder is the shell or its parent), since inode numbers repeat across filesystems. Needs flock(1) and a writable
+# directory (the probe sits beside the lock so both are on one superblock, whose device the kernel prints); status 1
+# otherwise.
+test_host_lock_key_probe() {
+  local lock="$1" probe pino ino row prog
+  command -v flock >/dev/null 2>&1 || return 1
   ino="$(stat -c %i "$lock" 2>/dev/null)" || return 1
-  mm="$(findmnt -no MAJ:MIN -T "$lock" 2>/dev/null | tr -d ' ')"
-  case "$mm" in [0-9]*:[0-9]*) ;; *) return 1 ;; esac
-  maj="${mm%%:*}"; min="${mm##*:}"
-  awk -v p="$pid" -v want="$(printf '%02x:%02x:%s' "$maj" "$min" "$ino")" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' /proc/locks
+  probe="$(mktemp "$(dirname "$lock")/.lock-key-probe.XXXXXX" 2>/dev/null)" || return 1
+  pino="$(stat -c %i "$probe" 2>/dev/null)" || { rm -f "$probe"; return 1; }
+  # shellcheck disable=SC2016  # an awk program, not a shell expansion
+  prog='$2 == "FLOCK" && $4 == "WRITE" && ($5 == a || $5 == b) && split($6, k, ":") == 3 && k[3] == i { print $6; exit }'
+  # shellcheck disable=SC2016  # $$ and $PPID are meant to expand in the inner shell, which is the lock holder
+  row="$(flock -x -w 5 "$probe" sh -c 'awk -v a="$$" -v b="$PPID" -v i="$1" "$2" /proc/locks' sh "$pino" "$prog" 2>/dev/null)"
+  rm -f "$probe"
+  [ -n "$row" ] || return 1
+  printf '%s:%s\n' "${row%:*}" "$ino"
+}
+
+# test_host_lock_key LOCKFILE : print the key /proc/locks uses for LOCKFILE (MAJ:MIN:INODE, device in hex as the
+# mount's MAJ:MIN, which is not st_dev on btrfs; inode numbers repeat across filesystems, so both must match),
+# status 1 if it cannot be worked out. findmnt first; without it, the kernel's own spelling via the probe.
+test_host_lock_key() {
+  local lock="$1" ino mm
+  ino="$(stat -c %i "$lock" 2>/dev/null)" || return 1
+  if command -v findmnt >/dev/null 2>&1; then
+    mm="$(findmnt -no MAJ:MIN -T "$lock" 2>/dev/null | head -n 1 | tr -d ' ')"
+    case "$mm" in [0-9]*:[0-9]*) printf '%02x:%02x:%s\n' "${mm%%:*}" "${mm##*:}" "$ino"; return 0 ;; esac
+  fi
+  test_host_lock_key_probe "$lock"
+}
+
+# test_host_lock_held PID LOCKFILE [ROWS] : status 0 if /proc/locks (or the file ROWS, for synthetic rows in a suite)
+# shows PID holding a write flock on LOCKFILE; 1 if it does not, 2 if no key for LOCKFILE can be built.
+# The lock file's recorded pid alone is not proof: a crashed host leaves it behind, and the pid may since
+# belong to anything. A POSIX or read lock, a waiter ("->" rows) and a lock on another device with the same inode
+# number do not count.
+test_host_lock_held() {
+  local pid="$1" lock="$2" locks="${3:-/proc/locks}" key
+  [ -r "$locks" ] || return 1
+  key="$(test_host_lock_key "$lock")" || return 2
+  awk -v p="$pid" -v want="$key" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' "$locks"
 }
 
 # test_host_kill_locked [PORT [SIGNAL]] : for a restactd lsof cannot see, whose data directory is
 # $RESTACT_DATA_DIR. The directory's lock file names the holder's pid (ADR-0125); it is signalled only
 # when PORT is still bound, /proc/locks shows that pid currently holding the flock, the lock says it serves
 # or is starting, and its command name is restactd. Anything else is not tied to this server and is left
-# alone, with how to stop it.
+# alone, with a note saying why and how to stop it. Never declines silently: a caller that sees no note and
+# a live host must be able to trust that the port was free.
 test_host_kill_locked() {
-  local port="${1:-$RESTACT_TEST_PORT}" sig="${2:-TERM}" lock text pid
-  test_host_port_in_use "$port" || return 0
-  [ -z "$(test_host_listeners "$port")" ] || return 0   # something visible holds it: test_host_kill_port's job
+  local port="${1:-$RESTACT_TEST_PORT}" sig="${2:-TERM}" lock text pid held
   lock="${RESTACT_DATA_DIR:-}/locks/data-dir.lock"
+  if ! test_host_port_in_use "$port"; then
+    # Quiet unless a data directory was named and has a lock: an ordinary caller has nothing to say.
+    [ -n "${RESTACT_DATA_DIR:-}" ] && [ -e "$lock" ] && echo "note: :$port is not bound (checked with $(test_host_port_probe_name)); nothing to stop for $lock." >&2
+    return 0
+  fi
+  if [ -n "$(test_host_listeners "$port")" ]; then   # something visible holds it: test_host_kill_port's job
+    echo "note: :$port is held by a process lsof can see (pid $(test_host_listeners "$port" | tr '\n' ' ')); that is test_host_kill_port's job, leaving it alone." >&2
+    return 0
+  fi
   if [ -z "${RESTACT_DATA_DIR:-}" ] || [ ! -r "$lock" ]; then
     echo "note: :$port is bound by a process lsof cannot see (a restactd under RESTACT_ISOLATION=process is non-dumpable)." >&2
     echo "      Set RESTACT_DATA_DIR to its data directory and rerun, or stop it by the pid you started: kill <pid>." >&2
@@ -166,11 +226,18 @@ test_host_kill_locked() {
     echo "note: :$port is bound, but $lock does not name a live restactd serving it; leaving it alone." >&2
     return 0
   fi
-  if ! test_host_lock_held "$pid" "$lock"; then
+  test_host_lock_held "$pid" "$lock"; held=$?
+  if [ "$held" -eq 2 ]; then
+    echo "note: :$port is bound and $lock names pid $pid, but its /proc/locks key could not be worked out (no usable findmnt, and the flock probe beside it failed); leaving it alone." >&2
+    return 0
+  elif [ "$held" -ne 0 ]; then
     echo "note: $lock names pid $pid, but /proc/locks does not show that pid holding the lock (the file is stale); leaving :$port alone." >&2
     return 0
   fi
-  kill -"$sig" "$pid" 2>/dev/null || return 0
+  if ! kill -"$sig" "$pid" 2>/dev/null; then
+    echo "note: could not signal pid $pid (holder of $lock, serving :$port); it may have just exited or belong to another user." >&2
+    return 0
+  fi
   for _ in $(seq 1 100); do test_host_running "$pid" || break; sleep 0.1; done
   return 0
 }
