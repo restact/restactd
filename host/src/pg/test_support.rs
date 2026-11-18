@@ -258,7 +258,7 @@ pub(crate) fn connect_with_env(url: &str, vars: &[(&str, &str)]) -> io::Result<P
 }
 
 /// The limits for a test that queues more writers than a test pool holds. A writer's acquire wait counts
-/// the others' appends ahead of it, and a machine under load stretched one past the production 10 s default
+/// the others' appends ahead of it, and a loaded machine can stretch that past the production 10 s default
 /// (statement below op, as in the host).
 pub(crate) const PATIENT_LIMITS: &[(&str, &str)] = &[
     ("RESTACT_PG_OP_TIMEOUT_MS", "120000"),

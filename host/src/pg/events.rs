@@ -1071,8 +1071,14 @@ mod tests {
                         let t = if i % 2 == 0 { ta.clone() } else { tb.clone() };
                         std::thread::spawn(move || {
                             let topic = format!("pgev/all/{i}");
-                            let seqs: Vec<u64> = (0..60).map(|k| t.publish(&topic, &format!("e{k}"), "{}", None)).collect();
-                            assert!(!seqs.contains(&0), "a publish on {topic} returned 0: {:?}", t.publish_errors());
+                            // Asserted per publish, so a wedged log fails with its error inside the job's time limit.
+                            let seqs: Vec<u64> = (0..60)
+                                .map(|k| {
+                                    let seq = t.publish(&topic, &format!("e{k}"), "{}", None);
+                                    assert!(seq > 0, "publish {k} on {topic} returned 0: {:?}", t.publish_errors());
+                                    seq
+                                })
+                                .collect();
                             (topic, seqs)
                         })
                     })
@@ -2044,15 +2050,8 @@ mod tests {
             // A reset holds the pool's other connections behind its locks, and a loaded machine stretches it. So
             // the acquire, statement and op limits are all raised (statement below op, as in the host); a deadlock
             // still fails in 20 ms.
-            let pg = crate::pg::test_support::connect_with_env(
-                &url,
-                &[
-                    ("RESTACT_PG_OP_TIMEOUT_MS", "120000"),
-                    ("RESTACT_PG_STATEMENT_TIMEOUT_MS", "115000"),
-                    ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "110000"),
-                ],
-            )
-            .expect("connect scratch database");
+            let pg = crate::pg::test_support::connect_with_env(&url, crate::pg::test_support::PATIENT_LIMITS)
+                .expect("connect scratch database");
             // The watchdog's own connection, opened inside the reserved budget before any round starts.
             let mut probe = conn(&url).await;
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
