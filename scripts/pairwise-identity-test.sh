@@ -163,7 +163,7 @@ matrix() {
     for n in 1 2; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwss/$n"; done
     get_as() { curl -gs -H "Authorization: Bearer $1" "$B/v1/pwss/$2"; }
     case "$(get_as "$BOB" 1)" in *'private note'*) bad "[$LABEL] control: bob read the gated body before any claim";; *) ok "[$LABEL] control: bob cannot read the gated body yet";; esac
-    code "[$LABEL] bob's set-subject call succeeds" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary sv "$B/v1/pwss/1:claim"
+    code "[$LABEL] bob's set-subject call succeeds" 200 -X POST -H "Authorization: Bearer $(mint bob '"scope":"identity:disclose"')" --data-binary sv "$B/v1/pwss/1:claim"
     case "$(get_as "$BOB" 1)" in *'private note'*) ok "[$LABEL] after set-subject the prop:for matcher admits bob";; *) bad "[$LABEL] bob still cannot read after set-subject";; esac
     case "$(get_as "$ALICE" 1)" in *'private note'*) bad "[$LABEL] alice (not the claimant) reads the gated body";; *) ok "[$LABEL] alice, who is not named, still cannot read it";; esac
     code "[$LABEL] a verb writing subject() with set succeeds" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary pw "$B/v1/pwss/2:claim"

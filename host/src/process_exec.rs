@@ -49,6 +49,10 @@ pub struct WireRequest {
     /// without it is an undelegated request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// ADR-0180: the principal is the registrant's (a schedule or subscription firing), not a caller's,
+    /// so the worker's root frame answers consent as the in-process one does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_initiated: bool,
     /// ADR-0119 D3: the compile-cache root the parent already checked, or absent for "no disk
     /// cache". The worker reads and writes the same root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -781,6 +785,7 @@ impl ProcessExecutor {
             groups: principal.groups.clone(),
             claims: principal.claims.clone(),
             actor: crate::delegation::invoke_actor(),
+            server_initiated: crate::wasm_exec::server_initiated_invoke(),
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
             compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
@@ -1964,6 +1969,7 @@ mod tests {
             groups: vec!["platform".to_string(), "oncall".to_string()],
             claims,
             actor: None,
+            server_initiated: false,
             compile_cache_root: None,
             compile_cache_key_b64: None,
             identity_key_b64: None,

@@ -1028,7 +1028,7 @@ pub(crate) fn fire_hook(
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, resolved, None);
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, true, resolved, None);
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -1084,6 +1084,57 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
         }
     }
 }
+
+thread_local! {
+    /// Does the frame running on this thread run as the request's caller (ADR-0180)? False in a
+    /// server-initiated tree and in a `runs_as=owner` frame and everything below it, where the principal is
+    /// the synthesized `registrant_principal`. Set per frame by `invoke_core_resolved`, so a descendant
+    /// never inherits a stale value; it lives here, not on the guest-visible state, and is never read from
+    /// anything a verb controls.
+    static FRAME_AS_CALLER: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Is the root invoke starting on this thread a server's own (a schedule or subscription firing)? The
+    /// `Executor` trait takes a principal only, so this is the hand-off to `run_tree`, like the delegation actor.
+    static SERVER_INITIATED_INVOKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes `value` the thread's frame flag, restoring the previous one on drop.
+struct FrameCaller(bool);
+
+impl FrameCaller {
+    fn enter(value: bool) -> Self {
+        Self(FRAME_AS_CALLER.with(|c| c.replace(value)))
+    }
+    fn current() -> bool {
+        FRAME_AS_CALLER.with(|c| c.get())
+    }
+}
+
+impl Drop for FrameCaller {
+    fn drop(&mut self) {
+        FRAME_AS_CALLER.with(|c| c.set(self.0));
+    }
+}
+
+/// Run `f` (a synchronous `Executor::invoke`) as a server-initiated root when `on`: the principal it is given
+/// is the registrant's, not a caller's. Restored on exit.
+pub(crate) fn with_server_initiated_invoke<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SERVER_INITIATED_INVOKE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SERVER_INITIATED_INVOKE.with(|c| c.replace(on)));
+    f()
+}
+
+/// Is the invoke now starting on this thread a server-initiated one?
+pub(crate) fn server_initiated_invoke() -> bool {
+    SERVER_INITIATED_INVOKE.with(|c| c.get())
+}
+
+/// The scope a caller's credential carries to let a verb store their subject (ADR-0180).
+const SUBJECT_CONSENT_SCOPE: &str = "identity:disclose";
 
 /// The payload a write's lifecycle event and hook share (ADR-0035/0039); `created` selects `onCreate` vs `onChange`.
 fn write_event_payload(object_path: &str, created: bool, subject: Option<&str>) -> (&'static str, serde_json::Value) {
@@ -2422,6 +2473,30 @@ impl HostState {
         }
     }
 
+    /// ADR-0180: while verbs see pairwise subjects, storing the caller's real subject needs the caller's
+    /// consent: their own credential carries `identity:disclose`, and no delegation stands behind it (a grant's
+    /// snapshot of scopes is not a choice to disclose to that client). A frame that acts as the owner or the
+    /// registrant stores that principal's own subject and needs none. Runs after the grant and purity refusals
+    /// `set`/`set-at` make, before any store access, so a refusal says nothing about the target.
+    fn subject_consent(&self) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+        }
+        if self.kind == VerbKind::Function {
+            return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
+        }
+        if self.ctx.identity.disclose_real || self.principal.subject.is_none() || !FrameCaller::current() {
+            return Ok(());
+        }
+        if self.actor.is_none() && self.principal.scopes.iter().any(|s| s == SUBJECT_CONSENT_SCOPE) {
+            return Ok(());
+        }
+        Err(ie(
+            "forbidden",
+            "set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead".into(),
+        ))
+    }
+
     /// What a verb in this frame sees for `real` (ADR-0173 D1, D4). Traps when the host neither holds a key
     /// nor discloses, so a fault never turns into a real value or a misleading none.
     fn visible_subject(&self, real: &Option<String>) -> wasmtime::Result<Option<String>> {
@@ -3648,11 +3723,13 @@ impl rest_act::plugin::object::Host for HostState {
     // ADR-0173 D7: the real runs-as subject through the same write paths as `set`/`set-at`; the
     // anonymous principal has none, so it runs the checks of a write of "" and then refuses.
     fn set_subject(&mut self, name: String) -> std::result::Result<(), InvocationError> {
+        self.subject_consent()?;
         let (v, check_only) = self.subject_write();
         self.set_value(name, v, check_only)
     }
 
     fn set_subject_at(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
+        self.subject_consent()?;
         let (v, check_only) = self.subject_write();
         self.set_at_value(path, name, v, check_only)
     }
@@ -5074,6 +5151,10 @@ fn invoke_core_resolved(
         principal
     };
 
+    // A runs_as=owner frame, and every frame below it, acts as the owner and not as the request's caller
+    // (ADR-0180); set before the native branch so a native frame carries it too.
+    let _frame_caller = FrameCaller::enter(FrameCaller::current() && !dv.runs_as_owner);
+
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
     // switched `principal`, the `effective` caps, the cycle/depth bounds, the
@@ -6240,6 +6321,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            server_initiated_invoke(),
             resolved,
             entry,
         );
@@ -6331,6 +6413,7 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
+            server_initiated_invoke(),
             resolved,
             entry,
         );
@@ -6354,6 +6437,8 @@ fn run_tree(
     principal: &Principal,
     // ADR-0109 D6 a: the delegation actor of this tree's root frame, or `None`.
     actor: Option<String>,
+    // The principal is the registrant's, not a caller's: a hook, schedule or subscription firing (ADR-0180).
+    server_initiated: bool,
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
     entry: Option<&crate::http_verb::frame::HttpEntry>,
@@ -6390,6 +6475,7 @@ fn run_tree(
         edge: None,
         under_http: false,
     };
+    let _caller = FrameCaller::enter(!server_initiated);
     let result = invoke_core_resolved(
         ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
     )
