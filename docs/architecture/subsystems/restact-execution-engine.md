@@ -59,4 +59,4 @@ graph) interprets the stored source under the same limits (ADR-0024/0025). Nativ
 
 Each frame's `identity` answers are derived from the frame's verb owner and runs-as subject (`host/src/identity.rs`,
 ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
-Native verbs read the real `Principal` through `NativeCtx` and are unaffected.
+Native verbs read the same values through `NativeCtx`, over the native verb's own owner, through the same helpers on `HostState`; a keyless read fails the frame with `internal`. The real identity is only through its `real_*` accessors.

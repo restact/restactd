@@ -87,7 +87,7 @@ per-tenant quota.
   `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
 - **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`,
   `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
-  `subject`/`is_anonymous`/`roles`/`scopes`/`groups`/`claim` (run-as-caller identity; REAL values — a native verb is the host's own code, unlike an uploaded verb, which reads pairwise ids by default, ADR-0173 D9),
+  `subject()`/`invoker()` (`Result`; the caller as an uploaded verb of the same owner reads it: pairwise by default)/`claim`/`actor`/`subject_kind`/`is_anonymous`/`roles`/`scopes`/`groups`, `set_subject`/`set_subject_at`, and the `real_*` accessors (`real_subject`, `real_invoker`, `real_claim`, `real_actor`, `real_principal`) for server-side use only: a real value must never reach a verb an untrusted party wrote, since whatever a native verb returns reaches every verb that composes it (ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),
   `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
 - **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
