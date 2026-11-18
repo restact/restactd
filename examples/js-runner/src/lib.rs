@@ -2360,7 +2360,7 @@ mod builtin_abort_tests {
         string_padend_one_char => "'x'.padEnd(1 << 23)";
         // The replacer list is deduplicated by includes, which compares equal-length keys to the end.
         json_stringify_long_similar_keys => "var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } JSON.stringify({}, k)";
-        array_join => "Array.from({ length: 1 << 19 }).join(',')";
+        array_join => "Array(1 << 13).fill(1).join(',')";
         // The text is built by doubling: `repeat` polls, and a cell that trips in its own setup proves nothing about the parse.
         json_parse => "var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; JSON.parse('[' + t + '1]')";
         bigint_multiply => "var a = (1n << 480000n) - 1n; a * a";
@@ -2605,8 +2605,10 @@ mod builtin_abort_tests {
     }
 
     /// The victim builders must themselves finish under the cap, or a cell would end in its builder and pass without
-    /// reaching the builtin it is about. `concat` is polled, so the long arrays are built by `Array.from({ length })`,
-    /// which the series does not poll; a patch that polls it needs another builder.
+    /// reaching the builtin it is about. `concat` and `fill` over a long array are charged, so the long arrays are built
+    /// by `Array.from({ length })`, whose elements are `undefined`: reverse, copyWithin, slice and splice cost the same
+    /// fuel per element over them as over numbers, indexOf, lastIndexOf and includes 15 to 35 percent less. The join and
+    /// sort cells need values, so they use a shorter filled array that their builtin still runs past the cap on.
     #[test]
     fn the_victim_builders_finish_under_the_cap() {
         for bits in [13, 16, 18, 19] {
@@ -2615,7 +2617,8 @@ mod builtin_abort_tests {
                 &format!("function invoke(i){{ var a = Array.from({{ length: 1 << {bits} }}); return 'done'; }}"),
             );
         }
-        // The sort victims are filled, which a poll in `concat` would have charged as a builder.
+        expect_ok("filled victim", "function invoke(i){ var a = Array(1 << 13).fill(1); return 'done'; }");
+        // The sort victims are filled.
         for build in ["Array(6000).fill('ab')", "Array(6000).fill(7)", "Array(4096).fill('a')"] {
             expect_ok("sort victim", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"));
         }
@@ -2668,7 +2671,7 @@ mod builtin_abort_tests {
     reentrancy_cases! {
         copywithin => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.copyWithin(0, 1)";
         reverse => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.reverse()";
-        sort => "Array.from({ length: 1 << 16 })", "v.length = 0", "v.sort()";
+        sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()";
         indexof => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.indexOf(2)";
         typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array.from({ length: 1 << 19 }))";
     }

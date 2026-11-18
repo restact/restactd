@@ -575,6 +575,16 @@ hot_cases! {
     map_has_flat_long_key_in_a_loop => "var k = 'x'.repeat(1 << 24), m = new Map(); for (;;) { m.has(k); }";
     // A string is atomised once, so the loop makes a fresh key each time.
     property_lookup_fresh_long_keys_in_a_loop => "var o = {}; for (;;) { o['x'.repeat(1 << 20)]; }";
+    // Keys under the 2,048-character chunk are hashed in one stretch and charged after it.
+    map_has_key_under_the_chunk_in_a_loop => "var k = 'x'.repeat(2047), m = new Map(); for (;;) { m.has(k); }";
+    map_has_rope_under_the_chunk_in_a_loop => "var r = 'x'.repeat(1023) + 'y'.repeat(1024), m = new Map(); for (;;) { m.has(r); }";
+    // A rope of one-character leaves (914 characters, 402 leaves): 'a' + 513 'x' stays a rope, and each round adds
+    // a leaf at either end (appending at one end merges into the last leaf). The leaves, not the characters, are what
+    // its hash costs. More rounds cost the build itself a stretch over the bound: it is quadratic.
+    map_has_many_leaf_rope_under_the_chunk_in_a_loop => "var t = 'a' + 'x'.repeat(513); for (var i = 0; i < 200; i++) { t = t + 'b'; t = 'c' + t; } var m = new Map(); for (;;) { m.has(t); }";
+    // The same, doubled past 1 MiB (the leaves are shared, so the build stays cheap): the long path walks about 800K leaves.
+    map_has_many_leaf_long_rope_in_a_loop => "var t = 'a' + 'x'.repeat(513); for (var i = 0; i < 200; i++) { t = t + 'b'; t = 'c' + t; } for (var j = 0; j < 11; j++) t = t + t; var m = new Map(); for (;;) { m.has(t); }";
+    property_lookup_fresh_keys_under_the_chunk_in_a_loop => "var o = {}, n = 0; for (;;) { o['x'.repeat(2040) + n++]; }";
 }
 
 deadline_cases! {
@@ -639,14 +649,17 @@ macro_rules! reentrancy_cases {
 reentrancy_cases! {
     reentrancy_copywithin => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.copyWithin(0, 1)";
     reentrancy_reverse => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.reverse()";
-    reentrancy_sort => "Array.from({ length: 1 << 16 })", "v.length = 0", "v.sort()";
+    reentrancy_sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()";
     reentrancy_indexof => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.indexOf(2)";
     reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array.from({ length: 1 << 19 }))";
 }
 
-/// The victim builders of the abort and reentrancy cells (doubling with concat) must themselves finish under the
-/// same 3-tick cap: if an upstream change polls concat, a cell would otherwise end in its builder and pass without
-/// ever reaching the builtin it is about.
+/// The victim builders of the abort and reentrancy cells must themselves finish under the same 3-tick cap, or a cell
+/// would end in its builder and pass without reaching the builtin it is about. `Array.from({ length })` is the one
+/// builder of a long array that nothing charges (`concat` and `fill` are), and its elements are `undefined`: reverse,
+/// copyWithin, slice and splice cost the same fuel per element over them as over numbers, indexOf, lastIndexOf and
+/// includes 15 to 35 percent less. The join and sort cells need values, so they use a shorter filled array that
+/// their builtin still runs past the cap on.
 /// The run returned a value (`Ok`), not an error or a trap.
 fn builder_ok(r: &Run) -> bool {
     matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")) && !r.answer.contains("cpu-budget")
@@ -655,11 +668,14 @@ fn builder_ok(r: &Run) -> bool {
 #[test]
 fn the_victim_builders_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
-    for bits in [13, 16, 18, 19] {
+    for bits in [16, 18, 19] {
         let build = format!("Array.from({{ length: 1 << {bits} }})");
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the 3-tick cap: {}", r.answer);
     }
+    // The victims of the join and sort cells hold values, which cost fuel to fill in: the longest that finishes.
+    let r = run_with_ticks(sh, "var v = Array(1 << 13).fill(1); function invoke(i){ return 'done'; }", None, Some(3));
+    assert!(builder_ok(&r), "the filled victim does not finish under the 3-tick cap: {}", r.answer);
     let r = run_with_ticks(sh, "var v = new Uint8Array(1 << 19); function invoke(i){ return 'done'; }", None, Some(3));
     assert!(builder_ok(&r), "the typed-array victim does not finish under the 3-tick cap: {}", r.answer);
     // The string victims: a haystack, its needle, and the 1 MiB strings of the comparison cells.
