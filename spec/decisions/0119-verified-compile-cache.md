@@ -13,6 +13,8 @@ summary: >-
 
 **Amended by [ADR-0172](0172-runtime-bound-on-the-disk-compile-cache.md) (2026-11-12):** D4's write goes through a locked protocol with its temporary file in `inflight/`, and a skipped write warns once per path in the server rather than logging at debug; D6's boot sweep becomes a boot pass that runs after the bootstrap and every writer keeps the bound while the host runs; D8's workers also delete entries and temporary files; and the residual bullet on growth between boots no longer holds.
 
+**Amended 2026-11-18 (restactd#1638):** D7 allows a second reviewed `unsafe` site in `restact-cwasm`, the syscall wrapper that marks inherited descriptors close-on-exec at startup (see the D7 amendment below).
+
 Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change accepted on
 2026-10-17. It closes the known gap ADR-0016 records about wasmtime's cache.
 
@@ -133,10 +135,34 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   fingerprint. Open reaches the `unsafe` block only after the tag check passes. The crate does no file
   I/O; the host does all file handling.
 - The crate copies the workspace lints except `unsafe_code`, which it sets to `deny`, and carries
-  exactly one `#[allow(unsafe_code)]` with a `SAFETY:` comment. A lint step counts the allows and fails
-  on any number but one, so a second `unsafe` needs another visible allow and a review.
+  one `#[allow(unsafe_code)]` with a `SAFETY:` comment per site. A lint step counts the allows and fails
+  on any number but the reviewed one (one when this was decided, two since the amendment below), so another
+  `unsafe` needs a visible allow and a review.
 - The crate's own tests: a tampered artifact, header or tag, a wrong key, a wrong fingerprint and a wrong
   component digest each fail without deserializing; a sealed entry opens.
+
+**D7 amendment (2026-11-18, restactd#1638): a second reviewed `unsafe` site.**
+
+A worker, the compile child and the boot probe child re-execute the server binary and inherited every descriptor the server
+held without `FD_CLOEXEC`; Landlock does not revoke an open descriptor, so one survived confinement (ADR-0177). A maintainer
+ruled on 2026-11-18 that the fix is option 1, in this crate:
+
+- `host/cwasm/src/inherited_fds.rs` runs first thing at startup, before the CLI parses anything and before any thread exists
+  (`main`, and `run` for an embedder that does not use our `main`). It calls `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`.
+  It only marks descriptors close-on-exec and never closes one, so the server's own use of a descriptor is unchanged.
+- On `ENOSYS` or `EINVAL` (kernels before 5.9 and 5.11) it walks `/proc/self/fd` and sets `FD_CLOEXEC` on every descriptor
+  from 3 up. Off Linux it walks `/dev/fd` instead.
+- When both methods fail (for example `/proc` is not mounted) the server refuses to start in every executor mode, because
+  the compile child runs untrusted modules with or without process isolation.
+- No new crate. The `close_fds` crate was rejected: it carries about 50 `unsafe` uses, has had no release since 2021-06-05,
+  and would add a dependency to audit that is larger than the few lines it replaces. `libc` is the one new normal
+  dependency of `restact-cwasm`.
+- The crate now holds two `#[allow(unsafe_code)]` sites, each with a `SAFETY:` comment: `Component::deserialize` in
+  `lib.rs` and one `sys` function in `inherited_fds.rs`. The `close_range` syscall and `fcntl(F_GETFD/F_SETFD)` are
+  integer-only, so they share that one site.
+- `scripts/check-unsafe.sh` counts exactly two allows and two `unsafe` tokens anywhere under `host/cwasm/src`, requires a
+  `SAFETY:` comment in the `//` block directly above each `unsafe`, and still fails on any `unsafe` in the host crate.
+  A third site, or one without a `SAFETY:` comment, fails the guard.
 
 **D8 — Both executor backends and every store.**
 
@@ -173,8 +199,8 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
 ## Consequences
 
 - ADR-0016's known gap closes: the host meets the draft's precompiled-artifact MUST.
-- ADR-0022's "zero `unsafe`" becomes "zero `unsafe` in the host crate, and one reviewed `unsafe` call in
-  `restact-cwasm`".
+- ADR-0022's "zero `unsafe`" becomes "zero `unsafe` in the host crate, and reviewed `unsafe` in `restact-cwasm`" (one
+  call at first; two sites since the D7 amendment of 2026-11-18).
 - The cache moves from `~/.cache/wasmtime` to `~/.cache/restactd`. The first boot after the upgrade
   compiles everything once. The old directory is left alone for the operator to delete.
 - `$HOME/.config/wasmtime/config.toml` no longer affects restactd.
