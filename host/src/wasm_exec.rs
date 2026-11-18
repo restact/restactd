@@ -133,6 +133,19 @@ wasmtime::component::bindgen!({
         "rest-act:plugin/object.get-at": trappable,
         "rest-act:plugin/object.shape": trappable,
         "rest-act:plugin/object.shape-at": trappable,
+        // The ancestor-creation probe's deadline ends the frame as a trap, so a guest cannot catch it and
+        // go on (ADR-0118).
+        "rest-act:plugin/object.set": trappable,
+        "rest-act:plugin/object.set-at": trappable,
+        "rest-act:plugin/object.set-at-if": trappable,
+        "rest-act:plugin/object.set-bytes": trappable,
+        "rest-act:plugin/object.set-bytes-at": trappable,
+        "rest-act:plugin/object.set-subject": trappable,
+        "rest-act:plugin/object.set-subject-at": trappable,
+        // A pairwise subject needs the identity key; a frame without one traps rather than
+        // answering the real value (ADR-0173).
+        "rest-act:plugin/identity.subject": trappable,
+        "rest-act:plugin/identity.invoker": trappable,
         // A source-language verb deployed without `http=true` ends the invocation on any call of these.
         "rest-act:plugin/request.method": trappable,
         "rest-act:plugin/request.header": trappable,
@@ -234,6 +247,8 @@ pub(crate) struct ExecCtx {
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
     /// boot, a worker loads it); the constructor does no key I/O.
     page_token_key: Arc<PageTokenKey>,
+    /// ADR-0173 D4: the pairwise key and the disclosure settings, handed in like the page-token key.
+    identity: Arc<crate::identity::IdentityConfig>,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
     /// Component content hash -> the import that does not link, for a stored verb the host can no
@@ -1275,6 +1290,9 @@ struct HostState {
     /// authority switch this is always identical to `principal`. Read through
     /// `identity.invoker()`, gated by `invoker_granted` below.
     invoker: Principal,
+    /// The owner of the verb that runs in this frame: the other half of what a verb's pairwise
+    /// identity is computed over (ADR-0173 D4).
+    owner: String,
     /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
     /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
     actor: Option<String>,
@@ -1627,7 +1645,10 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         }
                         // The ancestor-creation guard, the race backstop for the call-time check.
                         if let Err(e) = ctx.admit_creation(&d.object_path, principal, true, crate::ancestry_guard::CreateOrigin::VerbFrame, "commit") {
-                            log_ancestry_discard(&d.object_path);
+                            // A probe past its deadline refuses fail closed too, and keeps its `timeout` code.
+                            if !matches!(e, InvokeError::Timeout) {
+                                log_ancestry_discard(&d.object_path);
+                            }
                             claim = Some(e);
                             return Ok(());
                         }
@@ -2102,7 +2123,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         log_object_cap_discard(&format!("creating {}", p.key), crate::store::QuotaDimension::Objects);
                         return Err(e);
                     }
-                    if matches!(&e, InvokeError::Unavailable(_)) {
+                    if matches!(&e, InvokeError::Unavailable(_) | InvokeError::Timeout) {
                         return Err(e);
                     }
                     // ADR-0100 D10: `p.key` echoes TWICE here (once quoted, once
@@ -2241,6 +2262,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),
+        Err(e @ InvokeError::Timeout) => Err(e),
         _ => Ok(()),
     }
 }
@@ -2400,15 +2422,39 @@ impl rest_act::plugin::host::Host for HostState {
     }
 }
 
-// identity.* — a read-only view of the runs-as-caller principal (ADR-0027).
-// AMBIENT, unlike the gated `compose`/`object`: no effective-set check, no
-// grant, no attenuation, no ACL — it reveals no authority the verb does not
-// already hold (it executes AS this caller), exactly like `host.log`. The
-// principal is threaded unchanged down the composition tree, so a composed
-// sub-verb reads the same caller as the root.
+fn no_subject_refusal() -> InvocationError {
+    ie("forbidden", data::NO_SUBJECT_REFUSAL.into())
+}
+
+impl HostState {
+    /// The value `set-subject` writes and whether it is check-only (the anonymous caller has no subject).
+    fn subject_write(&self) -> (serde_json::Value, bool) {
+        match &self.principal.subject {
+            Some(s) => (serde_json::Value::String(s.clone()), false),
+            None => (serde_json::Value::String(String::new()), true),
+        }
+    }
+
+    /// What a verb in this frame sees for `real` (ADR-0173 D1, D4). Traps when the host neither holds a key
+    /// nor discloses, so a fault never turns into a real value or a misleading none.
+    fn visible_subject(&self, real: &Option<String>) -> wasmtime::Result<Option<String>> {
+        let Some(real) = real else { return Ok(None) };
+        let ic = &self.ctx.identity;
+        if ic.disclose_real {
+            return Ok(Some(real.clone()));
+        }
+        match &ic.key {
+            Some(k) => Ok(Some(crate::identity::pairwise(k, &self.owner, real))),
+            None => Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Internal("the host holds no identity key".into())))),
+        }
+    }
+}
+
+// identity.*: the ambient view of the runs-as principal. subject/invoker are pairwise over the frame's
+// verb owner unless the host discloses, actor() reads `delegated`, and claims are allow-listed (ADR-0173 D4, D5).
 impl rest_act::plugin::identity::Host for HostState {
-    fn subject(&mut self) -> Option<String> {
-        self.principal.subject.clone()
+    fn subject(&mut self) -> wasmtime::Result<Option<String>> {
+        self.visible_subject(&self.principal.subject)
     }
     fn is_anonymous(&mut self) -> bool {
         self.principal.is_anonymous()
@@ -2422,7 +2468,12 @@ impl rest_act::plugin::identity::Host for HostState {
     fn groups(&mut self) -> Vec<String> {
         self.principal.groups.clone()
     }
+    // A claim can name its subject (`sub`, `email`), so only allow-listed ones pass while pairwise (ADR-0173 D5).
     fn claim(&mut self, name: String) -> Option<String> {
+        let ic = &self.ctx.identity;
+        if !ic.disclose_real && !ic.claims.contains(&name) {
+            return None;
+        }
         self.principal.claims.get(&name).cloned()
     }
     // invoker() — ADR-0084, the ONE method on this interface that is NOT
@@ -2431,18 +2482,25 @@ impl rest_act::plugin::identity::Host for HostState {
     // none for an ungranted verb (indistinguishable from an anonymous
     // originator, by design — the descriptor is where the honest signal lives)
     // and for an anonymous originator regardless of grant.
-    fn invoker(&mut self) -> Option<String> {
+    fn invoker(&mut self) -> wasmtime::Result<Option<String>> {
         if !self.invoker_granted {
-            return None;
+            return Ok(None);
         }
-        self.invoker.subject.clone()
+        self.visible_subject(&self.invoker.subject)
     }
     // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
     // refusal, and a forgotten flag would read `none`, the same answer as "not
     // delegated"). Reads this frame's record (`HostState.actor`, re-scoped per
-    // frame by `invoke_core`); never re-derives it.
+    // frame by `invoke_core`); never re-derives it. A host that does not disclose
+    // answers the fixed string `delegated`, never a pairwise form, so it needs no
+    // identity key and cannot trap for want of one (ADR-0173).
     fn actor(&mut self) -> Option<String> {
-        self.actor.clone()
+        let real = self.actor.as_ref()?;
+        Some(if self.ctx.identity.disclose_real { real.clone() } else { "delegated".to_string() })
+    }
+    fn subject_kind(&mut self) -> rest_act::plugin::identity::SubjectForm {
+        use rest_act::plugin::identity::SubjectForm;
+        if self.ctx.identity.disclose_real { SubjectForm::Real } else { SubjectForm::Pairwise }
     }
 }
 
@@ -2676,7 +2734,7 @@ impl HostState {
         )
     }
 
-    fn set_value(&mut self, name: String, value: serde_json::Value) -> std::result::Result<(), InvocationError> {
+    fn set_value(&mut self, name: String, value: serde_json::Value, check_only: bool) -> std::result::Result<(), InvocationError> {
         if !self.effective.data {
             return Err(ie(
                 "forbidden",
@@ -2722,6 +2780,9 @@ impl HostState {
                 if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((name.as_str(), &value))) {
                     return Err(invoke_error_to_ie(e));
                 }
+                if check_only {
+                    return Err(no_subject_refusal());
+                }
                 d.shared_attrs.insert(name.clone(), value);
                 d.wrote_shared.insert(name);
                 Ok(())
@@ -2749,6 +2810,9 @@ impl HostState {
                 // create the bound object; the answer is reused for every later `set`.
                 if d.pending_create {
                     bound_creation_admission(&self.ctx, &self.principal, d, "verb set")?;
+                }
+                if check_only {
+                    return Err(no_subject_refusal());
                 }
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
@@ -2786,6 +2850,7 @@ impl HostState {
         path: String,
         name: String,
         value: serde_json::Value,
+        check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
         // Attenuation + deny-by-default, same as get/set/get-at.
         if !self.effective.data {
@@ -2817,7 +2882,7 @@ impl HostState {
             .map(|d| d.object_path == path)
             .unwrap_or(false);
         if is_bound {
-            return self.set_value(name, value);
+            return self.set_value(name, value, check_only);
         }
         // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
         // write set (bound + foreign) commits together at frame success, and a
@@ -2825,7 +2890,7 @@ impl HostState {
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
         if self.atomic() {
-            return self.buffer_foreign_set(path, name, value);
+            return self.buffer_foreign_set(path, name, value, check_only);
         }
         // Default (`conditional`) level: the foreign write runs as the caller and
         // commits synchronously, gated exactly as a data-plane PUT by that caller
@@ -2835,7 +2900,7 @@ impl HostState {
         // count check adds it.
         let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
         self.ctx
-            .object_set_at(&path, &name, value, &self.principal, pending)
+            .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
             .map_err(object_write_error_to_ie)
     }
 
@@ -3110,6 +3175,7 @@ impl HostState {
         path: String,
         name: String,
         value: serde_json::Value,
+        check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
         // The same early gates as `object_set_at`.
         if !is_addressable_object_path(&path) {
@@ -3271,6 +3337,9 @@ impl HostState {
         }
         if let Err(e) = data::check_object_size(&candidate) {
             return Err(invoke_error_to_ie(e));
+        }
+        if check_only {
+            return Err(no_subject_refusal());
         }
         buf.attrs.insert(name.clone(), value);
         buf.wrote.insert(name);
@@ -3443,9 +3512,13 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(v.map(|v| value_out(&v)))
     }
 
-    fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {
-        let value = value_in(value).map_err(invoke_error_to_ie)?;
-        self.set_value(name, value)
+    fn set(&mut self, name: String, value: PropertyValue) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
+        let r = match value_in(value) {
+            Ok(value) => self.set_value(name, value, false),
+            Err(e) => Err(invoke_error_to_ie(e)),
+        };
+        trap_on_probe_timeout(r)
     }
 
     fn get_at(&mut self, path: String, name: String) -> wasmtime::Result<Option<PropertyValue>> {
@@ -3458,9 +3531,13 @@ impl rest_act::plugin::object::Host for HostState {
         path: String,
         name: String,
         value: PropertyValue,
-    ) -> std::result::Result<(), InvocationError> {
-        let value = value_in(value).map_err(invoke_error_to_ie)?;
-        self.set_at_value(path, name, value)
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
+        let r = match value_in(value) {
+            Ok(value) => self.set_at_value(path, name, value, false),
+            Err(e) => Err(invoke_error_to_ie(e)),
+        };
+        trap_on_probe_timeout(r)
     }
 
     fn set_at_if(
@@ -3469,10 +3546,14 @@ impl rest_act::plugin::object::Host for HostState {
         name: String,
         value: PropertyValue,
         expected: Option<PropertyValue>,
-    ) -> std::result::Result<(), InvocationError> {
-        let value = value_in(value).map_err(invoke_error_to_ie)?;
-        let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
-        self.set_at_if_value(path, name, value, expected)
+    ) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
+        let r = (|| {
+            let value = value_in(value).map_err(invoke_error_to_ie)?;
+            let expected = expected.map(value_in).transpose().map_err(invoke_error_to_ie)?;
+            self.set_at_if_value(path, name, value, expected)
+        })();
+        trap_on_probe_timeout(r)
     }
 
     fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
@@ -3589,6 +3670,20 @@ impl rest_act::plugin::object::Host for HostState {
         }
     }
 
+    // ADR-0173 D7: the real runs-as subject through the same write paths as `set`/`set-at`; the
+    // anonymous principal has none, so it runs the checks of a write of "" and then refuses.
+    fn set_subject(&mut self, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
+        let (v, check_only) = self.subject_write();
+        trap_on_probe_timeout(self.set_value(name, v, check_only))
+    }
+
+    fn set_subject_at(&mut self, path: String, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
+        let (v, check_only) = self.subject_write();
+        trap_on_probe_timeout(self.set_at_value(path, name, v, check_only))
+    }
+
     fn remove_at(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
         if !self.effective.data {
             return Err(ie(
@@ -3637,7 +3732,7 @@ impl rest_act::plugin::object::Host for HostState {
         };
         let shape = self
             .ctx
-            .object_shape_checked(&object_path, &self.principal)
+            .object_shape_checked_until(&object_path, &self.principal, self.wall.deadline)
             .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
         Ok(object_shape_to_wit(shape))
     }
@@ -3648,7 +3743,7 @@ impl rest_act::plugin::object::Host for HostState {
         }
         let shape = self
             .ctx
-            .object_shape_checked(&path, &self.principal)
+            .object_shape_checked_until(&path, &self.principal, self.wall.deadline)
             .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
         Ok(object_shape_to_wit(shape))
     }
@@ -3672,12 +3767,14 @@ impl rest_act::plugin::object::Host for HostState {
         self.read_blob(&path)
     }
 
-    fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
-        self.set_bytes_value(None, content_type, data)
+    fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
+        trap_on_probe_timeout(self.set_bytes_value(None, content_type, data))
     }
 
-    fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> std::result::Result<(), InvocationError> {
-        self.set_bytes_value(Some(path), content_type, data)
+    fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        let _probe = write_probe_scope(self.wall.deadline);
+        trap_on_probe_timeout(self.set_bytes_value(Some(path), content_type, data))
     }
 
     fn query(
@@ -3723,6 +3820,7 @@ impl rest_act::plugin::object::Host for HostState {
             limit,
             token,
             &self.principal,
+            self.wall.deadline,
         )
         .map_err(wasmtime::Error::new)?;
         Ok(rest_act::plugin::object::QueryPage {
@@ -4338,7 +4436,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
 
 /// The host error a store fault on an `object` read import (`get-at`, `shape`, `shape-at`,
 /// `get-bytes`, `get-bytes-at`) traps the guest with; carries the `InvokeError` the request is
-/// answered with (restact#999, restact#1011).
+/// answered with (restact#999, restact#1011), or a frame with no identity key (ADR-0173 D4).
 #[derive(Debug)]
 struct StoreFaultTrap(InvokeError);
 
@@ -4349,6 +4447,77 @@ impl std::fmt::Display for StoreFaultTrap {
 }
 
 impl std::error::Error for StoreFaultTrap {}
+
+thread_local! {
+    /// Set by the ancestor-creation probe when it answers `Timeout`, and read by the write import that
+    /// asked. The probe runs synchronously inside the import's host call, on its thread.
+    static PROBE_TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that the ancestor-creation probe on this thread ran past its deadline.
+pub(crate) fn note_probe_timeout() {
+    PROBE_TIMED_OUT.with(|c| c.set(true));
+}
+
+/// The scope a creating write import runs its probe in: the frame's wall, tightening any enclosing
+/// scope, and a clean probe-timeout mark so a stale one cannot trap this call.
+fn write_probe_scope(frame_deadline: Option<std::time::Instant>) -> crate::store::ProbeDeadline {
+    PROBE_TIMED_OUT.with(|c| c.set(false));
+    crate::store::ProbeDeadline::enter(frame_deadline)
+}
+
+/// A creating write whose ancestor-creation probe ran past its deadline ends the frame as a trap, so a
+/// guest cannot catch the error and go on (ADR-0118). Only the probe's own timeout does: any other
+/// `timeout` a write returns stays a value the guest sees, as does every other refusal.
+fn trap_on_probe_timeout(r: std::result::Result<(), InvocationError>) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+    match r {
+        Err(e) if e.code == "timeout" && PROBE_TIMED_OUT.with(|c| c.replace(false)) => {
+            Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Timeout)))
+        }
+        other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod probe_timeout_trap_tests {
+    use super::*;
+
+    fn timeout_value() -> std::result::Result<(), InvocationError> {
+        Err(ie("timeout", "x".into()))
+    }
+
+    #[test]
+    fn a_timeout_the_probe_did_not_raise_stays_a_value() {
+        PROBE_TIMED_OUT.with(|c| c.set(false));
+        let r = trap_on_probe_timeout(timeout_value()).expect("not a trap");
+        assert_eq!(r.expect_err("the guest's value").code, "timeout");
+    }
+
+    #[test]
+    fn the_probes_timeout_traps_the_frame_as_a_timeout_once() {
+        note_probe_timeout();
+        let e = trap_on_probe_timeout(timeout_value()).expect_err("a trap");
+        assert!(matches!(classify_trap_inner(false, e), InvokeError::Timeout));
+        // The mark is consumed, so the next write's own `timeout` is a value again.
+        assert!(trap_on_probe_timeout(timeout_value()).is_ok());
+    }
+
+    #[test]
+    fn another_refusal_is_a_value_even_with_the_probe_mark_set() {
+        note_probe_timeout();
+        let r = trap_on_probe_timeout(Err(ie("forbidden", "no".into()))).expect("not a trap");
+        assert_eq!(r.expect_err("the guest's value").code, "forbidden");
+        assert!(trap_on_probe_timeout(Ok(())).expect("ok").is_ok());
+    }
+
+    #[test]
+    fn a_write_scope_clears_a_stale_probe_mark() {
+        note_probe_timeout();
+        let far = std::time::Instant::now().checked_add(std::time::Duration::from_secs(3600));
+        let _scope = write_probe_scope(far);
+        assert!(trap_on_probe_timeout(timeout_value()).is_ok());
+    }
+}
 
 /// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
 /// `oom` flag directly so it is independent of the concrete `Store` state type.
@@ -4371,6 +4540,7 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
                 detail: "query cursor is not one this host issued for this query and caller".into(),
             },
             PageTokenError::StoreUnavailable => InvokeError::Unavailable(e.to_string()),
+            PageTokenError::DeadlinePassed => InvokeError::Timeout,
             _ => InvokeError::Trap(e.to_string()),
         };
     }
@@ -5146,6 +5316,7 @@ fn invoke_core_resolved(
                 kind: dv.kind,
                 principal: principal.clone(),
                 invoker: invoker.clone(),
+                owner: dv.policy.owner.clone(),
                 actor: frame_actor.clone(),
                 invoker_granted: dv.invoker_grant,
                 effective,
@@ -5557,6 +5728,7 @@ fn invoke_native(
         kind: dv.kind,
         principal: principal.clone(),
         invoker: invoker.clone(),
+        owner: dv.policy.owner.clone(),
         actor: actor.clone(),
         invoker_granted: dv.invoker_grant,
         effective,
@@ -5590,6 +5762,10 @@ fn invoke_native(
                         InvokeError::Unavailable(m) => {
                             store_fault = Some(InvokeError::Unavailable(m.clone()));
                             ie("unavailable", m)
+                        }
+                        InvokeError::Timeout => {
+                            store_fault = Some(InvokeError::Timeout);
+                            ie("timeout", "the commit ran past its wall-clock deadline".into())
                         }
                         other => ie("trap", other.to_string()),
                     });
@@ -5716,6 +5892,11 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub(crate) fn ctx(&self) -> &ExecCtx {
         &self.ctx
+    }
+
+    /// The identity settings the executor runs with, for a worker's wire request (ADR-0173 D8).
+    pub(crate) fn identity(&self) -> &crate::identity::IdentityConfig {
+        &self.ctx.identity
     }
 
     /// The backing store — the SAME `Arc` `ExecCtx` holds. `ProcessExecutor` needs
@@ -6838,6 +7019,7 @@ mod llm_call_site_tests {
             kind,
             principal: alice(),
             invoker: alice(),
+            owner: "alice".to_string(),
             actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
@@ -7048,6 +7230,7 @@ mod script_blob_read_tests {
             kind,
             principal: principal(who),
             invoker: principal(who),
+            owner: who.to_string(),
             actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
@@ -7449,6 +7632,9 @@ mod http_mcp_tests;
 mod http_request_tests;
 #[cfg(test)]
 mod http_entry_kind_tests;
+
+#[cfg(test)]
+mod shape_bound_tests;
 
 #[cfg(test)]
 mod js_tick_env_tests;

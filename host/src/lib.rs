@@ -81,6 +81,7 @@ mod discovery;
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
+mod identity;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
 #[cfg_attr(not(test), allow(dead_code))]
 mod frames;

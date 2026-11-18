@@ -768,6 +768,17 @@ pub struct Query {
     pub limit: usize,
     /// Keyset continuation: return rows strictly after this `(order_value, path)`.
     pub cursor: Option<Cursor>,
+    /// Wall limit of the calling invocation: Mem, Fs and the default `Store::query` fail `TimedOut` before a
+    /// row read past it. PostgreSQL ignores it; its LIMIT and `statement_timeout` bound a round trip.
+    pub deadline: Option<std::time::Instant>,
+}
+
+/// `TimedOut` once `q`'s deadline has passed, checked before each row read of a scan.
+fn query_deadline_check(q: &Query) -> io::Result<()> {
+    if q.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the query's deadline passed"));
+    }
+    Ok(())
 }
 
 /// One row of a [`Query`] result: the object path and its full attribute map.
@@ -1004,6 +1015,7 @@ fn query_path_ordered_resume(
         let cur_path = cur_path.as_str();
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1025,6 +1037,7 @@ fn query_path_ordered_resume(
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1059,6 +1072,7 @@ fn query_full_prefix_scan(
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
+        query_deadline_check(q)?;
         let attrs = get_attrs(path)?;
         if let Some(p) = &pred {
             if !p.matches(&attrs) {
@@ -1109,6 +1123,74 @@ pub(crate) fn check_probe_prefix(prefix: &str) -> io::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    /// When the ancestor-creation probe running on this thread must stop. The probe is synchronous on
+    /// the calling thread, in a process-isolation worker too, so a thread-local reaches every store
+    /// without widening `Store::probe_foreign_descendant`.
+    static PROBE_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scopes the deadline the ancestor-creation probe on this thread must end by (ADR-0118). Dropping the
+/// guard restores the previous deadline, so scopes nest and only tighten.
+#[must_use]
+pub(crate) struct ProbeDeadline(Option<std::time::Instant>);
+
+impl ProbeDeadline {
+    /// Make the tighter of this thread's probe deadline and `deadline` apply until the guard drops, so a
+    /// nested scope (a hook inside its parent's host call) never loosens the caller's wall.
+    pub(crate) fn enter(deadline: Option<std::time::Instant>) -> ProbeDeadline {
+        let previous = PROBE_DEADLINE.with(std::cell::Cell::get);
+        let tighter = match (previous, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        PROBE_DEADLINE.with(|c| c.set(tighter));
+        ProbeDeadline(previous)
+    }
+}
+
+impl Drop for ProbeDeadline {
+    fn drop(&mut self) {
+        PROBE_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+
+/// This thread's probe deadline, if a scope set one.
+pub(crate) fn probe_deadline() -> Option<std::time::Instant> {
+    PROBE_DEADLINE.with(std::cell::Cell::get)
+}
+
+/// Whether this thread's probe deadline has passed (`false` with none set); the same predicate as
+/// the frame's wall verdict, with no slack.
+pub(crate) fn probe_deadline_passed() -> bool {
+    probe_deadline().is_some_and(|d| std::time::Instant::now() >= d)
+}
+
+/// The typed marker inside the `TimedOut` error a probe returns once its deadline has passed.
+#[derive(Debug)]
+struct ProbeTimeout;
+
+impl std::fmt::Display for ProbeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the ancestor-creation probe ran past its deadline")
+    }
+}
+
+impl std::error::Error for ProbeTimeout {}
+
+/// Whether `e` is the probe's typed deadline error (kind `TimedOut` carrying the marker).
+pub(crate) fn is_probe_timeout(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::TimedOut && e.get_ref().is_some_and(|inner| inner.is::<ProbeTimeout>())
+}
+
+/// The check each probe step makes before it reads: a passed deadline ends the walk with the typed error.
+pub(crate) fn check_probe_deadline() -> io::Result<()> {
+    if probe_deadline_passed() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, ProbeTimeout));
+    }
+    Ok(())
+}
+
 /// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
 fn probe_over_index(
     index: &BTreeSet<String>,
@@ -1124,6 +1206,7 @@ fn probe_over_index(
         if visited >= bound {
             break;
         }
+        check_probe_deadline()?;
         let attrs = get_attrs(path)?;
         let stored = attrs.str_of("$owner");
         if probe_row_is_foreign(stored, owner) {
@@ -1132,6 +1215,82 @@ fn probe_over_index(
         visited += 1;
     }
     Ok(if visited >= bound { Probe::BoundReached } else { Probe::None })
+}
+
+/// Index steps one children page may take before it hands back a resume cursor, so a parent with many
+/// segments that hold only descendants cannot keep Mem's index lock, or one store call, busy for long.
+const CHILDREN_PAGE_STEPS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    static CHILDREN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The ordered-set steps the children helper took on this thread since the last call; zeroes the count.
+#[cfg(test)]
+pub(crate) fn children_steps_take() -> usize {
+    CHILDREN_STEPS.with(|c| c.replace(0))
+}
+
+/// One page of the direct children of `parent` in `index` (byte order), strictly after `after`.
+///
+/// A child is a key `parent/seg` with `seg` non-empty, no `/`, and the whole key within
+/// `MAX_OBJECT_PATH_BYTES`. A child's subtree is skipped with one seek to `parent/seg0` (`0` is the byte
+/// after `/`), so the cost is the children plus the child segments that have descendants, never the
+/// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
+fn children_over_index(
+    index: &BTreeSet<String>,
+    parent: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> (Vec<String>, Option<String>) {
+    use std::ops::Bound;
+    let none = (Vec::new(), None);
+    if parent.is_empty() || limit == 0 || parent.contains('\0') || after.is_some_and(|a| a.contains('\0')) {
+        return none;
+    }
+    let pre = format!("{parent}/");
+    let mut lo: (String, bool) = match after {
+        Some(a) if a > pre.as_str() => {
+            let Some(rest) = a.strip_prefix(pre.as_str()) else { return none };
+            match rest.find('/') {
+                Some(i) => (format!("{pre}{}0", &rest[..i]), true),
+                None => (a.to_string(), false),
+            }
+        }
+        _ => (pre.clone(), false),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for steps in 0.. {
+        if steps >= CHILDREN_PAGE_STEPS {
+            // Every step before this one set a cursor, so this is always `Some`.
+            debug_assert!(cursor.is_some());
+            return (out, cursor);
+        }
+        #[cfg(test)]
+        CHILDREN_STEPS.with(|c| c.set(c.get() + 1));
+        let from = if lo.1 { Bound::Included(lo.0.as_str()) } else { Bound::Excluded(lo.0.as_str()) };
+        let Some(k) = index.range::<str, _>((from, Bound::Unbounded)).next() else { break };
+        let Some(rest) = k.strip_prefix(pre.as_str()) else { break };
+        match rest.find('/') {
+            None => {
+                if k.len() <= crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                    out.push(k.clone());
+                }
+                cursor = Some(k.clone());
+                lo = (k.clone(), false);
+                if out.len() >= limit {
+                    return (out, cursor);
+                }
+            }
+            Some(i) => {
+                cursor = Some(format!("{pre}{}/", &rest[..i]));
+                lo = (format!("{pre}{}0", &rest[..i]), true);
+            }
+        }
+    }
+    (out, None)
 }
 
 /// The result of [`Store::probe_foreign_descendant`].
@@ -1853,6 +2012,7 @@ pub trait Store: Send + Sync {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
+            query_deadline_check(q)?;
             let attrs = self.get_attrs(&path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1882,6 +2042,27 @@ pub trait Store: Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this store does not implement the foreign-descendant probe",
+        ))
+    }
+
+    /// One page of the direct children of `parent`: stored keys `parent/seg` with `seg` non-empty, no `/`,
+    /// and the whole key within `MAX_OBJECT_PATH_BYTES`, in byte order and strictly after `after`
+    /// (everything when `None`), at most `limit` of them. `Some(resume)` means more may follow, so call
+    /// again with `after = resume`; a page may be short, even empty, and still resume; `None` means the
+    /// listing is complete. An empty `parent`, a NUL in `parent` or `after`, or a `limit` of 0 lists
+    /// nothing. The cursor is defined only by byte order and never leaves the host.
+    ///
+    /// Every store must override this: a default built on `list_objects` would silently cost the whole
+    /// store, so the default fails closed.
+    fn object_children(
+        &self,
+        _parent: &str,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this store does not implement the children listing",
         ))
     }
 
@@ -2050,6 +2231,36 @@ pub trait Store: Send + Sync {
     /// Load-only twin of [`page_token_key`](Self::page_token_key) (ADR-0071 A4) for the
     /// isolation worker: `Ok(None)` when no key exists, creating nothing.
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>>;
+
+    /// The identity key (ADR-0173 D3), or `Ok(None)` when none exists; creates nothing. A key file that
+    /// fails its checks is an error.
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>>;
+
+    /// Store `key` as the identity key and return the stored one: insert-if-absent, or an overwrite when
+    /// `replace`. Outside the object namespace, and kept by `wipe_all`.
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>>;
+
+    /// The recorded id of the key the store's data was written under (not a secret), if any.
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>>;
+
+    /// Record the key id.
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()>;
+
+    /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
+    /// by pairwise subjects can live. Registrations, grants and blobs alone cannot.
+    fn holds_data(&self) -> io::Result<bool> {
+        if !self.deployments()?.is_empty() {
+            return Ok(true);
+        }
+        match self.query(&Query { limit: 1, ..Query::default() }) {
+            Ok((rows, _)) => Ok(!rows.is_empty()),
+            // A row that cannot be decoded is still a row: boot must not turn corruption into "no data".
+            Err(e) => match self.list_objects() {
+                Ok(paths) if !paths.is_empty() => Ok(true),
+                _ => Err(e),
+            },
+        }
+    }
 
     /// Copy the durable state to `dest` (created). Best-effort point-in-time:
     /// each source file is internally atomic (`write_atomic`), but there is no
@@ -2447,6 +2658,9 @@ pub struct MemStore {
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
+    /// The identity key and its id (ADR-0173 D3); `wipe_all` leaves both.
+    identity_key: Mutex<Option<[u8; 32]>>,
+    identity_key_id: Mutex<Option<[u8; 32]>>,
     /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
     /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
     /// by observing this counter's delta across two calls, rather than by timing
@@ -2859,6 +3073,16 @@ impl Store for MemStore {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        // Borrows the index under its lock, never clones it, and reads no attrs: delete_attrs takes
+        // the attrs lock before this one.
+        Ok(children_over_index(&self.index.lock_safe(), parent, after, limit))
+    }
     fn probe_foreign_descendant(
         &self,
         prefix: &str,
@@ -2866,6 +3090,7 @@ impl Store for MemStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let lo = format!("{prefix}/");
         let window: BTreeSet<String> = self
             .index
@@ -2899,6 +3124,23 @@ impl Store for MemStore {
     }
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         Ok(self.page_token_key.get().map(|k| zeroize::Zeroizing::new(*k)))
+    }
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        Ok((*self.identity_key.lock_safe()).map(zeroize::Zeroizing::new))
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        let mut slot = self.identity_key.lock_safe();
+        if replace || slot.is_none() {
+            *slot = Some(*key);
+        }
+        Ok(zeroize::Zeroizing::new(slot.unwrap_or(*key)))
+    }
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        Ok(*self.identity_key_id.lock_safe())
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        *self.identity_key_id.lock_safe() = Some(*id);
+        Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // A single-file JSON dump (testability; restore is an FsStore story —
@@ -2984,6 +3226,9 @@ pub struct FsStore {
     /// The parent's webhook replay log, which a live checkpoint carries beside `store/`: it lives in the
     /// data directory, outside the store root (`None`: no log to carry, as in a worker).
     replay_log: Option<PathBuf>,
+    /// Where `identity.key` lives: the data directory, beside `store/`, because only the parent reads the key and
+    /// the store root is what a worker is granted. `None` (a bare store in a test) keeps it in the store root.
+    identity_key_dir: Option<PathBuf>,
     /// Set when the boot rebuild met a state file it could not read: that row's blob would look
     /// unreferenced, so the boot pass deletes nothing.
     rebuild_incomplete: std::sync::atomic::AtomicBool,
@@ -3344,6 +3589,7 @@ impl FsStore {
             blob_pins_dir,
             pin_index: Mutex::new(HashMap::new()),
             replay_log: None,
+            identity_key_dir: None,
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_cache: Mutex::new(None),
             index_gen: std::sync::atomic::AtomicU64::new(0),
@@ -3366,6 +3612,16 @@ impl FsStore {
     pub(crate) fn with_replay_log(mut self, log: PathBuf) -> Self {
         self.replay_log = Some(log);
         self
+    }
+
+    /// Keep `identity.key` in `dir` (the data directory), out of the store root a worker opens (ADR-0173 D3).
+    pub(crate) fn with_identity_key_dir(mut self, dir: PathBuf) -> Self {
+        self.identity_key_dir = Some(dir);
+        self
+    }
+
+    fn identity_key_dir(&self) -> &Path {
+        self.identity_key_dir.as_deref().unwrap_or_else(|| self.root_dir())
     }
 
     /// Make the `objects.json` write fail (or work again): the state file lands, the index write does not.
@@ -4642,6 +4898,17 @@ impl Store for FsStore {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
+    /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
+    /// lock held, and an unreadable index is an error, not an empty listing.
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        let index = self.index_for_read()?;
+        Ok(children_over_index(&index, parent, after, limit))
+    }
     /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
     /// process on the same directory is seen, and refuses on an unreadable or unparsable index
     /// instead of reading it as empty.
@@ -4652,6 +4919,7 @@ impl Store for FsStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let index = {
             let _cached = self.objects.lock_safe();
             read_object_index(&self.objects_path)?
@@ -4683,7 +4951,8 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                } else if name != FORMAT_FILE {
+                // The key id stays with the key: a reset keeps the key, so a later checkpoint must still name it (ADR-0173 D3).
+                } else if name != FORMAT_FILE && name != IDENTITY_KEY_ID_FILE {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4748,6 +5017,32 @@ impl Store for FsStore {
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        crate::keyfile::read_if_present(self.identity_key_dir(), IDENTITY_KEY_FILE).map_err(io::Error::other)
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        if replace {
+            crate::keyfile::replace(self.identity_key_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+        } else {
+            crate::keyfile::get_or_create(self.identity_key_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+        }
+    }
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        // No symlink followed and at most 33 octets read, so a planted file can neither redirect nor flood the read.
+        let bad = || io::Error::other(format!("{IDENTITY_KEY_ID_FILE} is not 32 octets"));
+        match crate::datadir_lock::open_regular(&self.root_dir().join(IDENTITY_KEY_ID_FILE)) {
+            Ok(f) => {
+                let mut b = Vec::new();
+                io::Read::read_to_end(&mut io::Read::take(f, 33), &mut b)?;
+                <[u8; 32]>::try_from(b.as_slice()).map(Some).map_err(|_| bad())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        write_atomic(&self.root_dir().join(IDENTITY_KEY_ID_FILE), id)
+    }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
         let _hold = self.begin_reclaim_hold()?;
@@ -4795,12 +5090,17 @@ impl Drop for ReclaimHold<'_> {
 /// The page-token key file in an `FsStore` root (ADR-0071 A4).
 pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 
+/// The identity key and its id (ADR-0173 D3). The key is never a store artifact (a snapshot does not carry it) and
+/// lives in the data directory beside `store/`; the id is a store artifact, and a store without it is still a store.
+pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
+pub(crate) const IDENTITY_KEY_ID_FILE: &str = "identity.key-id";
+
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
 pub(crate) const FORMAT_FILE: &str = "format.json";
 pub(crate) const STORE_FORMAT: &str = "restact-fsstore/2";
 
 /// The data-dir subdirectory holding the filesystem store: the only data-dir path an isolation worker opens.
-/// Anything only the parent uses (the data-dir lock, the webhook replay log) stays beside it (#1512).
+/// Anything only the parent uses (the data-dir lock, the webhook replay log, the identity key) stays beside it (#1512).
 pub(crate) const STORE_SUBDIR: &str = "store";
 
 /// The store root of the data directory `data_dir`.
@@ -4878,14 +5178,16 @@ fn one_line_path(p: &Path) -> String {
 /// root (`locks/`) is not a store artifact. `page-token.key` is not one either: a snapshot never
 /// carries it (ADR-0071 A4) and only a restore moves it aside. The derived `object-counts.json` is
 /// left out on purpose: the boot recount rebuilds it from the rows. The webhook replay log is a
-/// snapshot artifact too but lives in the data directory, not here ([`WEBHOOK_REPLAY_LOG`]).
-pub(crate) const STORE_ARTIFACTS: [&str; 7] = [
+/// snapshot artifact too but lives in the data directory, not here ([`WEBHOOK_REPLAY_LOG`]). The identity
+/// key id is one (ADR-0173 D3); the key itself is not, so a snapshot never carries it.
+pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
     "blobs",
     "state",
     "deployments.json",
     "objects.json",
     "registrations.json",
     "grants.json",
+    IDENTITY_KEY_ID_FILE,
     FORMAT_FILE,
 ];
 
@@ -7909,6 +8211,264 @@ mod tests {
             assert!(store.load_page_token_key().is_err(), "{what} must be refused");
         }
     }
+
+    // ---- ADR-0173 D3: the identity key slot, its id, and `holds_data` -----------------
+
+    use super::{IDENTITY_KEY_FILE, IDENTITY_KEY_ID_FILE};
+
+    fn some_attrs() -> Attrs {
+        let mut a = Attrs::new();
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        a
+    }
+
+    #[test]
+    fn identity_key_mem_is_insert_if_absent_replaceable_and_survives_wipe() {
+        let store = MemStore::new();
+        assert!(store.load_identity_key().unwrap().is_none(), "a fresh store holds no key");
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), false).unwrap(), key_a(), "the stored key wins");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), true).unwrap(), key_b(), "replace stores the new key");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b());
+        store.wipe_all().unwrap();
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b(), "wipe_all keeps the key");
+    }
+
+    #[test]
+    fn identity_key_id_mem_round_trips() {
+        let store = MemStore::new();
+        assert!(store.identity_key_id().unwrap().is_none());
+        let id = crate::identity::key_id(&key_a());
+        store.put_identity_key_id(&id).unwrap();
+        assert_eq!(store.identity_key_id().unwrap(), Some(id));
+    }
+
+    #[test]
+    fn identity_key_fs_is_insert_if_absent_persistent_and_0600() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), false).unwrap(), key_a(), "stored key wins");
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(*reopened.load_identity_key().unwrap().expect("present"), key_a(), "survives a reopen");
+        let path = dir.path().join(IDENTITY_KEY_FILE);
+        let md = std::fs::metadata(&path).expect("identity.key exists");
+        assert_eq!(md.len(), 32);
+        assert_eq!(md.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), key_a().to_vec());
+
+        assert_eq!(*store.put_identity_key(&key_b(), true).unwrap(), key_b(), "replace stores the new key");
+        assert_eq!(std::fs::read(&path).unwrap(), key_b().to_vec());
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600, "a replacement is 0600 too");
+        assert_eq!(*FsStore::open(dir.path()).unwrap().load_identity_key().unwrap().expect("present"), key_b());
+    }
+
+    #[test]
+    fn identity_key_fs_concurrent_first_boots_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8u8)
+            .map(|i| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let store = FsStore::open(&root).unwrap();
+                    let fresh = [i + 1; 32];
+                    barrier.wait();
+                    *store.put_identity_key(&fresh, false).unwrap()
+                })
+            })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let on_disk = std::fs::read(root.join(IDENTITY_KEY_FILE)).unwrap();
+        for k in &keys {
+            assert_eq!(k.to_vec(), on_disk, "every racer returns the single stored key");
+        }
+    }
+
+    #[test]
+    fn identity_key_fs_refuses_a_bad_key_file() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+        let write = |path: &std::path::Path, len: usize, mode: u32| {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path).unwrap();
+            std::io::Write::write_all(&mut f, &vec![0x5Au8; len]).unwrap();
+            // create_new honours the umask; force the mode under test.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, Setup)> = vec![
+            ("mode 0644", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_FILE), 32, 0o644))),
+            ("31 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_FILE), 31, 0o600))),
+            (
+                "a symlink to a valid key",
+                Box::new(move |d: &std::path::Path| {
+                    write(&d.join("real.key"), 32, 0o600);
+                    symlink(d.join("real.key"), d.join(IDENTITY_KEY_FILE)).unwrap();
+                }),
+            ),
+            ("a directory", Box::new(|d: &std::path::Path| std::fs::create_dir(d.join(IDENTITY_KEY_FILE)).unwrap())),
+        ];
+        for (what, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            setup(dir.path());
+            assert!(store.put_identity_key(&key_a(), false).is_err(), "{what} must be refused");
+            assert!(store.load_identity_key().is_err(), "{what} must be refused on load too");
+        }
+    }
+
+    #[test]
+    fn identity_key_id_fs_refuses_a_bad_id_file() {
+        use std::os::unix::fs::symlink;
+        let write = |path: &std::path::Path, len: usize| std::fs::write(path, vec![0x5Au8; len]).unwrap();
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, Setup)> = vec![
+            ("31 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_ID_FILE), 31))),
+            ("33 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_ID_FILE), 33))),
+            (
+                "a symlink to a valid id",
+                Box::new(move |d: &std::path::Path| {
+                    write(&d.join("real.id"), 32);
+                    symlink(d.join("real.id"), d.join(IDENTITY_KEY_ID_FILE)).unwrap();
+                }),
+            ),
+            ("a directory", Box::new(|d: &std::path::Path| std::fs::create_dir(d.join(IDENTITY_KEY_ID_FILE)).unwrap())),
+        ];
+        for (what, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            setup(dir.path());
+            assert!(store.identity_key_id().is_err(), "{what} must be refused");
+        }
+        // Control: a 32-octet regular file reads back.
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        write(&dir.path().join(IDENTITY_KEY_ID_FILE), 32);
+        assert_eq!(store.identity_key_id().unwrap(), Some([0x5Au8; 32]));
+    }
+
+    #[test]
+    fn identity_key_load_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert!(store.load_identity_key().unwrap().is_none(), "absent is Ok(None)");
+        assert!(store.identity_key_id().unwrap().is_none(), "an absent id is Ok(None)");
+        let strays: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("identity"))
+            .collect();
+        assert!(strays.is_empty(), "a load must create nothing, found {strays:?}");
+    }
+
+    #[test]
+    fn identity_key_id_fs_round_trips_and_survives_wipe_with_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_key(&key_a(), false).unwrap();
+        let id = crate::identity::key_id(&key_a());
+        store.put_identity_key_id(&id).unwrap();
+        assert_eq!(FsStore::open(dir.path()).unwrap().identity_key_id().unwrap(), Some(id), "survives a reopen");
+        assert!(dir.path().join(IDENTITY_KEY_ID_FILE).exists());
+
+        store.wipe_all().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(IDENTITY_KEY_FILE)).unwrap(),
+            key_a().to_vec(),
+            "wipe_all leaves the key"
+        );
+        assert_eq!(store.identity_key_id().unwrap(), Some(id), "wipe_all keeps the key id beside the key");
+    }
+
+    /// A server opens the store root and sets the key directory to the data directory: the key lands beside
+    /// `store/`, the id stays a store artifact, and a bare store keeps both in its root.
+    #[test]
+    fn identity_key_fs_lives_beside_store_and_the_id_in_it() {
+        let data = tempfile::tempdir().unwrap();
+        let root = fs_store_root(data.path());
+        let store = FsStore::open(&root).unwrap().with_identity_key_dir(data.path().to_path_buf());
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        store.put_identity_key_id(&crate::identity::key_id(&key_a())).unwrap();
+        assert!(data.path().join(IDENTITY_KEY_FILE).is_file(), "the key is at the data-directory root");
+        assert!(!root.join(IDENTITY_KEY_FILE).exists(), "and not under store/");
+        assert!(root.join(IDENTITY_KEY_ID_FILE).is_file(), "the id is a store artifact");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_a());
+        store.put_identity_key(&key_b(), true).unwrap();
+        assert!(!root.join(IDENTITY_KEY_FILE).exists(), "replace keeps it out of store/ too");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b());
+
+        let bare = tempfile::tempdir().unwrap();
+        let bare_store = FsStore::open(bare.path()).unwrap();
+        bare_store.put_identity_key(&key_a(), false).unwrap();
+        assert!(bare.path().join(IDENTITY_KEY_FILE).is_file(), "a store with no key directory set keeps the key in its root");
+    }
+
+    #[test]
+    fn identity_key_checkpoint_carries_the_id_but_not_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_key(&key_a(), false).unwrap();
+        store.put_identity_key_id(&crate::identity::key_id(&key_a())).unwrap();
+        store.put_attrs("things/1", &some_attrs()).unwrap();
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let dest = dest_root.path().join("snap");
+        store.checkpoint(&dest).unwrap();
+        let snap = dest.join(STORE_SUBDIR);
+        assert!(snap.join("objects.json").exists(), "precondition: the checkpoint was written");
+        assert_eq!(
+            std::fs::read(snap.join(IDENTITY_KEY_ID_FILE)).unwrap(),
+            std::fs::read(dir.path().join(IDENTITY_KEY_ID_FILE)).unwrap(),
+            "the checkpoint carries the key id"
+        );
+        assert!(
+            !snap.join(IDENTITY_KEY_FILE).exists() && !dest.join(IDENTITY_KEY_FILE).exists(),
+            "a checkpoint must not carry the identity key"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<(&str, Box<dyn Fn() -> Arc<dyn Store>>)> = vec![
+            ("mem", Box::new(|| Arc::new(MemStore::new()) as Arc<dyn Store>)),
+            ("fs", {
+                let root = dir.path().to_path_buf();
+                let n = std::sync::atomic::AtomicUsize::new(0);
+                Box::new(move || {
+                    let sub = root.join(format!("s{}", n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+                    std::fs::create_dir(&sub).unwrap();
+                    Arc::new(FsStore::open(&sub).unwrap()) as Arc<dyn Store>
+                })
+            }),
+        ];
+        for (name, fresh) in stores {
+            let s = fresh();
+            assert!(!s.holds_data().unwrap(), "{name}: an empty store holds no data");
+            s.put_attrs("things/1", &some_attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one object is data");
+
+            let s = fresh();
+            s.put_deployment(&sample_deployment("things/{id}:go")).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one deployment is data");
+
+            let s = fresh();
+            s.put_attrs("@shared/counters/{id}", &some_attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one @shared row is data");
+        }
+    }
+
+    #[test]
+    fn holds_data_ignores_registrations_and_blobs_alone() {
+        let s = MemStore::new();
+        s.put_registration(&sample_registration("r1")).unwrap();
+        s.put_blob(&sha256_hex(b"x"), b"x").unwrap();
+        assert!(!s.holds_data().unwrap(), "registrations and blobs alone cannot hold pairwise-keyed data");
+    }
 }
 
 /// Shared scenarios for the per-owner object-count quota (restact#391), run against every store
@@ -9043,5 +9603,72 @@ mod ownerbytes_tests {
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 60, "holdings survive a lowered cap");
         lowered.delete_attrs("ob10f/a1").unwrap();
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 0, "and can still be deleted");
+    }
+}
+
+/// The deadline is checked before EVERY row read of a scan, not once before the loop: the read in
+/// hand sleeps past a deadline set just ahead, and the next read must not happen.
+#[cfg(test)]
+mod scan_deadline_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    const HELD: usize = 3;
+
+    type Scanned = io::Result<(Vec<QueryRow>, Option<Cursor>)>;
+
+    fn index() -> BTreeSet<String> {
+        (0..10).map(|i| format!("s/r{i:02}")).collect()
+    }
+
+    /// Run `scan` with a `get_attrs` whose `HELD`th call sleeps past the query's deadline. Returns the
+    /// scan's result and how many reads it made.
+    fn run_held(
+        q: Query,
+        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Attrs>) -> Scanned,
+    ) -> (Scanned, usize) {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let q = Query { deadline: Some(deadline), ..q };
+        let reads = Cell::new(0usize);
+        let mut get = |_: &str| -> io::Result<Attrs> {
+            reads.set(reads.get() + 1);
+            if reads.get() == HELD {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
+            }
+            Ok(Attrs::new())
+        };
+        let r = scan(&index(), &q, &mut get);
+        (r, reads.get())
+    }
+
+    fn assert_stops(what: &str, out: (Scanned, usize)) {
+        let (r, reads) = out;
+        assert!(reads >= HELD, "{what}: the scan never reached read {HELD} ({reads} reads), so the deadline was never held");
+        assert_eq!(r.as_ref().err().map(io::Error::kind), Some(io::ErrorKind::TimedOut), "{what}: want TimedOut, got {:?}", r.as_ref().map(|p| p.0.len()));
+        assert_eq!(reads, HELD, "{what}: a read followed the one that passed the deadline");
+    }
+
+    // No row matches, so the check must sit above the predicate's `continue`, not beside the push.
+    fn base() -> Query {
+        Query { prefix: "s/".to_string(), limit: 20, predicate: Some(("v".into(), "none".into())), ..Default::default() }
+    }
+
+    #[test]
+    fn store_query_deadline_full_scan_checks_every_read() {
+        let q = Query { order_by: Some("v".into()), ..base() };
+        assert_stops("full prefix scan", run_held(q, |i, q, g| query_full_prefix_scan(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_ascending_resume_checks_every_read() {
+        let q = Query { cursor: Some(Cursor::with_rank("s/r00", "s/r00", 1)), ..base() };
+        assert_stops("ascending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_descending_resume_checks_every_read() {
+        let q = Query { descending: true, cursor: Some(Cursor::with_rank("s/r09", "s/r09", 1)), ..base() };
+        assert_stops("descending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
     }
 }

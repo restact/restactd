@@ -7,6 +7,7 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Added
 
+- `caller::subject_kind` (with the `caller::SubjectForm` enum) and `object::set_subject` / `object::set_subject_at`, wrapping the `identity` and `object` additions of ADR-0173.
 - An `http` Cargo feature and `restact_sdk::http` (`request::method`, `request::header`, `response::set_status`, `set_header`, `set_content_type`). `http` alone builds `plugin-http-handler`, `http,object` builds `plugin-object-http-handler`, and any combination with `compose` or `event` builds `plugin-object-compose-event-http-handler`. A verb that uses it must be deployed with `http=true` on a host that advertises `verb-http-handler`.
 - `object::set_bytes` and `object::set_bytes_at` wrap the `object` interface's `set-bytes` and `set-bytes-at`, so a compiled verb can write an object's binary value under the authority a binary `PUT` of it would need. The JavaScript and Python tiers read binary values but do not write them.
 - Typed property values (ADR-0136): `object::PropertyValue` (`Text`/`Json`), and an optional `json` Cargo feature with `TryFrom` conversions to and from `serde_json::Value`. `json` takes effect with `object`; the SDK does not validate a `Json` payload, and the host refuses a bad one with `invalid-input`.

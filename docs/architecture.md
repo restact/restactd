@@ -158,7 +158,8 @@ without it the host uses the ephemeral `MemStore`.
 
 The filesystem store's files live in `<data-dir>/store/`, the only part of the data directory an
 isolation worker opens. Files only the server process uses stay at the data-directory root:
-`locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json` and `webhook-replay.log`. The names
+`locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and
+`identity.key`. The names
 below are relative to `store/` unless they say otherwise.
 
 - **`blobs/`** — content-addressed component/module bytes, original source and binary object values (dedup by hash); a data blob is deleted when nothing references it.
@@ -172,6 +173,12 @@ below are relative to `store/` unless they say otherwise.
 - **`page-token.key`** — the 32-byte key (mode 0600) that seals listing page tokens and verb query
   cursors. The server creates it at first boot; checkpoints do not copy it. On
   PostgreSQL it is the `host_keys` row `page-token`.
+- **`identity.key`** (data-directory root, not in `store/`) — the 32-byte key (mode 0600) that
+  derives pairwise caller identifiers. Checkpoints never copy it and isolation workers never open it.
+  On PostgreSQL it is the `host_keys` row `identity`.
+- **`identity.key-id`** — the id of the key this store's data was written under; checkpoints carry it,
+  so a restore beside a different key refuses to start. On PostgreSQL it is the `host_keys` row
+  `identity-id`.
 - **`locks/stripe.key`** — under `RESTACT_ISOLATION=process`, the 32-byte seed (mode 0600) that
   keys the hash mapping a storage key to its write-lock stripe. The server creates it at first
   boot and isolation workers load it, so every process on the directory maps a key to the same

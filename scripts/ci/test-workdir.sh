@@ -26,19 +26,21 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/workdir-test.XXXXXX")"
 VBASE="$T"
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then VBASE="$(mktemp -d /dev/shm/workdir-test.XXXXXX)"; fi
 
-kill_holders() { # kill by PID every process of ours holding $1 open (no fuser/psmisc: not in the runner image)
-  local lk l pid; lk="$(readlink -f "$1")"
-  while IFS= read -r l; do
-    [ -n "$l" ] || continue
-    pid="${l#/proc/}"; pid="${pid%%/*}"
+kill_holders() { # kill by PID every process of ours holding a fake-volume lock under $1 (no fuser/psmisc in the runner image)
+  # One ls pass for all locks, not find: GNU find aborts with a core dump when a process exits while it walks its /proc/<pid>/fd.
+  local base pid; base="$(readlink -f "$1")"
+  # shellcheck disable=SC2012  # fd names are numbers and the lock paths have no spaces
+  while IFS= read -r pid; do
     kill "$pid" 2>/dev/null || true
-  done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$lk" 2>/dev/null)
+  done < <(ls -l /proc/[0-9]*/fd 2>/dev/null | awk -v b="$base/" '
+    /^\/proc\/[0-9]+\/fd:$/ { split($0, p, "/"); pid = p[3] }
+    NF > 2 && $(NF-1) == "->" && index($NF, b) == 1 && $NF ~ /\/\.lock$/ && !seen[pid]++ { print pid }')
 }
 release_locks() { # free every fake-volume lock (the attach step leaves a background holder) and assert it is free
   local f i
+  kill_holders "$VBASE"
   for f in "$VBASE"/*/.lock; do
     [ -e "$f" ] || continue
-    kill_holders "$f"
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       flock -n "$f" true 2>/dev/null && break
       sleep 0.1

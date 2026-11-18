@@ -67,7 +67,7 @@ fn main() -> std::process::ExitCode {
 `RESTACT_DATA_DIR` / `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies
 your `HostBuilder`, bootstraps, and serves. The stock binary calls `restactd::cli::main()`, which
 parses the command line: `--help`, `--version` and the `healthcheck`, `checkpoint`, `restore`, `reown`,
-`audit ancestry` and `token mint` subcommands run to completion without starting a server, and with
+`audit ancestry`, `identity-key create` and `token mint` subcommands run to completion without starting a server, and with
 no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow::Result<ExitCode>`.
 `run_default()` is `run(configure_host())` with the default extension set, and both it and `run` return
 `Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad
@@ -103,8 +103,8 @@ plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. ar
 custom-route territory for your own `register_route` calls.
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
-the same registrations the parent did). Reading env vars to decide what to register is fine (the
-worker inherits them); registering based on a random seed or wall-clock is not.
+the same registrations the parent did). The worker receives only an allowlisted environment, so decide what to
+register from code or from allowlisted variables, and never from a random seed or the wall-clock.
 
 Uploaded Wasm components are compiled in a child process, and the child is your binary re-executed with
 `RESTACT_COMPILE_CHILD` set. So `main` must call `restactd::run` before it writes anything to stdout. A binary that
@@ -153,8 +153,8 @@ identical capability cores so native and wasm behavior match:
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
-| `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity |
-| `principal()` / `invoker()` / `actor()` | the full principal; the frame's originator, set only when the spec sets `invoker_grant`; the delegation actor id, or none when no delegation applies |
+| `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity, in real form: native verbs are server code, so they do not get the pairwise values an uploaded verb reads. Whatever a native verb returns reaches every verb that may compose it, so returning `NativeCtx::subject()` hands the real subject to uploaded verbs |
+| `principal()` / `invoker()` / `actor()` | the full principal; the frame's originator, set only when the spec sets `invoker_grant`; the delegation actor's real id, or none when no delegation applies (an uploaded verb reads `delegated`) |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
