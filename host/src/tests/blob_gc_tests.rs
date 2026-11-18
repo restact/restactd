@@ -1138,6 +1138,117 @@ fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
     s.discard_writer_temp(7001).unwrap(); // nothing left: still Ok
 }
 
+/// A writer killed inside `write_atomic` of a store-root file (`objects.json`, `object-counts.json`) leaves a
+/// temp file the size of the whole index. The boot rebuild deletes the ones `write_atomic` names and nothing
+/// else in the root: the real files, the replay log's own temp file and a directory stay.
+#[test]
+fn fs_the_boot_rebuild_deletes_leftover_root_temp_files() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tag = "tmp4fs";
+    let b = blob(tag, "row");
+    let path = p(tag, "p");
+    let s = FsStore::open(root).unwrap();
+    commit(&s, &path, &b, &pin(tag, "t1"));
+    release(&s, tag, Some("t1"));
+    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
+    let index_tmp = root.join("objects.json.4242.0.tmp");
+    let counts_tmp = root.join("object-counts.json.4243.7.tmp");
+    std::fs::write(&index_tmp, b"[\"half").unwrap();
+    std::fs::write(&counts_tmp, b"{\"half").unwrap();
+    // Not `write_atomic` temp files: the replay log's own (it removes it itself) and a directory.
+    let replay_tmp = root.join("webhook-replay.log.tmp");
+    std::fs::write(&replay_tmp, b"x").unwrap();
+    let dir_tmp = root.join("keep.4244.0.tmp");
+    std::fs::create_dir(&dir_tmp).unwrap();
+    drop(s);
+
+    let s2 = FsStore::open(root).unwrap();
+    s2.rebuild_derived_state().unwrap();
+    assert!(!index_tmp.exists() && !counts_tmp.exists(), "a root temp file survived the boot rebuild");
+    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(root.join("object-counts.json").is_file(), "the real tally must stay");
+    assert!(replay_tmp.exists(), "the replay log's temp file is not this sweep's");
+    assert!(dir_tmp.is_dir(), "a directory is not a temp file");
+    assert_kept(&s2, &b, "the row still names the blob");
+}
+
+/// The reap removes a dead worker's store-root temp files by the pid in the name, and no other root file.
+#[test]
+fn fs_discard_writer_temp_removes_only_that_pids_root_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let s = FsStore::open(root).unwrap();
+    s.put_attrs("tmp5fs/x", &Attrs::new()).unwrap();
+    assert!(root.join("objects.json").is_file(), "setup: the real index sits in the root");
+    let mine = [root.join("objects.json.7001.0.tmp"), root.join("object-counts.json.7001.3.tmp")];
+    for f in &mine {
+        std::fs::write(f, b"half").unwrap();
+    }
+    let other = root.join("objects.json.7002.0.tmp");
+    let longer = root.join("objects.json.70011.0.tmp");
+    std::fs::write(&other, b"half").unwrap();
+    std::fs::write(&longer, b"half").unwrap();
+
+    s.discard_writer_temp(7001).unwrap();
+    assert!(mine.iter().all(|f| !f.exists()), "the dead worker's root temp files must be removed");
+    assert!(other.exists(), "another pid's temp file must stay");
+    assert!(longer.exists(), "pid 70011 is not pid 7001");
+    assert!(root.join("objects.json").is_file(), "the real index must stay");
+    assert!(s.get_attrs("tmp5fs/x").is_ok(), "the object must stay");
+}
+
+/// A temp file that cannot be removed (here a directory with a temp file's name) is a warning: it must not
+/// refuse boot or skip the unreferenced-blob pass.
+#[test]
+fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tag = "tmp6fs";
+    let (kept, orphan) = (blob(tag, "kept"), blob(tag, "orphan"));
+    let s = FsStore::open(root).unwrap();
+    s.put_blob(&kept.sha, &kept.bytes).unwrap();
+    std::fs::write(root.join("blobs").join(format!("{}.wasm", orphan.sha)), &orphan.bytes).unwrap();
+    let stuck = [
+        root.join("state").join("stuck.4242.0.tmp"),
+        root.join("blobs").join("stuck.wasm.4242.0.tmp"),
+        root.join("stuck.json.4242.0.tmp"),
+    ];
+    for d in &stuck {
+        std::fs::create_dir(d).unwrap();
+        std::fs::write(d.join("pin"), b"x").unwrap(); // not empty
+    }
+    drop(s);
+
+    let s2 = FsStore::open(root).unwrap();
+    s2.rebuild_derived_state().expect("an unremovable temp file must not refuse boot");
+    s2.reclaim_unreferenced_blobs().expect("nor fail the blob pass");
+    assert!(s2.get_blob(&orphan.sha).unwrap().is_none(), "the blob pass must still reclaim");
+}
+
+/// The runtime recounts run while the host's own writers have temp files in `state/`: they must not delete
+/// one. Only the boot rebuild sweeps.
+#[test]
+fn fs_the_runtime_recounts_leave_a_live_state_temp_file() {
+    use sc::*;
+    let dir = tempfile::tempdir().unwrap();
+    let tag = "tmp7fs";
+    let b = blob(tag, "row");
+    let path = p(tag, "p");
+    let s = FsStore::open(dir.path()).unwrap();
+    commit(&s, &path, &b, &pin(tag, "t1"));
+    release(&s, tag, Some("t1"));
+    let live = dir.path().join("state").join("row.json.4242.0.tmp");
+    std::fs::write(&live, b"{\"in-flight").unwrap();
+
+    s.recount_blob_refs().unwrap();
+    assert!(live.exists(), "the blob recount deleted a running writer's temp file");
+    s.recount_owner_objects().unwrap();
+    assert!(live.exists(), "the owner recount deleted a running writer's temp file");
+}
+
 /// The releases that must keep a blob, and the one that must free it, on every store.
 pub(crate) fn release_guards(open: sc::Open, tag: &str) {
     let s = open(None);
