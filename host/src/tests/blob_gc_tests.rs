@@ -1060,6 +1060,58 @@ fn fs_a_release_killed_before_it_changes_anything_is_cleaned_up_by_the_parents_r
     assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
 }
 
+/// A blob temp file as `write_atomic` names it: `<sha>.wasm.<pid>.<seq>.tmp`.
+fn plant_blob_tmp(blobs: &Path, sha: &str, pid: u32, seq: u32) -> std::path::PathBuf {
+    let p = blobs.join(format!("{sha}.wasm.{pid}.{seq}.tmp"));
+    std::fs::write(&p, b"half-written blob").unwrap();
+    p
+}
+
+/// A writer killed inside `write_atomic` leaves its temp file charged to no owner. No writer runs at boot
+/// (the data-dir lock is held), so the boot pass deletes every temp file and keeps a referenced blob.
+#[test]
+fn fs_the_boot_pass_deletes_leftover_blob_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::open(dir.path()).unwrap();
+    let blobs = dir.path().join("blobs");
+    let kept = sc::blob("tmp1fs", "kept");
+    let orphan = sc::blob("tmp1fs", "orphan");
+    s.put_blob(&kept.sha, &kept.bytes).unwrap();
+    std::fs::write(blobs.join(format!("{}.wasm", orphan.sha)), &orphan.bytes).unwrap();
+    let live_tmp = plant_blob_tmp(&blobs, &kept.sha, 4242, 0);
+    let orphan_tmp = plant_blob_tmp(&blobs, &orphan.sha, 4243, 7);
+    drop(s);
+
+    let s2 = FsStore::open(dir.path()).unwrap();
+    s2.reclaim_unreferenced_blobs().unwrap();
+    assert!(!live_tmp.exists(), "a temp file beside a referenced blob survived the boot pass");
+    assert!(!orphan_tmp.exists(), "a temp file beside an unreferenced blob survived the boot pass");
+    assert!(s2.get_blob(&kept.sha).unwrap().is_some(), "the referenced blob must stay");
+    assert!(s2.get_blob(&orphan.sha).unwrap().is_none(), "the unreferenced blob is reclaimed");
+}
+
+/// The parent's reap removes a dead worker's temp files by the pid in their name, and nothing else:
+/// another writer's temp file (it may still be live) and real blobs stay.
+#[test]
+fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::open(dir.path()).unwrap();
+    let blobs = dir.path().join("blobs");
+    let real = sc::blob("tmp2fs", "real");
+    s.put_blob(&real.sha, &real.bytes).unwrap();
+    let (p1, p2) = (plant_blob_tmp(&blobs, &real.sha, 7001, 0), plant_blob_tmp(&blobs, &"a".repeat(64), 7001, 1));
+    let other = plant_blob_tmp(&blobs, &real.sha, 7002, 0);
+    // A pid that merely starts with the same digits is another writer.
+    let longer = plant_blob_tmp(&blobs, &real.sha, 70011, 0);
+
+    s.discard_writer_temp(7001).unwrap();
+    assert!(!p1.exists() && !p2.exists(), "the dead worker's temp files must be removed");
+    assert!(other.exists(), "another pid's temp file must stay");
+    assert!(longer.exists(), "pid 70011 is not pid 7001");
+    assert!(s.get_blob(&real.sha).unwrap().is_some(), "a real blob must stay");
+    s.discard_writer_temp(7001).unwrap(); // nothing left: still Ok
+}
+
 /// The releases that must keep a blob, and the one that must free it, on every store.
 pub(crate) fn release_guards(open: sc::Open, tag: &str) {
     let s = open(None);

@@ -475,9 +475,8 @@ async fn pg_killed_release_leaves(point: super::store::ReleaseKillPoint, kind: &
     Some(rows_for(&mut check, &b.sha).await)
 }
 
-/// The worker's release deletes the pins and then reclaims on a second statement. A kill between them
-/// leaves the pin gone, so the parent's release finds nothing to reclaim by, and the blob stays: no pin, no
-/// reference, no owner to charge. Killed at this point the release must leave nothing, or leave the pin.
+/// A release killed after its pin delete and before its reclaim must not strand the blob: the pin delete
+/// rolls back with it, so the pin is still there for the parent's release to reclaim by.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_release_killed_after_its_pins_are_deleted_leaves_no_blob_after_the_parents_release() {
     let Some(left) =
@@ -499,7 +498,8 @@ async fn pg_a_release_killed_before_its_pins_are_deleted_is_cleaned_up_by_the_pa
     assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
 }
 
-/// A kill after the reclaim finds the work done.
+/// A kill after the reclaim and before the commit rolls both back and leaves the pin, so the parent's
+/// release does the work.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_release_killed_after_its_reclaim_leaves_no_blob() {
     let Some(left) = pg_killed_release_leaves(super::store::ReleaseKillPoint::AfterReclaim, "k3pg").await
@@ -509,9 +509,9 @@ async fn pg_a_release_killed_after_its_reclaim_leaves_no_blob() {
     assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
 }
 
-/// The leader's prune deletes expired pins and then reclaims their blobs on a second statement. A leader
-/// killed between them leaves the blob with no pin to find it by: neither the next tick nor the scope's
-/// release visits it again.
+/// A leader killed after its prune deleted the expired pins and before it committed leaves the pin and
+/// the blob both in place, and the next tick reclaims them with no scope release (a dead node's scope is
+/// never released).
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob() {
     let Some(url) = url("pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob") else { return };
@@ -523,23 +523,30 @@ async fn pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob() {
         (raw(&url).await, raw(&url).await, raw(&url).await, raw(&url).await);
 
     worker.put_data_blob(&b.sha, &b.bytes, &sc::pin(&t, "tree")).unwrap();
-    // An old stamp no other cell's pin carries, so a cutoff of 2000 expires this pin alone.
-    sqlx::query("UPDATE blob_pins SET pinned_at = 1000 WHERE sha256 = $1").bind(&b.sha).execute(&mut check).await.unwrap();
+    // Stamped 30 minutes old and pruned at 15: the R6 cell's cutoff (an hour) cannot reach it, and fresh
+    // pins of other cells are not expired. Another cell's expiry of this pin would fail the check below.
+    let (stamp, cutoff) = (crate::store::now_unix() as i64 - 1800, crate::store::now_unix() as i64 - 900);
+    sqlx::query("UPDATE blob_pins SET pinned_at = $2 WHERE sha256 = $1").bind(&b.sha).bind(stamp).execute(&mut check).await.unwrap();
     assert_eq!(rows_for(&mut check, &b.sha).await, (1, 1, 1), "setup: stored, counted, pinned");
 
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut pruner).await.unwrap();
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (rt, flag) = (tokio::runtime::Handle::current(), killed.clone());
     *super::PRUNE_KILL.lock().unwrap() = Some((pid, Box::new(move || terminate(rt, killer, pid, flag))));
-    super::prune_tick(&mut pruner, 2000).await;
+    super::prune_tick(&mut pruner, cutoff).await;
     assert!(killed.load(std::sync::atomic::Ordering::SeqCst), "the prune's connection was not terminated");
 
-    super::prune_tick(&mut next, 2000).await;
-    worker.release_blob_pins(&sc::scope(&t), None).unwrap();
+    assert_eq!(
+        rows_for(&mut check, &b.sha).await,
+        (1, 1, 1),
+        "the killed tick committed neither the pin delete nor the reclaim: (blobs, blob_refs, blob_pins)"
+    );
+
+    super::prune_tick(&mut next, cutoff).await;
     assert_eq!(
         rows_for(&mut check, &b.sha).await,
         (0, 0, 0),
-        "rows left for the blob after the next tick and the scope's release: (blobs, blob_refs, blob_pins)"
+        "rows left for the blob after the next tick, with no scope release: (blobs, blob_refs, blob_pins)"
     );
 }
 

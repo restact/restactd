@@ -3207,6 +3207,89 @@ mod tests {
         assert!(store.get_blob(&sha).unwrap().is_none(), "and the store agrees");
     }
 
+    /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.
+    /// The watcher plants one named for the live worker (found by its `RESTACT_DATA_DIR`) once the worker
+    /// has written, and a second for a pid that is not a worker, which must stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_workers_blob_temp_file_is_removed_by_the_reap() {
+        let probe = {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+            match std::fs::read(p) {
+                Ok(b) => b,
+                Err(_) => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+                    return;
+                }
+            }
+        };
+        let host = match host_binary() {
+            Some(h) => h,
+            None => {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        let mut o = opts();
+        o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
+        pe.deploy("pw/tmp:spin", &probe, o).expect("deploy");
+        let mut attrs = crate::store::Attrs::new();
+        attrs.insert("$policy".into(), serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
+        store.put_attrs("pw/tmp", &attrs).expect("seed the bound object");
+
+        let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
+        let sha = crate::store::sha256_hex(text.as_bytes());
+        let blobs = crate::store::fs_store_root(dir.path()).join("blobs");
+        let worker_tmp = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let stranger_tmp = blobs.join(format!("{sha}.wasm.{}.0.tmp", u32::MAX));
+        std::fs::write(&stranger_tmp, b"not a worker's").unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (blobs, worker_tmp, stop) = (blobs.clone(), worker_tmp.clone(), stop.clone());
+            let (sha, data_dir) = (sha.clone(), format!("RESTACT_DATA_DIR={}", dir.path().display()));
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if blobs.join(format!("{sha}.wasm")).exists() {
+                        // A child is listed under the thread that spawned it, so read every thread's list.
+                        let mut kids = String::new();
+                        for t in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+                            kids.push_str(&std::fs::read_to_string(t.path().join("children")).unwrap_or_default());
+                            kids.push(' ');
+                        }
+                        for pid in kids.split_whitespace() {
+                            let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+                            if env.split(|b| *b == 0).any(|kv| kv == data_dir.as_bytes()) {
+                                let tmp = blobs.join(format!("{sha}.wasm.{pid}.0.tmp"));
+                                std::fs::write(&tmp, b"half-written").unwrap();
+                                *worker_tmp.lock().unwrap() = Some(tmp);
+                                return;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        pe.set_worker_timeout_ms(6_000);
+        let err = pe
+            .invoke("pw/tmp:spin", Some(VerbKind::Action), &Principal::anonymous(), format!("setbytes-spin text/plain {text}").into_bytes())
+            .expect_err("the spinning worker is killed at the deadline");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        let planted = worker_tmp.lock().unwrap().clone().expect("the watcher never found the live worker, so the case is vacuous");
+        assert!(!planted.exists(), "the reap left the dead worker's temp file {planted:?}");
+        assert!(stranger_tmp.exists(), "a temp file named for another pid must stay");
+    }
+
     #[test]
     fn worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout() {
         // restact#976: a verb parked in a WASI host call (`sleep(Duration::MAX)`) is bounded
