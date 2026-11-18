@@ -1085,7 +1085,7 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
     }
 }
 
-/// The scope a caller's credential carries to let a verb store their subject (ADR-0180).
+/// The scope a caller's credential carries to let a verb store their subject (ADR-0181).
 const SUBJECT_CONSENT_SCOPE: &str = "identity:disclose";
 
 /// The payload a write's lifecycle event and hook share (ADR-0035/0039); `created` selects `onCreate` vs `onChange`.
@@ -1289,7 +1289,7 @@ struct HostState {
     owner: String,
     /// Whether this frame sits on an owner-rooted chain: its verb's owner started the work, or a
     /// `runs_as=owner` verb switched to them, with every frame since owned by the same principal.
-    /// Computed by the host per frame from its parent's bit (ADR-0180), never from anything a verb controls.
+    /// Computed by the host per frame from its parent's bit (ADR-0181), never from anything a verb controls.
     owner_chain: bool,
     /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
     /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
@@ -2442,7 +2442,7 @@ impl HostState {
         Ok(())
     }
 
-    /// ADR-0180: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
+    /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
     /// owner started the work, directly or through `runs_as=owner`); decided from per-frame state only, never from
     /// anything a verb controls. Runs after the refusals above and before any store access.
     fn subject_consent(&self) -> std::result::Result<(), InvocationError> {
@@ -4820,7 +4820,7 @@ struct CallerCtx {
     edge: Option<CallEdge>,
     /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
     under_http: bool,
-    /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0180).
+    /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
     owner_chain: bool,
 }
 
@@ -5085,7 +5085,7 @@ fn invoke_core_resolved(
     } else {
         principal
     };
-    // ADR-0180: a root frame is on the chain when its principal owns the verb, a `runs_as=owner` frame
+    // ADR-0181: a root frame is on the chain when its principal owns the verb, a `runs_as=owner` frame
     // always, and a child only while its parent was and its principal still owns the verb.
     let owns = principal.subject.as_deref() == Some(dv.policy.owner.as_str());
     let owner_chain = dv.runs_as_owner || (owns && (is_root || caller.owner_chain));

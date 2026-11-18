@@ -13471,7 +13471,7 @@ async fn options_on_verbs_and_unknown() {
 
 const ID_CLAIMS: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","groups":["builders","mods"],"dept":"eng"}"#;
 
-// The same caller, who also consents to a verb storing their subject (ADR-0180).
+// The same caller, who also consents to a verb storing their subject (ADR-0181).
 const ID_CLAIMS_CONSENT: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write identity:disclose","groups":["builders","mods"],"dept":"eng"}"#;
 
 #[tokio::test]

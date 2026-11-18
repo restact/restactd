@@ -6,10 +6,11 @@ summary: >-
   rooted in its verb's owner, or the credential carries the scope identity:disclose and the frame has no
   delegation actor. identity-real mode is exempt. No opt-out, no feature token, no wit/ change.
 ---
-# ADR-0180 — Consent before `set-subject` stores a caller's subject
+# ADR-0181 — Consent before `set-subject` stores a caller's subject
 
-**Status.** Proposed 2026-11-18, awaiting a maintainer's ruling on the defaults marked below · **Date:** 2026-11-18 ·
-**Amends:** ADR-0173 (D7, D11) · **Feature token:** none · **Driven by:** restactd#1654 · **Relates to:** ADR-0027,
+**Status.** Proposed 2026-11-18. A maintainer has ruled the scope name, the on-by-default rule and shipping before
+release, with sealed subjects to follow · **Date:** 2026-11-18 ·
+**Amends:** ADR-0173 (narrows D7; D11 is restated in the Context below, and ADR-0173 itself is not edited) · **Feature token:** none · **Driven by:** restactd#1654 · **Relates to:** ADR-0027,
 ADR-0109, ADR-0116, restactd#1495. No `wit/`, x-restact schema or registry change. **Depends on** stackumi/restact#175
 (open, a draft) and contradicts the merged Objects draft as it stands; see D9.
 
@@ -18,8 +19,10 @@ ADR-0173 made `caller.subject()` pairwise so a verb's author cannot tell who a c
 `set-subject-at`, which store the caller's real subject in a property, and D11 lists `set-subject` followed by `get` as
 a channel through which an action verb granted `object` still learns it. As written, any authenticated caller who
 invokes such a verb discloses their real name to the verb's owner without having agreed to it. The pairwise default is
-then only as strong as the caller's trust in every verb they call. This ADR closes that one channel, the subject
-stored in a value; the others D11 lists stay open (Residual risk).
+then only as strong as the caller's trust in every verb they call. ADR-0173 D11 says the hook channel adds no
+exposure because its precondition is D7's. With consent on D7, that argument no longer holds: hook input and event
+payloads name the writer by real subject whether or not any `set-subject` ran (Residual risk). This ADR gates the
+stored-value channel only; the others D11 lists stay open.
 
 ## Decisions
 - **D1. The rule.** `set-subject` and `set-subject-at` (Wasm, JavaScript `obj.setSubject`/`setSubjectAt`, Python
@@ -27,12 +30,11 @@ stored in a value; the others D11 lists stay open (Residual risk).
   verbs pairwise subjects (`RESTACT_IDENTITY_DISCLOSE_REAL` unset), the principal is authenticated, and the frame is not on an
   owner-rooted chain (D4).
 - **D2. Consent is a scope.** The caller's credential carries `identity:disclose` in its scopes, and the frame has no
-  delegation actor. **Awaiting a ruling:** the scope name.
+  delegation actor. The scope name is decided.
 - **D3. A delegated credential never consents.** Its scopes are a snapshot of what the grantor held when granting, not
-  a choice to disclose to that client. **Awaiting a ruling:** this conservative reading,
-  which #175 as drafted does not share (D9).
-- **D4. Exemptions.** **Awaiting a ruling:** the owner-rooted chain, and an owner exemption with no delegation-actor
-  condition. A frame stores a subject its owner already has when it is on an owner-rooted chain, one host-computed
+  a choice to disclose to that client. This conservative reading is decided; #175 as drafted does not share it
+  (D9).
+- **D4. Exemptions.** A frame stores a subject its owner already has when it is on an owner-rooted chain, one host-computed
   bit per frame:
   - a root frame (a request, a hook firing, a schedule or subscription firing, an async continuation, the
     facet) is on it when the principal is the verb's owner;
@@ -57,8 +59,8 @@ stored in a value; the others D11 lists stay open (Residual risk).
   owner's subject instead`. It comes after the object-grant (`forbidden`) and function-purity
   (`forbidden-side-effect`) refusals and before any store read, ACL, size or path check, so it tells a caller nothing
   about the target. Nothing is stored or buffered, atomic invocation included.
-- **D7. No opt-out.** There is no variable that turns the rule off. **Awaiting a ruling:** that the rule is on by
-  default.
+- **D7. No opt-out.** There is no variable that turns the rule off, and the rule is on by default.
+  It ships before release; sealed subjects (stackumi/restact#175) follow.
 - **D8. No signal and no `wit/` change.** There is no discovery token and no change to `wit/` (ADR-0116). The
   conformance suite's tokens carry the scope, and a server that does not require consent ignores it. The refusal
   cells live in restactd's own tests.
@@ -68,7 +70,7 @@ stored in a value; the others D11 lists stay open (Residual risk).
   depends on the subject. The consent refusal is an extra refusal, and it comes first (D6), so a call that `set-at`
   would answer `400 invalid-input` (an over-long path) answers `403` here. The merged text forbids both. The only
   text that permits the refusal is the "MAY also require the caller's consent" clause of stackumi/restact#175, which
-  is open. Until it merges, this rule is a conformance divergence. As drafted in #175 the clause differs from D1-D4 in
+  is open. Until its consent clause merges, the merged draft forbids the extra refusal and this rule is a conformance divergence. As drafted in #175 the clause differs from D1-D4 in
   four ways: it admits a delegated snapshot that carries the scope (D3 never does); it exempts a frame that "runs as
   the verb's owner or as a registrant", where D4 exempts a frame on an owner-rooted chain, so a caller's own verb
   composed below a third party's verb is gated here and not exempt; it is silent on the order of the refusals (D6

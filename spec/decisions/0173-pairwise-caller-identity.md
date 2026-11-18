@@ -18,8 +18,6 @@ implements stackumi/restact#150 (merged as stackumi/restact#152) and stackumi/re
 stackumi/restact#156). **Relates to:** [restact#151](https://github.com/stackumi/restact/issues/151), decided by
 [restact#162](https://github.com/stackumi/restact/pull/162) (hook input and event payloads carry real subjects, D11), stackumi/restact-js#100 (the JavaScript host re-pins the runner that bridges `subject-kind`).
 
-**Amended by ADR-0180** (proposed 2026-11-18): D7 and D11's `set-subject` now needs the caller's `identity:disclose` scope on a pairwise host.
-
 **Amended** on 2026-11-17: `actor()` reads the fixed string `delegated` when the host does not disclose, never a pairwise form,
 and needs no key (so it no longer traps); the Delegation draft's value-form rule is the source (approved by Christopher Byrd,
 2026-11-17). D4's table and its trappable sentence, the Context list and D8 say so below. D10's engine messages read `may not …`
@@ -340,9 +338,8 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   [restact#162](https://github.com/stackumi/restact/pull/162) (spec commit a6179a6): hook input and event payloads
   name the writer by real subject, never a pairwise one, and restactd already complies (`wasm_exec.rs` ~1060-1090). A
   hook fires synchronously inside the write, so under `conditional` consistency a verb's `set-at` can run an owner's
-  hook that stores the real subject, and the verb reads it back in the same invocation. The precondition is D7's, which
-  ADR-0180 gates behind the caller's consent. The hook channel has no such gate, because hook input names the writer
-  by real subject whether or not any `set-subject` ran, so it is an exposure of its own (ADR-0180, Residual risk).
+  hook that stores the real subject, and the verb reads it back in the same invocation. The precondition is D7's, so
+  this adds no exposure.
 - **`set-subject` followed by `get`**, for an action verb granted `object` (D7). Required by the draft.
 - **Values a client stored** in properties the verb may read.
 
