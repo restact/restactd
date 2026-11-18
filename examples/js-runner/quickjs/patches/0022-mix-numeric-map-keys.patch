@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 18 Nov 2026 15:00:00 -0600
+Subject: [PATCH] Mix the bits of a numeric Map or Set key before the bucket is
+ taken
+
+A Map or Set key that is an int, a short BigInt or a double hashed to
+(lo32 ^ hi32) * 3163. A number with a short mantissa has a zero low word
+and trailing zeros in the high one, and the multiply by an odd constant
+keeps them, so 2,047 small integers shared one bucket, and so did halves,
+negatives, multiples of a power of two and timestamps rounded to the
+second. The walk of a bucket's chain reads no clock, so building a Map of
+4,095 small integers was 359M fuel against the default 200M and a loop of
+lookups ran 822M fuel between two reads of the handler.
+
+The double's 64 bits now go through murmur3's fmix64 before the bucket is
+taken. Its first step is a right shift, so the high bits reach the low
+ones. The seed and the type tag are still XORed in afterwards, and the
+seed stays out of the mix so the chain lengths, and so the fuel, are the
+same on every run. An int and the equal double still hash alike. A hash
+value is not observable to a script and a Map or Set iterates in
+insertion order, so no result changes; every numeric-key lookup costs a
+few more instructions and a bucket's chain is a few records long instead
+of thousands.
+
+Keys crafted by inverting the finalizer can still share a chain; that is
+the hash-flooding residual the series records, not this patch's.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index a38a331..b0f1bd0 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -54954,6 +54954,19 @@ static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
+     }
+ }
+ 
++/* A double with a short mantissa has its low word zero, so folding the words kept every such key in a few buckets
++   and a chain walk (which reads no clock) cost the bucket's length. fmix64 starts with a right shift, so the high bits
++   reach the bucket bits. The seed stays out of the mix: chain lengths, and so fuel, must not vary from run to run. */
++static inline uint32_t map_mix_float64(uint64_t x)
++{
++    x ^= x >> 33;
++    x *= 0xff51afd7ed558ccdULL;
++    x ^= x >> 33;
++    x *= 0xc4ceb9fe1a85ec53ULL;
++    x ^= x >> 33;
++    return (uint32_t)x;
++}
++
+ /* A key map_key_costly names is hashed by map_hash_key_charged, never here. */
+ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+ {
+@@ -54994,7 +55007,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+             d = NAN;
+     hash_float64:
+         u.d = d;
+-        h = (u.u32[0] ^ u.u32[1]) * 3163;
++        h = map_mix_float64(u.u64);
+         tag = JS_TAG_FLOAT64;
+         break;
+     default:
+-- 
+2.56.0
+

@@ -54954,6 +54954,19 @@ static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
     }
 }
 
+/* A double with a short mantissa has its low word zero, so folding the words kept every such key in a few buckets
+   and a chain walk (which reads no clock) cost the bucket's length. fmix64 starts with a right shift, so the high bits
+   reach the bucket bits. The seed stays out of the mix: chain lengths, and so fuel, must not vary from run to run. */
+static inline uint32_t map_mix_float64(uint64_t x)
+{
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
 /* A key map_key_costly names is hashed by map_hash_key_charged, never here. */
 static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
 {
@@ -54994,7 +55007,7 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
             d = NAN;
     hash_float64:
         u.d = d;
-        h = (u.u32[0] ^ u.u32[1]) * 3163;
+        h = map_mix_float64(u.u64);
         tag = JS_TAG_FLOAT64;
         break;
     default:
@@ -61356,7 +61369,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                         int argc, JSValueConst *argv, int magic)
 {
     JSArrayBuffer *abuf;
-    uint64_t new_len, old_len, max_len, *pmax_len;
+    uint64_t new_len, old_len, max_len, *pmax_len, moved = 0;
     uint8_t *bs, *new_bs;
     JSReallocArrayBufferDataFunc *realloc_func;
     void *opaque;
@@ -61400,6 +61413,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
     opaque = abuf->opaque;
     /* if length mismatch, realloc. Otherwise, use the same backing buffer. */
     if (new_len != old_len) {
+        uintptr_t old_bs = (uintptr_t)bs; /* an address as a number: the freed pointer is not comparable */
         if (!realloc_func)
             return JS_ThrowTypeError(ctx, "array buffer is not resizable");
         /* XXX: we are currently limited to 2 GB; check before reallocating,
@@ -61410,6 +61424,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
         if (!new_bs)
             return JS_ThrowOutOfMemory(ctx);
         bs = new_bs;
+        if ((uintptr_t)new_bs != old_bs)
+            moved = old_len < new_len ? old_len : new_len;
         if (new_len - old_len > JS_POLL_BULK_CHUNK && new_len > old_len) {
             /* the source keeps the moved memory and what is zeroed of it, so an unwind frees a consistent buffer */
             abuf->data = bs;
@@ -61440,8 +61456,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                        JS_CLASS_ARRAY_BUFFER, bs,
                                        realloc_func, opaque,
                                        /*alloc_flag*/false);
-    /* the bytes zeroed above, charged once the buffers are consistent */
-    if (new_len > old_len && js_poll_work(ctx, (new_len - old_len) * JS_POLL_FUEL_COPY)) {
+    /* the bytes zeroed above and the bytes a moved realloc copied, charged once the buffers are consistent */
+    if (js_poll_work(ctx, ((new_len > old_len ? new_len - old_len : 0) + moved) * JS_POLL_FUEL_COPY)) {
         JS_FreeValue(ctx, ret);
         return JS_EXCEPTION;
     }
@@ -61462,7 +61478,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
 {
     JSArrayBuffer *abuf;
     uint8_t *data;
-    int64_t len, grown = 0;
+    int64_t len, grown = 0, moved = 0;
 
     abuf = JS_GetOpaque2(ctx, this_val, class_id);
     if (!abuf)
@@ -61497,10 +61513,13 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         // the ArrayBuffer cannot be resizable without a way to resize it,
         // js_array_buffer_constructor3 rejects that combination
         assert(abuf->realloc_func);
+        uintptr_t old_data = (uintptr_t)abuf->data; /* an address as a number: the freed pointer is not comparable */
         data = abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data,
                                   max_int(len, 1));
         if (!data)
             return JS_ThrowOutOfMemory(ctx);
+        if ((uintptr_t)data != old_data)
+            moved = min_int64(abuf->byte_length, len);
         abuf->data = data;
         if (len - abuf->byte_length > JS_POLL_BULK_CHUNK && len > abuf->byte_length) {
             /* zeroed a chunk at a time, the buffer growing by what is zeroed so that every poll sees a consistent one */
@@ -61521,8 +61540,8 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         abuf->byte_length = len;
     }
     js_array_buffer_update_typed_arrays(abuf);
-    /* the bytes zeroed above, charged once the buffer is consistent */
-    if (js_poll_work(ctx, grown * JS_POLL_FUEL_COPY))
+    /* the bytes zeroed above and the bytes a moved realloc copied, charged once the buffer is consistent */
+    if (js_poll_work(ctx, (grown + moved) * JS_POLL_FUEL_COPY))
         return JS_EXCEPTION;
     return JS_UNDEFINED;
 }
