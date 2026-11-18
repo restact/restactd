@@ -851,6 +851,12 @@ hot_cases! {
     arraybuffer_resize_grow_one_call_at_the_heap_maximum => "var b = new ArrayBuffer(8, { maxByteLength: 16 << 20 }); for (;;) { b.resize(16 << 20); b.resize(8); }";
     arraybuffer_transfer_grow_one_call_at_the_heap_maximum => "for (;;) { new ArrayBuffer(8).transfer(16 << 20); }";
     typedarray_slice_overlapping_species_in_a_loop => "var b = new ArrayBuffer(8 << 20), u = new Uint8Array(b, 0, 4 << 20); u.constructor = { [Symbol.species]: function (n) { return new Uint8Array(b, 16, n); } }; for (;;) { u.slice(0); }";
+    // Numeric keys with few significant bits: the bucket function must spread them, or a chain walk (which polls nothing) grows with the map.
+    map_set_small_int_keys_in_a_loop => "var m = new Map(); for (var i = 0; i < 4095; i++) m.set(i, i); for (;;) { for (var j = 0; j < 4095; j++) m.set(j, j); }";
+    set_add_1024_multiple_keys_in_a_loop => "var s = new Set(); for (var i = 0; i < 4095; i++) s.add(i * 1024); for (;;) { for (var j = 0; j < 4095; j++) s.add(j * 1024); }";
+    // An absent key walks its whole bucket.
+    map_has_absent_int_in_a_loop => "var m = new Map(); for (var i = 0; i < 2047; i++) m.set(i, i); for (;;) { m.has(-1); }";
+    map_set_round_doubles_in_a_loop => "var m = new Map(); for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j); for (;;) { for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j); }";
     typedarray_fill_below_the_piece_in_a_loop => "var u = new Uint8Array(1 << 20); for (;;) { u.fill(1); }";
     typedarray_new_one_call_at_the_heap_maximum => "for (;;) { new Uint8Array(16 << 20); }";
     typedarray_reverse_below_chunking_in_a_loop => "var u = new Uint8Array(200000); for (;;) { u.reverse(); }";
@@ -1085,4 +1091,120 @@ hot_cases! {
     arraybuffer_resize_in_a_loop => "var b = new ArrayBuffer(1, { maxByteLength: 1 << 22 }); for (;;) { b.resize(1 << 22); b.resize(1); }";
     // A transfer that keeps the length reuses the backing buffer; changing it reallocates and zero-fills.
     arraybuffer_transfer_in_a_loop => "var b = new ArrayBuffer(1 << 22); for (;;) { b = b.transfer(1); b = b.transfer(1 << 22); }";
+}
+
+/// The largest N the two-slot ping-pong builds under the 24 MiB QuickJS heap: the slots are each N bytes and both are live while
+/// the second is made, so a few KiB less than 12 MiB fits and 12 MiB less 40 KiB does not.
+const PING_PONG_BYTES: u64 = (12 << 20) - 65536;
+
+/// The statements of a loop that makes a realloc move the block on every iteration (dlmalloc best-fits a small request
+/// into the smallest free chunk that holds it):
+/// - Two N-byte slots, each ended by a small barrier, the second free; the victim `b` sits in the first.
+/// - Each pass shrinks `b` by 4 KiB, so the tail is a free chunk between `b` and its barrier, and drops a blocker into it
+///   (the blocker is over 512 bytes, so it comes from libc and not from the arena), freeing the previous pass's blocker.
+/// - Growing back then cannot extend in place and moves into the other slot, which the freed blocker and old block restored.
+///
+/// `blocker` off leaves the tail free, so the same loop grows in place: the control that shows the blocker is what moves it.
+fn ping_pong_body(op: &str, iters: u64, blocker: bool) -> String {
+    let n = PING_PONG_BYTES;
+    let blk = if blocker { "k = new ArrayBuffer(4000);" } else { "" };
+    let (make, shrink, grow) = match op {
+        "resize" => (
+            format!("new ArrayBuffer({n}, {{ maxByteLength: {n} }})"),
+            format!("b.resize({});", n - 4096),
+            format!("b.resize({n});"),
+        ),
+        "transfer" => (format!("new ArrayBuffer({n})"), format!("b = b.transfer({});", n - 4096), format!("b = b.transfer({n});")),
+        _ => (
+            format!("new ArrayBuffer({n})"),
+            format!("b = b.transferToFixedLength({});", n - 4096),
+            format!("b = b.transferToFixedLength({n});"),
+        ),
+    };
+    format!(
+        "var b = {make}; var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer({n}); var pb = new ArrayBuffer(1024); slot = null; \
+         var k = null; for (var q = 0; q < {iters}; q++) {{ {shrink} {blk} {grow} }}"
+    )
+}
+
+/// Fuel one pass of the loop spends, from runs of different lengths (setup and start-up cancel).
+fn ping_pong_fuel_per_pass(sh: &Shared, op: &str, blocker: bool) -> u64 {
+    let fuel = |iters: u64| {
+        let r = run(sh, &format!("function invoke(i){{ {} return 'done'; }}", ping_pong_body(op, iters, blocker)), None);
+        assert!(r.answer.contains("Ok(Some"), "{op}: the ping-pong setup must fit the heap and finish, got: {}", r.answer);
+        r.fuel_used
+    };
+    (fuel(16) - fuel(4)) / 12
+}
+
+/// A moved realloc copies the old contents at one fuel a byte and the call charges none of it, so a loop of moves spends fuel
+/// without the interrupt handler counting more than a few units a pass. The gap between clock reads is then the fuel of a
+/// tick's worth of moves, not of one: that chain is the bound to hold. After the fix each move's copy is charged, the
+/// handler reads the clock about every pass, and the gap is one copy plus the 8M fuel of charged work a tick can have in progress.
+fn ping_pong_gap(op: &str) {
+    let Some(sh) = shared() else { return };
+    let n = PING_PONG_BYTES;
+    // The block must move on every pass, or the cell below holds nothing: a pass costs about the copy, a control without the blocker about nothing.
+    let moved = ping_pong_fuel_per_pass(sh, op, true);
+    let stays = ping_pong_fuel_per_pass(sh, op, false);
+    eprintln!("ping-pong {op}: {moved} fuel a pass with the blocker, {stays} without (N = {n})");
+    assert!(moved >= n, "{op}: a pass spends {moved} fuel, under the {n}-byte copy a move costs: the block does not move");
+    assert!(stays < n / 100, "{op}: the control without a blocker spends {stays} fuel a pass: it moves too, so the blocker proves nothing");
+
+    let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {} return 'done'; }}", ping_pong_body(op, 1_000_000, true)), None);
+    assert!(r.marker.is_some(), "{op}: the log('hot') marker never fired ({})", r.outcome);
+    assert!(matches!(r.outcome, Outcome::OutOfFuel), "{op}: the loop must run to the fuel safety net, got: {}", r.outcome);
+    assert!(r.fuel_used > 50 * n, "{op}: the loop ran only {} fuel, under 50 moves", r.fuel_used);
+    let gap = max_gap(&r);
+    // One tick of charged work in progress (up to 8M fuel), the copy, and a margin for the zeroing and loop work between the
+    // last clock read and the move (a few hundred thousand fuel at most).
+    let bound = 8_000_000 + n + 1_000_000;
+    eprintln!("ping-pong {op}: max gap {gap} fuel over {} reads (bound {bound})", r.reads.len());
+    assert!(gap <= bound, "{op}: max gap {gap} fuel between clock reads exceeds {bound}: the moved copy is not charged ({} reads)", r.reads.len());
+}
+
+#[test]
+fn arraybuffer_resize_moving_every_pass() {
+    ping_pong_gap("resize");
+}
+
+#[test]
+fn arraybuffer_transfer_moving_every_pass() {
+    ping_pong_gap("transfer");
+}
+
+#[test]
+fn arraybuffer_transfer_to_fixed_length_moving_every_pass() {
+    ping_pong_gap("transferToFixedLength");
+}
+
+/// The verb fuel a call gets by default (`DEFAULT_VERB_FUEL`): a Map built from a few thousand small ints must fit it.
+const DEFAULT_VERB_FUEL: u64 = 200_000_000;
+
+/// Building a map of numbers is linear work. With few distinct buckets each insert walks a chain as long as the map, so a
+/// few thousand keys cost hundreds of millions of fuel and a default-fuel verb dies building one.
+fn map_build_fits_the_default_fuel(name: &str, body: &str) {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, &format!("function invoke(i){{ {body} return 'done'; }}"), None);
+    assert!(r.answer.contains("Ok(Some"), "{name}: the build must finish, got: {}", r.answer);
+    assert!(
+        r.fuel_used < DEFAULT_VERB_FUEL,
+        "{name}: the build spent {} fuel, over the {DEFAULT_VERB_FUEL} a verb gets by default",
+        r.fuel_used
+    );
+}
+
+#[test]
+fn map_of_4095_small_int_keys_builds_within_the_default_fuel() {
+    map_build_fits_the_default_fuel("4095 small ints", "var m = new Map(); for (var i = 0; i < 4095; i++) m.set(i, i);");
+}
+
+#[test]
+fn set_of_4095_multiples_of_1024_builds_within_the_default_fuel() {
+    map_build_fits_the_default_fuel("4095 multiples of 1024", "var s = new Set(); for (var i = 0; i < 4095; i++) s.add(i * 1024);");
+}
+
+#[test]
+fn map_of_6000_round_doubles_builds_within_the_default_fuel() {
+    map_build_fits_the_default_fuel("6000 round doubles", "var m = new Map(); for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j);");
 }

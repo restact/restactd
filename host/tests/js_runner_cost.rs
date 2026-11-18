@@ -219,6 +219,10 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             "var r = x + y".to_string(),
         ),
         c("map_has_short_keys", &format!("var m = new Map(); for (var i = 0; i < {m}; i++) m.set('k' + i, i);", m = n.min(3000)), "m.has('k7')"),
+        // numeric keys (a bucket function that spreads them): ints from zero, a prefilled set, and doubles with long mantissas
+        c("map_has_int", &format!("var m = new Map(); for (var i = 0; i < {m}; i++) m.set(i, i);", m = n.min(3000)), "m.has(7)"),
+        c("set_add_int", &format!("var st = new Set(); for (var i = 0; i < {m}; i++) st.add(i);", m = n.min(3000)), "st.add(7)"),
+        c("map_has_double", &format!("var m = new Map(); for (var i = 0; i < {m}; i++) m.set(i * 1.37, i);", m = n.min(3000)), "m.has(7 * 1.37)"),
         c("set_union_copy", &format!("var st = new Set(Array({m}).fill(0).map((v, i) => i + 'k'));", m = n.min(3000)), "st.union(new Set())"),
         c("symbol_for", &format!("var s = 'a'.repeat({n});"), "Symbol.for(s)"),
         // a regexp whose \\k<name> references come before their group (patch 0021)

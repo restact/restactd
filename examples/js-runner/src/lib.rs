@@ -2457,6 +2457,11 @@ mod builtin_abort_tests {
         arraybuffer_slice_bulk => "var b = new ArrayBuffer(1 << 22); for (var j = 0; j < 200; j++) b.slice(1)";
         arraybuffer_transfer_bulk => "var b = new ArrayBuffer(1 << 22); for (var j = 0; j < 100; j++) { b = b.transfer(1); b = b.transfer(1 << 22); }";
         arraybuffer_resize_bulk => "var b = new ArrayBuffer(1, { maxByteLength: 1 << 22 }); for (var j = 0; j < 200; j++) { b.resize(1 << 22); b.resize(1); }";
+        // A block that moves on every pass (two 4 MiB slots, each ended by a barrier; a blocker takes the freed tail, so the grow cannot
+        // extend in place). Each copy is the work of one 4 MiB call that no poll charged.
+        arraybuffer_resize_moving_every_pass => "var b = new ArrayBuffer(1 << 22, { maxByteLength: 1 << 22 }); var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer(1 << 22); var pb = new ArrayBuffer(1024); slot = null; var k = null; for (var j = 0; j < 400; j++) { b.resize((1 << 22) - 4096); k = new ArrayBuffer(4000); b.resize(1 << 22); }";
+        arraybuffer_transfer_moving_every_pass => "var b = new ArrayBuffer(1 << 22); var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer(1 << 22); var pb = new ArrayBuffer(1024); slot = null; var k = null; for (var j = 0; j < 400; j++) { b = b.transfer((1 << 22) - 4096); k = new ArrayBuffer(4000); b = b.transfer(1 << 22); }";
+        arraybuffer_transfer_to_fixed_length_moving_every_pass => "var b = new ArrayBuffer(1 << 22); var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer(1 << 22); var pb = new ArrayBuffer(1024); slot = null; var k = null; for (var j = 0; j < 400; j++) { b = b.transferToFixedLength((1 << 22) - 4096); k = new ArrayBuffer(4000); b = b.transferToFixedLength(1 << 22); }";
         // Linear passes over a few million characters (the text is built by doubling).
         string_trim_start => "var s = ' '; while (s.length < (1 << 22)) s = s + s; (s + 'a').trimStart()";
         string_trim_end => "var s = ' '; while (s.length < (1 << 22)) s = s + s; ('a' + s).trimEnd()";
@@ -2504,6 +2509,8 @@ mod builtin_abort_tests {
             ("8 MiB typed array", "var w = new Uint8Array(1 << 23);"),
             ("float64 array", "var f = new Float64Array(1 << 20);"),
             ("array buffers", "var b = new ArrayBuffer(1 << 22), c = new ArrayBuffer(1, { maxByteLength: 1 << 22 });"),
+            ("two slots and a victim", "var b = new ArrayBuffer(1 << 22); var pa = new ArrayBuffer(1024); var slot = new ArrayBuffer(1 << 22); var pb = new ArrayBuffer(1024); slot = null;"),
+            ("a ping-pong that grows in place", "var b = new ArrayBuffer(1 << 22, { maxByteLength: 1 << 22 }); for (var j = 0; j < 400; j++) { b.resize((1 << 22) - 4096); b.resize(1 << 22); }"),
             ("space string", "var s = ' '; while (s.length < (1 << 22)) s = s + s;"),
             ("wide string", "var s = '\\u0100'; while (s.length < (1 << 21)) s = s + s;"),
             ("escape string", "var s = '%41'; while (s.length < 700000) s = s + s;"),
