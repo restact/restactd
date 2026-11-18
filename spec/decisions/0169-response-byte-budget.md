@@ -307,7 +307,7 @@ A node holds at most:
 
 ## A lag gap carries no count
 
-**Awaiting the maintainer's ruling.** This amendment is a default the design proposes; it is not accepted.
+Accepted 2026-11-18 by Chris Byrd, including the trim gap.
 
 **The leak.** A live stream's `gap` told the subscriber how many events the bus let go of for its receiver
 (`RecvError::Lagged(n)`, or the count of rows the PostgreSQL log trimmed before this node read them). That count
