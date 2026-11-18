@@ -225,7 +225,7 @@ Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) che
 we publish would still publish: `make package-check-verify` builds each workspace crate from its own
 `.crate` against the live crates.io index, and `make sdk-package-check` dry-runs `restact-sdk`.
 Nothing is uploaded. It runs only in the public repository, on a GitHub-hosted runner, and a red run
-is the signal. A pull request's own CI keeps the fast offline form, `make package-check`.
+is the signal. The heavy CI jobs keep the fast offline form, `make package-check`.
 
 A workflow run from a fork waits for a maintainer to approve it, for every outside collaborator.
 Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
