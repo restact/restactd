@@ -150,6 +150,11 @@ class, because a killed worker cannot report what it wrote.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
 
+**Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
+order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index
+`object_attrs_parent_path` (migration 0021) over keys of at most 1,024 bytes. Store-parity tests pin that every store
+returns the same children in the same order.
+
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).

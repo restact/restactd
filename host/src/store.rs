@@ -768,6 +768,17 @@ pub struct Query {
     pub limit: usize,
     /// Keyset continuation: return rows strictly after this `(order_value, path)`.
     pub cursor: Option<Cursor>,
+    /// Wall limit of the calling invocation: Mem, Fs and the default `Store::query` fail `TimedOut` before a
+    /// row read past it. PostgreSQL ignores it; its LIMIT and `statement_timeout` bound a round trip.
+    pub deadline: Option<std::time::Instant>,
+}
+
+/// `TimedOut` once `q`'s deadline has passed, checked before each row read of a scan.
+fn query_deadline_check(q: &Query) -> io::Result<()> {
+    if q.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the query's deadline passed"));
+    }
+    Ok(())
 }
 
 /// One row of a [`Query`] result: the object path and its full attribute map.
@@ -1004,6 +1015,7 @@ fn query_path_ordered_resume(
         let cur_path = cur_path.as_str();
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1025,6 +1037,7 @@ fn query_path_ordered_resume(
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1059,6 +1072,7 @@ fn query_full_prefix_scan(
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
+        query_deadline_check(q)?;
         let attrs = get_attrs(path)?;
         if let Some(p) = &pred {
             if !p.matches(&attrs) {
@@ -1109,6 +1123,74 @@ pub(crate) fn check_probe_prefix(prefix: &str) -> io::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    /// When the ancestor-creation probe running on this thread must stop. The probe is synchronous on
+    /// the calling thread, in a process-isolation worker too, so a thread-local reaches every store
+    /// without widening `Store::probe_foreign_descendant`.
+    static PROBE_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scopes the deadline the ancestor-creation probe on this thread must end by (ADR-0118). Dropping the
+/// guard restores the previous deadline, so scopes nest and only tighten.
+#[must_use]
+pub(crate) struct ProbeDeadline(Option<std::time::Instant>);
+
+impl ProbeDeadline {
+    /// Make the tighter of this thread's probe deadline and `deadline` apply until the guard drops, so a
+    /// nested scope (a hook inside its parent's host call) never loosens the caller's wall.
+    pub(crate) fn enter(deadline: Option<std::time::Instant>) -> ProbeDeadline {
+        let previous = PROBE_DEADLINE.with(std::cell::Cell::get);
+        let tighter = match (previous, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        PROBE_DEADLINE.with(|c| c.set(tighter));
+        ProbeDeadline(previous)
+    }
+}
+
+impl Drop for ProbeDeadline {
+    fn drop(&mut self) {
+        PROBE_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+
+/// This thread's probe deadline, if a scope set one.
+pub(crate) fn probe_deadline() -> Option<std::time::Instant> {
+    PROBE_DEADLINE.with(std::cell::Cell::get)
+}
+
+/// Whether this thread's probe deadline has passed (`false` with none set); the same predicate as
+/// the frame's wall verdict, with no slack.
+pub(crate) fn probe_deadline_passed() -> bool {
+    probe_deadline().is_some_and(|d| std::time::Instant::now() >= d)
+}
+
+/// The typed marker inside the `TimedOut` error a probe returns once its deadline has passed.
+#[derive(Debug)]
+struct ProbeTimeout;
+
+impl std::fmt::Display for ProbeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the ancestor-creation probe ran past its deadline")
+    }
+}
+
+impl std::error::Error for ProbeTimeout {}
+
+/// Whether `e` is the probe's typed deadline error (kind `TimedOut` carrying the marker).
+pub(crate) fn is_probe_timeout(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::TimedOut && e.get_ref().is_some_and(|inner| inner.is::<ProbeTimeout>())
+}
+
+/// The check each probe step makes before it reads: a passed deadline ends the walk with the typed error.
+pub(crate) fn check_probe_deadline() -> io::Result<()> {
+    if probe_deadline_passed() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, ProbeTimeout));
+    }
+    Ok(())
+}
+
 /// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
 fn probe_over_index(
     index: &BTreeSet<String>,
@@ -1124,6 +1206,7 @@ fn probe_over_index(
         if visited >= bound {
             break;
         }
+        check_probe_deadline()?;
         let attrs = get_attrs(path)?;
         let stored = attrs.str_of("$owner");
         if probe_row_is_foreign(stored, owner) {
@@ -1132,6 +1215,82 @@ fn probe_over_index(
         visited += 1;
     }
     Ok(if visited >= bound { Probe::BoundReached } else { Probe::None })
+}
+
+/// Index steps one children page may take before it hands back a resume cursor, so a parent with many
+/// segments that hold only descendants cannot keep Mem's index lock, or one store call, busy for long.
+const CHILDREN_PAGE_STEPS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    static CHILDREN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The ordered-set steps the children helper took on this thread since the last call; zeroes the count.
+#[cfg(test)]
+pub(crate) fn children_steps_take() -> usize {
+    CHILDREN_STEPS.with(|c| c.replace(0))
+}
+
+/// One page of the direct children of `parent` in `index` (byte order), strictly after `after`.
+///
+/// A child is a key `parent/seg` with `seg` non-empty, no `/`, and the whole key within
+/// `MAX_OBJECT_PATH_BYTES`. A child's subtree is skipped with one seek to `parent/seg0` (`0` is the byte
+/// after `/`), so the cost is the children plus the child segments that have descendants, never the
+/// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
+fn children_over_index(
+    index: &BTreeSet<String>,
+    parent: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> (Vec<String>, Option<String>) {
+    use std::ops::Bound;
+    let none = (Vec::new(), None);
+    if parent.is_empty() || limit == 0 || parent.contains('\0') || after.is_some_and(|a| a.contains('\0')) {
+        return none;
+    }
+    let pre = format!("{parent}/");
+    let mut lo: (String, bool) = match after {
+        Some(a) if a > pre.as_str() => {
+            let Some(rest) = a.strip_prefix(pre.as_str()) else { return none };
+            match rest.find('/') {
+                Some(i) => (format!("{pre}{}0", &rest[..i]), true),
+                None => (a.to_string(), false),
+            }
+        }
+        _ => (pre.clone(), false),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for steps in 0.. {
+        if steps >= CHILDREN_PAGE_STEPS {
+            // Every step before this one set a cursor, so this is always `Some`.
+            debug_assert!(cursor.is_some());
+            return (out, cursor);
+        }
+        #[cfg(test)]
+        CHILDREN_STEPS.with(|c| c.set(c.get() + 1));
+        let from = if lo.1 { Bound::Included(lo.0.as_str()) } else { Bound::Excluded(lo.0.as_str()) };
+        let Some(k) = index.range::<str, _>((from, Bound::Unbounded)).next() else { break };
+        let Some(rest) = k.strip_prefix(pre.as_str()) else { break };
+        match rest.find('/') {
+            None => {
+                if k.len() <= crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                    out.push(k.clone());
+                }
+                cursor = Some(k.clone());
+                lo = (k.clone(), false);
+                if out.len() >= limit {
+                    return (out, cursor);
+                }
+            }
+            Some(i) => {
+                cursor = Some(format!("{pre}{}/", &rest[..i]));
+                lo = (format!("{pre}{}0", &rest[..i]), true);
+            }
+        }
+    }
+    (out, None)
 }
 
 /// The result of [`Store::probe_foreign_descendant`].
@@ -1820,6 +1979,7 @@ pub trait Store: Send + Sync {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
+            query_deadline_check(q)?;
             let attrs = self.get_attrs(&path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1849,6 +2009,27 @@ pub trait Store: Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this store does not implement the foreign-descendant probe",
+        ))
+    }
+
+    /// One page of the direct children of `parent`: stored keys `parent/seg` with `seg` non-empty, no `/`,
+    /// and the whole key within `MAX_OBJECT_PATH_BYTES`, in byte order and strictly after `after`
+    /// (everything when `None`), at most `limit` of them. `Some(resume)` means more may follow, so call
+    /// again with `after = resume`; a page may be short, even empty, and still resume; `None` means the
+    /// listing is complete. An empty `parent`, a NUL in `parent` or `after`, or a `limit` of 0 lists
+    /// nothing. The cursor is defined only by byte order and never leaves the host.
+    ///
+    /// Every store must override this: a default built on `list_objects` would silently cost the whole
+    /// store, so the default fails closed.
+    fn object_children(
+        &self,
+        _parent: &str,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this store does not implement the children listing",
         ))
     }
 
@@ -2823,6 +3004,16 @@ impl Store for MemStore {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        // Borrows the index under its lock, never clones it, and reads no attrs: delete_attrs takes
+        // the attrs lock before this one.
+        Ok(children_over_index(&self.index.lock_safe(), parent, after, limit))
+    }
     fn probe_foreign_descendant(
         &self,
         prefix: &str,
@@ -2830,6 +3021,7 @@ impl Store for MemStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let lo = format!("{prefix}/");
         let window: BTreeSet<String> = self
             .index
@@ -4563,6 +4755,17 @@ impl Store for FsStore {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
+    /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
+    /// lock held, and an unreadable index is an error, not an empty listing.
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        let index = self.index_for_read()?;
+        Ok(children_over_index(&index, parent, after, limit))
+    }
     /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
     /// process on the same directory is seen, and refuses on an unreadable or unparsable index
     /// instead of reading it as empty.
@@ -4573,6 +4776,7 @@ impl Store for FsStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let index = {
             let _cached = self.objects.lock_safe();
             read_object_index(&self.objects_path)?
@@ -8893,5 +9097,72 @@ mod ownerbytes_tests {
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 60, "holdings survive a lowered cap");
         lowered.delete_attrs("ob10f/a1").unwrap();
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 0, "and can still be deleted");
+    }
+}
+
+/// The deadline is checked before EVERY row read of a scan, not once before the loop: the read in
+/// hand sleeps past a deadline set just ahead, and the next read must not happen.
+#[cfg(test)]
+mod scan_deadline_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    const HELD: usize = 3;
+
+    type Scanned = io::Result<(Vec<QueryRow>, Option<Cursor>)>;
+
+    fn index() -> BTreeSet<String> {
+        (0..10).map(|i| format!("s/r{i:02}")).collect()
+    }
+
+    /// Run `scan` with a `get_attrs` whose `HELD`th call sleeps past the query's deadline. Returns the
+    /// scan's result and how many reads it made.
+    fn run_held(
+        q: Query,
+        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Attrs>) -> Scanned,
+    ) -> (Scanned, usize) {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let q = Query { deadline: Some(deadline), ..q };
+        let reads = Cell::new(0usize);
+        let mut get = |_: &str| -> io::Result<Attrs> {
+            reads.set(reads.get() + 1);
+            if reads.get() == HELD {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
+            }
+            Ok(Attrs::new())
+        };
+        let r = scan(&index(), &q, &mut get);
+        (r, reads.get())
+    }
+
+    fn assert_stops(what: &str, out: (Scanned, usize)) {
+        let (r, reads) = out;
+        assert!(reads >= HELD, "{what}: the scan never reached read {HELD} ({reads} reads), so the deadline was never held");
+        assert_eq!(r.as_ref().err().map(io::Error::kind), Some(io::ErrorKind::TimedOut), "{what}: want TimedOut, got {:?}", r.as_ref().map(|p| p.0.len()));
+        assert_eq!(reads, HELD, "{what}: a read followed the one that passed the deadline");
+    }
+
+    // No row matches, so the check must sit above the predicate's `continue`, not beside the push.
+    fn base() -> Query {
+        Query { prefix: "s/".to_string(), limit: 20, predicate: Some(("v".into(), "none".into())), ..Default::default() }
+    }
+
+    #[test]
+    fn store_query_deadline_full_scan_checks_every_read() {
+        let q = Query { order_by: Some("v".into()), ..base() };
+        assert_stops("full prefix scan", run_held(q, |i, q, g| query_full_prefix_scan(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_ascending_resume_checks_every_read() {
+        let q = Query { cursor: Some(Cursor::with_rank("s/r00", "s/r00", 1)), ..base() };
+        assert_stops("ascending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_descending_resume_checks_every_read() {
+        let q = Query { descending: true, cursor: Some(Cursor::with_rank("s/r09", "s/r09", 1)), ..base() };
+        assert_stops("descending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
     }
 }

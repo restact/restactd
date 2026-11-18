@@ -7,7 +7,8 @@
 # visibility, cross-node SSE, and a cluster-wide (not per-node) quota.
 #
 # PostgreSQL: set RESTACT_DATABASE_URL to use an existing server (CI service
-# container); otherwise this `docker run`s a throwaway `postgres:16` and removes it.
+# container); the suite EMPTIES the database it names between phases, so point it only at a
+# disposable one. Otherwise this `docker run`s a throwaway `postgres:16` and removes it.
 # Needs: cargo (build with --features postgres), curl, python3, and — unless
 # RESTACT_DATABASE_URL is set — docker.
 set -u
@@ -156,16 +157,24 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
 fi
 say "Database: $RESTACT_DATABASE_URL"
 
-# Per-process psql (only used to TRUNCATE between phases when we own the container).
+# Empty the database between phases, over pg_sql: our own container, or CI's service container.
 truncate_all() {
-  [ -n "$PG_CONTAINER" ] || return 0
+  local out
+  if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+    echo "truncate_all: no psql and no docker, the database is not emptied" >&2
+    return 0
+  fi
   # blob_refs and blob_pins join the list once their migration has run, in the same statement so a
   # foreign key between them and `blobs` cannot refuse the truncate.
-  docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
+  out=$(pg_sql \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
      DO \$\$ DECLARE t text := 'blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors'; \
      BEGIN IF to_regclass('blob_refs') IS NOT NULL AND to_regclass('blob_pins') IS NOT NULL THEN t := t || ', blob_refs, blob_pins'; END IF; EXECUTE 'TRUNCATE ' || t; END \$\$; \
-     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
+     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;") && return 0
+  # A database no host has booted against has no ledger yet and nothing to empty.
+  case "$out" in *'"event_log_ledger" does not exist'*) return 0 ;; esac
+  echo "truncate_all failed: $out" >&2
+  exit 2
 }
 
 # Without a container of our own (CI's service container), a psql on PATH or, failing that, the
@@ -457,8 +466,6 @@ done
 
 # Windowed variant (ADR-0057): the rollover is judged by the DB clock, so a tenant
 # tripped cluster-wide recovers on EVERY node once the window elapses — no restart.
-# Uses its OWN subject: truncate_all is a no-op against a CI service container (no
-# docker exec), so reusing charlie would inherit Phase B's over-cap tally.
 say "Phase B2: windowed cluster-wide quota (cap=2, window=3s; fresh subject 'dora')"
 truncate_all
 DORA=$(mint dora)
@@ -1526,9 +1533,7 @@ if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
 else
   for mode in "" "RESTACT_ISOLATION=process"; do
     lbl="${mode:-in-process}"
-    # truncate_all is a no-op against CI's service container, so each pass uses its own object, topic
-    # and verb: a second pass on the first pass's object would be an update, and a host onChange is
-    # then correctly on the stream.
+    # Each pass uses its own object, topic and verb.
     o_pass=$(( ${o_pass:-0} + 1 )); T="evpg/t$o_pass"; V="evpgv$o_pass"
     truncate_all
     start_two $mode || exit 2
@@ -1564,7 +1569,6 @@ q_put() { # NODE TOKEN PATH JSON
 }
 for mode in "" "RESTACT_ISOLATION=process"; do
   lbl="${mode:-in-process}"
-  # truncate_all is a no-op against CI's service container, so each pass uses its own paths.
   q_pass=$(( ${q_pass:-0} + 1 )); D="belld$q_pass"; TR="bellt$q_pass"
   truncate_all
   start_two $mode || exit 2
@@ -2097,8 +2101,7 @@ t_blob() { # <desc> <present|absent> <sha>
   local want=0 n; [ "$2" = present ] && want=1; n=$(t_count "$3")
   [ "$n" = "$want" ] && ok "V: $1" || bad "V: $1 (blobs rows for $3: '$n', want $want)"
 }
-# Both checks look at this phase's own rows only: CI supplies the database, truncate_all is then a no-op,
-# and Phase P (restactd#999) deliberately leaves media/p999 naming a deleted blob.
+# Both checks look at this phase's own `gct/` rows only.
 t_closed() { # I1: no object this phase wrote names a blob that has no row
   local n; n=$(pg_sql "SELECT count(*) FROM object_attrs o WHERE o.object_path LIKE 'gct/%' AND o.attrs ? '\$blob' AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = o.attrs->>'\$blob')")
   [ "$n" = 0 ] && ok "V: I1 $1: every stored reference has its blob row" || bad "V: I1 $1: $n reference(s) name an absent blob ($n)"
@@ -2159,6 +2162,19 @@ if [ -n "$TOP" ]; then
   c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'bytes' "$A/v1/gct/t6:probe")
   [ "$c" = 200 ] && ok "V6: the verb still invokes" || bad "V6: invoke: HTTP $c"
   t_closed "after V4-V6"
+  # V8: shape lists a parent's direct children in byte order on PostgreSQL, through the real
+  # binary and migrations. The grandchildren and the unrelated rows must not show.
+  for o in '' /a '/a!' /b /B /a/x /a/y; do
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/s8$o" >/dev/null
+  done
+  pg_sql "INSERT INTO object_attrs (object_path, attrs) SELECT 'gct/u8/' || n, '{}'::jsonb FROM generate_series(1, 2000) n ON CONFLICT DO NOTHING" >/dev/null
+  # B sorts before a in byte order, after b under en_US.utf8.
+  want='props=[k] children=[gct/s8/B,gct/s8/a,gct/s8/a!,gct/s8/b] verbs=[]'
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: shapeat lists the direct children in byte order" || bad "V8: shapeat answered '$r' (want '$want')"
+  # A leaf the listing would have found by prefix, not by parent, must not appear.
+  r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8/a")
+  case "$r" in *"children=[gct/s8/a/x,gct/s8/a/y]"*) ok "V8: a subtree lists its own children";; *) bad "V8: shapeat gct/s8/a answered '$r'";; esac
 else
   echo "  (skip) obj-probe not built: V4-V6 and the isolation leg's verb cells"
 fi
@@ -2190,6 +2206,8 @@ if [ -n "$TOP" ]; then
   [ -f "$seen" ] && ok "V7: the worker wrote its blob before the kill" || bad "V7: the worker never wrote before the kill (vacuous)"
   rm -f "$seen"
   t_blob "V7: the killed worker's blob is reclaimed" absent "$ssha"
+  r=$(tprobe "$A" "gct/t7:probe" "shapeat gct/s8")
+  [ "$r" = "$want" ] && ok "V8: the isolated worker lists the same children" || bad "V8: isolated shapeat answered '$r' (want '$want')"
   t_closed "after V7"
   stop_hosts
 fi
