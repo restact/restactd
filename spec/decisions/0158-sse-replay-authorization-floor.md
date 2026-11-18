@@ -443,12 +443,22 @@ committed write that changes such a property is an authorization change under D1
 3. A restore of an older checkpoint can bring back older marks while a durable log remains. A restore
    is a maintainer action the host does not mark.
 4. A mark that withholds everything silences live delivery as well as replay. A worker's `pending` mark withholds
-   every event judged on its object, and on the subtree it governs, until the parent replaces it after the run.
-   One the parent never replaces, because the parent stopped first or the run stamped more than
-   `MAX_PENDING_MARKS` objects, withholds until the object's next authorization change; on PostgreSQL and on a
-   durable Fs host the epoch survives a restart, so a restart does not end it. An unparseable mark, which only
-   store corruption produces, does the same. Only a writer of a property a `prop:` read matcher names can leave a
-   `pending` mark, and that writer can already change who reads the object. These lose events and never leak them.
+   every event judged on its object, and on the subtree it governs, until the parent replaces it after the run. The
+   parent learns which objects to replace only from the worker's reply, so every exit without a usable reply
+   leaves the current-epoch mark in place: the parent's kill at `RESTACT_WORKER_TIMEOUT_MS`; a worker killed by a
+   signal; a reply that does not decode or exceeds the size bound; a failure to wait on the worker or read its
+   output; and the parent stopping before it replaces the marks. A run that stamps more than `MAX_PENDING_MARKS`
+   objects leaves the rest unreported, whatever the exit. The mark withholds for every reader, the owner
+   included. On the default bus a restart bounds it to that boot's history; under a durable or PostgreSQL epoch it
+   holds until the object's next authorization change. An unparseable mark, which only store corruption produces,
+   does the same.
+   Whether a verb can force one: the marks exist only for a writer of a property a `prop:` read matcher names, who
+   can already change who reads that object, so no authority is gained and events are lost, never leaked. A verb
+   can stamp more than `MAX_PENDING_MARKS` objects in one run if it may write that many such properties. It cannot
+   make the parent kill the worker or send an undecodable reply by running wasm: the worker stops wasm at its own,
+   earlier deadline and still answers, a trap is an ordinary error reply whose marks are reported and replaced,
+   and the reply bound is sized above anything a legitimate reply holds. Whether a verb can hold a host call past
+   the kill deadline is not established here; a failing host or a signal from outside the guest needs no verb.
 5. A durable Fs log resumes its counter at the highest persisted seq. That can be below existing marks, when the
    last persists were lost or when values reserved for isolated runs (D7) were never used by an event. The first
    events after such a restart sit at or below those marks, and replay withholds them until the counter passes.
@@ -477,4 +487,4 @@ committed write that changes such a property is an authorization change under D1
 ## References
 
 restactd#1278, #1020, #1259, #983; stackumi/restact#78, #112; ADR-0039, ADR-0050, ADR-0062, ADR-0083,
-ADR-0096, ADR-0109, ADR-0110, ADR-0111, ADR-0120, ADR-0131, ADR-0143, ADR-0148, ADR-0156.
+ADR-0096, ADR-0109, ADR-0110, ADR-0111, ADR-0120, ADR-0131, ADR-0143, ADR-0148, ADR-0156, ADR-0169, ADR-0175.

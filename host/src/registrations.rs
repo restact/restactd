@@ -1401,10 +1401,8 @@ pub(crate) fn event_read_gate(
     if !exec.object_directly_readable(&ev.topic, principal) {
         return Err("not-readable");
     }
-    // ADR-0158 D7: an event may be judged after a change that followed its publish, so every event with a
-    // seq is read against the topic's floor, which fails closed. It is read here, per subscriber and after
-    // the read check: a change written in between would otherwise widen the check and miss the floor, and
-    // only a reader is told of a withheld event.
+    // ADR-0158 D7: every event with a seq is held to the topic's floor, per subscriber, which fails closed. It
+    // is read after the read check so a change in between cannot widen the check and miss the floor.
     if ev.seq > 0 && crate::replay_floor::withheld_by_floor(exec.replay_floor(&ev.topic).map(Some).map_err(drop), ev.seq) {
         return Err(BELOW_FLOOR);
     }

@@ -161,7 +161,7 @@ fn assert_withheld_with_one_gap(n: &str, text: &str, secret: &str) {
 
 // ---- the live window, exact topic ---------------------------------------------------------------
 
-/// T1: bob is narrowed out and re-granted while his gate waits for a permit; what was published while he was
+/// bob is narrowed out and re-granted while his gate waits for a permit; what was published while he was
 /// out is withheld and he is told with one gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t1_a_regrant_while_the_gate_waits_withholds_what_was_published_in_between() {
@@ -187,7 +187,7 @@ async fn t1_a_regrant_while_the_gate_waits_withholds_what_was_published_in_betwe
     }
 }
 
-/// T1b: a harmless edit (a reader added) between the publish and the gate also withholds, as one gap per run.
+/// a harmless edit (a reader added) between the publish and the gate also withholds, as one gap per run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t1b_a_harmless_edit_before_the_gate_withholds_the_run_with_one_gap() {
     for b in backends() {
@@ -212,7 +212,7 @@ async fn t1b_a_harmless_edit_before_the_gate_withholds_the_run_with_one_gap() {
     }
 }
 
-/// T3: a `prop:` matcher's property is set away from bob and back.
+/// a `prop:` matcher's property is set away from bob and back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t3_a_prop_matcher_property_set_away_and_back_withholds_what_was_published_between() {
     for b in backends() {
@@ -231,7 +231,7 @@ async fn t3_a_prop_matcher_property_set_away_and_back_withholds_what_was_publish
     }
 }
 
-/// T4: an ancestor anchor's policy is narrowed and widened again while the gate waits; the child inherits.
+/// an ancestor anchor's policy is narrowed and widened again while the gate waits; the child inherits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t4_an_ancestor_regrant_withholds_a_childs_events_published_in_between() {
     for b in backends() {
@@ -257,7 +257,7 @@ async fn t4_an_ancestor_regrant_withholds_a_childs_events_published_in_between()
 
 // ---- the live window, subtree -------------------------------------------------------------------
 
-/// T2: the subtree branch withholds too, and sends no gap frame (a stand-in would tell what it withheld).
+/// the subtree branch withholds too, and sends no gap frame (a stand-in would tell what it withheld).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t2_a_subtree_stream_withholds_a_regranted_childs_events_and_sends_no_gap() {
     for b in backends() {
@@ -281,7 +281,7 @@ async fn t2_a_subtree_stream_withholds_a_regranted_childs_events_and_sends_no_ga
 
 // ---- prompt delivery is unchanged ---------------------------------------------------------------
 
-/// T5 (control, passes today): a stream that keeps up sees every event and no gap across a harmless edit.
+/// Control: a stream that keeps up sees every event and no gap across a harmless edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t5_a_stream_that_keeps_up_loses_nothing_across_a_harmless_edit() {
     for b in backends() {
@@ -355,7 +355,7 @@ fn futures_executor_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
 
-/// T6: the gate holds every event with a seq to the floor, on Mem and Fs.
+/// the gate holds every event with a seq to the floor, on Mem and Fs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t6_the_gate_holds_a_node_published_event_to_the_floor() {
     for b in backends() {
@@ -365,7 +365,7 @@ async fn t6_the_gate_holds_a_node_published_event_to_the_floor() {
     }
 }
 
-/// T9: a `ProcessExecutor` judges like the in-process executor, with no worker involved.
+/// a `ProcessExecutor` judges like the in-process executor, with no worker involved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t9_a_process_executor_gate_gives_the_same_verdicts() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -381,7 +381,7 @@ async fn t9_a_process_executor_gate_gives_the_same_verdicts() {
 
 // ---- verb subscriptions -------------------------------------------------------------------------
 
-/// T7: a subscription's gate runs after a re-grant that overtook the event, so the event is skipped as
+/// a subscription's gate runs after a re-grant that overtook the event, so the event is skipped as
 /// `not-readable`; an event published after the re-grant is delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t7_a_subscription_skips_an_event_a_regrant_overtook() {

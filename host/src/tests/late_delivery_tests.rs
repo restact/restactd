@@ -68,7 +68,7 @@ async fn revoke_bob(fx: &Fx, topic: &str) -> u64 {
     fx.mark(topic).expect("the narrowing stamps a mark").1
 }
 
-/// A late event is one drained from the shared log, held to the topic's floor at delivery.
+/// An event on `topic` with a seq, held to the topic's floor when a gate judges it.
 fn late(topic: &str, seq: u64, marker: &str) -> Event {
     Event {
         seq,

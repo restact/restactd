@@ -375,11 +375,10 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
   internal store key that no request can address, list or write (`400`), and a delete that cannot record it
   is refused `503`.
-  The floor also holds back an event that a stream reaches only after the change: a stream judges each event when
-  it gets to it, so a client that pauses reading, a server under load, or the shared log on PostgreSQL can put that
-  after a change that followed the event's publish. An isolated verb's events are held back whenever its run
-  overlapped the change. An isolated verb
-  that itself changes a property a `prop:` matcher reads loses its events on that object and on the objects
+  The floor also holds back an event that a stream judges only after a change that followed its publish: a stream
+  judges each event when it gets to it, so a client that pauses reading, a server under load, or the shared log on
+  PostgreSQL can leave an event waiting past a change. An isolated verb's events are held back whenever its run
+  overlapped the change. An isolated verb that itself changes a property a `prop:` matcher reads loses its events on that object and on the objects
   whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame without
   `missed` for a run of events withheld that way,
   and only when its subscriber can read the topic. A subtree stream gets nothing for them, and a verb

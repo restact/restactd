@@ -1281,7 +1281,7 @@ impl EventBus {
 
     /// Tell `topic`'s live exact subscribers that events on it were withheld because an authorization change
     /// overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained, and never on a subtree
-    /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries an empty
+    /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries the
     /// `floor_gap` flag, which a stream sends only to a reader of the topic.
     pub fn signal_topic_gap(&self, topic: &str) {
         let data = with_host_publisher(serde_json::json!({})).to_string();

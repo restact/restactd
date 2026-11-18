@@ -179,10 +179,10 @@ async fn u11_readers_are_independent() {
 }
 
 /// U12a. The topic gap signal is a window entry like any event, and reaches a reader that has not fallen
-/// behind with its `late` cell intact.
-/// Kills: a signal that bypasses the window (live_bytes does not move); a signal that loses its cell.
+/// behind with its `floor_gap` flag intact.
+/// Kills: a signal that bypasses the window (live_bytes does not move); a signal that loses its flag.
 #[tokio::test]
-async fn u12_a_topic_gap_signal_goes_through_the_window_with_its_cell() {
+async fn u12_a_topic_gap_signal_goes_through_the_window_with_its_flag() {
     let bus = bus();
     let mut rx = bus.subscribe("g", 0).1;
     let before = bus.live_bytes();

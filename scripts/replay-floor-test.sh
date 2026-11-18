@@ -727,16 +727,17 @@ live_control_case() {
   t="$p/lc"
   code "[$p] $t created readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
   f="$(mktemp "$RUN_DIR/lc.XXXXXX")"
-  curl -gsN --max-time 8 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  curl -gsN --max-time 8 -D "$f.hdr" -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
   bp=$!
-  sleep 1
+  # The response head is sent once the subscription is live, so a publish after it cannot miss the stream.
+  for _ in $(seq 1 100); do grep -q '^HTTP/' "$f.hdr" 2>/dev/null && break; sleep 0.1; done
   code "[$p] a verb publishes before the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-BEFORE\"}"}' "$B/v1/rfp/1:pub"
   sleep 1
   code "[$p] alice adds a reader (a harmless edit)" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/v1/$t"
   sleep 1
   code "[$p] a verb publishes after the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-AFTER\"}"}' "$B/v1/rfp/1:pub"
   wait "$bp" 2>/dev/null
-  out="$(cat "$f")"; rm -f "$f"
+  out="$(cat "$f")"; rm -f "$f" "$f.hdr"
   has "[$p] the event before the edit is delivered" LC-BEFORE "$out"
   has "[$p] the edit's own onChange is delivered" 'event: onChange' "$out"
   has "[$p] the event after the edit is delivered" LC-AFTER "$out"
