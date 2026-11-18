@@ -35,7 +35,9 @@ then only as strong as the caller's trust in every verb they call.
   worker. A schedule or subscription whose target belongs to someone else, and a frame below an owner or hook
   frame running a third party's verb, are not exempt: a synthesized principal holds no scopes. In `identity-real` mode
   `subject()` already discloses, so nothing is added. A native verb is covered by the same host functions.
-  Async-operation continuations run as the caller and are not exempt.
+  Async-operation continuations run as the caller and are not exempt. No exemption applies in a frame with a delegation actor: a
+  delegated principal carries its grantor's subject and can look like the verb's owner, and nothing per-frame tells it
+  from a synthesized one.
 - **D5. Anonymous callers are unchanged.** The call is a check-only write of the empty string and refuses as
   ADR-0173 D7 says.
 - **D6. The refusal.** Code `forbidden` (`403`), with one fixed message that names no principal:
