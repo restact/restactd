@@ -93,8 +93,8 @@ Facts the decision rests on:
   - Bulk copies are charged by bytes: this build's libc copies and fills cost about one fuel a byte (loops, not
     `memory.copy` or `memory.fill`, which would cost one unit whatever their length and take the fuel cells below
     the floor, the alarm for a toolchain that turns bulk memory on), so those sites are charged and tested by
-    fuel like the rest, and a call over 1 MiB is split into pieces with a poll between. A moved realloc's own copy
-    is the stretch left (#1578).
+    fuel like the rest, and a call over 1 MiB is split into pieces with a poll between. A moved realloc's copy is
+    charged after the move; its single stretch remains (#1578).
 - **D4 — Charging rules.** Charge work actually done, never an upper bound (a search that mismatches at the first
   character is charged one character). Tight inner loops stay free of per-element checks: they process chunks of
   at most 2048 elements (upstream's `JS_INTERRUPT_POLL_INTERVAL`) and charge per chunk. One charge is at most a
@@ -229,6 +229,9 @@ each at its measured figure (`scripts/quickjs-differential.sh` holds the limits)
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
   where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except five named rows up to
   5.35% (Approval, 2026-11-18).
+- A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves and rounded timestamps no
+  longer share a few chains (0022); hash values change, results do not, and the seed stays out of the mix so fuel is
+  the same on every run.
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
@@ -253,7 +256,7 @@ README.
   FinalizationRegistry, GC internals and libunicode case conversion were not swept. The inventory and the bump
   audit bound the list; they do not prove it complete.
 - **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
-  decomposition, for example) can run one heap-bounded pass, under about half a second, without a clock read.
+  decomposition, or the copy of a moved ArrayBuffer or string-buffer realloc, for example) can run one heap-bounded pass, under about half a second, without a clock read.
 - **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
   instance. It grants no authority (every capability is checked host-side against the caller), and each
   invocation gets a fresh instance under both real hosts. An embedder that pools one instance across principals

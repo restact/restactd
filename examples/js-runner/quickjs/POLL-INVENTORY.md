@@ -28,7 +28,7 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 | js_proxy_get_own_property_names (duplicate and invariant checks) | quickjs.c:52694 | 0016 | Q | polled by 0016 | `proxy_own_keys_duplicate_check`, `proxy_own_keys_invariant_check`, `proxy_own_keys_invariant_tiny_in_a_loop`, `proxy_own_keys_lookup_of_extensible_target`, `proxy_own_keys_tiny_in_a_loop` |
 | JS_GetOwnPropertyNames2 / Object.keys of a plain object | quickjs.c:41535 | 0016 | L | linear leaf, charged by 0016 for proxies only; a plain object is heap-bounded (about 1,750 fuel a key) | `object_keys_of_a_large_object` |
 | js_array_buffer_constructor3 (the zeroing of a new buffer) | quickjs.c:59062 | 0017 | L | charged by 0017 a piece of 1 MiB at a time (see Residuals) | `arraybuffer_resize_in_a_loop`, `arraybuffer_resize_tiny_in_a_loop`, `typedarray_fill_in_a_loop`, `typedarray_fill_tiny_in_a_loop`, `typedarray_fill_wide_elements_in_a_loop`, `typedarray_set_typedarray_in_a_loop` (+1) |
-| js_array_buffer_slice, js_array_buffer_resize, js_array_buffer_transfer | quickjs.c:59519 | 0017 | L | charged by 0017: before the work where it can be refused, after it where the buffers are consistent only then; a grow is zeroed in pieces of 1 MiB (the source of a transfer keeps its length meanwhile); the allocator's own copy is not charged (#1578) | `arraybuffer_resize_in_a_loop`, `arraybuffer_resize_tiny_in_a_loop`, `arraybuffer_slice_in_a_loop`, `arraybuffer_slice_tiny_in_a_loop`, `arraybuffer_transfer_in_a_loop`, `arraybuffer_transfer_tiny_in_a_loop` |
+| js_array_buffer_slice, js_array_buffer_resize, js_array_buffer_transfer | quickjs.c:59519 | 0017, 0023 | L | charged by 0017: before the work where it can be refused, after it where the buffers are consistent only then; a grow is zeroed in pieces of 1 MiB (the source of a transfer keeps its length meanwhile); a moved realloc's copy is charged after the move by 0023, at the same exit; one copy stays a single stretch (#1578) | `arraybuffer_resize_in_a_loop`, `arraybuffer_resize_tiny_in_a_loop`, `arraybuffer_slice_in_a_loop`, `arraybuffer_slice_tiny_in_a_loop`, `arraybuffer_transfer_in_a_loop`, `arraybuffer_transfer_tiny_in_a_loop` |
 | js_typed_array_fill | quickjs.c:60456 | 0017 | L | polled by 0017 (a chunk of 2,048 elements, charged by elements stored) | `typedarray_fill_in_a_loop`, `typedarray_fill_tiny_in_a_loop`, `typedarray_fill_wide_elements_in_a_loop`, `typedarray_fill_then_includes_in_a_loop`, `typedarray_new_then_indexof_in_a_loop` |
 | js_typed_array_indexOf / lastIndexOf / includes | quickjs.c:60616 | 0017 | L | polled by 0017 (a chunk of 2,048 elements, charged up to the hit; memchr for bytes) | `typedarray_includes_in_a_loop`, `typedarray_includes_tiny_in_a_loop`, `typedarray_indexof_in_a_loop`, `typedarray_indexof_tiny_in_a_loop`, `typedarray_lastindexof_in_a_loop`, `typedarray_lastindexof_tiny_in_a_loop` |
 | js_typed_array_reverse | quickjs.c:60999 | 0017 | L | polled by 0017 (out of line in chunks of swaps from 262,144 elements; a shorter one is charged once) | `typedarray_reverse_in_a_loop`, `typedarray_reverse_tiny_in_a_loop` |
@@ -51,14 +51,14 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 | Site | File:line (base) | Class | Status |
 |---|---|---|---|
 | `string_buffer_widen`, in every StringBuffer builtin (a late wide character widens the whole buffer in one copy: `unescape('a'.repeat(4 << 20) + '%u0100')` 137.7M fuel, `decodeURIComponent` of the same 137.9M, `('a' + 'b'.repeat(3 << 20) + 'Σ').toLowerCase()` 95.5M) | quickjs.c:4412 | L | follow-up [#1489](https://github.com/stackumi/restactd/issues/1489) |
-| The allocator's copy when a realloc moves a block: `resize` and `transfer` of an ArrayBuffer, `string_buffer_realloc` (quickjs.c:4432) | quickjs.c:59519, 59603, 4432 | L | follow-up [#1578](https://github.com/stackumi/restactd/issues/1578) (numbers under Residuals) |
+| The allocator's copy when a realloc moves a block: `resize` and `transfer` of an ArrayBuffer are charged after the move by 0023, one stretch left; `string_buffer_realloc` (quickjs.c:4432), `expand_fast_array` and the other context-level `js_realloc` sites are single stretches, not charged | quickjs.c:59519, 59603, 4432 | L | follow-up [#1578](https://github.com/stackumi/restactd/issues/1578) (numbers under Residuals) |
 | Array `from`, `with`, `toSpliced`, `toSorted`; `String.raw`; TypedArray `from`, `join`, `slice` (the generic loop) and the constructors from an array-like; the `JSON.stringify` property loop | quickjs.c:43066, 43318, 44429, 44809, 46999, 60291, 60920, 61082, 61678 | L | follow-up [#1474](https://github.com/stackumi/restactd/issues/1474): `new Uint8Array({ length: 4 << 20 })` is 1,469M fuel with no handler call, and `new Float64Array(u8)` of 2 Mi elements 384M |
 | One huge JSON token, text conversion, a wide join element | quickjs.c:51317, 46573 | L | follow-up [#1472](https://github.com/stackumi/restactd/issues/1472) |
 | Converting a denormal number to a string (dtoa): about 900k fuel, so formatting is not constant-bounded | dtoa.c | C, wrongly | follow-up [#1471](https://github.com/stackumi/restactd/issues/1471) |
 | `BigInt(string)` and `Number(text)` of a long text | quickjs.c:13460, 15067 | L | follow-up [#1496](https://github.com/stackumi/restactd/issues/1496) |
 | The tail of a comparator-less or comparator `TypedArray.prototype.sort`: the `memcpy` and the permutation pass after the sort | quickjs.c:61380 | L | follow-up to be filed (task H) |
 | The interpreter's flat concatenation (`JS_ConcatString2`): `a + 'y'` of a 4,000-character `a` is 29.5M fuel a tick, 235.6M with a wide right operand; the pristine runner is identical | quickjs.c:5450 | | L | follow-up [#1490](https://github.com/stackumi/restactd/issues/1490) |
-| Hash flooding (design F3): an unseeded string hash for the atom table and Map/Set, so crafted colliding keys share one chain; a poll cannot reach the chain walk | quickjs.c:3224 | Q | follow-up [#1571](https://github.com/stackumi/restactd/issues/1571) (small integer keys); the seeded hash itself to be filed (task H). The cost of hashing a long key is polled by 0020 |
+| Hash flooding (design F3): an unseeded string hash for the atom table and Map/Set, so crafted colliding keys share one chain; a poll cannot reach the chain walk | quickjs.c:3224 | Q | numeric keys are mixed by 0022 ([#1571](https://github.com/stackumi/restactd/issues/1571)); the seeded hash itself is follow-up [#1674](https://github.com/stackumi/restactd/issues/1674). The cost of hashing a long key is polled by 0020 |
 | A long prototype chain (design F4): the walk in `JS_GetPropertyInternal` and the `setPrototypeOf` cycle check are O(chain length), on the interpreter's property-access path | quickjs.c:9101, 8726 | L | follow-up to be filed (task H) |
 
 ## Constant-bounded and already polled (no patch)
@@ -75,7 +75,7 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 | Allocating interpreted loops: 20M-69M fuel between polls | [#1490](https://github.com/stackumi/restactd/issues/1490) |
 | Short back-references and long literal runs in a regexp | [#1504](https://github.com/stackumi/restactd/issues/1504) |
 | Compiling a script reads no clock (a regexp's forward references compile in linear time) | [#1505](https://github.com/stackumi/restactd/issues/1505) |
-| Map or Set with small integer keys: bucket chain walks | [#1571](https://github.com/stackumi/restactd/issues/1571) |
+| Map or Set keys crafted to share one bucket (the public finalizer of 0022 can be inverted): bucket chain walks | [#1674](https://github.com/stackumi/restactd/issues/1674) |
 | A garbage-collection pass grows with live objects | [#1473](https://github.com/stackumi/restactd/issues/1473) |
 
 ## Residuals the cells do not close
@@ -94,15 +94,19 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
   `typedarray_new_then_indexof_in_a_loop`.
 - **The allocator's realloc copy** cannot be split from the series (follow-up [#1578](https://github.com/stackumi/restactd/issues/1578)): `realloc_func` in
   `resize` and `transfer`, and the realloc of a string buffer, run inside the allocator, and it copies at 1 fuel a byte when the block moves. A block
-  moves whenever something is allocated after it, so it almost always does. Measured in the wasm runner:
+  moves whenever something is allocated after it, so it almost always does. 0023 charges the copy of `resize` and `transfer` after the move, at the
+  exit that already charges the zeroing, so a loop of moves is charged and a gap is one copy at most (about 13.7M in the cells, a ping-pong of 12 MiB
+  blocks); the single copy remains. Measured in the wasm runner before 0023:
   `new ArrayBuffer(8 MiB, { maxByteLength: 16 MiB }).resize(16 MiB)` costs 16.8M fuel, the 8.39M zeroing plus an 8.39M copy, in a gap of 19.1M
   (the same with 32 blockers of 64 KiB); `transfer` of an 11 MiB buffer to 11 MiB + 4 KiB on a filled heap 21.3M against 6.1M unmoved;
   `transferToFixedLength` from 8 to 12 MiB 17.0M. A moved `string_buffer_realloc` adds 2M to 5M to the last gaps of every builtin that grows its
   output: `decodeURI('a'.repeat(4 << 20))` 10.9M, `unescape` of the same 11.2M, `encodeURIComponent('é'.repeat(1 << 20))` 11.3M,
-  `decodeURI('%2F'.repeat(2 << 20))` 13.2M, `unescape('%zz'.repeat(1 << 20))` 13.6M. The cells above grow from a few bytes, so they cannot see it, and
-  the 0018 cells keep their growing outputs small for the same reason. Splitting the copy needs the old and the new block at once, which the heap
-  limit counts twice where a realloc counts the difference: a `resize` from 12 to 13 MiB that completes today would answer out-of-memory, so the fix is
-  a decision (ADR-0173 D9), not a patch; options are in the issue.
+  `decodeURI('%2F'.repeat(2 << 20))` 13.2M, `unescape('%zz'.repeat(1 << 20))` 13.6M. The context-level `js_realloc` sites (`string_buffer_realloc`,
+  `string_buffer_widen`, `expand_fast_array`) copy output the builtin or the interpreter already charges, so they only lengthen one gap by one copy
+  and do not chain. The cells above grow from a few bytes, so they cannot see it, and the 0018 cells keep their growing outputs small for the same
+  reason. Splitting the copy needs the old and the new block at once, which the heap limit counts twice where a realloc counts the difference: a
+  `resize` from 12 to 13 MiB that completes today would answer out-of-memory, so the fix is a decision (ADR-0173 D9), not a patch; options are in
+  the issue.
 - Other heap-sized single copies not split: the leaf copies of a rope flatten (`string_buffer_concat_value`), and the widening in `string_buffer_widen`.
   `JS_ToCStringLen` and `string_buffer_realloc` have no debit or poll of their own.
 - Single-limb `BigInt` division and `BigInt(string)` over about 400k characters; `Number(text)` of a long text.
