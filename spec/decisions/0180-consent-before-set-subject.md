@@ -10,7 +10,8 @@ summary: >-
 
 **Status.** Proposed 2026-11-18, awaiting a maintainer's ruling on the defaults marked below · **Date:** 2026-11-18 ·
 **Amends:** ADR-0173 (D7, D11) · **Feature token:** none · **Driven by:** restactd#1654 · **Relates to:** ADR-0027,
-ADR-0109, ADR-0116, restactd#1495. No draft, `wit/`, x-restact schema or registry change.
+ADR-0109, ADR-0116, restactd#1495. No `wit/`, x-restact schema or registry change. **Depends on** stackumi/restact#175
+(open, a draft) and contradicts the merged Objects draft as it stands; see D9.
 
 ## Context
 ADR-0173 made `caller.subject()` pairwise so a verb's author cannot tell who a caller is. D7 added `set-subject` and
@@ -27,7 +28,8 @@ then only as strong as the caller's trust in every verb they call.
 - **D2. Consent is a scope.** The caller's credential carries `identity:disclose` in its scopes, and the frame has no
   delegation actor. **Awaiting a ruling:** the scope name.
 - **D3. A delegated credential never consents.** Its scopes are a snapshot of what the grantor held when granting, not
-  a choice to disclose to that client. **Awaiting a ruling:** this conservative reading.
+  a choice to disclose to that client. **Awaiting a ruling:** this conservative reading,
+  which #175 as drafted does not share (D9).
 - **D4. Exemptions.** A frame whose principal is the owner of the frame's verb stores a subject its owner already
   has: a `runs_as=owner` frame, a hook frame (the hook's owner is its registrant), a schedule or subscription firing
   its registrant's own verb, a frame below those that calls the owner's own verb, and a caller invoking a verb they
@@ -51,6 +53,16 @@ then only as strong as the caller's trust in every verb they call.
 - **D8. No signal and no `wit/` change.** There is no discovery token and no change to `wit/` (ADR-0116). The
   conformance suite's tokens carry the scope, and a server that does not require consent ignores it. The refusal
   cells live in restactd's own tests.
+- **D9. The draft.** The merged Objects draft (`draft-byrd-restact-objects-00.md`, the `object-set-subject` text, about
+  lines 554-567) says each call is "authorized, refused and committed exactly as a `set` or a `set-at` of the same
+  property with a string would be, whoever the principal is", and that only a call that would otherwise succeed
+  depends on the subject. The consent refusal is an extra refusal, and it comes first (D6), so a call that `set-at`
+  would answer `400 invalid-input` (an over-long path) answers `403` here. The merged text forbids both. The only
+  text that permits the refusal is the "MAY also require the caller's consent" clause of stackumi/restact#175, which
+  is open. Until it merges, this rule is a conformance divergence. As drafted in #175 the clause differs from D1-D4 in
+  three ways: it admits a delegated snapshot that carries the scope (D3 never does); it exempts a frame that "runs as
+  the verb's owner or as a registrant" (D4 exempts a frame whose principal is the verb's owner); and it is silent on
+  the order of the refusals (D6 puts consent first). The ADR does not edit the draft.
 
 ## Alternatives considered
 - **A per-verb deploy flag.** The verb's owner is the party being checked; letting them declare consent is no consent.
@@ -78,6 +90,7 @@ then only as strong as the caller's trust in every verb they call.
 - A caller who holds the scope can still be revealed to any verb that can read what it stored (D11 of ADR-0173).
 - A verb that never needed `set-subject` is unaffected, but its owner cannot tell from discovery whether a caller will
   consent.
+- Until #175 merges, a host that enforces this is not conformant with the merged Objects draft (D9).
 - A credential minted with the scope for one verb consents for every verb the holder calls until it expires.
 
 ## References
