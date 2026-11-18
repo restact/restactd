@@ -35,6 +35,8 @@ RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
 
 Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
 
+A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid your supervisor or shell recorded when it started it. Where you have a checkout and a filesystem host, `RESTACT_DATA_DIR=<dir> make kill` (with `RESTACT_BIND` set if the port is not 8080) reads the pid from the data directory's lock and signals it only if the kernel shows that pid holding the lock; a PostgreSQL host has no such lock, so only the recorded pid works. `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it and its workers. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
+
 ### Refuses to start on a non-loopback address
 
 ```text
@@ -317,7 +319,7 @@ With the ancestor-creation guard on, nobody may create an object above something
 3. For a claimed ancestor or an orphan definition in the audit, `POST /admin/reown` the ancestor to its rightful owner. With the server stopped, or no `RESTACT_ADMIN_REOWN` subject, run `restactd reown` instead (see [Move ownership offline](storage.md#move-ownership-offline)). An orphan definition is reowned with `subtree: true`, or by reowning its anchor path, which also selects the deployments anchored there. Reown pauses the object's lifecycle hooks and withdraws runs-as-owner.
 4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
 
-A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer.
+A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer. On the filesystem store the check reads each object below the path, so a create above very many existing objects can also answer `504` `timeout` when the check outlives the request or verb deadline; the remedy is the same as for the bound.
 
 ### `500 verb-unlinkable` when invoking a verb
 

@@ -11,7 +11,7 @@ use crate::*;
 /// - the native verb `sys:objects` — a function that lists the caller's readable
 ///   object paths via the native `query` capability (run-as-caller ACL) — so the
 ///   native-verb path can be exercised end-to-end (and under process isolation, since
-///   the worker inherits the env and re-runs this).
+///   the worker re-runs this and `RESTACT_DEMO_NATIVE` is on its environment allowlist).
 /// - `GET /.well-known/demo-webfinger`, a custom route (ADR-0052 Phase 2).
 /// - `POST /demo/egress` (ADR-0094), a custom route that performs a CREDENTIALED
 ///   outbound call through [`crate::RouteContext::mediated_call`] on the caller's own
@@ -169,7 +169,8 @@ pub(crate) fn configure_host() -> HostBuilder {
                 .exec
                 .query_objects("", None, false, None, 1000, None, &Principal::anonymous())
                 .map_err(|e| match e {
-                    crate::PageTokenError::StoreUnavailable => RouteError::new(503, e.to_string()),
+                    // No deadline is passed here, so DeadlinePassed cannot occur; it reads as unavailable.
+                    crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => RouteError::new(503, e.to_string()),
                     _ => RouteError::new(500, e.to_string()),
                 })?;
             let body = serde_json::json!({

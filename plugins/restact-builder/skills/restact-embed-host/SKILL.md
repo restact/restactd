@@ -107,9 +107,9 @@ The host rejects a presented-but-invalid credential with `401` before the handle
 
 - **Build the `HostBuilder` deterministically.** Under `RESTACT_ISOLATION=process` the
   per-request worker **re-execs your binary**, re-runs `main`, and rebuilds the same builder.
-  Native verbs must resolve identically in parent and worker. Reading env vars to decide what
-  to register is fine (the worker inherits them); registering on a random seed or wall-clock
-  is **not** — it would make the worker diverge.
+  Native verbs must resolve identically in parent and worker. The worker receives only an allowlisted
+  environment, so decide what to register from code or from allowlisted variables, and never
+  from a random seed or the wall-clock — either would make the worker diverge.
 - **Call `restactd::run` before `main` writes to stdout.** Compiles of uploaded Wasm run in your binary re-executed with
   `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
   `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.

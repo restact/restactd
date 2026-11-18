@@ -43,7 +43,10 @@ execution. Two implementations exist, and **every observable behavior must hold 
   requires another token until it has one), and the parent sends that set to the worker in
   `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
-  paragraph of [http-verbs](http-verbs.md). Embedder
+  paragraph of [http-verbs](http-verbs.md).
+  A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and
+  refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
+  on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
@@ -59,10 +62,20 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
+  **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
+  allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
+  itself (the data directory, delegation, the ancestry guard, the object and storage caps, the WASI caps) and the
+  parent's trace parent. Values a worker needs but whose settings it must not hold travel in `WireRequest`: the
+  resolved connector prefix and secrets mount pattern, which the worker installs on its engine before it runs the
+  verb, so the born-governed and mount rules decide the same way in both backends. The worker re-runs
+  `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
+  `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
+  over nor listed as parent-only with a reason.
+
   **A worker's cache-miss compile** runs in the memory-capped compile child, never in the worker. The parent hands
   the worker its resolved compile limits, the pool size, its instance id and the request's deadline in `WireRequest`
-  (`compile`), and `worker_command` removes every `RESTACT_COMPILE_*` variable, so the worker's own environment
-  decides none of it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
+  (`compile`), and the worker's own environment decides none of it: `worker_command` starts from an empty
+  environment, so no `RESTACT_COMPILE_*` variable reaches it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
   isolation host: at boot the parent makes a random instance id and the directories `slots/<id>/` and `refused/<id>/`
   under the compile-cache root, and holds an exclusive lock on `slots/<id>/alive` for its life. The parent's
   scheduler and every worker take one of the `compile-<i>.lock` files in that directory before a compile (a
@@ -112,6 +125,11 @@ class, because a killed worker cannot report what it wrote.
 - **Mem:** a `blob_meta` map under its mutex.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+
+**Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
+order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index
+`object_attrs_parent_path` (migration 0021) over keys of at most 1,024 bytes. Store-parity tests pin that every store
+returns the same children in the same order.
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing

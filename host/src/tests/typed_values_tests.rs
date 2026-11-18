@@ -254,6 +254,7 @@ fn q(prefix: &str, order: Option<&str>, desc: bool, pred: Option<(&str, &str)>, 
         predicate: pred.map(|(k, v)| (k.to_string(), v.to_string())),
         limit,
         cursor,
+        deadline: None,
     }
 }
 

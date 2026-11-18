@@ -16,7 +16,7 @@ The full ritual is `docs/project/releasing.md`. This is the order of operations.
 4. Commit, open the release PR, merge on green.
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the release environments when the run reaches them.
-7. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result.
+7. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result. Do it before the next tag: that tag's `preflight.sh --tag` refuses empty or inconsistent pins once an earlier `v*` tag exists.
 
 Never edit a member's version by hand: a member says `version.workspace = true`. Never bump with `cargo
 update` alone; a dependency must not move in a release PR.
