@@ -3,15 +3,16 @@ status: accepted
 amends: [24]
 summary: >-
   The JS runner's frame gains an options flag (bit 0x80 of the mode byte) that adds a u32 LE heap cap after
-  it; the cap only lowers the 24 MiB QuickJS heap, and exhaustion is still script-error "out of memory".
-  restactd sends no cap. The runner declares a 160 MiB linear-memory maximum, and restactd refuses a grow
+  it; the cap only lowers the 24 MiB QuickJS heap, and exhaustion is memory-limit (507). restactd sends no cap. The runner declares a 160 MiB linear-memory maximum, and restactd refuses a grow
   past a guest's own maximum before charging it (507). No wit/ or standard change.
 ---
 # ADR-0171 — A per-call heap cap in the JS runner's frame
 
 **Status.** Accepted 2026-11-12, a coordinator design under Chris Byrd's standing approval of the scope of #1428.
 D9 and D10 were added on 2026-11-17, with the sentences in D6, Alternatives considered, Consequences, Channel
-reach and Residual risk that depend on them, approved by Christopher Byrd on restactd#1238, 2026-11-17.
+reach and Residual risk that depend on them, approved by Christopher Byrd on restactd#1238, 2026-11-17. D4 was amended by ADR-0179 on 2026-11-17, within the
+maintainers' standing approval of restactd#1239: exhaustion is `memory-limit`, and the sentences below that
+depended on it moved with it.
 **Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder that runs the
 runner in a worker pool, so one instance serves many verbs, and cannot honour a deploy's memory limit below the
 runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
@@ -49,9 +50,9 @@ verb on a shared instance has to travel with the call.
   `function invoke(i) { return i; }` with every binding installed, rounded up to a whole MiB; a test pins that a
   trivial script runs at the floor and that the frame fails one byte under it. A cap of 0 is also refused,
   because QuickJS reads a heap limit of 0 as unlimited. An embedder must refuse a deploy limit below 1 MiB.
-- **D4 — Exhaustion gives the same outcome as at 24 MiB.** That is `script-error` (422) with the message
-  `Error: out of memory`, which spike-smoke's "js heap bomb" cell pins. The cap never changes the code.
-  Moving both to `memory-limit` is #1239, taken together or not at all, so the code stays one rule.
+- **D4 — Exhaustion answers `memory-limit` (`507`), at the cap and at 24 MiB alike.** The message is fixed
+  (`script heap limit exceeded`) and the code never depends on whether a cap was sent. Amended by ADR-0179, which
+  records the counting allocator that makes the refusal observable and the precedence with `cpu-budget`.
 - **D5 — Validate mode (`0x02`) accepts the flag** and applies the cap to its compile, so an embedder can
   validate under the call's cap. A source too large to compile in the cap is a `syntax-error` naming "out of
   memory".
@@ -76,8 +77,8 @@ verb on a shared instance has to travel with the call.
     per two UTF-8 bytes), which only a composed call can deliver, and its peak is 1909 pages (119.31 MiB).
     The rule gives 2387 pages; 2560 pages is that rounded up to a figure that reads as 5x the 32 MiB
     default. The worst HTTP-path peak, 1565 pages, leaves 63.6% headroom.
-  - *At the maximum* a call ends in `script-error` `out of memory` (QuickJS's allocator returns null) or in a
-    wasm trap (`unreachable`, the Rust allocator aborting). The embedder lives.
+  - *At the maximum* a call ends in `memory-limit` (the allocator under QuickJS could not grow the memory;
+    ADR-0179) or in a wasm trap (`unreachable`, the Rust allocator aborting). The embedder lives.
   - *Tests* read the declared maximum from the built artifact, run the worst measured inputs under a 128 MiB
     store limit (2560 pages / 1.25), and pin the outcome at the maximum. Re-measure when the heap, the frame
     handling or QuickJS changes.
@@ -96,8 +97,8 @@ verb on a shared instance has to travel with the call.
   bit composes with every mode.
 - **Refusing a cap above 24 MiB.** Rejected: clamping keeps one embedder setting valid across runner versions
   whose built-in heap moves, as ADR-0167 did for ticks.
-- **Mapping capped exhaustion to `memory-limit`.** Rejected: it makes the code depend on whether a cap was sent
-  (D4).
+- **Mapping only capped exhaustion to `memory-limit`.** Rejected: it makes the code depend on whether a cap was
+  sent. Both bands move together (D4, ADR-0179).
 - **Declaring the maximum elsewhere.** Rejected: `scripts/build-js-runner.sh` alone misses the release
   Dockerfile and plain builds; a `.cargo/config.toml` rustflag is replaced by the `RUSTFLAGS` both real builds
   set; a post-link rewrite of the memory section ships bytes the compiler did not produce.
@@ -138,10 +139,11 @@ troubleshooting `507` row and the publish-options cheat-sheet.
   use a fresh instance per call.
 - The Python runner declares no maximum yet (restactd#1564). The input is copied once more than needed
   (restactd#1565); removing that copy would let D9's value come down.
-- A script can throw its own `out of memory` message and get the same `script-error` as a real exhaustion; the
-  outcome is the code a script can already produce, and no host code is forged (ADR-0147).
+- A script that catches a real exhaustion and then fails with an unrelated error in the same call gets
+  `memory-limit` (ADR-0179 D5). A script's own `out of memory` message stays `script-error`, and no host code is
+  forged (ADR-0147).
 
 ## References
 
 ADR-0024 (the frame), ADR-0126 D5 (the heap and the `get-bytes` cap), ADR-0147 (attested codes), ADR-0161
-(mode `0x03`), ADR-0167 (the tick cap).
+(mode `0x03`), ADR-0167 (the tick cap), ADR-0179 (exhaustion as `memory-limit`).
