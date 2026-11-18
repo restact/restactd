@@ -34,11 +34,27 @@ pub struct PgEventTransport {
     bounds: EventLogBounds,
     /// The newest `event_log` seq when the node connected (0 for an empty log): the listener starts after it.
     start_head: i64,
+    /// Every failed publish's error, so a test that sees a 0 can name why (the `warn!` is not captured there).
+    #[cfg(test)]
+    publish_errors: std::sync::Mutex<Vec<String>>,
 }
 
 impl PgEventTransport {
     pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration, bounds: EventLogBounds, start_head: i64) -> Self {
-        Self { backend, resync_interval, bounds, start_head }
+        Self {
+            backend,
+            resync_interval,
+            bounds,
+            start_head,
+            #[cfg(test)]
+            publish_errors: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The errors of this node's failed publishes so far.
+    #[cfg(test)]
+    pub(crate) fn publish_errors(&self) -> Vec<String> {
+        self.publish_errors.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The shared backend, for the test connection budget.
@@ -356,6 +372,8 @@ impl EventTransport for PgEventTransport {
             Ok(seq as u64)
         });
         r.unwrap_or_else(|e| {
+            #[cfg(test)]
+            self.publish_errors.lock().unwrap_or_else(|p| p.into_inner()).push(format!("{:?}: {e}", e.kind()));
             // Best-effort (events are push notifications): log + 0 (un-persisted).
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
@@ -792,6 +810,11 @@ mod tests {
         crate::pg::test_support::connect_with_bounds(url, b).expect("connect scratch database")
     }
 
+    /// [`node`] for a test whose publishers outnumber the test pool: see `test_support::PATIENT_LIMITS`.
+    fn patient_node(url: &str, b: EventLogBounds) -> crate::pg::PgBackends {
+        crate::pg::test_support::connect_patient_with_bounds(url, b).expect("connect scratch database")
+    }
+
     async fn with_scratch_db<F, Fut>(b: EventLogBounds, body: F)
     where
         F: FnOnce(crate::pg::PgBackends, String) -> Fut,
@@ -985,7 +1008,7 @@ mod tests {
     async fn pg_event_log_bound_holds_across_two_nodes() {
         const B: u64 = 512 * 1024;
         scratch_nodes(2, |url| async move {
-            let (a, b) = (node(&url, bounds(B, 10_000)), node(&url, bounds(B, 10_000)));
+            let (a, b) = (patient_node(&url, bounds(B, 10_000)), patient_node(&url, bounds(B, 10_000)));
             let done = Arc::new(AtomicBool::new(false));
             // Opened here, not in the task: a worker thread has no budget scope and would wait on the gate.
             let mut sampler_conn = conn(&url).await;
@@ -1009,7 +1032,8 @@ mod tests {
                             let mut st = 0x9E37_79B9_7F4A_7C15u64 ^ (i + 1);
                             for k in 0..40 {
                                 let len = 1 + (xorshift(&mut st) % 40_000) as usize;
-                                assert!(t.publish(&format!("pgev/two/{i}"), &format!("e{k}"), &"z".repeat(len), None) > 0);
+                                let seq = t.publish(&format!("pgev/two/{i}"), &format!("e{k}"), &"z".repeat(len), None);
+                                assert!(seq > 0, "publish {k} of thread {i} returned 0: {:?}", t.publish_errors());
                             }
                         })
                     })
@@ -1036,7 +1060,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_concurrent_publishers_reach_every_node() {
         scratch_nodes(2, |url| async move {
-            let (a, b) = (node(&url, bounds(1 << 30, 100_000)), node(&url, bounds(1 << 30, 100_000)));
+            let (a, b) = (patient_node(&url, bounds(1 << 30, 100_000)), patient_node(&url, bounds(1 << 30, 100_000)));
             let (bus_a, bus_b) = (Arc::new(EventBus::new()), Arc::new(EventBus::new()));
             a.event_transport.spawn_listener(bus_a.clone());
             b.event_transport.spawn_listener(bus_b.clone());
@@ -1047,7 +1071,14 @@ mod tests {
                         let t = if i % 2 == 0 { ta.clone() } else { tb.clone() };
                         std::thread::spawn(move || {
                             let topic = format!("pgev/all/{i}");
-                            let seqs: Vec<u64> = (0..60).map(|k| t.publish(&topic, &format!("e{k}"), "{}", None)).collect();
+                            // Asserted per publish, so a wedged log fails with its error inside the job's time limit.
+                            let seqs: Vec<u64> = (0..60)
+                                .map(|k| {
+                                    let seq = t.publish(&topic, &format!("e{k}"), "{}", None);
+                                    assert!(seq > 0, "publish {k} on {topic} returned 0: {:?}", t.publish_errors());
+                                    seq
+                                })
+                                .collect();
                             (topic, seqs)
                         })
                     })
@@ -2019,15 +2050,8 @@ mod tests {
             // A reset holds the pool's other connections behind its locks, and a loaded machine stretches it. So
             // the acquire, statement and op limits are all raised (statement below op, as in the host); a deadlock
             // still fails in 20 ms.
-            let pg = crate::pg::test_support::connect_with_env(
-                &url,
-                &[
-                    ("RESTACT_PG_OP_TIMEOUT_MS", "120000"),
-                    ("RESTACT_PG_STATEMENT_TIMEOUT_MS", "115000"),
-                    ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "110000"),
-                ],
-            )
-            .expect("connect scratch database");
+            let pg = crate::pg::test_support::connect_with_env(&url, crate::pg::test_support::PATIENT_LIMITS)
+                .expect("connect scratch database");
             // The watchdog's own connection, opened inside the reserved budget before any round starts.
             let mut probe = conn(&url).await;
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
