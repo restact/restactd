@@ -90,16 +90,16 @@ test_host_running() {
 TEST_HOST_ADOPTED=''
 test_host_adopt() { TEST_HOST_ADOPTED="$TEST_HOST_ADOPTED ${2:-$RESTACT_TEST_PORT}:$1"; }
 
-# test_host_wait_exit PID [SECS] : wait up to SECS (default 60) for a host this shell started to exit.
-# Status 0 once it has, with its exit status in TEST_HOST_EXIT. Status 1 if it is still running at the
-# bound; it is then killed and reaped. TEST_HOST_WAITED holds the seconds waited either way. Boot-refusal
-# cells use this rather than a short fixed poll, which reads a slow boot on a loaded box as a host that started.
-# shellcheck disable=SC2034  # TEST_HOST_EXIT and TEST_HOST_WAITED are read by the calling suite
+# test_host_wait_exit PID SECS [PROBE...] : 0 once a host this shell started exits by itself (status in
+# TEST_HOST_EXIT); 1 if it is still running after SECS or PROBE (a command) succeeds, and it is then killed
+# and reaped (TEST_HOST_SERVED=1 when PROBE succeeded). A short fixed poll misreads a slow boot as a start.
+# shellcheck disable=SC2034  # the TEST_HOST_* results are read by the calling suite
 test_host_wait_exit() {
-  local pid="$1" bound="${2:-60}" t0=$SECONDS
-  TEST_HOST_EXIT=''
+  local pid="$1" bound="$2" t0=$SECONDS; shift 2
+  TEST_HOST_EXIT='' TEST_HOST_SERVED=0
   while kill -0 "$pid" 2>/dev/null; do
-    if [ $((SECONDS - t0)) -ge "$bound" ]; then
+    { [ $# -gt 0 ] && "$@" >/dev/null 2>&1; } && TEST_HOST_SERVED=1
+    if [ "$TEST_HOST_SERVED" = 1 ] || [ $((SECONDS - t0)) -ge "$bound" ]; then
       TEST_HOST_WAITED=$((SECONDS - t0))
       kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
       return 1
@@ -108,6 +108,12 @@ test_host_wait_exit() {
   done
   wait "$pid"; TEST_HOST_EXIT=$?
   TEST_HOST_WAITED=$((SECONDS - t0))
+}
+
+# test_host_not_refused LOG : why test_host_wait_exit returned 1, with the tail of the host's LOG.
+test_host_not_refused() {
+  if [ "$TEST_HOST_SERVED" = 1 ]; then printf 'serving, did not refuse'; else printf 'still running after %s s' "$TEST_HOST_WAITED"; fi
+  printf '; log tail: %s' "$(tail -3 "$1" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
 }
 
 # test_host_comm_matches PID GLOB : status 0 if PID is running and its command name matches GLOB. comm

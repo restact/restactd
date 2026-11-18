@@ -251,16 +251,16 @@ refuse_boot() { # NAME VALUE
   d="$(mktemp -d "${TMPDIR:-/tmp}/restact-response-budget-data.XXXXXX")"
   env "$name=$val" RESTACT_DATA_DIR="$d" ./target/debug/restactd >"$rl" 2>&1 &
   pid=$!
-  test_host_wait_exit "$pid" && rc=$TEST_HOST_EXIT
+  test_host_wait_exit "$pid" 60 curl -sf -m 2 "$B/healthz" && rc=$TEST_HOST_EXIT
   if [ "$rc" = -1 ]; then
     test_host_kill_port
-    bad "B7 $name='$val' - still running after $TEST_HOST_WAITED s; log tail: $(tail -3 "$rl" | tr '\n' '|' | cut -c1-300)"
+    bad "B7 $name='$val' - $(test_host_not_refused "$rl")"
   elif [ "$rc" = 0 ]; then
     bad "B7 $name='$val' - exited 0"
-  elif ! grep -q "$name" "$rl"; then
+  elif ! grep -qF -- "$name=" "$rl"; then
     bad "B7 $name='$val' - exit $rc but no line names the variable: $(tail -3 "$rl" | cut -c1-200)"
-  elif ! grep "$name" "$rl" | grep -q 'refusing to start'; then
-    bad "B7 $name='$val' - the refusal does not end 'refusing to start': $(grep "$name" "$rl" | head -1 | cut -c1-200)"
+  elif ! grep -F -- "$name=" "$rl" | grep -q 'refusing to start'; then
+    bad "B7 $name='$val' - the refusal does not end 'refusing to start': $(grep -F -- "$name=" "$rl" | head -1 | cut -c1-200)"
   else
     ok "B7 $name='$val' refuses boot (exit $rc)"
   fi

@@ -1243,8 +1243,8 @@ for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
   stop_hosts; ports_free
   RESTACT_BIND="$A" env "$kv" RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd >"$LOGA" 2>&1 &
   hp=$!; PG_PIDS+=("$hp")
-  rc=""; for _ in $(seq 1 100); do kill -0 "$hp" 2>/dev/null || { wait "$hp"; rc=$?; break; }; sleep 0.1; done
-  if [ -z "$rc" ]; then bad "$kv: the host kept running"; stop_hosts
+  rc=""; test_host_wait_exit "$hp" 60 curl -sf -m 2 "$A/healthz" && rc=$TEST_HOST_EXIT
+  if [ -z "$rc" ]; then bad "$kv: $(test_host_not_refused "$LOGA")"; stop_hosts
   elif [ "$rc" != 0 ] && grep -aq "${kv%%=*}" "$LOGA"; then ok "$kv refused at boot (exit $rc, the message names the variable)"
   else bad "$kv: exit $rc, log: $(head -c 200 "$LOGA" | tr '\n' ' ')"; fi
 done
