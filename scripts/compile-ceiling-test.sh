@@ -224,14 +224,14 @@ host_b() {
 # ------------------------------------------------------------------------------- the charge ceiling
 # A deploy whose loaded-component charge exceeds the ceiling is a 400 invalid-component with the fixed detail and
 # no cache entry; the same verb padded to just under it deploys 201. The pair is the demo component plus an unused
-# core module of 32,514 (charged at the ceiling) or 32,516 (one 64 KiB step over) distinct 16-parameter types.
+# core module of 32,000 (charged 2 MiB under the ceiling) or 33,000 (2 MiB over) distinct 16-parameter types.
 ceiling_row() {
   say "ceiling${ISO:+ (isolation)}: a component charged over the loaded-component ceiling is refused"
   AUTH=0
   start_host cl || { bad "ceiling host did not boot"; tail -5 "$LOG"; return; }
   local under over r
   under="$FX/ceil_under.wasm"; over="$FX/ceil_over.wasm"
-  CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$under" 32514 && CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$over" 32516 || { echo "fixture generator failed for padded" >&2; exit 2; }
+  CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$under" 32000 && CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$over" 33000 || { echo "fixture generator failed for padded" >&2; exit 2; }
   r=$(dep "$over" cl:over)
   if [ "$(st "$r")" = 400 ]; then
     ok "the over-ceiling shape answers 400"
@@ -242,23 +242,23 @@ ceiling_row() {
   fi
   [ -z "$(entry_of "$over")" ] && ok "the refused shape left no cache entry" || bad "the refused shape has a cache entry"
   r=$(dep "$under" cl:under)
-  [ "$(st "$r")" = 201 ] && ok "the shape charged at the ceiling deploys 201" || bad "the under-ceiling shape answered $(st "$r"), not 201: $(body cl:under)"
+  [ "$(st "$r")" = 201 ] && ok "the shape charged under the ceiling deploys 201" || bad "the under-ceiling shape answered $(st "$r"), not 201: $(body cl:under)"
   [ -n "$(entry_of "$under")" ] && ok "and its entry is cached, so the refusal was the charge's" || bad "the accepted shape has no cache entry"
   no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
 }
 
 # ------------------------------------------------------------------- the loaded-component bound
-# At the floor (128 MiB, the ceiling) three padded shapes, each charged just under it, cannot be kept loaded together:
+# At the floor (128 MiB, the ceiling) three padded shapes, each charged under it, cannot be kept loaded together:
 # called in rotation every call is a reload. With the disk cache on a reload is an open, so every call answers 200 and
 # none answers the busy 503. In-process the debug log names each eviction (ADR-0168 D8); under isolation each worker
 # loads one component and the calls answer the same.
 loaded_row() {
-  say "loaded${ISO:+ (isolation)}: three components charged at the ceiling, called in rotation at the floor bound"
+  say "loaded${ISO:+ (isolation)}: three components charged under the ceiling, called in rotation at the floor bound"
   AUTH=0
   start_host ld RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728 RESTACT_LOG='warn,restactd=debug,restact.=info' || { bad "loaded-bound host did not boot"; tail -5 "$LOG"; return; }
   local n i round r busy=0 notok=0 f
   for i in 0 1 2; do
-    n=$((32512 + i)); f="$FX/ld$i.wasm"
+    n=$((32000 + i)); f="$FX/ld$i.wasm"
     CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$f" "$n" || { echo "fixture generator failed for padded" >&2; exit 2; }
     [ "$(st "$(dep "$f" "ld$i:run")")" = 201 ] && ok "shape $i (padded $n) deploys 201" || { bad "shape $i did not deploy: $(body "ld$i:run")"; return; }
   done
