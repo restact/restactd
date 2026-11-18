@@ -1,0 +1,2 @@
+# Fixture allowlist.
+scripts/ci/testdata/confinement-bad.sh  # a reviewed exception

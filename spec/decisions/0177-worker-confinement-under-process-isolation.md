@@ -176,7 +176,7 @@ which also closes the start-up window ADR-0178 D2 leaves open.
   reads is classified in `process_exec.rs`.
 - A cache entry cannot be published across directories on Landlock ABI 1 (no `REFER`), which ends as a cache miss and not a failed
   request.
-- The suites run on Linux with the default and set `off` on macOS.
+- The suites and the release smoke run on Linux with the default and set `off` on macOS; `make check-confinement-default` fails a script that boots under process isolation without that rule.
 
 ## Channel reach
 

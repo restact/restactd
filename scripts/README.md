@@ -23,7 +23,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   any `restactd` left in that group.
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
   that is not a restactd, instead of the suite waiting out its healthz timeout against it.
-- On macOS the helper defaults `RESTACT_WORKER_CONFINEMENT=off` (there is no Landlock; the isolation default `required` would refuse to start). An explicit value wins.
+- On macOS the helper defaults `RESTACT_WORKER_CONFINEMENT=off` (there is no Landlock; the isolation default `required` would refuse to start). An explicit value wins. The rule lives in `scripts/lib/confinement-default.sh`, which a script that must not source the whole helper (the release smoke) sources alone; `make check-confinement-default` fails a script that sets `RESTACT_ISOLATION=process` without one of the two.
 - `postgres-test.sh` starts its throwaway PostgreSQL on host port `RESTACT_PG_TEST_PORT` (default 5433) when `RESTACT_DATABASE_URL` is unset.
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
   `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);

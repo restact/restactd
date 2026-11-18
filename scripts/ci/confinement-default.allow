@@ -1,0 +1,3 @@
+# Scripts that set RESTACT_ISOLATION=process without sourcing scripts/lib/test-host.sh or scripts/lib/confinement-default.sh.
+# One `path  # reason` per line. Each entry needs a reason, and an entry whose file no longer sets it fails the check.
+scripts/ci/image-boot-smoke.sh  # boots the image in a Linux container with the default `required`; the image's seccomp profile and the Docker host's kernel must provide Landlock

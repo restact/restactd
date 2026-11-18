@@ -46,6 +46,8 @@ docker run -d -p 8080:8080 \
   restactd:dev
 ```
 
+`RESTACT_ISOLATION=process` Landlock-confines each worker, so the container exits at boot if its runtime blocks the `landlock_*` calls (gVisor, an old kernel); the fatal line names `RESTACT_WORKER_CONFINEMENT` (`best-effort` or `off` runs workers unconfined).
+
 ### The volume-ownership gotcha
 
 > A **bind-mounted** data dir (`-v ./data:/data`), or a named volume that already holds files owned by

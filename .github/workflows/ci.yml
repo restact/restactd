@@ -311,6 +311,8 @@ jobs:
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
         run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+      - name: process-isolation scripts take the worker-confinement rule (+ self-test)
+        run: make check-confinement-default check-confinement-default-selftest
       - name: the release gate holds (no release profile sets debug-assertions)
         run: make check-release-gate
       - name: image scripts contract static check
