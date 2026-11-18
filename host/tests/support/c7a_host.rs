@@ -214,7 +214,7 @@ impl HostProc {
         h
     }
 
-    /// [`Self::start`] with the data dir on tmpfs where available (#1669).
+    /// [`Self::start`] with the data dir on tmpfs where available.
     pub fn start_fast(extra_env: &[(&str, &str)]) -> Self {
         let data = crate::private_tempdir::private_tempdir_fast();
         let mut h = Self::start_in(data.path(), extra_env);

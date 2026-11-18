@@ -127,7 +127,7 @@ pub fn start_js_host(mut env: Vec<(String, String)>) -> Option<HostProc> {
 }
 
 /// [`start_js_host`] with the data dir on tmpfs, for a test whose many durable writes would
-/// otherwise wait on disk fsync (#1669).
+/// otherwise wait on disk fsync.
 pub fn start_js_host_fast(mut env: Vec<(String, String)>) -> Option<HostProc> {
     let runner = super::c7a_host::require_js_runner()?;
     env.push(("RESTACT_JS_RUNNER_WASM".to_string(), runner.to_string_lossy().into_owned()));
