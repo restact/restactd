@@ -75,6 +75,8 @@ struct Run {
     outcome: Outcome,
     reads: Vec<u64>,
     marker: Option<usize>,
+    /// Fuel the whole call spent.
+    fuel_used: u64,
 }
 
 struct Shared {
@@ -173,9 +175,10 @@ fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>,
             _ => Outcome::Other(format!("{e:?}")),
         },
     };
+    let fuel_used = FUEL - store.get_fuel().unwrap_or(0);
     let st = store.into_data();
     let answer = outcome.to_string();
-    Run { answer, callbacks: st.callbacks, outcome, reads: st.reads, marker: st.marker }
+    Run { answer, callbacks: st.callbacks, outcome, reads: st.reads, marker: st.marker, fuel_used }
 }
 
 /// Largest fuel gap between consecutive reads, plus the tail from the last read to the end of the
@@ -561,8 +564,7 @@ deadline_cases! {
 }
 
 // Builtins whose single call walks an unbounded or heap-sized stretch with no poll: a sparse array-like of length 2**53-1
-// that concat and flat visit one index at a time, a rope that a Map or Set key walks without flattening, and a regexp
-// pattern whose forward named back-references each rescan the whole pattern.
+// that concat and flat visit one index at a time, and a rope that a Map or Set key walks without flattening.
 hot_cases! {
     arraylike_concat => "[].concat({ length: 2 ** 53 - 1, [Symbol.isConcatSpreadable]: true });";
     arraylike_flat => "Array.prototype.flat.call({ length: 2 ** 53 - 1 });";
@@ -573,7 +575,6 @@ hot_cases! {
     map_has_flat_long_key_in_a_loop => "var k = 'x'.repeat(1 << 24), m = new Map(); for (;;) { m.has(k); }";
     // A string is atomised once, so the loop makes a fresh key each time.
     property_lookup_fresh_long_keys_in_a_loop => "var o = {}; for (;;) { o['x'.repeat(1 << 20)]; }";
-    regexp_forward_named_back_references => r#"var p = '\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p);"#;
 }
 
 deadline_cases! {
@@ -582,7 +583,26 @@ deadline_cases! {
     // 28 doublings: 2**29 characters, hashed in one call with no memory beyond the 28 rope nodes.
     deadline_ends_map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r);";
     deadline_ends_set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r);";
-    deadline_ends_regexp_forward_named_back_references => r#"var p = '\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p);"#;
+}
+
+/// A `\k<name>` that comes before its group was found by two scans of the whole pattern, so a pattern of n of them
+/// compiled in time quadratic in n (16,000 were about 46G fuel in one stretch). The compile is now linear, so there is
+/// no runaway to cut off: the cell holds the cost linear, which is what ended the stretch.
+#[test]
+fn regexp_forward_named_back_references_compile_in_linear_time() {
+    let Some(sh) = shared() else { return };
+    let used = |n: u32| {
+        let r = run(sh, &format!(r#"function invoke(i){{ var p = '\\k<a>'.repeat({n}) + '(?<a>x)'; new RegExp(p); return 'done'; }}"#), None);
+        assert!(builder_ok(&r), "the pattern of {n} forward references did not compile: {}", r.answer);
+        r.fuel_used
+    };
+    let (f1, f4, f16) = (used(1000), used(4000), used(16000));
+    // Linear: 15,000 more references cost five times what 3,000 more do; quadratic: seventeen times.
+    assert!(
+        (f16 - f1) <= 7 * (f4 - f1),
+        "compiling 16,000 forward references cost {f16} fuel, 4,000 cost {f4}, 1,000 cost {f1}: not linear"
+    );
+    assert!(f16 - f1 <= 30_000_000, "compiling 16,000 forward references took {} fuel past 1,000", f16 - f1);
 }
 
 /// Building the runner's interrupt error must not run script. A hook that shrinks the array or
@@ -617,11 +637,11 @@ macro_rules! reentrancy_cases {
 }
 
 reentrancy_cases! {
-    reentrancy_copywithin => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.copyWithin(0, 1)";
-    reentrancy_reverse => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.reverse()";
-    reentrancy_sort => "(function () { var a = [1]; while (a.length < (1 << 16)) a = a.concat(a); return a; })()", "v.length = 0", "v.sort()";
-    reentrancy_indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.indexOf(2)";
-    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set((function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })())";
+    reentrancy_copywithin => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.copyWithin(0, 1)";
+    reentrancy_reverse => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.reverse()";
+    reentrancy_sort => "Array.from({ length: 1 << 16 })", "v.length = 0", "v.sort()";
+    reentrancy_indexof => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.indexOf(2)";
+    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array.from({ length: 1 << 19 }))";
 }
 
 /// The victim builders of the abort and reentrancy cells (doubling with concat) must themselves finish under the
@@ -636,7 +656,7 @@ fn builder_ok(r: &Run) -> bool {
 fn the_victim_builders_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
     for bits in [13, 16, 18, 19] {
-        let build = format!("(function () {{ var a = [1]; while (a.length < (1 << {bits})) a = a.concat(a); return a; }})()");
+        let build = format!("Array.from({{ length: 1 << {bits} }})");
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the 3-tick cap: {}", r.answer);
     }

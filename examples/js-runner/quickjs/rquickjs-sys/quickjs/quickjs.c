@@ -43963,16 +43963,22 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
                 JS_ThrowTypeError(ctx, "Array loo long");
                 goto exception;
             }
-            for (k = 0; k < len; k++, n++) {
-                res = JS_TryGetPropertyInt64(ctx, e, k, &val);
-                if (res < 0)
+            for (k = 0; k < len; ) {
+                int64_t stop = min_int64(len, k + JS_POLL_GENERIC_CHUNK);
+                if (k != 0 && js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
                     goto exception;
-                if (res) {
-                    if (JS_DefinePropertyValueInt64(ctx, arr, n, val,
-                                                    JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                for (; k < stop; k++, n++) {
+                    res = JS_TryGetPropertyInt64(ctx, e, k, &val);
+                    if (res < 0)
                         goto exception;
+                    if (res) {
+                        if (JS_DefinePropertyValueInt64(ctx, arr, n, val,
+                                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                            goto exception;
+                    }
                 }
             }
+            js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_PROP_OP_UNITS);
         } else {
             if (n >= MAX_SAFE_INTEGER) {
                 JS_ThrowTypeError(ctx, "Array loo long");
@@ -45213,48 +45219,54 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
         return -1;
     }
 
-    for (sourceIndex = 0; sourceIndex < sourceLen; sourceIndex++) {
-        present = JS_TryGetPropertyInt64(ctx, source, sourceIndex, &element);
-        if (present < 0)
+    for (sourceIndex = 0; sourceIndex < sourceLen; ) {
+        int64_t stop = min_int64(sourceLen, sourceIndex + JS_POLL_GENERIC_CHUNK);
+        if (sourceIndex != 0 && js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
             return -1;
-        if (!present)
-            continue;
-        if (!JS_IsUndefined(mapperFunction)) {
-            JSValue index = js_int64(sourceIndex);
-            JSValueConst args[3] = { element, index, source };
-            JSValue ret = JS_Call(ctx, mapperFunction, thisArg, 3, args);
-            JS_FreeValue(ctx, element);
-            JS_FreeValue(ctx, index);
-            if (JS_IsException(ret))
+        for (; sourceIndex < stop; sourceIndex++) {
+            present = JS_TryGetPropertyInt64(ctx, source, sourceIndex, &element);
+            if (present < 0)
                 return -1;
-            element = ret;
-        }
-        if (depth > 0) {
-            is_array = js_is_array(ctx, element);
-            if (is_array < 0)
-                goto fail;
-            if (is_array) {
-                if (js_get_length64(ctx, &elementLen, element) < 0)
-                    goto fail;
-                targetIndex = JS_FlattenIntoArray(ctx, target, element,
-                                                  elementLen, targetIndex,
-                                                  depth - 1,
-                                                  JS_UNDEFINED, JS_UNDEFINED);
-                if (targetIndex < 0)
-                    goto fail;
-                JS_FreeValue(ctx, element);
+            if (!present)
                 continue;
+            if (!JS_IsUndefined(mapperFunction)) {
+                JSValue index = js_int64(sourceIndex);
+                JSValueConst args[3] = { element, index, source };
+                JSValue ret = JS_Call(ctx, mapperFunction, thisArg, 3, args);
+                JS_FreeValue(ctx, element);
+                JS_FreeValue(ctx, index);
+                if (JS_IsException(ret))
+                    return -1;
+                element = ret;
             }
+            if (depth > 0) {
+                is_array = js_is_array(ctx, element);
+                if (is_array < 0)
+                    goto fail;
+                if (is_array) {
+                    if (js_get_length64(ctx, &elementLen, element) < 0)
+                        goto fail;
+                    targetIndex = JS_FlattenIntoArray(ctx, target, element,
+                                                      elementLen, targetIndex,
+                                                      depth - 1,
+                                                      JS_UNDEFINED, JS_UNDEFINED);
+                    if (targetIndex < 0)
+                        goto fail;
+                    JS_FreeValue(ctx, element);
+                    continue;
+                }
+            }
+            if (targetIndex >= MAX_SAFE_INTEGER) {
+                JS_ThrowTypeError(ctx, "Array too long");
+                goto fail;
+            }
+            if (JS_DefinePropertyValueInt64(ctx, target, targetIndex, element,
+                                            JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                return -1;
+            targetIndex++;
         }
-        if (targetIndex >= MAX_SAFE_INTEGER) {
-            JS_ThrowTypeError(ctx, "Array too long");
-            goto fail;
-        }
-        if (JS_DefinePropertyValueInt64(ctx, target, targetIndex, element,
-                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0)
-            return -1;
-        targetIndex++;
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(sourceLen) * JS_POLL_PROP_OP_UNITS);
     return targetIndex;
 
 fail:

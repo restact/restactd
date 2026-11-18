@@ -2360,7 +2360,7 @@ mod builtin_abort_tests {
         string_padend_one_char => "'x'.padEnd(1 << 23)";
         // The replacer list is deduplicated by includes, which compares equal-length keys to the end.
         json_stringify_long_similar_keys => "var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } JSON.stringify({}, k)";
-        array_join => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().join(',')";
+        array_join => "Array.from({ length: 1 << 19 }).join(',')";
         // The text is built by doubling: `repeat` polls, and a cell that trips in its own setup proves nothing about the parse.
         json_parse => "var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; JSON.parse('[' + t + '1]')";
         bigint_multiply => "var a = (1n << 480000n) - 1n; a * a";
@@ -2378,17 +2378,17 @@ mod builtin_abort_tests {
         arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
         arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
         arraylike_sort => "Array.prototype.sort.call({ length: 1 << 18 })";
-        fast_copywithin => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().copyWithin(0, 1)";
-        fast_reverse => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().reverse()";
-        fast_splice => "(function () { var a = [1]; while (a.length < (1 << 18)) a = a.concat(a); return a; })().splice(0, 1)";
-        fast_indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().indexOf(2)";
-        fast_lastindexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().lastIndexOf(2)";
-        fast_includes => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().includes(2)";
+        fast_copywithin => "Array.from({ length: 1 << 19 }).copyWithin(0, 1)";
+        fast_reverse => "Array.from({ length: 1 << 19 }).reverse()";
+        fast_splice => "Array.from({ length: 1 << 18 }).splice(0, 1)";
+        fast_indexof => "Array.from({ length: 1 << 19 }).indexOf(2)";
+        fast_lastindexof => "Array.from({ length: 1 << 19 }).lastIndexOf(2)";
+        fast_includes => "Array.from({ length: 1 << 19 }).includes(2)";
         // The comparison's own bound: 6000 elements gather and write back in 12k units, under the 30k a 3-tick cap
         // allows, and their ~75k comparisons trip it. (Removing the comparison poll turns these red.)
-        sort_short_strings => "(function () { var a = ['ab']; while (a.length < (1 << 13)) a = a.concat(a); a.length = 6000; return a; })().sort()";
-        sort_numbers => "(function () { var a = [7]; while (a.length < (1 << 13)) a = a.concat(a); a.length = 6000; return a; })().sort()";
-        fast_slice => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().slice()";
+        sort_short_strings => "Array(6000).fill('ab').sort()";
+        sort_numbers => "Array(6000).fill(7).sort()";
+        fast_slice => "Array.from({ length: 1 << 19 }).slice()";
         arraylike_slice => "Array.prototype.slice.call({ length: 2 ** 32 - 1 })";
         arraylike_splice_all => "Array.prototype.splice.call({ length: 2 ** 32 - 1 }, 0)";
         // About 160 KiB of text: its conversion is charged 20k units, so only the values and bytes consumed by the
@@ -2409,7 +2409,7 @@ mod builtin_abort_tests {
         string_locale_compare_marks => "var t = '\\u0323\\u0301'; while (t.length < (1 << 15)) t = t + t; var a = 'a' + t; a.localeCompare(a + 'b')";
         string_locale_compare_long_latin1 => "var t = 'a'; while (t.length < (1 << 18)) t = t + t; t.localeCompare(t + 'b')";
         // A flat 1 MiB string: join builds one, and charges its characters under the cap.
-        sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
+        sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); Array(4096).fill(s).sort()";
     }
 
     // The sweep's sites. Setup is by doubling and by builtins that a 3-tick cap does not trip in (see
@@ -2489,8 +2489,6 @@ mod builtin_abort_tests {
         // A rope hashed leaf by leaf, unflattened: 2**29 characters from 28 nodes.
         map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r)";
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
-        // Each forward `\k<a>` rescans the whole pattern twice, so compiling it is quadratic.
-        regexp_forward_named_back_references => "var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p)";
     }
 
     /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build
@@ -2599,15 +2597,27 @@ mod builtin_abort_tests {
         );
     }
 
-    /// The victim builders must themselves finish under the cap: if an upstream change polls `concat`, a cell
-    /// would otherwise end in its builder and pass without reaching the builtin it is about.
+    /// Each forward `\k<a>` once rescanned the whole pattern twice, so compiling 16,000 of them was quadratic and ran
+    /// past the cap. It is linear now, and finishes inside it: the cost is held by the host cell that compares sizes.
+    #[test]
+    fn regexp_forward_named_back_references_finish_under_the_cap() {
+        expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");
+    }
+
+    /// The victim builders must themselves finish under the cap, or a cell would end in its builder and pass without
+    /// reaching the builtin it is about. `concat` is polled, so the long arrays are built by `Array.from({ length })`,
+    /// which the series does not poll; a patch that polls it needs another builder.
     #[test]
     fn the_victim_builders_finish_under_the_cap() {
         for bits in [13, 16, 18, 19] {
             expect_ok(
                 "victim builder",
-                &format!("function invoke(i){{ var a = [1]; while (a.length < (1 << {bits})) a = a.concat(a); return 'done'; }}"),
+                &format!("function invoke(i){{ var a = Array.from({{ length: 1 << {bits} }}); return 'done'; }}"),
             );
+        }
+        // The sort victims are filled, which a poll in `concat` would have charged as a builder.
+        for build in ["Array(6000).fill('ab')", "Array(6000).fill(7)", "Array(4096).fill('a')"] {
+            expect_ok("sort victim", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"));
         }
         expect_ok("string builder", "function invoke(i){ var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return 'done'; }");
         // The string victims of the search, comparison and sort cells, built by doubling.
@@ -2656,11 +2666,11 @@ mod builtin_abort_tests {
     }
 
     reentrancy_cases! {
-        copywithin => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.copyWithin(0, 1)";
-        reverse => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.reverse()";
-        sort => "(function () { var a = [1]; while (a.length < (1 << 16)) a = a.concat(a); return a; })()", "v.length = 0", "v.sort()";
-        indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.indexOf(2)";
-        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set((function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })())";
+        copywithin => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.copyWithin(0, 1)";
+        reverse => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.reverse()";
+        sort => "Array.from({ length: 1 << 16 })", "v.length = 0", "v.sort()";
+        indexof => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.indexOf(2)";
+        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array.from({ length: 1 << 19 }))";
     }
 }
 
@@ -2957,7 +2967,7 @@ mod value_crossing_tests {
     #[test]
     fn a_tripped_interrupt_inside_stringify_is_not_turned_into_invalid_input() {
         // The array is built by doubling, which a 3-tick cap does not trip in; stringifying it does.
-        let m = pending_message("(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()");
+        let m = pending_message("Array.from({ length: 1 << 19 })");
         assert_eq!(m, "interrupted", "the interrupt was replaced (a catchable invalid-input, or another error)");
     }
 
@@ -2975,7 +2985,7 @@ mod value_crossing_tests {
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let n: usize = c
-                .eval("(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a.length; })()")
+                .eval("Array.from({ length: 1 << 19 }).length")
                 .unwrap();
             assert_eq!(n, 1 << 19);
         });
