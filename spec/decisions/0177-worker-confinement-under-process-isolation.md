@@ -100,7 +100,9 @@ start, `best-effort` warns and runs with Landlock only, and `off` skips it. Land
 **D7. The worker's sequence.** A worker runs these steps while it is single-threaded, in this order:
 
 1. `PR_SET_PDEATHSIG` with `SIGKILL`, as the first act of the process, so no worker outlives the server and writes the store after a
-   new server took the data directory (ADR-0125 D1);
+   new server took the data directory (ADR-0125 D1). The lock's descriptor stays close-on-exec, so a worker holds no handle on
+   it. Ruling (Christopher Byrd, 2026-11-18): approved, with the moment between the lock dropping and the signal landing on Linux,
+   and a worker living to its wall-clock budget off Linux, as accepted residuals;
 2. `oom_score_adj` 1000, so a worker is the OOM killer's first choice as the compile child is. It is written before the
    worker turns non-dumpable, because a non-dumpable process cannot write its own `oom_score_adj`, and before the domain, which makes
    `/proc` read-only;

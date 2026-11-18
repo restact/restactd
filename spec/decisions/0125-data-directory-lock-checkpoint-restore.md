@@ -11,6 +11,7 @@ summary: >-
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
 Amended 2026-11-17 (worker confinement, restactd#1512 and #1579): D1's workers no longer inherit the lock descriptor; they die with the server.
+Ruling (Christopher Byrd, 2026-11-18): this D1 amendment is approved as written. The lock drops a moment before the parent-death signal lands on Linux, and off Linux a worker lives to its wall-clock budget; both are accepted residuals.
 Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
 
