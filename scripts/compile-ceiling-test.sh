@@ -47,6 +47,11 @@ PG_ONLY="${RESTACT_COMPILE_CEILING_PG_ONLY:-}"
 # RESTACT_COMPILE_CEILING_ROWS="property reset" runs only the named per-backend rows (default: all of them).
 ROWS="${RESTACT_COMPILE_CEILING_ROWS:-}"
 want() { [ -z "$ROWS" ] || case " $ROWS " in *" $1 "*) return 0;; *) return 1;; esac; }
+# RESTACT_COMPILE_CEILING_BACKENDS="inproc" or "process" runs one backend's rows (default both), so CI can run the suite as
+# two lane entries; the run-once probe and isolation rows go with process.
+BACKENDS="${RESTACT_COMPILE_CEILING_BACKENDS:-inproc process}"
+for b in $BACKENDS; do case "$b" in inproc|process) ;; *) echo "RESTACT_COMPILE_CEILING_BACKENDS: unknown backend '$b' (want inproc and/or process)"; exit 2;; esac; done
+backend() { case " $BACKENDS " in *" $1 "*) return 0;; *) return 1;; esac; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -827,6 +832,7 @@ isolation_row() {
 
 if [ -z "$PG_ONLY" ]; then
   for ISO in "" process; do
+    backend "${ISO:-inproc}" || continue
     want host_a && { host_a; hit_row; }
     want host_b && host_b
     want deadline && deadline_row
@@ -839,7 +845,7 @@ if [ -z "$PG_ONLY" ]; then
     want isocompile && { iso_compile_rows; iso_sweep_row; iso_500_row; }
   done
   ISO=
-  [ -z "$ROWS" ] && { probe_rows; isolation_row; }
+  [ -z "$ROWS" ] && backend process && { probe_rows; isolation_row; }
 fi
 if [ -n "$PG_URL" ]; then
   PGLEG=1; PSUF="pg$$"; ISO=; charge_rows
