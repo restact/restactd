@@ -3,8 +3,10 @@
 //! interrupted by the epoch, so the loop must look at the clock itself between reads.
 //!
 //! A cell names the object paths whose state files are swapped for FIFOs. The first one is written
-//! at about 600 ms, past the 300 ms wall, and the rest are never written: a call that carries on
-//! after the wall blocks on the second for good. Every cell runs on a helper thread behind
+//! 600 ms after the store's read opens it, past the 300 ms wall that read's invocation started
+//! before opening (under process isolation the worker starts the wall, so a late worker start
+//! moves it), and the rest are never written: a call that carries on after the wall blocks on the
+//! second for good. Every cell runs on a helper thread behind
 //! `bounded`, so a regression FAILS the cell rather than hanging the suite. Run without
 //! `RESTACT_DATABASE_URL`: a process-isolation worker inherits it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -29,7 +31,8 @@ use crate::wasm_exec::{DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
 pub(crate) const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 pub(crate) const JS_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
-const WRITE_FIRST_AT: Duration = Duration::from_millis(600);
+/// Held after the reader opens the FIFO: the 300 ms wall plus slack, so the wall has passed when the bytes arrive.
+const WRITE_FIRST_AFTER_OPEN: Duration = Duration::from_millis(600);
 
 pub(crate) fn read_artifact(rel: &str, what: &str, kind: crate::tests::require_artifact::Artifact) -> Option<Vec<u8>> {
     match std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)) {
@@ -88,14 +91,27 @@ pub(crate) fn swap_for_fifos(dir: &Path, paths: &[String]) -> Vec<u8> {
     saved
 }
 
-/// Write `bytes` into `path`'s FIFO after `WRITE_FIRST_AT`; the flag is set once they are in.
+/// Write `bytes` into `path`'s FIFO `WRITE_FIRST_AFTER_OPEN` after a reader opens it; the flag is set
+/// once they are in. Keyed to the reader, not the clock, so a slow worker start cannot put the wall
+/// after the write.
 pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: Arc<AtomicBool>) {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let f = state_file(dir, path);
     std::thread::spawn(move || {
-        std::thread::sleep(WRITE_FIRST_AT);
-        // Read and write, so the open never blocks on a reader that is not there yet.
-        let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&f).expect("open fifo");
+        // A non-blocking write open fails with ENXIO until a reader has the FIFO open.
+        let give_up = Instant::now() + Duration::from_secs(30);
+        let mut w = loop {
+            match std::fs::OpenOptions::new().write(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(&f) {
+                Ok(w) => break w,
+                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) && Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("open fifo {}: {e}", f.display()),
+            }
+        };
+        // The fd stays open: closing it first would hand the reader EOF.
+        std::thread::sleep(WRITE_FIRST_AFTER_OPEN);
         w.write_all(&bytes).expect("write fifo");
         wrote.store(true, Ordering::SeqCst);
     });
