@@ -45,6 +45,9 @@ type QueryHook = (usize, Box<dyn FnOnce() + Send>);
 
 type ReadRecord = (&'static str, String, std::thread::ThreadId);
 
+/// A one-shot hook for [`FaultStore::after_next_get_attrs`].
+type AfterGet = Box<dyn FnOnce() + Send>;
+
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
     park: Mutex<Option<Arc<Park>>>,
@@ -81,7 +84,7 @@ pub(crate) struct FaultStore {
     /// The next `get_attrs(path)` panics (a read task that dies), once.
     panic_get: Mutex<Option<String>>,
     /// `(path, hook)`: the hook runs once, right after the next `get_attrs(path)` has read, before it returns.
-    after_get: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
+    after_get: Mutex<Option<(String, AfterGet)>>,
 }
 
 impl FaultStore {
@@ -122,7 +125,7 @@ impl FaultStore {
     }
     /// Arm a ONE-SHOT hook that runs on the reading thread after the next `get_attrs(path)` has read its answer,
     /// so a test can change the world between a caller's read and what it does next.
-    pub(crate) fn after_next_get_attrs(&self, path: &str, f: Box<dyn FnOnce() + Send>) {
+    pub(crate) fn after_next_get_attrs(&self, path: &str, f: AfterGet) {
         *self.after_get.lock().unwrap() = Some((path.to_string(), f));
     }
     /// Arm a ONE-SHOT panic: the next `get_attrs(path)` panics instead of answering.
