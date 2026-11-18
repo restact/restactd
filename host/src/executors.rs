@@ -146,6 +146,9 @@ pub(crate) trait Executor: Send + Sync {
         self.prepare_deploy(route, bytes, true, opts)
     }
 
+    /// Whether verbs are given real caller identities (ADR-0173 D1); drives discovery's `identity-real`.
+    fn identity_disclosed(&self) -> bool;
+
     /// Test seam: park inside the deploy's blocking closure.
     #[cfg(test)]
     fn deploy_closure_gate(&self) {}

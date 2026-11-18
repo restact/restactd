@@ -32,8 +32,8 @@ fn plain() -> Doubles {
     Doubles::default()
 }
 
-// The 27 functions the WIT declares, one test each: host 1, compose 1, event 1, llm 1, identity 8,
-// object 15.
+// The 30 functions the WIT declares, one test each: host 1, compose 1, event 1, llm 1, identity 9,
+// object 17.
 
 #[test]
 fn host_log() {
@@ -109,6 +109,18 @@ fn identity_invoker() {
 fn identity_actor() {
     same("actor", "identity.actor(", plain);
     same("actor", "identity.actor(", || Doubles { actor: None, ..plain() });
+}
+
+#[test]
+fn identity_subject_kind() {
+    same("subject-kind", "identity.subject-kind(", plain);
+    same("subject-kind", "identity.subject-kind(", || Doubles { subject_kind: wasm_runner_harness::bindings::rest_act::plugin::identity::SubjectForm::Pairwise, ..plain() });
+}
+
+#[test]
+fn object_set_subject() {
+    same("obj-set-subject title", "object.set-subject(", plain);
+    same("obj-set-subject-at /other/obj title", "object.set-subject-at(", plain);
 }
 
 #[test]
@@ -232,7 +244,7 @@ fn object_query() {
 // Errors.
 
 /// Every probe command that reaches a function which can fail, with the call it must leave.
-const FALLIBLE: [(&str, &str); 10] = [
+const FALLIBLE: [(&str, &str); 12] = [
     ("compose other:verb x", "compose.invoke("),
     ("publish t n d", "event.publish("),
     ("obj-set k v", "object.set("),
@@ -240,6 +252,8 @@ const FALLIBLE: [(&str, &str); 10] = [
     ("obj-set-at-if /p k - v", "object.set-at-if("),
     ("obj-remove k", "object.remove("),
     ("obj-remove-at /p k", "object.remove-at("),
+    ("obj-set-subject k", "object.set-subject("),
+    ("obj-set-subject-at /p k", "object.set-subject-at("),
     ("obj-set-bytes text/plain b", "object.set-bytes("),
     ("obj-set-bytes-at /p text/plain b", "object.set-bytes-at("),
     ("llm conn prompt", "llm.complete("),

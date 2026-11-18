@@ -425,7 +425,8 @@ async fn own_254_variant_a_runs_as_owner_give_away_refused() {
         // The "third party" is Alice: the verb still reports its deployer.
         let (s, body) = raw(&st, "POST", "/v1/bobw:act", &alice, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {body}", be.name);
-        assert!(body.contains("bob") && !body.contains("alice"), "[{}] runs as bob, never alice: {body}", be.name);
+        let pw = |o: &str, c: &str| crate::tests::test_support::pw(be.store.as_ref(), o, c);
+        assert!(body.contains(&pw("bob", "bob")) && !body.contains(&pw("bob", "alice")), "[{}] runs as bob (as bob's verb names him), never alice: {body}", be.name);
     }
 }
 
@@ -483,10 +484,11 @@ async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
         // Each verb still runs as its deployer, whoever invokes it.
         let (s, b) = raw(&st, "POST", "/v1/aw/1:act", &bob, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {b}", be.name);
-        assert!(b.contains("alice") && !b.contains("bob"), "[{}] aw runs as alice: {b}", be.name);
+        let pw = |o: &str, c: &str| crate::tests::test_support::pw(be.store.as_ref(), o, c);
+        assert!(b.contains(&pw("alice", "alice")) && !b.contains(&pw("alice", "bob")), "[{}] aw runs as alice: {b}", be.name);
         let (s, b) = raw(&st, "POST", "/v1/bw/1:act", &alice, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {b}", be.name);
-        assert!(b.contains("bob") && !b.contains("alice"), "[{}] bw runs as bob: {b}", be.name);
+        assert!(b.contains(&pw("bob", "bob")) && !b.contains(&pw("bob", "alice")), "[{}] bw runs as bob: {b}", be.name);
     }
 }
 

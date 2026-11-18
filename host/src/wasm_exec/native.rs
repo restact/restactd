@@ -57,7 +57,7 @@ impl NativeCtx {
     }
     /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
-        self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()))
+        self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()), false)
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
     /// A store fault is `unavailable`, never `None` (which is absent or not readable).
@@ -76,7 +76,7 @@ impl NativeCtx {
     /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.inner.set_value(name.to_string(), v)
+        self.inner.set_value(name.to_string(), v, false)
     }
     /// [`Self::get_at`] with the stored JSON type.
     pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
@@ -87,7 +87,7 @@ impl NativeCtx {
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
-        self.inner.set_at_value(path.to_string(), name.to_string(), v)
+        self.inner.set_at_value(path.to_string(), name.to_string(), v, false)
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
@@ -159,9 +159,10 @@ impl NativeCtx {
         }
         self.inner.invoker.subject.clone()
     }
-    /// The delegation actor (ADR-0109 D11), ambient: the same frame record a
-    /// guest's `identity.actor()` reads (`None` when no delegation bounds this
-    /// frame). The actor id only, never the delegating subject.
+    /// The delegation actor (ADR-0109 D11), ambient: the real actor id from the
+    /// frame record (`None` when no delegation bounds this frame); a guest's
+    /// `identity.actor()` reads `delegated` unless the host discloses. The actor
+    /// id only, never the delegating subject.
     pub fn actor(&self) -> Option<String> {
         self.inner.actor.clone()
     }

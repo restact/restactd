@@ -258,6 +258,34 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 }
 
 impl PgStore {
+    /// A `host_keys` row by name, `None` when absent.
+    fn load_host_key(&self, name: &'static str) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let got: Option<Vec<u8>> = sqlx::query_scalar("SELECT key FROM host_keys WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            got.map(|v| host_key_32(&zeroize::Zeroizing::new(v))).transpose()
+        })
+    }
+
+    /// Insert a `host_keys` row, or overwrite it when `replace`.
+    fn put_host_key(&self, name: &'static str, key: &[u8; 32], replace: bool) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let key = zeroize::Zeroizing::new(key.to_vec());
+        let sql = if replace {
+            "INSERT INTO host_keys (name, key) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET key = EXCLUDED.key"
+        } else {
+            "INSERT INTO host_keys (name, key) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING"
+        };
+        self.backend.block(async move {
+            sqlx::query(sql).bind(name).bind(&key[..]).execute(&pool).await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
     /// Build over an already-connected backend, so the store + coordinator share one
     /// runtime + pool (the `pg::connect` path), with a per-owner object cap fixed for the
     /// store's life (`None`: no cap).
@@ -1755,6 +1783,23 @@ impl Store for PgStore {
                 Some(v) => host_key_32(&zeroize::Zeroizing::new(v)).map(Some),
             }
         })
+    }
+
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.load_host_key("identity")
+    }
+
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.put_host_key("identity", key, replace)?;
+        self.load_host_key("identity")?.ok_or_else(|| io::Error::other("identity key: the row vanished"))
+    }
+
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        Ok(self.load_host_key("identity-id")?.map(|k| *k))
+    }
+
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        self.put_host_key("identity-id", id, true)
     }
 
     fn checkpoint(&self, _dest: &Path) -> io::Result<()> {

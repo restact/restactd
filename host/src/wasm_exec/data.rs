@@ -308,7 +308,7 @@ impl WasmtimeExecutor {
         }
         let actor = crate::delegation::request_actor();
         self.ctx
-            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0)
+            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0, false)
             .map(|(created, _)| created)
     }
 
@@ -1856,6 +1856,7 @@ impl ExecCtx {
         actor: Option<&str>,
         origin: CreateOrigin,
         pending: u64,
+        check_only: bool,
     ) -> std::result::Result<(bool, bool), InvokeError> {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
@@ -2062,6 +2063,10 @@ impl ExecCtx {
         check_object_size(&fresh)?;
         // The ancestor-creation guard: after every authorization and size check, before commit.
         self.admit_creation_pending(object_path, principal, was_created, origin, origin_site(origin), pending)?;
+        // ADR-0173 D7: the anonymous `set-subject` stops after the last check, before anything is staged.
+        if check_only {
+            return Err(InvokeError::Forbidden(NO_SUBJECT_REFUSAL.into()));
+        }
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
         // on every backend; a refusal above returned before this line. The
@@ -2132,6 +2137,23 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_mode(object_path, principal, incoming, removals, verb_remove, precondition, origin, pending, false)
+    }
+
+    /// [`Self::write_object_props_as`]; `check_only` runs every check and refuses where the write would commit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_object_props_mode(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: crate::store::Attrs,
+        removals: &BTreeSet<String>,
+        verb_remove: bool,
+        precondition: Option<WritePrecondition>,
+        origin: CreateOrigin,
+        pending: u64,
+        check_only: bool,
+    ) -> std::result::Result<bool, InvokeError> {
         // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
             return Err(InvokeError::Refused { code: "invalid-input".into(), detail: "a property name contains U+0000, which is not allowed".into() });
@@ -2175,7 +2197,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending)?;
+            (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending, check_only)?;
             if wrote {
                 publish_write_event(self, object_path, was_created, principal.subject.as_deref());
             }
@@ -3411,6 +3433,7 @@ impl ExecCtx {
     /// properties are rejected inside `write_object_props_held`.
     /// `pending` is the creations the calling verb frame has staged that the owner's count has
     /// not seen yet (the bound object's buffered create): the count check adds them.
+    #[cfg(test)]
     pub(crate) fn object_set_at(
         &self,
         path: &str,
@@ -3418,6 +3441,19 @@ impl ExecCtx {
         value: serde_json::Value,
         principal: &Principal,
         pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        self.object_set_at_mode(path, name, value, principal, pending, false)
+    }
+
+    /// [`Self::object_set_at`] with the check-only flag of `set-subject-at` (ADR-0173 D7).
+    pub(crate) fn object_set_at_mode(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        principal: &Principal,
+        pending: u64,
+        check_only: bool,
     ) -> std::result::Result<(), InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
@@ -3446,7 +3482,7 @@ impl ExecCtx {
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
-        self.write_object_props_as(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending)
+        self.write_object_props_mode(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending, check_only)
             .map(|_| ())
     }
 
@@ -4862,6 +4898,9 @@ pub(crate) struct WriteFlags {
 
 /// The step [`WasmtimeExecutor::object_delete_locked`] runs once a delete is authorized.
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;
+
+/// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).
+pub(crate) const NO_SUBJECT_REFUSAL: &str = "the anonymous caller has no subject to write";
 
 /// The write refusals that never depend on what is stored at the path: a reserved path, a
 /// reserved-namespace name, a shared-scoped member. They are answered `403` whether or not the

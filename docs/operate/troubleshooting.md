@@ -77,6 +77,34 @@ If the lock file itself cannot be opened (wrong permissions, or a directory or s
 
 A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore --from <source>`, with the snapshot directory the interrupted restore used, to complete or roll it back. The refusal message names that directory.
 
+### Refuses to start over the identity key
+
+Pairwise caller identity needs a per-store key ([Identity key](../configuration.md#identity-key)). A store with no data creates it and boots. Otherwise the boot refuses in these cases, each with a `fatal:` line that names its remedy.
+
+The store holds data but never had a key (written by a build before the feature):
+
+```text
+fatal: identity key: this store holds data but has never had an identity key (it was written by a build before pairwise identity). Stop the server and run `restactd identity-key create`, or set RESTACT_IDENTITY_DISCLOSE_REAL=1 to keep giving verbs the real identity.
+```
+
+Run `restactd identity-key create` ([The identity key](storage.md#the-identity-key)) with the server stopped, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1` to keep real identities. With a new key, verbs read pairwise identifiers, so a verb that stored a real subject and compares it with `subject()` no longer matches; disclose instead if such verbs must keep working.
+
+The key is missing, but a key id shows one existed:
+
+```text
+fatal: identity key: this store's data was written under an identity key that is missing. Put it back from a backup (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key instead, which changes every identifier verbs have stored.
+```
+
+The key present is not the one the data was written under:
+
+```text
+fatal: identity key: this store's data was written under a different identity key than the one present. Put the matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every identifier verbs have stored.
+```
+
+Restore the right key from your backup; `--replace` is the last resort, since every identifier a verb stored under its caller changes. A key file that is not a regular file owned by the server's user, with no group or other permission bits and exactly 32 bytes, refuses boot in every case. With `RESTACT_IDENTITY_DISCLOSE_REAL=1` a missing key does not refuse: the host boots without one and logs a `warning:`.
+
+A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
+
 ### Refuses to start over an authentication setting
 
 A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:

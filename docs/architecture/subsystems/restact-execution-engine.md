@@ -25,6 +25,7 @@ sources:
   - path: spec/decisions/0002-rust-wasmtime-reference-impl.md
   - path: spec/decisions/0024-js-scripting-embed-interpret.md
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md
+  - path: host/src/identity.rs
 ---
 
 # Execution engine: one wasip2 component path for every verb
@@ -55,3 +56,7 @@ component (`examples/js-runner/`, `examples/py-runner/`, outside the workspace a
 graph) interprets the stored source under the same limits (ADR-0024/0025). Native verbs
 (ADR-0052) are a `DeployedVerb` kind dispatched to a host fn through `wasm_exec/native.rs`'s
 `NativeCtx` (`get`/`set`/`get_at`/`set_at` read a non-string as canonical text; the `*_value` siblings carry typed `serde_json::Value`s, ADR-0136), and an uploaded verb at the same key shadows them (`registry.rs` `most_specific`).
+
+Each frame's `identity` answers are derived from the frame's verb owner and runs-as subject (`host/src/identity.rs`,
+ADR-0173): pairwise by default, real only when the operator discloses; `invoker()` follows the same rule. `actor()` reads the fixed string `delegated` unless the operator discloses, and needs no key.
+Native verbs read the real `Principal` through `NativeCtx` and are unaffected.

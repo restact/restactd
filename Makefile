@@ -607,6 +607,10 @@ response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIG
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
 
+.PHONY: pairwise-identity-test
+pairwise-identity-test: ## Pairwise caller identity: key lifecycle, refusals, identity-key create, restore, set-subject, both backends (ADR-0173)
+	./scripts/pairwise-identity-test.sh
+
 .PHONY: checkpoint-test
 checkpoint-test: ## Durable checkpoints (POST /admin/checkpoint): gating, @host events, restore drill, both backends (ADR-0048)
 	./scripts/checkpoint-test.sh
