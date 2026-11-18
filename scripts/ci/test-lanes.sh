@@ -243,7 +243,9 @@ if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
   mkdir -p "$T/bin"; cp "$(command -v sleep)" "$T/bin/restactd"
   rm -f "$T/leak.pid"
   "$T/bin/restactd" 60 & outside=$!
-  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & echo \$! >\"$T/leak.pid\"" "leak PASS" RESTACT_LANES=1
+  # The entry returns only once its child has exec'd: until then the child's name is the shell's, which the reap,
+  # matching on the name, rightly passes over.
+  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & c=\$!; echo \$c >\"$T/leak.pid\"; for i in \$(seq 200); do [ \"\$(ps -o comm= -p \$c)\" = restactd ] && break; sleep 0.05; done" "leak PASS" RESTACT_LANES=1
   # the reap line is in the entry's own log, not the console tail (which stops 0.6 s after the entry)
   if grep -q 'reaping leaked restactd' "$T/rt/lanes/A/leak.log" 2>/dev/null; then echo "ok   runner: the reap is logged in the entry's log"; else echo "FAIL runner: no reap line in the entry's log"; fail=1; fi
   leaked="$(cat "$T/leak.pid" 2>/dev/null)"
