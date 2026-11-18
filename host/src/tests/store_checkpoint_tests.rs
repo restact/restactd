@@ -205,7 +205,7 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
         .unwrap();
     assert!(last_index < pos("state"), "index files come before state/: {names:?}");
     assert!(pos("state") < pos("blobs"), "state/ comes before blobs/: {names:?}");
-    assert_eq!(names.len(), 8, "exactly the eight store artifacts: {names:?}");
+    assert_eq!(names.len(), 9, "exactly the nine store artifacts: {names:?}");
 
     let snap_root = tempfile::tempdir().unwrap();
     let snap = snap_root.path().join("snap");
