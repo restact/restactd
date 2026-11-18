@@ -4,7 +4,7 @@
 //!
 //! * a NATIVE verb's publish is refused and stamped by the same rules as a script verb's;
 //! * the host's own publishers (lifecycle events, checkpoint events) carry `{"kind":"host"}`;
-//! * the `gap` frame carries `{"$publisher":{"kind":"host"},"missed":<n>}`;
+//! * a lag `gap` frame carries `{"$publisher":{"kind":"host"}}` and no count;
 //! * `event_to_sse` / `event_to_sse_no_id` pass stamped data through the real body encoder unchanged.
 
 use std::sync::Arc;
@@ -143,10 +143,10 @@ async fn sse_frames_carry_stamped_data_unchanged_and_skip_unframeable_names() {
     assert!(crate::event_to_sse(ev("a\nb")).is_none() && crate::event_to_sse_no_id(ev("")).is_none());
 }
 
-/// A subscriber that falls behind gets a `gap` frame whose data is the host-stamped object with the
-/// missed count (D5), not the bare number.
+/// A subscriber that falls behind gets a `gap` frame whose data is the host-stamped object and no count
+/// (D5, ADR-0169: a lag count includes events the stream would have withheld).
 #[tokio::test]
-async fn the_gap_frame_carries_the_host_stamp_and_the_missed_count() {
+async fn the_gap_frame_carries_the_host_stamp_and_no_missed_count() {
     use tokio_stream::StreamExt;
     let exec = exec();
     let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
@@ -175,7 +175,7 @@ async fn the_gap_frame_carries_the_host_stamp_and_the_missed_count() {
     let data = gap.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim).unwrap();
     let v: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("gap data is not a JSON object ({e}): {data:?}"));
     assert_eq!(v["$publisher"], json!({"kind":"host"}), "{data}");
-    assert!(v["missed"].as_u64().unwrap_or(0) > 0, "the missed count: {data}");
+    assert!(v.get("missed").is_none(), "a lag gap names no count: {data}");
 }
 
 #[test]

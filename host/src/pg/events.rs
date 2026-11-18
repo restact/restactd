@@ -2473,6 +2473,46 @@ mod tests {
         .await;
     }
 
+    /// A drain that crosses a trim tells live streams and the tap with a `gap` that names no count: the number
+    /// of trimmed rows is bus-wide, every topic's included (ADR-0169).
+    /// Kills: a trim gap carrying `missed`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_trim_gap_carries_no_count() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let bus = EventBus::new();
+            let topic = "pgev/nocount";
+            let (_r, mut rx, _) = bus.subscribe_with_gap(topic, 0);
+            let mut tap = bus.tap_subscribe();
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            let first = t.publish(topic, "first", "{}", None);
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let _ = drain(&mut rx, first).await;
+            for i in 0..8 {
+                t.publish("pgev/other", &format!("e{i}"), "{}", None);
+            }
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let live = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("a frame").expect("an event");
+            assert_eq!(live.name, "gap", "control: the stream is told of the trim");
+            for (what, data) in [("the live stream", live.data), ("the tap", {
+                let mut got = None;
+                while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(2), tap.recv()).await {
+                    if ev.name == "gap" {
+                        got = Some(ev.data);
+                        break;
+                    }
+                }
+                got.expect("the tap is told too")
+            })] {
+                let v: serde_json::Value = serde_json::from_str(&data).expect("gap data is JSON");
+                assert!(v.get("missed").is_none(), "{what}: a trim gap names a bus-wide count: {data}");
+                assert_eq!(v["$publisher"]["kind"], "host", "{what}: the host stamp stays: {data}");
+            }
+        })
+        .await;
+    }
+
     /// restact#684: a replay whose query fails is a gap, not silence.
     /// Kills: `(vec![], 0)` on a query error.
     #[tokio::test(flavor = "multi_thread")]

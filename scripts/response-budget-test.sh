@@ -168,7 +168,7 @@ elif mode == "slow":
     mark = text.find('"mark":"LAST"')
     out(of, "SAY %d" % text.count("event: say"))
     out(of, "GAPS %d" % text.count("event: gap"))
-    out(of, "MISSED %d" % sum(int(m) for m in re.findall(r'"missed":\s*(\d+)', text)))
+    out(of, "MISSED %d" % len(re.findall(r'"missed"', text)))
     out(of, "LAST %d" % text.count('"mark":"LAST"'))
     out(of, "GAPFIRST %d" % (1 if gap >= 0 and mark >= 0 and gap < mark else 0))
     out(of, "DONE")
@@ -381,10 +381,10 @@ live_window() { # LABEL MODE [KEY=VAL...]
   local say gaps missed last first
   say="$(sed -n 's/^SAY //p' "$o")"; gaps="$(sed -n 's/^GAPS //p' "$o")"; missed="$(sed -n 's/^MISSED //p' "$o")"
   last="$(sed -n 's/^LAST //p' "$o")"; first="$(sed -n 's/^GAPFIRST //p' "$o")"
-  [ "${gaps:-0}" -ge 1 ] 2>/dev/null && [ "${missed:-0}" -ge 1 ] 2>/dev/null && ok "B8 the subscriber got a gap frame counting $missed missed events" || bad "B8 no counted gap: gaps=${gaps:-?} missed=${missed:-?}"
+  [ "${gaps:-0}" -ge 1 ] 2>/dev/null && [ "${missed:-x}" = 0 ] && ok "B8 the subscriber got a gap frame that names no count" || bad "B8 want a gap with no count: gaps=${gaps:-?} missed-members=${missed:-?}"
   [ "${last:-0}" = "$per" ] && ok "B8 the last $per events published arrived" || bad "B8 wanted the last $per events, got ${last:-?}"
   [ "${first:-0}" = 1 ] && ok "B8 the gap precedes the newest events" || bad "B8 the gap did not precede the newest events"
-  [ $((${say:-0} + ${missed:-0})) = "$total" ] && ok "B8 every event was delivered or counted (${say:-0} + ${missed:-0} = $total)" || bad "B8 delivered ${say:-?} + missed ${missed:-?} is not $total"
+  [ "${say:-$total}" -lt "$total" ] 2>/dev/null && ok "B8 the window let some events go (${say:-0} of $total delivered)" || bad "B8 every event was delivered (${say:-?} of $total): the window dropped nothing"
   stop_readers
 }
 
