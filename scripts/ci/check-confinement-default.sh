@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
-# Fail when a script under scripts/ or cli/scripts/ boots a host with RESTACT_ISOLATION=process but takes no
-# RESTACT_WORKER_CONFINEMENT rule. Under isolation the host defaults to `required` and refuses to start without Landlock
-# (macOS never has it), so such a script breaks there. Source scripts/lib/test-host.sh (the suites; it applies the rule) or
-# scripts/lib/confinement-default.sh (a script that must stay pristine, such as the release smoke), or list the file in
-# scripts/ci/confinement-default.allow with a reason.
-# Usage: scripts/ci/check-confinement-default.sh [--allow FILE] [FILE...]   (default: every tracked script)
+# Fail when a script, the Makefile or a workflow boots a host under RESTACT_ISOLATION=process without applying the
+# RESTACT_WORKER_CONFINEMENT rule (macOS has no Landlock; ADR-0177). A script passes by sourcing lib/test-host.sh, or by
+# sourcing lib/confinement-default.sh AND calling confinement_apply or confinement_value. Anything else needs a reasoned
+# entry in confinement-default.allow; a Makefile or workflow cannot source, so every hit there is an entry.
+# Usage: check-confinement-default.sh [--allow FILE] [FILE...]   (default: every tracked script, the Makefile, workflows)
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 allow=scripts/ci/confinement-default.allow
 if [ "${1:-}" = --allow ]; then [ $# -ge 2 ] || exit 2; allow="$2"; shift 2; fi
+default_scan=""
 if [ $# -gt 0 ]; then files=("$@"); else
-  mapfile -t files < <(git ls-files -- 'scripts/*.sh' 'cli/scripts/*.sh' ':!scripts/ci/testdata')
+  default_scan=1
+  mapfile -t files < <(git ls-files -- 'scripts/*.sh' 'cli/scripts/*.sh' Makefile '.github/workflows/*.yml' '.github/actions/*.yml' ':!scripts/ci/testdata')
 fi
 [ ${#files[@]} -gt 0 ] || { echo "check-confinement-default: no files to scan" >&2; exit 2; }
 [ -f "$allow" ] || { echo "check-confinement-default: allowlist $allow not found" >&2; exit 2; }
+
+# Quoted and variable values count: the guard cannot know what $iso holds.
+sets_re='^[^#]*RESTACT_ISOLATION=["'\'']?(process|\$)'
+src_host_re='^[[:space:]]*(\.|source)[[:space:]].*(^|[/"'\'' ])lib/test-host\.sh'
+src_rule_re='^[[:space:]]*(\.|source)[[:space:]].*[/"'\'' ]confinement-default\.sh'
+call_re='^[^#]*\bconfinement_(apply|value)\b'
 
 allowed=()
 while IFS= read -r line; do
@@ -25,29 +32,31 @@ while IFS= read -r line; do
   fi
   allowed+=("$path")
 done <"$allow"
+is_allowed() { local a; for a in "${allowed[@]+"${allowed[@]}"}"; do [ "$a" = "$1" ] && return 0; done; return 1; }
 
 rc=0
 for f in "${files[@]}"; do
-  sets="$(grep -nE '^[^#]*RESTACT_ISOLATION=process' "$f" | head -1)"
-  [ -n "$sets" ] || continue
-  # A sourcing line (not a comment) naming the shared pieces; the mcp suites reach them through their own lib.sh.
-  if grep -qE '^[[:space:]]*(\.|source)[[:space:]].*(test-host|confinement-default)\.sh' "$f"; then continue; fi
-  case "$f" in cli/scripts/mcp/*) grep -qE '^[[:space:]]*(\.|source)[[:space:]].*lib\.sh' "$f" && continue ;; esac
-  listed=""
-  for a in "${allowed[@]+"${allowed[@]}"}"; do [ "$a" = "$f" ] && listed=1; done
-  [ -n "$listed" ] && continue
-  echo "$f:${sets%%:*}: boots under process isolation and takes no RESTACT_WORKER_CONFINEMENT rule"
+  hit="$(grep -nE "$sets_re" "$f" | head -1)"
+  [ -n "$hit" ] || continue
+  grep -qE "$src_host_re" "$f" && continue
+  grep -qE "$src_rule_re" "$f" && grep -qE "$call_re" "$f" && continue
+  is_allowed "$f" && continue
+  echo "$f:${hit%%:*}: boots under process isolation without applying the RESTACT_WORKER_CONFINEMENT rule"
   rc=1
 done
-# An allowlist entry must still name a script that sets it, so the list cannot rot.
+# An entry must name a file that still boots under isolation, so the list cannot rot (a default scan checks every entry; an
+# explicit file list only the entries it names).
 for a in "${allowed[@]+"${allowed[@]}"}"; do
-  [ $# -gt 0 ] && continue
-  if ! { [ -f "$a" ] && grep -qE '^[^#]*RESTACT_ISOLATION=process' "$a"; }; then
+  check=""
+  [ -n "$default_scan" ] && check=1
+  for f in "${files[@]}"; do [ "$f" = "$a" ] && check=1; done
+  [ -n "$check" ] || continue
+  if ! { [ -f "$a" ] && grep -qE "$sets_re" "$a"; }; then
     echo "check-confinement-default: stale allowlist entry $a (the file is gone or no longer boots under process isolation)"; rc=1
   fi
 done
 if [ "$rc" -ne 0 ]; then
-  echo "check-confinement-default: source scripts/lib/test-host.sh or scripts/lib/confinement-default.sh, or allowlist the script with a reason" >&2
+  echo "check-confinement-default: source lib/test-host.sh, or lib/confinement-default.sh and call confinement_apply/confinement_value, or allowlist the file with a reason" >&2
   exit 1
 fi
 echo "check-confinement-default: clean"
