@@ -20,6 +20,13 @@
 //!   - `worker confinement probe: read <path>: allowed|denied` for each path; the token `PARENT_ENVIRON` stands for
 //!     `/proc/<ppid>/environ` and is printed as written.
 //!
+//! Three more debug-only lines, under the same `RESTACT_TEST_WORKER_PROBE` gate (the server forwards the variable to
+//! the child, whose environment is otherwise empty, and makes the line reach the server's stderr), each printed as
+//! the child's first act, before it reads its request:
+//!   - `compile child confinement probe: fds=<n>,<n>...`, from the compile child (one per compile, and one per
+//!     boot probe of the compile child);
+//!   - `boot probe child confinement probe: fds=<n>,<n>...`, from the confinement boot probe child.
+//!
 //! Needs the JS runner and a Landlock kernel; each test skips with a printed reason without them
 //! (`RESTACT_REQUIRE_JS=1` turns a missing runner into a failure).
 #![cfg(target_os = "linux")]
@@ -27,6 +34,8 @@
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
+#[path = "../src/tests/require_artifact.rs"]
+mod require_artifact;
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -123,6 +132,21 @@ impl Host {
     fn post(&self, path: &str, body: &str) -> (u16, String) {
         status_body(http().post(&format!("{}{path}", self.base)).config().timeout_global(Some(Duration::from_secs(60))).build().send(body))
     }
+    fn deploy_wasm(&self, verb: &str, kind: &str, wasm: &[u8]) -> u16 {
+        let url = format!("{}/v1/modules?verb={verb}&kind={kind}&wall_ms=30000", self.base);
+        status_body(http().post(&url).header("Content-Type", "application/wasm").config().timeout_global(Some(Duration::from_secs(120))).build().send(wasm)).0
+    }
+    /// The `fds=` values of every line a child printed under `prefix`, once at least `n` have arrived.
+    fn fds_lines(&self, prefix: &str, n: usize) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let l: Vec<String> = self.stderr().lines().filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim().to_string())).collect();
+            if l.len() >= n || Instant::now() > end {
+                return l;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     fn deploy_js(&self, verb: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000", self.base);
         status_body(http().post(&url).header("Content-Type", "text/javascript").config().timeout_global(Some(Duration::from_secs(60))).build().send(src)).0
@@ -163,7 +187,17 @@ fn boot(dir: &Path, runner: &Path, env: &[(&str, &str)]) -> Host {
 const CLOSE_FDS: &str = r#"for f in /proc/$$/fd/*; do n=${f##*/}; if [ "$n" -gt 2 ] && [ -e "/proc/$$/fd/$n" ]; then eval "exec $n>&-"; fi; done; exec "$0""#;
 
 fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -> Host {
-    let mut cmd = if clean_fds {
+    boot_holding(dir, runner, env, clean_fds, None)
+}
+
+/// `held` is a file the host is started holding open as descriptor 3 without close-on-exec, the way a supervisor
+/// hands a socket or a lock file to the process it starts. It implies `clean_fds`.
+fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool, held: Option<&Path>) -> Host {
+    let mut cmd = if let Some(file) = held {
+        let mut c = Command::new("sh");
+        c.args(["-c", &CLOSE_FDS.replace(r#"exec "$0""#, r#"exec 3<"$1"; exec "$0""#), env!("CARGO_BIN_EXE_restactd")]).arg(file);
+        c
+    } else if clean_fds {
         let mut c = Command::new("sh");
         c.args(["-c", CLOSE_FDS, env!("CARGO_BIN_EXE_restactd")]);
         c
@@ -182,7 +216,12 @@ fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
-        cmd.env(k, v);
+        // An empty value unsets, so a cell can ask for the in-process executor.
+        if v.is_empty() {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
     }
     let mut child = cmd.spawn().expect("spawn restactd");
     let stdout = reader(child.stdout.take().unwrap());
@@ -350,4 +389,91 @@ fn a_confined_worker_holds_only_the_three_standard_descriptors() {
     assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(4);
     assert_eq!(fact(&lines, "fds="), "0,1,2", "a worker inherited a descriptor from the server: {lines:?}");
+}
+
+// ---- descriptors the server was started holding (restactd#1638) ----
+
+const WORKER_FDS: &str = "worker confinement probe: fds=";
+const COMPILE_FDS: &str = "compile child confinement probe: fds=";
+const BOOT_PROBE_FDS: &str = "boot probe child confinement probe: fds=";
+
+fn word_count() -> Option<Vec<u8>> {
+    let rel = "examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // A linked worktree builds nothing under examples/, so fall back to the main checkout's.
+    [manifest.join("..").join(rel), manifest.join("../../../..").join(rel)].into_iter().find(|p| p.exists()).map(|p| std::fs::read(p).unwrap())
+}
+
+/// A file the host will hold as descriptor 3, in a directory of its own.
+fn held_file() -> (tempfile::TempDir, PathBuf) {
+    let d = private_tempdir::private_tempdir();
+    let f = d.path().join("held-by-the-supervisor");
+    std::fs::write(&f, b"x").unwrap();
+    (d, f)
+}
+
+/// The intercept fired: the server really holds the file as descriptor 3. Marking close-on-exec must not close it.
+fn assert_server_holds_fd3(h: &Host, held: &Path) {
+    let link = std::fs::read_link(format!("/proc/{}/fd/3", h.child.id())).unwrap_or_else(|e| panic!("the server does not hold descriptor 3 ({e}); the cell tests nothing"));
+    assert_eq!(link, held, "descriptor 3 of the server is not the supervisor's file");
+}
+
+/// A worker started by a server that holds descriptor 3 still gets only stdio.
+#[test]
+fn a_worker_does_not_inherit_a_descriptor_the_server_was_started_with() {
+    let Some(runner) = prerequisites() else { return };
+    let (_hd, held) = held_file();
+    let d = private_tempdir::private_tempdir();
+    let h = boot_holding(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true, Some(&held));
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.fds_lines(WORKER_FDS, 1);
+    assert_eq!(lines, ["0,1,2"], "a worker inherited the server's descriptor 3: {lines:?}");
+    assert_server_holds_fd3(&h, &held);
+}
+
+/// The compile child of a deploy gets only stdio, in both executor modes.
+fn compile_child_gets_only_stdio(env: &[(&str, &str)]) {
+    let Some(runner) = prerequisites() else { return };
+    let Some(wasm) = word_count() else {
+        require_artifact::missing(require_artifact::Artifact::Demo, "word_count.wasm");
+        return;
+    };
+    let (_hd, held) = held_file();
+    let d = private_tempdir::private_tempdir();
+    // An empty cache of its own, so the deploy compiles in a child instead of finding a sealed entry.
+    let cache = private_tempdir::private_tempdir();
+    let mut full = vec![(PROBE, "/dev/null"), ("RESTACT_COMPILE_CACHE_DIR", cache.path().to_str().unwrap())];
+    full.extend_from_slice(env);
+    let h = boot_holding(d.path(), &runner, &full, true, Some(&held));
+    let before = h.fds_lines(COMPILE_FDS, 0).len();
+    assert_eq!(h.deploy_wasm("tally:wordCount", "function", &wasm), 201, "{}", h.stderr());
+    let lines = h.fds_lines(COMPILE_FDS, before + 1);
+    assert!(lines.len() > before, "the deploy's compile child printed no `{COMPILE_FDS}` line (is the probe line wired?): {}", h.stderr());
+    assert!(lines.iter().all(|l| l == "0,1,2"), "a compile child inherited the server's descriptor 3: {lines:?}");
+    assert_server_holds_fd3(&h, &held);
+}
+
+#[test]
+fn a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_under_isolation() {
+    compile_child_gets_only_stdio(&[(VAR, "required"), ("RESTACT_ISOLATION", "process")]);
+}
+
+/// The compile child also runs in-process (every compile is in a child, ADR-0164), so the refusal is not
+/// limited to isolation.
+#[test]
+fn a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_in_process() {
+    compile_child_gets_only_stdio(&[("RESTACT_ISOLATION", "")]);
+}
+
+/// The confinement boot probe child runs at boot under isolation with a confinement mode other than `off`.
+#[test]
+fn the_boot_probe_child_does_not_inherit_a_descriptor_the_server_was_started_with() {
+    let Some(runner) = prerequisites() else { return };
+    let (_hd, held) = held_file();
+    let d = private_tempdir::private_tempdir();
+    let h = boot_holding(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true, Some(&held));
+    let lines = h.fds_lines(BOOT_PROBE_FDS, 1);
+    assert_eq!(lines, ["0,1,2"], "the boot probe child inherited the server's descriptor 3 (or printed no line): {}", h.stderr());
+    assert_server_holds_fd3(&h, &held);
 }

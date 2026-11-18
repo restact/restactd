@@ -42,3 +42,5 @@ zeroize = "1"
 
 [dev-dependencies]
 wat = "1"
+# The close-on-exec tests open descriptors without CLOEXEC and read their flags back.
+rustix = { version = "1", features = ["fs", "stdio"] }
