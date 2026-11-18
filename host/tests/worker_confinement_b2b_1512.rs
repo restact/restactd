@@ -61,13 +61,15 @@ fn js_runner_path() -> Option<PathBuf> {
 }
 
 fn landlock_here() -> bool {
-    std::fs::read_to_string("/sys/kernel/security/lsm").map(|s| s.contains("landlock")).unwrap_or(false)
+    // Asks the kernel, as the host's own probe does, rather than reading securityfs, which a container rarely mounts.
+    use landlock::{Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, ABI};
+    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_all(ABI::V1)).is_ok()
 }
 
 /// The runner path, or `None` after printing why the test skips.
 fn prerequisites() -> Option<PathBuf> {
     if !landlock_here() {
-        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        eprintln!("SKIP: the kernel does not support Landlock");
         return None;
     }
     artifacts()
