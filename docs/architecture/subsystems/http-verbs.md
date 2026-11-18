@@ -208,8 +208,9 @@ through `response.rs` and stored on the frame (a repeat call replaces by name); 
 the sticky refusal, and its detail names the call and the rule. When the root returns, the whole
 response is checked once more (`HttpFrame::assemble`) and the stored status, header fields and
 content type reach `RequestContext`, the one place the edge reads; a trap, a guest error or a
-refusal writes nothing. A composed child's setters stay in the child's frame. A setter called by
-a verb deployed without `http=true` is refused naming the call and `http=true`. A verb that is not an HTTP verb answers `200` and its bytes.
+refusal writes nothing. A composed child's setters stay in the child's frame. In a script verb
+deployed without `http=true`, any `request` or `response` call traps (`500` `trap`) naming the call and `http=true`;
+a Wasm verb cannot hold the interfaces without `http=true` (D6's import check), so its setters are refused `invalid-verb-response` only through the frame rules and never trap. A verb that is not an HTTP verb answers `200` and its bytes.
 
 ## The commit, events and composition
 
@@ -299,7 +300,10 @@ marker: a resend answers `409 conflict` and the verb does not run again. So does
 
 - **Pipeline.** `invoke.rs` `verify_gate` finds the verify-gated record of a `POST`, and `webhook_pipeline` runs
   steps 1 to 8 of the draft in order (size, own route, credential, headers, key, MAC, replay claim, webhook
-  account); step 9 is the run. Its `Err` is the answer, so a refused delivery never reaches the executor.
+  account); step 9 is the run. Its `Err` is the answer, so a refused delivery never reaches the executor. One
+  read-limiter permit (ADR-0175) is taken after step 2 and held across the execute check (step 3) and the
+  secret-reference read (step 5), and released before the signature check; a full limiter answers `503` `unavailable`, a
+  full anonymous share `429` `quota`, before either read.
   `invoke_http_action` then swaps the principal for the anonymous sender and drops the actor and any
   `Idempotency-Key` (`dispatch.rs` skips parsing one on such a route), and sets the mark.
 - **Entry gate.** `invoke_core` refuses a verify-gated verb with `403 forbidden` ("accepts only signed deliveries
@@ -317,7 +321,9 @@ marker: a resend answers `409 conflict` and the verb does not run again. So does
   outcome in `restact.webhook.deliveries` (`scheme`, `outcome`, `reason`) and writes a `webhook-audit:` line on
   `restact.webhook.audit`, naming a reason from the draft's set, or the outcome alone (`unknown`, `released`) when
   none fits. Steps 1 to 4 lines are limited per reason, and the lines past the window are counted in
-  `restact.webhook.audit.dropped`.
+  `restact.webhook.audit.dropped`. The read limiter's refusal is not a verification refusal: it writes no
+  `webhook-audit:` line and does not count in `restact.webhook.deliveries`, and shows only in the invocation
+  access log and tracing, when enabled.
 
 ## Webhook schemes and the MAC
 

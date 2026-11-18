@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 # Selftest of scripts/lib/run-dir.sh, run through the cleanup shape every suite uses: success removes the run
-# directory; a failure, a TERM and a timeout keep it and print its path. RUN_DIR_LIB points at another copy.
+# directory; a failure, TERM, a timeout, INT and HUP keep it and print its path. RUN_DIR_LIB points at another copy.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 lib="${RUN_DIR_LIB:-$PWD/scripts/lib/run-dir.sh}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/restact-run-dir-selftest.XXXXXX")" || exit 2
 trap 'rm -rf "$work"' EXIT
 fail=0
-# probe MODE: a suite stand-in. Writes its run dir to $work/path, then acts per MODE (sleep: blocks in wait).
+# probe MODE: a suite stand-in. Once its cleanup trap is set it writes its parent's pid and its run dir (the
+# ready signal), then acts per MODE (sleep: blocks in wait).
 probe="$work/probe.sh"
 cat > "$probe" <<PROBE
 set -u
 . "$lib"
 run_dir_init selftest
-echo "\$RUN_DIR" > "$work/path"
 cleanup() { local rc=\$?; run_dir_finish "\$rc"; }
 trap cleanup EXIT
+echo "\$PPID" > "$work/ppid"
+echo "\$RUN_DIR" > "$work/path"
 case "\$1" in
   ok) exit 0 ;;
   fail) exit 1 ;;
@@ -36,13 +38,18 @@ check() { # name expected(kept|gone) want-exit; a kept dir must also be named on
 }
 rm -f "$work/path"; bash "$probe" ok 2>"$work/err"; rc=$?; check "success" gone 0
 rm -f "$work/path"; bash "$probe" fail 2>"$work/err"; rc=$?; check "failure" kept 1
+ready() { for _ in $(seq 1 600); do [ -s "$work/path" ] && return; sleep 0.1; done; }
 rm -f "$work/path"; bash "$probe" sleep 2>"$work/err" & pid=$!
-for _ in $(seq 1 50); do [ -s "$work/path" ] && break; sleep 0.1; done
-sleep 0.3; kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rc=$?; check "TERM" kept 143
-rm -f "$work/path"; timeout 1 bash "$probe" sleep 2>"$work/err"; rc=$?; check "timeout" kept 124
+ready; kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rc=$?; check "TERM" kept 143
+# ALRM is how timeout's own timer fires: it marks the run timed out and signals the child, then the group. Sending
+# it once the probe is ready keeps the real timeout path without racing a short duration; 60 s is only a backstop.
+expire() { ( ready; kill -ALRM "$(cat "$work/ppid")" 2>/dev/null ) & }
+rm -f "$work/path" "$work/ppid"; expire; timeout 60 bash "$probe" sleep 2>"$work/err"; rc=$?; check "timeout" kept 124
 for sig in INT:130 HUP:129; do
-  rm -f "$work/path"; timeout --preserve-status -s "${sig%:*}" 1 bash "$probe" sleep 2>"$work/err"; rc=$?
+  rm -f "$work/path" "$work/ppid"; expire
+  timeout --preserve-status -s "${sig%:*}" 60 bash "$probe" sleep 2>"$work/err"; rc=$?
   check "${sig%:*}" kept "${sig#*:}"
 done
+wait
 [ "$fail" -eq 0 ] && echo "run-dir selftest: ok"
 exit "$fail"

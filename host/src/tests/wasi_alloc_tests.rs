@@ -166,9 +166,9 @@ fn worker_executor_with(limits: WasiLimits) -> Option<(Arc<dyn Executor>, tempfi
         return None;
     };
     let dir = tempfile::tempdir().unwrap();
-    let inner = WasmtimeExecutor::new_with_wasi_limits(Arc::new(FsStore::open(dir.path()).unwrap()), limits).unwrap();
+    let inner = WasmtimeExecutor::new_with_wasi_limits(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap()), limits).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-    FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
     pe.set_exe(bin);
     pe.set_worker_timeout_ms(30_000);
     Some((Arc::new(pe), dir))

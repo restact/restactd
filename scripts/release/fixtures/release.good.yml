@@ -90,7 +90,7 @@ jobs:
         if: ${{ needs.preflight.outputs.channel != 'nightly' }}
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-        run: scripts/release/notes.sh --tag "v$VERSION" --runner-sums runners/SHA256SUMS > notes.md
+        run: scripts/release/notes.sh --tag "v$VERSION" --runner-sums runners/SHA256SUMS --wasm-runner-sums runners/wasm-runner/SHA256SUMS > notes.md
       - run: plugins/tools/update-restact-pins.sh --checksums-file checksums.txt --dry-run
 
   runners:

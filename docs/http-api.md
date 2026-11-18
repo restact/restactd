@@ -32,6 +32,8 @@ A verb's binding determines what `<obj>` looks like:
 | **Collection** | `docs:bulkImport` | `docs:bulkImport` |
 | **Unbound** (service root) | `:bulkImport` | `/v1/:bulkImport` (operator-only to deploy on an auth host) |
 
+`/v1/docs/:wordCount` is the same route as `/v1/docs:wordCount`; the host rewrites it to the second form first, on a request, a deployment's `verb=` and a `calls=` entry alike.
+
 Invocation **resolves up the path hierarchy**: `:ping` on `docs/42` searches `docs/42`, then
 `docs`, then the root, and runs the first match — bound to the original target.
 
@@ -455,7 +457,9 @@ A verb whose required token this host does not advertise is also left out of dis
 `/openapi.json` and the `/mcp` facet's `list_verbs`; it comes back when the token is advertised
 again.
 
-`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
+`calls` is split on a literal `,` before each entry is percent-decoded, so a `,` inside a route is written `%2C`; a client encodes each entry and joins them with a raw comma. Entries are recorded in canonical form (`a/:x` is recorded as `a:x`), and an empty value declares no calls. Each edge's kind is recorded when the verb's code or declarations are written (a deploy, a code replacement, a rollback); the `…/meta` `callGraph` shows the recorded kinds. A call over an edge recorded as a function call whose target is now an action is refused `403` `forbidden-side-effect` until the verb is written again, and an exact declared edge wins over a matching `*:<verb>` pattern.
+
+`calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry, once decoded, is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
 `input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's
 input and output as JSON Schema 2020-12, each the percent-encoded JSON text of one schema, at most
@@ -691,7 +695,7 @@ OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
-declared capabilities, and call graph. It lists only the verbs the caller may read, invoke or
+declared capabilities, and call graph (each edge with the kind recorded when the caller was written). It lists only the verbs the caller may read, invoke or
 manage, so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and one computed for a signed-in caller is `Cache-Control: private, no-cache`.
@@ -766,15 +770,19 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
-| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
+| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
-| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
+| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
+
+A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
+composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation
+actor's identity.
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
 `403 forbidden` (`/healthz` and `/readyz` are exempt); a duplicate, non-text or malformed `Host` gets

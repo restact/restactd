@@ -303,5 +303,207 @@ grep -q 'did not compile .*cwasm' "$work/out.log" || bad "dep_does_not_compile: 
 grep -q 'unclosed delimiter' "$work/out.log" || bad "dep_does_not_compile: the guard must show rustc's 'unclosed delimiter' error"
 if grep -q 'aborting due to' "$work/out.log"; then bad "dep_does_not_compile: an error slot was spent on rustc's 'aborting due to' summary"; fi
 
+# ---- the wasm-runner section: exactly two allows (artifact.rs: the one deserialize; platform.rs:
+# the custom-platform C API), exactly one `deserialize` call and nothing else that loads precompiled
+# code, a SAFETY: comment beside each allow, and unsafe_code = "deny" in the manifest. The directory
+# the guard checks for it comes from CHECK_UNSAFE_WASM_RUNNER_DIR (default examples/wasm-runner).
+# The copy holds what the real crate holds and nothing more: Wasmtime is a sibling stub crate
+# outside the guarded directory, so the guard is held to counting what the crate itself contains.
+run_guard_wr() { # $1 = wasm-runner crate dir
+  (cd "$ROOT" && CHECK_UNSAFE_WASM_RUNNER_DIR="$1" "$GUARD") >"$work/out.log" 2>&1
+}
+wr_expect_pass() {
+  run_guard_wr "$1" || { bad "$2: the pristine wasm-runner copy must pass, guard said:"; sed 's/^/    /' "$work/out.log" >&2; }
+}
+wr_expect_fail() { # $1 = dir, $2 = label
+  if run_guard_wr "$1"; then bad "wasm-runner: the guard PASSED a variant that must fail ($2)"; else echo "ok (fails as required): wasm-runner $2"; fi
+}
+wr_fresh() { # $1 = variant name; prints the crate dir
+  local w="$work/wr_$1" d="$work/wr_$1/wasm-runner"
+  mkdir -p "$d/src" "$w/wasmtime/src"
+  cat >"$w/wasmtime/Cargo.toml" <<'TOML'
+[package]
+name = "wasmtime"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+TOML
+  cat >"$w/wasmtime/src/lib.rs" <<'RS'
+pub mod component {
+    pub struct Component;
+    impl Component {
+        pub unsafe fn deserialize(_e: &(), _b: &[u8]) -> Result<Component, ()> { Ok(Component) }
+        pub unsafe fn deserialize_file(_e: &(), _p: &str) -> Result<Component, ()> { Ok(Component) }
+        pub unsafe fn deserialize_raw(_e: &(), _b: &[u8]) -> Result<Component, ()> { Ok(Component) }
+    }
+}
+pub struct Module;
+impl Module {
+    pub unsafe fn deserialize(_e: &(), _b: &[u8]) -> Result<Module, ()> { Ok(Module) }
+}
+RS
+  cat >"$d/Cargo.toml" <<'TOML'
+[package]
+name = "wasm-runner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasmtime = { path = "../wasmtime" }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[workspace]
+TOML
+  cat >"$d/src/lib.rs" <<'RS'
+mod artifact;
+mod platform;
+RS
+  cat >"$d/src/artifact.rs" <<'RS'
+use wasmtime::component::Component;
+
+// SAFETY: the caller has checked the sha256 of `bytes` against the run header.
+#[allow(unsafe_code)]
+pub fn load_artifact(bytes: &[u8]) -> Result<Component, ()> {
+    unsafe { Component::deserialize(&(), bytes) }
+}
+RS
+  cat >"$d/src/platform.rs" <<'RS'
+// SAFETY: these are the custom-platform entry points Wasmtime links against.
+#![allow(unsafe_code)]
+
+#[no_mangle]
+pub unsafe extern "C" fn wasmtime_tls_get() -> *mut u8 {
+    core::ptr::null_mut()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasmtime_tls_set(_p: *mut u8) {}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasmtime_mprotect(_p: *mut u8, _n: usize, _f: u32) -> i32 {
+    0
+}
+RS
+  echo "$d"
+}
+# Replace the one deserialize call in artifact.rs with $2 (a Rust statement block body).
+wr_body() { # $1 = dir, $2 = new body
+  python3 -I - "$1/src/artifact.rs" "$2" <<'PY'
+import sys
+p, body = sys.argv[1], sys.argv[2]
+t = open(p).read().replace("    unsafe { Component::deserialize(&(), bytes) }\n", body + "\n")
+open(p, "w").write(t)
+PY
+}
+
+wr_empty="$work/wr_empty"; mkdir -p "$wr_empty"
+wr_expect_fail "$wr_empty" "sentinel: an empty crate directory"
+
+d="$(wr_fresh pristine)"; wr_expect_pass "$d" "pristine wasm-runner copy"
+
+d="$(wr_fresh third_allow)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[allow(unsafe_code)]
+fn third() {
+    let _ = unsafe { core::mem::zeroed::<u8>() };
+}
+RS
+wr_expect_fail "$d" "a third #[allow(unsafe_code)]"
+
+d="$(wr_fresh unsafe_in_third_file)"
+printf 'pub fn zero() -> u8 {\n    unsafe { core::mem::zeroed::<u8>() }\n}\n' >"$d/src/extra.rs"
+printf 'mod extra;\n' >>"$d/src/lib.rs"
+wr_expect_fail "$d" "an unsafe block in a third file, allow count unchanged"
+
+d="$(wr_fresh second_deserialize)"
+wr_body "$d" '    let first = unsafe { Component::deserialize(&(), bytes) };
+    let _second = unsafe { Component::deserialize(&(), bytes) };
+    first'
+wr_expect_fail "$d" "two Component::deserialize calls under the one allow"
+
+d="$(wr_fresh deserialize_file)"
+wr_body "$d" '    let _file = unsafe { Component::deserialize_file(&(), "artifact.bin") };
+    unsafe { Component::deserialize(&(), bytes) }'
+wr_expect_fail "$d" "Component::deserialize_file beside the one deserialize"
+
+d="$(wr_fresh deserialize_raw)"
+wr_body "$d" '    let _raw = unsafe { Component::deserialize_raw(&(), bytes) };
+    unsafe { Component::deserialize(&(), bytes) }'
+wr_expect_fail "$d" "Component::deserialize_raw beside the one deserialize"
+
+d="$(wr_fresh module_deserialize)"
+wr_body "$d" '    let _m = unsafe { wasmtime::Module::deserialize(&(), bytes) };
+    unsafe { Component::deserialize(&(), bytes) }'
+wr_expect_fail "$d" "wasmtime::Module::deserialize beside the one deserialize"
+
+d="$(wr_fresh alias_use_as)"
+wr_body "$d" '    use wasmtime::component::Component as C;
+    let _a = unsafe { C::deserialize(&(), bytes) };
+    unsafe { Component::deserialize(&(), bytes) }'
+wr_expect_fail "$d" "use ... Component as C; C::deserialize"
+
+d="$(wr_fresh alias_angle_brackets)"
+wr_body "$d" '    let _a = unsafe { <Component>::deserialize(&(), bytes) };
+    unsafe { Component::deserialize(&(), bytes) }'
+wr_expect_fail "$d" "<Component>::deserialize"
+
+d="$(wr_fresh deserialize_in_platform)"
+python3 -I - "$d/src/artifact.rs" "$d/src/platform.rs" <<'PY'
+import sys
+a, p = sys.argv[1], sys.argv[2]
+t = open(a).read().replace("    unsafe { Component::deserialize(&(), bytes) }\n", "    Err(())\n")
+open(a, "w").write(t)
+q = open(p).read() + "\npub unsafe fn load(bytes: &[u8]) -> Result<wasmtime::component::Component, ()> {\n    wasmtime::component::Component::deserialize(&(), bytes)\n}\n"
+open(p, "w").write(q)
+PY
+wr_expect_fail "$d" "the one deserialize moved into platform.rs"
+
+d="$(wr_fresh manifest_lint_not_deny)"
+sed -i 's/^unsafe_code = "deny"/unsafe_code = "warn"/' "$d/Cargo.toml"
+grep -q 'unsafe_code = "warn"' "$d/Cargo.toml" || bad "manifest_lint_not_deny: the mutation did not apply"
+wr_expect_fail "$d" 'manifest unsafe_code = "warn"'
+
+d="$(wr_fresh manifest_lint_missing)"
+sed -i '/^\[lints.rust\]/d; /^unsafe_code = /d' "$d/Cargo.toml"
+wr_expect_fail "$d" "manifest without an unsafe_code lint"
+
+d="$(wr_fresh no_safety_comment)"
+sed -i '/SAFETY:/d' "$d/src/artifact.rs"
+grep -q 'SAFETY' "$d/src/artifact.rs" && bad "no_safety_comment: the mutation did not apply"
+wr_expect_fail "$d" "artifact.rs without a SAFETY: comment"
+
+d="$(wr_fresh no_safety_comment_platform)"
+sed -i '/SAFETY:/d' "$d/src/platform.rs"
+grep -q 'SAFETY' "$d/src/platform.rs" && bad "no_safety_comment_platform: the mutation did not apply"
+wr_expect_fail "$d" "platform.rs without a SAFETY: comment"
+
+d="$(wr_fresh platform_allow_dropped)"
+sed -i '/#!\[allow(unsafe_code)\]/d' "$d/src/platform.rs"
+wr_expect_fail "$d" "platform.rs without its allow"
+
+# The one shared #[path] (restactd's compiled-unit count): allowed once in lib.rs, at that exact path, and
+# the file it names is held to the no-unsafe rules. src/../../../ of a copy is $work, as for the real crate.
+shared="$work/host/src/wasm_exec/component_count.rs"; mkdir -p "$(dirname "$shared")"
+add_shared() { printf '\n#[path = "../../../host/src/wasm_exec/component_count.rs"]\nmod component_count;\n' >>"$1/src/lib.rs"; }
+printf 'pub(crate) const N: usize = 1;\n' >"$shared"
+d="$(wr_fresh shared_path)"; add_shared "$d"; wr_expect_pass "$d" "the shared component_count #[path]"
+d="$(wr_fresh shared_path_twice)"; add_shared "$d"; printf '#[path = "../../../host/src/wasm_exec/component_count.rs"]\nmod again;\n' >>"$d/src/lib.rs"
+wr_expect_fail "$d" "the shared #[path] used twice"
+d="$(wr_fresh shared_path_decoy)"; printf '\n// #[path = "../../../host/src/wasm_exec/component_count.rs"]\n#[path = "%s"]\nmod evil;\n' "$work/outside/evil.rs" >>"$d/src/lib.rs"
+wr_expect_fail "$d" "a commented copy of the shared #[path] beside another #[path]"
+d="$(wr_fresh shared_path_other_file)"; add_shared "$d"; mv "$d/src/lib.rs" "$d/src/x.rs"; printf 'mod artifact;\nmod platform;\nmod x;\n' >"$d/src/lib.rs"
+wr_expect_fail "$d" "the shared #[path] outside lib.rs"
+printf 'pub fn f() { unsafe { core::hint::unreachable_unchecked() } }\n' >"$shared"
+d="$(wr_fresh shared_file_unsafe)"; add_shared "$d"; wr_expect_fail "$d" "the shared file holds an unsafe block"
+printf '#![allow(unsafe_code)]\n' >"$shared"
+d="$(wr_fresh shared_file_allow)"; add_shared "$d"; wr_expect_fail "$d" "the shared file holds an allow(unsafe_code)"
+rm -f "$shared"
+d="$(wr_fresh shared_file_missing)"; add_shared "$d"; wr_expect_fail "$d" "the shared file is missing"
+
 [ "$fail" = 0 ] && echo "check-unsafe-selftest: ok"
 exit "$fail"

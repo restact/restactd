@@ -381,6 +381,14 @@ impl ScriptGrants {
     }
 }
 
+/// How a deploy decides the kinds of a verb's declared call edges (ADR-0043).
+pub(crate) enum EdgeKinds {
+    /// A write that carries code or declarations: resolve each edge now.
+    Record,
+    /// A write that restates the stored verb (a policy write): carry the stored action edges forward.
+    Keep(std::collections::HashSet<String>),
+}
+
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
 /// one struct so the `Executor` seam stays stable as new deploy-time knobs are
 /// added (capability grants, output media type, …) — a positional-arg signature
@@ -472,6 +480,9 @@ pub fn split_route(route: &str) -> (&str, &str) {
 /// pattern form). Deny-by-default is preserved: a wildcard is itself an explicit
 /// deploy-time declaration.
 pub fn call_allowed(allowed: &std::collections::HashSet<String>, target: &str) -> bool {
+    // `a/:x` names the route `a:x`; the declared entries are canonical from deploy.
+    let target = crate::registry::join_verb_alias(target);
+    let target = target.as_ref();
     if allowed.contains(target) {
         return true;
     }
@@ -693,6 +704,9 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// The host cannot serve the call right now (a compile it needs is waiting on load) → `503` with
+    /// `Retry-After: retry_after_secs`.
+    Busy { detail: String, retry_after_secs: u64 },
     /// An isolated worker found the verb's deployment changed between the parent's resolution and its
     /// own, so it ran nothing and committed nothing (ADR-0161 D13) → `503 unavailable` with
     /// `Retry-After: 1`. The one error a caller may treat as "the verb never ran".
@@ -735,6 +749,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }

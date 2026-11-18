@@ -83,9 +83,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `FsStore::state_path`: `<data>/state/<sha256(object_path)>.json`.
+/// `FsStore::state_path`: `<data>/store/state/<sha256(object_path)>.json`.
 fn write_state_file(data_dir: &Path, object_path: &str, content: &[u8]) {
-    let state = data_dir.join("state");
+    let state = data_dir.join("store").join("state");
     std::fs::create_dir_all(&state).expect("mkdir state");
     std::fs::write(state.join(format!("{}.json", sha256_hex(object_path.as_bytes()))), content)
         .expect("write state file");

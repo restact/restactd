@@ -11,6 +11,9 @@ from the compile-limits review's measurements (peak compile memory with the pre-
   img_100x1    2.0 KB  100 memories of 16 MiB, one data byte at each end of each                  ~3.2 GiB
   live_16k_64k 544 KB  16,000 values held live across 64,000 empty blocks in one function         ~1.2 GiB, ~50 s
   plive_12     4.1 MB  twelve live_10k_40k functions in one module                                ~4.9 GiB, >60 s
+  verb_live_4k 136 KB  a verb (it exports `invoke`) whose module also holds one unreachable function that keeps 4,000
+                       values live across 16,000 blocks: compiles in about 2 s under a 1024 MiB ceiling and breaches 128 MiB
+                       ("verb_live_6k": 6,000 and 24,000, 204 KB, about 4.5 s). The only shape here a deploy stores.
   honest       <1 KB   an empty component plus a custom section named by the seed
 
 The remaining shapes of the review (impn, hide, a2slu, ms24 and the demo-embedded variants) need component-model
@@ -100,6 +103,29 @@ def live(funcs, loads, blocks, seed):
     return component(core_module([ty, fn, mem, code]), 0)
 
 
+# The canonical-ABI frame of a verb whose core module is `(memory 1)`, `realloc`, and `invoke` returning 0: the bytes after
+# the core module section of a component built from that text. Only the core module varies between shapes.
+VERB_TAIL = bytes.fromhex(
+    "020401000000071201720204636f646573076d657373616765730b16010010696e766f636174696f6e2d6572726f72030000071504707d707d6a"
+    "01030101400105696e7075740200040623030000010006696e766f6b6500020100066d656d6f727900000100077265616c6c6f63080a010000"
+    "000203000401050b0c010006696e766f6b6501000000330e636f6d706f6e656e742d6e616d65010800110100036472760106001201000164"
+    "011003030004657272300103657272050166"
+)
+
+
+def verb_live(loads, blocks, seed):
+    # funcs: 0 realloc, 1 the live function (not exported), 2 invoke
+    ty = section(1, vec([b"\x60\x04\x7f\x7f\x7f\x7f\x01\x7f", b"\x60\x01\x7f\x00", b"\x60\x02\x7f\x7f\x01\x7f"]))
+    fn = section(3, vec([b"\x00", b"\x01", b"\x02"]))
+    mem = section(5, vec([b"\x00\x01"]))
+    exp = section(7, vec([leb(6) + b"memory\x02\x00", leb(7) + b"realloc\x00\x00", leb(6) + b"invoke\x00\x02"]))
+    trivial = leb(4) + b"\x00\x41\x00\x0b"
+    body = live_body(loads, blocks + seed)
+    code = section(10, vec([trivial, leb(len(body)) + body, trivial]))
+    mod = core_module([ty, fn, mem, exp, code])
+    return b"\0asm\x0d\0\x01\0" + section(1, mod) + VERB_TAIL
+
+
 def honest(seed):
     return component(core_module([]), seed + 1)
 
@@ -109,6 +135,8 @@ SHAPES = {
     "img_100x1": lambda s: img(100, s),
     "live_16k_64k": lambda s: live(1, 16000, 64000, s),
     "plive_12": lambda s: live(12, 10000, 40000, s),
+    "verb_live_4k": lambda s: verb_live(4000, 16000, s),
+    "verb_live_6k": lambda s: verb_live(6000, 24000, s),
     "honest": honest,
 }
 

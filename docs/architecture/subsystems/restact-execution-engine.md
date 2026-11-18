@@ -6,6 +6,7 @@ sources:
   - path: host/src/wasm_exec/executor_impl.rs
   - path: host/src/wasm_exec/deploy.rs
   - path: host/src/wasm_exec/lifecycle.rs
+  - path: host/src/wasm_exec/component_count.rs
   - path: host/src/wasm_exec/manage.rs
   - path: host/src/wasm_exec/frame.rs
   - path: host/src/wasm_exec/types.rs
@@ -47,7 +48,7 @@ principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx`
 cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
 
 The inherent `impl WasmtimeExecutor` is split by concern across `host/src/wasm_exec/`
-(`lifecycle`, `deploy` — including `validate_function_call_edges` — `manage`, `data`, `native`),
+(`lifecycle`, `deploy` — including `validate_function_call_edges` — `manage`, `data`, `native`, and `component_count`, the pure compiled-unit count that the wasm-runner shares by `#[path]`),
 with the `Executor` trait impl in `executor_impl.rs` and pure helpers in `types.rs`/`frame.rs`/
 `props.rs`. The JavaScript and Python tiers are NOT per-upload compilation: a shared trusted runner
 component (`examples/js-runner/`, `examples/py-runner/`, outside the workspace and outside the

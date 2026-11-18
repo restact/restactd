@@ -37,6 +37,8 @@ pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
+pub(crate) mod object_read_shares_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;
@@ -63,6 +65,8 @@ pub(crate) mod typed_values_tests;
 #[cfg(test)]
 pub(crate) mod store_checkpoint_tests;
 #[cfg(test)]
+pub(crate) mod store_subdir_tests;
+#[cfg(test)]
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
@@ -71,6 +75,12 @@ pub(crate) mod store_probe_tests;
 pub(crate) mod compile_child_tests;
 #[cfg(test)]
 pub(crate) mod compile_deploy_tests;
+#[cfg(test)]
+pub(crate) mod compile_lazy_tests;
+#[cfg(test)]
+pub(crate) mod compile_instance_tests;
+#[cfg(test)]
+pub(crate) mod compile_iso_tests;
 #[cfg(test)]
 pub(crate) mod compile_child_calibration;
 #[cfg(test)]
@@ -134,6 +144,8 @@ pub(crate) mod delegation_advert_tests;
 pub(crate) mod delegation_client_subject_tests;
 #[cfg(test)]
 pub(crate) mod fault_store_tests;
+#[cfg(test)]
+pub(crate) mod blocking_offload_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -180,6 +192,8 @@ pub(crate) mod put_create_tests;
 pub(crate) mod cron_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
+#[cfg(test)]
+pub(crate) mod verb_alias_1482_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
@@ -230,6 +244,10 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// A declared call's kind is recorded at the caller's write; the `calls` parse.
+#[cfg(test)]
+pub(crate) mod call_edge_kind_tests;
+
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
 pub(crate) mod http_verb_js_tests;
@@ -276,6 +294,12 @@ pub(crate) mod blob_write_tests;
 pub(crate) mod binary_reaction_tests;
 #[cfg(test)]
 pub(crate) mod link_at_deploy_tests;
+/// The wasm-runner's import-policy vector against restactd's own import functions.
+#[cfg(test)]
+pub(crate) mod wasm_runner_policy_tests;
+/// The wasm-runner's compiler-memory contract against restactd's own compile child.
+#[cfg(test)]
+pub(crate) mod wasm_runner_compile_parity_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
 #[cfg(test)]
 pub(crate) mod verb_section_pg_tests;
@@ -307,3 +331,10 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+/// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
+#[cfg(test)]
+pub(crate) mod read_limiter_tests;
+
+/// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
+#[cfg(test)]
+pub(crate) mod frames_tests;

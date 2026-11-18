@@ -64,6 +64,7 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         {
             Some(None)
         }
+        InvokeError::Busy { retry_after_secs, .. } => Some(Some(*retry_after_secs)),
         _ => None,
     };
     // The retry hint rides the error, not the status, so no other 503 gains the header (ADR-0161 D13).
@@ -133,6 +134,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
         Unavailable(m) | Superseded(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        Busy { detail, .. } => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), detail),
         // Damaged stored data (a dangling or corrupt `$blob` reference): a host fault, 500.
         Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal".into(), m),
         // A host rule that names its own reserved code (ADR-0094's
@@ -348,6 +350,19 @@ pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     resp
+}
+
+/// 503 `unavailable` + `Retry-After`: every blocking-read permit is taken and the wait ran out (ADR-0175).
+/// The detail names no number.
+pub(crate) fn reads_saturated_problem(instance: &str) -> Response {
+    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "too many reads in progress; retry later".to_string(), instance);
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+/// The anonymous share of blocking-read permits is full: 429 `quota`, refused without waiting (ADR-0175).
+pub(crate) fn anonymous_reads_full_problem() -> Response {
+    anonymous_share_problem("too many reads from unauthenticated callers are in progress; retry later")
 }
 
 /// The per-node request-body budget is full: 503 `unavailable` + `Retry-After`, nothing was done.

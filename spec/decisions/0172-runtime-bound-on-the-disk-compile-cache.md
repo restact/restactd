@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0172 — A runtime bound on the disk compile cache
 
-**Status.** Accepted 2026-11-12 by Christopher Byrd. **Amends:** ADR-0119, in four places: D4's write (and its "a
+**Status.** Accepted 2026-11-12 by Christopher Byrd. D9 was amended on 2026-11-13 by Christopher Byrd: a lazy miss compiles in the compile child (ADR-0164), outside the component-cache guard. **Amends:** ADR-0119, in four places: D4's write (and its "a
 failed write is logged at debug level"), D6's boot sweep, D8's account of what a worker does to the directory, and the
 residual-risk bullet on growth between boots. **Feature token:** none; this is a host resource limit, with no discovery
 change. **Driven by:** restactd#1406. **Relates to:** ADR-0164 (the compile child, whose hand-off stores an entry) and
@@ -45,7 +45,7 @@ writes in flight (at most C/4, or one entry when only one is in flight).
 | B2, no call fails because of the cache | A write that cannot be made is skipped, logged and counted, and the compiled component serves that call. In a worker the cache adds at most about 0.5 s per cold component, a small share of that component's compile, and never runs a pass past the deadline minus 0.5 s. A call that loads several cold components pays this for each. A verb that needs all but its last second can still run out of time, as it can after slow compiles. An in-process lazy load's pass has no budget (see Residual risk). |
 | B3, pinned entries are safe | A pinned entry is never deleted by this process's passes and is never refused room. Pins are the runners this process registered and every runner sha a stored record names (D5). |
 | B4, least recently used goes first | A pass removes the least recently used unpinned entries first, down to three quarters of the cap less the floor of pinned and in-flight bytes. With the in-flight limit, at least about C/2 − P − Q of the newest unpinned entries survive every pass. The one exception is a single write larger than C/4 admitted with nothing else in flight, which needs a cap below four entries. |
-| B5, waits are bounded | A write's two lock acquisitions each wait at most 250 ms on a call path (never past a worker's deadline), 2 s on a deploy and 10 s for the boot pass. A hold is milliseconds, apart from a pass. No lock wait, pass or entry write runs under the executor's in-process component-cache guard: a lazy load compiles under the guard, drops it, then stores. |
+| B5, waits are bounded | A write's two lock acquisitions each wait at most 250 ms on a call path (never past a worker's deadline), 2 s on a deploy and 10 s for the boot pass. A hold is milliseconds, apart from a pass. No lock wait, pass or entry write runs under the executor's in-process component-cache guard: a lazy load on an executor that compiles in-process compiles under the guard, drops it, then stores, and with a compile child nothing compiles under the guard at all. |
 
 ## Decisions
 
@@ -241,6 +241,8 @@ deadline) and `server/serve.rs` (the hold before the bootstrap, the boot pass af
 entry is stored must go through `store`, keep the reservation before the file, and keep nothing from `seal`, `open` or a
 census closure under the bound lock.
 
+Amended 2026-11-13 (restactd#1386): with a compile child installed, a lazy miss compiles outside the guard, single-flight per sha, through the compile child (ADR-0164); it inserts under the guard and then stores, so B5 holds on both paths. `load_component_deferred` serves an executor that compiles in-process.
+
 ## Amendments to ADR-0119
 
 | ADR-0119 | Change |
@@ -308,6 +310,7 @@ census closure under the bound lock.
   load from disk. Under isolation that is its next request.
 - On a filesystem without working `flock` the cache is read-only: nothing new is cached, and under isolation every new sha
   compiles on each request, as with the cache off. The operator moves `RESTACT_COMPILE_CACHE_DIR` to a local filesystem.
+  (Under isolation an unusable root now refuses boot instead; see ADR-0164's 2026-11-15 amendment.)
 - Each fingerprint directory gains one file and one subdirectory, a worker's stdin request gains three internal fields,
   and the boot order changes: the pass runs after the bootstrap, and sticky pins keep a replaced runner's old entry until
   restart.
