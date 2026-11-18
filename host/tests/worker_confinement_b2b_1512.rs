@@ -20,7 +20,7 @@
 //!   - `worker confinement probe: read <path>: allowed|denied` for each path; the token `PARENT_ENVIRON` stands for
 //!     `/proc/<ppid>/environ` and is printed as written.
 //!
-//! Three more debug-only lines, under the same `RESTACT_TEST_WORKER_PROBE` gate (the server forwards the variable to
+//! Two more debug-only lines, under the same `RESTACT_TEST_WORKER_PROBE` gate (the server forwards the variable to
 //! the child, whose environment is otherwise empty, and makes the line reach the server's stderr), each printed as
 //! the child's first act, before it reads its request:
 //!   - `compile child confinement probe: fds=<n>,<n>...`, from the compile child (one per compile, and one per
@@ -70,6 +70,11 @@ fn prerequisites() -> Option<PathBuf> {
         eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
         return None;
     }
+    artifacts()
+}
+
+/// The runner path alone, for a cell that confines nothing (the in-process executor), or `None` after printing why.
+fn artifacts() -> Option<PathBuf> {
     match js_runner_path() {
         Some(p) => Some(p),
         None => {
@@ -135,6 +140,21 @@ impl Host {
     fn deploy_wasm(&self, verb: &str, kind: &str, wasm: &[u8]) -> u16 {
         let url = format!("{}/v1/modules?verb={verb}&kind={kind}&wall_ms=30000", self.base);
         status_body(http().post(&url).header("Content-Type", "application/wasm").config().timeout_global(Some(Duration::from_secs(120))).build().send(wasm)).0
+    }
+    /// How many `prefix` lines the server has logged once the log has been still for 500 ms (bounded at 10 s), so a
+    /// line a boot-time child printed is not mistaken for one the next request causes.
+    fn settled_lines(&self, prefix: &str) -> usize {
+        let count = || self.stderr().lines().filter(|l| l.contains(prefix)).count();
+        let end = Instant::now() + Duration::from_secs(10);
+        let (mut last, mut since) = (self.stderr().len(), Instant::now());
+        while since.elapsed() < Duration::from_millis(500) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = self.stderr().len();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
+        count()
     }
     /// The `fds=` values of every line a child printed under `prefix`, once at least `n` have arrived.
     fn fds_lines(&self, prefix: &str, n: usize) -> Vec<String> {
@@ -437,8 +457,8 @@ fn a_worker_does_not_inherit_a_descriptor_the_server_was_started_with() {
 }
 
 /// The compile child of a deploy gets only stdio, in both executor modes.
-fn compile_child_gets_only_stdio(env: &[(&str, &str)]) {
-    let Some(runner) = prerequisites() else { return };
+fn compile_child_gets_only_stdio(env: &[(&str, &str)], confined: bool) {
+    let Some(runner) = (if confined { prerequisites() } else { artifacts() }) else { return };
     let Some(wasm) = word_count() else {
         require_artifact::missing(require_artifact::Artifact::Demo, "word_count.wasm");
         return;
@@ -450,7 +470,7 @@ fn compile_child_gets_only_stdio(env: &[(&str, &str)]) {
     let mut full = vec![(PROBE, "/dev/null"), ("RESTACT_COMPILE_CACHE_DIR", cache.path().to_str().unwrap())];
     full.extend_from_slice(env);
     let h = boot_holding(d.path(), &runner, &full, true, Some(&held));
-    let before = h.fds_lines(COMPILE_FDS, 0).len();
+    let before = h.settled_lines(COMPILE_FDS);
     assert_eq!(h.deploy_wasm("tally:wordCount", "function", &wasm), 201, "{}", h.stderr());
     let lines = h.fds_lines(COMPILE_FDS, before + 1);
     assert!(lines.len() > before, "the deploy's compile child printed no `{COMPILE_FDS}` line (is the probe line wired?): {}", h.stderr());
@@ -460,14 +480,14 @@ fn compile_child_gets_only_stdio(env: &[(&str, &str)]) {
 
 #[test]
 fn a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_under_isolation() {
-    compile_child_gets_only_stdio(&[(VAR, "required"), ("RESTACT_ISOLATION", "process")]);
+    compile_child_gets_only_stdio(&[(VAR, "required"), ("RESTACT_ISOLATION", "process")], true);
 }
 
 /// The compile child also runs in-process (every compile is in a child, ADR-0164), so the refusal is not
 /// limited to isolation.
 #[test]
 fn a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_in_process() {
-    compile_child_gets_only_stdio(&[("RESTACT_ISOLATION", "")]);
+    compile_child_gets_only_stdio(&[("RESTACT_ISOLATION", "")], false);
 }
 
 /// The confinement boot probe child runs at boot under isolation with a confinement mode other than `off`.

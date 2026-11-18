@@ -150,8 +150,9 @@ ruled on 2026-11-18 that the fix is option 1, in this crate:
 - `host/cwasm/src/inherited_fds.rs` runs first thing at startup, before the CLI parses anything and before any thread exists
   (`main`, and `run` for an embedder that does not use our `main`). It calls `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`.
   It only marks descriptors close-on-exec and never closes one, so the server's own use of a descriptor is unchanged.
-- On `ENOSYS` or `EINVAL` (kernels before 5.9 and 5.11) it walks `/proc/self/fd` and sets `FD_CLOEXEC` on every descriptor
-  from 3 up. Off Linux it walks `/dev/fd` instead.
+- On `ENOSYS` or `EINVAL` (kernels before 5.9 and 5.11), or `EPERM` (a seccomp profile that denies the syscall), it walks
+  `/proc/self/fd` and sets `FD_CLOEXEC` on every descriptor from 3 up. On macOS it walks `/dev/fd` instead; any other
+  platform refuses to start. Any other errno from `close_range` is an error.
 - When both methods fail (for example `/proc` is not mounted) the server refuses to start in every executor mode, because
   the compile child runs untrusted modules with or without process isolation.
 - No new crate. The `close_fds` crate was rejected: it carries about 50 `unsafe` uses, has had no release since 2021-06-05,

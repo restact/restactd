@@ -471,10 +471,16 @@ pub fn run_default() -> Result<(), BootError> {
 ///     Err(e) => e.into(),
 /// };
 /// ```
+///
+/// # Inherited descriptors
+///
+/// `run` first marks every descriptor numbered 3 or higher close-on-exec, so a worker, the compile child and the
+/// boot probe child do not inherit one. A descriptor the embedder opened without `FD_CLOEXEC` on purpose, for a
+/// child of its own to inherit, is re-marked and no longer inherited. If neither `close_range` nor the descriptor
+/// directory walk works, `run` refuses to start in every executor mode, because the compile child runs untrusted
+/// modules in all of them.
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
-    // Idempotent after `main`'s own call. An embedder that opened a descriptor without `FD_CLOEXEC` so that a
-    // child inherits it loses that here. When neither `close_range` nor the descriptor walk works the server
-    // refuses to start: the compile child runs untrusted modules in every executor mode (ADR-0177).
+    // Idempotent after `main`'s own call (ADR-0177).
     #[cfg(unix)]
     if let Err(e) = restact_cwasm::inherited_fds::mark_inherited_fds_cloexec() {
         eprintln!("fatal: {e}");

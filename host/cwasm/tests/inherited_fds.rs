@@ -5,7 +5,7 @@
 //! The API under test (`restact_cwasm::inherited_fds`):
 //!
 //! - `mark_inherited_fds_cloexec() -> Result<(), InheritedFdsError>`: `close_range(3, !0, CLOSE_RANGE_CLOEXEC)`
-//!   first; on `ENOSYS` or `EINVAL` the walk of `/proc/self/fd` (`/dev/fd` off Linux); any other errno, or a walk
+//!   first; on `ENOSYS`, `EINVAL` or `EPERM` the walk of `/proc/self/fd` (`/dev/fd` on macOS); any other errno, or a walk
 //!   that cannot read its directory, is an error.
 //! - `mark_inherited_fds_cloexec_with(close_range, walk_dir) -> Result<(), InheritedFdsError>`: the same decision
 //!   with the `close_range` result and the walk directory injected. `close_range` is
@@ -142,14 +142,23 @@ fn einval_runs_the_walk() {
 }
 
 #[test]
+fn eperm_runs_the_walk() {
+    let _g = serial();
+    let fd = inheritable();
+    let dir = FakeFdDir::with(&[fd.as_raw_fd()]);
+    mark_inherited_fds_cloexec_with(|| errno(Errno::PERM), dir.path()).unwrap();
+    assert!(is_cloexec(&fd), "a seccomp profile that denies close_range answers EPERM; the walk gives the same guarantee");
+}
+
+#[test]
 fn any_other_errno_is_an_error_and_runs_no_walk() {
     let _g = serial();
-    for e in [Errno::PERM, Errno::BADF, Errno::NOMEM, Errno::INTR] {
+    for e in [Errno::BADF, Errno::NOMEM, Errno::INTR, Errno::FAULT] {
         let fd = inheritable();
         let dir = FakeFdDir::with(&[fd.as_raw_fd()]);
         let r: Result<(), InheritedFdsError> = mark_inherited_fds_cloexec_with(|| errno(e), dir.path());
         assert!(r.is_err(), "{e:?} must be an error, not a fallback");
-        assert!(!is_cloexec(&fd), "{e:?}: no walk may run after an errno that is not ENOSYS or EINVAL");
+        assert!(!is_cloexec(&fd), "{e:?}: no walk may run after an errno that is not ENOSYS, EINVAL or EPERM");
     }
 }
 

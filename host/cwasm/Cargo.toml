@@ -39,8 +39,7 @@ hmac = "0.13"
 # keyed (ipad/opad) HMAC state lives; hmac itself holds nothing else key-derived.
 sha2 = { version = "0.11", features = ["zeroize"] }
 zeroize = "1"
-# The inherited-descriptor step's `close_range` and `fcntl` calls; rustix has no `close_range`, and a safe fd
-# wrapper would add a second `unsafe` site. Same major as `host/Cargo.toml`.
+# close_range (absent from rustix) and fcntl for inherited_fds.rs; same major as host/Cargo.toml.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
