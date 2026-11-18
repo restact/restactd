@@ -213,10 +213,10 @@ for f in "$DF" "$R/Dockerfile"; do
 done
 chk "the runners stages of both Dockerfiles use the same Rust image" \
   sh -c "[ \"\$(sed -nE 's/^FROM (--platform=[^ ]+ )?(rust:[^ ]+) AS runners\$/\\2/p' '$DF')\" = \"\$(sed -nE 's/^FROM (--platform=[^ ]+ )?(rust:[^ ]+) AS runners\$/\\2/p' '$R/Dockerfile')\" ]"
-# The dev image joins the optional tiers through bind mounts: a COPY from an empty tier stage hits BuildKit's cache of
-# the full one, so a WITH_JS=false build after a default build would still carry js_runner.wasm.
 chk "Dockerfile: the runners stage is linux/amd64 (the WASI SDK pin is the x86_64 build)" \
   grep -qE '^FROM --platform=linux/amd64 rust:[^ ]+ AS runners$' "$R/Dockerfile"
+# The dev image joins the optional tiers through bind mounts: a COPY from an empty tier stage hits BuildKit's cache of
+# the full one, so a WITH_JS=false build after a default build would still carry js_runner.wasm.
 chk "Dockerfile: the tiers join by bind mount, not COPY --from=js|py" \
   sh -c "grep -qE 'mount=type=bind,from=js,' '$R/Dockerfile' && grep -qE 'mount=type=bind,from=py,' '$R/Dockerfile' && ! grep -qE '^COPY --from=(js|py) ' '$R/Dockerfile'"
 
