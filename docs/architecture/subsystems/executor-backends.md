@@ -89,7 +89,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   first, since a non-dumpable process cannot write its own), non-dumpable, reading the request, a strict check that its
   parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
   `socket()` filter on every thread. The
-  data-directory lock is close-on-exec, so a worker holds only descriptors 0 to 2. The filter refuses every socket for a
+  data-directory lock is close-on-exec, like every descriptor the server opens; a descriptor the server inherited
+  without close-on-exec still reaches the worker, so start the server with only descriptors 0 to 2 open. The filter refuses every socket for a
   filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
   `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
   killed by the filter's architecture check, which no code in the worker reaches. The compile child a worker spawns gets
