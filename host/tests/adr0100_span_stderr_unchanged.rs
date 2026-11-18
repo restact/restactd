@@ -96,7 +96,9 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_GOVERNED_CREATION")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ISOLATION")
-        .env_remove("RESTACT_JWT_SECRET");
+        .env_remove("RESTACT_JWT_SECRET")
+        // CI raises it above the request timeout, which adds a boot line the allowlist rejects.
+        .env_remove("RESTACT_COMPILE_CPU_SECONDS");
 }
 
 struct HostProc {
@@ -335,6 +337,8 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 // ADR-0169: the send buffer's boot line.
                 && !l.starts_with("send buffer: ")
                 && !l.starts_with("anonymous shares: ")
+                // ADR-0175: the blocking-read limit, one boot line.
+                && !l.starts_with("blocking reads: ")
                 // ADR-0166: the connection limits boot line and the open-file raise line.
                 && !l.starts_with("connection limits: ")
                 && !l.starts_with("open-file limit raised ")

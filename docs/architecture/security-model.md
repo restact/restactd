@@ -39,7 +39,7 @@ Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLO
 
 ### Authentication
 
-Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. All three OIDC variables (issuer, JWKS URL and audience) are required: setting only some of them, or any to an empty value, refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address), and the boot line `auth: OIDC/JWKS verification enabled …` confirms it. A set-but-unusable JWT secret or trusted-header setting refuses boot too, so a host never starts with auth silently off. The trusted identity, roles, groups and scopes headers are unsigned, so they are safe only when the server is reachable solely through a proxy that removes the client's copy of each one, including one the proxy does not set itself.
+Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token (which must carry `exp` and may not live longer than `RESTACT_JWT_MAX_TTL_SECS`, seven days by default), or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. All three OIDC variables (issuer, JWKS URL and audience) are required: setting only some of them, or any to an empty value, refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address), and the boot line `auth: OIDC/JWKS verification enabled …` confirms it. A set-but-unusable JWT secret or trusted-header setting refuses boot too, so a host never starts with auth silently off. The trusted identity, roles, groups and scopes headers are unsigned, so they are safe only when the server is reachable solely through a proxy that removes the client's copy of each one, including one the proxy does not set itself.
 
 ### Process isolation
 
@@ -71,7 +71,7 @@ These components must be correct for the guarantees above to hold:
 
 - The host (`restactd`), including its HTTP layer, policy engine and executor.
 - Wasmtime, the WebAssembly runtime.
-- The two runner components, QuickJS and monty, which interpret all script verbs. Every script verb shares a runner, so a runner defect would affect all of them. They are built once and the host loads them from files you choose. The QuickJS runner builds against a vendored, patched QuickJS whose native builtins honour the interrupt ([ADR-0173](../../spec/decisions/0173-patched-quickjs-builtins-honour-the-interrupt.md)); that bounds a fuel-less embedder's loops, not restactd's, which meters fuel. The builtins it does not yet cover are listed in `examples/js-runner/quickjs/POLL-INVENTORY.md`, each with an issue.
+- The two runner components, QuickJS and monty, which interpret all script verbs. Every script verb shares a runner, so a runner defect would affect all of them. They are built once and the host loads them from files you choose. The QuickJS runner builds against a vendored, patched QuickJS whose native builtins honour the interrupt; that bounds a fuel-less embedder's loops, not restactd's, which meters fuel. The builtins it does not yet cover are listed in `examples/js-runner/quickjs/POLL-INVENTORY.md`, each with an issue.
 - Native verbs registered by an embedding program, which run as trusted host code.
 
 ## Known limitations

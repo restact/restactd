@@ -57,7 +57,13 @@ A host bound beyond loopback with no authentication would let anyone who reaches
 fatal: cannot open RESTACT_DATA_DIR=/data: Permission denied (os error 13)
 ```
 
-The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 65532, so the data directory must be owned by it: a fresh, empty named volume is, and a bind mount or a volume holding files from another uid needs the `chown` in [Run it](docker.md#run-it).
+The directory is not writable by the server's user, or its `store/deployments.json`, `store/registrations.json` or `store/format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 65532, so the data directory must be owned by it: a fresh, empty named volume is, and a bind mount or a volume holding files from another uid needs the `chown` in [Run it](docker.md#run-it).
+
+### The data directory has the old layout
+
+The host (or an offline command such as `restactd audit`, `checkpoint` or `restore`) exits on a data directory whose top level holds `format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/`. The filesystem store keeps its files in `<data-dir>/store/` (format `restact-fsstore/2`), and nothing migrates a directory written by an older release. The host exits 1 and the offline commands exit 2, before they change anything.
+
+Start the host on a new, empty data directory, or restore a snapshot written by this release with `restactd restore --from <snapshot>`. A snapshot of the older format is refused. If the message says the directory is the store directory, point `RESTACT_DATA_DIR` at its parent. See [Filesystem](storage.md#filesystem).
 
 ### The data directory is in use
 
@@ -120,13 +126,23 @@ The binary cannot be re-executed as its compile child, or the child's engine dif
 
 With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because workers load components from the cache.
 
+Under `RESTACT_ISOLATION=process` the host also makes `slots/<id>/` and `refused/<id>/` directories under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.
+
+### Refuses to start: the compile cache cannot hold this host's pool files
+
+```text
+fatal: the compile cache <dir> cannot hold this host's pool files (<error>); under RESTACT_ISOLATION=process make it writable on a filesystem where flock works, or point RESTACT_COMPILE_CACHE_DIR at one
+```
+
+Under `RESTACT_ISOLATION=process` the host keeps its compile slot and marker files under the cache directory. The directory is read-only, not writable by the server's user, or on a filesystem without working `flock`. Make it writable on a local filesystem, or point `RESTACT_COMPILE_CACHE_DIR` at one. Without process isolation the same condition only makes the cache read-only (next entry).
+
 ### Compile cache is read-only
 
 ```text
 warning: compile cache: cannot lock <dir>/bound (<error>); the cache is read-only for this process: compiled components still load from it, and none are written
 ```
 
-The host keeps the cache bounded with a lock file in the cache directory, and the directory's filesystem would not grant it. Some network and FUSE mounts do not support `flock`. The same warning appears when `bound` or `inflight` in the directory is not a private file or directory owned by the server's user. The host still starts, and entries already in the cache still load, but nothing new is written: each new verb compiles on every load from disk, which under `RESTACT_ISOLATION=process` is every request. Move `RESTACT_COMPILE_CACHE_DIR` to a local filesystem. If the lock is only busy (another process holds it past 10 seconds at boot), the host warns and the cache stays writable.
+The host keeps the cache bounded with a lock file in the cache directory, and the directory's filesystem would not grant it. Some network and FUSE mounts do not support `flock`. The same warning appears when `bound` or `inflight` in the directory is not a private file or directory owned by the server's user. The host still starts, and entries already in the cache still load, but nothing new is written: each new verb compiles on every load from disk. Under `RESTACT_ISOLATION=process` an unwritable directory or one without working `flock` refuses boot instead (previous entry); a `bound` or `inflight` entry the server's user does not own still only makes the cache read-only there. Move `RESTACT_COMPILE_CACHE_DIR` to a local filesystem. If the lock is only busy (another process holds it past 10 seconds at boot), the host warns and the cache stays writable.
 
 ### Egress boot refusals
 
@@ -273,6 +289,16 @@ A deleted root has to be re-created before its owner's descendants can be reache
 
 The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
 
+### `500 internal` or `503` on the first call to a stored verb
+
+```json
+{"detail":"the stored component could not be compiled within this host's compile limits","restact_code":"internal",…}
+```
+
+A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component.
+
+A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
+
 ### `500 invalid-verb-response` from an HTTP verb
 
 ```json
@@ -285,7 +311,7 @@ Under `RESTACT_ISOLATION=process` the parent checks the worker's response again 
 
 ### Webhook deliveries fail
 
-A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`; the line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
+A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`, except a refusal by the blocking-read limit (the last row), which shows only in the invocation access log (`RESTACT_ACCESS_LOG_INVOCATIONS`) or tracing; the line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
 
 | Reason | Status | Cause and fix |
 |---|---|---|
@@ -304,6 +330,7 @@ A sender reports failed deliveries to a verb deployed with `verify`. The host lo
 | `guard-full` | `503` | The replay guard is full. The audit line's `scope` and the response detail say which: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. |
 | `quota` | `429` | The owner's webhook account is spent for the window, or has too many deliveries in flight on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share; the detail says which). |
 | `rate-limited` | `403`, `503` | A repeated mismatch or key load within the host's limit for protecting the secrets backend. |
+| none | `503`, `429` | No `reason`, no `webhook-audit:` line and no `restact.webhook.deliveries` count. The delivery's reads before its signature check could not take a blocking-read permit: `503` when every permit stayed taken for 1 s, `429` when the anonymous share is full under authentication, since a sender is anonymous until its signature verifies. Nothing ran. A sender that retries recovers; one that does not loses the delivery until it is redelivered. See [`too many reads in progress`](#budget-exhaustion) and raise `RESTACT_MAX_BLOCKING_READS` or its anonymous share if deliveries bunch up. |
 
 Every `503` for a key problem looks the same to the sender, by design; the audit line has the reason.
 
@@ -403,14 +430,17 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 |---|---|---|---|
 | `429` | `cpu-budget` | `CPU budget exhausted` | The verb used its fuel. It was deployed with a low `fuel=`, or the verb needs more. Redeploy with a higher `fuel=`, up to `RESTACT_MAX_VERB_FUEL`. A composed call tree shares one budget (`shared request compute budget exhausted`). |
 | `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up a cap; the `detail` names the dimension. For calls and fuel (`RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL`), `RESTACT_QUOTA_WINDOW_SECS` makes the cap a per-window budget that resets with the window. Without a window the cap is a lifetime total: on the in-memory and filesystem stores it clears when the host restarts, on PostgreSQL it persists in the database until the state is reset. Storage bytes, the object count and the deployed-verb count (`RESTACT_QUOTA_STORAGE_BYTES`, `RESTACT_QUOTA_OBJECTS`, `RESTACT_QUOTA_VERBS`) are never windowed; they cap what an owner holds, so deleting or overwriting objects, blobs or verbs frees budget. A deploy of a new route over the verb cap gets this `429`; redeploying an existing route is never refused. |
-| `429` | `quota` | `too many of this caller's verbs are executing; retry when one finishes` | The caller already has its maximum number of verbs running on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`; `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` for anonymous callers when authentication is configured). It carries `Retry-After: 1`; retry when one of the caller's calls finishes, or raise the cap. |
+| `429` | `quota` | `too many of this caller's requests are running on this node; retry when one finishes` | The caller already has its maximum number of verbs or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`; `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` for anonymous callers when authentication is configured). It carries `Retry-After: 1`; retry when one of the caller's calls finishes, or raise the cap. |
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
-| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512). |
+| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
 | `429` | `quota` | `too many requests from unauthenticated callers are in progress; retry later` | Authentication is configured and unauthenticated requests already hold their share of the request slots (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, half of `RESTACT_MAX_INFLIGHT` by default). The request did nothing, so retry after `Retry-After: 1`. A request with a bad or expired token counts as unauthenticated and can get this instead of a `401`. If your real clients are unauthenticated, raise the share or set it to `off`. |
 | `429` | `quota` | `the server's buffer for request bodies from unauthenticated callers is full; retry later` | The same, for the body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`, half of the budget by default). |
 | `503` | `unavailable` | `the server's buffer for request bodies is full; retry later` | The node's budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, 256 MiB by default) is taken by other uploads. The request did nothing, so retry after `Retry-After: 1`. If it recurs with little traffic, a few large uploads or stalled clients are holding the budget: raise it, or look for clients that send a body slowly. |
+| `503` | `unavailable` | `too many reads in progress; retry later` | Every blocking-read permit (`RESTACT_MAX_BLOCKING_READS`, 64 per node by default) stayed taken for 1 s. Listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event subscribes and a webhook delivery's reads before its signature check share it. Retry after `Retry-After: 1`. If it recurs with little traffic, slow store reads or a flood of dropped requests are holding the permits: check the store's latency first, then raise the limit. |
+| `429` | `quota` | `too many reads from unauthenticated callers are in progress; retry later` | The anonymous share of the same limit (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`, half by default) is full. Authenticated callers are not affected. |
 | `503` | `unavailable` | `the server's buffer for responses is full; retry later` | The node's budget for response bodies it holds for slow readers (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, 256 MiB by default) is taken by clients that have not read their large responses. A `GET` or `OPTIONS` that got this changed nothing, so retry after `Retry-After: 1`. A write whose response does not fit waits instead, and a wait past the request deadline is a `504` whose outcome is unknown; retry it with its `Idempotency-Key`. If it recurs, look for clients that read slowly or abandon downloads, or raise the budget. |
+| `503` | `unavailable` | `the server is fetching its identity provider's keys; retry later` | OIDC is configured and 256 requests are already waiting on one fetch of the identity provider's keys, each carrying a token whose `kid` the host does not hold (a new or rotated key, or a flood of made-up ones). The request did nothing, so retry after `Retry-After: 1`. The default anonymous share answers `429` before this, so it appears only where that share or the request cap was raised or turned off. If it recurs, check that the host can reach `RESTACT_OIDC_JWKS_URL`. |
 | `503` | `unavailable` | `too many concurrent event subscriptions`, `backing store is unreachable` | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. Retry later; the first case clears when a subscriber disconnects. |
 
 The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /v1/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:

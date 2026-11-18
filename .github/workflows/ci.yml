@@ -15,7 +15,7 @@
 #                              heavy because a test reads it). A
 #                              classify failure runs everything heavy. Docs-only PRs skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
-#                              `otel`, `postgres`, `plugins_e2e` and `mcp` (the last two gate suite entries, not
+#                              `otel`, `postgres`, `plugins_e2e`, `mcp` and `wasm_runner` (`plugins_e2e` and `mcp` gate suite entries, not
 #                              jobs). On a ready PR each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
@@ -28,7 +28,7 @@
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
-#                              (conformance, mcp) and both runners' native tests.
+#                              (conformance, mcp), both runners' native tests and the wasm-runner pair's clippy (its tests run in the `wasm-runner` job).
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
 #                              examples as REQUIRED steps, runs restactd's whole suite once
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, runs the
@@ -40,9 +40,10 @@
 #                              RESTACT_LANES (repo variable RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in
 #                              three concurrent lanes.
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
+#   wasm-runner    arc-restact heavy, needs lint-test: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
 #   otel           arc-restact heavy, needs lint-test: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
-# The three heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
+# The heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
 # anyway, so a clippy or unit-test failure now stops the ~70 minutes behind it for free.
 #
@@ -119,6 +120,7 @@ jobs:
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
       otel: ${{ steps.c.outputs.otel }}
+      wasm_runner: ${{ steps.c.outputs.wasm_runner }}
       postgres: ${{ steps.c.outputs.postgres }}
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
       mcp: ${{ steps.c.outputs.mcp }}
@@ -384,7 +386,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # restact-sdk, js-runner and py-runner are workspace-excluded, so the workspace clippy above skips them.
       # Native legs (no wasm target); the runners' cargo test steps are further down (restact#858).
-      - name: clippy + tests (restact-sdk with object,json) and clippy (js-runner, py-runner)
+      - name: clippy + tests (restact-sdk with object,json) and clippy (js-runner, py-runner, wasm-runner pair)
         run: make clippy-guests
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
       # default workspace clippy above does NOT compile it (ADR-0087 D2, review-
@@ -699,6 +701,7 @@ jobs:
             examples/js-runner -> target
             examples/obj-probe -> target
             examples/http-probe -> target
+            examples/demo -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
       # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites already
@@ -765,6 +768,9 @@ jobs:
       # and required, so a missing artifact fails the step instead of skipping every test.
       - name: Build obj-probe (for the binary reaction tests)
         run: cd examples/obj-probe && cargo component build --release
+      # postgres-test.sh's compile-ceiling phase deploys the demo in its isolation compile row.
+      - name: Build demo (for the compile-ceiling isolation row)
+        run: cd examples/demo && cargo component build --release
       - name: binary reaction tests against PostgreSQL (JS and obj-probe required)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
@@ -862,6 +868,62 @@ jobs:
       # binaries that mention otel (any case) or are adr0100_*; everything else runs without it in host-tests.sh (restact#873).
       - name: host tests (--features otel, narrowed, JS required)
         run: scripts/ci/otel-tests.sh
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
+
+  wasm-runner:
+    name: wasm-runner pair — tests (ADR-0162)
+    # The pair's native tests under both feature sets, then the harness against the built pair. Its own job, because a cold
+    # run (two LTO wasm32 Wasmtime builds, then a native Wasmtime + Cranelift harness) does not fit beside lint-test's 30 minutes.
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    needs: [classify, lint-test]
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.wasm_runner != 'false' }}
+    timeout-minutes: 40
+    steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
+      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
+      # public repository (docs/development.md, Pull requests). Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && runner.environment == 'self-hosted'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          shared-key: wasm-runner
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            examples/wasm-runner -> target
+            examples/wasm-runner/harness -> target
+      # The harness builds its four fixture verbs, so it needs cargo-component.
+      - name: Install cargo-component
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-component@0.21.1
+      - uses: ./.github/actions/node-toolchain
+      - name: wasm-runner tests (both feature sets, harness against the built pair)
+        run: make test-wasm-runner
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true

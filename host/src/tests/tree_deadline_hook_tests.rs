@@ -84,8 +84,8 @@ fn legs(runner: &str) -> Vec<Leg> {
         return v;
     };
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
-    crate::store::FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+    crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_exe(bin);

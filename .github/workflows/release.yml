@@ -370,9 +370,18 @@ jobs:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
-          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --no-images)
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --wasm-runner-sums runners/wasm-runner/SHA256SUMS --no-images)
           if [ "$EVENT" != push ]; then args+=(--dispatch); fi
           scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes-check.md"
+      # The calibration tables describe one pair; a nightly warns because the pair is re-calibrated after input changes land.
+      - name: the built wasm-runner pair is the calibrated pair
+        env:
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
+        run: |
+          set -eu
+          flag=()
+          if [ "$CHANNEL" = nightly ]; then flag=(--warn); fi
+          scripts/release/check-calibrated-pair.sh --sums runners/wasm-runner/SHA256SUMS --results examples/wasm-runner/calibration/results.json "${flag[@]}"
       # The plugin bootstrap pins these checksums. All three targets exist only in a public run.
       - name: the pins updater parses checksums.txt, and its hashes are the tarballs'
         if: ${{ github.repository_id != '1255628624' }}
@@ -493,7 +502,7 @@ jobs:
           FULL: ${{ needs.image.outputs.full }}
         run: |
           set -eu
-          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS)
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --wasm-runner-sums runners/wasm-runner/SHA256SUMS)
           if [ "$PUBLISH_APPROVED" = true ]; then
             args+=(--image-slim "$SLIM" --image-full "$FULL")
           else

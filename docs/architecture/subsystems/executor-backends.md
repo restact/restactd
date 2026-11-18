@@ -6,6 +6,9 @@ sources:
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
   - path: host/src/worker.rs
+  - path: host/src/compile_cache/instance.rs
+  - path: host/src/compile_cache/slots.rs
+  - path: host/src/compile_cache/markers.rs
   - path: host/src/boot.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
@@ -55,11 +58,24 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
+  **A worker's cache-miss compile** runs in the memory-capped compile child, never in the worker. The parent hands
+  the worker its resolved compile limits, the pool size, its instance id and the request's deadline in `WireRequest`
+  (`compile`), and `worker_command` removes every `RESTACT_COMPILE_*` variable, so the worker's own environment
+  decides none of it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
+  isolation host: at boot the parent makes a random instance id and the directories `slots/<id>/` and `refused/<id>/`
+  under the compile-cache root, and holds an exclusive lock on `slots/<id>/alive` for its life. The parent's
+  scheduler and every worker take one of the `compile-<i>.lock` files in that directory before a compile (a
+  non-blocking `flock` polled every 10 ms, freed by the kernel if the holder dies), and a worker re-checks the cache
+  after it has a slot. A refusal of a stored component is a small marker file under `refused/<id>/`, named by the
+  tuple's hex, with the in-process cache's lifetimes. A boot removes another instance's directories only when its
+  `alive` lock is free and the file is more than a minute old. Hosts that share a root therefore never share a pool
+  (ADR-0164 D4; `compile_cache/{instance,slots,markers}.rs`).
+
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
-(`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
+(`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
-fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`locks/stripe.key` under
+fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store/locks/stripe.key` under
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
@@ -88,7 +104,7 @@ class, because a killed worker cannot report what it wrote.
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
   both derived, written under the index flock and rebuilt at boot. A live checkpoint creates
-  `locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
+  `store/locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
   advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
@@ -111,7 +127,7 @@ the shared rules: the holder token, the caps, and `ReplayTable`, the exact in-me
 own cap is tested before the host's, and an identity already present answers before either.
 
 - **Mem:** a `ReplayTable` under a mutex. A pending claim never lapses; it ends with its outcome.
-- **Fs:** the same table plus `webhook-replay.log` (`host/src/webhook_replay_fs.rs`), loaded and
+- **Fs:** the same table plus `webhook-replay.log` at the data-directory root (`host/src/webhook_replay_fs.rs`), loaded and
   compacted when the parent builds its `SharedState`, never in `FsStore::open`, so a worker leaves it alone.
   Pending claims are not written, so a restart forgets them.
 - **PostgreSQL:** the `webhook_replay` table (migrations 0019 and 0020). Every time is the database's `now()`:

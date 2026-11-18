@@ -61,6 +61,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio", "
 http-body = "1"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["full"] }
+# `CancellationToken`, the type of an MCP call's `RequestContext::ct`; already in the tree through rmcp, adds no crate.
+tokio-util = { version = "0.7", default-features = false }
 # Outer request timeout and a global in-flight cap so slow verbs can't saturate the blocking pool.
 tower = { version = "0.5", features = ["limit"] }
 # Only `cors::CorsLayer` is used; it derives `Vary` from the config, so this host emits `Vary: origin` alone.
@@ -129,6 +131,8 @@ ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip
 ring = "0.17"
 # Spec-correct URL parsing for `redact_url` (ADR-0100 D10); already in the tree, adds no crate.
 url = "2.5.8"
+# General categories for the Content-Disposition file name rule.
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
 # Zeroize-on-drop secret values (ADR-0087); already in the tree, adds no crate.
 zeroize = { version = "1", features = ["serde"] }

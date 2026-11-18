@@ -71,6 +71,9 @@ mint() {
   printf '%s.%s.%s' "$h" "$p" "$s"
 }
 
+# mint_sub <subject> -> a token with a day's lifetime; the host refuses an HS256 token with no exp or one past its cap.
+mint_sub() { mint "{\"sub\":\"$1\",\"exp\":$(( $(date +%s) + 86400 ))}"; }
+
 # --- plain curl helpers against the REST:ACT host (seeding + direct HTTP assertions) ----------
 
 # req <METHOD> <URL> [DATA] [BEARER] -> sets RC (status) and BODY.

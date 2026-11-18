@@ -17,7 +17,7 @@ NIGHTLY_CRON = '23 6 * * 1'
 PRIVATE_ID = '1255628624'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
 # change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = '551ca2a9db1fbf1faca1a1ca6a77863213940573c71156bba9322abc824b9653'
+PUBLISH_FROZEN_SHA256 = '5630f17442b4f7cca3413c1b966846ddb19e463283c1f56f560f79b729987f96'
 ROUTED = "${{ github.repository_id == '1255628624' && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
 RETENTION = "${{ github.repository_id == '1255628624' && 1 || 7 }}"
@@ -438,6 +438,29 @@ def check_release_r1(t, d):
     for x in steps(jobs['verify']):
         if str(x.get('uses', '')).startswith('actions/upload-artifact@') and 'notes' in str((x.get('with') or {}).get('path')):
             out.append('R35-NOTES verify: must not upload notes')
+    # The release notes print the WebAssembly runner's hashes, so every notes.sh call needs its sums file.
+    wn = [(n, x) for n in ('verify', 'publish') for x in steps(jobs[n]) if 'notes.sh' in x.get('run', '')]
+    if not any(n == 'verify' for n, _ in wn):
+        out.append('R36-WASM-SUMS verify: must run notes.sh')
+    for n, x in wn:
+        if '--wasm-runner-sums runners/wasm-runner/SHA256SUMS' not in x['run']:
+            out.append(f'R36-WASM-SUMS {n}: notes.sh must be given --wasm-runner-sums runners/wasm-runner/SHA256SUMS')
+    # The calibration tables describe one pair: verify fails a release whose built pair differs, and only a nightly may warn.
+    cp = [x for x in steps(jobs['verify']) if 'check-calibrated-pair.sh' in x.get('run', '')]
+    if len(cp) != 1:
+        out.append('R54-CAL-PAIR verify: must have exactly one step running scripts/release/check-calibrated-pair.sh')
+    else:
+        x, r = cp[0], cp[0]['run']
+        for arg in ('--sums runners/wasm-runner/SHA256SUMS', '--results examples/wasm-runner/calibration/results.json'):
+            if arg not in r:
+                out.append(f'R54-CAL-PAIR verify: check-calibrated-pair.sh must be given {arg}')
+        nightly_only = 'if [ "$CHANNEL" = nightly ]; then flag=(--warn); fi'
+        if nightly_only not in r or '--warn' in r.replace(nightly_only, '') or '"${flag[@]}"' not in r:
+            out.append('R54-CAL-PAIR verify: --warn may only be set under `if [ "$CHANNEL" = nightly ]` and passed as "${flag[@]}"')
+        if (x.get('env') or {}).get('CHANNEL') != '${{ needs.preflight.outputs.channel }}':
+            out.append('R54-CAL-PAIR verify: the check step needs CHANNEL: ${{ needs.preflight.outputs.channel }} in env')
+        if 'continue-on-error' in x or 'if' in x:
+            out.append('R54-CAL-PAIR verify: the check step must run on every channel and must not continue-on-error')
     return out
 
 
@@ -809,6 +832,8 @@ def _sub_runs(job, old, new):
     return hit
 
 
+_is_calpair = lambda x: 'check-calibrated-pair.sh' in x.get('run', '')
+
 # (name, mutator over a deep copy of the REAL parsed release.yml, rule that must report). A row passes only
 # when the unmutated file is clean for that rule (else the mutant cannot be told apart) and the mutant
 # is reported. `mutator` returns False when the mutation could not be applied (the feature is absent).
@@ -825,6 +850,13 @@ REAL_MUTANTS = [
     ('a build version from github.ref_name', lambda d: _build_version(d, '${{ github.ref_name }}'), 'R26-VERSION-SRC'),
     ('a build version from github.event.inputs.version', lambda d: _build_version(d, '${{ github.event.inputs.version }}'), 'R26-VERSION-SRC'),
     ('publish: notes without --no-images', lambda d: _sub_runs(d['jobs']['publish'], '--no-images', ''), 'R35-NOTES'),
+    ('verify: notes without --wasm-runner-sums', lambda d: _sub_runs(d['jobs']['verify'], ' --wasm-runner-sums runners/wasm-runner/SHA256SUMS', ''), 'R36-WASM-SUMS'),
+    ('publish: notes without --wasm-runner-sums', lambda d: _sub_runs(d['jobs']['publish'], ' --wasm-runner-sums runners/wasm-runner/SHA256SUMS', ''), 'R36-WASM-SUMS'),
+    ('verify: the calibrated-pair step deleted', lambda d: d['jobs']['verify']['steps'].pop(_find(d['jobs']['verify'], _is_calpair)), 'R54-CAL-PAIR'),
+    ('verify: --warn made unconditional', lambda d: _step_sub(d['jobs']['verify'], _is_calpair, 'if [ "$CHANNEL" = nightly ]; then flag=(--warn); fi', 'flag=(--warn)'), 'R54-CAL-PAIR'),
+    ('verify: --results dropped from the calibrated-pair step', lambda d: _step_sub(d['jobs']['verify'], _is_calpair, ' --results examples/wasm-runner/calibration/results.json', ''), 'R54-CAL-PAIR'),
+    ('verify: the calibrated-pair step continues on error', lambda d: next(x for x in d['jobs']['verify']['steps'] if _is_calpair(x)).__setitem__('continue-on-error', True), 'R54-CAL-PAIR'),
+    ('verify: the calibrated-pair step skipped for a release', lambda d: next(x for x in d['jobs']['verify']['steps'] if _is_calpair(x)).__setitem__('if', "${{ needs.preflight.outputs.channel == 'nightly' }}"), 'R54-CAL-PAIR'),
     ('verify: writing notes into assets', lambda d: _add_step(d['jobs']['verify'], {'run': 'scripts/release/notes.sh > assets/notes.md'}), 'R35-NOTES'),
     ('permissions: write-all on a job is a rule violation, not a crash', lambda d: d['jobs']['build-hosted'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),
     ('permissions: write-all on publish', lambda d: d['jobs']['publish'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),

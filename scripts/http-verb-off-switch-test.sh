@@ -129,7 +129,7 @@ matrix() {
 
   say "[$p] a record planted without the stamp is refused and hidden the same way"
   stop_host
-  python3 - "$DATA/deployments.json" <<'PY'
+  python3 - "$DATA/store/deployments.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 recs = json.load(open(p))
