@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0172 — A runtime bound on the disk compile cache
 
+**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** under process isolation D5's cap, pins and `read_only` are no longer handed to workers, and D8's workers no longer delete entries or temporary files; the server alone keeps the bound.
+
 **Status.** Accepted 2026-11-12 by Christopher Byrd. D9 was amended on 2026-11-13 by Christopher Byrd: a lazy miss compiles in the compile child (ADR-0164), outside the component-cache guard. **Amends:** ADR-0119, in four places: D4's write (and its "a
 failed write is logged at debug level"), D6's boot sweep, D8's account of what a worker does to the directory, and the
 residual-risk bullet on growth between boots. **Feature token:** none; this is a host resource limit, with no discovery
@@ -192,6 +194,8 @@ and only then registers the Python runner, so a pass in between could evict a ne
 record names yet. While held, writes take the lock and keep the total exact but never evict, and an unpinned write writes
 only when it fits, since the seeding writes fire lifecycle hooks that users may have registered on the seeded paths.
 
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation the server no longer hands a worker the cap, the pin set or `read_only`; pins act in the server, which serves the runners from its memo.
+
 **D6 — The boot sweep becomes the boot pass.** `CompileCacheConfig::sweep` keeps its stale-fingerprint part, in the server
 only: it removes foreign directories whose newest file is over 30 days old, and now also empties and removes a foreign
 directory's `inflight/`, descriptor-relative and without following a link (an `inflight` that is a symlink is unlinked,
@@ -228,6 +232,8 @@ line), already written, being written by another process, no time for a pass and
 There is no metric. No compile-cache metric exists, and adding an OpenTelemetry counter would add a documented surface.
 Counters for tests (`evicted`, `evicted_bytes`, `passes`, `reclaimed`, `skipped_by_reason`) are test-only.
 
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* a worker deletes no entry or temporary file; the server alone keeps the bound, so the per-process log lines come from the server.
+
 **D9 — Code seams.** `CompileCache::store(path, hex, sealed, ctx)` is the only path to the entry write, and runs D2's
 three steps. `StoreCtx` carries the wait budget (a deploy's or a call's) and what the caller saw, a miss or a rejected
 entry; a rejected entry skips the "already written" check so that a bad entry is still replaced. `lookup_entry` gets D1's
@@ -249,7 +255,7 @@ Amended 2026-11-13 (restactd#1386): with a compile child installed, a lazy miss 
 |---|---|
 | D4 | The write is D2's protocol, with its temporary file in `inflight/`. "A failed write is logged at debug level and otherwise ignored" is corrected: a skipped write warns once per entry path in the server and logs at debug in a worker, as the code already does. |
 | D6 | The current-fingerprint part of the boot sweep becomes the boot pass, run after the bootstrap, and the stale-directory removal also removes `inflight/`. |
-| D8 | Workers now delete entries and temporary files under the lock, as well as read and write. |
+| D8 | Workers now delete entries and temporary files under the lock, as well as read and write ([ADR-0180](0180-workers-hold-no-compile-cache-key.md): under process isolation workers touch none of these). |
 | Residual risk | "Between boots, growth is bounded only by the distinct components compiled" is replaced by this decision's bound. |
 
 ## Alternatives considered
