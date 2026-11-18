@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [173]
 summary: >-
   On a pairwise host, set-subject and set-subject-at are refused 403 forbidden unless the frame is on a chain
