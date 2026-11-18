@@ -31,10 +31,10 @@ fn build_script() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let host = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        // Built under a per-process name, then renamed over one fixed name under target/, so a run
-        // never leaves a binary in the system temp dir and concurrent runs never exec a half-written file.
+        // One copy under target/, renamed into place so a concurrent run never execs a half-written
+        // file. The per-process name has no dot: rustc names its intermediate objects after the stem.
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let tmp = dir.join(format!("build-script-t3.{}", std::process::id()));
+        let tmp = dir.join(format!("build-script-t3-{}", std::process::id()));
         let out = dir.join("build-script-t3");
         let o = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
             .current_dir(&host)

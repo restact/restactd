@@ -2138,7 +2138,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     const PLANTED: &str = "SECRET-VALUE-SENTINEL-sk-1122334455";
     let (layer, _guard) = install_capture();
 
-    // Removed on drop, so a run leaves nothing behind in the temp dir.
+    // Removed on drop.
     let tmp = crate::secrets::test_dirs::private_tempdir();
     let file = tmp.path().join("secrets.json");
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");

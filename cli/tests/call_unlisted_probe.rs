@@ -26,7 +26,7 @@ async fn host(options: (u16, &'static str), other: u16) -> MockHost {
 }
 
 fn call(url: &str, extra: &[&str]) -> (Option<i32>, String) {
-    // One reused dir under target/, so runs leave nothing behind in the system temp dir.
+    // One reused dir under target/.
     let work = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("restact-139");
     std::fs::create_dir_all(&work).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_restact"))
