@@ -151,6 +151,30 @@ if [ -z "$(ls -A "$TMP/t")" ]; then ok "--check leaves nothing behind in TMPDIR"
 run "$GOOD"
 if [ "$RC" -eq 0 ]; then ok "no argument means --check"; else bad "no argument means --check" "rc=$RC stderr=[$ERR]"; fi
 
+# ---- TMPDIR inside a git work tree (restactd#1680) ---------------------------------------------------------
+# git apply run in a temp dir under a repository resolves the patch paths against that repository, so the
+# check must not depend on where the caller's TMPDIR lives.
+mkdir -p "$TMP/envrepo/tmp"; ( cd "$TMP/envrepo" && git init -q . ) && printf "tmp/\n" > "$TMP/envrepo/.gitignore"
+run_in_repo_tmp() { # run_in_repo_tmp DIR -> OUT ERR RC, with TMPDIR inside a git work tree
+  OUT="$(cd "$1/repo" && TMPDIR="$TMP/envrepo/tmp" QUICKJS_VENDOR_DIR=quickjs QUICKJS_VENDOR_MANIFEST=manifest \
+    QUICKJS_VENDOR_CRATE="$1/pristine.crate" "$S" --check 2>"$TMP/err")"
+  RC=$?; ERR="$(cat "$TMP/err")"
+}
+# The real series carries git-style `diff --git` headers; inside a repository git apply skips such a patch
+# (its path is resolved against the enclosing repo), so the fixture uses them too.
+gitstyle() { printf 'From: selftest\n\nUpstream: none yet\nLicense: MIT\n---\ndiff --git a/quickjs.c b/quickjs.c\n%s\n' "$PATCH_BODY" > "$1/repo/quickjs/patches/0001-one-line.patch"; commit "$1"; }
+fresh; gitstyle "$TMP/m"
+run "$TMP/m" --check
+if [ "$RC" -eq 0 ]; then ok "a git-style series passes --check with TMPDIR outside any repo"; else bad "a git-style series passes --check with TMPDIR outside any repo" "rc=$RC stderr=[$ERR]"; fi
+run_in_repo_tmp "$TMP/m"
+if [ "$RC" -eq 0 ] && ! printf '%s%s' "$OUT" "$ERR" | grep -qi 'differs'; then ok "--check passes on a good tree when TMPDIR is inside a git work tree"
+else bad "--check passes on a good tree when TMPDIR is inside a git work tree" "rc=$RC stderr=[$ERR]"; fi
+fresh; gitstyle "$TMP/m"; echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"; commit "$TMP/m"
+run_in_repo_tmp "$TMP/m"
+if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -q 'quickjs\.c'; then ok "--check still fails on an edited vendored file when TMPDIR is inside a git work tree"
+else bad "--check still fails on an edited vendored file when TMPDIR is inside a git work tree" "rc=$RC stderr=[$ERR]"; fi
+if [ -z "$(ls -A "$TMP/envrepo/tmp")" ]; then ok "--check leaves nothing behind in a TMPDIR inside a git work tree"; else bad "--check leaves nothing behind in a TMPDIR inside a git work tree" "$(ls -A "$TMP/envrepo/tmp")"; fi
+
 # ---- the tree is not pristine + series -------------------------------------------------------------------
 fresh; echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"; commit "$TMP/m"
 refused "an edited vendored file (committed) fails" 1 'quickjs\.c'
