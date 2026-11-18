@@ -20,7 +20,8 @@
 # restactd on: do not hand-run a suite on those (run-host's 9180 is in no block). RESTACT_LANES_PORTS overrides. After every
 # entry the lane's ports are cleaned port-scoped (scripts/lib/test-host.sh, never pkill -f).
 # A lane never stops at its first failure; the exit status is non-zero if any entry failed or did not run.
-# shortcut: no setsid; GNU timeout puts the entry in its own process group and kills it, which is enough on Linux CI.
+# Each entry runs in its own session (setsid, else timeout's own process group), so a restactd it leaked can be
+# reaped by process group: an isolating host is non-dumpable, which hides it from the port-scoped cleanup (ADR-0178).
 # shellcheck disable=SC2034  # LANE_PORTS is also read by scripts/ci/test-lanes.sh
 LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"
 LANE_PORTS="${RESTACT_LANES_PORTS:-$LANE_PORTS}"   # override (the runner self-tests use unused high ports)
@@ -84,10 +85,30 @@ throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
 }
 HAVE_CG=0; [ -r /sys/fs/cgroup/cpu.stat ] && HAVE_CG=1
 
-exec_entry() { # index port dir
-  # $TO is deliberately unquoted: it is "timeout --kill-after=30 N" or empty.
+# --wait is util-linux's; a setsid without it (or none) leaves the entry in the runner's group and only the port is reaped.
+SETSID=""; if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then SETSID="setsid --wait"; fi
+
+exec_entry() { # index port dir; the entry's exit status, after reaping what it leaked
+  # $SETSID and $TO are deliberately unquoted: each is a command prefix or empty.
+  # The entry is not a process-group leader in a script, so setsid execs in place: the pid is the group id.
   # shellcheck disable=SC2086
-  ( cd "$ROOT" && RESTACT_TEST_PORT="$2" TMPDIR="$3/tmp" $TO bash -c "${CMD[$1]}" ) </dev/null
+  ( cd "$ROOT" && RESTACT_TEST_PORT="$2" TMPDIR="$3/tmp" exec $SETSID $TO bash -c "${CMD[$1]}" ) </dev/null &
+  local spid=$! rc
+  wait "$spid"; rc=$?
+  [ -z "$SETSID$TO" ] || reap_entry_group "$spid"   # without either, no new group was made: never reap the runner's own
+  return "$rc"
+}
+
+# reap_entry_group PGID : SIGKILL any restactd* left in the entry's process group. Matching on pgid and
+# command name works for a non-dumpable process, which no port lookup can see.
+reap_entry_group() {
+  local g="$1" own pid left
+  [ -n "$g" ] || return 0
+  own="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')"
+  [ "$g" != "$own" ] || return 0
+  left="$(ps -eo pid=,pgid=,stat=,comm= 2>/dev/null | awk -v g="$g" '$2 == g && $3 !~ /^Z/ && $4 ~ /^restactd/ {print $1}')"
+  [ -n "$left" ] || return 0
+  for pid in $left; do echo "lanes: reaping leaked restactd pid $pid (process group $g)"; kill -KILL "$pid" 2>/dev/null; done
 }
 
 run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}

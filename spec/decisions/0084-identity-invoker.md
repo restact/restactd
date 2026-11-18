@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0084 — `identity.invoker()`: the host-asserted frame originator, under a deploy-time grant (feature `identity-invoker`)
 
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): `invoker()` returns the pairwise form of the originator over the frame's verb owner unless the operator discloses (`identity-real`).
+
 ## Context
 
 Inside a `runs_as=owner` frame ([ADR-0044](0044-runs-as-owner.md)) a verb sees its owner as

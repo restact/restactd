@@ -56,6 +56,11 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 exact() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
+# A verb reads a principal as a pairwise identifier, never the real name (ADR-0173 D4): relations, not literals.
+jf() { python3 -c 'import sys,json; v=json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$1"; }
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
+same() { [ "$2" = "$3" ] && ok "$1" || bad "$1 — '$2' vs '$3'"; }
+differ() { [ "$2" != "$3" ] && ok "$1" || bad "$1 — both are '$2'"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
@@ -593,6 +598,19 @@ identity_matrix() {
   dep "[$p] deploy idn:both" 'idn:both' action 'def invoke(i):
     return {"actor": caller.actor(), "invoker": caller.invoker()}'
   exact "[$p] with no delegation and no grant both read None" '{"actor":null,"invoker":null}' -X POST --data x "$B/v1/idn:both"
+  say "[$p] caller.subject_kind() and obj.set_subject* link (ADR-0173 D6/D7)"
+  dep "[$p] deploy idn:kind" 'idn:kind' action 'def invoke(i):
+    r = {"kind": caller.subject_kind()}
+    for n, f in (("set", lambda: obj.set_subject("who")), ("setat", lambda: obj.set_subject_at("other/1", "who"))):
+        try:
+            f()
+            r[n] = "ok"
+        except Exception as e:
+            r[n] = "nosubject" if "no subject to write" in str(e) else "ERR:" + str(e)
+    return r'
+  body "[$p] subject_kind reads pairwise on a host that does not disclose (ADR-0173 D1)" '"kind":"pairwise"' -X POST --data x "$B/v1/idn:kind"
+  body "[$p] set_subject by the anonymous caller passes the write checks, then refuses: no subject (ADR-0173 D7)" '"set":"nosubject"' -X POST --data x "$B/v1/idn:kind"
+  body "[$p] set_subject_at by the anonymous caller refuses the same way" '"setat":"nosubject"' -X POST --data x "$B/v1/idn:kind"
 }
 
 [ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
@@ -735,21 +753,39 @@ else
   # path: the principal switches under runs_as=owner, the bound object does not.
   dep "alice deploys rao/{id}:where runs_as=owner" 'rao/%7Bid%7D:where' function 'def invoke(i):
     return {"p": obj.path(), "as": caller.subject()}' '&runs_as=owner&exec=public'
-  exact "bob's invoke runs as alice but reads rao/x1" '{"p":"rao/x1","as":"alice"}' "${BOB[@]}" "$B/v1/rao/x1:where"
-  exact "alice's own invoke reads rao/x2"             '{"p":"rao/x2","as":"alice"}' "${A[@]}"  "$B/v1/rao/x2:where"
+  dep "alice deploys rao/{id}:plain (no switch)" 'rao/%7Bid%7D:plain' function 'def invoke(i):
+    return {"p": obj.path(), "as": caller.subject()}' '&exec=public'
+  r1=$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:where"); r2=$(curl -gs "${A[@]}" "$B/v1/rao/x2:where"); rp=$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:plain")
+  same "bob's invoke reads rao/x1" 'rao/x1' "$(jf p <<<"$r1")"
+  same "alice's own invoke reads rao/x2" 'rao/x2' "$(jf p <<<"$r2")"
+  is_pw "bob's switched frame reads a pairwise identifier" "$(jf as <<<"$r1")"
+  same "bob's switched frame reads what alice reads" "$(jf as <<<"$r2")" "$(jf as <<<"$r1")"
+  is_pw "bob's unswitched call reads a pairwise identifier" "$(jf as <<<"$rp")"
+  differ "control: bob unswitched reads other than the owner's frame" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
 
   # invoker: the real caller under a switched frame, only with the grant.
   INV='def invoke(i):
     return {"subj": caller.subject(), "inv": caller.invoker()}'
   dep "alice deploys inv:who (runs_as=owner, invoker=1)" 'inv:who' action "$INV" '&exec=public&runs_as=owner&invoker=1'
   dep "alice deploys inv:whoUngranted (runs_as=owner)"   'inv:whoUngranted' action "$INV" '&exec=public&runs_as=owner'
-  exact "bob triggers alice's granted verb: subject alice, invoker bob" '{"subj":"alice","inv":"bob"}' "${BOB[@]}" -X POST --data x "$B/v1/inv:who"
-  exact "the SAME script without the grant reads invoker None"         '{"subj":"alice","inv":null}'  "${BOB[@]}" -X POST --data x "$B/v1/inv:whoUngranted"
-  # actor: no delegation anywhere, so None, whoever calls.
   dep "alice deploys act:who" 'act:who' action 'def invoke(i):
     return {"s": caller.subject(), "a": caller.actor()}' '&exec=public'
-  exact "alice's own call: actor None" '{"s":"alice","a":null}' "${A[@]}"   -X POST --data x "$B/v1/act:who"
-  exact "bob's own bearer: actor None" '{"s":"bob","a":null}'   "${BOB[@]}" -X POST --data x "$B/v1/act:who"
+  g=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/inv:who"); ga=$(curl -gs "${A[@]}" -X POST --data x "$B/v1/inv:who")
+  u=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/inv:whoUngranted"); pb=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/act:who")
+  is_pw "bob triggers alice's granted verb: subject is pairwise" "$(jf subj <<<"$g")"
+  is_pw "...and the invoker is pairwise" "$(jf inv <<<"$g")"
+  same "...the subject is what alice reads of her own verb" "$(jf subj <<<"$ga")" "$(jf subj <<<"$g")"
+  differ "...the invoker is not the switched subject" "$(jf inv <<<"$g")" "$(jf subj <<<"$g")"
+  same "...the invoker is what bob reads of an alice-owned verb" "$(jf s <<<"$pb")" "$(jf inv <<<"$g")"
+  same "the SAME script without the grant reads the same subject" "$(jf subj <<<"$g")" "$(jf subj <<<"$u")"
+  same "...and invoker None" '' "$(jf inv <<<"$u")"
+  # actor: no delegation anywhere, so None, whoever calls.
+  aw=$(curl -gs "${A[@]}" -X POST --data x "$B/v1/act:who"); bw=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/act:who")
+  is_pw "alice's own call reads a pairwise subject" "$(jf s <<<"$aw")"
+  same "alice's own call: actor None" '' "$(jf a <<<"$aw")"
+  is_pw "bob's own bearer reads a pairwise subject" "$(jf s <<<"$bw")"
+  same "bob's own bearer: actor None" '' "$(jf a <<<"$bw")"
+  differ "alice and bob read different identifiers of one owner's verb" "$(jf s <<<"$aw")" "$(jf s <<<"$bw")"
 
   # query ACL parity: a non-owner neither sees the row nor gets an oracle through a predicate.
   dep "alice deploys q:one" 'q:one' function "$Q_ONE" '&exec=public'

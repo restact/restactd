@@ -87,7 +87,7 @@ per-tenant quota.
   `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
 - **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`,
   `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
-  `subject`/`is_anonymous`/`roles`/`scopes`/`groups`/`claim` (run-as-caller identity),
+  `subject`/`is_anonymous`/`roles`/`scopes`/`groups`/`claim` (run-as-caller identity; REAL values — a native verb is the host's own code, unlike an uploaded verb, which reads pairwise ids by default, ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),
   `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
 - **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
@@ -107,9 +107,9 @@ The host rejects a presented-but-invalid credential with `401` before the handle
 
 - **Build the `HostBuilder` deterministically.** Under `RESTACT_ISOLATION=process` the
   per-request worker **re-execs your binary**, re-runs `main`, and rebuilds the same builder.
-  Native verbs must resolve identically in parent and worker. Reading env vars to decide what
-  to register is fine (the worker inherits them); registering on a random seed or wall-clock
-  is **not** — it would make the worker diverge.
+  Native verbs must resolve identically in parent and worker. The worker receives only an allowlisted
+  environment, so decide what to register from code or from allowlisted variables, and never
+  from a random seed or the wall-clock — either would make the worker diverge.
 - **Call `restactd::run` before `main` writes to stdout.** Compiles of uploaded Wasm run in your binary re-executed with
   `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
   `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.

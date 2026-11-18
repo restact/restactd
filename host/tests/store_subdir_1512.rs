@@ -2,9 +2,9 @@
 //! worker can be granted that one directory and nothing else of the data dir. Black-box: the real
 //! `restactd` binary, as a server and as the one-shot checkpoint/restore commands.
 //!
-//! Everything but `locks/data-dir.lock` and the parent-only `webhook-replay.log` belongs under
-//! `store/`; the format stamp is `restact-fsstore/2`; a root-level `format.json` is the old layout and
-//! is refused, not migrated. Needs the word-count Wasm example (`RESTACT_REQUIRE_DEMO=1` turns a
+//! Everything but `locks/data-dir.lock`, the parent-only `webhook-replay.log` and the parent-only
+//! `identity.key` belongs under `store/`; the format stamp is `restact-fsstore/2`; a root-level
+//! `format.json` is the old layout and is refused, not migrated. Needs the word-count Wasm example (`RESTACT_REQUIRE_DEMO=1` turns a
 //! missing one into a failure). Run: `cargo test -p restactd --test store_subdir_1512`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
@@ -284,17 +284,17 @@ fn seed(wasm: &[u8], dir: &Path, value: &str, env: &[(&str, &str)]) {
 }
 
 /// The layout every Fs data dir has: nothing outside `store/` but `locks/data-dir.lock` and the
-/// parent-only replay log.
+/// parent-only replay log and identity key.
 fn assert_layout(d: &Path, isolated: bool) {
     let all = walk(d);
     let stray: Vec<&String> = all
         .iter()
         .filter(|p| {
             // `pre-restore-<ts>/` is the replaced directory a restore keeps for the operator (ADR-0125 D3).
-            !(p.starts_with("pre-restore-") || p.starts_with("store/") || p.as_str() == "store/" || p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock" || p.as_str() == "webhook-replay.log")
+            !(p.starts_with("pre-restore-") || p.starts_with("store/") || p.as_str() == "store/" || p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock" || p.as_str() == "webhook-replay.log" || p.as_str() == "identity.key")
         })
         .collect();
-    assert!(stray.is_empty(), "files outside store/ (only locks/data-dir.lock and webhook-replay.log may be): {stray:?}\nall: {all:?}");
+    assert!(stray.is_empty(), "files outside store/ (only locks/data-dir.lock, webhook-replay.log and identity.key may be): {stray:?}\nall: {all:?}");
     let locks: Vec<&String> = all.iter().filter(|p| p.starts_with("locks/")).collect();
     assert!(locks.iter().all(|p| p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock"), "locks/ holds only the data-dir lock: {locks:?}");
     let stamp = read_json(&d.join("store/format.json"));
@@ -309,6 +309,7 @@ fn assert_layout(d: &Path, isolated: bool) {
         assert!(all.iter().any(|p| p == "store/locks/stripe.key"), "the stripe seed lives under store/locks/: {all:?}");
     }
     assert!(!all.iter().any(|p| p == "store/webhook-replay.log"), "the replay log is parent-only, not in store/: {all:?}");
+    assert!(!all.iter().any(|p| p == "store/identity.key"), "the identity key is parent-only, not in store/: {all:?}");
 }
 
 // ---- 1, 2: layout, in-process and with a worker --------------------------------------------------
@@ -319,6 +320,8 @@ fn layout_in_process() {
     let d = private_tempdir::private_tempdir();
     seed(&wasm, d.path(), "v", INPROC);
     assert_layout(d.path(), false);
+    assert!(d.path().join("identity.key").is_file(), "the server put the identity key at the data-directory root");
+    assert!(d.path().join("store/identity.key-id").is_file(), "and its id in store/");
 }
 
 /// The invocation ran in a worker, which opens the store through `RESTACT_DATA_DIR`: a worker that

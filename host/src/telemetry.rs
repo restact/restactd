@@ -8,9 +8,10 @@
 //!
 //! This is, and will remain, **the ONE module that ever knows OpenTelemetry
 //! exists** (D1). No other file in this crate may spell an `OTEL_`-prefixed
-//! name (pinned by a structural test), except `process_exec.rs`'s worker-spawn
-//! `env_remove` block, which is defence in depth, not the mechanism — the
-//! mechanism is `is_worker()` below, D9's single accessor.
+//! name (pinned by a structural test); `process_exec.rs` names them in test-only
+//! code alone, because a worker starts from `env_clear` plus an allowlist
+//! (D9), which is defence in depth, not the mechanism — the mechanism is
+//! `is_worker()` below, D9's single accessor.
 
 use std::sync::Mutex;
 

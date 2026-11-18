@@ -24,6 +24,7 @@ fn build_worker_executor(
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
     wasi_limits: wasi_limits::WasiLimits,
+    identity: crate::identity::IdentityConfig,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
@@ -34,7 +35,7 @@ fn build_worker_executor(
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -48,7 +49,7 @@ fn build_worker_executor(
     )?;
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits)
 }
 
 /// The monotonic instant of a unix-epoch millisecond time; a past one is now.
@@ -87,6 +88,9 @@ pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
 /// carries the embedder's native verbs so they resolve here as in the parent.
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     use std::io::{Read, Write};
+
+    // Non-dumpable before anything is read, stdin included (ADR-0178).
+    boot::apply_worker_dumpable()?;
 
     // The ancestor-creation guard's switch comes from the parent only; a worker without it is a
     // broken spawn and refuses to start (stderr only: stdout carries the response).
@@ -150,13 +154,31 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if !req.blob_scope.is_empty() {
             store::set_worker_blob_scope(&req.blob_scope);
         }
+        // ADR-0173 D8: the identity config comes from the request, never from the store or the environment. A
+        // request without it leaves the worker keyless and not disclosing, so `subject()` traps.
+        let identity = crate::identity::IdentityConfig {
+            key: match req.identity_key_b64.as_ref() {
+                None => None,
+                // A key that does not decode to 32 bytes is a broken request, not a keyless one: refuse it.
+                Some(k) => {
+                    let raw = zeroize::Zeroizing::new(process_exec::unb64(k.as_str()));
+                    let key = <[u8; 32]>::try_from(&raw[..]).map_err(|_| anyhow::anyhow!("the request's identity key is not 32 bytes of base64"))?;
+                    Some(zeroize::Zeroizing::new(key))
+                }
+            },
+            disclose_real: req.identity_disclose_real,
+            claims: req.identity_claims.clone(),
+        };
         let cache_root = compile_cache.as_ref().map(|c| c.root().to_path_buf());
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity)?;
         if let Some(c) = &req.compile {
             let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
             install_worker_compile(&mut exec, root, c).map_err(|m| anyhow::anyhow!(m))?;
         }
         exec.set_ancestry_guard(ancestry_guard);
+        // The worker holds neither the egress nor the secrets settings; the parent's resolved values are
+        // the only source, so a verb's writes meet the same born-governed and mount rules as in process.
+        exec.adopt_worker_hand_over(req.egress_connector_prefix.clone(), req.secrets_mount_pattern.clone());
         if let Some(ms) = req.deadline_unix_ms {
             exec.set_compile_cache_deadline(ms);
         }
