@@ -768,6 +768,17 @@ pub struct Query {
     pub limit: usize,
     /// Keyset continuation: return rows strictly after this `(order_value, path)`.
     pub cursor: Option<Cursor>,
+    /// Wall limit of the calling invocation: Mem, Fs and the default `Store::query` fail `TimedOut` before a
+    /// row read past it. PostgreSQL ignores it; its LIMIT and `statement_timeout` bound a round trip.
+    pub deadline: Option<std::time::Instant>,
+}
+
+/// `TimedOut` once `q`'s deadline has passed, checked before each row read of a scan.
+fn query_deadline_check(q: &Query) -> io::Result<()> {
+    if q.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the query's deadline passed"));
+    }
+    Ok(())
 }
 
 /// One row of a [`Query`] result: the object path and its full attribute map.
@@ -1004,6 +1015,7 @@ fn query_path_ordered_resume(
         let cur_path = cur_path.as_str();
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1025,6 +1037,7 @@ fn query_path_ordered_resume(
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1059,6 +1072,7 @@ fn query_full_prefix_scan(
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
+        query_deadline_check(q)?;
         let attrs = get_attrs(path)?;
         if let Some(p) = &pred {
             if !p.matches(&attrs) {
@@ -1896,6 +1910,7 @@ pub trait Store: Send + Sync {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
+            query_deadline_check(q)?;
             let attrs = self.get_attrs(&path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {

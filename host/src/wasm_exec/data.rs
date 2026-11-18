@@ -1368,8 +1368,9 @@ impl ExecCtx {
     ///
     /// `deadline` is the calling frame's wall limit: a host call is not interrupted by the epoch, so it is
     /// checked before every store batch and every row, and past it the call fails with
-    /// [`PageTokenError::DeadlinePassed`], never a short page. The overrun is bounded by one store batch
-    /// plus one row's memoised ancestor walk (path depth).
+    /// [`PageTokenError::DeadlinePassed`], never a short page. The store scan checks it too (Mem and Fs
+    /// before each row read), so the overrun is one store read plus one row's memoised ancestor walk (path
+    /// depth); on PostgreSQL, which ignores it inside a batch, one LIMIT-bounded round trip.
     #[allow(clippy::too_many_arguments)]
     fn query_objects_bounded(
         &self,
@@ -1450,6 +1451,7 @@ impl ExecCtx {
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
                 limit: batch,
                 cursor: cur.clone(),
+                deadline,
             };
             // ADR-0100 D4: `restact.store.op` (`op="list"`) wraps ONLY the
             // raw store batch fetch — scoped tightly so it exits BEFORE the
@@ -1471,6 +1473,8 @@ impl ExecCtx {
                 match query_result {
                     Ok(r) => r,
                     Err(e) => {
+                        // A scan the deadline cut short is a timeout, not a store fault.
+                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
                         // A store error is an error, not a short page: a first page with no rows
                         // and no token cannot be told apart from an empty listing. It is logged
                         // with its cause. Stdout is sacred on the worker path, so this is a
@@ -4678,7 +4682,7 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
     }
 }
 
-/// The per-request candidate-scan cap (review Perf-C1).
+/// The per-request candidate-scan cap.
 const MAX_QUERY_SCAN: usize = 10_000;
 
 /// Most ancestor store reads one listing page may spend before it ends short with a cursor, like the
