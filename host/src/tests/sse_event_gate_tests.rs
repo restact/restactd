@@ -280,6 +280,22 @@ async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withh
     assert!(!f.seen.contains("event: secret"), "the deleted incarnation's event reached bob: {:?}", f.seen);
 }
 
+// ---- a failed read task --------------------------------------------------------------------------
+
+/// A gate read that dies withholds its event and tells the stream it missed one; the next event is gated normally.
+#[tokio::test(flavor = "current_thread")]
+async fn f1_a_gate_read_task_that_panics_withholds_the_event_and_sends_a_gap() {
+    let (st, store) = built(false, 64, None, WAIT);
+    let mut f = open(&st, "/v1/doc", None, None).await;
+    store.panic_next_get_attrs("doc");
+    st.event_bus.publish("doc", "lost", "{}");
+    assert!(f.gets("gap", ARRIVES).await, "the stream was not told of the withheld event: {:?}", f.seen);
+    assert!(!f.seen.contains("event: lost"), "an event whose gate read died was delivered: {:?}", f.seen);
+    st.event_bus.publish("doc", "next", "{}");
+    assert!(f.gets("next", ARRIVES).await, "the stream did not carry on after the failed read");
+    until_free(&st, 64).await;
+}
+
 // ---- the stream's lifetime -----------------------------------------------------------------------
 
 /// The stream's lifetime bound ends it while an event waits for its permit, and the waiter leaves the queue.

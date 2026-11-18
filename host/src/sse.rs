@@ -616,15 +616,8 @@ impl EventGate {
         crate::registrations::event_read_gate(&*self.exec, ev, &self.who)
     }
 
-    /// One live event through the stream's gate. `below_floor` is the bus's live-delivery floor (ADR-0156 D6)
-    /// for this event: it is tested before the wait, so an event already below it costs no read, and again
-    /// after the read, because the gate judges the event against the object as it is by then, which a
-    /// re-creator may own after a delete. The deletion boundary is recorded before a delete removes anything,
-    /// so a read that saw the object gone or re-created finds the floor already raised.
-    ///
-    /// A read gate waits for a permit (a stream cannot be refused mid-body, and waiting holds no thread: a
-    /// stream that falls behind gets the bus's `gap`) and then reads on the blocking pool (ADR-0175). A
-    /// failed hop withholds the event and says so.
+    /// One live event through the stream's gate: the floor before the wait and again after the read, a permit
+    /// wait with no deadline, the read on the blocking pool (ADR-0175). A failed read withholds the event.
     async fn gate_live(self: Arc<Self>, ev: crate::events::Event, below_floor: impl Fn(&crate::events::Event) -> bool) -> Gated {
         if below_floor(&ev) {
             return Gated::Skip;
