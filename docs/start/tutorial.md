@@ -180,7 +180,7 @@ curl localhost:8080/v1/links:search
 
 ## 6. Let users add links as themselves
 
-A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `caller.subject()` is the authenticated identity, and `obj.setAt` writes to another object *as the caller*:
+A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `obj.setSubject(name)` stores the caller's real subject in a property, and `obj.setAt` writes to another object *as the caller*. (`caller.subject()` is an opaque per-owner identifier by default, not the login name; see [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller).)
 
 ```sh
 cat > add.js <<'EOF'
@@ -192,7 +192,7 @@ function invoke(input) {
   obj.setAt(path, "title", l.title ?? l.id);
   obj.setAt(path, "url", l.url);
   obj.setAt(path, "tag", l.tag ?? "misc");
-  obj.setAt(path, "addedBy", caller.subject() ?? "anonymous");
+  obj.setSubjectAt(path, "addedBy");
   return { added: path };
 }
 EOF

@@ -240,6 +240,56 @@ fn openapi_path_key(route: &str) -> String {
     format!("/v1/{}:{verb}", segs.join("/"))
 }
 
+/// The draft's two MUSTs: `caller-identity` brings `identity-subject-kind`, and a server that gives pairwise
+/// subjects with object data access and `prop:` matchers offers `set-subject` (ADR-0173 D1, D7).
+fn identity_consistency(f: &HashSet<String>) -> Result<(), String> {
+    if !f.contains("caller-identity") {
+        return Ok(());
+    }
+    if !f.contains("identity-subject-kind") {
+        return Err("caller-identity is advertised without identity-subject-kind".into());
+    }
+    if f.contains("prop-matchers") && f.contains("object-data-access") && !f.contains("identity-real") && !f.contains("object-set-subject") {
+        return Err("a pairwise server with prop-matchers and object-data-access needs object-set-subject".into());
+    }
+    Ok(())
+}
+
+/// Whether verbs read real names: a server advertising `identity-real`, or one that does not advertise
+/// `identity-subject-kind` at all (the draft: such a server gives real identity).
+fn reads_real(features: &HashSet<String>) -> bool {
+    features.contains("identity-real") || !features.contains("identity-subject-kind")
+}
+
+/// A principal as a verb reads it (ADR-0173 D4): the name when `real` (see `reads_real`), otherwise a
+/// pairwise identifier (`[A-Za-z0-9_-]`, at most 64 characters, and at least 128 bits of output, hence 22 or more) that is not the name.
+fn reading_of(real: bool, got: &str, name: &str) -> Result<(), String> {
+    let got = got.trim().trim_matches('"');
+    if real {
+        return if got == name { Ok(()) } else { Err(format!("identity-real host: want {name:?}, got {got:?}")) };
+    }
+    let shaped = (22..=64).contains(&got.len()) && got.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !shaped || got == name {
+        return Err(format!("want a pairwise identifier for {name:?}, got {got:?}"));
+    }
+    Ok(())
+}
+
+/// The `{subj, inv}` an `IDENT/INVOKER` probe replies, as (subject, invoker); each is checked as a reading of
+/// the name given (the invoker only when one is named).
+fn invoker_probe_reading(real: bool, body: &str, subj: &str, inv: Option<&str>) -> Result<(String, String), String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("probe JSON: {e}: {}", truncate(body)))?;
+    let (s, i) = (v["subj"].as_str().unwrap_or("").to_string(), v["inv"].as_str().unwrap_or("").to_string());
+    reading_of(real, &s, subj)?;
+    if let Some(n) = inv {
+        reading_of(real, &i, n)?;
+        if !real && s == i {
+            return Err(format!("the invoker is the real caller, not the switched subject: {}", truncate(body)));
+        }
+    }
+    Ok((s, i))
+}
+
 fn truncate(s: &str) -> String {
     if s.len() > 160 {
         // MIN-13: back off to the nearest char boundary ≤ 160 so slicing a multi-byte
@@ -3762,6 +3812,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.skip("REG/OUTCOMES", why);
     }
 
+    // The draft's discovery MUSTs on identity (ADR-0173 D1, D7); discovery only, so it needs no tokens.
+    {
+        let f = r.features.clone();
+        r.run("DISC/IDENTITY-CONSISTENCY", Level::Must, move |_| identity_consistency(&f));
+    }
+
     // ADR-0110 / draft §Verb subscriptions: a server that advertises
     // `verb-subscriptions` MUST implement the read gate and MUST advertise
     // `verb-subscriptions-read-gate` alongside it.
@@ -6731,6 +6787,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // A dispatcher action declares `*:accept` and composes a caller-chosen
     // destination's `:accept`, deployed runs_as=owner — inside, the frame acts as
     // the verb's OWNER (alice), not the invoker (bob). Authored inline as JS.
+    let real = reads_real(&r.features);
     if has_js {
         r.run("COMPOSE/PATTERN-RAO", Level::Optional("compose-patterns"), |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -6758,7 +6815,28 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?;
             // bob drives the dispatcher; the composed frame acts as alice.
             let resp = c.send("POST", "/v1/hall:go", &[("authorization", bh.as_str())], Some(b"dest"))?;
-            status(&resp, 200).and_then(|_| contains(&resp.body, "alice"))?;
+            status(&resp, 200).and_then(|_| reading_of(real, &resp.body, "alice"))?;
+            // Controls: alice's own direct call reads the same, so the composed frame is alice's; bob
+            // calling an unswitched alice-owned verb reads something else.
+            let own = c.send("POST", "/v1/dest:accept", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if own.body.trim() != resp.body.trim() {
+                return Err(format!("the composed frame must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=dest:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ha,
+                    Some(br#"function invoke(i){ return caller.subject()||"anon"; }"#),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/dest:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200).and_then(|_| reading_of(real, &plain.body, "bob"))?;
+            if plain.body.trim() == resp.body.trim() {
+                return Err("bob's own call of an alice-owned verb must not read what alice's switched frame reads".to_string());
+            }
             // A function may not declare a dynamic edge (C2) → 400.
             let f = br#"function invoke(i){ return "f"; }"#;
             status(
@@ -6785,7 +6863,27 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?;
             // Direct invocation by bob: the frame acts as the OWNER (alice).
             let resp = c.send("POST", "/v1/rao:who", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp, 200).and_then(|_| contains(&resp.body, "alice"))?;
+            status(&resp, 200).and_then(|_| reading_of(real, &resp.body, "alice"))?;
+            // Controls: alice reads the same, and the same script without the switch reads bob's own identifier.
+            let own = c.send("POST", "/v1/rao:who", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if own.body.trim() != resp.body.trim() {
+                return Err(format!("bob's switched frame must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=rao:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/rao:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200).and_then(|_| reading_of(real, &plain.body, "bob"))?;
+            if plain.body.trim() == resp.body.trim() {
+                return Err("an unswitched call by bob must not read what the owner's frame reads".to_string());
+            }
             // The descriptor advertises the switch.
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             status(&d, 200)?;
@@ -6819,9 +6917,30 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("PUT", "/v1/bobw:act/policy", &bj, Some(br#"{"owner":"alice"}"#))?, 403)?;
             let resp = c.send("POST", "/v1/bobw:act", &[("authorization", ah.as_str())], Some(b"x"))?;
             status(&resp, 200)?;
-            contains(&resp.body, "bob")?;
+            reading_of(real, &resp.body, "bob")?;
+            // Still bob's frame: it reads what bob's own call of it reads.
+            let own = c.send("POST", "/v1/bobw:act", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if own.body.trim() != resp.body.trim() {
+                return Err(format!("the verb must still run as bob: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            // Ownership never moved: an unswitched bob-owned verb read by bob gives the same identifier.
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=bobw:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &hb,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/bobw:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200)?;
+            if plain.body.trim() != resp.body.trim() {
+                return Err(format!("the verb's owner must still be bob: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
+            }
             if resp.body.contains("alice") {
-                return Err(format!("the verb must still run as bob, never alice: {}", truncate(&resp.body)));
+                return Err(format!("the verb must never run as alice: {}", truncate(&resp.body)));
             }
             Ok(())
         });
@@ -7048,9 +7167,29 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             // bob triggers alice's setuid+granted verb: the frame runs AS
             // alice (subject), but invoker names the REAL trigger, bob.
             let resp = c.send("POST", "/v1/inv:who", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp, 200)
-                .and_then(|_| contains(&resp.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp.body, "\"inv\":\"bob\""))?;
+            status(&resp, 200)?;
+            let got = invoker_probe_reading(real, &resp.body, "alice", Some("bob"))?;
+            // Controls: alice's own call reads the same subject, and an unswitched alice-owned verb read
+            // by bob gives the identifier the invoker must equal.
+            let own = c.send("POST", "/v1/inv:who", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if invoker_probe_reading(real, &own.body, "alice", None)?.0 != got.0 {
+                return Err(format!("the switched subject must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=inv:plain&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/inv:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200)?;
+            if invoker_probe_reading(real, &plain.body, "bob", None)?.0 != got.1 {
+                return Err(format!("the invoker must read what bob reads of alice's verbs: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
+            }
             // The descriptor advertises the grant BEFORE a caller invokes.
             let d = c.send("GET", "/.well-known/restact", &[], None)?;
             status(&d, 200)?;
@@ -7081,9 +7220,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 &[("authorization", bh.as_str())],
                 Some(b"x"),
             )?;
-            status(&resp2, 200)
-                .and_then(|_| contains(&resp2.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp2.body, "\"inv\":null"))
+            status(&resp2, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
+            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
+            if !v["inv"].is_null() {
+                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
+            }
+            Ok(())
         });
     } else {
         r.skip("IDENT/INVOKER", "needs a JS source tier");
@@ -7105,9 +7248,27 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 201,
             )?;
             let resp = c.send("POST", "/v1/invpy:who", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp, 200)
-                .and_then(|_| contains(&resp.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp.body, "\"inv\":\"bob\""))?;
+            status(&resp, 200)?;
+            let got = invoker_probe_reading(real, &resp.body, "alice", Some("bob"))?;
+            let own = c.send("POST", "/v1/invpy:who", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&own, 200)?;
+            if invoker_probe_reading(real, &own.body, "alice", None)?.0 != got.0 {
+                return Err(format!("the switched subject must read what alice reads: {} vs {}", truncate(&own.body), truncate(&resp.body)));
+            }
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=invpy:plain&exec=public&kind=action&lang=text/x-python&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let plain = c.send("POST", "/v1/invpy:plain", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&plain, 200)?;
+            if invoker_probe_reading(real, &plain.body, "bob", None)?.0 != got.1 {
+                return Err(format!("the invoker must read what bob reads of alice's verbs: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
+            }
             // Deny-by-default control: the same script without the grant reads None.
             status(
                 &c.send(
@@ -7119,9 +7280,13 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 201,
             )?;
             let resp2 = c.send("POST", "/v1/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?;
-            status(&resp2, 200)
-                .and_then(|_| contains(&resp2.body, "\"subj\":\"alice\""))
-                .and_then(|_| contains(&resp2.body, "\"inv\":null"))
+            status(&resp2, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&resp2.body).map_err(|e| format!("probe JSON: {e}: {}", truncate(&resp2.body)))?;
+            reading_of(real, v["subj"].as_str().unwrap_or(""), "alice")?;
+            if !v["inv"].is_null() {
+                return Err(format!("without the grant the invoker must read none: {}", truncate(&resp2.body)));
+            }
+            Ok(())
         });
     } else {
         r.skip("IDENT/INVOKER-PY", "text/x-python not advertised");
@@ -7134,6 +7299,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
+    pairwise_identity_checks(r, &ah, &bh, has_js, has_py);
     deleg_actor_py_checks(r, &ah, &bh, has_py);
 }
 
@@ -9257,13 +9423,14 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 //
 // AUTHZ/DELEG-ACTOR is gated on `identity-actor` (a server advertises it only alongside
 // `delegated-tokens`, D12). A JS verb reads `caller.actor()` and reports `{s, a}`:
-// `actor()` returns bob in a direct call, a composition hop, a switched frame, a hook fired by
-// a delegated write, a firing of a registration made under delegation, and a stamped verb
-// invoked by bob's OWN bearer; it returns none under bob's own bearer elsewhere, under alice's
-// own, and anonymous. (The asynchronous-operation leg is covered by the host's own tests: the
-// draft makes it "where supported" and the suite has no portable way to detect support.)
-// Run with `RESTACT_CONFORMANCE_REQUIRE_FEATURES=identity-actor` to make "not advertised" a
-// FAIL, so a case written ahead of its implementation cannot pass by skipping.
+// `actor()` returns the actor (`delegated` unless the host discloses, then bob) in a direct call,
+// a composition hop, a switched frame, a hook fired by a delegated write, a firing of a
+// registration made under delegation, and a stamped verb invoked by bob's OWN bearer; it returns
+// none under bob's own bearer elsewhere, under alice's own, and anonymous. (The
+// asynchronous-operation leg is covered by the host's own tests: the draft makes it "where
+// supported" and the suite has no portable way to detect support.) Run with
+// `RESTACT_CONFORMANCE_REQUIRE_FEATURES=identity-actor` to make "not advertised" a FAIL, so a
+// case written ahead of its implementation cannot pass by skipping.
 
 const ACTOR_PROBE_SRC: &[u8] = br#"function invoke(i){ var r = JSON.stringify({s: caller.subject() || null, a: caller.actor() || null}); return r; }"#;
 
@@ -9276,6 +9443,7 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         feat("runs-as-owner"),
     );
     let any = |c: &Client| c.anonymous();
+    let real = reads_real(&r.features);
     if !(has_deleg && has_js) {
         r.skip("AUTHZ/DELEG-ACTOR", "needs delegated-tokens and a JS tier");
         return;
@@ -9300,13 +9468,32 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 status(&resp, 200)?;
                 serde_json::from_str(&resp.body).map_err(|e| format!("{route}: body is not the probe JSON ({e}): {}", truncate(&resp.body)))
             };
+            let dr = format!("{d}:run");
+            // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
+            // (the name itself on an `identity-real` host). A delegated frame's actor reads `delegated`
+            // unless the host discloses (then the actor's name; ADR-0173 D4).
+            let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
+            let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
+            reading_of(real, &ra, "alice")?;
+            reading_of(real, &rb, "bob")?;
+            if ra == rb {
+                return Err("alice and bob must read different identifiers of the same owner's verb".to_string());
+            }
+            let reading = |n: Option<&str>| -> Option<String> {
+                match n {
+                    Some("alice") => Some(ra.clone()),
+                    Some("bob") => Some(rb.clone()),
+                    _ => None,
+                }
+            };
+            // The actor of a delegated frame: its id on a host that discloses, else the fixed string `delegated`.
+            let actor_reading = |n: Option<&str>| -> Option<String> { n.map(|n| if real { n.to_string() } else { "delegated".to_string() }) };
             let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
-                if v["s"].as_str() != s || v["a"].as_str() != a {
-                    return Err(format!("{what}: want subject {s:?} actor {a:?}, got {v}"));
+                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != actor_reading(a) {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), actor_reading(a)));
                 }
                 Ok(())
             };
-            let dr = format!("{d}:run");
             // none: alice's own, bob's own bearer, anonymous.
             want(&call(Some(ah), &dr)?, Some("alice"), None, "alice's own call")?;
             want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
@@ -9352,8 +9539,8 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 want(&seen_of(c), Some("alice"), None, "a hook fired by a non-delegated write")?;
                 let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
                 stored(&any(c).send("PUT", &format!("/v1/{coll}/dg"), &hj, Some(br#"{"v":"1"}"#))?)?;
-                if !poll_body(c, ah, &mark, "bob", 15)? {
-                    return Err(format!("the hook fired by a delegated write never reported actor=bob; last: {}", seen_of(c)));
+                if !poll_body(c, ah, &mark, &actor_reading(Some("bob")).unwrap_or_default(), 15)? {
+                    return Err(format!("the hook fired by a delegated write never reported the delegated actor; last: {}", seen_of(c)));
                 }
                 want(&seen_of(c), Some("alice"), Some("bob"), "a hook fired by a delegated write")?;
             }
@@ -9386,10 +9573,12 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 
 /// `AUTHZ/DELEG-ACTOR-PY`: the Python twin of `AUTHZ/DELEG-ACTOR` (restact#264).
 fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
-    // The same contract from a Python guest (restact#264): `caller.actor()` is bob in a direct
-    // delegated call and a composition hop, and None under alice's own, bob's own and anonymous.
+    // The same contract from a Python guest (restact#264): `caller.actor()` is `delegated` (bob
+    // on a disclosing host) in a direct delegated call and a composition hop, and None under
+    // alice's own, bob's own and anonymous.
     let has_deleg = r.features.contains("delegated-tokens");
     let any = |c: &Client| c.anonymous();
+    let real = reads_real(&r.features);
     if !(has_py && has_deleg) {
         r.skip("AUTHZ/DELEG-ACTOR-PY", "needs delegated-tokens and a Python tier");
         return;
@@ -9422,13 +9611,32 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
                 status(&resp, 200)?;
                 serde_json::from_str(&resp.body).map_err(|e| format!("{route}: body is not the probe JSON ({e}): {}", truncate(&resp.body)))
             };
+            let dr = format!("{d}:run");
+            // What each principal reads of this owner's verbs: its own identifier, from its own direct calls
+            // (the name itself on an `identity-real` host). A delegated frame's actor reads `delegated`
+            // unless the host discloses (then the actor's name; ADR-0173 D4).
+            let ra = call(Some(ah), &dr)?["s"].as_str().unwrap_or("").to_string();
+            let rb = call(Some(bh), &dr)?["s"].as_str().unwrap_or("").to_string();
+            reading_of(real, &ra, "alice")?;
+            reading_of(real, &rb, "bob")?;
+            if ra == rb {
+                return Err("alice and bob must read different identifiers of the same owner's verb".to_string());
+            }
+            let reading = |n: Option<&str>| -> Option<String> {
+                match n {
+                    Some("alice") => Some(ra.clone()),
+                    Some("bob") => Some(rb.clone()),
+                    _ => None,
+                }
+            };
+            // The actor of a delegated frame: its id on a host that discloses, else the fixed string `delegated`.
+            let actor_reading = |n: Option<&str>| -> Option<String> { n.map(|n| if real { n.to_string() } else { "delegated".to_string() }) };
             let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
-                if v["s"].as_str() != s || v["a"].as_str() != a {
-                    return Err(format!("{what}: want subject {s:?} actor {a:?}, got {v}"));
+                if v["s"].as_str().map(str::to_string) != reading(s) || v["a"].as_str().map(str::to_string) != actor_reading(a) {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?} (as read: {:?} {:?}), got {v}", reading(s), actor_reading(a)));
                 }
                 Ok(())
             };
-            let dr = format!("{d}:run");
             want(&call(Some(ah), &dr)?, Some("alice"), None, "alice's own call")?;
             want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
             want(&call(None, &dr)?, None, None, "an anonymous caller")?;
@@ -9522,12 +9730,335 @@ fn reserved_member_puts(c: &Client, root: &str, bodies: &[&str]) -> Result<(), S
     Ok(())
 }
 
+// ---- ADR-0173: pairwise caller identity ----------------------------------------------
+//
+// Each pairwise check holds only what the draft's "Caller Identity" section requires (`[A-Za-z0-9_-]`, at most 64 characters and at least
+// 128 bits of output, so 22 or more is derived; never a length or a key), and pairs every assertion with a control: the same owner
+// reads the same value, another owner or another caller reads a different one, so a constant cannot pass.
+// The checks that need a pairwise server skip on one that discloses (`identity-real`); IDENT/REAL runs only there.
+
+const IDENT_PROBE_JS: &str = r#"function invoke(i){ return JSON.stringify({s: caller.subject()||null, k: caller.subjectKind(), c: caller.claim("sub")||null}); }"#;
+const IDENT_PROBE_PY: &str = "def invoke(i):\n    return {\"s\": caller.subject(), \"k\": caller.subject_kind(), \"c\": caller.claim(\"sub\")}\n";
+const IDENT_TEXT_JS: &str = r#"function invoke(i){ return caller.subject()||"anon"; }"#;
+const IDENT_TEXT_PY: &str = "def invoke(i):\n    return caller.subject() or \"anon\"\n";
+const IDENT_INV_JS: &str = r#"function invoke(i){ return JSON.stringify({s: caller.subject()||null, i: caller.invoker()||null}); }"#;
+const IDENT_INV_PY: &str = "def invoke(i):\n    return {\"s\": caller.subject(), \"i\": caller.invoker()}\n";
+// `sv` names the caller through set-subject; `pw` writes subject() into the same property, which no matcher may honor.
+const IDENT_CLAIM_JS: &str = r#"function invoke(i){ if (i === "pw") { obj.set("for", caller.subject()); } else { obj.setSubject("for"); } return "ok"; }"#;
+const IDENT_CLAIM_PY: &str = "def invoke(i):\n    if i == \"pw\":\n        obj.set(\"for\", caller.subject())\n    else:\n        obj.set_subject(\"for\")\n    return \"ok\"\n";
+const IDENT_CLAIM_PROPS: &[u8] = br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]"#;
+
+fn ident_src(py: bool, js: &'static str, pys: &'static str) -> &'static str {
+    if py { pys } else { js }
+}
+
+fn ident_deploy(c: &Client, auth: &str, route: &str, kind: &str, q: &str, py: bool, src: &str) -> Result<(), String> {
+    let ct = if py { "text/x-python" } else { "text/javascript" };
+    let h = [("authorization", auth), ("content-type", ct)];
+    let path = format!("/v1/modules?verb={route}&kind={kind}&lang={ct}&wall_ms=30000{q}");
+    status(&c.anonymous().send("POST", &path, &h, Some(src.as_bytes()))?, 201)
+}
+
+/// The body of a `POST` of `route` as `auth` (anonymous when none).
+fn ident_text(c: &Client, auth: Option<&str>, route: &str) -> Result<String, String> {
+    let h: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
+    let resp = c.anonymous().send("POST", &format!("/v1/{route}"), &h, Some(b"x"))?;
+    status(&resp, 200)?;
+    Ok(resp.body.trim().trim_matches('"').to_string())
+}
+
+fn ident_json(c: &Client, auth: Option<&str>, route: &str) -> Result<serde_json::Value, String> {
+    let body = ident_text(c, auth, route)?;
+    serde_json::from_str(&body).map_err(|e| format!("{route}: not the probe JSON ({e}): {}", truncate(&body)))
+}
+
+fn ident_str(v: &serde_json::Value, k: &str) -> String {
+    v[k].as_str().unwrap_or("").to_string()
+}
+
+fn ident_lang(py: bool) -> &'static str {
+    if py { "p" } else { "j" }
+}
+
+fn chk_ident_subject_kind(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -> Result<(), String> {
+    let route = format!("idk{}{}:kind", run_uid(), ident_lang(py));
+    ident_deploy(c, ah, &route, "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    let want = if disclosing { "real" } else { "pairwise" };
+    // Alice, bob and the anonymous caller all read the same kind: it is the server's setting.
+    for (who, auth) in [("alice", Some(ah)), ("bob", Some(bh)), ("anonymous", None)] {
+        let got = ident_str(&ident_json(c, auth, &route)?, "k");
+        if got != want {
+            return Err(format!("{who}: subject-kind must be {want:?} (identity-real {}advertised), got {got:?}", if disclosing { "" } else { "not " }));
+        }
+    }
+    Ok(())
+}
+
+fn chk_ident_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let (u, l) = (run_uid(), ident_lang(py));
+    let (oa, ob) = (format!("pwa{u}{l}"), format!("pwb{u}{l}"));
+    let probe = ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY);
+    let text = ident_src(py, IDENT_TEXT_JS, IDENT_TEXT_PY);
+    ident_deploy(c, ah, &format!("{oa}:one"), "action", "&exec=public", py, probe)?;
+    ident_deploy(c, ah, &format!("{oa}:two"), "action", "&exec=public", py, probe)?;
+    ident_deploy(c, bh, &format!("{ob}:one"), "action", "&exec=public", py, probe)?;
+    ident_deploy(c, bh, &format!("{ob}:s"), "action", "&exec=public", py, text)?;
+    let hop = if py {
+        format!("def invoke(i):\n    return (caller.subject() or \"anon\") + \"|\" + compose(\"{ob}:s\", \"\")\n")
+    } else {
+        format!(r#"function invoke(i){{ return (caller.subject()||"anon") + "|" + compose("{ob}:s", ""); }}"#)
+    };
+    ident_deploy(c, ah, &format!("{oa}:hop"), "action", &format!("&exec=public&calls={ob}:s"), py, &hop)?;
+    let read = |auth: Option<&str>, route: &str| -> Result<String, String> { Ok(ident_str(&ident_json(c, auth, route)?, "s")) };
+    let a_one = read(Some(ah), &format!("{oa}:one"))?;
+    reading_of(false, &a_one, "alice")?;
+    // The same owner's other verb, and a second read of the same verb: equal.
+    if read(Some(ah), &format!("{oa}:two"))? != a_one || read(Some(ah), &format!("{oa}:one"))? != a_one {
+        return Err("two verbs of one owner (and two reads of one verb) must read the same identifier for a caller".into());
+    }
+    // Another caller of the same owner's verb: different.
+    let b_of_a = read(Some(bh), &format!("{oa}:one"))?;
+    reading_of(false, &b_of_a, "bob")?;
+    if b_of_a == a_one {
+        return Err("two callers must read different identifiers of one owner's verb".into());
+    }
+    // The same caller of another owner's verb: different.
+    let a_of_b = read(Some(ah), &format!("{ob}:one"))?;
+    reading_of(false, &a_of_b, "alice")?;
+    if a_of_b == a_one {
+        return Err("two owners must give one caller different identifiers".into());
+    }
+    // Anonymous has no subject.
+    if !ident_json(c, None, &format!("{oa}:one"))?["s"].is_null() {
+        return Err("an anonymous caller must read no subject".into());
+    }
+    // Composition across two owners: each frame reads its own owner's identifier for alice.
+    let hopped = ident_text(c, Some(ah), &format!("{oa}:hop"))?;
+    let (outer, inner) = hopped.split_once('|').ok_or_else(|| format!("hop answered {hopped:?}"))?;
+    if outer != a_one || inner != a_of_b {
+        return Err(format!("the outer frame must read {a_one:?} and bob's composed frame {a_of_b:?}, got {hopped:?}"));
+    }
+    Ok(())
+}
+
+fn chk_ident_invoker_pairwise(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let (u, l) = (run_uid(), ident_lang(py));
+    let o = format!("ipw{u}{l}");
+    ident_deploy(c, ah, &format!("{o}:who"), "action", "&exec=public&runs_as=owner&invoker=1", py, ident_src(py, IDENT_INV_JS, IDENT_INV_PY))?;
+    ident_deploy(c, ah, &format!("{o}:plain"), "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    // What each principal reads of this owner's verbs, from unswitched direct calls.
+    let a_reads = ident_str(&ident_json(c, Some(ah), &format!("{o}:plain"))?, "s");
+    let b_reads = ident_str(&ident_json(c, Some(bh), &format!("{o}:plain"))?, "s");
+    reading_of(false, &a_reads, "alice")?;
+    reading_of(false, &b_reads, "bob")?;
+    let v = ident_json(c, Some(bh), &format!("{o}:who"))?;
+    // In the owner's frame, bob invoking: subject is alice's, the invoker is bob's, both for this owner.
+    if ident_str(&v, "s") != a_reads || ident_str(&v, "i") != b_reads || a_reads == b_reads {
+        return Err(format!("want subject {a_reads:?} and invoker {b_reads:?}, got {v}"));
+    }
+    Ok(())
+}
+
+fn chk_ident_claim_sub(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let route = format!("ics{}{}:who", run_uid(), ident_lang(py));
+    ident_deploy(c, ah, &route, "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    for (who, auth) in [("alice", ah), ("bob", bh)] {
+        let v = ident_json(c, Some(auth), &route)?;
+        // The control: the same call does read a subject, so the null claim is the withholding.
+        if v["s"].as_str().is_none() || !v["c"].is_null() {
+            return Err(format!("{who}: claim(\"sub\") must be none while subject() is read, got {v}"));
+        }
+    }
+    Ok(())
+}
+
+fn chk_ident_real(c: &Client, ah: &str, bh: &str, py: bool) -> Result<(), String> {
+    let route = format!("irl{}{}:who", run_uid(), ident_lang(py));
+    ident_deploy(c, ah, &route, "action", "&exec=public", py, ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY))?;
+    for (name, auth) in [("alice", ah), ("bob", bh)] {
+        let v = ident_json(c, Some(auth), &route)?;
+        if v["s"] != name || v["k"] != "real" || v["c"] != name {
+            return Err(format!("{name}: an identity-real server must give subject, kind real and claim sub as {name:?}, got {v}"));
+        }
+    }
+    Ok(())
+}
+
+fn chk_ident_requires_real(c: &Client, ah: &str, py: bool, disclosing: bool) -> Result<(), String> {
+    let (route, src) = (format!("irq{}{}:who", run_uid(), ident_lang(py)), ident_src(py, IDENT_PROBE_JS, IDENT_PROBE_PY));
+    let ct = if py { "text/x-python" } else { "text/javascript" };
+    let h = [("authorization", ah), ("content-type", ct)];
+    let path = format!("/v1/modules?verb={route}&kind=action&lang={ct}&wall_ms=30000&requires=identity-real");
+    let resp = c.anonymous().send("POST", &path, &h, Some(src.as_bytes()))?;
+    if disclosing {
+        return status(&resp, 201);
+    }
+    status(&resp, 501).and_then(|_| contains(&resp.body, "unsupported-feature"))
+}
+
+fn chk_set_subject(c: &Client, ah: &str, bh: &str, py: bool, disclosing: bool) -> Result<(), String> {
+    let (u, l) = (run_uid(), ident_lang(py));
+    let (o, of) = (format!("ssub{u}{l}"), format!("ssubf{u}{l}"));
+    let src = ident_src(py, IDENT_CLAIM_JS, IDENT_CLAIM_PY);
+    let route = format!("{o}/%7Bid%7D:claim");
+    ident_deploy(c, ah, &route, "action", "&exec=public&object=allow", py, src)?;
+    let hj = [("authorization", ah), ("content-type", "application/json")];
+    status(&c.anonymous().send("PUT", &format!("/v1/{route}/props"), &hj, Some(IDENT_CLAIM_PROPS))?, 204)?;
+    let put = |obj: &str, n: &str| stored(&c.anonymous().send("PUT", &format!("/v1/{obj}/{n}"), &hj, Some(br#"{"body":"private note","$policy":{"read":["public"],"write":["public"]}}"#))?);
+    let get = |auth: &str, obj: &str, n: &str| -> Result<String, String> {
+        let r = c.anonymous().send("GET", &format!("/v1/{obj}/{n}"), &[("authorization", auth)], None)?;
+        status(&r, 200)?;
+        Ok(r.body)
+    };
+    let claim = |auth: Option<&str>, n: &str, input: &str| {
+        let h: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
+        c.anonymous().send("POST", &format!("/v1/{o}/{n}:claim"), &h, Some(input.as_bytes()))
+    };
+    for n in ["1", "2", "3"] {
+        put(&o, n)?;
+    }
+    if get(bh, &o, "1")?.contains("private note") {
+        return Err("control: before any claim, bob must not read the prop:for-gated property".into());
+    }
+    // set-subject names the real caller: bob now reads the property, alice (who wrote it) does not.
+    status(&claim(Some(bh), "1", "sv")?, 200)?;
+    contains(&get(bh, &o, "1")?, "private note").map_err(|e| format!("after set-subject bob must read it: {e}"))?;
+    if get(ah, &o, "1")?.contains("private note") {
+        return Err("set-subject named bob, so alice must not read the prop:for-gated property".into());
+    }
+    // Negative: subject() written by the verb is a pairwise string, which no matcher honors.
+    if !disclosing {
+        status(&claim(Some(bh), "2", "pw")?, 200)?;
+        // The write landed: `for` holds bob's pairwise identifier, so the missing admission is the matcher's.
+        let stored_for: serde_json::Value = serde_json::from_str(&get(ah, &o, "2")?).map_err(|e| format!("object 2: {e}"))?;
+        reading_of(false, stored_for["for"].as_str().unwrap_or(""), "bob").map_err(|e| format!("the pw write did not land: {e}"))?;
+        if get(bh, &o, "2")?.contains("private note") {
+            return Err("a pairwise subject written into a prop:for property must not admit its caller".into());
+        }
+    }
+    // The anonymous caller has no subject to write: forbidden, and nothing written.
+    let anon = claim(None, "3", "sv")?;
+    status(&anon, 403).and_then(|_| contains(&anon.body, "forbidden"))?;
+    if get(ah, &o, "3")?.contains("\"for\"") {
+        return Err("a refused anonymous set-subject must write nothing".into());
+    }
+    // A function may not write: forbidden-side-effect, nothing written.
+    let froute = format!("{of}/%7Bid%7D:claim");
+    ident_deploy(c, ah, &froute, "function", "&exec=public&object=allow", py, src)?;
+    put(&of, "1")?;
+    let f = c.anonymous().send_get_content(&format!("/v1/{of}/1:claim"), &[("authorization", bh)], b"sv")?;
+    status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
+    if get(ah, &of, "1")?.contains("\"for\"") {
+        return Err("a function's refused set-subject must write nothing".into());
+    }
+    Ok(())
+}
+
+fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, has_py: bool) {
+    let kind_tok = r.features.contains("identity-subject-kind");
+    let disclosing = r.features.contains("identity-real");
+    let set_subject_ok = r.features.contains("prop-matchers");
+    // Whether a check can run: the tier it is authored in, and (for the pairwise ones) a server that is pairwise.
+    let tier = |r: &mut Runner, id: &'static str, have: bool, py: bool| -> bool {
+        if !have {
+            r.skip(id, if py { "text/x-python not advertised" } else { "needs a JS source tier" });
+        }
+        have
+    };
+    let pairwise_only = |r: &mut Runner, id: &'static str, have: bool, py: bool| -> bool {
+        if !tier(r, id, have, py) {
+            false
+        } else if !kind_tok {
+            r.absent(id, "identity-subject-kind");
+            false
+        } else if disclosing {
+            r.skip(id, "the server discloses the real identity (identity-real)");
+            false
+        } else {
+            true
+        }
+    };
+
+    if tier(r, "IDENT/SUBJECT-KIND", has_js, false) {
+        r.run("IDENT/SUBJECT-KIND", Level::Optional("identity-subject-kind"), |c| chk_ident_subject_kind(c, ah, bh, false, disclosing));
+    }
+    if tier(r, "IDENT/SUBJECT-KIND-PY", has_py, true) {
+        r.run("IDENT/SUBJECT-KIND-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_subject_kind(c, ah, bh, true, disclosing));
+    }
+    if pairwise_only(r, "IDENT/PAIRWISE", has_js, false) {
+        r.run("IDENT/PAIRWISE", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, false));
+    }
+    if pairwise_only(r, "IDENT/PAIRWISE-PY", has_py, true) {
+        r.run("IDENT/PAIRWISE-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_pairwise(c, ah, bh, true));
+    }
+    if pairwise_only(r, "IDENT/INVOKER-PAIRWISE", has_js, false) {
+        r.run("IDENT/INVOKER-PAIRWISE", Level::Optional("identity-invoker"), |c| chk_ident_invoker_pairwise(c, ah, bh, false));
+    }
+    if pairwise_only(r, "IDENT/INVOKER-PAIRWISE-PY", has_py, true) {
+        r.run("IDENT/INVOKER-PAIRWISE-PY", Level::Optional("identity-invoker"), |c| chk_ident_invoker_pairwise(c, ah, bh, true));
+    }
+    if pairwise_only(r, "IDENT/CLAIM-SUB", has_js, false) {
+        r.run("IDENT/CLAIM-SUB", Level::Optional("identity-subject-kind"), |c| chk_ident_claim_sub(c, ah, bh, false));
+    }
+    if pairwise_only(r, "IDENT/CLAIM-SUB-PY", has_py, true) {
+        r.run("IDENT/CLAIM-SUB-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_claim_sub(c, ah, bh, true));
+    }
+    if tier(r, "IDENT/REAL", has_js, false) {
+        r.run("IDENT/REAL", Level::Optional("identity-real"), |c| chk_ident_real(c, ah, bh, false));
+    }
+    if tier(r, "IDENT/REAL-PY", has_py, true) {
+        r.run("IDENT/REAL-PY", Level::Optional("identity-real"), |c| chk_ident_real(c, ah, bh, true));
+    }
+    if tier(r, "IDENT/REQUIRES-REAL", has_js, false) {
+        r.run("IDENT/REQUIRES-REAL", Level::Optional("identity-subject-kind"), |c| chk_ident_requires_real(c, ah, false, disclosing));
+    }
+    if tier(r, "IDENT/REQUIRES-REAL-PY", has_py, true) {
+        r.run("IDENT/REQUIRES-REAL-PY", Level::Optional("identity-subject-kind"), |c| chk_ident_requires_real(c, ah, true, disclosing));
+    }
+    for (py, have) in [(false, has_js), (true, has_py)] {
+        let id: &'static str = if py { "OBJ/SET-SUBJECT-PY" } else { "OBJ/SET-SUBJECT" };
+        if !tier(r, id, have, py) {
+            continue;
+        }
+        if !set_subject_ok {
+            r.absent(id, "prop-matchers");
+        } else if !r.features.contains("object-policy") {
+            r.absent(id, "object-policy");
+        } else if py {
+            r.run("OBJ/SET-SUBJECT-PY", Level::Optional("object-set-subject"), |c| chk_set_subject(c, ah, bh, true, disclosing));
+        } else {
+            r.run("OBJ/SET-SUBJECT", Level::Optional("object-set-subject"), |c| chk_set_subject(c, ah, bh, false, disclosing));
+        }
+    }
+}
+
 #[cfg(test)]
 mod profile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{detail_names, detail_names_any, problem_detail, qin, Resp};
+    use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, Resp};
+
+    #[test]
+    fn a_server_without_the_subject_kind_token_reads_real_and_one_advertising_it_does_not() {
+        let set = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
+        assert!(reads_real(&set(&["caller-identity"])));
+        assert!(reads_real(&set(&["identity-subject-kind", "identity-real"])));
+        assert!(!reads_real(&set(&["caller-identity", "identity-subject-kind"])));
+        // On a server advertising the kind token a real name is refused, so the checks go red against it.
+        assert!(reading_of(reads_real(&set(&["identity-subject-kind"])), "alice", "alice").is_err());
+    }
+
+    #[test]
+    fn a_reading_is_the_name_on_a_real_host_and_a_pairwise_identifier_otherwise() {
+        let pw = "A".repeat(43);
+        assert!(reading_of(true, "alice", "alice").is_ok());
+        assert!(reading_of(true, &pw, "alice").is_err());
+        assert!(reading_of(false, &pw, "alice").is_ok());
+        assert!(reading_of(false, "alice", "alice").is_err());
+        assert!(reading_of(false, &format!("{pw}+"), "alice").is_err());
+        assert!(reading_of(false, &"A".repeat(21), "alice").is_err());
+    }
 
     fn problem(body: &str) -> Resp {
         Resp {
@@ -9588,6 +10119,22 @@ mod tests {
         for body in ["", "[]", r#"{"detail":1}"#, "{"] {
             assert_eq!(problem_detail(&problem(body)), "", "{body:?}");
         }
+    }
+
+    #[test]
+    fn identity_consistency_follows_the_draft_musts() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        assert!(super::identity_consistency(&set(&["prop-matchers", "object-data-access"])).is_ok());
+        assert!(super::identity_consistency(&set(&["caller-identity"])).is_err());
+        assert!(super::identity_consistency(&set(&["caller-identity", "identity-subject-kind"])).is_ok());
+        let pw = ["caller-identity", "identity-subject-kind", "prop-matchers", "object-data-access"];
+        assert!(super::identity_consistency(&set(&pw)).is_err());
+        let mut ok = pw.to_vec();
+        ok.push("object-set-subject");
+        assert!(super::identity_consistency(&set(&ok)).is_ok());
+        let mut real = pw.to_vec();
+        real.push("identity-real");
+        assert!(super::identity_consistency(&set(&real)).is_ok());
     }
 
     #[test]

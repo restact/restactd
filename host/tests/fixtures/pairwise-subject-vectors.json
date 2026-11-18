@@ -1,0 +1,71 @@
+{
+  "comment": "ADR-0173 D2 test vectors. owner_is_anonymous: the owner is the anonymous identity (stored owner string 'anonymous').",
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "key_id": "OZCqPrKz6v-5J48KclUJwsi9UdfweKW3Vb0cTcuSINc",
+  "key_id_hex": "3990aa3eb2b3eaffb9278f0a725509c2c8bd51d7f078a5b755bd1c4dcb9220d7",
+  "vectors": [
+    {
+      "owner": "alice",
+      "owner_is_anonymous": false,
+      "subject": "bob@example.com",
+      "m_hex": "0100000005616c696365626f62406578616d706c652e636f6d",
+      "pairwise": "UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs"
+    },
+    {
+      "owner": "anonymous",
+      "owner_is_anonymous": true,
+      "subject": "bob@example.com",
+      "m_hex": "0000000000626f62406578616d706c652e636f6d",
+      "pairwise": "ntlc-cHPrJ85kOESNUaA_v5L62pgP7Ai0000h2Vy3N4"
+    },
+    {
+      "owner": "carol",
+      "owner_is_anonymous": false,
+      "subject": "bob@example.com",
+      "m_hex": "01000000056361726f6c626f62406578616d706c652e636f6d",
+      "pairwise": "-jnLxcgwxjmYmkKOVTQIJg0hrIibVXSEaoh3ybWabT0"
+    },
+    {
+      "owner": "alice",
+      "owner_is_anonymous": false,
+      "subject": "alice",
+      "m_hex": "0100000005616c696365616c696365",
+      "pairwise": "1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90"
+    },
+    {
+      "owner": "ali",
+      "owner_is_anonymous": false,
+      "subject": "cebob@example.com",
+      "m_hex": "0100000003616c696365626f62406578616d706c652e636f6d",
+      "pairwise": "4oDfyYVH3apf96juaN4I3Rsjntwc9ClLprFu-kC-iAE"
+    },
+    {
+      "owner": "Zoë",
+      "owner_is_anonymous": false,
+      "subject": "bob",
+      "m_hex": "01000000045a6fc3ab626f62",
+      "pairwise": "ULYlOgQzBwaM7-xmlCRZKtPlyhmCw55UmndCqfFK4e4"
+    },
+    {
+      "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "owner_is_anonymous": false,
+      "subject": "bob",
+      "m_hex": "010000012c616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161626f62",
+      "pairwise": "2ZxDdykhVDxXaLRz0HZHM5WoT1ERMjZ2cRAsSd2iLYU"
+    },
+    {
+      "owner": "alice",
+      "owner_is_anonymous": false,
+      "subject": "😀",
+      "m_hex": "0100000005616c696365f09f9880",
+      "pairwise": "RIw6yGlEwtDhbeSM3jAd-UeDM9k4c9sW9n6OBZa7qRk"
+    },
+    {
+      "owner": "😀",
+      "owner_is_anonymous": false,
+      "subject": "José",
+      "m_hex": "0100000004f09f98804a6f73c3a9",
+      "pairwise": "XP3rmhK8igJmgwddJODLfAAILC_75c7cjYDruXDlA7s"
+    }
+  ]
+}

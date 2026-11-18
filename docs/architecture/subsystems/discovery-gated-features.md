@@ -12,6 +12,7 @@ sources:
   - path: openapi/x-restact-extension.schema.json
   - path: openapi/scripts/validate.py
   - path: spec/decisions/0054-discovery-advertised-openapi.md
+  - path: spec/decisions/0173-pairwise-caller-identity.md
 ---
 
 # Discovery-gated optional features
@@ -40,3 +41,6 @@ Every check id maps to the specification document and section that define it
 (`conformance/src/checkdocs.rs`), and the report label comes from that table. `--profile core`
 runs only the core document's checks and requires the core tokens, which is how a second
 implementation shows it passes the core.
+
+Identity tokens (ADR-0173): `identity-subject-kind` is advertised with `caller-identity`; `identity-real` only when the
+operator discloses real identities (a verb requiring it is `501` otherwise); `object-set-subject` always.

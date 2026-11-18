@@ -150,6 +150,10 @@ pub mod identity {
         rec("identity::actor", vec![]);
         text()
     }
+    pub fn subject_kind() -> crate::bindings::rest_act::plugin::identity::SubjectForm {
+        rec("identity::subject_kind", vec![]);
+        crate::bindings::rest_act::plugin::identity::SubjectForm::Real
+    }
 }
 
 pub mod request {
@@ -214,6 +218,14 @@ pub mod object {
     }
     pub fn remove_at(path: &str, name: &str) -> Result<(), InvocationError> {
         rec("object::remove_at", vec![path.to_string(), name.to_string()]);
+        unit()
+    }
+    pub fn set_subject(name: &str) -> Result<(), InvocationError> {
+        rec("object::set_subject", vec![name.to_string()]);
+        unit()
+    }
+    pub fn set_subject_at(path: &str, name: &str) -> Result<(), InvocationError> {
+        rec("object::set_subject_at", vec![path.to_string(), name.to_string()]);
         unit()
     }
     pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
@@ -294,6 +306,7 @@ mod pins {
     pin!(fn(&str) -> Option<String>; real::identity::claim, dbl::identity::claim);
     pin!(fn() -> Option<String>; real::identity::invoker, dbl::identity::invoker);
     pin!(fn() -> Option<String>; real::identity::actor, dbl::identity::actor);
+    pin!(fn() -> real::identity::SubjectForm; real::identity::subject_kind, dbl::identity::subject_kind);
     pin!(fn() -> String; real::request::method, dbl::request::method);
     pin!(fn(&str) -> Result<Option<String>, E>; real::request::header, dbl::request::header);
     pin!(fn(u16) -> Result<(), E>; real::response::set_status, dbl::response::set_status);
@@ -304,6 +317,8 @@ mod pins {
     pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);
     pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
+    pin!(fn(&str) -> Result<(), E>; real::object::set_subject, dbl::object::set_subject);
+    pin!(fn(&str, &str) -> Result<(), E>; real::object::set_subject_at, dbl::object::set_subject_at);
     pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);
     pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
     pin!(fn(&str, &str, &real::object::PropertyValue, Option<&real::object::PropertyValue>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);

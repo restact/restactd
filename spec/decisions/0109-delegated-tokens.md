@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see the same frames in real form, not "what guest verbs see".
+
 Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`.
 This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, which
 holds the `delegation-bound` error and the delegation actor; §Client actors; §The provenance facet; §Security
@@ -593,7 +595,7 @@ rollback holds the history entry. The registry rows are
 **The exposure of the actor, stated per audience.** Provenance (D10) shows it to the object's readers; verb
 history and `meta` (D9) to the verb's writers and `meta` readers; the event payload to the topic's subscribers;
 `actor()` to every verb in a tree the delegated work reaches, including another owner's switched frames and
-hooks. No audience learns the grant id. The actor id is never the subject (D8), but a deployment's ids may name
+hooks (as the string `delegated` unless the operator discloses real identities, ADR-0173). No audience learns the grant id. The actor id is never the subject (D8), but a deployment's ids may name
 a workspace. Unlike ADR-0084's case, the decisive consumer is a refusal, and a refusal behind a grant fails open.
 
 ## Alternatives rejected

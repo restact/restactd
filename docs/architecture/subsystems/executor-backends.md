@@ -25,6 +25,7 @@ sources:
   - path: scripts/isolation-test.sh
   - path: scripts/conformance-test.sh
   - path: scripts/postgres-test.sh
+  - path: host/src/identity.rs
 ---
 
 # Executor and store backends
@@ -154,3 +155,13 @@ own cap is tested before the host's, and an identity already present answers bef
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
+
+## Identity under isolation (ADR-0173)
+
+The worker computes pairwise subjects itself with the same `identity::Host` code as the in-process backend, because it
+meets frames of owners the parent cannot know in advance. `WireRequest` carries the identity key (`identity_key_b64`,
+on stdin like the compile-cache key, never in the environment), `identity_disclose_real` and `identity_claims`; the key
+is absent when the host discloses, and the worker never loads it from the store. A request without these fields fails
+closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `<data-dir>/identity.key`, beside
+`store/` because only the parent reads it, and `store/identity.key-id` on the filesystem, the `host_keys` rows on PostgreSQL). A store that
+holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set.

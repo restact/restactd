@@ -6,11 +6,13 @@
 # reveals no authority the caller doesn't already hold over themselves. Use it
 # to personalize a response, write an audit trail, or key per-user data.
 #
-#   caller.subject()       -> the user id / subject, or None when anonymous
+#   caller.subject()       -> an opaque per-owner id (pairwise by default), or None when anonymous
+#   caller.subject_kind()  -> "pairwise" or "real"
 #   caller.is_anonymous()  -> True when unauthenticated
 #   caller.roles()         -> list of roles   (from the token / identity)
 #   caller.scopes()        -> list of scopes
-#   caller.claim(name)     -> a single scalar token claim, or None
+#   caller.claim(name)     -> a scalar token claim, or None unless the operator lists it
+#   obj.set_subject(name)  -> store the caller's REAL subject in a property (ADR-0173)
 #
 # On a host with no auth configured every caller is anonymous — send a bearer
 # token (or sit behind a trusted identity proxy) and the fields fill in.
@@ -18,6 +20,7 @@
 def invoke(input):
     return {
         "subject": caller.subject(),
+        "kind": caller.subject_kind(),
         "anonymous": caller.is_anonymous(),
         "roles": caller.roles(),
         "scopes": caller.scopes(),
