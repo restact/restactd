@@ -327,10 +327,13 @@ pub(crate) struct Cfg {
     /// `RESTACT_RESERVED_SUBJECT_PREFIXES` and `RESTACT_EXTERNAL_SUBJECT_ALLOW`, fed through the real parsers.
     pub(crate) reserved_prefixes: &'static str,
     pub(crate) external_allow: &'static str,
+    /// `RESTACT_CONSISTENCY=atomic-invocation`, set on the executor so no process-wide env is touched.
+    pub(crate) atomic: bool,
 }
 
 pub(crate) fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
-    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_atomic_invocation(cfg.atomic);
     let secret = (!cfg.no_secret).then(|| SECRET.to_vec());
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), secret, cfg.trusted);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));

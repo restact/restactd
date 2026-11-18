@@ -878,3 +878,29 @@ mod socket_filter {
         assert_eq!(r["after:resolve_localhost"], "ok", "the filter must leave name resolution working");
     }
 }
+
+/// A rig that points a `ProcessExecutor` at the real binary spawns real workers, and a worker refuses a request with
+/// no confinement decision. So every source that calls `set_exe` also calls `set_confinement`; this names the one
+/// that forgot, where the refusal alone would only fail its cells.
+#[test]
+fn every_rig_that_spawns_the_real_worker_decides_its_confinement() {
+    // Built at run time so this file is not itself a match.
+    let (exe, conf) = (format!(".set_{}(", "exe"), format!(".set_{}(", "confinement"));
+    let mut missing = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                if src.contains(&exe) && !src.contains(&conf) {
+                    missing.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    missing.sort();
+    assert!(missing.is_empty(), "these call set_exe but never set_confinement, so their workers refuse to serve; add `pe.set_confinement(None)` (or a plan) next to set_exe: {missing:?}");
+}

@@ -23,8 +23,8 @@ pub(crate) struct ReadLimiter {
     wait: Duration,
 }
 
-/// Both slots a covered read holds. Constructible only through [`ReadLimiter::acquire`], and moved into
-/// the blocking closure so a dropped request cannot return either early.
+/// Both slots a covered read holds. Constructible only through [`ReadLimiter::acquire`] or
+/// [`ReadLimiter::acquire_waiting`], and moved into the blocking closure so a dropped request cannot return either early.
 pub(crate) struct ReadPermit {
     _slot: Option<OwnedSemaphorePermit>,
     _permit: Option<OwnedSemaphorePermit>,
@@ -66,6 +66,23 @@ impl ReadLimiter {
             None => None,
         };
         Ok(ReadPermit { _slot: slot, _permit: permit })
+    }
+
+    /// [`Self::acquire`] for a stream, which cannot answer `503` or `429` mid-body: it waits with no
+    /// timeout for the share slot, then for the node permit, and holds no thread while it waits. A stream
+    /// that waits falls behind and the event bus turns that into a `gap`. Dropping the future leaves nothing
+    /// held.
+    pub(crate) async fn acquire_waiting(&self, anonymous: bool) -> ReadPermit {
+        // The semaphores are never closed, so an acquire only ever waits.
+        let slot = match (&self.share, anonymous) {
+            (Some(share), true) => share.clone().acquire_owned().await.ok(),
+            _ => None,
+        };
+        let permit = match &self.permits {
+            Some(permits) => permits.clone().acquire_owned().await.ok(),
+            None => None,
+        };
+        ReadPermit { _slot: slot, _permit: permit }
     }
 
     /// `(node permits free, share slots free)`.

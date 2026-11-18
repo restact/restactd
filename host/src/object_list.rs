@@ -140,7 +140,8 @@ pub(crate) fn list_objects_op(
                 "",
             );
         }
-        Err(crate::PageTokenError::StoreUnavailable) => {
+        // The listing passes no deadline, so DeadlinePassed cannot occur; it reads as unavailable.
+        Err(crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed) => {
             return problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",

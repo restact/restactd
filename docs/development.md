@@ -127,7 +127,7 @@ running instance first.
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
 | `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
-| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
+| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`, whose database the suite empties between phases: point it only at a disposable one). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 

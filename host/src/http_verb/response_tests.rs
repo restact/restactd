@@ -812,8 +812,42 @@ fn private_use_and_grandfathered_language_tags_pass() {
 #[test]
 fn an_empty_filename_star_falls_back_to_a_good_filename() {
     let out = rebuild_content_disposition("attachment; filename*=UTF-8''; filename=\"a.txt\"").unwrap();
-    assert!(out.contains("a.txt"), "{out}");
+    assert_eq!(out, "attachment; filename=\"a.txt\"");
     refused(rebuild_content_disposition("attachment; filename="));
+}
+
+#[test]
+fn an_empty_file_name_sends_none() {
+    for (raw, kind) in [
+        ("attachment; filename=\"\"", "attachment"),
+        ("attachment; filename*=UTF-8''", "attachment"),
+        ("attachment; filename*=UTF-8'en'", "attachment"),
+        ("attachment; filename=\"\"; filename*=UTF-8''", "attachment"),
+        ("inline; filename=\"\"", "inline"),
+    ] {
+        let out = rebuild_content_disposition(raw).unwrap_or_else(|e| panic!("{raw}: refused {e:?}"));
+        assert_eq!(out, kind, "{raw}");
+    }
+}
+
+#[test]
+fn a_non_empty_filename_star_wins_over_an_empty_filename() {
+    let out = rebuild_content_disposition("attachment; filename=\"\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf").unwrap();
+    assert!(out.contains("filename*=UTF-8''r%C3%A9sum%C3%A9.pdf"), "{out}");
+}
+
+#[test]
+fn a_name_the_server_does_not_send_is_still_checked() {
+    for bad in [
+        // A bad name beside an empty one.
+        "attachment; filename*=UTF-8''; filename=\"a/b\"",
+        // A bad name beside an empty one.
+        "attachment; filename=\"\"; filename*=UTF-8''a%2Fb",
+        // The only unsent name: filename* wins, so the bad filename is never sent.
+        "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt",
+    ] {
+        refused(rebuild_content_disposition(bad));
+    }
 }
 
 #[test]
