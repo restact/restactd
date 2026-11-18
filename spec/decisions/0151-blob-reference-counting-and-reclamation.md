@@ -90,7 +90,7 @@ did not commit (a trap, a refusal, a discarded `atomic-invocation` write set, a 
 frees them when it ends. A composed child that committed keeps its blob (ADR-0046).
 
 **The per-scope pin index.** A scope release must not scan every blob. Fs keeps `blob-pins/s<scope>/<sha>`
-(empty files) beside the meta: written under the flock before the meta pin, removed when the scope holds no
+(empty files) beside the meta: written under the flock before the meta pin, removed after the meta write or reclaim when the scope holds no
 pin on that blob, and a scope with no directory costs one failed `read_dir`. Mem keeps a map; PostgreSQL has
 the `blob_pins_scope (scope, tree)` index. A tree release on Fs uses a handle-local index and returns
 without taking the flock when it has nothing.
@@ -243,7 +243,7 @@ change. The `/mcp` facet is invoke-only and unaffected.
 - PostgreSQL has no boot orphan pass, so blobs leaked before the migration stay until something writes the
   same hash.
 - The PostgreSQL trigger path is invisible in the metrics.
-- `release_blob_pins` and the pin expiry in `prune_tick` commit the pin `DELETE` before the reclaim, in separate transactions. If the reclaim then fails (pool acquire, statement timeout, deadlock victim), nothing holds the bytes and nothing on PostgreSQL looks at them again: a leak, never a loss. Merging the transactions in `prune_tick` would hold expired pin rows while waiting on a `blob_refs` row that a concurrent `put_data_blob` holds, so they stay separate.
+- `release_blob_pins` and the pin expiry in `prune_tick` delete the pins and reclaim in one transaction (restactd#1662), so a worker or leader killed between the two, or a reclaim that fails (statement timeout, deadlock victim), rolls the pin delete back and leaves the pins for the next release or tick; an unpinned, unreferenced blob that nothing visits again cannot arise. Inside it the order is the pin writer's: read the pin shas, lock their `blob_refs` rows in sha order, delete the pins for those shas, then run the unheld check as a later statement. A pin added meanwhile for another sha stays for the next release or tick. Fs removes the pin-index entry after the meta write or the reclaim, so a kill leaves an entry the parent's scope release still visits.
 - Two overlapping holds would share one file; the admin lock prevents it today.
 
 ## References

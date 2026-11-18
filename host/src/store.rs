@@ -1575,8 +1575,8 @@ pub(crate) struct BlobGcHooks {
 pub(crate) enum ReleaseKillPoint {
     /// The blob's meta is read; nothing is changed yet.
     BeforeUnpin,
-    /// The pin-index entry is removed; the meta and the bytes are not.
-    AfterUnindexPin,
+    /// The meta is rewritten or the blob reclaimed; the pin-index entry is still there.
+    AfterMetaStep,
     /// A reclaim has removed the bytes and not the meta.
     AfterBytesRemoved,
 }
@@ -1630,7 +1630,9 @@ pub trait Store: Send + Sync {
     /// No trait default: every store and wrapper decides.
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
     /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
-    /// unreferenced. Idempotent. Returns what was freed.
+    /// unreferenced. Idempotent. Returns what was freed. A release that is killed part-way never leaves
+    /// a blob unpinned and unreferenced: its pin is still there for the next release or the prune to
+    /// find, or the blob is gone.
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
     /// Rebuild the blob reference counts and code flags from the rows and the deployments: the repair
     /// path (Mem has nothing to repair). It never deletes bytes.
@@ -4082,19 +4084,21 @@ impl Store for FsStore {
                 #[cfg(test)]
                 self.blob_gc_hooks.kill_at(ReleaseKillPoint::BeforeUnpin)?;
                 let changed = m.unpin(scope, tree);
+                // The meta (or the reclaim) goes before the index entry, so a death between them leaves an
+                // entry the parent's release visits and clears, never a pinned meta nothing points at.
+                if changed {
+                    if m.reclaimable() {
+                        self.reclaim_locked(&sha, &m, &mut freed)?;
+                    } else {
+                        self.write_meta(&sha, &m)?;
+                    }
+                }
+                #[cfg(test)]
+                self.blob_gc_hooks.kill_at(ReleaseKillPoint::AfterMetaStep)?;
                 if !m.pins.iter().any(|(s, _)| s == scope) {
                     self.unindex_pin(scope, &sha);
                 }
-                #[cfg(test)]
-                self.blob_gc_hooks.kill_at(ReleaseKillPoint::AfterUnindexPin)?;
-                if !changed {
-                    return Ok(());
-                }
-                if m.reclaimable() {
-                    self.reclaim_locked(&sha, &m, &mut freed)
-                } else {
-                    self.write_meta(&sha, &m)
-                }
+                Ok(())
             };
             if let Err(e) = step() {
                 first_err.get_or_insert(e);

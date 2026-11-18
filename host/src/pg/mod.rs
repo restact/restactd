@@ -650,35 +650,38 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     // A pin outlives its holder when the node died or the release failed. An expired pin goes, and the blob it kept is
     // reclaimed if nothing else holds it; a commit that arrives later is refused (blob gone), never
     // left dangling.
-    match sqlx::query_scalar::<_, String>("DELETE FROM blob_pins WHERE pinned_at < $1 RETURNING sha256")
-        .bind(cutoff)
-        .fetch_all(&mut *conn)
-        .await
-    {
-        Ok(shas) => {
-            #[cfg(test)]
-            if prune_kill_point(conn).await {
-                return;
-            }
-            match store::reclaim_unheld_blobs(conn, shas).await {
-                Ok(freed) => crate::telemetry::facade::record_blob_reclaimed(
-                    "pg",
-                    crate::telemetry::facade::BlobReclaimPath::PinExpiry,
-                    &freed,
-                ),
-                Err(e) => tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE_PG,
-                    "{} reclaim_failed err={e}",
-                    crate::telemetry::facade::LOG_PG_PRUNE
-                ),
-            }
-        }
+    // The pins and the reclaim are one transaction, so a leader that dies or errs between them leaves the pins
+    // for the next tick rather than an unpinned blob.
+    match prune_expired_pins(conn, cutoff).await {
+        Ok(Some(freed)) => crate::telemetry::facade::record_blob_reclaimed(
+            "pg",
+            crate::telemetry::facade::BlobReclaimPath::PinExpiry,
+            &freed,
+        ),
+        Ok(None) => {}
         Err(e) => tracing::warn!(
             target: crate::telemetry::facade::TARGET_STORE_PG,
-            "{} delete_failed sql=\"expire blob pins\" err={e}",
+            "{} reclaim_failed sql=\"expire blob pins\" err={e}",
             crate::telemetry::facade::LOG_PG_PRUNE
         ),
     }
+}
+
+/// Delete the expired pins and reclaim what they kept in one transaction. `None` is a test kill point
+/// ending the tick with the transaction open.
+async fn prune_expired_pins(
+    conn: &mut sqlx::PgConnection,
+    cutoff: i64,
+) -> Result<Option<crate::store::Reclaimed>, sqlx::Error> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let shas = store::delete_pins_in(&mut tx, store::PinSelector::Expired { cutoff }).await?;
+    #[cfg(test)]
+    if prune_kill_point(&mut tx).await {
+        return Ok(None);
+    }
+    let freed = store::reclaim_unheld_blobs_in(&mut tx, shas).await?;
+    tx.commit().await?;
+    Ok(Some(freed))
 }
 
 /// The next `prune_tick` run on the connection with this backend pid ends after its expired pins are

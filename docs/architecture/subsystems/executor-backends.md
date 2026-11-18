@@ -103,11 +103,15 @@ anything, and the parent releases the worker's whole scope after it reaps the wo
 class, because a killed worker cannot report what it wrote.
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
-  both derived, written under the index flock and rebuilt at boot. A live checkpoint creates
+  both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims before it removes the index entry, so a kill leaves an
+  entry the parent's scope release still visits. A live checkpoint creates
   `store/locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
   advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
+  A release or the leader's pin prune deletes the pins and reclaims in one transaction, locking the
+  `blob_refs` rows first as a pin writer does, so a process killed part-way leaves its pins, never an
+  unpinned blob nothing visits again.
 - **Mem:** a `blob_meta` map under its mutex.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.

@@ -1037,11 +1037,11 @@ fn fs_killed_release_leaves(point: crate::store::ReleaseKillPoint, tag: &str) ->
     files_naming(dir.path(), &b.sha)
 }
 
-/// A kill after the pin-index entry is gone and before the meta changes leaves a pinned meta the parent's
-/// release cannot find, because it reads the index directory only.
+/// A kill after the meta change and before the pin-index entry is removed leaves an entry the parent's
+/// release visits, because it reads the index directory.
 #[test]
-fn fs_a_release_killed_after_its_index_entry_is_removed_leaves_nothing_after_the_parents_release() {
-    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterUnindexPin, "k1fs");
+fn fs_a_release_killed_after_its_meta_step_leaves_nothing_after_the_parents_release() {
+    let left = fs_killed_release_leaves(crate::store::ReleaseKillPoint::AfterMetaStep, "k1fs");
     assert!(left.is_empty(), "files still hold the blob after the parent's release: {left:?}");
 }
 
