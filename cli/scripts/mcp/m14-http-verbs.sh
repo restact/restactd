@@ -322,7 +322,7 @@ run_ceiling_round() {
 
 # ---- round 5: deploy_verb -----------------------------------------------------------------
 
-ALICE=$(mint '{"sub":"alice","exp":9999999999}')
+ALICE=$(mint_sub alice)
 meta_of() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/$1/meta" | jq -S '.verb'; }
 
 run_deploy_round() {

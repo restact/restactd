@@ -4,4 +4,6 @@ const family = (iface, names) => Object.fromEntries(names.map((n) => [n, refuse(
 export const event = family('event', ['publish']);
 export const identity = family('identity', ['actor', 'claim', 'groups', 'invoker', 'isAnonymous', 'roles', 'scopes', 'subject']);
 export const llm = family('llm', ['complete']);
+export const request = family('request', ['header', 'method']);
+export const response = family('response', ['setContentType', 'setHeader', 'setStatus']);
 export const object = family('object', ['get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'remove', 'removeAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'shape', 'shapeAt']);

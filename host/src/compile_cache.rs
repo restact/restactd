@@ -1253,6 +1253,20 @@ pub(crate) fn deploy_handoff_pause() {
 #[cfg(not(debug_assertions))]
 pub(crate) fn deploy_handoff_pause() {}
 
+/// Debug builds only: a delay before a leader's cache entry is written, so a test can widen the store and prove a
+/// waiting worker still finds the entry. The worker reads it from its environment, capped at 60 s like the other
+/// pause seams; it is absent from a release build, so no deployment's environment can slow a cache write.
+#[cfg(debug_assertions)]
+pub(crate) fn store_delay_pause() {
+    let ms = std::env::var("RESTACT_TEST_COMPILE_STORE_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(60_000);
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn store_delay_pause() {}
+
 // ------------------------------------------------------------------------------- test seams
 
 /// Where the bound's write path can be made to fail (ADR-0172 D9).

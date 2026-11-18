@@ -219,8 +219,8 @@ impl InProcessSharedState {
         self.replay.lock_safe().log.as_ref().map(|l| l.fault.clone()).unwrap_or_default()
     }
 
-    /// A state whose replay guard is the file `webhook-replay.log` under the store root `root`:
-    /// loaded and compacted here, never in `FsStore::open`.
+    /// A state whose replay guard is the file `webhook-replay.log` in the data directory `root` (beside
+    /// `store/`, not in it): loaded and compacted here, never in `FsStore::open`.
     pub(crate) fn with_replay_fs(
         root: &std::path::Path,
         cfg: ReplayConfig,

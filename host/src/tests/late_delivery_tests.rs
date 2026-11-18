@@ -190,7 +190,7 @@ async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one
     let script = dir.path().join("stub-worker.sh");
     std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", reply.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     let bus = inner.event_bus();
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");

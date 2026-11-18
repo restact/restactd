@@ -142,8 +142,10 @@ fn the_ceilings_themselves_are_accepted() {
 fn an_unknown_mode_is_unsupported_on_both_builds() {
     let env = probe();
     control(&env);
-    for build in ["compiler", "runner"] {
-        for mode in [0x00u8, 0x03, 0x04, 0xff] {
+    // 0x03 is the runtime build's HTTP RUN, so only the compiler build does not know it; the option bit of the
+    // script runners' frames (0x80) is nobody's here.
+    for (build, modes) in [("compiler", &[0x00u8, 0x03, 0x04, 0x81, 0x83, 0xff][..]), ("runner", &[0x00u8, 0x04, 0x81, 0x83, 0xff][..])] {
+        for &mode in modes {
             let f = frame::outer(mode, &env.artifact, b"");
             let r = match build {
                 "compiler" => Pair::get().compiler_call(&f, &Env::default(), Doubles::default()),
@@ -154,6 +156,18 @@ fn an_unknown_mode_is_unsupported_on_both_builds() {
             assert!(e.message.contains("unsupported frame mode"), "mode {mode:#04x} to the {build}: {}", e.message);
         }
     }
+}
+
+#[test]
+fn the_http_mode_is_known_to_the_runtime_build_and_reads_the_run_header() {
+    let env = probe();
+    control(&env);
+    // A script that is no run header is refused as one, so the runner parsed it as a RUN frame rather than refusing the mode.
+    let r = send_run(&frame::outer(frame::MODE_HTTP, b"", b""));
+    let e = r.err();
+    assert_eq!(e.code, "internal");
+    assert!(!e.message.contains("unsupported frame mode"), "0x03 is a mode of the runtime build: {}", e.message);
+    assert!(e.message.contains("invalid run header"), "{}", e.message);
 }
 
 #[test]

@@ -68,9 +68,10 @@ fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
 }
 
-/// A compiled component, its census, the disk entry a child produced (unwritten), and whether a disk entry was
-/// opened and nothing compiled.
-pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool);
+/// A compiled component, its census, the disk entry a child produced (unwritten), whether a disk entry was
+/// opened and nothing compiled, and the compile slot. The caller holds the slot until the entry is stored: freed
+/// earlier, a worker waiting on it misses the entry and compiles the sha again.
+pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool, Option<Lease>);
 
 /// What [`LazyCompiler::compile_reload`] came to.
 pub(crate) enum Reloaded {
@@ -196,7 +197,7 @@ impl LazyCompiler {
         if let Some(cache) = &self.cache {
             let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
             match super::lookup_entry(&self.policy, cache, &self.engine, &digest, &path) {
-                Ok((c, census)) => return Ok(Prepared::Opened((c, census, None, true))),
+                Ok((c, census)) => return Ok(Prepared::Opened((c, census, None, true, None))),
                 Err(s) => seen = s,
             }
             entry_path = Some(path);
@@ -211,8 +212,8 @@ impl LazyCompiler {
     }
 
     /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
-    /// child produced comes back unwritten so the caller stores it after dropping its own locks. The flag
-    /// is true when a disk entry was opened and nothing compiled.
+    /// child produced comes back unwritten so the caller stores it after dropping its own locks, then drops the
+    /// returned lease. The flag is true when a disk entry was opened and nothing compiled.
     pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
         let probe = match self.prepare(bytes, deadline)? {
             Prepared::Opened(b) => return Ok(b),
@@ -288,7 +289,7 @@ impl LazyCompiler {
             if let Some(path) = &entry_path {
                 if let Some(cache) = &self.cache {
                     match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
-                        Ok((c, census)) => return Ok((c, census, None, true)),
+                        Ok((c, census)) => return Ok((c, census, None, true, None)),
                         Err(s) => seen = s,
                     }
                 }
@@ -301,7 +302,6 @@ impl LazyCompiler {
         if let Some(d) = deadline {
             opts.deadline = opts.deadline.min(left(d));
         }
-        opts.lease = Some(Box::new(lease));
         // A test parks the compile with its child spawned and its request unsent (debug builds only).
         opts.on_spawn = Some(Box::new(super::deploy_handoff_pause));
         #[cfg(test)]
@@ -322,7 +322,8 @@ impl LazyCompiler {
         match out {
             Ok((c, census)) => {
                 self.negative.record_ok(tuple);
-                Ok((c, census, pending, false))
+                // The caller holds the lease past the entry write, so the next worker's re-check finds the entry.
+                Ok((c, census, pending, false, Some(lease)))
             }
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor
             // remembers it under the ceiling-keyed tuple, so it stays out of the limit-keyed cache.

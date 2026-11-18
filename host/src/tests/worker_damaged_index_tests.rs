@@ -54,13 +54,13 @@ fn a_damaged_object_index_does_not_break_a_worker_that_needs_no_objects() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).unwrap());
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
     // The in-process executor over the same directory, with its own cold handle.
-    let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+    let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
     let inner = WasmtimeExecutor::new(store).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     // The worker's FsStore needs the server's page-token key.
-    FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
@@ -75,7 +75,7 @@ fn a_damaged_object_index_does_not_break_a_worker_that_needs_no_objects() {
         assert_eq!(out, b"plain-ok", "{name}");
     }
 
-    let index = dir.path().join("objects.json");
+    let index = crate::store::fs_store_root(dir.path()).join("objects.json");
     let garbage: &[u8] = b"{ this is not json";
     std::fs::write(&index, garbage).unwrap();
 

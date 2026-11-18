@@ -275,7 +275,7 @@ function invoke(input) {
 | `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
 | Synchronous code | Awaiting: an `async` function returns a promise, which is serialized as `{}` |
 
-Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB.
+Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB and declares a 160 MiB linear-memory maximum, so a `mem_mb` above 160 has no further effect for a JavaScript verb.
 
 - A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
 - A script that allocates past the heap cap fails with `script-error` and `Error: out of memory`.

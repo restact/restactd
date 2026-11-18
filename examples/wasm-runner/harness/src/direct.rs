@@ -14,11 +14,12 @@ use crate::doubles::Doubles;
 use crate::engine::{self, Env, Inv, Reply};
 use crate::frame::{self, MAX_COMPONENT_BYTES};
 
-/// restactd's import policy (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`). The vector under
+/// restactd's import policy (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`), with the HTTP interfaces
+/// granted as for a deployment that advertises `verb-http-handler` and declares `http`. The vector under
 /// `examples/wasm-runner/tests/` is what keeps the runner and restactd themselves in step; this
 /// copy only lets direct mode refuse what restactd refuses.
 const ALLOWED_PREFIXES: &[&str] = &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
-const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
 
 /// Mirrors `unlinked_import` in `host/src/wasm_exec/deploy.rs`: the backticked instance after
 /// "component imports instance", plus the member after "instance export" when the linker names one.
@@ -76,6 +77,33 @@ impl Direct {
     pub fn imports(&self, wasm: &[u8]) -> Vec<String> {
         let component = Component::new(&self.engine, wasm).expect("a component that compiles");
         component.component_type().imports(&self.engine).map(|(n, _)| n.to_string()).collect()
+    }
+
+    /// Run `wasm` under `fuel` with extra linker bindings, keeping what the store saw. Fuel comes
+    /// back in `fuel_left`; a precheck refusal is the reply.
+    pub fn run_hooked(&self, wasm: &[u8], input: &[u8], fuel: u64, memory: u64, doubles: Doubles, hook: engine::LinkHook) -> engine::Called {
+        match self.precheck(wasm) {
+            Ok(c) => engine::invoke_hooked(&self.engine, &c, input, &Env::default(), doubles, memory as usize, Some(fuel), true, None, Some(hook)),
+            Err(e) => engine::Called {
+                reply: Reply { result: Err(e), trace: Default::default() },
+                stderr: Vec::new(),
+                denied: false,
+                peak: 0,
+                trap: None,
+                fuel_left: None,
+            },
+        }
+    }
+
+    /// Run `wasm` under `fuel` and report the fuel it used. The reference for what one frame costs.
+    pub fn run_measured(&self, wasm: &[u8], input: &[u8], fuel: u64, memory: u64) -> (Reply, u64) {
+        let c = match self.precheck(wasm) {
+            Ok(c) => c,
+            Err(e) => return (Reply { result: Err(e), trace: Default::default() }, 0),
+        };
+        let called = engine::invoke_called(&self.engine, &c, input, &Env::default(), Doubles::default(), memory as usize, Some(fuel), true, None);
+        let used = fuel - called.fuel_left.unwrap_or(0);
+        (called.reply, used)
     }
 
     /// Run `wasm` under `fuel` and a `memory`-byte cap. A trap is classified as restactd does.

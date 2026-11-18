@@ -81,6 +81,9 @@ mod discovery;
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
+// The parent-worker query/answer frame layer; wired in when the worker channel lands.
+#[cfg_attr(not(test), allow(dead_code))]
+mod frames;
 mod keyfile;
 mod executors;
 // ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
@@ -107,6 +110,7 @@ mod page_token;
 mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;
+mod read_limiter;
 #[cfg(test)]
 mod tests;
 

@@ -3,7 +3,7 @@
 //! additive change to `wit/` breaks this build until it is accounted for.
 use wasmtime::component::Linker;
 
-use crate::inner::rest_act::plugin::{compose, host, types};
+use crate::inner::rest_act::plugin::{compose, host, request, response, types};
 
 pub struct StubHost {
     pub wasi: crate::wasi::InertWasi,
@@ -137,12 +137,33 @@ impl compose::Host for StubHost {
     }
 }
 
-/// The linker for the world check: the six host interfaces as typed stubs, and the inner WASI the
+impl request::Host for StubHost {
+    fn method(&mut self) -> wasmtime::Result<String> {
+        never()
+    }
+    fn header(&mut self, _: String) -> wasmtime::Result<Result<Option<String>, types::InvocationError>> {
+        never()
+    }
+}
+
+impl response::Host for StubHost {
+    fn set_status(&mut self, _: u16) -> wasmtime::Result<Result<(), types::InvocationError>> {
+        never()
+    }
+    fn set_header(&mut self, _: String, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+        never()
+    }
+    fn set_content_type(&mut self, _: String) -> wasmtime::Result<Result<(), types::InvocationError>> {
+        never()
+    }
+}
+
+/// The linker for the world check: the eight host interfaces as typed stubs, and the inner WASI the
 /// runtime build links. `rest-act:` imports are never stubbed, so a member or version the host lacks
 /// fails to link.
 pub fn world_linker(engine: &wasmtime::Engine) -> wasmtime::Result<Linker<StubHost>> {
     let mut linker = Linker::<StubHost>::new(engine);
-    crate::inner::PluginObjectComposeEventLlm::add_to_linker::<_, wasmtime::component::HasSelf<StubHost>>(&mut linker, |s| s)?;
+    crate::inner::PluginObjectComposeEventLlmHttpHandler::add_to_linker::<_, wasmtime::component::HasSelf<StubHost>>(&mut linker, |s| s)?;
     crate::wasi::add_to_linker(&mut linker, |s: &mut StubHost| &mut s.wasi)?;
     Ok(linker)
 }
