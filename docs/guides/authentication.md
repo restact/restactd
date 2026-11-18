@@ -168,15 +168,15 @@ A verb that must record the real subject (to grant the caller later through a `p
 Because that writes the caller's real name where the verb's owner can read it back, the caller has to consent first. While the host gives verbs pairwise subjects, `setSubject` and `setSubjectAt` in a frame that runs as the caller are refused with `403` `forbidden` unless the caller's credential carries the `identity:disclose` scope. Mint one with `restactd token mint --sub alice --scope identity:disclose`; with OIDC, the identity provider must issue `identity:disclose` in the token's scopes. The message names no principal, and the check comes before any look at the target object, so the refusal tells a caller nothing about it. Three cases differ:
 
 - A delegated credential never consents, whatever scopes it holds, because its scopes are a snapshot of what the grantor held, not a choice to disclose to that client.
-- A frame whose principal owns the frame's verb needs no scope, because the owner already has that subject: a `runs_as=owner` verb and the owner's own verbs it calls, a lifecycle hook, a schedule or subscription firing its registrant's own verb, and a caller invoking a verb they own. A schedule or subscription that fires someone else's verb, or a third party's verb called below an owner frame, is refused.
-- A frame that runs under a delegation is never exempt, even on the owner's own verb, so a hook fired by a delegated write is refused too.
+- A frame on a chain rooted in its verb's owner needs no scope, because the owner already has that subject: a `runs_as=owner` verb and the owner's own verbs it calls, a lifecycle hook, a schedule or subscription firing its registrant's own verb, and a caller invoking a verb they own. A schedule or subscription that fires someone else's verb is refused. So is a verb of yours that a third party's verb calls: the chain starts at the root, so someone else cannot use your ownership to pick where your subject is stored.
+- Delegation does not change the owner case. A delegated caller who runs a `runs_as=owner` verb, or its grantor's own verb, stores the owner's subject. The scope never counts for a delegated credential.
 - With `RESTACT_IDENTITY_DISCLOSE_REAL` set, `caller.subject()` already is the real subject and the call needs no scope.
 
 Nothing is stored when the call is refused. There is no setting that turns the check off.
 
 **Limits.** This is the `identity` interface only, not anonymity. A caller can still be revealed by:
 
-- an action verb granted `object`, which can `setSubject` and then `get` the property (every authenticated caller, unless creation is governed);
+- an action verb granted `object`, which can `setSubject` and then `get` the property (a caller who holds `identity:disclose`, or who calls a verb they own, unless creation is governed);
 - hook input and event payloads, which carry real subjects;
 - values clients stored in properties the verb can read;
 - roles, scopes and groups, which are not withheld;

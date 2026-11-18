@@ -340,8 +340,9 @@ HTTP-only refusals outside the engine (`host/src/invoke.rs:966`, `host/src/manag
   [restact#162](https://github.com/stackumi/restact/pull/162) (spec commit a6179a6): hook input and event payloads
   name the writer by real subject, never a pairwise one, and restactd already complies (`wasm_exec.rs` ~1060-1090). A
   hook fires synchronously inside the write, so under `conditional` consistency a verb's `set-at` can run an owner's
-  hook that stores the real subject, and the verb reads it back in the same invocation. The precondition is D7's, so
-  this adds no exposure.
+  hook that stores the real subject, and the verb reads it back in the same invocation. The precondition is D7's, which
+  ADR-0180 gates behind the caller's consent. The hook channel has no such gate, because hook input names the writer
+  by real subject whether or not any `set-subject` ran, so it is an exposure of its own (ADR-0180, Residual risk).
 - **`set-subject` followed by `get`**, for an action verb granted `object` (D7). Required by the draft.
 - **Values a client stored** in properties the verb may read.
 

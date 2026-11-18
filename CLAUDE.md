@@ -155,7 +155,7 @@ below are the ones a session can break by not knowing them:
   that off), and `RESTACT_JWT_MAX_TTL_SECS` (7 days by default; `off` or `0` removes the cap, the floor is 1 h, a
   malformed value refuses boot) refuses one whose `exp` is further ahead, plus 60 s of leeway, so a fixture minted with `exp: 9999999999` gets `401` on a default host. Mint test
   tokens with `exp = now + N`, N within the cap.
-- **Consent before `set-subject` (ADR-0180).** On a pairwise-subject host, `set-subject`/`set-subject-at` from a caller frame needs the `identity:disclose` scope (never a delegated credential), so a fixture minted without it gets `403`. A frame whose principal owns the verb, with no delegation actor, is exempt.
+- **Consent before `set-subject` (ADR-0180).** On a pairwise-subject host, `set-subject`/`set-subject-at` from a frame not on its verb owner's chain needs the `identity:disclose` scope (never a delegated credential), so a fixture minted without it gets `403`. The owner's chain is a root frame whose principal owns the verb, a `runs_as=owner` frame, or a composed child of such a frame whose principal owns its own verb; it is exempt, delegated or not.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open (but `?meta=policy` is `404` to it, since it may set no `$policy`). With no auth configured the deployment is intentionally
