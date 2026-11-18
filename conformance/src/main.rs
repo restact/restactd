@@ -3515,7 +3515,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // verb's `mem_mb` bounds a server that has no separate script heap, so the probe cannot hang.
     if disc.body.contains("text/javascript") {
         r.run("CORE/LIM-05", Should, |c| {
-            let src = br#"function invoke(i){ var keep = []; for (var k = 0; k < 512; k++) { keep.push('x'.repeat(1048576) + k); } return String(keep.length); }"#;
+            // Typed arrays reach the heap limit in few instructions, so the CPU budget can't trip first.
+            let src = br#"function invoke(i){ var keep = []; for (var k = 0; k < 512; k++) { keep.push(new Uint8Array(1048576).fill(1)); } return String(keep.length); }"#;
             let hs = [("content-type", "text/javascript")];
             status(
                 &c.send("POST", "/v1/modules?verb=conflim5:heap&kind=action&lang=text/javascript&wall_ms=30000&mem_mb=16", &hs, Some(src))?,
