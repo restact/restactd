@@ -317,9 +317,9 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         .fetch_one(&pool)
         .await
         .map_err(io)?;
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1) OR object_path = ANY($2)")
+        // Only the tag counts: a sibling test may write an `also` path again between the two statements.
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1)")
             .bind(&tag)
-            .bind(&also)
             .fetch_one(&pool)
             .await
             .map_err(io)?;
