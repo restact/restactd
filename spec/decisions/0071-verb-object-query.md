@@ -385,13 +385,14 @@ unchanged round trip. Python tier: no query bridge.
 
 ## Amendment (2026-11-17, restactd#1600): the invocation's wall clock
 
-A verb's `object.query` checks the invocation's wall-clock deadline in two places: before each store batch,
-the first included, and before each row's permission check. Once it has passed, the invocation ends with
-`timeout` (504 at the root), as any overrun does. The call never returns a short page, and a JavaScript or
-Python verb cannot catch the error.
+A verb's `object.query` checks the invocation's wall-clock deadline before each store batch, the first
+included, and before each row's permission check. The query carries the deadline into the store, and the
+Mem and Fs scans check it before each object read. Once it has passed, the invocation ends with `timeout`
+(504 at the root), as any overrun does. The call never returns a short page, and a JavaScript or Python verb
+cannot catch the error.
 
-- The accepted overrun is at most one store batch plus one row's ancestor walk, which is memoised and bounded
-  by path depth.
+- The accepted overrun is one store read plus one row's ancestor walk (memoised, bounded by path depth) on
+  every backend. On PostgreSQL the read is one batch round trip, which the `LIMIT` bounds.
 - `GET /v1`, the `/mcp` listing and the native `query` capability are unchanged: they pass no deadline.
 - No knob, feature token, `wit/` or spec change.
 
