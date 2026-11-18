@@ -3,8 +3,8 @@ status: accepted
 summary: >-
   Verbs get object.query (feature verb-object-query): an ACL-filtered, cursor-paginated page of
   objects under a prefix with order-by, one equality predicate and a host-clamped per-call limit
-  (1000), the primitive GET /v1 uses. Pure read, committed state only. Its cursor and the GET /v1
-  pageToken are AEAD-sealed under a store-held key, bound to query and subject (restact#291).
+  (1000). Pure read, committed state only. The cursor is AEAD-sealed (restact#291). A verb's query
+  ends at the invocation's wall clock (restactd#1600).
 ---
 # ADR-0071 — A verb-tier object query (`object.query`, feature `verb-object-query`)
 
@@ -382,6 +382,18 @@ unchanged round trip. Python tier: no query bridge.
   it protects.
 - Sessions of one subject share tokens regardless of scopes; rows are filtered for the session that
   presents the token.
+
+## Amendment (2026-11-17, restactd#1600): the invocation's wall clock
+
+A verb's `object.query` checks the invocation's wall-clock deadline in two places: before each store batch,
+the first included, and before each row's permission check. Once it has passed, the invocation ends with
+`timeout` (504 at the root), as any overrun does. The call never returns a short page, and a JavaScript or
+Python verb cannot catch the error.
+
+- The accepted overrun is at most one store batch plus one row's ancestor walk, which is memoised and bounded
+  by path depth.
+- `GET /v1`, the `/mcp` listing and the native `query` capability are unchanged: they pass no deadline.
+- No knob, feature token, `wit/` or spec change.
 
 ## References
 
