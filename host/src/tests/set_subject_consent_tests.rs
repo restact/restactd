@@ -1,7 +1,9 @@
 //! `set-subject` / `set-subject-at` need the caller's consent when the host gives verbs pairwise subjects: the
 //! caller's own credential carries the scope `identity:disclose` (a delegated credential never consents).
-//! A `runs_as=owner` frame, everything below it and a server-initiated frame store their own subject and
-//! need no consent. The refusal is `forbidden` with one fixed message and comes before any check of the target.
+//! A frame whose principal is the frame's verb owner stores that owner's subject and needs no consent (a
+//! `runs_as=owner` frame, a hook frame, a caller invoking a verb they own). A frame running another owner's verb
+//! needs the scope even below such a frame. The refusal is `forbidden` with one fixed message and comes before
+//! any check of the target.
 //!
 //! The verb under test is `examples/obj-probe` (see `set_subject_tests`, whose fixture this reuses: alice, bob
 //! and carol hold the scope; eve and fay do not). Every Wasm cell runs in process on each store backend and
@@ -227,18 +229,140 @@ async fn set_subject_consent_not_needed_when_the_host_discloses_under_process_is
     disclosing(true).await;
 }
 
+
+// ---- the exemption is "the frame's principal owns the frame's verb" -------------------------------
+
+async fn deploy_probe_as(fx: &Fx, who: &str, verb: &str, extra: &str) {
+    let probe = std::fs::read(root_path(PROBE_REL)).expect("probe");
+    let q = format!("verb={}/{{id}}:{verb}&kind=action&exec=public&wall_ms=30000&object=allow{extra}", fx.root);
+    let r = fx.call("POST", &format!("modules?{q}"), Some(who), Some("application/wasm"), probe).await;
+    assert_eq!(r.status, StatusCode::CREATED, "deploy {verb}: {}", r.text);
+}
+
+/// An owner frame stores the owner's subject below it for the owner's own verb, and is refused for a third party's
+/// verb (the synthesized principal holds no scope).
+async fn owner_frame_composing_verbs(fx: &Fx, n: &str) {
+    deploy_probe_as(fx, &fx.alice, "ownerx", "&runs_as=owner&calls=*:run,*:bobrun").await;
+    deploy_probe_as(fx, &fx.bob, "bobrun", "").await;
+    let (own, third) = (seeded(fx, "x-own", ANON_RW).await, seeded(fx, "x-third", ANON_RW).await);
+    let out = fx.run(Some(&fx.eve), "ownerx", &own, &format!("call {own}:run setsubject for")).await;
+    assert_eq!(out, ["ok"], "[{n}] the owner's own verb below the owner frame: {out:?}");
+    assert_eq!(fx.for_of(&own).await.unwrap_or_default(), fx.alice_s, "[{n}] the owner's subject");
+    let out = fx.run(Some(&fx.eve), "ownerx", &third, &format!("call {third}:bobrun setsubject for\ncall {third}:bobrun setsubjectat {own} for")).await;
+    assert_eq!(out.len(), 2, "[{n}] {out:?}");
+    for l in &out {
+        assert_consent_refusal(l, fx, &format!("[{n}] a third party's verb below an owner frame"));
+    }
+    assert!(fx.for_of(&third).await.is_none(), "[{n}] nothing stored for the third party's verb");
+    assert_eq!(fx.for_of(&own).await.unwrap_or_default(), fx.alice_s, "[{n}] and the foreign write did not overwrite");
+}
+
+/// After composing a runs_as=owner verb, the caller's own frame is still the unscoped caller.
+async fn caller_after_owner_compose_refused(fx: &Fx, n: &str) {
+    deploy_probe_as(fx, &fx.alice, "seqc", "&calls=*:owner").await;
+    let p = seeded(fx, "q-home", ANON_RW).await;
+    let out = fx.run(Some(&fx.eve), "seqc", &p, &format!("call {p}:owner setsubject for\nsetsubject for\nsetsubjectat {p} for")).await;
+    assert_eq!(out.len(), 3, "[{n}] {out:?}");
+    assert_eq!(out[0], "ok", "[{n}] precondition: the owner frame stored the owner's subject: {out:?}");
+    assert_consent_refusal(&out[1], fx, &format!("[{n}] after an owner compose"));
+    assert_consent_refusal(&out[2], fx, &format!("[{n}] after an owner compose, at"));
+    assert_eq!(fx.for_of(&p).await.unwrap_or_default(), fx.alice_s, "[{n}] only the owner frame's subject is stored");
+}
+
+/// After a hook fires mid-frame, the caller's own frame is still the unscoped caller.
+async fn caller_after_hook_refused(fx: &Fx, n: &str) {
+    let p = seeded(fx, "hq-home", ANON_RW).await;
+    let m = fx.mark(&p).await;
+    let out = fx.run(Some(&fx.eve), "run", &p, "set note v1\nsetsubject for\nset note2 v2\nsetsubject for").await;
+    assert_eq!(out.len(), 4, "[{n}] {out:?}");
+    assert_consent_refusal(&out[1], fx, &format!("[{n}] after a hook"));
+    assert_consent_refusal(&out[3], fx, &format!("[{n}] after a second hook"));
+    assert!(fx.mark(&p).await.1 .1 > m.1 .1, "[{n}] the onChange hook fired (else the cell proves nothing about hooks)");
+    assert!(fx.for_of(&p).await.is_none(), "[{n}] nothing stored");
+}
+
+/// A caller with no scope may store their own subject through a verb they own; another unscoped caller may not.
+async fn own_verb_needs_no_consent(fx: &Fx, n: &str) {
+    deploy_probe_as(fx, &fx.eve, "evrun", "").await;
+    let (home, other) = (seeded(fx, "w-home", ANON_RW).await, seeded(fx, "w-other", ANON_RW).await);
+    let ops = format!("setsubject for\nsetsubjectat {other} for");
+    let out = fx.run(Some(&fx.fay), "evrun", &home, &ops).await;
+    assert_eq!(out.len(), 2, "[{n}] {out:?}");
+    for l in &out {
+        assert_consent_refusal(l, fx, &format!("[{n}] another unscoped caller on eve's verb"));
+    }
+    assert!(fx.for_of(&home).await.is_none() && fx.for_of(&other).await.is_none(), "[{n}] nothing stored for fay");
+    let out = fx.run(Some(&fx.eve), "evrun", &home, &ops).await;
+    assert_eq!(out, ["ok", "ok"], "[{n}] the owner invoking their own verb: {out:?}");
+    assert_eq!(fx.for_of(&home).await.unwrap_or_default(), fx.eve_s, "[{n}] eve's own subject, bound");
+    assert_eq!(fx.for_of(&other).await.unwrap_or_default(), fx.eve_s, "[{n}] eve's own subject, foreign");
+}
+
+async fn exemption(process: bool, cell: &str) {
+    let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
+    for atomic in [false, true] {
+        for (n, fx) in lanes(&probe, &runner, process, Cfg { atomic, ..Cfg::default() }).await {
+            match cell {
+                "hook" => caller_after_hook_refused(&fx, &n).await,
+                "compose" => caller_after_owner_compose_refused(&fx, &n).await,
+                "own" => own_verb_needs_no_consent(&fx, &n).await,
+                _ => owner_frame_composing_verbs(&fx, &n).await,
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_caller_after_a_hook_is_still_refused_in_process() {
+    exemption(false, "hook").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_caller_after_a_hook_is_still_refused_under_process_isolation() {
+    exemption(true, "hook").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_caller_after_an_owner_compose_is_still_refused_in_process() {
+    exemption(false, "compose").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_caller_after_an_owner_compose_is_still_refused_under_process_isolation() {
+    exemption(true, "compose").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_caller_may_store_through_their_own_verb_in_process() {
+    exemption(false, "own").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_a_caller_may_store_through_their_own_verb_under_process_isolation() {
+    exemption(true, "own").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_an_owner_frame_is_refused_a_third_partys_verb_in_process() {
+    exemption(false, "owner_frame").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_an_owner_frame_is_refused_a_third_partys_verb_under_process_isolation() {
+    exemption(true, "owner_frame").await;
+}
+
 // ---- JavaScript and Python -----------------------------------------------------------------------
 
 const JS_BOTH: &str = "function invoke(i){ var o=[]; try { obj.setSubject('for'); o.push('ok'); } catch(e){ o.push('ERR:'+String(e && e.message)); } try { obj.setSubjectAt(i, 'for'); o.push('ok'); } catch(e){ o.push('ERR:'+String(e && e.message)); } return o.join('\\n'); }";
 const PY_BOTH: &str = "def invoke(i):\n    o = []\n    try:\n        obj.set_subject('for')\n        o.append('ok')\n    except Exception as e:\n        o.append('ERR:' + str(e))\n    try:\n        obj.set_subject_at(i, 'for')\n        o.append('ok')\n    except Exception as e:\n        o.append('ERR:' + str(e))\n    return '\\n'.join(o)\n";
 
-#[tokio::test(flavor = "multi_thread")]
-async fn set_subject_consent_javascript_and_python() {
+async fn javascript_and_python(process: bool) {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     let py = root_path(PY_REL);
     let have_py = py.exists();
     for atomic in [false, true] {
-        for (n, fx) in lanes(&probe, &runner, false, Cfg { atomic, ..Cfg::default() }).await {
+        for (n, fx) in lanes(&probe, &runner, process, Cfg { atomic, ..Cfg::default() }).await {
             if have_py {
                 crate::bootstrap::bootstrap_py_runner(&fx.st, py.to_str().expect("utf8"));
             }
@@ -265,4 +389,63 @@ async fn set_subject_consent_javascript_and_python() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_javascript_and_python() {
+    javascript_and_python(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_javascript_and_python_under_process_isolation() {
+    javascript_and_python(true).await;
+}
+
+/// Python and JavaScript verbs owned by the caller store their own subject without the scope, under isolation too.
+async fn scripted_own_verb(process: bool, only: &str) {
+    let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
+    let py = root_path(PY_REL);
+    for (n, fx) in lanes(&probe, &runner, process, Cfg::default()).await {
+        if py.exists() {
+            crate::bootstrap::bootstrap_py_runner(&fx.st, py.to_str().expect("utf8"));
+        }
+        for (lang, ct, src) in [("js", "text/javascript", JS_BOTH), ("py", "text/x-python", PY_BOTH)] {
+            if lang != only || (lang == "py" && !py.exists()) {
+                continue;
+            }
+            let q = format!("verb={}/{{id}}:{lang}own&kind=action&exec=public&object=allow&wall_ms=30000&lang={ct}", fx.root);
+            let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.eve), Some(ct), src.as_bytes().to_vec()).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {lang}: {}", r.text);
+            let (home, other) = (seeded(&fx, &format!("{lang}-ohome"), ANON_RW).await, seeded(&fx, &format!("{lang}-oother"), ANON_RW).await);
+            let r = fx.call("POST", &format!("{home}:{lang}own"), Some(&fx.fay), None, other.clone().into_bytes()).await;
+            for l in r.text.trim_matches('"').lines() {
+                assert!(l.starts_with("ERR:") && l.contains(CONSENT), "[{n}] {lang} another unscoped caller: {l}");
+            }
+            assert!(fx.for_of(&home).await.is_none(), "[{n}] {lang}: nothing stored for fay");
+            let r = fx.call("POST", &format!("{home}:{lang}own"), Some(&fx.eve), None, other.clone().into_bytes()).await;
+            assert_eq!(r.text.trim_matches('"').lines().collect::<Vec<_>>().join(" "), "ok ok", "[{n}] {lang} owner: {}", r.text);
+            assert_eq!(fx.for_of(&home).await.unwrap_or_default(), fx.eve_s, "[{n}] {lang}: the owner's own subject");
+            assert_eq!(fx.for_of(&other).await.unwrap_or_default(), fx.eve_s, "[{n}] {lang}: the owner's own subject, foreign");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_js_own_verb_in_process() {
+    scripted_own_verb(false, "js").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_js_own_verb_under_process_isolation() {
+    scripted_own_verb(true, "js").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_py_own_verb_in_process() {
+    scripted_own_verb(false, "py").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_subject_consent_py_own_verb_under_process_isolation() {
+    scripted_own_verb(true, "py").await;
 }
