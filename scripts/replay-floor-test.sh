@@ -39,6 +39,7 @@
 #       before or after its own commit, in favour of one gap for the new reader and nothing for a subscriber
 #       who cannot read it; in-process the earlier event reached only its then reader. Also at atomic-invocation.
 #  (12) under isolation, a resume across runs that publish nothing gets no gap.
+#  (13) control: a stream that keeps reading sees every event and no gap across a harmless policy edit.
 #
 # RESTACT_DATABASE_URL set (an admin URL on a PostgreSQL server): the same suite against the PostgreSQL
 # backend, with a `--features postgres` host and a fresh database for every host start. It runs the matrix,
@@ -715,6 +716,33 @@ quiet_runs_case() {
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a resume across quiet runs got a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
 }
 
+# (13) Control: a stream that keeps reading sees every event and no gap across a harmless policy edit, so
+# holding delivery to the floor never withholds from a subscriber that is not behind a change.
+live_control_case() {
+  local p="$1" t f bp out
+  say "[$p] (13) a stream that keeps up loses nothing across a harmless policy edit"
+  code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  t="$p/lc"
+  code "[$p] $t created readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  f="$(mktemp "$RUN_DIR/lc.XXXXXX")"
+  curl -gsN --max-time 8 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  bp=$!
+  sleep 1
+  code "[$p] a verb publishes before the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-BEFORE\"}"}' "$B/v1/rfp/1:pub"
+  sleep 1
+  code "[$p] alice adds a reader (a harmless edit)" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/v1/$t"
+  sleep 1
+  code "[$p] a verb publishes after the edit" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","n":"note","d":"{\"m\":\"LC-AFTER\"}"}' "$B/v1/rfp/1:pub"
+  wait "$bp" 2>/dev/null
+  out="$(cat "$f")"; rm -f "$f"
+  has "[$p] the event before the edit is delivered" LC-BEFORE "$out"
+  has "[$p] the edit's own onChange is delivered" 'event: onChange' "$out"
+  has "[$p] the event after the edit is delivered" LC-AFTER "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] no gap for a stream that kept up" || bad "[$p] a stream that kept up was sent a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+}
+
 say "Build host"
 if [ -n "$PG_ADMIN_URL" ]; then
   command -v docker >/dev/null 2>&1 || command -v psql >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
@@ -734,6 +762,7 @@ if [ -n "$PG_ADMIN_URL" ]; then
   matrix pginproc
   prop_cases pginproc
   own_commit_cases pginproc inproc
+  live_control_case pginproc
   say "Under process isolation (PostgreSQL)"
   start_host RESTACT_ISOLATION=process || exit 1
   matrix pgisolation
@@ -741,6 +770,7 @@ if [ -n "$PG_ADMIN_URL" ]; then
   late_cases pgisolation
   own_commit_cases pgisolation iso
   quiet_runs_case pgisolation
+  live_control_case pgisolation
   say "Under process isolation at atomic-invocation (PostgreSQL)"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1
   own_commit_cases pgatomic iso
@@ -754,6 +784,7 @@ start_host || exit 1
 matrix inproc
 prop_cases inproc
 own_commit_cases inproc inproc
+live_control_case inproc
 tombstone_cases inproc
 durable_cases inprocd ""
 
@@ -765,6 +796,7 @@ tombstone_cases isolation
 late_cases isolation
 own_commit_cases isolation iso
 quiet_runs_case isolation
+live_control_case isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
 

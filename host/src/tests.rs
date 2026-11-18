@@ -127,6 +127,8 @@ pub(crate) mod replay_floor_bus_tests;
 #[cfg(test)]
 pub(crate) mod late_delivery_tests;
 #[cfg(test)]
+pub(crate) mod live_floor_tests;
+#[cfg(test)]
 pub(crate) mod late_verdict_tests;
 #[cfg(test)]
 pub(crate) mod multi_node_mem_tests;
