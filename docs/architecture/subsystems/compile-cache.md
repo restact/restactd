@@ -36,7 +36,7 @@ entry under a second key in place, and only after the first tag verified.
 **The compile child.** A compile in a serving host runs in a re-executed copy of the binary (the running binary, or the one an embedder
 names with `HostBuilder::compile_child_exe`; `compile_child.rs`, entered first in `run()` when `RESTACT_COMPILE_CHILD` is set). The child sets its own limits
 before it reads the module: parent-death signal, first place for the OOM killer, `RLIMIT_DATA` as the memory
-ceiling, `RLIMIT_CPU`, no core dump, not dumpable. Once it has read its request and opened its own memory map it
+ceiling, `RLIMIT_CPU`, no core dump, not dumpable. Once it has read the request header and opened its own memory map, and before it reads the module, it
 applies a Landlock domain that grants no path: it can open nothing further, takes no TCP at ABI 4 and newer and gets the
 signal and abstract-socket scopes at ABI 6 and newer (`ChildDomain` in the request header, `restrict_to_open_files`).
 The domain mode is `required` under process isolation unless the operator sets `RESTACT_WORKER_CONFINEMENT` otherwise;

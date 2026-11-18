@@ -117,7 +117,7 @@ reuse the lock. A worker holds descriptors 0 to 2 plus any descriptor the server
 close-on-exec (see Residual risk).
 
 **D8. The compile child has its own domain.** The child (ADR-0164) applies a Landlock domain in both executor modes, after it has
-read its request and opened its own memory map:
+read the request header and opened its memory map, before it reads the module:
 
 - the domain reaches no path; the maps descriptor is opened before it, because Landlock mediates `open` and not `read`;
 - no TCP at ABI 4 and newer, and the signal and abstract-socket scopes at ABI 6 and newer;
@@ -187,6 +187,8 @@ both executors with the default confinement and is unchanged. In-process hosts c
 - **Descriptors the server inherited.** A descriptor the server's launcher left open without close-on-exec (one passed by
   systemd, a supervisor's lock file) reaches every worker, and Landlock does not revoke an open descriptor. Closing them at boot
   needs a second reviewed `unsafe` site (ADR-0119) and is tracked separately. Start the server with only descriptors 0 to 2 open.
+- **A PostgreSQL URL that names no user or host.** The worker then falls back to the passwd user name and the default socket
+  directories, which a confined worker may not reach. Name the host and the user in the URL.
 - **The store and the database credentials.** A worker still opens the store, as ADR-0161 conceded; only a store broker closes it.
 - **Other processes' `/proc`.** `cmdline`, `status` and `/proc/net` stay readable under the `/proc` grant, so a secret on another
   process's command line is visible. Their `environ`, `maps`, `mem` and `fd` are refused.
