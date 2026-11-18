@@ -109,8 +109,10 @@ ckpt_matrix() {
   [ -d "$DATA/snapshots/$SNAP/store/state" ] && ok "[$label] store/state/ copied" || bad "[$label] store/state/ missing in snapshot"
   [ ! -e "$DATA/snapshots/$SNAP/format.json" ] && ok "[$label] the snapshot top level carries no format.json (it is under store/)" || bad "[$label] a format.json sits at the snapshot top level"
 
-  # The events arrived on the stream.
-  sleep 0.5; kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
+  # The events arrived on the stream. The finished event is published before the POST answers, but a loaded
+  # box can delay its frame, so poll for its data line (8 s at most).
+  for _ in $(seq 1 80); do grep -q '^data: .*"ok":' "$sse" && break; sleep 0.1; done
+  kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
   grep -q 'checkpoint-started'  "$sse" && ok "[$label] SSE saw checkpoint-started"  || bad "[$label] no checkpoint-started in SSE ($(cat "$sse"))"
   grep -q 'checkpoint-finished' "$sse" && ok "[$label] SSE saw checkpoint-finished" || bad "[$label] no checkpoint-finished in SSE"
   grep -q '"ok":true' "$sse" && ok "[$label] finished event reports ok:true" || bad "[$label] finished event not ok"

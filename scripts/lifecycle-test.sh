@@ -378,7 +378,10 @@ republish_floor_checks() {
   wait "$pid" 2>/dev/null
   case "$(cat "$done_")" in *released*) ok "[$p] control: the verb saw the release and returned";; *) bad "[$p] the verb did not return released (got: $(cat "$done_"))";; esac
   code "[$p] mallory writes her own object" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/v1/rooms1020/h"
-  sleep 1; kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null
+  # Frames reach one stream in publish order and a verb's events are published before its response, so her
+  # own onChange means any verb frame is already in the file; the poll gives up after 10 s.
+  for _ in $(seq 1 100); do grep -q '^event: onChange' "$live" && break; sleep 0.1; done
+  kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null
   out="$(cat "$live")"
   case "$out" in *"event: onChange"*) ok "[$p] control: mallory's live stream shows her own onChange";; *) bad "[$p] control: no onChange on mallory's live stream (got: $out)";; esac
   case "$out" in *ALICE-VERB-EVENT*|*worker-note*) bad "[$p] the verb's pre-delete event reached mallory's live stream (got: $out)";; *) ok "[$p] nothing of the verb's reached mallory's live stream";; esac

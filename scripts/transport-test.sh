@@ -231,7 +231,7 @@ boot_fail() {  # $1 desc, $2 stderr needle, env assignments...
     -u RESTACT_TRUSTED_IDENTITY_HEADER -u RESTACT_ALLOW_UNAUTHENTICATED_BIND RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$out" 2>&1 &
   local pid=$! t=0 listened=
   while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 150 ]; do
-    [ -n "$(test_host_listeners "$PORT")" ] && listened=1
+    test_host_port_in_use "$PORT" && listened=1
     sleep 0.1; t=$((t+1))
   done
   if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; test_host_kill_port "$PORT"; bad "$d — still running after 15 s"; rm -f "$out"; return; fi

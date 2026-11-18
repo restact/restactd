@@ -70,6 +70,8 @@ pub(crate) mod store_subdir_tests;
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
+#[cfg(test)]
+pub(crate) mod probe_deadline_tests;
 /// The compile child (ADR-0164): limits, driver, probe, hand-off.
 #[cfg(test)]
 pub(crate) mod compile_child_tests;
@@ -332,6 +334,24 @@ pub(crate) mod verb_unlinkable_tests;
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
 
+#[cfg(test)]
+pub(crate) mod store_children_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_cost_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod wall_rig;
+
+#[cfg(test)]
+pub(crate) mod query_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod store_query_deadline_tests;
+
 /// ADR-0173: pairwise caller identity: derivation vectors, the key and its id, the boot matrix, the settings.
 #[cfg(test)]
 pub(crate) mod identity_key_tests;
@@ -342,6 +362,7 @@ pub(crate) mod set_subject_tests;
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;
+pub(crate) mod sse_event_gate_tests;
 
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]

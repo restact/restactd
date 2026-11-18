@@ -524,8 +524,8 @@ pub fn policy_inheritance_from_env() -> bool {
 /// feature token) so the advert can't drift from the behavior. Off by default →
 /// `check_creation_gate`'s ungoverned branch stays today's unconditional
 /// first-writer-owns, so an unconfigured host is byte-identical to before this
-/// ADR. The same env reaches the isolation worker (not stripped at spawn), so
-/// parent and worker resolve identically — no separate mirroring is needed.
+/// ADR. The variable is on the worker allowlist, so parent and worker resolve
+/// identically — no separate mirroring is needed.
 pub fn governed_creation_from_env() -> bool {
     matches!(
         std::env::var("RESTACT_GOVERNED_CREATION")
