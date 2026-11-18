@@ -541,6 +541,8 @@ fn children_of(parent: u32) -> Vec<u32> {
 fn host_with_a_spinning_worker(d: &Path, runner: &Path) -> (Host, Vec<u32>) {
     let env = [
         ("RESTACT_ISOLATION", "process"),
+        // Dumpable, so the test can read /proc/<pid>/fd and /proc/<pid>/task of the server and its workers.
+        ("RESTACT_PARENT_DUMPABLE", "1"),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
         CONFINE_BEST_EFFORT,
     ];

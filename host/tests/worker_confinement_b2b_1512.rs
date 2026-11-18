@@ -228,7 +228,8 @@ fn a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfi
     let run = |mode: &str| -> Vec<String> {
         let d = private_tempdir::private_tempdir();
         let probe = format!("{}:PARENT_ENVIRON", canary.display());
-        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, &probe)]);
+        // Dumpable, so the parent's environ is readable to an unconfined worker: the confinement alone is what denies it.
+        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, &probe), ("RESTACT_PARENT_DUMPABLE", "1")]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
         assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
         h.probe_lines_at_least(3).into_iter().filter(|l| l.starts_with("read ")).collect()

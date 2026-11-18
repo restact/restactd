@@ -120,9 +120,7 @@ fn thread_count() -> std::io::Result<usize> {
 ///    took the directory. The signal follows the parent's *spawning thread*: the parent spawns from the thread that
 ///    serves the request and waits for the worker (kill, then reap, on every early exit), so a worker that ever
 ///    outlives that thread dies with it, which is what is wanted.
-/// 2. It writes `oom_score_adj` 1000, as the compile child does: a worker is the disposable process the OOM killer
-///    should take first, and `/proc` is read-only once the domain applies.
-/// 3. It applies the plan the parent resolved. Under `Apply` a plan that cannot be applied is a refusal, never an
+/// 2. It applies the plan the parent resolved. Under `Apply` a plan that cannot be applied is a refusal, never an
 ///    unconfined run: `best-effort` decides at boot, not per worker.
 fn confine_worker(req: &process_exec::WireRequest) -> anyhow::Result<()> {
     use crate::confine::WireConfinement;
@@ -130,8 +128,6 @@ fn confine_worker(req: &process_exec::WireRequest) -> anyhow::Result<()> {
     if !crate::confine::spawner_alive(req.parent_pid) {
         return Err(refuse_worker("worker: the server that spawned this worker has exited".to_string()));
     }
-    #[cfg(target_os = "linux")]
-    let _ = std::fs::write("/proc/self/oom_score_adj", b"1000");
     match &req.confinement {
         WireConfinement::Undecided => {
             return Err(refuse_worker(format!("worker: the request carries no confinement decision; {} must be handed over by the server", crate::confine::VARIABLE)));
@@ -185,6 +181,11 @@ fn print_test_probe() {
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
+    // A worker is the disposable process the OOM killer should take first, as the compile child is. The write
+    // comes before the process turns non-dumpable (its /proc files are then root-owned and refuse it) and before
+    // the domain applies (which makes /proc read-only).
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::write("/proc/self/oom_score_adj", b"1000");
     // Non-dumpable before anything is read, stdin included (ADR-0178).
     boot::apply_worker_dumpable()?;
 
