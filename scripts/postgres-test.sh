@@ -552,6 +552,74 @@ if [ "$nsse" -gt "$base" ]; then
   ok "worker-published events reach the parent's SSE bus ($nsse event line(s), $base before the increment)"
 else bad "isolation SSE: the increment's event never reached the parent ($nsse event line(s), $base before it)"; fi
 
+# Phase C2: a database password that lives only in `~/.pgpass`. A confined worker holds no HOME, so the
+# host hands it the resolved file as PGPASSFILE; without it the worker cannot authenticate and the verb fails.
+say "Phase C2: process isolation, confinement required, the password only in ~/.pgpass"
+truncate_all
+PGPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-home.XXXXXX")"
+# The password-free URL and the .pgpass line (host:port:db:user:password, `:` and `\\` escaped) come from the suite's URL.
+PGPASS_URL=$(python3 - "$RESTACT_DATABASE_URL" "$PGPASS_HOME/.pgpass" <<'PY'
+import sys, urllib.parse as up
+u = up.urlsplit(sys.argv[1])
+esc = lambda x: (x or "*").replace("\\", "\\\\").replace(":", "\\:")
+user, host, port = up.unquote(u.username or ""), u.hostname or "localhost", u.port or 5432
+open(sys.argv[2], "w").write(":".join([esc(host), str(port), esc(u.path.lstrip("/")), esc(user), esc(up.unquote(u.password or ""))]) + "\n")
+netloc = "%s@%s:%d" % (up.quote(user, safe=""), "[%s]" % host if ":" in host else host, port)
+print(up.urlunsplit((u.scheme, netloc, u.path, u.query, "")))
+PY
+)
+chmod 600 "$PGPASS_HOME/.pgpass"
+# One boot for both C2 legs, so the home directory is the only difference between them. The caller's PGPASSWORD and
+# PGPASSFILE are dropped so they cannot stand in for the password the leg says lives only in ~/.pgpass.
+c2_spawn() { # $1 = the host's HOME
+  stop_hosts
+  ports_free || echo "warning: node ports still held after stop_hosts"
+  env -u PGPASSWORD -u PGPASSFILE RESTACT_ISOLATION=process RESTACT_WORKER_CONFINEMENT=required RESTACT_DATA_DIR="$PHASE_C_DATA" \
+    RESTACT_DATABASE_URL="$PGPASS_URL" HOME="$1" RESTACT_PG_CONNECT_ATTEMPTS=1 RESTACT_PG_CONNECT_TIMEOUT_SECS=10 \
+    RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
+  C2_PID=$!; PG_PIDS+=("$C2_PID"); disown "$C2_PID" 2>/dev/null || true
+}
+if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.exit(0 if up.urlsplit(sys.stdin.read()).password is None else 1)'; then
+  c2_spawn "$PGPASS_HOME"
+  c2_up=""
+  for _ in $(seq 1 3000); do
+    kill -0 "$C2_PID" 2>/dev/null || break
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { c2_up=1; break; }
+    sleep 0.1
+  done
+  [ -n "$c2_up" ] && nodes_ready "$A" || { echo "host did not start; log:"; tail -20 "$LOGA"; exit 2; }
+  p1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  p2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  if printf '%s' "$p1" | grep -q '"count":1' && printf '%s' "$p2" | grep -q '"count":2'; then
+    ok "a confined worker authenticated from ~/.pgpass alone ($p1 -> $p2)"
+  else bad "a confined worker could not use ~/.pgpass: $p1 / $p2; log:"; tail -5 "$LOGA"; fi
+  # Negative control: the same boot with an empty home. The URL names no password, so the leg above passed only
+  # because of the `.pgpass` under HOME; without one the host must not authenticate, and its own log must say why.
+  say "Phase C2 control: the same boot with no ~/.pgpass"
+  NOPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-nohome.XXXXXX")"
+  stop_hosts
+  # Wait for the first host to exit, so its log is not truncated under it and its port is free for the control.
+  for _ in $(seq 1 100); do kill -0 "$C2_PID" 2>/dev/null || break; sleep 0.1; done
+  c2_spawn "$NOPASS_HOME"
+  np_up=""
+  for _ in $(seq 1 600); do
+    kill -0 "$C2_PID" 2>/dev/null || break
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { np_up=1; break; }
+    sleep 0.1
+  done
+  np_out=""
+  if [ -n "$np_up" ]; then
+    nodes_ready "$A"
+    np_out=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  fi
+  np_auth=$(grep -a 'cannot connect to RESTACT_DATABASE_URL: error returned from database: password authentication failed' "$LOGA" | head -1)
+  if [ -n "$np_out" ]; then bad "the control authenticated with no ~/.pgpass, so the leg above proves nothing: $np_out"
+  elif [ -n "$np_auth" ]; then ok "without a ~/.pgpass the same boot is refused by the database (host up: ${np_up:-no}): $np_auth"
+  else bad "the control did not authenticate, but its log shows no authentication failure (host up: ${np_up:-no}); log:"; tail -10 "$LOGA"; fi
+  rm -rf "$NOPASS_HOME"
+else bad "Phase C2 could not build a password-free URL"; fi
+rm -rf "$PGPASS_HOME"
+
 # ============================================================================
 # Phase D: cross-node CONTROL-PLANE propagation (ADR-0050). Each node builds its
 # in-memory registry once at startup; a runtime deploy/remove on one node must reach

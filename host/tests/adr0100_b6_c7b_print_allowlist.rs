@@ -169,6 +169,15 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ),
     ("src/compile_child.rs", r#"eprintln!("compile child panicked: {info}")"#, "the compile child is a re-exec entry with no subscriber; stderr is its only diagnostic channel (ADR-0164 D1)"),
     ("src/compile_child.rs", r#"eprintln!("compile used an uncounted mapping: {line}")"#, "the compile child's diagnostic for a mapping the memory ceiling did not count (ADR-0164 D2)"),
+    ("src/compile_child.rs", r#"eprintln!("{e}")"#, "the compile child's refusal when its required Landlock domain cannot apply; it has no subscriber (ADR-0177)"),
+    ("src/compile_child.rs", r#"eprintln!("compile child could not read its memory map: {e}")"#, "the compile child's refusal when its memory map is unreadable before the ceiling can be counted (ADR-0164 D2)"),
+    ("src/confine.rs", r#"eprintln!("{e}")"#, "the confinement boot probe child is a re-exec entry with no subscriber; stderr is its only diagnostic channel (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{msg}")"#, "a worker refusing to run unconfined or orphaned must say so on stderr whatever RESTACT_LOG filters, and stdout stays the response's (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} threads="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} fds="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} read {path}: "#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     (
         "src/telemetry.rs",
         ".with_writer(std::io::stderr)",
@@ -182,6 +191,8 @@ const STDERR_ALLOWLIST: &[Entry] = &[
 /// none is reachable on the `RESTACT_WORKER` path except the response
 /// writer itself (rule 6: that path's stdout carries ONLY the response).
 const STDOUT_RESIDUAL_D3: &[Entry] = &[
+    // -- confine.rs (1): the boot probe child's own pipe, not the worker's response path --
+    ("src/confine.rs", "let mut out = std::io::stdout();", "the confinement boot probe child's one report line, on its own pipe (ADR-0177)"),
     // -- bootstrap.rs (7): bootstrap success summaries, serve() only --
     ("src/bootstrap.rs", r#"println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other")"#, "D3 residual: demo bootstrap success summary"),
     // Install layout and runner lookup (restact#485, release design 5.5). The `registered … runtime`
@@ -910,7 +921,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 53, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer + the three compile child reply writers");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 54, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer + the three compile child reply writers + the confinement probe child's report line");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

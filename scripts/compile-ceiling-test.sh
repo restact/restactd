@@ -258,11 +258,11 @@ queue_rows() {
   AUTH=0
   start_host qo RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "open host did not boot"; return; }
   for i in $(seq 1 12); do ( dep "$(shape live_16k_64k $((40+i)))" "qo$i:run" >"$RUN_DIR/q.o$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
-  local n=0 other=0; for i in $(seq 1 12); do
-    case "$(st "$(cat "$RUN_DIR/q.o$i")")" in 429) n=$((n+1)); hdr "qo$i:run" | grep -qi '^retry-after:' || bad "a 429 without Retry-After";; 201|400|503) ;; *) other=$((other+1));; esac
+  local n=0 other=0 seen=""; for i in $(seq 1 12); do
+    case "$(st "$(cat "$RUN_DIR/q.o$i")")" in 429) n=$((n+1)); hdr "qo$i:run" | grep -qi '^retry-after:' || bad "a 429 without Retry-After";; 201|400|503) ;; *) other=$((other+1)); seen="$seen qo$i=$(cat "$RUN_DIR/q.o$i")";; esac
   done
   [ "$n" -ge 3 ] && ok "open host: $n of 12 distinct slow deploys got 429 (the shared queue is full)" || bad "open host: only $n of 12 got 429"
-  [ "$other" -eq 0 ] && ok "open host: every other deploy answered 201, 400 or 503" || bad "open host: $other deploys answered something else"
+  [ "$other" -eq 0 ] && ok "open host: every other deploy answered 201, 400 or 503" || bad "open host: $other deploys answered something else (status time:$seen)"
 
   say "queue${ISO:+ (isolation)}: abandoned requests"
   stop_host; AUTH=0
@@ -718,9 +718,10 @@ iso_compile_rows() {
   [ -n "${ISO:-}" ] || return 0
   say "isolation: a worker's compile of a stored component runs in a compile child under the shared slot files${PGLEG:+ (PostgreSQL)}"
   AUTH=0
-  local pause="$RUN_DIR/ispause${PGLEG:+pg}" pid t=0 tag="ic${PGLEG:+pg}"
-  mkdir -p "$pause"; rm -f "$pause"/*
+  local pause pid t=0 tag="ic${PGLEG:+pg}"
   start_host "$tag" || { bad "isolation compile host did not boot: $(tail -3 "$LOG")"; return; }
+  # Under the cache root, which a confined worker may read: the hook looks for <dir>/arm from inside the worker.
+  pause="$CACHE/ispause${PGLEG:+pg}"; mkdir -p "$pause"; rm -f "$pause"/*
   [ "$(st "$(dep "$DEMO" "$tag:run")")" = 201 ] || { bad "setup deploy of the demo: $(body "$tag:run")"; return; }
   [ -n "$(entry_of "$DEMO")" ] || { bad "the deploy left no cache entry, so the row proves nothing"; return; }
   stop_host

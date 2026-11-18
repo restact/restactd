@@ -194,6 +194,7 @@ async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one
     let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     let bus = inner.event_bus();
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
+    pe.set_confinement(None);
     pe.set_exe(script);
     let pe = Arc::new(pe);
     let fx = Fx::over(store.clone(), pe.clone(), bus.clone(), false);

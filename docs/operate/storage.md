@@ -32,7 +32,7 @@ The filesystem store belongs to one host process. The host takes an exclusive lo
 fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
 ```
 
-The text in that file only names the holder; the lock decides. Process-isolation workers inherit the lock, so the directory stays locked until the last worker of a killed host has exited. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock, except under `RESTACT_ISOLATION=process`, where the host refuses to start. Use PostgreSQL to run more than one node.
+The text in that file only names the holder; the lock decides. Process-isolation workers hold no handle on the lock; on Linux each one is killed when the host dies, so a killed host frees the directory at once and its workers die with it. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock, except under `RESTACT_ISOLATION=process`, where the host refuses to start. Use PostgreSQL to run more than one node.
 
 #### Binary values and reclamation
 
@@ -127,7 +127,7 @@ The store decides where state lives. The executor decides where verb code runs. 
 | Where a verb runs | A Wasmtime instance inside the host process | A fresh worker process per request, the same binary re-executed |
 | Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request: one request cannot read another request's memory or the host process's |
 | Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
-| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL` |
+| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL`. On macOS, or a Linux kernel or container without Landlock, it also refuses to start until `RESTACT_WORKER_CONFINEMENT` is `best-effort` or `off` (workers then run unconfined); see [what process isolation buys](../project/limits.md#what-process-isolation-buys) |
 
 Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
 

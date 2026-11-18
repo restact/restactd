@@ -78,6 +78,9 @@ ALICE=$(jwt alice); BOB=$(jwt bob)
 MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+# The isolation legs boot under RESTACT_ISOLATION=process; macOS has no Landlock, so the shared rule passes `off` there.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/confinement-default.sh"
+confinement_apply
 run_dir_init egress
 HOST_PID=""
 stop_host() { [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; HOST_PID=""; }

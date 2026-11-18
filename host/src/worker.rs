@@ -58,15 +58,27 @@ fn instant_of_unix_ms(ms: u64) -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_millis(ms.saturating_sub(now_ms))
 }
 
+/// The compile child's domain follows the worker's own decision (ADR-0177): a confined worker's child must confine
+/// too, and a worker the parent told to skip spawns a child that skips. `Undecided` never reaches here (the worker
+/// refused it); were it to, the child confines rather than run open.
+pub(crate) fn worker_child_domain(c: &crate::confine::WireConfinement) -> compile_child::ChildDomain {
+    use crate::confine::WireConfinement;
+    match c {
+        WireConfinement::Apply(_) => compile_child::ChildDomain::Required,
+        WireConfinement::Skip => compile_child::ChildDomain::Off,
+        WireConfinement::Undecided => compile_child::ChildDomain::Required,
+    }
+}
+
 /// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
 /// handed over and never the worker's own environment, inside the parent instance's slot files, spawning the
 /// binary the parent resolved. A hand-over the worker cannot install is refused: compiling in this process
 /// would skip the memory cap.
-fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile) -> Result<(), String> {
+fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile, domain: compile_child::ChildDomain) -> Result<(), String> {
     let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else {
         return Err("compile hand-over names no valid instance".into());
     };
-    let cfg = compile_child::ChildConfig::new(c.exe.clone()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
+    let cfg = compile_child::ChildConfig::new(c.exe.clone()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap).domain(domain);
     exec.set_compile_mode(compile_child::CompileMode::Child(cfg));
     let files = compile_cache::slots::SlotFiles::new(root.join("slots").join(id), c.slots);
     exec.set_compile_scheduler(compile_cache::sched::Scheduler::with_slot_files(c.slots, c.cpu_seconds, files));
@@ -82,6 +94,101 @@ pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (r, ctx.unknown_outcome())
 }
 
+/// The debug-only seam that makes a worker describe itself on stderr right after it applied (or skipped) its
+/// confinement: `<path>[:<path>...]`, each path read and reported, `PARENT_ENVIRON` standing for
+/// `/proc/<ppid>/environ`. A release build never reads it.
+#[cfg(debug_assertions)]
+pub(crate) const TEST_PROBE_VAR: &str = "RESTACT_TEST_WORKER_PROBE";
+
+/// Why a worker will not run its request unconfined or orphaned. Every refusal is written to stderr (stdout carries
+/// only the response) and ends the worker before it reads a verb or opens the store.
+fn refuse_worker(msg: String) -> anyhow::Error {
+    eprintln!("{msg}");
+    anyhow::Error::from(crate::BootError::refused(msg))
+}
+
+/// How many threads this process has, from the kernel's task list.
+#[cfg(target_os = "linux")]
+fn thread_count() -> std::io::Result<usize> {
+    Ok(std::fs::read_dir("/proc/self/task")?.count())
+}
+
+/// The first thing a worker does with its parsed request (ADR-0177, ADR-0125 D1), before any thread, runtime or
+/// store exists:
+///
+/// 1. The process that spawned it must still be alive. `PR_SET_PDEATHSIG` was set at start; this closes
+///    the window where the parent died before that, so no worker outlives the server and writes after a new server
+///    took the directory. The signal follows the parent's *spawning thread*: the parent spawns from the thread that
+///    serves the request and waits for the worker (kill, then reap, on every early exit), so a worker that ever
+///    outlives that thread dies with it, which is what is wanted.
+/// 2. It applies the plan the parent resolved. Under `Apply` a plan that cannot be applied is a refusal, never an
+///    unconfined run: `best-effort` decides at boot, not per worker.
+fn confine_worker(req: &process_exec::WireRequest) -> anyhow::Result<()> {
+    use crate::confine::WireConfinement;
+    #[cfg(target_os = "linux")]
+    if !crate::confine::spawner_alive(req.parent_pid) {
+        return Err(refuse_worker("worker: the server that spawned this worker has exited".to_string()));
+    }
+    match &req.confinement {
+        WireConfinement::Undecided => {
+            return Err(refuse_worker(format!("worker: the request carries no confinement decision; {} must be handed over by the server", crate::confine::VARIABLE)));
+        }
+        WireConfinement::Skip => {}
+        WireConfinement::Apply(plan) => {
+            let fail = |why: String| refuse_worker(format!("worker: refusing to serve unconfined ({}): {why}", crate::confine::VARIABLE));
+            // A sibling thread keeps no domain, so the plan is applied only while this is the one thread.
+            #[cfg(target_os = "linux")]
+            match thread_count() {
+                Ok(1) => {}
+                Ok(n) => return Err(fail(format!("{n} threads are running; the confinement applies only to a single-threaded process"))),
+                Err(e) => return Err(fail(format!("cannot count the threads: {e}"))),
+            }
+            if crate::confine::test_seam() == Some(crate::confine::TestSeam::WorkerApply) {
+                return Err(fail("the apply was made to fail (test seam)".to_string()));
+            }
+            plan.apply().map_err(fail)?;
+        }
+    }
+    #[cfg(debug_assertions)]
+    print_test_probe();
+    Ok(())
+}
+
+/// The descriptor numbers this process holds, comma-separated, without the directory handle the listing itself opens.
+#[cfg(debug_assertions)]
+fn open_fds() -> String {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return "?".into() };
+    let mut fds: Vec<u32> = dir
+        .filter_map(Result::ok)
+        .filter(|e| !std::fs::read_link(e.path()).is_ok_and(|t| t.starts_with("/proc") && t.ends_with("fd")))
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    fds.sort_unstable();
+    fds.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// The debug-only self-description behind [`TEST_PROBE_VAR`]: one `worker confinement probe: ` line per fact.
+#[cfg(debug_assertions)]
+fn print_test_probe() {
+    let Some(paths) = std::env::var_os(TEST_PROBE_VAR) else { return };
+    const P: &str = "worker confinement probe:";
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string()).unwrap_or_else(|| "?".into());
+    eprintln!("{P} threads={}", field("Threads:"));
+    eprintln!("{P} oom_score_adj={}", std::fs::read_to_string("/proc/self/oom_score_adj").map(|s| s.trim().to_string()).unwrap_or_else(|_| "?".into()));
+    eprintln!("{P} seccomp={}", field("Seccomp:"));
+    eprintln!("{P} fds={}", open_fds());
+    for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
+        let target = if path == "PARENT_ENVIRON" {
+            format!("/proc/{}/environ", crate::confine::parent_pid().unwrap_or(0))
+        } else {
+            path.to_string()
+        };
+        let allowed = std::fs::File::open(&target).and_then(|mut f| std::io::Read::read(&mut f, &mut [0u8; 1])).is_ok();
+        eprintln!("{P} read {path}: {}", if allowed { "allowed" } else { "denied" });
+    }
+}
+
 /// Worker process (ADR-0019): read one request from stdin, run it in this
 /// process against the shared durable store, write the response to stdout
 /// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
@@ -89,6 +196,10 @@ pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
+    // The OOM killer takes a worker first, as it does the compile child. Written before the process turns
+    // non-dumpable, since a non-dumpable process cannot write its own `oom_score_adj` (ADR-0177 D7, ADR-0178).
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::write("/proc/self/oom_score_adj", b"1000");
     // Non-dumpable before anything is read, stdin included (ADR-0178).
     boot::apply_worker_dumpable()?;
 
@@ -126,6 +237,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     let mut buf = zeroize::Zeroizing::new(Vec::new());
     std::io::stdin().read_to_end(&mut buf)?;
     let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
+    confine_worker(&req)?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
     // wasmtime-wasi's sync shims `block_on` internally (e.g. a guest panic writing to
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
@@ -173,7 +285,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity)?;
         if let Some(c) = &req.compile {
             let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
-            install_worker_compile(&mut exec, root, c).map_err(|m| anyhow::anyhow!(m))?;
+            install_worker_compile(&mut exec, root, c, worker_child_domain(&req.confinement)).map_err(|m| anyhow::anyhow!(m))?;
         }
         exec.set_ancestry_guard(ancestry_guard);
         // The worker holds neither the egress nor the secrets settings; the parent's resolved values are

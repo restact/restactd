@@ -16,6 +16,10 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("compile_child.rs", "std::process::exit(EXIT_PANIC)", "the child's panic hook: any other panic"),
     ("compile_child.rs", "std::process::exit(code)", "child_main: the code run_child chose"),
     ("compile_child.rs", "std::process::exit(EXIT_WATCHDOG)", "the child's wall watchdog thread"),
+    // The confinement boot probe is a re-exec entry as well: it reports to its parent through one stdout line and
+    // an exit code, so there is no caller to return to.
+    ("confine.rs", "std::process::exit(0)", "the boot probe child: the plan applied and was reported"),
+    ("confine.rs", "std::process::exit(1)", "the boot probe child: the plan could not be applied"),
 ];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -25,7 +25,8 @@ notifies when it exits). Put the log in your scratchpad, not the repo. Common ad
 - `RESTACT_DATA_DIR=$SCRATCHPAD/data` — durable store (absent → in-memory, wiped on restart).
 - `RESTACT_JWT_SECRET=...` — HS256 auth. Once any auth is set, anonymous mutation is `401` (M3)
   and object binding defaults to `strict` (ADR-0113).
-- `RESTACT_ISOLATION=process` — the process-isolation backend (needs a data dir or database URL).
+- `RESTACT_ISOLATION=process` — the process-isolation backend (needs a data dir or database URL). On macOS, or a kernel or
+  container without Landlock, also set `RESTACT_WORKER_CONFINEMENT=off`, or the host refuses to start.
 - The JS/Python tiers turn on only if the runners are built (`make build-runners`); otherwise
   `PUT text/javascript` / `text/x-python` → 415.
 

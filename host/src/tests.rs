@@ -76,6 +76,8 @@ pub(crate) mod probe_deadline_tests;
 #[cfg(test)]
 pub(crate) mod compile_child_tests;
 #[cfg(test)]
+pub(crate) mod compile_child_domain_tests;
+#[cfg(test)]
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
@@ -351,6 +353,10 @@ pub(crate) mod query_wall_tests;
 
 #[cfg(test)]
 pub(crate) mod store_query_deadline_tests;
+
+/// The worker confinement plan (ADR-0177): the pure ruleset plan, and a re-exec'd probe child under the real kernel domain.
+#[cfg(test)]
+pub(crate) mod confine_tests;
 
 /// ADR-0173: pairwise caller identity: derivation vectors, the key and its id, the boot matrix, the settings.
 #[cfg(test)]
