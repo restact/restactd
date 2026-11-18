@@ -2,9 +2,9 @@
 status: proposed
 amends: [173]
 summary: >-
-  On a pairwise host, set-subject and set-subject-at in a frame running as the caller are refused 403 forbidden
-  unless the credential carries the scope identity:disclose and no delegation actor. runs_as=owner frames, hooks,
-  schedules, subscriptions and identity-real mode are exempt. No opt-out, no feature token, no wit/ change.
+  On a pairwise host, set-subject and set-subject-at are refused 403 forbidden unless the frame's principal owns the
+  frame's verb or the credential carries the scope identity:disclose and no delegation actor. identity-real mode
+  is exempt. No opt-out, no feature token, no wit/ change.
 ---
 # ADR-0180 — Consent before `set-subject` stores a caller's subject
 
@@ -21,18 +21,21 @@ then only as strong as the caller's trust in every verb they call.
 
 ## Decisions
 - **D1. The rule.** `set-subject` and `set-subject-at` (Wasm, JavaScript `obj.setSubject`/`setSubjectAt`, Python
-  `obj.set_subject`/`set_subject_at`) are refused unless the caller consents, when all three hold: the host gives verbs
-  pairwise subjects (`RESTACT_IDENTITY_DISCLOSE_REAL` unset), the frame runs as the request's caller, and the caller is
-  authenticated.
+  `obj.set_subject`/`set_subject_at`) are refused unless the principal consents, when all three hold: the host gives
+  verbs pairwise subjects (`RESTACT_IDENTITY_DISCLOSE_REAL` unset), the principal is authenticated, and it is not the
+  owner of the frame's verb.
 - **D2. Consent is a scope.** The caller's credential carries `identity:disclose` in its scopes, and the frame has no
   delegation actor. **Awaiting a ruling:** the scope name.
 - **D3. A delegated credential never consents.** Its scopes are a snapshot of what the grantor held when granting, not
   a choice to disclose to that client. **Awaiting a ruling:** this conservative reading.
-- **D4. Exemptions.** A frame of a `runs_as=owner` verb and every frame it calls store the owner's subject. So do
-  server-initiated trees (lifecycle hooks, schedules, subscription deliveries), which run as the registrant. In
-  `identity-real` mode `subject()` already discloses, so nothing is added. A native verb running as the caller is
-  covered by the same host functions once natives can call `set-subject`. Async-operation continuations run as the
-  caller and are not exempt.
+- **D4. Exemptions.** A frame whose principal is the owner of the frame's verb stores a subject its owner already
+  has: a `runs_as=owner` frame, a hook frame (the hook's owner is its registrant), a schedule or subscription firing
+  its registrant's own verb, a frame below those that calls the owner's own verb, and a caller invoking a verb they
+  own. The decision reads only the frame's principal and owner, so it is identical in the host and in an isolation
+  worker. A schedule or subscription whose target belongs to someone else, and a frame below an owner or hook
+  frame running a third party's verb, are not exempt: a synthesized principal holds no scopes. In `identity-real` mode
+  `subject()` already discloses, so nothing is added. A native verb is covered by the same host functions.
+  Async-operation continuations run as the caller and are not exempt.
 - **D5. Anonymous callers are unchanged.** The call is a check-only write of the empty string and refuses as
   ADR-0173 D7 says.
 - **D6. The refusal.** Code `forbidden` (`403`), with one fixed message that names no principal:
@@ -62,8 +65,6 @@ then only as strong as the caller's trust in every verb they call.
 - Values stored before this change are values the caller was never asked about; no migration is attempted. Values
   stored after it are consented values.
 - The rule is enforced inside the two host functions, so every tier and any native that delegates to them is covered.
-- Carrying the "runs as the caller" bit as host-side per-thread state is correct while a verb tree runs on one
-  thread; moving to async execution would need it threaded as data like the principal.
 
 ## Channel reach
 - HTTP: a new `403` cause under `forbidden`.

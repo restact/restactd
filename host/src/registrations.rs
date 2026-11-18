@@ -960,7 +960,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
             }
         }
         Ran::Done(crate::delegation::with_invoke_actor(actor, || {
-            crate::wasm_exec::with_server_initiated_invoke(true, || exec.invoke(&route, Some(VerbKind::Action), &registrant, input))
+            exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
         }))
     })
     .await;

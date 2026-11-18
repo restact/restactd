@@ -168,7 +168,7 @@ A verb that must record the real subject (to grant the caller later through a `p
 Because that writes the caller's real name where the verb's owner can read it back, the caller has to consent first. While the host gives verbs pairwise subjects, `setSubject` and `setSubjectAt` in a frame that runs as the caller are refused with `403` `forbidden` unless the caller's credential carries the `identity:disclose` scope. Mint one with `restactd token mint --sub alice --scope identity:disclose`. The message names no principal, and the check comes before any look at the target object, so the refusal tells a caller nothing about it. Three cases differ:
 
 - A delegated credential never consents, whatever scopes it holds, because its scopes are a snapshot of what the grantor held, not a choice to disclose to that client.
-- A frame of a verb deployed with `runs_as=owner`, and any frame it calls, stores the owner's subject and needs no scope. So do lifecycle hooks, schedules and subscription deliveries, which run as the registrant.
+- A frame whose principal owns the frame's verb needs no scope, because the owner already has that subject: a `runs_as=owner` verb and the owner's own verbs it calls, a lifecycle hook, a schedule or subscription firing its registrant's own verb, and a caller invoking a verb they own. A schedule or subscription that fires someone else's verb, or a third party's verb called below an owner frame, is refused.
 - With `RESTACT_IDENTITY_DISCLOSE_REAL` set, `caller.subject()` already is the real subject and the call needs no scope.
 
 Nothing is stored when the call is refused. There is no setting that turns the check off.

@@ -1028,7 +1028,7 @@ pub(crate) fn fire_hook(
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, true, resolved, None);
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, resolved, None);
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -1083,54 +1083,6 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
             ..Default::default()
         }
     }
-}
-
-thread_local! {
-    /// Does the frame running on this thread run as the request's caller (ADR-0180)? False in a
-    /// server-initiated tree and in a `runs_as=owner` frame and everything below it, where the principal is
-    /// the synthesized `registrant_principal`. Set per frame by `invoke_core_resolved`, so a descendant
-    /// never inherits a stale value; it lives here, not on the guest-visible state, and is never read from
-    /// anything a verb controls.
-    static FRAME_AS_CALLER: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    /// Is the root invoke starting on this thread a server's own (a schedule or subscription firing)? The
-    /// `Executor` trait takes a principal only, so this is the hand-off to `run_tree`, like the delegation actor.
-    static SERVER_INITIATED_INVOKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Makes `value` the thread's frame flag, restoring the previous one on drop.
-struct FrameCaller(bool);
-
-impl FrameCaller {
-    fn enter(value: bool) -> Self {
-        Self(FRAME_AS_CALLER.with(|c| c.replace(value)))
-    }
-    fn current() -> bool {
-        FRAME_AS_CALLER.with(|c| c.get())
-    }
-}
-
-impl Drop for FrameCaller {
-    fn drop(&mut self) {
-        FRAME_AS_CALLER.with(|c| c.set(self.0));
-    }
-}
-
-/// Run `f` (a synchronous `Executor::invoke`) as a server-initiated root when `on`: the principal it is given
-/// is the registrant's, not a caller's. Restored on exit.
-pub(crate) fn with_server_initiated_invoke<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SERVER_INITIATED_INVOKE.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(SERVER_INITIATED_INVOKE.with(|c| c.replace(on)));
-    f()
-}
-
-/// Is the invoke now starting on this thread a server-initiated one?
-pub(crate) fn server_initiated_invoke() -> bool {
-    SERVER_INITIATED_INVOKE.with(|c| c.get())
 }
 
 /// The scope a caller's credential carries to let a verb store their subject (ADR-0180).
@@ -2473,22 +2425,30 @@ impl HostState {
         }
     }
 
-    /// ADR-0180: while verbs see pairwise subjects, storing the caller's real subject needs the caller's
-    /// consent: their own credential carries `identity:disclose`, and no delegation stands behind it (a grant's
-    /// snapshot of scopes is not a choice to disclose to that client). A frame that acts as the owner or the
-    /// registrant stores that principal's own subject and needs none. Runs after the grant and purity refusals
-    /// `set`/`set-at` make, before any store access, so a refusal says nothing about the target.
-    fn subject_consent(&self) -> std::result::Result<(), InvocationError> {
+    /// The grant and purity refusals every object write makes first, so `set`, `set-at` and the consent check
+    /// answer alike.
+    fn write_refusal(&self) -> std::result::Result<(), InvocationError> {
         if !self.effective.data {
             return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
         }
+        // Function purity (C2): a `function` may not mutate, so a `GET` tree stays safe and cacheable.
         if self.kind == VerbKind::Function {
             return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
         }
-        if self.ctx.identity.disclose_real || self.principal.subject.is_none() || !FrameCaller::current() {
+        Ok(())
+    }
+
+    /// ADR-0180: storing a real subject needs consent unless this frame's principal owns the verb (then it
+    /// reveals nothing to the owner); decided from per-frame state only, never from anything a verb controls.
+    /// Runs after the refusals above and before any store access.
+    fn subject_consent(&self) -> std::result::Result<(), InvocationError> {
+        self.write_refusal()?;
+        if self.ctx.identity.disclose_real || self.principal.subject.is_none() {
             return Ok(());
         }
-        if self.actor.is_none() && self.principal.scopes.iter().any(|s| s == SUBJECT_CONSENT_SCOPE) {
+        // A delegation on the frame is never consent, and a delegated principal can look like the owner, so
+        // neither the owner exemption nor the scope applies under one.
+        if self.actor.is_none() && (self.principal.subject.as_deref() == Some(self.owner.as_str()) || self.principal.scopes.iter().any(|s| s == SUBJECT_CONSENT_SCOPE)) {
             return Ok(());
         }
         Err(ie(
@@ -2797,23 +2757,8 @@ impl HostState {
     }
 
     fn set_value(&mut self, name: String, value: serde_json::Value, check_only: bool) -> std::result::Result<(), InvocationError> {
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` verb may not mutate observable state,
-        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
+        // Refused before any buffering.
+        self.write_refusal()?;
         refuse_nul(None, &name, &[&value])?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
@@ -2914,25 +2859,9 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
-        // Attenuation + deny-by-default, same as get/set/get-at.
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` may not write any object's data. (The
-        // bound branch below also routes through `set`, which refuses; checked here
-        // too so the FOREIGN write path is covered.)
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
+        // Attenuation, deny-by-default and purity, as for get/set/get-at; the bound branch below routes through
+        // `set`, so this also covers the foreign write path.
+        self.write_refusal()?;
         refuse_nul(Some(&path), &name, &[&value])?;
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
@@ -5151,10 +5080,6 @@ fn invoke_core_resolved(
         principal
     };
 
-    // A runs_as=owner frame, and every frame below it, acts as the owner and not as the request's caller
-    // (ADR-0180); set before the native branch so a native frame carries it too.
-    let _frame_caller = FrameCaller::enter(FrameCaller::current() && !dv.runs_as_owner);
-
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
     // switched `principal`, the `effective` caps, the cycle/depth bounds, the
@@ -6321,7 +6246,6 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
-            server_initiated_invoke(),
             resolved,
             entry,
         );
@@ -6413,7 +6337,6 @@ impl WasmtimeExecutor {
             input,
             principal,
             crate::delegation::invoke_actor(),
-            server_initiated_invoke(),
             resolved,
             entry,
         );
@@ -6437,8 +6360,6 @@ fn run_tree(
     principal: &Principal,
     // ADR-0109 D6 a: the delegation actor of this tree's root frame, or `None`.
     actor: Option<String>,
-    // The principal is the registrant's, not a caller's: a hook, schedule or subscription firing (ADR-0180).
-    server_initiated: bool,
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
     entry: Option<&crate::http_verb::frame::HttpEntry>,
@@ -6475,7 +6396,6 @@ fn run_tree(
         edge: None,
         under_http: false,
     };
-    let _caller = FrameCaller::enter(!server_initiated);
     let result = invoke_core_resolved(
         ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
     )

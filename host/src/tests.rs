@@ -336,9 +336,11 @@ pub(crate) mod spans_tests;
 #[cfg(test)]
 pub(crate) mod identity_key_tests;
 
-/// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
+/// ADR-0180: `set-subject` needs the caller's consent unless the frame's principal owns the verb.
 #[cfg(test)]
 pub(crate) mod set_subject_consent_tests;
+/// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
+#[cfg(test)]
 pub(crate) mod set_subject_tests;
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
