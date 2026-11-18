@@ -266,6 +266,13 @@ if [ -z "$(tree_problems up1)" ] && [ "$(rev_count up1 "$REV")" -ge 5 ] \
 else
   fail "write mode: install lines not all pinned to --rev $REV: $(tree_problems up1 | head -3) (stderr: $(cat "$TMP/up1.err"))"
 fi
+# The rendered header is the committed one: a refresh must not drop or rewrite the contract text.
+hdr() { grep -vE '^(RESTACT_MCP_RELEASE_(TAG|REV)|SHA256_[A-Z0-9_]+)=' "$1"; }
+if diff -q <(hdr "$TMP/up1/plugins/restact-client/mcp/restact-pins.env") <(hdr "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env") >/dev/null; then
+  pass "write mode: the rendered pins header equals the committed one, only the values differ"
+else
+  fail "write mode: the rendered pins header differs from plugins/restact-client/mcp/restact-pins.env"
+fi
 same=1
 while IFS= read -r f; do
   rel="${f#"$TMP/up1/"}"

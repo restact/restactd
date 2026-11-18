@@ -313,8 +313,8 @@ restactd#1398's to count.
 
 **D7 — Isolation.** Workers keep their own cache under the same bound, with one key, the request's principal. The
 parent resolves the bound once and carries it in the worker request (`loaded_components_max_bytes`, 512 MiB when the
-field is absent); the worker builds its cache from that value without checking it against the floor, and `worker_command`
-removes the variable from the worker's environment, so the worker never reads it. The parent runs data-plane hook trees and applies the full policy to them: keys, shares, ghosts and the shared
+field is absent); the worker builds its cache from that value without checking it against the floor, and the worker's
+environment allowlist does not name the variable (ADR-0177), so the worker never reads it. The parent runs data-plane hook trees and applies the full policy to them: keys, shares, ghosts and the shared
 ring item, then a slot file. The parent keeps loaded only the pinned runners and those hook trees. Deploy does not warm the parent's cache for
 uploads, because the parent runs a deployed
 verb only when a write fires it as a hook, and warming every deploy would spend the parent's bound on code it never

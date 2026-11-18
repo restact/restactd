@@ -35,6 +35,8 @@ RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
 
 Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
 
+A host running with `RESTACT_ISOLATION=process` is non-dumpable on Linux, so `lsof`, `ss -p` and `fuser` cannot show its pid even though the port is held. Stop it by the pid your supervisor or shell recorded when it started it. Where you have a checkout and a filesystem host, `RESTACT_DATA_DIR=<dir> make kill` (with `RESTACT_BIND` set if the port is not 8080) reads the pid from the data directory's lock and signals it only if the kernel shows that pid holding the lock; a PostgreSQL host has no such lock, so only the recorded pid works. `RESTACT_PARENT_DUMPABLE=1` makes the process visible again, and also lets gdb, perf and core dumps work on it and its workers. Leave it off in production: it lets an escaped worker read the parent's environment and memory.
+
 ### Refuses to start on a non-loopback address
 
 ```text
@@ -71,11 +73,49 @@ Start the host on a new, empty data directory, or restore a snapshot written by 
 fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
 ```
 
-Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or point this host at its own directory. Under Docker, Kubernetes or systemd a restart policy retries until the old process has exited. A host killed with `SIGKILL` under `RESTACT_ISOLATION=process` leaves its workers holding the lock until they finish. See [Filesystem](storage.md#filesystem).
+Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or point this host at its own directory. Under Docker, Kubernetes or systemd a restart policy retries until the old process has exited. A host killed with `SIGKILL` under `RESTACT_ISOLATION=process` takes its workers with it on Linux, so the directory is free again within seconds. See [Filesystem](storage.md#filesystem).
 
 If the lock file itself cannot be opened (wrong permissions, or a directory or symlink where the file should be), the host exits 1 with `fatal: cannot open RESTACT_DATA_DIR=<dir>`. It does not serve unlocked. Only a filesystem whose `flock` fails makes the host warn that the lock is not held, and then serve; under `RESTACT_ISOLATION=process` the cross-process lock probe refuses that filesystem and the host exits 1.
 
 A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore --from <source>`, with the snapshot directory the interrupted restore used, to complete or roll it back. The refusal message names that directory.
+
+### Refuses to start over the identity key
+
+Pairwise caller identity needs a per-store key ([Identity key](../configuration.md#identity-key)). A store with no data creates it and boots. Otherwise the boot refuses in these cases, each with a `fatal:` line that names its remedy.
+
+The store's data was written under an identity mode that differs from the one `RESTACT_IDENTITY_DISCLOSE_REAL` asks for:
+
+```text
+fatal: identity mode: this store's data was written under the pairwise identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for real. Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run `restactd identity-key mode real`, which changes every identifier verbs read.
+```
+
+Put the setting back, or switch the record on purpose with the server stopped ([The identity key](storage.md#the-identity-key)). Switching changes every identifier verbs read.
+
+The store holds data but never had a key (written by a build before the feature):
+
+```text
+fatal: identity key: this store holds data but has never had an identity key (it was written by a build before pairwise identity). Stop the server and run `restactd identity-key create`, or set RESTACT_IDENTITY_DISCLOSE_REAL=1 to keep giving verbs the real identity.
+```
+
+Run `restactd identity-key create` ([The identity key](storage.md#the-identity-key)) with the server stopped, or set `RESTACT_IDENTITY_DISCLOSE_REAL=1` to keep real identities. With a new key, verbs read pairwise identifiers, so a verb that stored a real subject and compares it with `subject()` no longer matches; disclose instead if such verbs must keep working.
+
+The key is missing, but a key id shows one existed:
+
+```text
+fatal: identity key: this store's data was written under an identity key that is missing. Put it back from a backup (`<data-dir>/identity.key`, or the `host_keys` row `identity`). `restactd identity-key create --replace` makes a new key instead, which changes every identifier verbs have stored.
+```
+
+The key present is not the one the data was written under:
+
+```text
+fatal: identity key: this store's data was written under a different identity key than the one present. Put the matching key in place. `restactd identity-key create --replace` adopts a new key instead, which changes every identifier verbs have stored.
+```
+
+Restore the right key from your backup; `--replace` is the last resort, since every identifier a verb stored under its caller changes. A key file that is not a regular file owned by the server's user, with no group or other permission bits and exactly 32 bytes, refuses boot in every case. With `RESTACT_IDENTITY_DISCLOSE_REAL=1` a missing key does not refuse on a store recorded as real or with no recorded mode: the host boots without one and logs a `warning:`. On a store recorded as pairwise, run `restactd identity-key mode real` first.
+
+A mode record that is neither `pairwise` nor `real` (a damaged `store/identity.mode`) refuses boot too, and the line names `restactd identity-key mode <pairwise|real>`, which overwrites it with the mode the data was written under.
+
+A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY_CLAIMS` that names `sub`, `act`, `grant` or the OIDC subject claim or holds an empty entry, also refuses boot and names the variable.
 
 ### Refuses to start over an authentication setting
 
@@ -210,7 +250,7 @@ With `RESTACT_SEND_BUFFER_BYTES` at its default of 64 KiB the kernel no longer g
 
 ### Event streams report a `gap`
 
-A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
+A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. No `gap` says how many events were missed. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
 
 ### `414` on a deploy
 
@@ -279,7 +319,7 @@ With the ancestor-creation guard on, nobody may create an object above something
 3. For a claimed ancestor or an orphan definition in the audit, `POST /admin/reown` the ancestor to its rightful owner. With the server stopped, or no `RESTACT_ADMIN_REOWN` subject, run `restactd reown` instead (see [Move ownership offline](storage.md#move-ownership-offline)). An orphan definition is reowned with `subtree: true`, or by reowning its anchor path, which also selects the deployments anchored there. Reown pauses the object's lifecycle hooks and withdraws runs-as-owner.
 4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
 
-A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer.
+A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer. On the filesystem store the check reads each object below the path, so a create above very many existing objects can also answer `504` `timeout` when the check outlives the request or verb deadline; the remedy is the same as for the bound.
 
 ### `500 verb-unlinkable` when invoking a verb
 
@@ -436,7 +476,7 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up a cap; the `detail` names the dimension. For calls and fuel (`RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL`), `RESTACT_QUOTA_WINDOW_SECS` makes the cap a per-window budget that resets with the window. Without a window the cap is a lifetime total: on the in-memory and filesystem stores it clears when the host restarts, on PostgreSQL it persists in the database until the state is reset. Storage bytes, the object count and the deployed-verb count (`RESTACT_QUOTA_STORAGE_BYTES`, `RESTACT_QUOTA_OBJECTS`, `RESTACT_QUOTA_VERBS`) are never windowed; they cap what an owner holds, so deleting or overwriting objects, blobs or verbs frees budget. A deploy of a new route over the verb cap gets this `429`; redeploying an existing route is never refused. |
 | `429` | `quota` | `too many of this caller's requests are running on this node; retry when one finishes` | The caller already has its maximum number of verbs or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`; `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` for anonymous callers when authentication is configured). It carries `Retry-After: 1`; retry when one of the caller's calls finishes, or raise the cap. |
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
-| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). |
+| `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512), or it grew past a memory maximum its own module declares (a JavaScript verb's runner declares 160 MiB). A JavaScript verb also gets it when it exhausts the runner's own 24 MiB script heap, with `script heap limit exceeded` (or `memory limit exceeded` when the store limit binds first); raising `mem_mb` does not raise that heap, so shrink what the script holds. |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
 | `429` | `quota` | `too many requests from unauthenticated callers are in progress; retry later` | Authentication is configured and unauthenticated requests already hold their share of the request slots (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, half of `RESTACT_MAX_INFLIGHT` by default). The request did nothing, so retry after `Retry-After: 1`. A request with a bad or expired token counts as unauthenticated and can get this instead of a `401`. If your real clients are unauthenticated, raise the share or set it to `off`. |
 | `429` | `quota` | `the server's buffer for request bodies from unauthenticated callers is full; retry later` | The same, for the body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`, half of the budget by default). |

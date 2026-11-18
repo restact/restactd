@@ -308,7 +308,7 @@ impl WasmtimeExecutor {
         }
         let actor = crate::delegation::request_actor();
         self.ctx
-            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0)
+            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0, false)
             .map(|(created, _)| created)
     }
 
@@ -1178,9 +1178,8 @@ filled: delete and recreate the slot as the anchor owner"
     }
 }
 
-/// Max direct children a single `shape`/`shape-at` call enumerates (MOD-D3) —
-/// bounds the per-call `read_object` store I/O, which a host call (not interrupted
-/// by the epoch deadline) would otherwise run unbounded over a huge child set.
+/// Max addressable direct children one `shape`/`shape-at` call examines. It bounds the per-call
+/// `read_object` store I/O, which the epoch deadline does not interrupt mid host call.
 const MAX_SHAPE_CHILDREN: usize = 10_000;
 
 /// Hard per-call page cap for the VERB-TIER `object.query` binding (ADR-0071,
@@ -1267,11 +1266,9 @@ impl ExecCtx {
         token: Option<&str>,
         principal: &Principal,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
-        // The per-request candidate-scan cap (review Perf-C1) — `MAX_QUERY_SCAN` >> any
-        // sane page, so a well-permissioned query is unaffected. It is a PARAMETER on the
-        // inner method below so a test can drive the short-page-with-cursor path without
-        // seeding 10k objects.
-        const MAX_QUERY_SCAN: usize = 10_000;
+        // `MAX_QUERY_SCAN` >> any sane page, so a well-permissioned query is unaffected. It is a
+        // PARAMETER on the inner method below so a test can drive the short-page-with-cursor path
+        // without seeding 10k objects.
         self.query_objects_capped(
             plane, prefix, order_by, descending, predicate, limit, token, principal, MAX_QUERY_SCAN,
         )
@@ -1300,13 +1297,26 @@ impl ExecCtx {
         limit: u32,
         token: Option<&str>,
         principal: &Principal,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         let limit = if limit == 0 {
             MAX_VERB_QUERY_LIMIT
         } else {
             (limit as usize).min(MAX_VERB_QUERY_LIMIT)
         };
-        self.query_objects(TokenPlane::Query, prefix, order_by, descending, predicate, limit, token, principal)
+        self.query_objects_until(
+            TokenPlane::Query,
+            prefix,
+            order_by,
+            descending,
+            predicate,
+            limit,
+            token,
+            principal,
+            MAX_QUERY_SCAN,
+            MAX_QUERY_ANCESTOR_READS,
+            deadline,
+        )
     }
 
     /// [`query_objects`](Self::query_objects) with an explicit candidate-scan cap: ACL
@@ -1329,13 +1339,41 @@ impl ExecCtx {
         max_scan: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         self.query_objects_bounded(
-            plane, prefix, order_by, descending, predicate, limit, token, principal, max_scan, MAX_QUERY_ANCESTOR_READS,
+            plane, prefix, order_by, descending, predicate, limit, token, principal, max_scan, MAX_QUERY_ANCESTOR_READS, None,
+        )
+    }
+
+    /// [`query_objects_capped`](Self::query_objects_capped) with an explicit ancestor-read bound and a wall
+    /// `deadline`: the seam the verb tier and its tests share.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_objects_until(
+        &self,
+        plane: TokenPlane,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        max_scan: usize,
+        max_ancestor_reads: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        self.query_objects_bounded(
+            plane, prefix, order_by, descending, predicate, limit, token, principal, max_scan, max_ancestor_reads, deadline,
         )
     }
 
     /// [`query_objects_capped`](Self::query_objects_capped) with an explicit bound on the ancestor store
     /// reads one call may spend (a parameter so a test needs no 20k reads). Past it the page ends like the
     /// scan cap does: short, with a cursor at the last examined row.
+    ///
+    /// `deadline` is the calling frame's wall limit: a host call is not interrupted by the epoch, so it is
+    /// checked before every store batch and every row, and past it the call fails with
+    /// [`PageTokenError::DeadlinePassed`], never a short page. The store scan checks it too (Mem and Fs
+    /// before each row read), so the overrun is one store read plus one row's memoised ancestor walk (path
+    /// depth); on PostgreSQL, which ignores it inside a batch, one LIMIT-bounded round trip.
     #[allow(clippy::too_many_arguments)]
     fn query_objects_bounded(
         &self,
@@ -1349,6 +1387,7 @@ impl ExecCtx {
         principal: &Principal,
         max_scan: usize,
         max_ancestor_reads: usize,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         // One memo for the whole scan: rows under a shared prefix share an ancestor read while it is still
         // fresh for the record they judge (see `AncestorMemo`).
@@ -1407,6 +1446,7 @@ impl ExecCtx {
         // Fixed text only, never a prefix: which bound ended the page.
         let mut reason = "scan";
         'fetch: loop {
+            wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
             let q = crate::store::Query {
                 prefix: prefix.to_string(),
                 order_by: order_by.map(str::to_string),
@@ -1414,6 +1454,7 @@ impl ExecCtx {
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
                 limit: batch,
                 cursor: cur.clone(),
+                deadline,
             };
             // ADR-0100 D4: `restact.store.op` (`op="list"`) wraps ONLY the
             // raw store batch fetch — scoped tightly so it exits BEFORE the
@@ -1435,6 +1476,8 @@ impl ExecCtx {
                 match query_result {
                     Ok(r) => r,
                     Err(e) => {
+                        // A scan the deadline cut short is a timeout, not a store fault.
+                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
                         // A store error is an error, not a short page: a first page with no rows
                         // and no token cannot be told apart from an empty listing. It is logged
                         // with its cause. Stdout is sacred on the worker path, so this is a
@@ -1455,6 +1498,7 @@ impl ExecCtx {
                 break 'fetch;
             }
             for row in &rows {
+                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
                 // restact#458: every row the store hands back spends the scan cap and
                 // advances the resume point, addressable or not (a prefix scan over
                 // host-reserved rows must not walk them for free).
@@ -1822,6 +1866,7 @@ impl ExecCtx {
     /// applied per object by the caller.
     ///
     /// `Err` is a store fault listing the objects (`Unavailable`), never an empty list.
+    #[cfg(test)]
     pub(crate) fn object_paths_checked(&self) -> std::result::Result<Vec<String>, InvokeError> {
         let mut paths: Vec<String> = self
             .store
@@ -1859,6 +1904,7 @@ impl ExecCtx {
         actor: Option<&str>,
         origin: CreateOrigin,
         pending: u64,
+        check_only: bool,
     ) -> std::result::Result<(bool, bool), InvokeError> {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
@@ -2065,6 +2111,10 @@ impl ExecCtx {
         check_object_size(&fresh)?;
         // The ancestor-creation guard: after every authorization and size check, before commit.
         self.admit_creation_pending(object_path, principal, was_created, origin, origin_site(origin), pending)?;
+        // ADR-0173 D7: the anonymous `set-subject` stops after the last check, before anything is staged.
+        if check_only {
+            return Err(InvokeError::Forbidden(NO_SUBJECT_REFUSAL.into()));
+        }
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
         // on every backend; a refusal above returned before this line. The
@@ -2135,6 +2185,23 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_mode(object_path, principal, incoming, removals, verb_remove, precondition, origin, pending, false)
+    }
+
+    /// [`Self::write_object_props_as`]; `check_only` runs every check and refuses where the write would commit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_object_props_mode(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: crate::store::Attrs,
+        removals: &BTreeSet<String>,
+        verb_remove: bool,
+        precondition: Option<WritePrecondition>,
+        origin: CreateOrigin,
+        pending: u64,
+        check_only: bool,
+    ) -> std::result::Result<bool, InvokeError> {
         // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
             return Err(InvokeError::Refused { code: "invalid-input".into(), detail: "a property name contains U+0000, which is not allowed".into() });
@@ -2178,7 +2245,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending)?;
+            (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending, check_only)?;
             if wrote {
                 publish_write_event(self, object_path, was_created, principal.subject.as_deref());
             }
@@ -2757,27 +2824,40 @@ impl ExecCtx {
         ObjectRepr::Fault
     }
 
-    /// The shape of `object_path` for the `object.shape`/`shape-at` capability
-    /// (ADR-0033): readable property names + readable direct children + invokable
-    /// verb names, all evaluated against the runs-as-caller `principal`.
-    ///
-    /// Cost: O(total objects) for the `object_paths()` scan + one `read_object` per
-    /// direct child. This runs INSIDE a metered verb invocation (fuel/epoch), so a
-    /// verb that spams `shape` burns its own budget — keep it off any unmetered
-    /// path. Fine at reference scale; a prefix-scoped store query would replace the
-    /// full scan if object counts grow.
-    ///
-    /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
-    /// an empty or short shape (restact#1011); absent and read-denied stay empty.
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until) with no wall deadline.
+    /// Test fixtures only; the capability always passes its frame's deadline.
+    #[cfg(test)]
     pub(crate) fn object_shape_checked(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<ObjShape, InvokeError> {
+        self.object_shape_checked_until(object_path, principal, None)
+    }
+
+    /// The shape of `object_path` for the `object.shape`/`shape-at` capability
+    /// (ADR-0033): readable property names + readable direct children + invokable
+    /// verb names, all evaluated against the runs-as-caller `principal`.
+    ///
+    /// Cost: pages of `Store::object_children` of at most 256 children each, plus one `read_object` per examined
+    /// child, at most `MAX_SHAPE_CHILDREN` of them, never a scan of the store. A host call is not
+    /// interrupted by the epoch, so `deadline` (the frame's armed wall deadline) is checked before every
+    /// store operation and `Err(Timeout)` ends the call, the same outcome as any other overrun.
+    ///
+    /// `Err` is a store fault on the object's own record or a child's (`Unavailable`, 503), never
+    /// an empty or short shape; absent and read-denied stay empty.
+    pub(crate) fn object_shape_checked_until(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> std::result::Result<ObjShape, InvokeError> {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
+        wall_check(deadline)?;
         let properties = if is_addressable_object_path(object_path) {
             let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            wall_check(deadline)?;
             self.read_object_from_attrs_held(object_path, &attrs, principal)?
                 .map(|(m, holders)| {
                     // restact#449: the listed names include inherited members.
@@ -2794,47 +2874,40 @@ impl ExecCtx {
         // child with ≥1 caller-readable property is listed; one with no readable
         // property only to its owner; a read-denied object (read_object → None)
         // never.
-        let prefix = format!("{object_path}/");
-        // MOD-D3: cap the number of children enumerated. Each kept child costs a
-        // `read_object` (store I/O), and a host call is NOT interrupted by the epoch
-        // deadline mid-call — so without a bound, `shape` on an object with a huge
-        // child set is an unmetered I/O amplification (cheap guest call → O(children)
-        // host reads). `take` stops the per-child reads once the cap is reached; a
-        // truncated result is acceptable (shape is advisory enumeration).
-        let candidates: Vec<String> = self
-            .object_paths_checked()?
-            .into_iter()
-            .filter(|p| matches!(p.strip_prefix(&prefix), Some(rest) if !rest.is_empty() && !rest.contains('/')))
-            // Cap the CANDIDATES (a cheap in-memory prefix filter, no I/O) before the
-            // per-child read, so the I/O is bounded to ≤ MAX_SHAPE_CHILDREN
-            // reads regardless of how many candidates are read-denied.
-            .take(MAX_SHAPE_CHILDREN)
-            .filter(|p| is_addressable_object_path(p))
-            .collect();
+        //
+        // The first MAX_SHAPE_CHILDREN addressable children in path order are examined; a truncated
+        // result is acceptable (shape is advisory enumeration). Pages never exceed what the current
+        // chunk still needs, so a chunk is always 256 consecutive examined children.
         let mut children: Vec<String> = Vec::new();
-        // Each chunk reads its children first, then walks their ancestors under one memo, so siblings
-        // share ancestor reads and every ancestor read follows its chunk's child reads. The chunk
-        // bounds how many child records are held at once.
-        for chunk in candidates.chunks(SHAPE_CHUNK) {
-            let mut loaded: Vec<(&String, crate::store::Attrs)> = Vec::with_capacity(chunk.len());
-            for p in chunk {
-                let attrs = self.store.get_attrs(p).map_err(|e| store_fault(p, "read", &e))?;
-                loaded.push((p, attrs));
-            }
-            let _memo = AncestorMemoScope::open();
-            for (p, attrs) in loaded {
-                let keep = match self.read_object_from_attrs(p, &attrs, principal)? {
-                    Some(readable) if !readable.is_empty() => true,
-                    Some(_) => attrs.str_of("$owner").map(|o| o == principal.label()).unwrap_or(false),
-                    None => false,
-                };
-                if keep {
-                    children.push(p.clone());
+        let mut chunk: Vec<String> = Vec::with_capacity(SHAPE_CHUNK);
+        let mut examined = 0usize;
+        let mut after: Option<String> = None;
+        loop {
+            wall_check(deadline)?;
+            let want = (SHAPE_CHUNK - chunk.len()).min(MAX_SHAPE_CHILDREN - examined);
+            let (keys, resume) = self
+                .store
+                .object_children(object_path, after.as_deref(), want)
+                .map_err(|e| store_fault(object_path, "read", &e))?;
+            for k in keys {
+                if examined < MAX_SHAPE_CHILDREN && is_addressable_object_path(&k) {
+                    chunk.push(k);
+                    examined += 1;
                 }
             }
+            let done = resume.is_none() || examined >= MAX_SHAPE_CHILDREN;
+            if chunk.len() >= SHAPE_CHUNK || done {
+                self.shape_chunk(&chunk, principal, deadline, &mut children)?;
+                chunk.clear();
+            }
+            if done {
+                break;
+            }
+            after = resume;
         }
         // ADR-0139 D4: only the verbs the frame's principal could list in discovery.
         // One store read per distinct `readers:` path for this call (fail closed as before).
+        wall_check(deadline)?;
         let ctx_readers: &dyn crate::policy::ReadersResolver = self;
         let readers = crate::discovery::RequestReaders::new(ctx_readers);
         let verbs = self.registry.visible_resolvable_verbs(object_path, principal, &readers);
@@ -2845,8 +2918,40 @@ impl ExecCtx {
         })
     }
 
+    /// Reads one chunk's children first, then walks their ancestors under one memo, so siblings
+    /// share ancestor reads and every ancestor read follows its chunk's child reads. The chunk
+    /// bounds how many child records are held at once.
+    fn shape_chunk(
+        &self,
+        chunk: &[String],
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        children: &mut Vec<String>,
+    ) -> std::result::Result<(), InvokeError> {
+        let mut loaded: Vec<(&String, crate::store::Attrs)> = Vec::with_capacity(chunk.len());
+        for p in chunk {
+            wall_check(deadline)?;
+            let attrs = self.store.get_attrs(p).map_err(|e| store_fault(p, "read", &e))?;
+            loaded.push((p, attrs));
+        }
+        let _memo = AncestorMemoScope::open();
+        for (p, attrs) in loaded {
+            wall_check(deadline)?;
+            let keep = match self.read_object_from_attrs(p, &attrs, principal)? {
+                Some(readable) if !readable.is_empty() => true,
+                Some(_) => attrs.str_of("$owner").map(|o| o == principal.label()).unwrap_or(false),
+                None => false,
+            };
+            if keep {
+                children.push(p.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// [`object_shape_checked`](Self::object_shape_checked) read as lossy: a store fault is an
-    /// empty shape. Test fixtures only; every production caller uses the checked form.
+    /// empty shape. Test fixtures only; production calls
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until).
     #[cfg(test)]
     pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
         self.object_shape_checked(object_path, principal).unwrap_or_else(|_| ObjShape {
@@ -3414,6 +3519,7 @@ impl ExecCtx {
     /// properties are rejected inside `write_object_props_held`.
     /// `pending` is the creations the calling verb frame has staged that the owner's count has
     /// not seen yet (the bound object's buffered create): the count check adds them.
+    #[cfg(test)]
     pub(crate) fn object_set_at(
         &self,
         path: &str,
@@ -3421,6 +3527,19 @@ impl ExecCtx {
         value: serde_json::Value,
         principal: &Principal,
         pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        self.object_set_at_mode(path, name, value, principal, pending, false)
+    }
+
+    /// [`Self::object_set_at`] with the check-only flag of `set-subject-at` (ADR-0173 D7).
+    pub(crate) fn object_set_at_mode(
+        &self,
+        path: &str,
+        name: &str,
+        value: serde_json::Value,
+        principal: &Principal,
+        pending: u64,
+        check_only: bool,
     ) -> std::result::Result<(), InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
@@ -3438,8 +3557,8 @@ impl ExecCtx {
         // mediation-owned (a write-granted verb could otherwise desync the
         // reference from the backend). Checked here (not just at the data
         // plane) so a verb-tier foreign write is refused identically whether it
-        // runs in-process or inside a RESTACT_ISOLATION=process worker (both
-        // read the SAME `secrets_mount_pattern`, inherited via env).
+        // runs in-process or inside a RESTACT_ISOLATION=process worker (a worker
+        // is handed the parent's resolved `secrets_mount_pattern`).
         if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
         {
             return Err(InvokeError::Forbidden(format!(
@@ -3449,7 +3568,7 @@ impl ExecCtx {
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
-        self.write_object_props_as(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending)
+        self.write_object_props_mode(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending, check_only)
             .map(|_| ())
     }
 
@@ -4602,12 +4721,24 @@ pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -
     }
 }
 
+/// The per-request candidate-scan cap.
+const MAX_QUERY_SCAN: usize = 10_000;
+
 /// Most ancestor store reads one listing page may spend before it ends short with a cursor, like the
 /// scan cap. The memo shares reads between rows with common ancestors; this bounds rows that share none.
 const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
 
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
+
+/// `Timeout` once the frame's wall deadline has passed (the predicate of `WallGuard::expired`), for the shape
+/// and query loops.
+fn wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), InvokeError> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(InvokeError::Timeout);
+    }
+    Ok(())
+}
 
 /// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
 /// nearest-first walk does. Entries carry a growing stamp and a walk keeps a floor, the stamp of the record
@@ -4865,6 +4996,9 @@ pub(crate) struct WriteFlags {
 
 /// The step [`WasmtimeExecutor::object_delete_locked`] runs once a delete is authorized.
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;
+
+/// The refusal an anonymous `set-subject` meets once every check has passed (ADR-0173 D7).
+pub(crate) const NO_SUBJECT_REFUSAL: &str = "the anonymous caller has no subject to write";
 
 /// The write refusals that never depend on what is stored at the path: a reserved path, a
 /// reserved-namespace name, a shared-scoped member. They are answered `403` whether or not the
@@ -6650,7 +6784,7 @@ mod tests {
 
         // `0` is NOT "unbounded" at the verb tier — it means the cap.
         let (page, cursor) =
-            exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon).expect("first page");
+            exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon, None).expect("first page");
         assert_eq!(
             page.len(),
             MAX_VERB_QUERY_LIMIT,
@@ -6665,7 +6799,7 @@ mod tests {
         // still progresses rather than the call failing).
         let (page, cursor) = exec
             .ctx
-            .verb_query("rows/", None, false, None, 100_000, None, &anon)
+            .verb_query("rows/", None, false, None, 100_000, None, &anon, None)
             .expect("first page");
         assert_eq!(
             page.len(),
@@ -6676,7 +6810,7 @@ mod tests {
 
         // A modest limit is honored exactly.
         let (page, _) =
-            exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon).expect("first page");
+            exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon, None).expect("first page");
         assert_eq!(page.len(), 7, "a within-cap limit is honored exactly");
     }
 
@@ -6694,13 +6828,13 @@ mod tests {
 
         let (mine, _) = exec
             .ctx
-            .verb_query("vault/", None, false, None, 50, None, &alice())
+            .verb_query("vault/", None, false, None, 50, None, &alice(), None)
             .expect("first page");
         assert_eq!(mine.len(), 3, "the owner sees the whole tree");
 
         let (theirs, _) = exec
             .ctx
-            .verb_query("vault/", None, false, None, 50, None, &bob())
+            .verb_query("vault/", None, false, None, 50, None, &bob(), None)
             .expect("first page");
         let paths: Vec<&str> = theirs.iter().map(|o| o.path.as_str()).collect();
         assert_eq!(paths, vec!["vault/3"], "a non-owner sees only the public object");
@@ -6716,12 +6850,12 @@ mod tests {
         // oracle: it matches nothing rather than confirming the hidden value.
         let (probe, _) = exec
             .ctx
-            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob())
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob(), None)
             .expect("first page");
         assert!(probe.is_empty(), "a denied property never matches the predicate");
         let (owner_probe, _) = exec
             .ctx
-            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice())
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice(), None)
             .expect("first page");
         assert_eq!(owner_probe.len(), 1, "the owner's identical predicate does match");
     }
@@ -6749,6 +6883,7 @@ mod tests {
                     2,
                     token.as_deref(),
                     &anon,
+                    None,
                 )
                 .expect("a token this executor issued is accepted");
             seen.extend(page.iter().map(|o| o.path.clone()));
@@ -6775,6 +6910,7 @@ mod tests {
                 50,
                 None,
                 &anon,
+                None,
             )
             .expect("first page");
         let desc_paths: Vec<&str> = desc.iter().map(|o| o.path.as_str()).collect();
@@ -7338,7 +7474,7 @@ mod tests {
         for _ in 0..100 {
             let (page, next) = exec
                 .ctx
-                .query_objects_bounded(TokenPlane::Listing, "t/", None, false, None, 1000, token.as_deref(), &bob(), 10_000, 50)
+                .query_objects_bounded(TokenPlane::Listing, "t/", None, false, None, 1000, token.as_deref(), &bob(), 10_000, 50, None)
                 .expect("page");
             pages.push(page.len());
             seen.extend(page.iter().map(|o| o.path.clone()));
@@ -7703,7 +7839,7 @@ mod tests {
         let listing_tok = listing_tok.expect("a listing token");
         assert!(
             matches!(
-                exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon),
+                exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon, None),
                 Err(crate::PageTokenError::Refused)
             ),
             "a listing token must not resume a verb query"
@@ -7711,7 +7847,7 @@ mod tests {
 
         let (_, query_tok) = exec
             .ctx
-            .verb_query("", None, false, None, 2, None, &anon)
+            .verb_query("", None, false, None, 2, None, &anon, None)
             .expect("first query page");
         let query_tok = query_tok.expect("a query token");
         assert!(
@@ -7723,7 +7859,7 @@ mod tests {
         );
         // Controls: each is accepted on its own plane.
         assert!(exec.query_objects("", None, false, None, 2, Some(&listing_tok), &anon).is_ok());
-        assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon).is_ok());
+        assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon, None).is_ok());
     }
 
     /// restact#261 x #291: the token binds the EFFECTIVE ordering. Minted while `m` is
@@ -7739,11 +7875,11 @@ mod tests {
         let bob = bob();
         let (_, tok) = exec
             .ctx
-            .verb_query("ord/", Some("m"), false, None, 1, None, &bob)
+            .verb_query("ord/", Some("m"), false, None, 1, None, &bob, None)
             .expect("first page");
         let tok = tok.expect("a token");
         assert!(
-            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob).is_ok(),
+            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None).is_ok(),
             "control: the token resumes while `m` is statically readable"
         );
 
@@ -7757,7 +7893,7 @@ mod tests {
         );
         assert!(
             matches!(
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob),
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None),
                 Err(crate::PageTokenError::Refused)
             ),
             "after `m` became owner-only the effective order is path: the m-order token is stale"
@@ -7799,7 +7935,7 @@ mod tests {
                 let bob = bob();
                 let run = |limit: u32, token: Option<&str>| {
                     if plane_is_query {
-                        exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob)
+                        exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob, None)
                     } else {
                         exec.query_objects("ord/", Some("m"), descending, None, limit as usize, token, &bob)
                     }
@@ -7850,7 +7986,7 @@ mod tests {
             );
             let bob = bob();
             let (rows, _) = if plane_is_query {
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob)
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 10, None, &bob, None)
             } else {
                 exec.query_objects("ord/", Some("m"), false, None, 10, None, &bob)
             }
@@ -7875,7 +8011,7 @@ mod tests {
         let anon = Principal::anonymous();
         let (rows, next) = exec
             .ctx
-            .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon)
+            .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon, None)
             .expect("an empty page, not a refusal");
         assert!(rows.is_empty() && next.is_none());
         let (rows, next) = exec
@@ -8902,7 +9038,7 @@ mod tests {
             name: "onDelete".into(),
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
-            late: None,
+            floor_gap: false,
             trimmed_to: 0,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
@@ -8994,8 +9130,8 @@ mod tests {
             }
             seen.len() as u64
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))
@@ -9268,8 +9404,8 @@ mod tests {
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))

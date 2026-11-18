@@ -127,7 +127,7 @@ RS
 printf '\n#[path = "../extra/x.rs"]\nmod x;\n' >>"$d/src/lib.rs"
 expect_fail "$d" "a #[path] module outside src/"
 
-# ---- re-review variants (restact#323): the reviewer's exact probes
+# ---- variants: the allow spelled other ways the lexer must still count
 
 # 9. #[path] to a file OUTSIDE the crate directory
 d="$(fresh path_outside_crate)"
@@ -184,13 +184,94 @@ d="$(fresh benign_nested_comment)"
 printf '\n/* outer /* inner */ still a comment, no unsafe code here */\n' >>"$d/src/lib.rs"
 expect_pass "$d" "a nested block comment with no unsafe"
 
-# ---- third review (restact#323): the guard counts with the compiler (`cargo rustc -p
-# restact-cwasm --lib -- -F unsafe_code`: exactly one E0453 and one unsafe_code diagnostic, both in
-# src/lib.rs) and rejects manifest keys that move code. Which check catches which:
+# ---- two reviewed sites (restactd#1638, ADR-0119): the inherited-descriptor step is the second. The crate may
+# hold exactly two `allow(unsafe_code)` sites, each beside its own SAFETY: comment; a third, or a site without
+# one, fails. The pristine crate has both sites; the variants below build on it.
+second_site() { # $1 = file to append to, $2 = function name, $3 = "safety" or "bare"
+  {
+    printf '\n'
+    [ "$3" = safety ] && printf '// SAFETY: fixture; a zeroed byte is a valid u8.\n'
+    printf '#[allow(unsafe_code)]\n#[allow(dead_code)]\nfn %s() -> u8 {\n' "$2"
+    [ "$3" = safety ] && printf '    // SAFETY: a zeroed byte is a valid u8.\n'
+    printf '    unsafe { core::mem::zeroed::<u8>() }\n}\n'
+  } >>"$1"
+}
+
+# 31. the crate's own lib.rs already has the site, so a pristine crate plus one more is the third: fails
+d="$(fresh third_site_in_lib)"; second_site "$d/src/lib.rs" third_one safety
+expect_fail "$d" "pristine crate plus one more allow(unsafe_code) site (a third)"
+
+# 32. a third site in a separate module
+d="$(fresh third_site_in_module)"
+second_site "$d/src/extra.rs" third_one safety
+printf '\nmod extra;\n' >>"$d/src/lib.rs"
+expect_fail "$d" "a third allow(unsafe_code) site in a new module"
+
+# 33. the two sites are pinned to their files: one in src/lib.rs and one in src/inherited_fds.rs. A crate whose
+# two sites sit elsewhere (both in lib.rs, or the second in another module) has the right counts and still fails
+# the compiler's per-file check, so moving a site is a visible, reviewed change to the guard.
+d="$(fresh two_sites_both_in_lib)"
+rm "$d/src/inherited_fds.rs"
+sed -i '/^#\[cfg(unix)\]$/d; /^pub mod inherited_fds;$/d' "$d/src/lib.rs"
+second_site "$d/src/lib.rs" second_one safety
+expect_fail "$d" "two sites, both in lib.rs (inherited_fds.rs holds none)"
+
+d="$(fresh two_sites_second_in_other_module)"
+mv "$d/src/inherited_fds.rs" "$d/src/inherited.rs"
+sed -i 's/^pub mod inherited_fds;$/pub mod inherited;/' "$d/src/lib.rs"
+expect_fail "$d" "two sites, the second in a module that is not src/inherited_fds.rs"
+
+# 34. a site whose SAFETY: comment is not directly above its unsafe fails, even though the same file has one
+# elsewhere, and so does a site with no SAFETY: comment at all.
+d="$(fresh safety_not_adjacent)"
+sed -i 's/^    let r = unsafe {$/    let _pad = 0;\n    let r = unsafe {/' "$d/src/inherited_fds.rs"
+grep -q '_pad' "$d/src/inherited_fds.rs" || bad "safety_not_adjacent: the mutation did not apply"
+expect_fail "$d" "a SAFETY: comment in the file but not directly above the unsafe"
+
+d="$(fresh safety_missing)"
+sed -i '/SAFETY:/d' "$d/src/inherited_fds.rs"
+grep -q 'SAFETY:' "$d/src/inherited_fds.rs" && bad "safety_missing: the mutation did not apply"
+expect_fail "$d" "an unsafe in inherited_fds.rs with no SAFETY: comment (lib.rs keeps its own)"
+
+# 34b. a module named `target` is source, not the crate's build directory, so the lexer reads it and counts its
+# site as a third allow.
+d="$(fresh site_in_a_module_named_target)"
+mkdir "$d/src/target"
+cat >"$d/src/target/mod.rs" <<'RS'
+// SAFETY: fixture.
+#[allow(unsafe_code)]
+pub fn hidden(p: *const u8) -> u8 {
+    // SAFETY: fixture.
+    unsafe { *p }
+}
+RS
+printf '\nmod target;\n' >>"$d/src/lib.rs"
+sed -i 's/^fn sys(op: Op)/#[cfg(any())]\nfn sys(op: Op)/' "$d/src/inherited_fds.rs"
+grep -q 'cfg(any())' "$d/src/inherited_fds.rs" || bad "site_in_a_module_named_target: the mutation did not apply"
+expect_fail "$d" "a site in src/target/mod.rs with the real second site compiled out"
+
+# 35. any unsafe in host/src is rejected (the host crate keeps `forbid`). A fake repo root carries the real guard,
+# the real host manifest and one host/src file; the control without the unsafe block passes.
+fake="$work/fakeroot"
+mkdir -p "$fake/scripts" "$fake/host/src"
+cp "$GUARD" "$fake/scripts/check-unsafe.sh"
+cp "$ROOT/host/Cargo.toml" "$fake/host/Cargo.toml"
+printf 'pub fn fine() {}\n' >"$fake/host/src/x.rs"
+d="$(fresh host_src_control)"
+run_fake() { (cd "$fake" && CHECK_UNSAFE_CWASM_DIR="$1" CHECK_UNSAFE_WASM_RUNNER_DIR="$ROOT/examples/wasm-runner" "$fake/scripts/check-unsafe.sh") >"$work/out.log" 2>&1; }
+run_fake "$d" || { bad "host_src_control: a fake root with a clean host/src must pass, guard said:"; sed 's/^/    /' "$work/out.log" >&2; }
+printf 'pub fn bad() { unsafe { core::hint::unreachable_unchecked() } }\n' >"$fake/host/src/x.rs"
+if run_fake "$d"; then bad "host_src_unsafe: the guard PASSED an unsafe block in host/src"; else echo "ok (fails as required): an unsafe block in host/src"; fi
+printf '#![allow(unsafe_code)]\npub fn f() {}\n' >"$fake/host/src/x.rs"
+if run_fake "$d"; then bad "host_src_allow: the guard PASSED an allow(unsafe_code) in host/src"; else echo "ok (fails as required): an allow(unsafe_code) in host/src"; fi
+
+# ---- compiler count: the guard counts with the compiler (`cargo rustc -p
+# restact-cwasm --lib -- -F unsafe_code`: one E0453 and one unsafe_code diagnostic in each of src/lib.rs and
+# src/inherited_fds.rs, none elsewhere) and rejects manifest keys that move code. Which check catches which:
 #   15 (C raw string, 6 hashes)       compiler count (a lexer can be desynced)
-#   16 (cfg_attr path), 17 (r#path)   compiler count: the module is compiled, so its allow is a 2nd E0453
+#   16 (cfg_attr path), 17 (r#path)   compiler count: the module is compiled, so its allow is an extra E0453
 #   18 (use core::include as inc)     compiler count
-#   19 ([lib] path outside)           manifest check (key rejected) AND compiler (diagnostic not in src/lib.rs)
+#   19 ([lib] path outside)           manifest check (key rejected) AND compiler (diagnostic outside src/)
 #   20 (build = outside)              manifest check (key rejected)
 #   21-24 ([[bin]]/[[test]]/[[example]]/[[bench]] with path)  manifest check (key rejected)
 mkdir -p "$work/outside"
@@ -254,7 +335,7 @@ for kind in bin test example bench; do
   expect_fail "$d" "[[$kind]] with a path key"
 done
 
-# ---- review 4 (N1): build-time code the guard must not allow in the crate
+# ---- build-time code the guard must not allow in the crate
 # 25. a bare build.rs (cargo auto-detects it and runs it at build time)
 d="$(fresh bare_build_rs)"
 printf 'fn main() {}\n' >"$d/build.rs"

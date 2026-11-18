@@ -60,11 +60,22 @@ check_lanes() {
   dup="$(printf '%s' "$allcmds" | sort | uniq -d)"; [ -z "$dup" ] || err "duplicate command(s): $dup"
 
   lane_of() { grep -E "^[^|]*\|[^|]*\|.*($1)" <<<"$rows" | cut -d'|' -f1; }
-  # 1. every suite placed; exactly once except conformance (legs) and cli-test (variants + run).
+  # 1. every suite placed; exactly once except conformance (legs), cli-test (variants + run) and compile-ceiling (backends).
   for s in $(suites); do
     n="$(grep -cE "scripts/$s([^A-Za-z0-9_.-]|\$)" <<<"$allcmds")"
     case "$s" in
       conformance-test.sh|cli-test.sh) [ "$n" -ge 1 ] || err "$s is not in the manifest" ;;
+      compile-ceiling-test.sh)  # one entry runs both backends; split entries must cover both, so no row goes unrun
+        if [ "$n" -gt 1 ]; then
+          for b in inproc process; do
+            grep -qE "RESTACT_COMPILE_CEILING_BACKENDS=$b (\\./)?scripts/$s" <<<"$allcmds" \
+              || err "$s is split across entries but none runs RESTACT_COMPILE_CEILING_BACKENDS=$b"
+          done
+        else
+          [ "$n" -eq 1 ] || err "$s is not in the manifest"
+          grep -E "scripts/$s" <<<"$allcmds" | grep -q 'RESTACT_COMPILE_CEILING_BACKENDS=' \
+            && err "$s has one entry and it names one backend; the other backend's rows would go unrun"
+        fi ;;
       *) [ "$n" -eq 1 ] || err "$s appears $n times in the manifest (want exactly 1, or add it to EXCLUDE with a reason)" ;;
     esac
   done
@@ -172,6 +183,17 @@ grep -v 'cas-test' "$good" >"$T/neg-missing.txt"
 expect fail "negative: a suite missing (cas-test)" "$T/neg-missing.txt" "$T/lanes.sh"
 { cat "$good"; echo "A|dup|./scripts/auth-test.sh"; } >"$T/neg-dup.txt"
 expect fail "negative: a duplicate (auth-test twice)" "$T/neg-dup.txt" "$T/lanes.sh"
+# compile-ceiling may split by backend, but the split must cover both backends.
+{ grep -v 'compile-ceiling-test' "$good"; echo "A|cc-p|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh"
+  echo "B|cc-i|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compile-ceiling-test.sh"; } >"$T/cc-split.txt"
+expect pass "compile-ceiling split into its two backends" "$T/cc-split.txt" "$T/lanes.sh"
+{ grep -v 'compile-ceiling-test' "$good"; echo "A|cc-p|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh"
+  echo "B|cc-p2|RESTACT_COMPILE_CEILING_BACKENDS=process RESTACT_X=1 ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc.txt"
+expect fail "negative: compile-ceiling split with no inproc entry" "$T/neg-cc.txt" "$T/lanes.sh"
+for b in inproc process; do
+  { grep -v 'compile-ceiling-test' "$good"; echo "B|cc-$b|RESTACT_COMPILE_CEILING_BACKENDS=$b ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc-$b.txt"
+  expect fail "negative: compile-ceiling's only entry runs $b alone" "$T/neg-cc-$b.txt" "$T/lanes.sh"
+done
 sed 's/^C|mcp?mcp/A|mcp?mcp/' "$good" >"$T/neg-mcp.txt"
 expect fail "negative: mcp in lane A" "$T/neg-mcp.txt" "$T/lanes.sh"
 sed 's/^C|cli-test/A|cli-test/' "$good" >"$T/neg-cli.txt"
@@ -203,6 +225,21 @@ runner() { # runner DESC want(pass|fail) MANIFEST-CONTENT [grep-pattern-in-outpu
   else echo "ok   runner: $desc"; fi
 }
 runner "all entries pass -> exit 0" pass $'warmup|w|true\nA|a|true' "PASS" RESTACT_LANES=3
+if grep -q 'memory:' "$T/out.txt" || [ -e "$T/rt/lanes/A/a.mem" ]; then echo "FAIL runner: a passing entry printed memory counters"; fail=1
+else echo "ok   runner: a passing entry prints no memory counters"; fi
+runner "a failing entry's line carries the memory counters" fail $'A|bad|exit 1' '\[A\] bad FAIL\(rc=1\) [0-9.]+m \(memory: memory\.max=[^ ]+ memory\.peak=[^ ]+ oom=[^ ]+ oom_kill=[^ ]+ psi\.cpu:' RESTACT_LANES=3
+if grep -q '^lanes.sh: bad failed (memory: memory.max=' "$T/rt/lanes/A/bad.log" 2>/dev/null; then echo "ok   runner: the memory counters are in the failing entry's log"
+else echo "FAIL runner: no memory line in the failing entry's log"; fail=1; fi
+# The counters' values, from a fixture cgroup: a misread oom_kill is the one thing they exist to show.
+mkdir -p "$T/cg"; echo max >"$T/cg/memory.max"; echo 123456 >"$T/cg/memory.peak"
+printf 'low 0\nhigh 5\nmax 7\noom 2\noom_kill 1\noom_group_kill 0\n' >"$T/cg/memory.events"
+got="$(MEMORY_COUNTERS_CGROUP="$T/cg" bash scripts/ci/memory-counters.sh)"
+case "$got" in "memory.max=max memory.peak=123456 oom=2 oom_kill=1 psi.cpu:"*) echo "ok   memory counters read the cgroup's files" ;;
+  *) echo "FAIL memory counters from a fixture cgroup: $got"; fail=1 ;; esac
+rm -f "$T/cg/memory.peak" "$T/cg/memory.events"
+got="$(MEMORY_COUNTERS_CGROUP="$T/cg" bash scripts/ci/memory-counters.sh)"
+case "$got" in "memory.max=max memory.peak=n/a oom=n/a oom_kill=n/a psi.cpu:"*) echo "ok   memory counters print n/a for missing files" ;;
+  *) echo "FAIL memory counters with missing files: $got"; fail=1 ;; esac
 runner "a failing entry -> non-zero (serial)" fail $'warmup|w|true\nA|bad|exit 1\nB|b|true' "FAIL\(rc=1\)" RESTACT_LANES=1
 runner "a failing entry does not stop its lane, still non-zero" fail $'A|bad|exit 1\nA|after|echo ran' "after PASS" RESTACT_LANES=3
 runner "warmup failure under 3 lanes -> non-zero, lanes NOT RUN" fail $'warmup|w|exit 1\nA|a|true' "NOT RUN" RESTACT_LANES=3
@@ -214,8 +251,27 @@ runner "serial entries see RESTACT_GUESTS_PREBUILT=1" pass $'A|a|test "$RESTACT_
 t0=$SECONDS
 runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 12 & echo done' "leak PASS" RESTACT_LANES=1
 [ $((SECONDS - t0)) -lt 8 ] || { echo "FAIL runner: serial run took $((SECONDS - t0))s with a leaked sleep 12 (want < 8)"; fail=1; }
+# A restactd the entry leaks (an isolating host is non-dumpable, so no port lookup finds it) is reaped by process group;
+# one outside the entry's group is left alone.
+if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
+  . scripts/lib/test-host.sh
+  mkdir -p "$T/bin"; cp "$(command -v sleep)" "$T/bin/restactd"
+  rm -f "$T/leak.pid"
+  "$T/bin/restactd" 60 & outside=$!
+  # The entry returns only once its child has exec'd: until then the child's name is the shell's, which the reap,
+  # matching on the name, rightly passes over.
+  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & c=\$!; echo \$c >\"$T/leak.pid\"; for i in \$(seq 200); do [ \"\$(ps -o comm= -p \$c)\" = restactd ] && break; sleep 0.05; done" "leak PASS" RESTACT_LANES=1
+  # the reap line is in the entry's own log, not the console tail (which stops 0.6 s after the entry)
+  if grep -q 'reaping leaked restactd' "$T/rt/lanes/A/leak.log" 2>/dev/null; then echo "ok   runner: the reap is logged in the entry's log"; else echo "FAIL runner: no reap line in the entry's log"; fail=1; fi
+  leaked="$(cat "$T/leak.pid" 2>/dev/null)"
+  if [ -n "$leaked" ] && ! test_host_running "$leaked"; then echo "ok   runner: the leaked restactd is gone"; else echo "FAIL runner: leaked restactd pid '$leaked' still alive"; kill "$leaked" 2>/dev/null; fail=1; fi
+  if test_host_running "$outside"; then echo "ok   runner: a restactd outside the entry's group is untouched"; else echo "FAIL runner: reaped a restactd outside the entry's group"; fail=1; fi
+  kill "$outside" 2>/dev/null; wait "$outside" 2>/dev/null
+else echo "skip runner: process-group reap case (no setsid here)"; fi
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
   runner "a timed-out entry -> non-zero, says so" fail $'A|slow|sleep 30' "timed out after 1s" RESTACT_LANES=3 RESTACT_LANES_TIMEOUT=1
+  if grep -q '^\[A\] slow FAIL(rc=124) .*(memory: memory.max=' "$T/out.txt"; then echo "ok   runner: a cut entry's line carries the memory counters"
+  else echo "FAIL runner: a cut entry's line lacks the memory counters"; fail=1; fi
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
 
 # --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---

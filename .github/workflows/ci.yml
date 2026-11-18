@@ -311,6 +311,8 @@ jobs:
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
         run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+      - name: process-isolation scripts take the worker-confinement rule (+ self-test)
+        run: make check-confinement-default check-confinement-default-selftest
       - name: the release gate holds (no release profile sets debug-assertions)
         run: make check-release-gate
       - name: image scripts contract static check
@@ -581,6 +583,8 @@ jobs:
             ${{ runner.temp }}/lanes/*/*.log
             ${{ runner.temp }}/lanes/*/*.rc
             ${{ runner.temp }}/lanes/*/*.secs
+            ${{ runner.temp }}/lanes/*/*.mem
+            ${{ runner.temp }}/lanes/*/tmp/restact-*/*.log
           retention-days: 7
           if-no-files-found: ignore
       - name: cpu throttling probe (end)
@@ -748,9 +752,10 @@ jobs:
         # `pg::blob_gc_tests` is the orphaned-blob reclaim on PostgreSQL (restactd#722); without the URL it SKIPs.
         # `pg::test_support::tests` is the PG test connection budget itself; a filter ending in `::` would end the YAML scalar.
         # `process_exec::tests::pg_` is the isolation republish's database check (stub worker, so the URL is not inherited by a real one).
+        # `store_children_` and `shape_cost_` run the parent-scoped children listing and shape's cost cells on PostgreSQL too.
         # `claim_race_tests` is the subscription claim's deletion check under the cursor row lock (SKIPs without the URL).
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:

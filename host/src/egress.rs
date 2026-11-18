@@ -1076,12 +1076,12 @@ pub(crate) fn is_dns_name(h: &str) -> bool {
 /// `RESTACT_EGRESS_CONNECTOR_PREFIX` alone means nothing: D8 makes
 /// `RESTACT_EGRESS_ALLOW` the feature's on-switch, and a host with a stray
 /// prefix exported and no allowlist must stay byte-identical. Read from the
-/// environment rather than from [`AppState`] so the ENGINE — which enforces the
-/// creating-write rule inside the object write lock, and which also runs in a
-/// `RESTACT_ISOLATION=process` worker that inherits this env at spawn — reaches
-/// the same answer as the parent (the `governed_creation` /
-/// `secrets_mount_pattern` posture). `serve()`'s interlock still owns every
-/// FATAL case; this helper only reports the resulting prefix.
+/// environment rather than from [`AppState`] so the ENGINE, which enforces the
+/// creating-write rule inside the object write lock, reaches the same answer as
+/// the server. A `RESTACT_ISOLATION=process` worker's environment holds neither
+/// variable, so its own read is `None` and the parent hands it the resolved prefix
+/// (`WireRequest::egress_connector_prefix`). `serve()`'s interlock still owns
+/// every FATAL case; this helper only reports the resulting prefix.
 pub(crate) fn connector_prefix_from_env() -> Option<String> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok()?;
     if allow.trim().is_empty() {

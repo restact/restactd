@@ -52,6 +52,14 @@ PG_ONLY="${RESTACT_COMPILE_CEILING_PG_ONLY:-}"
 # RESTACT_COMPILE_CEILING_ROWS="property reset" runs only the named per-backend rows (default: all of them).
 ROWS="${RESTACT_COMPILE_CEILING_ROWS:-}"
 want() { [ -z "$ROWS" ] || case " $ROWS " in *" $1 "*) return 0;; *) return 1;; esac; }
+# RESTACT_COMPILE_CEILING_BACKENDS="inproc" or "process" runs one backend's rows (default both), so CI can run the suite as
+# two lane entries; the run-once probe and isolation rows go with process, the PostgreSQL leg with inproc.
+BACKENDS="${RESTACT_COMPILE_CEILING_BACKENDS:-inproc process}"
+n_backends=0; for b in $BACKENDS; do n_backends=$((n_backends+1)); done
+[ "$n_backends" -gt 0 ] || { echo "RESTACT_COMPILE_CEILING_BACKENDS names no backend (want inproc and/or process)"; exit 2; }
+for b in $BACKENDS; do case "$b" in inproc|process) ;; *) echo "RESTACT_COMPILE_CEILING_BACKENDS: unknown backend '$b' (want inproc and/or process)"; exit 2;; esac; done
+backend() { case " $BACKENDS " in *" $1 "*) return 0;; *) return 1;; esac; }
+[ -n "$PG_ONLY" ] && ! backend inproc && { echo "RESTACT_COMPILE_CEILING_PG_ONLY runs with the inproc backend; RESTACT_COMPILE_CEILING_BACKENDS leaves it out"; exit 2; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -136,6 +144,8 @@ dep() {
     --data-binary "@$file" "$B/v1/modules?verb=$verb&wall_ms=30000"
 }
 st() { printf '%s' "${1%% *}"; }
+# answers <prefix> <name>...: each "<status> <seconds>" kept in $RUN_DIR/<prefix><name>, on one line, so a bad count names them.
+answers() { local p="$1" n out=""; shift; for n in "$@"; do out="$out $n=$(2>/dev/null <"$RUN_DIR/$p$n" tr ' ' /)"; done; printf '%s' "${out# }"; }
 body() { cat "$RUN_DIR/b.$1" 2>/dev/null; }
 hdr() { tr -d '\r' <"$RUN_DIR/h.$1" 2>/dev/null; }
 
@@ -296,13 +306,14 @@ queue_rows() {
   say "queue${ISO:+ (isolation)}: HS256, per-principal queues"
   AUTH=1; local i pids=() out
   # A request timeout of 300 s makes the wait window 290 s, so every queued compile (about 12 s each, six at most) starts inside it.
+  # The clients outwait that window plus one compile: the sixth compile in line starts after five others, past curl's default under load.
   start_host qa RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=300000 || { bad "queue host did not boot"; return; }
-  for i in 1 2 3 4; do ( dep "$(shape live_16k_64k $((10+i)))" "qx$i:run" alice >"$RUN_DIR/q.x$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
+  for i in 1 2 3 4; do ( dep "$(shape live_16k_64k $((10+i)))" "qx$i:run" alice 310 >"$RUN_DIR/q.x$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
   local n429=0; for i in 1 2 3 4; do [ "$(st "$(cat "$RUN_DIR/q.x$i")")" = 429 ] && n429=$((n429+1)); done
-  [ "$n429" -eq 0 ] && ok "one principal's 4 concurrent compiles: none 429 (they queue)" || bad "$n429 of 4 concurrent deploys from one principal got 429"
-  for i in 1 2 3; do ( dep "$(shape live_16k_64k $((20+i)))" "qa$i:run" alice >"$RUN_DIR/q.a$i" ) & pids+=($!); ( dep "$(shape live_16k_64k $((30+i)))" "qb$i:run" bob >"$RUN_DIR/q.b$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
+  [ "$n429" -eq 0 ] && ok "one principal's 4 concurrent compiles: none 429 (they queue)" || bad "$n429 of 4 concurrent deploys from one principal got 429 ($(answers q. x1 x2 x3 x4))"
+  for i in 1 2 3; do ( dep "$(shape live_16k_64k $((20+i)))" "qa$i:run" alice 310 >"$RUN_DIR/q.a$i" ) & pids+=($!); ( dep "$(shape live_16k_64k $((30+i)))" "qb$i:run" bob 310 >"$RUN_DIR/q.b$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
   local bad_n=0; for f in a1 a2 a3 b1 b2 b3; do case "$(st "$(cat "$RUN_DIR/q.$f")")" in 201|400) ;; *) bad_n=$((bad_n+1));; esac; done
-  [ "$bad_n" -eq 0 ] && ok "two principals x 3 concurrent: none 429, all 201 or 400" || bad "$bad_n of 6 deploys from two principals answered something else"
+  [ "$bad_n" -eq 0 ] && ok "two principals x 3 concurrent: none 429, all 201 or 400" || bad "$bad_n of 6 deploys from two principals answered something else ($(answers q. a1 a2 a3 b1 b2 b3))"
   # A second deploy of bytes the host refused is answered from memory.
   local tb; tb=$(shape tbl_100x1 5)
   out=$(dep "$tb" qt1:run alice); [ "$(st "$out")" = 400 ] || bad "tbl_100x1 was expected to be refused first: $out"
@@ -318,7 +329,7 @@ queue_rows() {
     case "$(st "$(cat "$RUN_DIR/q.o$i")")" in 429) n=$((n+1)); hdr "qo$i:run" | grep -qi '^retry-after:' || bad "a 429 without Retry-After";; 201|400|503) ;; *) other=$((other+1));; esac
   done
   [ "$n" -ge 3 ] && ok "open host: $n of 12 distinct slow deploys got 429 (the shared queue is full)" || bad "open host: only $n of 12 got 429"
-  [ "$other" -eq 0 ] && ok "open host: every other deploy answered 201, 400 or 503" || bad "open host: $other deploys answered something else"
+  [ "$other" -eq 0 ] && ok "open host: every other deploy answered 201, 400 or 503" || bad "open host: $other deploys answered something else ($(answers q.o $(seq 1 12)))"
 
   say "queue${ISO:+ (isolation)}: abandoned requests"
   stop_host; AUTH=0
@@ -422,11 +433,14 @@ property_rows() {
   no_child_within 15 && ok "no compile child once the rollback finished" || bad "the rollback's compile child outlived its request"
   is2xx "$(st "$(cat "$RUN_DIR/pw.rb")")" && ok "once the slot frees the rollback succeeds" || bad "rollback after the slot freed: $(cat "$RUN_DIR/pw.rb")"
 
-  # A policy write on a verb whose code is cached needs no slot.
+  # A policy write on a verb whose code is cached needs no slot: it answers while xavier's compile still holds it. That
+  # order is the proof, not a time: a write queued behind the slot could only answer once the child is gone.
   hold_slot 203 xavier && ok "the slot is held for the policy write" || { bad "no compile child appeared"; return; }
   printf '%s' '{"write":["owner"]}' >"$RUN_DIR/pol.json"
-  r=$(req PUT /v1/pw:run/policy alice application/json "$RUN_DIR/pol.json" 5)
-  is2xx "${r%% *}" && ok "a policy write on cached code succeeds beside a held slot" || bad "policy write beside a held slot: $r $(cat "$RUN_DIR/r.body")"
+  r=$(req PUT /v1/pw:run/policy alice application/json "$RUN_DIR/pol.json" 40)
+  if ! is2xx "${r%% *}"; then bad "policy write beside a held slot: $r $(cat "$RUN_DIR/r.body")"
+  elif xchild_alive; then ok "a policy write on cached code succeeds while the slot is held (${r#* }s)"
+  else bad "the policy write answered only once the slot's compile was gone ($r)"; fi
   release_slot
   no_child_within 15 && ok "no compile child after the policy write's slot is released" || bad "a compile child outlived the policy write's slot"
 
@@ -453,7 +467,7 @@ reset_rows() {
   start_host rs RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=60000 || { bad "reset host did not boot"; return; }
   r=$(dep "$DEMO" rs:run alice); [ "$(st "$r")" = 201 ] || { bad "setup deploy: $r"; return; }
   printf '%s' '{"k":"v"}' >"$RUN_DIR/rsobj.json"
-  r=$(req PUT /v1/rsobj alice application/json "$RUN_DIR/rsobj.json" 10); is2xx "${r%% *}" || { bad "setup object write: $r"; return; }
+  r=$(req PUT /v1/rsobj alice application/json "$RUN_DIR/rsobj.json"); is2xx "${r%% *}" || { bad "setup object write: $r"; return; }
   hold_slot 221 xavier && ok "xavier's slow compile holds the slot" || { bad "no compile child appeared"; return; }
   sample_children "$RUN_DIR/peakr"
   ( req POST /admin/reset ops application/json - 55 >"$RUN_DIR/rs.out" ) & rp=$!
@@ -513,10 +527,13 @@ property_nocache_rows() {
   ( curl -gs -o /dev/null -w '%{http_code}' --max-time 50 -X POST -H "Authorization: Bearer $(mint alice)" -H 'Content-Type: application/json' \
       --data "{\"sha256\":\"$old\"}" "$B/v1/pc:run/rollback" >"$RUN_DIR/pc.rb" ) & pids+=($!)
   sleep 2
-  # A waiting write holds neither the verb key nor the object lock, so a write that takes the key answers at once.
+  # A waiting write holds neither the verb key nor the object lock, so a write that takes the key answers while they
+  # still wait behind xavier's slot; one that waited for their key could only answer after the slot's child is gone.
   printf '%s' '[]' >"$RUN_DIR/props.json"
-  r=$(req PUT /v1/pc:run/props alice application/json "$RUN_DIR/props.json" 5)
-  is2xx "${r%% *}" && awk -v t="${r#* }" 'BEGIN{exit !(t<1)}' && ok "PUT :verb/props answers within 1 s while 6 policy writes and a rollback wait (${r#* }s)" || bad "PUT :verb/props beside the waiting writes: $r $(cat "$RUN_DIR/r.body")"
+  r=$(req PUT /v1/pc:run/props alice application/json "$RUN_DIR/props.json" 40)
+  if ! is2xx "${r%% *}"; then bad "PUT :verb/props beside the waiting writes: $r $(cat "$RUN_DIR/r.body")"
+  elif xchild_alive; then ok "PUT :verb/props answers while 6 policy writes and a rollback wait behind the slot (${r#* }s)"
+  else bad "PUT :verb/props answered only once the slot's compile was gone ($r)"; fi
   release_slot
   wait "${pids[@]}" 2>/dev/null
   stop_sampler "$RUN_DIR/peakc"
@@ -579,7 +596,7 @@ reset_refused_row() {
   start_host rf RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR="$pause" || { bad "refused-reset host did not boot"; return; }
   r=$(dep "$DEMO" rf:run alice); [ "$(st "$r")" = 201 ] || { bad "setup deploy: $r $(body rf:run)"; return; }
   printf '%s' '{"k":"v"}' >"$RUN_DIR/rfobj.json"
-  r=$(req PUT /v1/rfobj alice application/json "$RUN_DIR/rfobj.json" 10); is2xx "${r%% *}" || { bad "setup object write: $r"; return; }
+  r=$(req PUT /v1/rfobj alice application/json "$RUN_DIR/rfobj.json"); is2xx "${r%% *}" || { bad "setup object write: $r"; return; }
   printf '\000\001not json\377' >"$RUN_DIR/rfblob.bin"
   r=$(req PUT /v1/rfblob alice application/octet-stream "$RUN_DIR/rfblob.bin" 10); is2xx "${r%% *}" || { bad "setup blob write: $r"; return; }
   # The hook parks only once <dir>/arm exists, so the setup deploy above ran straight through.
@@ -774,9 +791,10 @@ iso_compile_rows() {
   [ -n "${ISO:-}" ] || return 0
   say "isolation: a worker's compile of a stored component runs in a compile child under the shared slot files${PGLEG:+ (PostgreSQL)}"
   AUTH=0
-  local pause="$RUN_DIR/ispause${PGLEG:+pg}" pid t=0 tag="ic${PGLEG:+pg}"
-  mkdir -p "$pause"; rm -f "$pause"/*
+  local pause pid t=0 tag="ic${PGLEG:+pg}"
   start_host "$tag" || { bad "isolation compile host did not boot: $(tail -3 "$LOG")"; return; }
+  # Under the cache root, which a confined worker may read: the hook looks for <dir>/arm from inside the worker.
+  pause="$CACHE/ispause${PGLEG:+pg}"; mkdir -p "$pause"; rm -f "$pause"/*
   [ "$(st "$(dep "$DEMO" "$tag:run")")" = 201 ] || { bad "setup deploy of the demo: $(body "$tag:run")"; return; }
   [ -n "$(entry_of "$DEMO")" ] || { bad "the deploy left no cache entry, so the row proves nothing"; return; }
   stop_host
@@ -827,7 +845,9 @@ iso_sweep_row() {
     eval "D_$id=$d"
     [ "$id" = fresh ] || touch -d '3 minutes ago' "$CACHE/slots/$d/alive"
   done
-  ( exec flock -x "$CACHE/slots/$D_live/alive" sleep 120 ) & holder=$!
+  # The lock is taken on a descriptor and sleep replaces the subshell, so $holder is the lock holder itself and the kill
+  # below frees it; `flock FILE sleep` would leave its sleep child holding the lock and stdout after the kill.
+  ( exec 9<"$CACHE/slots/$D_live/alive"; flock -x 9; exec sleep 120 ) & holder=$!
   sleep 0.5
   REUSE=1 start_host sw || { REUSE=; kill "$holder" 2>/dev/null; bad "sweep host did not restart"; return; }
   REUSE=
@@ -891,6 +911,7 @@ isolation_row() {
 
 if [ -z "$PG_ONLY" ]; then
   for ISO in "" process; do
+    backend "${ISO:-inproc}" || continue
     want host_a && { host_a; hit_row; }
     want host_b && host_b
     want ceiling && ceiling_row
@@ -905,9 +926,11 @@ if [ -z "$PG_ONLY" ]; then
     want isocompile && { iso_compile_rows; iso_sweep_row; iso_500_row; }
   done
   ISO=
-  [ -z "$ROWS" ] && { probe_rows; isolation_row; }
+  [ -z "$ROWS" ] && backend process && { probe_rows; isolation_row; }
 fi
-if [ -n "$PG_URL" ]; then
+if [ -n "$PG_URL" ] && ! backend inproc; then
+  : # the inproc entry runs the PostgreSQL leg
+elif [ -n "$PG_URL" ]; then
   PGLEG=1; PSUF="pg$$"; ISO=; charge_rows
   ISO=process; want isocompile && iso_compile_rows; ISO=
   PGLEG=; PSUF=

@@ -97,7 +97,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
 | `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
-| `subject()` / `is_anonymous()` / `roles()` / `scopes()` / `groups()` / `claim(name)` | run-as-caller identity |
+| `subject()` / `is_anonymous()` / `roles()` / `scopes()` / `groups()` / `claim(name)` | run-as-caller identity, **real** (not pairwise): whatever a native verb returns reaches any verb that composes it, so returning `subject()` hands the real subject to uploaded verbs (ADR-0173 D9) |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
 

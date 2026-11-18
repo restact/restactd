@@ -126,6 +126,16 @@ pub fn start_js_host(mut env: Vec<(String, String)>) -> Option<HostProc> {
     Some(start_host(&env))
 }
 
+/// [`start_js_host`] with the data dir on tmpfs, for a test whose many durable writes would
+/// otherwise wait on disk fsync.
+pub fn start_js_host_fast(mut env: Vec<(String, String)>) -> Option<HostProc> {
+    let runner = super::c7a_host::require_js_runner()?;
+    env.push(("RESTACT_JS_RUNNER_WASM".to_string(), runner.to_string_lossy().into_owned()));
+    let refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let _boot = boot_guard();
+    Some(HostProc::start_fast(&refs))
+}
+
 // ── traceparent fixtures ─────────────────────────────────────────────────
 
 /// One inbound W3C context. `trace`/`span` are lowercase hex; `header()` is
@@ -550,6 +560,8 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         "input_b64": base64::engine::general_purpose::STANDARD.encode(input.as_bytes()),
         "principal": null,
         "required": null,
+        "parent_pid": std::process::id(),
+        "confinement": "skip",
     });
     child
         .stdin
