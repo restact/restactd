@@ -342,9 +342,10 @@ impl NativeCtx {
     /// — e.g. an outbound HTTP call for ActivityPub federation delivery, or a signed
     /// fetch of a remote actor's key. Spins a temporary current-thread runtime, so it
     /// works both in-process (on the blocking pool) and inside an isolation worker
-    /// (a plain thread with no ambient runtime). `None` only if a runtime cannot be
-    /// created (resource exhaustion), or the frame has met a keyless fault. The call BLOCKS the thread for the future's
-    /// duration — bounded by the request/wall-clock budget; for large fan-outs use the
+    /// (a plain thread with no ambient runtime). `None` if a runtime cannot be created
+    /// (resource exhaustion), if the thread already has an entered runtime (see the
+    /// invariant below), or once the frame has met a keyless fault. The call BLOCKS the
+    /// thread for the future's duration — bounded by the request/wall-clock budget; for large fan-outs use the
     /// schedule/async-operation path rather than blocking one request. (Untrusted
     /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
     ///

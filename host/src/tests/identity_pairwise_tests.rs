@@ -949,6 +949,8 @@ fn native_world_log(store: Arc<dyn Store>, m: Mode) -> Option<(W, FxLog, Arc<cra
     reg(&exec, "natfx/{id}:run", "carol", VerbKind::Action, |s| {
         s.runs_as_owner = true;
         s.granted_event = true;
+        s.granted_compose = true;
+        s.allowed_calls.insert("natplain:who".to_string());
     }, Arc::new(move |ctx: &mut NativeCtx| {
         let _ = ctx.subject();
         let input: Value = serde_json::from_slice(ctx.input()).unwrap_or(Value::Null);
@@ -1229,7 +1231,7 @@ async fn idpw_native_keyless_refuses_later_effects() {
                 assert_eq!(r.status.as_u16(), 200, "[{}] control: {}", b.name, r.text);
                 assert_eq!(w.text(&ct, &foreign, "leak").await, "yes", "[{}] control: the foreign write lands", b.name);
                 assert!(!replay.is_empty(), "[{}] control: the event reaches the bus: {out:?}", b.name);
-                assert_eq!((out[3].as_str(), out[8].as_str()), ("ok", "ok"), "[{}] control outcomes: {out:?}", b.name);
+                assert_eq!((out[3].as_str(), out[8].as_str(), out[9].as_str()), ("ok", "ok", "ok"), "[{}] control outcomes: {out:?}", b.name);
             } else {
                 assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] the frame fails: {}", b.name, r.text);
                 assert_eq!(out.len(), 10, "[{}] the handler ran to the end: {out:?}", b.name);
