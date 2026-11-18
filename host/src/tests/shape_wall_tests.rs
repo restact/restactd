@@ -4,8 +4,8 @@
 //! catch that trap.
 //!
 //! The rig (`wall_rig`): `p` has children `c0..c9`. Their state files are swapped for FIFOs, so a
-//! read of one blocks until a helper thread writes it. `c0` is written at about 600 ms, past the
-//! 300 ms wall, and `c1..c9` are never written: a shape that carries on after the wall blocks on
+//! read of one blocks until a helper thread writes it. `c0` is written 600 ms after the store's read
+//! opens it, past the 300 ms wall, and `c1..c9` are never written: a shape that carries on after the wall blocks on
 //! `c1` for good.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

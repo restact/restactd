@@ -110,7 +110,9 @@ pub(crate) fn write_first_later(dir: &Path, path: &str, bytes: Vec<u8>, wrote: A
                 Err(e) => panic!("open fifo {}: {e}", f.display()),
             }
         };
-        // The fd stays open: closing it first would hand the reader EOF.
+        // The fd stays open: closing it first would hand the reader EOF. Blocking again, so a payload
+        // larger than the pipe waits for the reader instead of failing with EAGAIN.
+        rustix::fs::fcntl_setfl(&w, rustix::fs::OFlags::empty()).expect("clear O_NONBLOCK");
         std::thread::sleep(WRITE_FIRST_AFTER_OPEN);
         w.write_all(&bytes).expect("write fifo");
         wrote.store(true, Ordering::SeqCst);
@@ -139,7 +141,7 @@ pub(crate) struct Rig {
     pub(crate) js_source: Option<&'static str>,
     pub(crate) input: &'static [u8],
     pub(crate) seed: fn(&WasmtimeExecutor, &Path),
-    /// The first is written at about 600 ms; the others never.
+    /// The first is written 600 ms after the store's read opens it; the others never.
     pub(crate) fifos: Vec<String>,
 }
 
@@ -222,4 +224,38 @@ pub(crate) async fn http(st: &Arc<crate::app_state::AppState>, method: &str, uri
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let text = String::from_utf8_lossy(&bytes).to_string();
     (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null), text)
+}
+
+/// The write follows the reader's open, not the clock: nothing is written while no reader is there,
+/// and a reader that opens late still gets the bytes, held back by `WRITE_FIRST_AFTER_OPEN`.
+#[test]
+fn wall_rig_write_waits_for_a_late_reader_and_holds_after_its_open() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let path = "p/c0".to_string();
+    let _guard = FifoGuard(dir.path().to_path_buf(), vec![path.clone()]);
+    let f = state_file(dir.path(), &path);
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&f).status().expect("mkfifo").success());
+    let saved = b"{\"k\":\"saved\"}".to_vec();
+    let wrote = Arc::new(AtomicBool::new(false));
+    write_first_later(dir.path(), &path, saved.clone(), wrote.clone());
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!wrote.load(Ordering::SeqCst), "the write fired with no reader on the FIFO");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rf = f.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        let opened = Instant::now();
+        let mut r = std::fs::OpenOptions::new().read(true).open(&rf).expect("open reader");
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).expect("read to end");
+        let _ = tx.send((got, opened.elapsed()));
+    });
+    let (got, after_open) = rx.recv_timeout(Duration::from_secs(5)).expect("the late reader never got the bytes");
+    assert_eq!(got, saved, "the late reader got something other than the saved bytes");
+    assert!(after_open >= WRITE_FIRST_AFTER_OPEN, "the bytes arrived {after_open:?} after the reader's open, before the wall could have passed");
+    assert!(wrote.load(Ordering::SeqCst), "the written flag was not set once the bytes were in");
 }
