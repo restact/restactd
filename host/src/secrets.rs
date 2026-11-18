@@ -1058,12 +1058,6 @@ pub(crate) mod test_dirs {
         make_private(dir.path());
         dir
     }
-
-    /// `create_dir_all(dir)` then 0700 on `dir` itself.
-    pub(crate) fn create_private_dir(dir: &Path) {
-        std::fs::create_dir_all(dir).expect("temp dir");
-        make_private(dir);
-    }
 }
 
 #[cfg(test)]

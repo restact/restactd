@@ -17919,10 +17919,9 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
 #[tokio::test]
 async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     const PLANTED: &str = "sk_live_HTTP_FIXTURE_SENTINEL";
-    let dir = std::env::temp_dir().join(format!("restact-egress-t21-{}", std::process::id()));
-    crate::secrets::test_dirs::create_private_dir(&dir);
-    let file = dir.join("secrets.json");
-    let _ = std::fs::remove_file(&file);
+    // Removed on drop, so a run leaves nothing behind in the temp dir.
+    let tmp = crate::secrets::test_dirs::private_tempdir();
+    let file = tmp.path().join("secrets.json");
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
     crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
         .expect("plant the secret");
@@ -17996,7 +17995,6 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
         !body.contains(PLANTED),
         "D7: the value must not appear in anything the caller sees: {body}"
     );
-    let _ = std::fs::remove_file(&file);
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or
