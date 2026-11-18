@@ -49,9 +49,10 @@ verb on a shared instance has to travel with the call.
   (`internal`, "frame heap cap below the minimum"). It is the smallest heap that runs a trivial
   `function invoke(i) { return i; }` with every binding installed, rounded up to a whole MiB; a test pins that a
   trivial script runs at the floor and that the frame fails one byte under it. A cap of 0 is also refused,
-  because QuickJS reads a heap limit of 0 as unlimited. An embedder must refuse a deploy limit below 1 MiB.
-- **D4 — Exhaustion answers `memory-limit` (`507`), at the cap and at 24 MiB alike.** The message is fixed
-  (`script heap limit exceeded`) and the code never depends on whether a cap was sent. Amended by ADR-0179, which
+  because it would leave the counting allocator no room for even a trivial script. An embedder must refuse a deploy limit below 1 MiB.
+- **D4 — Exhaustion answers `memory-limit` (`507`), at the cap and at 24 MiB alike.** The message is
+  `script heap limit exceeded` when the runner's cap refuses (`memory limit exceeded` when the store limit binds
+  first), and the code never depends on whether a cap was sent. Amended by ADR-0179, which
   records the counting allocator that makes the refusal observable and the precedence with `cpu-budget`.
 - **D5 — Validate mode (`0x02`) accepts the flag** and applies the cap to its compile, so an embedder can
   validate under the call's cap. A source too large to compile in the cap is a `syntax-error` naming "out of
@@ -134,8 +135,8 @@ troubleshooting `507` row and the publish-options cheat-sheet.
 - The cap bounds the QuickJS heap only. The runner bounds its own linear memory at 160 MiB (D9) and an
   embedder may bound it lower with its own limiter.
 - A result that fails to convert leaks the input's size of linear memory per call in a reused instance
-  (restactd#1563), so a reusing embedder can be left with an instance that answers `out of memory` until it
-  is discarded; it should discard an instance after a trap or an out-of-memory error. restactd and restact-js
+  (restactd#1563), so a reusing embedder can be left with an instance that answers `memory-limit` until it
+  is discarded; it should discard an instance after a trap or a `memory-limit` error. restactd and restact-js
   use a fresh instance per call.
 - The Python runner declares no maximum yet (restactd#1564). The input is copied once more than needed
   (restactd#1565); removing that copy would let D9's value come down.

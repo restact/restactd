@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [171]
+amends: [24, 171]
 summary: >-
   A JS verb that exhausts the runner's heap answers 507 memory-limit with a fixed message, not 422
   script-error. A counting allocator replaces QuickJS's memory limit and records the call's first refusal; a
@@ -9,7 +9,7 @@ summary: >-
 # ADR-0179 — JS heap exhaustion is `memory-limit`
 
 **Status.** Accepted 2026-11-17, a coordinator design for restactd#1239, within the maintainers' standing approval
-of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. **Amends:** ADR-0171 (D4, the
+of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. **Amends:** ADR-0024 (the runner's error mapping) and ADR-0171 (D4, the
 "Mapping capped exhaustion" alternative, D9's "at the maximum" bullet, and the last Residual-risk bullet).
 **Feature token:** none. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
 limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
@@ -111,7 +111,8 @@ troubleshooting `507` row, the runner README and two plugin cheat-sheets carry t
 ## Residual risk
 
 - A runner-minted `memory-limit`, like a runner-minted `cpu-budget`, shares two gaps outside this change: a
-  refused setter can beat it where ADR-0161 says the limit wins, and telemetry counts it as a verb error.
+  refused setter can beat it where ADR-0161 says the limit wins, and telemetry counts it as a verb error
+  (restactd#1634).
 - The Python runner still answers `422` at its soft cap (D7).
 - The false `507` of D5.
 

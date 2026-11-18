@@ -3513,7 +3513,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // A script engine that runs out of heap is the verb exceeding its memory limit: 507, not a script
     // error. The draft names the memory limit but not a script heap, so this is a SHOULD. The
     // verb's `mem_mb` bounds a server that has no separate script heap, so the probe cannot hang.
-    if r.features.contains("source-languages") {
+    if disc.body.contains("text/javascript") {
         r.run("CORE/LIM-05", Should, |c| {
             let src = br#"function invoke(i){ var keep = []; for (var k = 0; k < 512; k++) { keep.push('x'.repeat(1048576) + k); } return String(keep.length); }"#;
             let hs = [("content-type", "text/javascript")];

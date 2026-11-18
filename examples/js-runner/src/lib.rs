@@ -132,7 +132,7 @@ fn parse_frame(payload: &[u8]) -> Result<Frame<'_>, &'static str> {
 
 /// The heap a call runs under: the frame's cap can only lower the built-in heap, and a cap above it
 /// gives the built-in heap rather than an error (ADR-0171 D2). The floor clamp is belt and braces
-/// with `parse_frame`'s check: QuickJS reads a limit of 0 as unlimited.
+/// with `parse_frame`'s check.
 fn effective_heap(cap: Option<u32>) -> usize {
     cap.map_or(SCRIPT_HEAP_BYTES, |c| (c as usize).clamp(MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES))
 }
@@ -150,8 +150,8 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// The smallest per-call heap cap a frame may carry: the measured minimum that runs a trivial
-/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). It also keeps a zero
-/// cap out: QuickJS reads a heap limit of 0 as unlimited.
+/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). The floor keeps the
+/// cap at a size where a trivial script still runs.
 const MIN_SCRIPT_HEAP_BYTES: usize = 1024 * 1024;
 
 /// A tick is one call of the interrupt handler, about every 10,000 QuickJS poll points. The cap on

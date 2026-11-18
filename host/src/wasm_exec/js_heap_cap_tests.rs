@@ -334,6 +334,7 @@ fn a_store_limit_under_the_heap_cap_is_a_memory_limit_with_oom_set() {
     let (outcome, oom) = &r[0];
     let (code, message) = guest_code(outcome);
     assert_eq!(code, "memory-limit", "{message}");
+    assert!(message.contains("memory limit exceeded"), "the store limit answers the host's text: {message}");
     assert!(*oom, "the store limit refused the grow, so `oom` is set");
 }
 

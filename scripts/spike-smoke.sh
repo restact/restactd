@@ -724,6 +724,11 @@ if [ -f "$RUNNER" ]; then
     check_code "js heap bomb is the memory limit at $v -> 507" 507 --max-time 30 "$B/v1/$v?input=x"
     check_body "js heap bomb at $v is memory-limit"    "memory-limit" --max-time 30 "$B/v1/$v?input=x"
   done
+  # The text says which bound refused: the runner's cap at the default and 128 MiB, the store limit at 16 MiB.
+  for v in jm:heap jm:heap128; do
+    check_body "js heap bomb at $v names the script heap limit" "script heap limit exceeded" --max-time 30 "$B/v1/$v?input=x"
+  done
+  check_body "js heap bomb at jm:heap16 names the memory limit" "memory limit exceeded" --max-time 30 "$B/v1/jm:heap16?input=x"
   # A script that only writes the engine's out-of-memory text raised nothing: still its own script-error.
   check_code "deploy jm:forged (throws the OOM text)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ throw new Error("out of memory"); }' "$M?verb=jm:forged&kind=function&lang=text/javascript&$WALL"
   check_code "js forged OOM text stays script-error -> 422" 422 --max-time 30 "$B/v1/jm:forged?input=x"

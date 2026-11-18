@@ -89,7 +89,8 @@ impl CountingAlloc {
 
 // SAFETY: every method either returns null or a block `RustAllocator` produced, which meets the
 // trait's size and alignment contract. A refusal never touches the caller's block (`realloc` keeps
-// the old one valid), and `usable_size` is `RustAllocator`'s own header read.
+// the old one valid), and `usable_size` is `RustAllocator`'s own header read. `Rc`/`Cell` are sound
+// because the runner is single-threaded: rquickjs's features stay exactly `std`, never `parallel`.
 unsafe impl Allocator for CountingAlloc {
     fn alloc(&mut self, size: usize) -> *mut u8 {
         let Some(need) = charge(size) else { return self.refuse(Cause::Cap) };

@@ -40,6 +40,15 @@ fn distinct_strings_that_exhaust_the_heap_are_memory_limit() {
     assert_memory_limit(&fail(run(STRINGS, b""), "distinct strings"), "distinct strings");
 }
 
+/// Each call builds its own runtime, so a refusal recorded by one call never converts the next call's
+/// unrelated throw.
+#[test]
+fn a_refusal_in_one_call_does_not_convert_the_next_calls_error() {
+    assert_memory_limit(&fail(run(BOMB, b""), "bomb"), "bomb");
+    let e = fail(run(b"function invoke(i){ throw new Error(\"x\"); }", b""), "plain throw after a bomb");
+    assert_eq!(e.code, "script-error", "{}", e.message);
+}
+
 /// Guard: doubling a rope passes the string-length limit before it allocates, so no allocation is
 /// refused and the engine's own error stands.
 #[test]

@@ -63,6 +63,6 @@ roughly 47 MiB Latin-1 input that only `compose` can deliver (119 MiB), plus at 
 - A call that reaches the maximum ends in `memory-limit` with `memory limit exceeded`, or in a wasm trap
   (`unreachable`). The embedder's process is unaffected.
 - An embedder may bound a call lower with its own limiter. restactd does, at the verb's `mem_mb`.
-- An embedder that reuses one instance across calls should discard it after a trap or an out-of-memory error:
+- An embedder that reuses one instance across calls should discard it after a trap or a `memory-limit` error:
   a call whose result fails to convert leaves memory behind that a later call on the instance cannot use.
 - Check a build with `wasm-tools print js_runner.wasm | rg '^\s*\(memory'`; it prints `19 2560`.
