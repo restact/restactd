@@ -317,6 +317,12 @@ fn run_audit_ancestry() -> std::process::ExitCode {
     }
 }
 
+/// The one stderr line every `identity-key` subcommand ends with; it never carries key bytes.
+fn identity_key_exit(code: u8, msg: &str) -> std::process::ExitCode {
+    eprintln!("restactd identity-key: {msg}");
+    std::process::ExitCode::from(code)
+}
+
 /// Run `identity-key create`: one stderr line, never the key.
 fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
     let (code, msg) = match identity_key::run(replace) {
@@ -325,8 +331,7 @@ fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
         Ok(identity_key::Done::Present) => (3, "an identity key is already present; nothing changed".to_string()),
         Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
     };
-    eprintln!("restactd identity-key: {msg}");
-    std::process::ExitCode::from(code)
+    identity_key_exit(code, &msg)
 }
 
 /// Run `identity-key mode`: one stderr line, never the key.
@@ -347,8 +352,7 @@ fn run_identity_key_mode(mode: ModeArg) -> std::process::ExitCode {
         Ok(identity_key::ModeDone::Already) => (3, format!("the identity mode is already {name}; nothing changed")),
         Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
     };
-    eprintln!("restactd identity-key: {msg}");
-    std::process::ExitCode::from(code)
+    identity_key_exit(code, &msg)
 }
 
 /// Run `token mint`: the token (or the JSON object) alone on stdout, a refusal as one stderr line.

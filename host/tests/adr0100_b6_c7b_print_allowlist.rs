@@ -142,7 +142,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli.rs", r#"eprintln!("restactd checkpoint: {msg}")"#, "checkpoint failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd restore: {msg}")"#, "restore failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli/audit.rs", r#"eprintln!("restactd audit: warning: RESTACT_ADMIN_REOWN refused: {reason}; no owner is marked exempt")"#, "audit ancestry warning line (restact#392), a one-shot subcommand with no subscriber"),
-    ("src/cli.rs", r#"eprintln!("restactd identity-key: {msg}")"#, "identity-key create result and refusal line (ADR-0173 D3), never key bytes, a one-shot subcommand with no subscriber"),
+    ("src/cli.rs", r#"eprintln!("restactd identity-key: {msg}")"#, "identity-key create and mode result and refusal line (ADR-0173 D3), never key bytes, a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd audit: {msg}")"#, "audit ancestry failure line (restact#392), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprintln!("restactd reown: {msg}")"#, "reown failure, declined-prompt, secrets-mount and nothing-matched lines (restact#392, ADR-0131 D7), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprint!("Move {}"#, "reown confirmation prompt on a terminal (restact#392, ADR-0131 D1)"),
