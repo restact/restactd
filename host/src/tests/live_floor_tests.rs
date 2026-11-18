@@ -449,12 +449,14 @@ async fn a_subscriber_narrowed_out_between_the_open_check_and_the_snapshot_gets_
         let o = fx.p("m1");
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"], false)).await;
 
-        let (hook_fx, hook_o, rt) = (fx.clone(), o.clone(), tokio::runtime::Handle::current());
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hook_fx, hook_o, hook_fired, rt) = (fx.clone(), o.clone(), fired.clone(), tokio::runtime::Handle::current());
         fs.after_next_get_attrs(
             &o,
             Box::new(move || {
                 rt.block_on(hook_fx.must_put(&hook_fx.alice, &hook_o, &obj(&["owner"], false)));
                 hook_fx.publish(&hook_o, "SECRET-m1");
+                hook_fired.store(true, std::sync::atomic::Ordering::SeqCst);
             }),
         );
         let req = Request::builder()
@@ -465,7 +467,7 @@ async fn a_subscriber_narrowed_out_between_the_open_check_and_the_snapshot_gets_
             .body(Body::empty())
             .unwrap();
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
-        assert!(fx.stored(&o).contains_key("$policy"), "[{n}] setup: the narrowing ran");
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "[{n}] setup: the hook narrowed and wrote inside the open");
         let status = resp.status();
         let mut body = resp.into_body().into_data_stream();
         let mut text = String::new();
