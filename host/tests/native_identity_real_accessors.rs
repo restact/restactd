@@ -6,8 +6,7 @@
 //! `HostBuilder`). **Pinned API (the implementer follows it; escalate, do not weaken):**
 //! `real_subject()`, `real_invoker()`, `real_claim(name)`, `real_actor()` -> `Option<String>`,
 //! `real_principal() -> &Principal`, `subject_kind() -> restactd::SubjectForm`, `subject() -> Result<Option<String>,
-//! InvocationError>`, `set_subject(name)` -> `Result<(), InvocationError>`. Today this file FAILS TO COMPILE:
-//! `no method named real_subject found for mutable reference &mut NativeCtx`.
+//! InvocationError>`, `set_subject(name)` -> `Result<(), InvocationError>`.
 //!
 //! Run with `cargo test -p restactd --test native_identity_real_accessors`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -118,7 +117,6 @@ fn req(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str
     let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     (status, raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
 }
-
 
 fn spawn_child() -> (std::process::Child, Log, Log, u16, Vec<std::thread::JoinHandle<()>>) {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

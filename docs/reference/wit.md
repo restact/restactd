@@ -97,7 +97,7 @@ Ambient except for `invoker`. A verb already runs as its caller, so reading the 
 | `actor()` | The string `delegated` when a delegation bounds this frame, or `none`; a disclosing host returns the actor's id instead. Never reveals the delegating subject. | `identity-actor` |
 | `subject-kind()` | `subject-form` (`enum { real, pairwise }`): the form of every subject this interface returns on this host. Script tiers return the case name as a string. | `identity-subject-kind` |
 
-`subject` and `invoker` are computed per frame from the frame's verb owner and runs-as principal; native verbs, and hook input and event payloads, carry real subjects by design. See [Identity and authority](../concepts/identity-and-authority.md).
+`subject` and `invoker` are computed per frame from the frame's verb owner and runs-as principal; hook input and event payloads carry real subjects by design. Native verbs read the same values a verb of their owner reads; server code reaches the real identity only through the `real_*` accessors of `NativeCtx`. See [Identity and authority](../concepts/identity-and-authority.md).
 
 ### event
 

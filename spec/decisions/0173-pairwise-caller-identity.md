@@ -325,7 +325,10 @@ a composed input. A native verb that names its caller for a `prop:` matcher uses
 
 `subject()` and `invoker()` return a `Result`. With no key and no disclosure (a fault, after D3) they return
 `internal`, and the invocation fails with `internal` even if the handler ignores the error, so a fault never becomes
-a real value or a misleading none, just as a guest's trap cannot. An anonymous principal reads none and needs no key.
+a real value or a misleading none, just as a guest's trap cannot. Once it has happened, the frame's later writes,
+publishes and composes are refused with the same error and `block_on` drops its future unrun, because a guest stops at
+its trap; the buffered writes are discarded. Effects before the fault stay, as a guest's do before a trap: under
+`conditional` a foreign `set-at` has already written through. An anonymous principal reads none and needs no key.
 
 Stock native verbs are owned by `anonymous` and read D2's anonymous-owner form. No credential can name `anonymous`
 and `restactd reown` cannot give a verb to it, so that namespace is shared only with verbs that anonymous callers

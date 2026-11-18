@@ -33,7 +33,8 @@ pub enum SubjectForm {
 pub struct NativeCtx {
     inner: HostState,
     input: Vec<u8>,
-    // Set when `subject()`/`invoker()` met a host with no identity key; the frame then fails whatever the handler returns.
+    // Set when `subject()`/`invoker()` met a host with no identity key; the frame then fails whatever the handler
+    // returns, and every later side effect is refused.
     keyless_fault: std::sync::atomic::AtomicBool,
 }
 
@@ -50,6 +51,15 @@ impl NativeCtx {
     fn keyless(&self) -> InvocationError {
         self.keyless_fault.store(true, std::sync::atomic::Ordering::Release);
         ie("internal", KEYLESS_MESSAGE.into())
+    }
+
+    /// Refuse a side effect once the frame has met a keyless fault: the frame is already failed, and a guest stops
+    /// at its trap, so a handler that swallowed the error must not go on to write, publish or compose.
+    fn effects_open(&self) -> Result<(), InvocationError> {
+        if self.keyless_fault() {
+            return Err(ie("internal", KEYLESS_MESSAGE.into()));
+        }
+        Ok(())
     }
 
     /// The per-invocation object-data buffer (merged into the store on success).
@@ -79,6 +89,7 @@ impl NativeCtx {
     }
     /// Write a string to a declared property of the bound object `this` (`object.set`).
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
         self.inner.set_value(name.to_string(), serde_json::Value::String(value.to_string()), false)
     }
     /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
@@ -97,6 +108,7 @@ impl NativeCtx {
     }
     /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
+        self.effects_open()?;
         let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
         self.inner.set_value(name.to_string(), v, false)
     }
@@ -108,16 +120,19 @@ impl NativeCtx {
     }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
+        self.effects_open()?;
         let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
         self.inner.set_at_value(path.to_string(), name.to_string(), v, false)
     }
 
     /// Remove a property of the bound object `this` (`object.remove`).
     pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
         _ObjectHost::remove(&mut self.inner, name.to_string())
     }
     /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
     pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
         _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string())
     }
 
@@ -126,6 +141,7 @@ impl NativeCtx {
     /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),
     /// attenuated, budgeted, cycle/fan-out-bounded — through the same `invoke_core`.
     pub fn compose(&mut self, verb: &str, input: Vec<u8>) -> Result<Vec<u8>, InvocationError> {
+        self.effects_open()?;
         self.inner.compose_invoke_inner(verb.to_string(), input)
     }
 
@@ -133,6 +149,7 @@ impl NativeCtx {
 
     /// Publish an event on a topic (`event.publish`); refused for a `function`.
     pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
         // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
         _EventHost::publish(
             &mut self.inner,
@@ -149,7 +166,8 @@ impl NativeCtx {
 
     /// The caller's identifier as a guest of this verb's owner reads it: pairwise over the owner, or the real
     /// subject when the operator discloses. `Ok(None)` when anonymous. A host with no key fails the frame with
-    /// `internal`, even if the handler ignores the error. For the real subject see [`Self::real_subject`].
+    /// `internal`, even if the handler ignores the error, and every later write, publish or compose of the
+    /// frame is refused with the same error. For the real subject see [`Self::real_subject`].
     pub fn subject(&self) -> Result<Option<String>, InvocationError> {
         self.inner.visible_subject(&self.inner.principal.subject).map_err(|_| self.keyless())
     }
@@ -197,10 +215,12 @@ impl NativeCtx {
     /// through the same checks as [`Self::set`]. The way to name the caller for a `prop:` matcher without
     /// reading it. An anonymous caller is refused `forbidden`.
     pub fn set_subject(&mut self, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
         _ObjectHost::set_subject(&mut self.inner, name.to_string())
     }
     /// [`Self::set_subject`] on ANOTHER object by path (`object.set-subject-at`), ACL-gated.
     pub fn set_subject_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        self.effects_open()?;
         _ObjectHost::set_subject_at(&mut self.inner, path.to_string(), name.to_string())
     }
 
@@ -216,7 +236,8 @@ impl NativeCtx {
         &self.inner.principal
     }
     /// The caller's real subject, or `None` when anonymous. Server-side use only: the value must never reach
-    /// a verb an untrusted party wrote (its output, a readable property, an event, a composed input).
+    /// a verb an untrusted party wrote (its output, a readable property, an event, a composed input). To name
+    /// the caller for a `prop:` matcher, use [`Self::set_subject`].
     pub fn real_subject(&self) -> Option<String> {
         self.inner.principal.subject.clone()
     }
@@ -322,7 +343,7 @@ impl NativeCtx {
     /// fetch of a remote actor's key. Spins a temporary current-thread runtime, so it
     /// works both in-process (on the blocking pool) and inside an isolation worker
     /// (a plain thread with no ambient runtime). `None` only if a runtime cannot be
-    /// created (resource exhaustion). The call BLOCKS the thread for the future's
+    /// created (resource exhaustion), or the frame has met a keyless fault. The call BLOCKS the thread for the future's
     /// duration — bounded by the request/wall-clock budget; for large fan-outs use the
     /// schedule/async-operation path rather than blocking one request. (Untrusted
     /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
@@ -333,6 +354,10 @@ impl NativeCtx {
     /// worker on a plain OS thread) — the same discipline wasmtime-wasi's sync shims
     /// require. Do not call native verbs inline from an async task.
     pub fn block_on<F: std::future::Future>(&self, fut: F) -> Option<F::Output> {
+        // After a keyless fault the future is dropped unrun (`None`), like the writers' refusal.
+        if self.keyless_fault() {
+            return None;
+        }
         run_off_reactor(fut)
     }
 }

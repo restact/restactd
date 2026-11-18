@@ -12,8 +12,7 @@
 //! **Pinned API (the implementer follows it; escalate, do not weaken):**
 //! `NativeCtx::actor(&self) -> Option<String>` -- what a guest reads in the same frame (`delegated` under a
 //! delegation, none otherwise), ambient (no `NativeVerbSpec` grant); `NativeCtx::real_actor(&self) ->
-//! Option<String>` -- the real actor id from the frame record. Today this file FAILS TO COMPILE: `no method
-//! named real_actor found for mutable reference &mut NativeCtx`.
+//! Option<String>` -- the real actor id from the frame record.
 //!
 //! Matrix, for both verbs: the subject's own call -> none; the actor's own bearer -> none; the delegated token
 //! -> `delegated` (native: also `real_actor()` is bob). The guest's actor on the delegated row never equals the

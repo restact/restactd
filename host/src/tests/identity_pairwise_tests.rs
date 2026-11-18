@@ -902,11 +902,22 @@ fn reg(exec: &WasmtimeExecutor, route: &str, owner: &str, kind: VerbKind, tweak:
 
 /// `natanon:who` (owner `anonymous`), `natcarol:who` (owner `carol`, invoker granted), `natcarolng:who` (invoker
 /// not granted), `natcarolro:who` (`runs_as_owner`), the latch probe `natswallow:who`, `natplain:who` (reads
-/// nothing that needs a key) and `natbuf/{id}:run` (writes, then reads `subject()`, as its owner `carol`).
+/// nothing that needs a key), `natbuf/{id}:run` (writes, then reads `subject()`, as its owner `carol`),
+/// `natswbuf/{id}:run` (the same, but swallows the `subject()` error) and `natfx/{id}:run` (reads `subject()`,
+/// swallows the error, then attempts every side effect and logs each outcome).
 fn native_world(store: Arc<dyn Store>, m: Mode) -> Option<W> {
+    native_world_log(store, m).map(|(w, _, _)| w)
+}
+
+type FxLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// [`native_world`] plus the log `natfx/{id}:run` writes its per-call outcomes to and the executor's event bus
+/// (the state's own bus is a separate one, which a verb's `publish` never reaches).
+fn native_world_log(store: Arc<dyn Store>, m: Mode) -> Option<(W, FxLog, Arc<crate::events::EventBus>)> {
     if !have_runner() {
         return None;
     }
+    let log = FxLog::default();
     let exec = executor(&store, config(store.as_ref(), m));
     let who: crate::wasm_exec::NativeHandler = Arc::new(native_who);
     reg(&exec, "natanon:who", "anonymous", VerbKind::Function, |s| s.invoker_grant = true, who.clone());
@@ -929,8 +940,39 @@ fn native_world(store: Arc<dyn Store>, m: Mode) -> Option<W> {
         let s = ctx.subject()?;
         Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
     }));
+    reg(&exec, "natswbuf/{id}:run", "carol", VerbKind::Action, |s| s.runs_as_owner = true, Arc::new(|ctx: &mut NativeCtx| {
+        ctx.set("buffered", "yes")?;
+        let s = ctx.subject().ok().flatten();
+        Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
+    }));
+    let fx_log = log.clone();
+    reg(&exec, "natfx/{id}:run", "carol", VerbKind::Action, |s| {
+        s.runs_as_owner = true;
+        s.granted_event = true;
+    }, Arc::new(move |ctx: &mut NativeCtx| {
+        let _ = ctx.subject();
+        let input: Value = serde_json::from_slice(ctx.input()).unwrap_or(Value::Null);
+        let foreign = input["foreign"].as_str().unwrap_or("").to_string();
+        let topic = input["topic"].as_str().unwrap_or("").to_string();
+        let code = |r: Result<(), InvocationError>| r.err().map_or("ok".to_string(), |e| e.code);
+        let out = vec![
+            code(ctx.set("bound", "x")),
+            code(ctx.set_value("boundv", &json!("x"))),
+            code(ctx.remove("seed")),
+            code(ctx.set_at(&foreign, "leak", "yes")),
+            code(ctx.set_value_at(&foreign, "leakv", &json!("yes"))),
+            code(ctx.remove_at(&foreign, "seed")),
+            code(ctx.set_subject("who")),
+            code(ctx.set_subject_at(&foreign, "who")),
+            code(ctx.publish(&topic, "leaked", "{}")),
+            code(ctx.compose("natplain:who", Vec::new()).map(|_| ())),
+        ];
+        *fx_log.lock().unwrap_or_else(|e| e.into_inner()) = out;
+        Ok(Vec::new())
+    }));
+    let bus = exec.event_bus();
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-    Some(W::from(finish(st, &store), store, None))
+    Some((W::from(finish(st, &store), store, None), log, bus))
 }
 
 async fn nget(w: &W, tok: Option<&str>, route: &str) -> crate::tests::grants_tests::Resp {
@@ -1133,13 +1175,15 @@ async fn idpw_native_keyless_fails_closed() {
             assert!(r.text.contains("identity key"), "[{}] {route} names the missing key: {}", b.name, r.text);
             assert!(!r.text.contains(&alice), "[{}] {route} leaked the caller: {}", b.name, r.text);
         }
-        // A write buffered before the fault is not committed.
-        let o = uniq("idpwbuf");
-        w.obj(&ct, &o).await;
-        let route = format!("natbuf/{o}:run");
-        let r = w.hit(&ct, &route).await;
-        assert_eq!(r.status.as_u16(), 500, "[{}] natbuf keyless must fail: {}", b.name, r.text);
-        assert_eq!(w.text(&ct, &o, "buffered").await, "", "[{}] a write buffered before the fault was committed", b.name);
+        // A write buffered before the fault is not committed, whether the handler propagates the error or swallows it.
+        for (route_stem, how) in [("natbuf", "propagates"), ("natswbuf", "swallows")] {
+            let o = uniq("idpwbuf");
+            let bound = format!("natbuf-{o}");
+            w.obj(&ct, &format!("{route_stem}/{bound}")).await;
+            let r = w.hit(&ct, &format!("{route_stem}/{bound}:run")).await;
+            assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] {route_stem} keyless must fail: {}", b.name, r.text);
+            assert_eq!(w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await, "", "[{}] a write buffered before the fault was committed by a handler that {how}", b.name);
+        }
         // A composer that catches the failure reads the host code `internal`.
         let bob = tok(&uniq("bob"));
         let src = r#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; }
@@ -1148,6 +1192,57 @@ function invoke(i){ try { return "ok:" + compose("natanon:who",""); } catch(e) {
         let r = w.hit(&at, &comp).await;
         is_ok(&r, &comp);
         assert_eq!(r.text, "caught:internal", "[{}] the composer reads internal: {}", b.name, r.text);
+    }
+}
+
+/// N9 control: with a key the same two writers commit what they buffered, so N9's empty read is the latch's doing.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_keyed_writers_commit() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let ct = tok("carol");
+        for route_stem in ["natbuf", "natswbuf"] {
+            let bound = uniq("idpwbuf");
+            w.obj(&ct, &format!("{route_stem}/{bound}")).await;
+            let r = w.hit(&ct, &format!("{route_stem}/{bound}:run")).await;
+            assert_eq!(r.status.as_u16(), 200, "[{}] {route_stem} keyed: {}", b.name, r.text);
+            assert_eq!(w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await, "yes", "[{}] {route_stem} keyed must commit", b.name);
+        }
+    }
+}
+
+/// N9 effects: after the keyless fault every later side effect is refused with `internal` and reaches nothing,
+/// not a foreign object, not the event bus, not a composed verb; the keyed control reaches both.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_keyless_refuses_later_effects() {
+    for b in bk() {
+        for (mode, keyed) in [(Mode::Keyless, false), (Mode::Pairwise, true)] {
+            let Some((w, log, bus)) = native_world_log(b.store.clone(), mode) else { return };
+            let ct = tok("carol");
+            let (bound, foreign, topic) = (uniq("idpwfx"), uniq("idpwfxforeign"), uniq("idpwfxtopic"));
+            w.obj(&ct, &format!("natfx/{bound}")).await;
+            w.obj(&ct, &foreign).await;
+            let r = w.req("POST", &format!("/v1/natfx/{bound}:run"), Some(&ct), Some(json!({"foreign": foreign, "topic": topic}))).await;
+            let out = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (replay, _rx) = bus.subscribe(&topic, 0);
+            if keyed {
+                assert_eq!(r.status.as_u16(), 200, "[{}] control: {}", b.name, r.text);
+                assert_eq!(w.text(&ct, &foreign, "leak").await, "yes", "[{}] control: the foreign write lands", b.name);
+                assert!(!replay.is_empty(), "[{}] control: the event reaches the bus: {out:?}", b.name);
+                assert_eq!((out[3].as_str(), out[8].as_str()), ("ok", "ok"), "[{}] control outcomes: {out:?}", b.name);
+            } else {
+                assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] the frame fails: {}", b.name, r.text);
+                assert_eq!(out.len(), 10, "[{}] the handler ran to the end: {out:?}", b.name);
+                let names = ["set", "set_value", "remove", "set_at", "set_value_at", "remove_at", "set_subject", "set_subject_at", "publish", "compose"];
+                for (n, c) in names.iter().zip(&out) {
+                    assert_eq!(c, "internal", "[{}] {n} after the fault must be refused: {out:?}", b.name);
+                }
+                assert_eq!(w.text(&ct, &foreign, "leak").await, "", "[{}] a foreign write after the fault landed", b.name);
+                assert_eq!(w.text(&ct, &foreign, "leakv").await, "", "[{}] a foreign typed write after the fault landed", b.name);
+                assert_eq!(w.text(&ct, &foreign, "seed").await, "1", "[{}] a foreign remove after the fault landed", b.name);
+                assert!(replay.is_empty(), "[{}] an event published after the fault reached the bus: {} events", b.name, replay.len());
+            }
+        }
     }
 }
 
