@@ -1252,15 +1252,16 @@ impl EventBus {
         self.topics.lock_safe().window_bytes
     }
 
-    /// Tell every live subscriber, and the global tap, that up to `missed` events never reached this
-    /// node: a lagging node whose catch-up found the shared log trimmed past its cursor. The frame is a
-    /// `gap` event with seq 0 (it is not part of any topic's history, so it is never retained and
-    /// carries no SSE id). PostgreSQL-only (the only caller is the LISTEN loop).
+    /// Tell every live subscriber, and the global tap, that events never reached this node: a lagging node
+    /// whose catch-up found the shared log trimmed past its cursor. The frame is a `gap` event with seq 0 (it
+    /// is not part of any topic's history, so it is never retained and carries no SSE id). It carries no
+    /// count: the trim is bus-wide, so a number would tell every stream the node's whole publish volume
+    /// (ADR-0169). PostgreSQL-only (the only caller is the LISTEN loop).
     /// `trimmed_to` is the newest seq the log had trimmed (`0` for none), so a stream that was owed nothing
     /// at or below it drops the frame ([`Self::live_floor_refusal`]).
     #[cfg(feature = "postgres")]
-    pub fn signal_gap(&self, missed: u64, trimmed_to: u64) {
-        let data = with_host_publisher(serde_json::json!({ "missed": missed })).to_string();
+    pub fn signal_gap(&self, trimmed_to: u64) {
+        let data = with_host_publisher(serde_json::json!({})).to_string();
         let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), trimmed_to, ..Default::default() };
         {
             let max = self.live_window_max();

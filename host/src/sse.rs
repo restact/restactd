@@ -55,9 +55,9 @@ fn head_unavailable_problem(topic: &str) -> Response {
     problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the event log could not be read; retry".into(), topic)
 }
 
-/// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
-/// An unknown count (`u64::MAX`, a failed replay read) leaves `missed` out: it is optional, and the
-/// value is past what most clients can hold exactly.
+/// The `gap` frame's data: the host's stamp and, for a replay that lost events, how many.
+/// An unknown count (`u64::MAX`) leaves `missed` out: it is optional, and the value is past what most
+/// clients can hold exactly. Only the open-time replay gap carries a count; a lag gap never does (ADR-0169).
 fn gap_data(missed: u64) -> String {
     let payload = if missed == u64::MAX { serde_json::json!({}) } else { serde_json::json!({ "missed": missed }) };
     crate::events::with_host_publisher(payload).to_string()
@@ -444,9 +444,6 @@ pub(crate) async fn sse_subscribe(
     // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
     // that carries none is withheld.
     let live_bus = state.event_bus.clone();
-    // Whether an event past the snapshot head has arrived: before that, a lag count can include rows the
-    // replay already delivered, cut or counted, so it cannot be told as a number (ADR-0156 D6).
-    let mut past_head = false;
     // A run of events held back by the authorization floor is told as one `gap` without a count
     // (ADR-0158 D7): the subscriber may have missed events it could not have been shown.
     let mut in_floor_gap = false;
@@ -471,7 +468,6 @@ pub(crate) async fn sse_subscribe(
         })
         .filter_map(move |g| match g {
             Gated::Event(ev, verdict) => {
-                past_head |= ev.seq > snapshot_head;
                 match verdict {
                     Ok(()) => {
                         in_floor_gap = false;
@@ -488,12 +484,12 @@ pub(crate) async fn sse_subscribe(
                 }
             }
             // The subscriber fell behind and the bus dropped `n` events. Emit a `gap` signal (instead of
-            // silently dropping it) so the client knows it missed events and can reconnect with
-            // `Last-Event-ID` to replay the ring.
+            // silently dropping it) so the client can reconnect with `Last-Event-ID` to replay the ring.
+            // The count goes to the operator only: it includes events this stream's gate would have withheld
+            // (ADR-0169).
             Gated::Lagged(n) => {
                 telemetry::facade::record_events_dropped(n);
-                let count = if snapshot_head > 0 && !past_head { u64::MAX } else { n };
-                Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(count))))
+                Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX))))
             }
             // The gate's read task failed: the event is withheld and the client told it missed one.
             Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX)))),
@@ -516,7 +512,6 @@ pub(crate) async fn sse_subscribe(
                 return head_unavailable_problem(topic);
             };
             let subtree_bus = state.event_bus.clone();
-            let mut subtree_past_head = false;
             // Per-delivery read-gate (ADR-0083's SUPPRESSED disclosure rule): checked against the WRITTEN
             // descendant path (`ev.topic`), never against the subscribed anchor, since subscribe authority
             // on `topic` does not imply read authority on everything under it. A host topic never reaches
@@ -540,15 +535,13 @@ pub(crate) async fn sse_subscribe(
                     })
                     .filter_map(move |g| match g {
                         Gated::Event(ev, verdict) => {
-                            subtree_past_head |= ev.seq > subtree_head;
                             // Suppressed: spec §event-sse's read gate applies per delivered object, so no frame
                             // at all, not a coarsened stand-in (that would itself be a new disclosure channel).
                             verdict.ok().and_then(|()| event_to_sse_no_id(ev))
                         }
                         Gated::Lagged(n) => {
                             telemetry::facade::record_events_dropped(n);
-                            let count = if subtree_head > 0 && !subtree_past_head { u64::MAX } else { n };
-                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(count))))
+                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX))))
                         }
                         Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX)))),
                         Gated::Skip => None,

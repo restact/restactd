@@ -289,8 +289,8 @@ A node holds at most:
   the hold a slow request body already has. With `RESTACT_MAX_INFLIGHT=0` or `RESTACT_REQUEST_TIMEOUT_MS=0` the
   wait is unbounded (boot warns).
 - **Gaps from floods.** A publisher with enough event traffic can make a slow subscriber on another topic see a
-  `gap`. It can never hide an event from a subscriber that keeps up. The gap's count includes events the
-  subscriber could not have read, the same disclosure a lag makes today.
+  `gap`. It can never hide an event from a subscriber that keeps up. A lag gap carries no count (see "A lag gap
+  carries no count").
 - **Memory outside the count.**
   - Exempt bodies and heads, and live SSE frames, which grow with `RESTACT_EVENT_MAX_DATA_BYTES`.
   - The momentary SSE snapshot.
@@ -304,6 +304,34 @@ A node holds at most:
   sends every one of them, so there is no amplification.
 - **Embedders.** An embedder's own streamed response route is outside the count, and fails the debug assertion
   unless it marks itself as charged.
+
+## A lag gap carries no count
+
+**Awaiting the maintainer's ruling.** This amendment is a default the design proposes; it is not accepted.
+
+**The leak.** A live stream's `gap` told the subscriber how many events the bus let go of for its receiver
+(`RecvError::Lagged(n)`, or the count of rows the PostgreSQL log trimmed before this node read them). That count
+includes events the stream would have withheld:
+
+- On an exact topic, events published after the subscriber lost read. A subscriber narrowed out of a topic could stop
+  polling and learn how many events were published there while it was shut out.
+- On a subtree stream, every descendant's events, including objects the subscriber cannot read. It learned the write
+  volume under the prefix.
+- The PostgreSQL trim gap's count is bus-wide, covering every topic, and goes to every live stream on every topic, so
+  any subscriber learned the node's whole publish volume.
+
+**Decision.** A gap a live stream emits because it fell behind, or because the shared log was trimmed past this node's
+cursor, carries only the host's stamp: no `missed`. This holds for the exact-topic and subtree lag gaps and for the
+trim gap (`EventBus::signal_gap` no longer takes a count). The Events draft makes `missed` optional, so no standard
+change. A client's response to any gap is unchanged: refetch, or reconnect with `Last-Event-ID`. The count still goes
+to the operator: the dropped-events metric records it, and the PostgreSQL drain logs how many rows were trimmed.
+
+**The open-time replay gap stays counted.** A resume that finds events evicted from the ring or the log is told how
+many, as before. The topic's authorization floor is a high-water mark of every change that could affect who reads it
+(ADR-0158), so the events evicted after max(cursor, floor) were readable by anyone who can read the topic now: the
+count discloses nothing the subscriber could not have read. ADR-0158 already drops the count whenever the floor cut
+the replay. A replay whose count is unknown (a failed read) stays count-less. A later reader should not extend this
+section to the replay gap.
 
 ## References
 

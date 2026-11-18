@@ -349,12 +349,14 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   last deleted, and neither does a live stream: an event published before the deletion that the stream has
   not read when the delete reaches its node is dropped, whether or not the path was re-created, and the
   stream receives the deletion's `onDelete`. On PostgreSQL a live stream also drops events its own replay already covered. A subscriber that falls behind receives a `gap` event
-  whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
+  whose data is `{"$publisher":{"kind":"host"}}`, with no `missed`, signalling it should reconnect: a count
+  could include events the stream would have withheld from it. The same holds when the PostgreSQL log was trimmed
+  past a node's cursor. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
   `missed` counting the evicted events after the cursor and after the topic's last deletion (an upper bound when many have been evicted or when
   the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
-  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`, and so does an event the server could not finish checking before delivery: the event is withheld and the `gap` carries no `missed`. A `gap` frame carries
+  failed and the count is unknown. `missed` appears only on that resume gap. A clean reset also gives a stale cursor a `gap`, and so does an event the server could not finish checking before delivery: the event is withheld and the `gap` carries no `missed`. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of

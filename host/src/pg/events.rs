@@ -291,7 +291,13 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
         Ok(rows) => {
             let trimmed_to = rows.first().map(|r| r.0).unwrap_or(0);
             if *last_seen > 0 && trimmed_to > *last_seen {
-                bus.signal_gap((trimmed_to - *last_seen) as u64, trimmed_to as u64);
+                // The count goes to the operator only: a stream is told a gap, never how much (ADR-0169).
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "event log trimmed {} rows before this node read them; live streams are told of a gap",
+                    trimmed_to - *last_seen
+                );
+                bus.signal_gap(trimmed_to as u64);
             }
             *last_seen = (*last_seen).max(trimmed_to);
             for (_, seq, topic, name, data, read) in rows {

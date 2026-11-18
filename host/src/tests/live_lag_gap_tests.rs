@@ -91,8 +91,6 @@ async fn a_subtree_subscriber_learns_no_count_of_descendant_events_it_cannot_rea
 
 /// A trim gap is bus-wide, so it reaches every live stream on every topic. It carries no count either, on an
 /// exact stream and on a subtree stream.
-/// The frame is what is pinned: `signal_gap` takes the count today, so a changed signature changes the call
-/// here and nothing else.
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trim_gap_carries_no_count_on_either_stream() {
@@ -103,7 +101,7 @@ async fn a_trim_gap_carries_no_count_on_either_stream() {
         fx.must_put(&fx.alice, &o, &obj(&["owner", "sub:bob"])).await;
         let mut exact = Live::open(&fx, &fx.bob, &format!("/v1/{o}")).await;
         let mut subtree = Live::open(&fx, &fx.bob, &format!("/v1/{o}?scope=subtree")).await;
-        fx.st.event_bus.signal_gap(777, 0);
+        fx.st.event_bus.signal_gap(0);
         exact.start();
         subtree.start();
         for (what, live) in [("exact", &exact), ("subtree", &subtree)] {
