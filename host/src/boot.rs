@@ -989,14 +989,23 @@ pub(crate) fn pg_extra_read(url: &str, socket: Option<&std::path::Path>, env: im
             extra_read.push(v.into());
         }
     }
-    let url_password = url::Url::parse(url).is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
-    if env("PGPASSFILE").is_none() && env("PGPASSWORD").is_none() && !url_password {
-        // An unset or empty HOME names no file: joining onto it would grant the working directory's `.pgpass`.
-        if let Some(home) = env("HOME").filter(|h| !h.is_empty()) {
-            extra_read.push(std::path::Path::new(&home).join(".pgpass"));
-        }
-    }
+    extra_read.extend(pg_default_passfile(url, &env));
     extra_read.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect()
+}
+
+/// The default password file sqlx reads, `$HOME/.pgpass`, when it applies: neither the URL, `PGPASSWORD` nor
+/// `PGPASSFILE` carries a password source. The one resolver for both the worker's grant and the `PGPASSFILE` a
+/// worker is handed, since a worker holds no `HOME` and so could not find the file itself.
+#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
+pub(crate) fn pg_default_passfile(url: &str, env: &impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    let url_password = url::Url::parse(url).is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
+    if env("PGPASSFILE").is_some() || env("PGPASSWORD").is_some() || url_password {
+        return None;
+    }
+    // An unset or empty HOME names no file: joining onto it would name the working directory's `.pgpass`.
+    let home = env("HOME").filter(|h| !h.is_empty())?;
+    let path = std::path::Path::new(&home).join(".pgpass");
+    Some(std::path::absolute(&path).unwrap_or(path))
 }
 
 /// The inputs the plan is built from: the store's reach and every path no grant may cover.

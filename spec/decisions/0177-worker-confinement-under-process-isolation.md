@@ -133,7 +133,9 @@ names the child's domain.
 prefix. Everything else a worker needs travels resolved in `WireRequest`: the compile limits and cache root, the connector prefix, the
 secrets mount pattern and the caps, never the operator's raw settings. A guard test classifies every environment name that
 worker-path code reads as allowlisted, handed over, or parent-only with a reason, and fails on an unclassified one, so a new read
-cannot quietly split the two backends. ADR-0100 D9 covers only the OTEL variables; this is the general rule.
+cannot quietly split the two backends. A worker holds no `HOME`, so when the grant above names `~/.pgpass` the parent hands the worker that
+path as `PGPASSFILE`, resolved by the same function as the grant; a `PGPASSFILE` the parent already holds passes unchanged.
+ADR-0100 D9 covers only the OTEL variables; this is the general rule.
 
 **D10. The relation to ADR-0178.** The parent and every worker stay non-dumpable under isolation; ADR-0178 holds whether or not
 confinement is on, and `RESTACT_PARENT_DUMPABLE=1` still opts out of it. The two layers overlap on purpose: with confinement

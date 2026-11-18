@@ -532,7 +532,8 @@ const WORKER_INHERITED: &[&str] = &[
 
 /// A PostgreSQL parent's worker opens its own connection, so it also takes the URL, the pool and timeout
 /// knobs and the libpq variables sqlx reads when the URL leaves a setting out. Named one by one: a prefix
-/// would pass any future `RESTACT_PG_*` name, a secret-shaped one included.
+/// would pass any future `RESTACT_PG_*` name, a secret-shaped one included. `PGPASSFILE` is also handed over
+/// resolved when the parent relies on `~/.pgpass` (`worker_command_from`).
 const WORKER_INHERITED_PG: &[&str] = &[
     "RESTACT_DATABASE_URL",
     "RESTACT_PG_ACQUIRE_TIMEOUT_MS",
@@ -805,11 +806,22 @@ impl ProcessExecutor {
             .find(|(k, _)| k == crate::boot::PARENT_DUMPABLE)
             .and_then(|(_, v)| crate::boot::parse_switch(crate::boot::PARENT_DUMPABLE, &v.to_string_lossy()).ok())
             .unwrap_or(false);
+        // A PostgreSQL parent without a password in its URL or environment lets sqlx read `$HOME/.pgpass`; the
+        // worker holds no `HOME`, so it is handed that path as `PGPASSFILE`, the file its confinement grants.
+        let passfile = if self.data_dir.is_none() {
+            let held = |name: &str| vars.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.to_str()).filter(|v| !v.is_empty()).map(str::to_string);
+            held("RESTACT_DATABASE_URL").and_then(|url| crate::boot::pg_default_passfile(&url, &held))
+        } else {
+            None
+        };
         let mut cmd = Command::new(&self.exe);
         // A worker holds no variable the allowlist does not name.
         cmd.env_clear();
         for (k, v) in worker_inherited_vars(vars.into_iter(), self.data_dir.is_none()) {
             cmd.env(k, v);
+        }
+        if let Some(path) = passfile {
+            cmd.env("PGPASSFILE", path);
         }
         // The WASI and table caps are handed over resolved, like the object cap below.
         for (k, v) in self.inner.wasi_limits().as_env() {
@@ -5930,6 +5942,48 @@ mod tests {
         let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
         let pg = ProcessExecutor::new(inner, None).unwrap();
         assert_eq!(database_url_in(&pg.worker_command_from(vars())).as_deref(), Some("postgres://x/db"), "a PostgreSQL parent's worker takes the URL");
+    }
+
+    /// What `worker_command_from` hands a PostgreSQL parent's worker for `PGPASSFILE` and `HOME`, given the
+    /// parent's variables.
+    fn pg_worker_passfile(vars: &[(&str, &str)]) -> (Option<String>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let pg = ProcessExecutor::new(inner, None).unwrap();
+        let cmd = pg.worker_command_from(os(vars).into_iter());
+        let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name)).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        (env("PGPASSFILE"), env("HOME").is_some())
+    }
+
+    /// sqlx finds the default password file through `HOME`, which a worker does not hold, so the parent hands
+    /// over the path it resolved: the file the confinement plan grants.
+    #[test]
+    fn a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not() {
+        let url = "postgres://u@db/d";
+        let (file, home) = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url)]);
+        assert_eq!(file.as_deref(), Some("/x/.pgpass"));
+        assert!(!home, "HOME stays off the worker");
+        let held = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "/run/secrets/pgpass")]).0;
+        assert_eq!(held.as_deref(), Some("/run/secrets/pgpass"), "a PGPASSFILE the parent holds is left as it is");
+        for (why, vars) in [
+            ("a password in the URL", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u:pw@db/d")]),
+            ("a password query parameter", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=pw")]),
+            ("PGPASSWORD", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "pw")]),
+            ("an empty HOME", vec![("HOME", ""), ("RESTACT_DATABASE_URL", url)]),
+            ("no HOME", vec![("RESTACT_DATABASE_URL", url)]),
+            ("no URL", vec![("HOME", "/x")]),
+        ] {
+            assert_eq!(pg_worker_passfile(&vars).0, None, "{why}: no passfile is looked up, so none is handed over");
+        }
+    }
+
+    #[test]
+    fn a_filesystem_workers_environment_never_carries_a_passfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let fs = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let cmd = fs.worker_command_from(os(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d")]).into_iter());
+        assert!(cmd.get_envs().all(|(k, _)| k != std::ffi::OsStr::new("PGPASSFILE") && k != std::ffi::OsStr::new("HOME")));
     }
 
     #[test]

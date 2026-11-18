@@ -532,6 +532,34 @@ if [ "$nsse" -gt "$base" ]; then
   ok "worker-published events reach the parent's SSE bus ($nsse event line(s), $base before the increment)"
 else bad "isolation SSE: the increment's event never reached the parent ($nsse event line(s), $base before it)"; fi
 
+# Phase C2: a database password that lives only in `~/.pgpass`. A confined worker holds no HOME, so the
+# host hands it the resolved file as PGPASSFILE; without it the worker cannot authenticate and the verb fails.
+say "Phase C2: process isolation, confinement required, the password only in ~/.pgpass"
+truncate_all
+PGPASS_HOME="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-home.XXXXXX")"
+# The password-free URL and the .pgpass line (host:port:db:user:password, `:` and `\\` escaped) come from the suite's URL.
+PGPASS_URL=$(python3 - "$RESTACT_DATABASE_URL" "$PGPASS_HOME/.pgpass" <<'PY'
+import sys, urllib.parse as up
+u = up.urlsplit(sys.argv[1])
+esc = lambda x: (x or "*").replace("\\", "\\\\").replace(":", "\\:")
+user, host, port = up.unquote(u.username or ""), u.hostname or "localhost", u.port or 5432
+open(sys.argv[2], "w").write(":".join([esc(host), str(port), esc(u.path.lstrip("/")), esc(user), esc(up.unquote(u.password or ""))]) + "\n")
+netloc = "%s@%s:%d" % (up.quote(user, safe=""), "[%s]" % host if ":" in host else host, port)
+print(up.urlunsplit((u.scheme, netloc, u.path, u.query, "")))
+PY
+)
+chmod 600 "$PGPASS_HOME/.pgpass"
+if printf '%s' "$PGPASS_URL" | python3 -c 'import sys,urllib.parse as up; sys.exit(0 if up.urlsplit(sys.stdin.read()).password is None else 1)'; then
+  start_one RESTACT_ISOLATION=process RESTACT_WORKER_CONFINEMENT=required RESTACT_DATA_DIR="$PHASE_C_DATA" \
+    RESTACT_DATABASE_URL="$PGPASS_URL" HOME="$PGPASS_HOME" || exit 2
+  p1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  p2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/pgpass:increment")
+  if printf '%s' "$p1" | grep -q '"count":1' && printf '%s' "$p2" | grep -q '"count":2'; then
+    ok "a confined worker authenticated from ~/.pgpass alone ($p1 -> $p2)"
+  else bad "a confined worker could not use ~/.pgpass: $p1 / $p2; log:"; tail -5 "$LOGA"; fi
+else bad "Phase C2 could not build a password-free URL"; fi
+rm -rf "$PGPASS_HOME"
+
 # ============================================================================
 # Phase D: cross-node CONTROL-PLANE propagation (ADR-0050). Each node builds its
 # in-memory registry once at startup; a runtime deploy/remove on one node must reach
