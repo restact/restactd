@@ -55,7 +55,7 @@ RESTACT_JWT_SECRET="$SECRET" RESTACT_OIDC_ISSUER=https://canary.example RESTACT_
 RESTACT_OIDC_JWKS_URL=http://127.0.0.1:1/canary-jwks \
 RESTACT_SECRETS_URL="file:$DATA.sec/s.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
 RESTACT_EGRESS_ALLOW=example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
-RUST_LOG=warn TZ=UTC RESTACT_CONSISTENCY=atomic-invocation RESTACT_MAX_BLOB_BYTES=1048576 \
+RUST_LOG=warn RUST_BACKTRACE=1 TZ=UTC RESTACT_CONSISTENCY=atomic-invocation RESTACT_MAX_BLOB_BYTES=1048576 \
 RESTACT_GUEST_LOG_RATE_PER_SEC=21 RESTACT_MAX_VERB_MEMORY_MB=256 RESTACT_DEMO_NATIVE=1 \
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_PARENT_DUMPABLE=1 \
   ./target/debug/restactd >"$LOG" 2>&1 &
@@ -96,17 +96,25 @@ if [ -s "$ENVF" ]; then
            RESTACT_EGRESS_ALLOW RESTACT_EGRESS_CONNECTOR_PREFIX RESTACT_PARENT_DUMPABLE; do
     grep -q "^$v=" "$ENVF" && bad "$v reached the worker" || ok "$v is absent from the worker"
   done
-  # The exact set a worker may hold: what this script gave the parent and the allowlist takes, plus what the
-  # host hands over itself. A new name is a stray, whatever its prefix.
+  # The exact set a worker may hold: the names the host's allowlist passes through when the parent holds them
+  # (read from the source, so a variable the CI runner or a developer's shell happens to set, RUST_BACKTRACE
+  # or SSL_CERT_FILE say, is not a stray), plus what the host hands over itself. Any other name is a stray.
+  INHERITED="$(awk '/^const WORKER_INHERITED: /{f=1;next} f{print; if (/\];/) exit}' host/src/process_exec.rs \
+    | sed -nE 's/^ *"([A-Z0-9_]+)"[],].*/\1/p' | paste -sd'|' -)"
+  # RUST_LOG proves the parse found the list; a PostgreSQL-only name proves it stopped at its end (a parse that ran on
+  # into WORKER_INHERITED_PG would widen the stray check without failing).
+  case "|$INHERITED|" in
+    *'|RESTACT_DATABASE_URL|'*) bad "the WORKER_INHERITED parse ran past the list into the PostgreSQL names"; INHERITED='-';;
+    *'|RUST_LOG|'*) ok "read the host's inherited-name allowlist from its source";;
+    *) bad "could not read WORKER_INHERITED from host/src/process_exec.rs: the stray check would be wrong"; INHERITED='-';; esac
   ALLOWED='RESTACT_WORKER|RESTACT_DATA_DIR|RESTACT_DELEGATION|RESTACT_ANCESTRY_GUARD|RESTACT_QUOTA_OBJECTS|RESTACT_QUOTA_STORAGE_BYTES|RESTACT_WORKER_DUMPABLE'
   ALLOWED="$ALLOWED|RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES|RESTACT_WASI_MAX_HANDLES|RESTACT_WASI_MAX_POLL_LIST|RESTACT_WASI_MAX_RANDOM_BYTES"
-  ALLOWED="$ALLOWED|RESTACT_WASI_MAX_STREAM_WRITE_BYTES|RESTACT_WASM_MAX_TABLE_ELEMENTS|TRACEPARENT"
-  ALLOWED="$ALLOWED|RUST_LOG|TZ|RESTACT_CONSISTENCY|RESTACT_MAX_BLOB_BYTES|RESTACT_GUEST_LOG_RATE_PER_SEC|RESTACT_MAX_VERB_MEMORY_MB|RESTACT_DEMO_NATIVE"
+  ALLOWED="$ALLOWED|RESTACT_WASI_MAX_STREAM_WRITE_BYTES|RESTACT_WASM_MAX_TABLE_ELEMENTS|TRACEPARENT|$INHERITED"
   stray="$(cut -d= -f1 "$ENVF" | grep -vE "^($ALLOWED)\$" | tr '\n' ' ')"
   [ -z "$stray" ] && ok "every variable is on the allowlist" || bad "variables outside the allowlist: $stray"
 
   say "What the worker needs arrives"
-  for kv in "RESTACT_WORKER=1" "RESTACT_DATA_DIR=$DATA" RUST_LOG=warn TZ=UTC RESTACT_CONSISTENCY=atomic-invocation \
+  for kv in "RESTACT_WORKER=1" "RESTACT_DATA_DIR=$DATA" RUST_LOG=warn RUST_BACKTRACE=1 TZ=UTC RESTACT_CONSISTENCY=atomic-invocation \
             RESTACT_MAX_BLOB_BYTES=1048576 RESTACT_GUEST_LOG_RATE_PER_SEC=21 RESTACT_MAX_VERB_MEMORY_MB=256 RESTACT_DEMO_NATIVE=1 RESTACT_WORKER_DUMPABLE=1; do
     grep -qx "$kv" "$ENVF" && ok "$kv reaches the worker" || bad "$kv did not reach the worker"
   done

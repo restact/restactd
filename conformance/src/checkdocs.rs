@@ -266,6 +266,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
     "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
     "CORE/RESERVED-READSET-01" Core "Extension specifications";
+    "DISC/IDENTITY-CONSISTENCY" Core "Caller Identity";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
     "DISCOVERY/BADTOKEN-401" Core "Discovery";
@@ -278,6 +279,20 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/GROUPS" Core "Caller Identity";
     "IDENT/INVOKER" Core "Caller Identity";
     "IDENT/INVOKER-PY" Core "Caller Identity";
+    "IDENT/CLAIM-SUB" Core "Caller Identity";
+    "IDENT/CLAIM-SUB-PY" Core "Caller Identity";
+    "IDENT/INVOKER-PAIRWISE" Core "Caller Identity";
+    "IDENT/INVOKER-PAIRWISE-PY" Core "Caller Identity";
+    "IDENT/PAIRWISE" Core "Caller Identity";
+    "IDENT/PAIRWISE-PY" Core "Caller Identity";
+    "IDENT/REAL" Core "Caller Identity";
+    "IDENT/REAL-PY" Core "Caller Identity";
+    "IDENT/REQUIRES-REAL" Core "Caller Identity";
+    "IDENT/REQUIRES-REAL-PY" Core "Caller Identity";
+    "IDENT/SUBJECT-KIND" Core "Caller Identity";
+    "IDENT/SUBJECT-KIND-PY" Core "Caller Identity";
+    "OBJ/SET-SUBJECT" Objects "Object Data Access";
+    "OBJ/SET-SUBJECT-PY" Objects "Object Data Access";
     "OPENAPI/FILTERED" Core "Discovery";
     "OPT/ACCESSOR-CREATE" Objects "Active Properties (Accessor Verbs)";
     "OPT/ACCESSOR-FALLBACK" Objects "Active Properties (Accessor Verbs)";

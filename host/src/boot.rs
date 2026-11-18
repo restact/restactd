@@ -133,8 +133,11 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
             .map(|()| FsStore::open_with_caps(crate::store::fs_store_root(std::path::Path::new(dir)), object_cap, storage_cap))?
         {
             Ok(s) => {
-                // The replay log is a parent-only file at the data-directory root; a live checkpoint carries it.
-                let s = s.with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG));
+                // The replay log and the identity key are parent-only files at the data-directory root; a live
+                // checkpoint carries the log and never the key.
+                let s = s
+                    .with_replay_log(std::path::Path::new(dir).join(crate::store::WEBHOOK_REPLAY_LOG))
+                    .with_identity_key_dir(std::path::Path::new(dir).to_path_buf());
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
                 // The counts are derived: a crash or a killed worker can leave one too high, and
@@ -1186,17 +1189,19 @@ pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
 /// created. The caller has already checked a filesystem root.
 pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     let key = page_token::ephemeral_key()?;
+    // The audit invokes no verb, so it needs no identity key.
+    let identity = crate::identity::IdentityConfig { key: None, disclose_real: false, claims: Vec::new() };
     let quotas = Arc::new(Quotas::for_worker(None));
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, identity, wasi_limits::WasiLimits::default())
 }
 
 /// The auth switches the audit computes from its own environment, through the server's own

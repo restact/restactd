@@ -19,6 +19,8 @@ sources:
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
+  - path: host/src/identity.rs
+  - path: spec/decisions/0173-pairwise-caller-identity.md
 ---
 
 # Capability confinement: a verb never exceeds its caller
@@ -52,3 +54,11 @@ The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:
 plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
 property ACLs and `$policy`. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
+
+**Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the
+frame's runs-as subject and the verb OWNER: `identity::Host` (in `host/src/wasm_exec.rs`; `host/src/identity.rs` holds the derivation, key id and settings) returns an HMAC-SHA-256 name, the
+same for every verb of one owner, unless the operator discloses (`RESTACT_IDENTITY_DISCLOSE_REAL`, feature
+`identity-real`). `actor()` needs no key and reads the fixed string `delegated`. `claim()` is withheld except operator-listed names; roles, scopes and groups stay real. The
+authorization matchers above still compare the real subject, and `set-subject`/`set-subject-at` (feature
+`object-set-subject`, `object` capability) are how a verb stores the real subject for `prop:` matchers. No refusal text
+built in the engine names a principal.

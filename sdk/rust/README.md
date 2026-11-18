@@ -56,9 +56,9 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 With `http`, `restact_sdk::http` wraps `request::{method, header}` and `response::{set_status, set_header, set_content_type}`. The verb must be deployed with `http=true` on a host that advertises `verb-http-handler`; the host validates every setter.
 
 With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get`, `set`, `get_at`,
-`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at` and the paginated `query`), and
+`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `set_subject`, `set_subject_at` and the paginated `query`), and
 `restact_sdk::caller` reads the caller's identity (`subject`, `is_anonymous`, `roles`, `scopes`,
-`groups`, `claim`). `invoker` and `actor` are reachable raw under
+`groups`, `claim`, `subject_kind`). By default `subject` is an opaque pairwise identifier and `claim` returns none except operator-listed names ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)); `set_subject` stores the real subject. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`.
 
 `get`, `set`, `get_at`, `set_at`, `set_at_if` and `query` rows carry an `object::PropertyValue` (`Text(String)` for a

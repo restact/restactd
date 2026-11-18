@@ -15,10 +15,11 @@
 //! **Pinned choices** (the implementer follows them; escalate, do not weaken):
 //! - WIT: `actor: func() -> option<string>;` on the `identity` interface of
 //!   `rest-act:plugin@0.1.0` (ambient, no deploy grant).
-//! - JS: `caller.actor()` returns the actor id as a string, and `null` or `undefined` when
+//! - JS: `caller.actor()` returns a string (see Value below), and `null` or `undefined` when
 //!   there is none (these tests read it as `caller.actor() || null`).
 //! - Native: `NativeCtx::actor(&self) -> Option<String>` (see the integration test).
-//! - Value: a principal actor's subject. Never the delegating subject, never a grant id.
+//! - Value: the fixed string `delegated` on a host that does not disclose (the actor id on one that does).
+//!   Never the delegating subject, never a grant id, never a pairwise form of the actor.
 //! - Read from the frame record (`HostState.actor`), so it holds across composition, a
 //!   `runs_as` switch, hooks, registration firings and async operations (D6 a), and a
 //!   stamped frame reports the STAMP's actor even under the actor's own bearer (D6 c).
@@ -91,14 +92,22 @@ async fn recorded(w: &W, tok: &str, mark: &str) -> Value {
 /// "no actor" is trivially true, so every none-case is a control that is green today and
 /// stays a real assertion afterwards (once the binding exists `NOAPI` can no longer appear,
 /// and the positive cases in the same test are the red ones).
-fn expect(v: &Value, subject: Option<&str>, actor: Option<&str>, what: &str) {
-    assert_eq!(v["s"].as_str(), subject, "{what}: the frame's subject (control): {v}");
+fn expect(w: impl std::borrow::Borrow<W>, owner: &str, v: &Value, subject: Option<&str>, actor: Option<&str>, what: &str) {
+    // The verb is owned by `owner`, so it reads `pw(owner, caller)`; the real name must never appear.
+    let store = &w.borrow().store;
+    let pwn = |s: Option<&str>| s.map(|s| crate::tests::test_support::pw(store.as_ref(), owner, s));
+    assert_eq!(v["s"].as_str(), pwn(subject).as_deref(), "{what}: the frame's subject (control): {v}");
     let got = v["a"].as_str();
+    // A host that does not disclose answers the fixed string `delegated`, never the actor or a pairwise form of it.
     let ok = match actor {
-        Some(_) => got == actor,
+        Some(_) => got == Some("delegated"),
         None => got.is_none() || got == Some("NOAPI"),
     };
-    assert!(ok, "{what}: identity.actor() want {actor:?} (\"NOAPI\" = the binding is missing), got {v}");
+    assert!(ok, "{what}: identity.actor() want {:?} (\"NOAPI\" = the binding is missing), got {v}", actor.map(|_| "delegated"));
+    if let Some(a) = actor {
+        assert!(!v.to_string().contains(&pwn(Some(a)).unwrap_or_default()), "{what}: a pairwise form of the actor reached the guest: {v}");
+        assert!(!v.to_string().contains(a), "{what}: the actor's real subject reached the guest: {v}");
+    }
 }
 
 // =========================================================================
@@ -125,31 +134,31 @@ async fn core_direct_and_hop(w: &W, n: &str) {
     // Controls: no delegation bounds these frames.
     let r = w.hit(&at, &format!("{d}:run")).await;
     is_ok(&r, "alice's own call");
-    expect(&seen(&r.text), Some(&alice), None, &format!("[{n}] alice's own call"));
+    expect(w, &alice, &seen(&r.text), Some(&alice), None, &format!("[{n}] alice's own call"));
     let r = w.hit(&bt, &format!("{d}:run")).await;
     is_ok(&r, "bob's own bearer");
-    expect(&seen(&r.text), Some(&bob), None, &format!("[{n}] the actor's OWN bearer (no delegation bounds it)"));
+    expect(w, &alice, &seen(&r.text), Some(&bob), None, &format!("[{n}] the actor's OWN bearer (no delegation bounds it)"));
     let r = w.req("POST", &format!("/v1/{d}:run"), None, Some(json!({}))).await;
     is_ok(&r, "anonymous");
-    expect(&seen(&r.text), None, None, &format!("[{n}] anonymous"));
+    expect(w, &alice, &seen(&r.text), None, None, &format!("[{n}] anonymous"));
 
     // Delegated, direct.
     let r = w.hit(&dt, &format!("{d}:run")).await;
     is_ok(&r, "delegated direct");
-    expect(&seen(&r.text), Some(&alice), Some(&bob), &format!("[{n}] delegated direct call"));
+    expect(w, &alice, &seen(&r.text), Some(&alice), Some(&bob), &format!("[{n}] delegated direct call"));
     assert!(!r.text.contains(&gid), "[{n}] a grant id reached the guest: {}", r.text);
 
     // Delegated, composition hop: both frames see the actor.
     let r = w.hit(&dt, &format!("{hop}:run")).await;
     is_ok(&r, "delegated hop");
     let v = seen(&r.text);
-    expect(&v["o"], Some(&alice), Some(&bob), &format!("[{n}] hop (outer frame)"));
+    expect(w, &alice, &v["o"], Some(&alice), Some(&bob), &format!("[{n}] hop (outer frame)"));
     let inner = seen(v["i"].as_str().unwrap_or_else(|| panic!("[{n}] compose result: {v}")));
-    expect(&inner, Some(&alice), Some(&bob), &format!("[{n}] hop (inner frame)"));
+    expect(w, &alice, &inner, Some(&alice), Some(&bob), &format!("[{n}] hop (inner frame)"));
     // Control: the same hop under alice's own bearer.
     let v = seen(&w.hit(&at, &format!("{hop}:run")).await.text);
-    expect(&v["o"], Some(&alice), None, &format!("[{n}] control hop, outer"));
-    expect(&seen(v["i"].as_str().expect("inner")), Some(&alice), None, &format!("[{n}] control hop, inner"));
+    expect(w, &alice, &v["o"], Some(&alice), None, &format!("[{n}] control hop, outer"));
+    expect(w, &alice, &seen(v["i"].as_str().expect("inner")), Some(&alice), None, &format!("[{n}] control hop, inner"));
 }
 
 /// D11: "authority-switched frames". Carol's `runs_as=owner` probe, called with alice's
@@ -179,10 +188,10 @@ async fn core_switched(w: &W, n: &str) {
     for (route, what) in [(format!("{sw}:run"), "direct"), (format!("{hop}:run"), "through a hop")] {
         let r = w.hit(&at, &route).await;
         is_ok(&r, "control");
-        expect(&seen(&r.text), Some(&carol), None, &format!("[{n}] control, switched frame, {what}"));
+        expect(w, &carol, &seen(&r.text), Some(&carol), None, &format!("[{n}] control, switched frame, {what}"));
         let r = w.hit(&dt, &route).await;
         is_ok(&r, "delegated");
-        expect(&seen(&r.text), Some(&carol), Some(&bob), &format!("[{n}] delegated, switched frame, {what}"));
+        expect(w, &carol, &seen(&r.text), Some(&carol), Some(&bob), &format!("[{n}] delegated, switched frame, {what}"));
     }
     let _ = alice;
 }
@@ -202,11 +211,11 @@ async fn core_stamped(w: &W, n: &str) {
 
     let r = w.hit(&bt, &format!("{ctl}:run")).await;
     is_ok(&r, "control");
-    expect(&seen(&r.text), Some(&alice), None, &format!("[{n}] control: an unstamped elevated verb, bob's bearer"));
+    expect(w, &alice, &seen(&r.text), Some(&alice), None, &format!("[{n}] control: an unstamped elevated verb, bob's bearer"));
     for (who, tok) in [("bob's own bearer", Some(bt.as_str())), ("an anonymous caller", None)] {
         let r = w.req("POST", &format!("/v1/{st}:run"), tok, Some(json!({}))).await;
         is_ok(&r, who);
-        expect(&seen(&r.text), Some(&alice), Some(&bob), &format!("[{n}] stamped verb, {who}"));
+        expect(w, &alice, &seen(&r.text), Some(&alice), Some(&bob), &format!("[{n}] stamped verb, {who}"));
     }
 }
 
@@ -231,14 +240,14 @@ async fn core_hooks(w: &W, n: &str) {
     // Control: alice's own PUT fires the chain; no actor.
     let r = w.req("PUT", &format!("/v1/{c}/own"), Some(&at), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
-    expect(&recorded(w, &at, &ma).await, Some(&alice), None, &format!("[{n}] control: hook A, non-delegated write"));
-    expect(&recorded(w, &at, &mb).await, Some(&alice), None, &format!("[{n}] control: hook B, non-delegated write"));
+    expect(w, &alice, &recorded(w, &at, &ma).await, Some(&alice), None, &format!("[{n}] control: hook A, non-delegated write"));
+    expect(w, &alice, &recorded(w, &at, &mb).await, Some(&alice), None, &format!("[{n}] control: hook B, non-delegated write"));
 
     // Delegated PUT: a hook still runs as its registrant (alice) but reports the actor.
     let r = w.req("PUT", &format!("/v1/{c}/dg"), Some(&dt), Some(json!({"v": "1"}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
-    expect(&recorded(w, &at, &ma).await, Some(&alice), Some(&bob), &format!("[{n}] hook A, delegated write"));
-    expect(&recorded(w, &at, &mb).await, Some(&alice), Some(&bob), &format!("[{n}] hook B (chain), delegated write"));
+    expect(w, &alice, &recorded(w, &at, &ma).await, Some(&alice), Some(&bob), &format!("[{n}] hook A, delegated write"));
+    expect(w, &alice, &recorded(w, &at, &mb).await, Some(&alice), Some(&bob), &format!("[{n}] hook B (chain), delegated write"));
 }
 
 /// D11: "firings of registrations made under delegation": a schedule and a subscription
@@ -264,10 +273,10 @@ async fn core_registrations(w: &W, n: &str) {
 
     w.sweep().await;
     w.deliver(&topic).await;
-    expect(&recorded(w, &at, &m_os).await, Some(&alice), None, &format!("[{n}] control: an ordinary schedule's firing"));
-    expect(&recorded(w, &at, &m_osub).await, Some(&alice), None, &format!("[{n}] control: an ordinary subscription's firing"));
-    expect(&recorded(w, &at, &m_ds).await, Some(&alice), Some(&bob), &format!("[{n}] a schedule made under delegation"));
-    expect(&recorded(w, &at, &m_dsub).await, Some(&alice), Some(&bob), &format!("[{n}] a subscription made under delegation"));
+    expect(w, &alice, &recorded(w, &at, &m_os).await, Some(&alice), None, &format!("[{n}] control: an ordinary schedule's firing"));
+    expect(w, &alice, &recorded(w, &at, &m_osub).await, Some(&alice), None, &format!("[{n}] control: an ordinary subscription's firing"));
+    expect(w, &alice, &recorded(w, &at, &m_ds).await, Some(&alice), Some(&bob), &format!("[{n}] a schedule made under delegation"));
+    expect(w, &alice, &recorded(w, &at, &m_dsub).await, Some(&alice), Some(&bob), &format!("[{n}] a subscription made under delegation"));
 }
 
 // =========================================================================
@@ -387,14 +396,14 @@ async fn idactor_async_operation_started_under_delegation() {
         let id = start_op(&w, &at, &format!("{act}:run")).await;
         let done = finish_op(&w, &at, &id).await;
         assert!(done.get("error").is_none(), "[{n}] control op failed: {done}");
-        expect(&recorded(&w, &at, &m).await, Some(&alice), None, &format!("[{n}] control: ordinary async op"));
+        expect(&w, &alice, &recorded(&w, &at, &m).await, Some(&alice), None, &format!("[{n}] control: ordinary async op"));
 
         let (g, dt) = w.grant(&at, &bob, false).await;
         let id = start_op(&w, &dt, &format!("{act}:run")).await;
         w.kill(&at, &g).await;
         let done = finish_op(&w, &at, &id).await;
         assert!(done.get("error").is_none(), "[{n}] the op completes under the captured bounds: {done}");
-        expect(&recorded(&w, &at, &m).await, Some(&alice), Some(&bob), &format!("[{n}] async op started under delegation"));
+        expect(&w, &alice, &recorded(&w, &at, &m).await, Some(&alice), Some(&bob), &format!("[{n}] async op started under delegation"));
     }
 }
 

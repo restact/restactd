@@ -47,6 +47,14 @@ PG_ONLY="${RESTACT_COMPILE_CEILING_PG_ONLY:-}"
 # RESTACT_COMPILE_CEILING_ROWS="property reset" runs only the named per-backend rows (default: all of them).
 ROWS="${RESTACT_COMPILE_CEILING_ROWS:-}"
 want() { [ -z "$ROWS" ] || case " $ROWS " in *" $1 "*) return 0;; *) return 1;; esac; }
+# RESTACT_COMPILE_CEILING_BACKENDS="inproc" or "process" runs one backend's rows (default both), so CI can run the suite as
+# two lane entries; the run-once probe and isolation rows go with process, the PostgreSQL leg with inproc.
+BACKENDS="${RESTACT_COMPILE_CEILING_BACKENDS:-inproc process}"
+n_backends=0; for b in $BACKENDS; do n_backends=$((n_backends+1)); done
+[ "$n_backends" -gt 0 ] || { echo "RESTACT_COMPILE_CEILING_BACKENDS names no backend (want inproc and/or process)"; exit 2; }
+for b in $BACKENDS; do case "$b" in inproc|process) ;; *) echo "RESTACT_COMPILE_CEILING_BACKENDS: unknown backend '$b' (want inproc and/or process)"; exit 2;; esac; done
+backend() { case " $BACKENDS " in *" $1 "*) return 0;; *) return 1;; esac; }
+[ -n "$PG_ONLY" ] && ! backend inproc && { echo "RESTACT_COMPILE_CEILING_PG_ONLY runs with the inproc backend; RESTACT_COMPILE_CEILING_BACKENDS leaves it out"; exit 2; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -764,7 +772,9 @@ iso_sweep_row() {
     eval "D_$id=$d"
     [ "$id" = fresh ] || touch -d '3 minutes ago' "$CACHE/slots/$d/alive"
   done
-  ( exec flock -x "$CACHE/slots/$D_live/alive" sleep 120 ) & holder=$!
+  # The lock is taken on a descriptor and sleep replaces the subshell, so $holder is the lock holder itself and the kill
+  # below frees it; `flock FILE sleep` would leave its sleep child holding the lock and stdout after the kill.
+  ( exec 9<"$CACHE/slots/$D_live/alive"; flock -x 9; exec sleep 120 ) & holder=$!
   sleep 0.5
   REUSE=1 start_host sw || { REUSE=; kill "$holder" 2>/dev/null; bad "sweep host did not restart"; return; }
   REUSE=
@@ -828,6 +838,7 @@ isolation_row() {
 
 if [ -z "$PG_ONLY" ]; then
   for ISO in "" process; do
+    backend "${ISO:-inproc}" || continue
     want host_a && { host_a; hit_row; }
     want host_b && host_b
     want deadline && deadline_row
@@ -840,9 +851,11 @@ if [ -z "$PG_ONLY" ]; then
     want isocompile && { iso_compile_rows; iso_sweep_row; iso_500_row; }
   done
   ISO=
-  [ -z "$ROWS" ] && { probe_rows; isolation_row; }
+  [ -z "$ROWS" ] && backend process && { probe_rows; isolation_row; }
 fi
-if [ -n "$PG_URL" ]; then
+if [ -n "$PG_URL" ] && ! backend inproc; then
+  : # the inproc entry runs the PostgreSQL leg
+elif [ -n "$PG_URL" ]; then
   PGLEG=1; PSUF="pg$$"; ISO=; charge_rows
   ISO=process; want isocompile && iso_compile_rows; ISO=
   PGLEG=; PSUF=

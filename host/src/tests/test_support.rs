@@ -301,6 +301,20 @@ impl crate::events::EventTransport for OrderProbe {
     }
 }
 
+/// The name a verb owned by `owner` sees for `subject` under the key this test store holds (ADR-0173 D2).
+/// A test computes the expected value with it rather than comparing against the real subject.
+pub(crate) fn pw(store: &dyn crate::store::Store, owner: &str, subject: &str) -> String {
+    let key = store.load_identity_key().expect("identity key readable").expect("the test executor stored a key");
+    crate::identity::pairwise(&key, owner, subject)
+}
+
+/// What a verb that reads its caller must see: 43 characters of unpadded base64url, never the real name.
+pub(crate) fn assert_pairwise_shape(seen: &str, real: &str, what: &str) {
+    assert_eq!(seen.len(), 43, "{what}: a pairwise subject is 43 characters, got {seen:?}");
+    assert!(seen.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{what}: base64url alphabet: {seen:?}");
+    assert_ne!(seen, real, "{what}: the real subject must not reach the verb");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

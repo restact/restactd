@@ -75,6 +75,7 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 | `set-bytes(content-type, data)` / `set-bytes-at(path, content-type, data)` | Write a binary value, authorized as a binary `PUT` by the caller. A JSON media type is `invalid-input`; over the size cap is `object-too-large`. | `object-binary-write` |
 | `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix. The host caps `limit`. | `verb-object-query` |
 | `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb, or when the object grant is withheld. | `object-self-path` |
+| `set-subject(name)` / `set-subject-at(path, name)` | Write the frame's runs-as principal's **real** subject as the text value of a property, as `set` / `set-at` would, and return nothing. An anonymous caller is `forbidden`: "the anonymous caller has no subject to write". See [Store and query object data](../guides/object-data.md#record-the-caller). | `object-set-subject` |
 
 A property value is a `property-value` variant (feature `typed-values`): `text(string)` for a JSON string, carried raw, and `json(string)` for any other JSON value as JSON text, which the host emits in RFC 8785 canonical form. A stored string reads as `text`; anything else reads as `json`. On a write, `json` must parse and a number whose value is a whole number must lie within ±(2^53−1) (so `1e21` is refused) and nesting is bounded at 64 levels, else `invalid-input`; `json("null")` is refused with `invalid-input` (a stored property is never null); a `json` payload that parses to a string is stored as that string; the host folds integral doubles to integers and `-0` to `0`. `set-at-if` compares stored forms: `text` byte for byte, `json` by canonical form, and a `text` never equals a `json`. A `query` row's `properties` and `order-value` carry `property-value` too: the order value is `text` for a string, an absent property (`text("")`) or the path, and `json` otherwise.
 
@@ -86,16 +87,17 @@ Ambient except for `invoker`. A verb already runs as its caller, so reading the 
 
 | Function | Meaning | Feature |
 |---|---|---|
-| `subject()` | The authenticated subject, or `none` when anonymous. | `caller-identity` |
+| `subject()` | The caller's subject, or `none` when anonymous. Pairwise (an opaque per-owner identifier) unless the host discloses; see `subject-kind`. | `caller-identity` |
 | `is-anonymous()` | True when there is no subject. | `caller-identity` |
 | `roles()` | The caller's roles. | `caller-identity` |
 | `scopes()` | The caller's scopes. | `caller-identity` |
 | `groups()` | The caller's group memberships. | `caller-groups` |
-| `claim(name)` | One scalar token claim, stringified, or `none`. | `caller-identity` |
+| `claim(name)` | One scalar token claim, stringified, or `none`. `none` unless the host discloses or the operator lists the name. | `caller-identity` |
 | `invoker()` | The subject on whose behalf an authority-switched invocation tree runs. `none` unless the verb was deployed with `?invoker=1`. | `identity-invoker` |
-| `actor()` | The delegation actor that bounds this frame, or `none`. Never reveals the delegating subject. | `identity-actor` |
+| `actor()` | The string `delegated` when a delegation bounds this frame, or `none`; a disclosing host returns the actor's id instead. Never reveals the delegating subject. | `identity-actor` |
+| `subject-kind()` | `subject-form` (`enum { real, pairwise }`): the form of every subject this interface returns on this host. Script tiers return the case name as a string. | `identity-subject-kind` |
 
-See [Identity and authority](../concepts/identity-and-authority.md).
+`subject` and `invoker` are computed per frame from the frame's verb owner and runs-as principal; native verbs, and hook input and event payloads, carry real subjects by design. See [Identity and authority](../concepts/identity-and-authority.md).
 
 ### event
 
