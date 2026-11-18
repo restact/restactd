@@ -622,7 +622,9 @@ const WORKER_POLL_MS: u64 = 5;
 /// The largest request frame a worker reads: the verb input at the host's body limit, base64 encoded, and a
 /// fixed allowance for the rest of the envelope (principal, claims, hook allowances, an HTTP entry). Both sides
 /// compute it from this constant, so a request over it is refused before a worker spawns and an oversize
-/// header is refused by a worker before it allocates for it.
+/// header is refused by a worker before it allocates for it. The envelope allowance is fixed so the cap stays
+/// bounded: a non-HTTP embedder input whose encoded request goes past it is refused under isolation (500
+/// `internal`) though it runs in process.
 pub(crate) const WORKER_REQUEST_CAP: usize =
     (crate::MAX_REQUEST_BODY_BYTES / 3 + 1) * 4 + 16 * 1024 * 1024;
 
@@ -1055,7 +1057,7 @@ impl ProcessExecutor {
             }
         };
 
-        // No query kind is enabled yet: both answer caps are 0, so any query a worker sends is refused and
+        // No query kind is enabled: both answer caps are 0, so any query a worker sends is refused and
         // the exchange ends in a frame error.
         let limit = self.stdout_limit;
         let limits = crate::frames::ExchangeLimits { reply_cap: limit, pairwise_answer_cap: 0, artifact_answer_cap: 0 };
@@ -1129,11 +1131,13 @@ impl ProcessExecutor {
                 return match e {
                     ExchangeError::Deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
                     _ if cut_at_deadline => (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None),
-                    // The reply is cut at the limit, so it cannot be parsed and the hook usage in it is lost:
-                    // the registrants of hooks it ran are not charged for them. The root verb is charged its
-                    // whole fuel limit (see `charged_fuel`).
-                    ExchangeError::Frame(FrameError::TooLarge { ty: crate::frames::FrameType::Reply, .. }) => {
-                        (Err(over_limit_err(limit)), 0, WorkerExit::DecodeFailed, None)
+                    // A reply frame over the limit is refused from its header, so the hook usage in it is never
+                    // read: the registrants of hooks it ran are not charged for them. The root verb is charged
+                    // its whole fuel limit (see `charged_fuel`), also for a reply with no frame header, which a
+                    // flood could imitate.
+                    ExchangeError::Frame(FrameError::TooLarge { ty: crate::frames::FrameType::Reply, len, .. }) => {
+                        let err = if len >= UNFRAMED_REPLY_LEN { unframed_reply_err() } else { over_limit_err(limit) };
+                        (Err(err), 0, WorkerExit::DecodeFailed, None)
                     }
                     other => {
                         #[cfg(unix)]
@@ -1451,6 +1455,18 @@ fn host_err(detail: String) -> InvokeError {
 
 /// A worker reply the parent refused to read in full. The marker is set here and nowhere a worker's
 /// bytes can reach, so the charge in `charged_fuel` never depends on a code or a detail string.
+/// A frame length no worker writes: plain text (bare JSON, say) read as a 4-byte header gives at least this.
+const UNFRAMED_REPLY_LEN: usize = 0x2000_0000;
+
+fn unframed_reply_err() -> InvokeError {
+    InvokeError::Remote {
+        status: 500,
+        code: "internal".to_string(),
+        detail: "worker reply is malformed: it has no frame header".to_string(),
+        over_limit: true,
+    }
+}
+
 fn over_limit_err(limit: usize) -> InvokeError {
     InvokeError::Remote {
         status: 500,
@@ -6598,15 +6614,9 @@ mod tests {
 
     // ---- the worker holds no compile-cache key: what its stdin carries and how it answers ----
 
-    /// A reply as a worker writes it: one `reply` frame.
-    fn framed(reply: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        crate::frames::write_frame(&mut out, crate::frames::FrameType::Reply, reply).unwrap();
-        out
-    }
-
+    /// Writes a reply as a worker does: one `reply` frame.
     fn write_framed(path: &std::path::Path, reply: &[u8]) {
-        std::fs::write(path, framed(reply)).unwrap();
+        std::fs::write(path, crate::frames::reply_frame(reply)).unwrap();
     }
 
     /// A `#!/bin/sh` worker stand-in: the shell script `body` under `dir`. The worker environment is cleared,
@@ -6750,7 +6760,7 @@ mod tests {
 
     #[test]
     fn an_unframed_worker_reply_fails_internal() {
-        // Only a typed reply frame is a reply: a worker that writes bare JSON (as the old format did) is a
+        // Only a typed reply frame is a reply: a worker that writes bare JSON is a
         // protocol fault, never a success.
         let Some(r) = invoke_against_canned_reply(&canned_response()) else { return };
         match r {
@@ -6761,9 +6771,7 @@ mod tests {
 
     #[test]
     fn a_reply_frame_from_the_worker_is_accepted() {
-        let mut framed = Vec::new();
-        crate::frames::write_frame(&mut framed, crate::frames::FrameType::Reply, &canned_response()).unwrap();
-        let Some(r) = invoke_against_canned_reply(&framed) else { return };
+        let Some(r) = invoke_against_canned_reply(&crate::frames::reply_frame(&canned_response())) else { return };
         let out = r.expect("a reply frame around a valid response is the worker's answer");
         assert_eq!(out, b"framed ok");
     }
@@ -6786,15 +6794,55 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_worker_that_dies_mid_reply_fails_internal() {
-        // The header promises 100 payload bytes; ten arrive, then the worker kills itself.
-        let (pe, _dir) = stub_worker_sh(
-            tempfile::tempdir().unwrap(),
-            r"printf '\000\000\000\145\003xxxxxxxxxx'; kill -9 $$",
-        );
+        // A complete, valid reply under a header that claims 100 more bytes than it carries: the worker is
+        // gone before the rest arrives, so only a short read can make this fail.
+        let dir = tempfile::tempdir().unwrap();
+        let reply = br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#;
+        let mut bytes = (u32::try_from(reply.len() + 100 + 1).unwrap()).to_be_bytes().to_vec();
+        bytes.push(crate::frames::FrameType::Reply.byte());
+        bytes.extend_from_slice(reply);
+        let partial = dir.path().join("partial.bin");
+        std::fs::write(&partial, bytes).unwrap();
+        let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'; kill -9 $$", partial.display()));
         let err = pe
             .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
             .expect_err("half a reply is a failure");
         assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_reply_after_a_refused_query_is_never_accepted() {
+        // The query ends the exchange: the valid reply right behind it is not read.
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        let json = crate::frames::encode_query(1, crate::frames::QueryKind::Pairwise, &serde_json::json!({})).unwrap();
+        crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
+        bytes.extend(crate::frames::reply_frame(br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#));
+        let both = dir.path().join("both.bin");
+        std::fs::write(&both, bytes).unwrap();
+        let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'", both.display()));
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a reply behind a refused query is not an answer");
+        assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_reply_whose_header_is_no_frame_length_is_reported_malformed_and_charged_in_full() {
+        // The length is `{` and three zeros (text read as a header), with a valid type byte after it.
+        let (pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), r"printf '\173\000\000\000\003'; exec sleep 30");
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a text header is not a reply");
+        match &err {
+            InvokeError::Remote { status: 500, code, detail, over_limit: true } => {
+                assert_eq!(code, "internal");
+                assert!(detail.contains("no frame header"), "{detail}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

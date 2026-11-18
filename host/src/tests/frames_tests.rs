@@ -980,9 +980,10 @@ fn a_worker_that_stalls_before_replying_ends_at_the_deadline() {
 fn a_worker_that_dies_mid_reply_is_an_error_not_a_short_reply() {
     let (r, mut w) = pipe();
     let (_stdin_r, stdin_w) = pipe();
-    // The header promises 100 payload bytes; ten arrive and the worker is gone.
-    w.write_all(&header(101, FrameType::Reply.byte())).unwrap();
-    w.write_all(&[b'x'; 10]).unwrap();
+    // A complete, valid reply under a header that claims 100 more bytes; the worker is gone before they arrive.
+    let reply = br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#;
+    w.write_all(&header(reply.len() as u32 + 101, FrameType::Reply.byte())).unwrap();
+    w.write_all(reply).unwrap();
     drop(w);
     let out = bounded(move || {
         serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &closed_limits(), |_| unreachable!("no query was sent"))

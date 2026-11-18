@@ -232,7 +232,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
     // Exactly one `request` frame, and nothing else: stdin stays open for the parent's answers, so the worker
     // cannot read to EOF. The cap is the parent's own constant; an oversize header exits before any allocation.
-    // The request carries the compile-cache key, so the payload is wiped on drop too.
+    // The request carries the compile-cache key. Only the final payload buffer is wiped on drop: the frame
+    // reader's growth copies and stdin's buffer are not.
     let frame = frames::read_frame(&mut std::io::stdin().lock(), |ty| match ty {
         frames::FrameType::Request => process_exec::WORKER_REQUEST_CAP,
         _ => 0,
