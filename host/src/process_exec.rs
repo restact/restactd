@@ -492,6 +492,9 @@ struct ReapGuard<'a> {
     fired: bool,
     blob_scope: &'a str,
     worker_pid: u32,
+    /// Set when the worker exited on its own with success: its writes all finished, so it left no
+    /// temp file and the scan of the blob directory is skipped.
+    clean_exit: bool,
 }
 
 impl ReapGuard<'_> {
@@ -507,6 +510,10 @@ impl ReapGuard<'_> {
                 );
             }
             // A worker killed inside a blob write leaves its temp file, which no pin or reference names.
+            // Only an exit that could have cut a write short pays for the directory scan.
+            if self.clean_exit {
+                return;
+            }
             if let Err(e) = self.store.discard_writer_temp(self.worker_pid) {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_STORE,
@@ -847,6 +854,7 @@ impl ProcessExecutor {
             fired: false,
             blob_scope: &blob_scope,
             worker_pid: child.id(),
+            clean_exit: false,
         };
 
         // Send the request and close stdin so the worker's `read_to_end` returns.
@@ -962,6 +970,7 @@ impl ProcessExecutor {
         // The worker is gone: retire the parent's cached object-index parse BEFORE
         // anything a client could observe (the events republished below, the
         // response returned after) can depend on it.
+        reap.clean_exit = !timed_out && exit_status.is_some_and(|s| s.success());
         reap.fire();
 
         let out = match reader.join() {
@@ -3224,7 +3233,7 @@ mod tests {
 
     /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.
     /// The watcher plants one named for the live worker (found by its `RESTACT_DATA_DIR`) once the worker
-    /// has written, and a second for a pid that is not a worker, which must stay.
+    /// has written, then SIGKILLs it, and plants a second for a pid that is not a worker, which must stay.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_killed_workers_blob_temp_file_is_removed_by_the_reap() {
@@ -3285,6 +3294,9 @@ mod tests {
                                 let tmp = blobs.join(format!("{sha}.wasm.{pid}.0.tmp"));
                                 std::fs::write(&tmp, b"half-written").unwrap();
                                 *worker_tmp.lock().unwrap() = Some(tmp);
+                                // Killed as if mid-write: a worker that exits on its own has finished its writes.
+                                let killed = std::process::Command::new("kill").args(["-KILL", pid]).status();
+                                assert!(killed.is_ok_and(|s| s.success()), "could not kill the worker {pid}");
                                 return;
                             }
                         }
@@ -3296,10 +3308,10 @@ mod tests {
         pe.set_worker_timeout_ms(6_000);
         let err = pe
             .invoke("pw/tmp:spin", Some(VerbKind::Action), &Principal::anonymous(), format!("setbytes-spin text/plain {text}").into_bytes())
-            .expect_err("the spinning worker is killed at the deadline");
+            .expect_err("the killed worker answers no result");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         watcher.join().unwrap();
-        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        assert!(!matches!(err, InvokeError::Timeout), "the worker must die by the kill, not its own deadline: got {err:?}");
         let planted = worker_tmp.lock().unwrap().clone().expect("the watcher never found the live worker, so the case is vacuous");
         assert!(!planted.exists(), "the reap left the dead worker's temp file {planted:?}");
         assert!(stranger_tmp.exists(), "a temp file named for another pid must stay");
