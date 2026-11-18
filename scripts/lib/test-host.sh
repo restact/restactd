@@ -90,6 +90,26 @@ test_host_running() {
 TEST_HOST_ADOPTED=''
 test_host_adopt() { TEST_HOST_ADOPTED="$TEST_HOST_ADOPTED ${2:-$RESTACT_TEST_PORT}:$1"; }
 
+# test_host_wait_exit PID [SECS] : wait up to SECS (default 60) for a host this shell started to exit.
+# Status 0 once it has, with its exit status in TEST_HOST_EXIT. Status 1 if it is still running at the
+# bound; it is then killed and reaped. TEST_HOST_WAITED holds the seconds waited either way. Boot-refusal
+# cells use this rather than a short fixed poll, which reads a slow boot on a loaded box as a host that started.
+# shellcheck disable=SC2034  # TEST_HOST_EXIT and TEST_HOST_WAITED are read by the calling suite
+test_host_wait_exit() {
+  local pid="$1" bound="${2:-60}" t0=$SECONDS
+  TEST_HOST_EXIT=''
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $((SECONDS - t0)) -ge "$bound" ]; then
+      TEST_HOST_WAITED=$((SECONDS - t0))
+      kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+      return 1
+    fi
+    sleep 0.1
+  done
+  wait "$pid"; TEST_HOST_EXIT=$?
+  TEST_HOST_WAITED=$((SECONDS - t0))
+}
+
 # test_host_comm_matches PID GLOB : status 0 if PID is running and its command name matches GLOB. comm
 # stays readable for a non-dumpable process.
 test_host_comm_matches() {

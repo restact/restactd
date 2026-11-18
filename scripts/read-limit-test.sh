@@ -100,17 +100,17 @@ release() { touch "$PAUSE/release"; }
 reached() { local i; for i in $(seq 1 100); do [ -e "$PAUSE/reached" ] && return 0; sleep 0.1; done; return 1; }
 boot_line() { grep -F -- "$1" "$LOG" >/dev/null 2>&1; }
 
-# refuse_boot NAME VALUE [ENV=VAL...] : the host must exit non-zero within 10 s, naming NAME and `refusing to start`.
+# refuse_boot NAME VALUE [ENV=VAL...] : the host must exit non-zero (test_host_wait_exit's bound), naming NAME and `refusing to start`.
 refuse_boot() {
   local name="$1" val="$2" pid rc=-1 d rl; shift 2
   test_host_kill_port
   d="$(mktemp -d "${TMPDIR:-/tmp}/restact-read-limit-data.XXXXXX")"; rl="$RUN_DIR/refuse.log"
   env "$name=$val" "$@" RESTACT_DATA_DIR="$d" ./target/debug/restactd >"$rl" 2>&1 &
   pid=$!
-  for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || { wait "$pid"; rc=$?; break; }; sleep 0.1; done
+  test_host_wait_exit "$pid" && rc=$TEST_HOST_EXIT
   if [ "$rc" = -1 ]; then
-    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; test_host_kill_port
-    bad "B2 $name='$val' — the host booted instead of refusing"
+    test_host_kill_port
+    bad "B2 $name='$val' — still running after $TEST_HOST_WAITED s; log tail: $(tail -3 "$rl" | tr '\n' '|' | cut -c1-300)"
   elif [ "$rc" = 0 ]; then
     bad "B2 $name='$val' — exited 0"
   elif ! grep -q "$name='" "$rl" || ! grep -q 'refusing to start' "$rl"; then
