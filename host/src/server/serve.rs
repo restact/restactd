@@ -18,6 +18,8 @@ pub(crate) async fn serve(
     mut builder: HostBuilder,
     lock_out: &mut Option<Arc<datadir_lock::DataDirLock>>,
 ) -> Result<(), BootError> {
+    // First, before any worker or compile child exists (ADR-0178).
+    boot::apply_parent_dumpable()?;
     // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
     // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
     // never half-on. Without inheritance, `nearest_marked_anchor` never resolves

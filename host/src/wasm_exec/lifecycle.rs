@@ -312,19 +312,19 @@ impl WasmtimeExecutor {
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
             events_enabled: crate::events_enabled(),
             // Atomic-invocation consistency (ADR-0046): opt-in via
-            // RESTACT_CONSISTENCY. The same env reaches the isolation worker (it
-            // is not stripped at spawn), so both backends commit identically.
+            // RESTACT_CONSISTENCY. The variable is on the worker allowlist, so both
+            // backends commit identically.
             atomic_invocation: consistency_from_env() == "atomic-invocation",
             // Prefix-inherited object policy (ADR-0062), opt-in via
             // RESTACT_POLICY_INHERITANCE=1/true. Off by default → the policy
             // resolver never walks ancestors, so every object-plane gate is
-            // byte-identical to today. The same env reaches the isolation worker
-            // (not stripped at spawn), so parent and worker resolve identically.
+            // byte-identical to today. The variable is on the worker allowlist, so
+            // parent and worker resolve identically.
             policy_inheritance: policy_inheritance_from_env(),
             // Governed creation (ADR-0085), opt-in via RESTACT_GOVERNED_CREATION
             // =1/true. Off by default → check_creation_gate's ungoverned branch is
             // unconditional first-writer-owns, byte-identical to before this ADR.
-            // The same env reaches the isolation worker (not stripped at spawn).
+            // The variable is on the worker allowlist.
             governed_creation: governed_creation_from_env(),
             // The ancestor-creation guard (restact#292): a server overrides this with its
             // computed value; an isolation worker sets the one its parent handed it
@@ -348,6 +348,20 @@ impl WasmtimeExecutor {
         let exec = Self { ctx, store };
         exec.load_from_store(role)?;
         Ok(exec)
+    }
+
+    /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
+    /// and the secrets mount pattern. A worker's environment holds neither setting, so its own reads at
+    /// construction find nothing and the parent hands these over in the request.
+    pub(crate) fn worker_hand_over(&self) -> (Option<String>, Option<String>) {
+        (self.ctx.egress_connector_prefix.clone(), self.ctx.secrets_mount_pattern.clone())
+    }
+
+    /// Install what [`worker_hand_over`](Self::worker_hand_over) produced, replacing whatever the worker's own
+    /// environment yielded, so both backends decide a verb's writes the same way.
+    pub(crate) fn adopt_worker_hand_over(&mut self, connector_prefix: Option<String>, secrets_mount_pattern: Option<String>) {
+        self.ctx.egress_connector_prefix = connector_prefix;
+        self.ctx.secrets_mount_pattern = secrets_mount_pattern;
     }
 
     /// Rebuild the in-memory resolution index from the durable store. Each record goes

@@ -4492,7 +4492,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     });
 
     // A verb in a source-only language deployed without `http=true` holds neither `request` nor `response`: a call
-    // of any function of either ends the invocation as `500` `trap`. Skips where no source language is advertised.
+    // of any function of either ends that verb's invocation as `500` `trap`; a caller of it catches the `trap` (only where `composition` is advertised). Skips where no source language is advertised.
     let has_source = r.features.contains("source-languages");
     let nohttp = |c: &Client| -> Result<(), String> {
         let route = format!("{}:run", httpv_fresh_key("nohttp").replace('-', ""));
@@ -4538,7 +4538,29 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             vnd_problem(&run()?, 500, "trap").map_err(|e| format!("{lang} a caught request.method(): {e}"))?;
             // Control: the same verb without a call answers.
             status(&deploy(control)?, 201)?;
-            return status(&run()?, 200).map_err(|e| format!("{lang} control: {e}"));
+            status(&run()?, 200).map_err(|e| format!("{lang} control: {e}"))?;
+            // A trap ends only the trapping verb's invocation: a verb that composes the trapping one gets `trap`
+            // back as an error it may catch, and answers. Needs `composition`.
+            if !has_composition {
+                return Ok(());
+            }
+            let kid = format!("{}:run", httpv_fresh_key("nohttpkid").replace('-', ""));
+            let kid_src = if lang == "text/javascript" { "function invoke(i){ return request.method(); }" } else { "def invoke(i):\n    return request.method()\n" };
+            let r = c.send("POST", &format!("/v1/modules?verb={kid}&kind=function&lang={lang}&wall_ms=30000"), &hs, Some(kid_src.as_bytes()))?;
+            status(&r, 201).map_err(|e| format!("deploying the {lang} callee: {e}"))?;
+            let caller_src = if lang == "text/javascript" {
+                format!("function hostCode(e){{ var m=String((e&&e.message)||\"\"); return m.indexOf(\"\\u0001restact-host-error\\u0001\")===0 ? m.split(\"\\u0001\")[2] : null; }} function invoke(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return 'CAUGHT:' + hostCode(e); }} return 'RAN_OK'; }}")
+            } else {
+                format!("def invoke(i):\n    try:\n        compose('{kid}', '')\n    except Exception as e:\n        m = str(e)\n        parts = m.split(chr(1))\n        return 'CAUGHT:' + (parts[2] if m.startswith(chr(1) + 'restact-host-error' + chr(1)) and len(parts) > 2 else 'none')\n    return 'RAN_OK'\n")
+            };
+            let r = c.send("POST", &format!("/v1/modules?verb={route}&kind=action&lang={lang}&calls={kid}&wall_ms=30000"), &hs, Some(caller_src.as_bytes()))?;
+            status(&r, 201).map_err(|e| format!("deploying the {lang} caller: {e}"))?;
+            let r = run()?;
+            status(&r, 200).map_err(|e| format!("{lang} a caller that catches its callee's trap: {e}"))?;
+            if !r.body.contains("CAUGHT:trap") || r.body.contains("RAN_OK") {
+                return Err(format!("{lang} the caller did not catch hostCode trap from its callee: {}", truncate(&r.body)));
+            }
+            return Ok(());
         }
         Err("the host advertises source-languages but accepts neither JavaScript nor Python".to_string())
     };
@@ -4731,6 +4753,36 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("a space other than U+0020 (Zs)", "attachment; filename*=UTF-8''a%C2%A0b.txt"),
             ("a format character (Cf), U+202E", "attachment; filename*=UTF-8''a%E2%80%AEb.txt"),
             ("a file name over 255 bytes", &format!("attachment; filename=\"{}\"", "a".repeat(256))),
+        ] {
+            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            httpv_refused(&r, what)?;
+        }
+        // An empty file name is no name: it is dropped, never refused, and a non-empty `filename*` still wins.
+        for v in [
+            "attachment; filename=\"\"",
+            "attachment; filename*=UTF-8''",
+            "attachment; filename*=UTF-8'en'",
+            "attachment; filename=\"\"; filename*=UTF-8''",
+            "inline; filename=\"\"",
+        ] {
+            let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+            httpv_status(&r, 200, &format!("an empty file name {v:?}"))?;
+            let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
+            if !cd.starts_with(v.split(';').next().unwrap_or("")) || cd.contains("filename") {
+                return Err(format!("an empty file name {v:?} was not dropped: {cd:?}"));
+            }
+        }
+        let v = "attachment; filename=\"\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf";
+        let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
+        httpv_status(&r, 200, "an empty filename beside a filename*")?;
+        let cd = r.header_values("content-disposition").join(", ").to_ascii_lowercase();
+        if !cd.contains("r%c3%a9sum%c3%a9.pdf") {
+            return Err(format!("the non-empty filename* did not win over an empty filename: {cd:?}"));
+        }
+        // A bad name is refused even when it is not the one sent.
+        for (what, v) in [
+            ("a bad filename beside an empty filename*", "attachment; filename*=UTF-8''; filename=\"a/b\""),
+            ("a bad name the server does not send is still checked", "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt"),
         ] {
             let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
             httpv_refused(&r, what)?;
