@@ -200,9 +200,10 @@ curl -X POST -H "Authorization: Bearer $ALICE" --data-binary @add.js \
   'localhost:8080/v1/modules?verb=links:add&kind=action&lang=text/javascript&exec=public'
 ```
 
-This verb does not set `runs_as=owner`, so it runs as whoever calls it. Bob adds two links:
+This verb does not set `runs_as=owner`, so it runs as whoever calls it. Storing the caller's real name is something the caller has to agree to, so a token whose holder allows it carries the `identity:disclose` scope. Without it the call is refused. Mint Bob a new token the way step 2 does, with that scope added, and he adds two links:
 
 ```sh
+BOB=$(restactd token mint --sub bob --scope identity:disclose --ttl 1h)
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"axum","title":"Axum","url":"https://docs.rs/axum","tag":"rust"}' \
   localhost:8080/v1/links:add

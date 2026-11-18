@@ -165,6 +165,14 @@ By default `caller.subject()` is a **pairwise** identifier: an opaque 43-charact
 
 A verb that must record the real subject (to grant the caller later through a `prop:` matcher, say) calls `obj.setSubject(name)` or `obj.setSubjectAt(path, name)`, which store it in a property without returning it. An anonymous caller is refused: "the anonymous caller has no subject to write". Refusal messages say "may not …" and never name a principal.
 
+Because that writes the caller's real name where the verb's owner can read it back, the caller has to consent first. While the host gives verbs pairwise subjects, `setSubject` and `setSubjectAt` in a frame that runs as the caller are refused with `403` `forbidden` unless the caller's credential carries the `identity:disclose` scope. Mint one with `restactd token mint --sub alice --scope identity:disclose`. The message names no principal, and the check comes before any look at the target object, so the refusal tells a caller nothing about it. Three cases differ:
+
+- A delegated credential never consents, whatever scopes it holds, because its scopes are a snapshot of what the grantor held, not a choice to disclose to that client.
+- A frame of a verb deployed with `runs_as=owner`, and any frame it calls, stores the owner's subject and needs no scope. So do lifecycle hooks, schedules and subscription deliveries, which run as the registrant.
+- With `RESTACT_IDENTITY_DISCLOSE_REAL` set, `caller.subject()` already is the real subject and the call needs no scope.
+
+Nothing is stored when the call is refused. There is no setting that turns the check off.
+
 **Limits.** This is the `identity` interface only, not anonymity. A caller can still be revealed by:
 
 - an action verb granted `object`, which can `setSubject` and then `get` the property (every authenticated caller, unless creation is governed);
