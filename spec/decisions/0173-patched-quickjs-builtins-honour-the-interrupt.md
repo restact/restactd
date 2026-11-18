@@ -175,7 +175,11 @@ Approved 2026-11-14 by Nathan Byrd, before task B:
 7. D12: filing upstream under Chris's name, as for #1871.
 
 Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element input; 2026-11-16, a 3% budget for
-`regexp_replace_delete` alone.
+`regexp_replace_delete` alone. Approved by Chris Byrd, 2026-11-18: five cost rows over their limit as named exceptions,
+each at its measured figure (`scripts/quickjs-differential.sh` holds the limits): `bigint_parse_hex/16` +2.67% and
+`proxy_own_keys_non_extensible/16` +2.63% (fixed per-call charges a 16-element input cannot spread),
+`map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed key pays), and `map_has_rope/16` +5.35%
+(a rope key is charged leaf by leaf).
 
 ## Alternatives considered
 
@@ -223,7 +227,8 @@ Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element
   polls: at most 0%, budget 1%); a
   patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
-  where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16).
+  where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except five named rows up to
+  5.35% (Approval, 2026-11-18).
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.

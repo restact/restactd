@@ -11,6 +11,7 @@
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
 # the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
+# Five rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), which cancels the
 # two builds' different data layouts.
 set -euo pipefail
@@ -65,7 +66,14 @@ for r in pristine patched; do
     || { tail -n 30 "$W/cost-$r.log" >&2; echo "quickjs-differential: the cost run failed on the $r runner" >&2; exit 1; }
   [ -s "$W/cost-$r.tsv" ] || { echo "quickjs-differential: the cost run wrote no table (the $r runner)" >&2; exit 1; }
 done
-awk -F'\t' -v exc="${COST_EXCEPTIONS:-^$}" '
+# Named exceptions, each the measured figure rounded up:
+# - bigint_parse_hex/16 (+2.67%): the per-call charge and the windowed digit scan, fixed work a 16-digit literal cannot spread.
+# - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
+# - map_has_short_keys/16 and /100000 (+2.66%): every key pays the hash charge's length check and the stop test after it.
+# - map_has_rope/16 (+5.35%): a rope key is hashed leaf by leaf with each leaf charged, so a deep rope polls within one call.
+EXCEPTION_LIMITS="bigint_parse_hex/16=2.7 proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/16=2.7 map_has_short_keys/100000=2.7 map_has_rope/16=5.4"
+awk -F'\t' -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
+  BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }
   { pr = base[$1]; pa = $2
     if (pr == "") { printf "%-32s no pristine figure\n", $1; bad = 1; next }
@@ -74,7 +82,7 @@ awk -F'\t' -v exc="${COST_EXCEPTIONS:-^$}" '
     if ($1 ~ /^control_/) { if (pa != pr) { print "  FAIL: an interpreter-only control changed"; bad = 1 } }
     # regexp_replace_delete: each match is a poll unpatched QuickJS never made (about 16 fuel of 1,000 a match), and a coarser
     # charge breaks the 10M ceiling of control_regexp_backtracking
-    else if (ratio > ($1 ~ exc || $1 ~ /^regexp_replace_delete\// ? 3 : ($1 ~ /\/16$/ ? 2.5 : 2))) { print "  FAIL: over the cost budget"; bad = 1 } }
+    else if (ratio > ($1 in lim ? lim[$1] : ($1 ~ exc || $1 ~ /^regexp_replace_delete\// ? 3 : ($1 ~ /\/16$/ ? 2.5 : 2)))) { print "  FAIL: over the cost budget"; bad = 1 } }
   END { exit bad }' "$W/cost-pristine.tsv" "$W/cost-patched.tsv" \
   || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }
 echo "== quickjs-differential: ok (pristine and patched runners agree on the corpus)"
