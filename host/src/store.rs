@@ -8167,9 +8167,10 @@ mod tests {
         let dest_root = tempfile::tempdir().unwrap();
         let dest = dest_root.path().join("snap");
         store.checkpoint(&dest).unwrap();
-        assert!(dest.join("objects.json").exists(), "precondition: the checkpoint was written");
+        let snap = dest.join(STORE_SUBDIR);
+        assert!(snap.join("objects.json").exists(), "precondition: the checkpoint was written");
         assert_eq!(
-            std::fs::read_to_string(dest.join(IDENTITY_MODE_FILE)).expect("the checkpoint carries the mode").trim(),
+            std::fs::read_to_string(snap.join(IDENTITY_MODE_FILE)).expect("the checkpoint carries the mode").trim(),
             "real"
         );
     }
