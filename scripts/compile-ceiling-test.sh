@@ -50,9 +50,11 @@ want() { [ -z "$ROWS" ] || case " $ROWS " in *" $1 "*) return 0;; *) return 1;; 
 # RESTACT_COMPILE_CEILING_BACKENDS="inproc" or "process" runs one backend's rows (default both), so CI can run the suite as
 # two lane entries; the run-once probe and isolation rows go with process, the PostgreSQL leg with inproc.
 BACKENDS="${RESTACT_COMPILE_CEILING_BACKENDS:-inproc process}"
-[ -n "${BACKENDS// /}" ] || { echo "RESTACT_COMPILE_CEILING_BACKENDS names no backend (want inproc and/or process)"; exit 2; }
+n_backends=0; for b in $BACKENDS; do n_backends=$((n_backends+1)); done
+[ "$n_backends" -gt 0 ] || { echo "RESTACT_COMPILE_CEILING_BACKENDS names no backend (want inproc and/or process)"; exit 2; }
 for b in $BACKENDS; do case "$b" in inproc|process) ;; *) echo "RESTACT_COMPILE_CEILING_BACKENDS: unknown backend '$b' (want inproc and/or process)"; exit 2;; esac; done
 backend() { case " $BACKENDS " in *" $1 "*) return 0;; *) return 1;; esac; }
+[ -n "$PG_ONLY" ] && ! backend inproc && { echo "RESTACT_COMPILE_CEILING_PG_ONLY runs with the inproc backend; RESTACT_COMPILE_CEILING_BACKENDS leaves it out"; exit 2; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
