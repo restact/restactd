@@ -302,6 +302,22 @@ pub(crate) fn pw(store: &dyn crate::store::Store, owner: &str, subject: &str) ->
     crate::identity::pairwise(&key, owner, subject)
 }
 
+/// `NativeCtx::subject()` and `invoker()` answer an `Option` before the keyless fault is reportable and a
+/// `Result` after; this reads both as a `Result`, so a handler written with `?` compiles either way.
+pub(crate) trait Flat {
+    fn flat(self) -> Result<Option<String>, crate::wasm_exec::InvocationError>;
+}
+impl Flat for Option<String> {
+    fn flat(self) -> Result<Option<String>, crate::wasm_exec::InvocationError> {
+        Ok(self)
+    }
+}
+impl Flat for Result<Option<String>, crate::wasm_exec::InvocationError> {
+    fn flat(self) -> Result<Option<String>, crate::wasm_exec::InvocationError> {
+        self
+    }
+}
+
 /// What a verb that reads its caller must see: 43 characters of unpadded base64url, never the real name.
 pub(crate) fn assert_pairwise_shape(seen: &str, real: &str, what: &str) {
     assert_eq!(seen.len(), 43, "{what}: a pairwise subject is 43 characters, got {seen:?}");
