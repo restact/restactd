@@ -845,7 +845,7 @@ async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
     let dir = w._dir.as_ref().expect("process world data dir").path().to_str().expect("utf8").to_string();
 
     let run = |extra: Value| -> Value {
-        let mut req = json!({"root": route, "input_b64": crate::process_exec::b64(b"whoami"), "principal": carol, "required": "action"});
+        let mut req = json!({"root": route, "input_b64": crate::process_exec::b64(b"whoami"), "principal": carol, "required": "action", "parent_pid": std::process::id(), "confinement": "skip"});
         for (k, v) in extra.as_object().into_iter().flatten() {
             req[k] = v.clone();
         }
