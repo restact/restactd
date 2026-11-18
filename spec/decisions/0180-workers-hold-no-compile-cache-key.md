@@ -37,7 +37,7 @@ the cache root, nor the compile-child hand-off (`WireCompile`). The server alone
 `sha` is 64 lowercase hex and `fp` is the worker engine's fingerprint, and reading the `Answer` frame with that id.
 
 - **Shape.** A bad sha, or an `fp` that differs from the server's, is answered `ok:false` (`internal`), and the server logs one line
-  naming both fingerprints. `ok:false` is for protocol faults only. The 256-query cap per exchange already on main applies; the 257th
+  naming both fingerprints. `ok:false` is for protocol faults only. The cap of 256 queries per exchange applies; the 257th
   ends the exchange as a violation.
 - **The class is derived by the server.** The first ask for a sha in an exchange is a `First` load; a repeat is a `Reload`, since a
   worker re-asks only after its own cache evicted the component. A worker cannot choose the priority class.
@@ -54,7 +54,7 @@ the cache root, nor the compile-child hand-off (`WireCompile`). The server alone
 **D3. K_b.** The server draws 32 random bytes once per boot when isolation is on, holds them in memory only, and sends them to each
 worker inside the request frame as `artifact_key_b64`, which replaces `compile_cache_key_b64`. The server re-tags with
 `restact_cwasm::reseal` (verify under K, tag under K_b, no deserialize). The worker opens the answer with the same `open` and the same
-census admit as before, so the single `unsafe` path of ADR-0119 D7 is unchanged. K_b seals nothing on disk and the server never
+census admit, so the single `unsafe` path of ADR-0119 D7 is unchanged. K_b seals nothing on disk and the server never
 opens an entry under it, so a forged K_b entry feeds only the process that forged it.
 
 **D4. Frames on stdin and stdout.** The server writes one `Request` frame and keeps stdin open. The worker reads one `Request` frame in
