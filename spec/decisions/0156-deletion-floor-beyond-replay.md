@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
-Amended by [ADR-0169](0169-response-byte-budget.md): a gap no longer carries `missed` (D5's count, D6's lag count), and an extension awaiting the maintainer's ruling drops it from the replay gap too.
+Amended by [ADR-0169](0169-response-byte-budget.md): a gap no longer carries `missed` (D5's count, D6's lag count), and so does the replay gap (accepted 2026-11-18 by Chris Byrd), so D5's gap count and D6's `Lagged` count are no longer sent on any backend.
 
 **Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) ship in the second.
 

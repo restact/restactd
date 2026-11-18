@@ -95,9 +95,9 @@ fn check_tail(fs: &[Frame], gap_count: usize, last: u64) -> usize {
     ids.len()
 }
 
-/// R11. Both streams open before any publish, which is when a count would have been told. `t/x` is
-/// published first, so the window lets all of it go; then `t`, of which it keeps the last few.
-/// Kills: no window (every event is delivered, no gap); a receiver that awaits while it owes a count (the
+/// R11. Both streams open before any publish. `t/x` is published first, so the window lets all of it go; then
+/// `t`, of which it keeps the last few.
+/// Kills: no window (every event is delivered, no gap); a receiver that awaits while it owes a gap (the
 /// scoped stream, whose subtree channel holds only expired events, would send one gap instead of two).
 #[tokio::test]
 async fn r11_a_reader_the_window_left_behind_gets_gap_frames() {
@@ -125,8 +125,8 @@ async fn r11_a_reader_the_window_left_behind_gets_gap_frames() {
 
     let sc = frames(&read_through(&mut scoped, last).await);
     check_tail(&sc, 2, last);
-    let first_gap = sc.iter().position(|f| f.name == "gap").expect("the exact channel's gap");
+    let first_gap = sc.iter().position(|f| f.name == "gap").expect("a gap");
     let first_say = sc.iter().position(|f| f.name == "say").expect("t's events");
-    assert!(first_gap < first_say, "the exact channel's gap comes before t's events on the scoped stream");
+    assert!(first_gap < first_say, "a gap precedes t's events on the scoped stream");
     sc.iter().filter(|f| f.name == "gap").for_each(assert_uncounted);
 }

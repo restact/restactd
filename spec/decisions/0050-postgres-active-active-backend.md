@@ -294,8 +294,7 @@ prune-based bound above left the log unbounded between ticks. The rule now:
   folding the overflow raises a floor that gaps every resume below it, which can only be a false
   gap, never silence.
 - Replay signals a `gap` when the rows a cursor needs were trimmed, when a node catches up below the
-  trim point, and when a replay query fails (a lag gap, the catch-up gap and, under an extension awaiting
-  the maintainer's ruling, the replay gap carry no `missed`: see ADR-0169 "A lag gap carries no count"). The
+  trim point, and when a replay query fails (no gap carries `missed`, the replay gap included: see ADR-0169 "A lag gap carries no count", accepted 2026-11-18). The
   gap reaches a subscriber even when the topic's object was deleted or became unreadable.
 - `reset` / `wipe_all` locks the ledger row, truncates `event_log`, the marks and
   `subscription_cursors`, and zeroes the ledger; the seq still survives. On PostgreSQL a reset then

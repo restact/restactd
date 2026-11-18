@@ -26514,8 +26514,8 @@ async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))

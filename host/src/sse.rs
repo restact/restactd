@@ -55,12 +55,10 @@ fn head_unavailable_problem(topic: &str) -> Response {
     problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the event log could not be read; retry".into(), topic)
 }
 
-/// The `gap` frame's data: the host's stamp and, for a replay that lost events, how many.
-/// An unknown count (`u64::MAX`) leaves `missed` out: it is optional, and the value is past what most
-/// clients can hold exactly. Only the open-time replay gap carries a count; a lag gap never does (ADR-0169).
-fn gap_data(missed: u64) -> String {
-    let payload = if missed == u64::MAX { serde_json::json!({}) } else { serde_json::json!({ "missed": missed }) };
-    crate::events::with_host_publisher(payload).to_string()
+/// The `gap` frame's data: the host's stamp and nothing else. No gap names a count: any figure could include
+/// events the authorization floor hid from the subscriber (ADR-0169).
+fn gap_data() -> String {
+    crate::events::with_host_publisher(serde_json::json!({})).to_string()
 }
 
 /// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
@@ -169,7 +167,7 @@ mod event_to_sse_frame_tests {
             seq: 0,
             topic: "room/1".to_string(),
             name: "gap".to_string(),
-            data: r#"{"missed":3}"#.to_string(),
+            data: r#"{}"#.to_string(),
             ..Default::default()
         };
         let bytes = wire_bytes(gap).await;
@@ -181,14 +179,13 @@ mod event_to_sse_frame_tests {
         assert!(frame.contains("id: 7"), "control: an ordinary event carries its id: {frame:?}");
     }
 
-    /// No gap frame names a count, however many events the replay lost: a count could include events the
-    /// authorization floor hid from the subscriber (ADR-0169).
+    /// No gap frame names a count: it could include events the authorization floor hid from the subscriber
+    /// (ADR-0169).
     #[test]
     fn the_gap_data_never_carries_missed() {
-        for lost in [u64::MAX, 3, 1] {
-            let v: serde_json::Value = serde_json::from_str(&gap_data(lost)).expect("json");
-            assert!(v.get("missed").is_none(), "a gap that lost {lost} events names no count: {v}");
-        }
+        let v: serde_json::Value = serde_json::from_str(&gap_data()).expect("json");
+        assert!(v.get("missed").is_none(), "a gap names no count: {v}");
+        assert_eq!(v, serde_json::json!({ "$publisher": { "kind": "host" } }));
     }
 
     /// The defect this pins: `event.publish(topic, "onChange", "")` (empty data —
@@ -350,7 +347,7 @@ pub(crate) async fn sse_subscribe(
         Ok(r) => r,
         Err(j) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("subscribe task failed: {j}"), topic),
     };
-    let Ok(crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head, pre_head }) = live else {
+    let Ok(crate::events::LiveSubscription { replay, rx, gap, head: snapshot_head, pre_head }) = live else {
         return head_unavailable_problem(topic);
     };
     // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
@@ -382,9 +379,9 @@ pub(crate) async fn sse_subscribe(
         Err(_) => return data_plane::store_fault_problem(topic),
     };
     let start_seq = crate::replay_floor::replay_start(after, &[floor]);
-    // A resume the floor cut is told so, without a count: the number cannot be split at the floor, and it
-    // must not include events the subscriber may not have. A cursorless subscribe has nothing to repair.
-    let floor_withheld = after > 0 && start_seq > after && (missed > 0 || replay.iter().any(|e| e.seq <= start_seq));
+    // A resume the floor cut is told so, as every gap is, without a count (ADR-0169). A cursorless subscribe has
+    // nothing to repair.
+    let floor_withheld = after > 0 && start_seq > after && (gap || replay.iter().any(|e| e.seq <= start_seq));
     let replay: Vec<crate::events::Event> = replay.into_iter().filter(|e| e.seq > start_seq).collect();
     // Each live event's gate reads the store (a `get_attrs` per non-delete event, plus the ancestor walk under
     // inheritance), so it runs on the blocking pool under a read permit, one event at a time (ADR-0175).
@@ -396,17 +393,12 @@ pub(crate) async fn sse_subscribe(
         anonymous: state.is_anonymous_under_auth(principal),
     });
     let sse_admits = |ev: &crate::events::Event| gate.decide_in_memory(ev).is_ok();
-    // A resume whose cursor predates the oldest retained event is told how many events the ring
-    // evicted, ahead of the replay.
+    // A resume whose cursor predates the oldest retained event is told the ring evicted some, ahead of the replay.
     // When the replay holds an onCreate/onDelete boundary, everything the ring evicted predates it and belongs
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
-    let gap_frame = ((floor_withheld || missed > 0) && !held_boundary).then(|| {
-        Ok(axum::response::sse::Event::default()
-            .event("gap")
-            .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
-    });
+    let gap_frame = ((floor_withheld || gap) && !held_boundary).then(|| Ok(axum::response::sse::Event::default().event("gap").data(gap_data())));
     // A HEAD sends no body, so it is never charged. The ring's retained events are charged now, with room or not
     // at all (ADR-0169 D6), and each event's share returns as it is formatted, one per poll, instead of the whole
     // replay being formatted up front.
@@ -476,7 +468,7 @@ pub(crate) async fn sse_subscribe(
                         if std::mem::replace(&mut in_floor_gap, true) {
                             None
                         } else {
-                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX))))
+                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
                         }
                     }
                     Err(_) => None,
@@ -488,10 +480,10 @@ pub(crate) async fn sse_subscribe(
             // (ADR-0169).
             Gated::Lagged(n) => {
                 telemetry::facade::record_events_dropped(n);
-                Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX))))
+                Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
             }
             // The gate's read task failed: the event is withheld and the client told it missed one.
-            Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX)))),
+            Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data()))),
             Gated::Skip => None,
         });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
@@ -540,9 +532,9 @@ pub(crate) async fn sse_subscribe(
                         }
                         Gated::Lagged(n) => {
                             telemetry::facade::record_events_dropped(n);
-                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX))))
+                            Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data())))
                         }
-                        Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX)))),
+                        Gated::Failed => Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data()))),
                         Gated::Skip => None,
                     }),
             )

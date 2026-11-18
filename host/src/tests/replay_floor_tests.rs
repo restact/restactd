@@ -762,8 +762,8 @@ async fn an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write
         fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             None
@@ -1006,8 +1006,8 @@ async fn an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor() {
         fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             None

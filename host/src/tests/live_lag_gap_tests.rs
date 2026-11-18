@@ -106,7 +106,7 @@ async fn a_trim_gap_carries_no_count_on_either_stream() {
         for (what, live) in [("exact", &exact), ("subtree", &subtree)] {
             assert!(live.until("event: gap", std::time::Duration::from_secs(10)).await, "[{n}] control: the {what} stream is told of the trim gap");
             let text = live.quiet().await;
-            assert!(!text.contains("777") && !text.contains("missed"), "[{n}] the {what} stream's trim gap names the bus-wide count: {text}");
+            assert!(!text.contains("missed"), "[{n}] the {what} stream's trim gap names a count: {text}");
             assert_uncounted_gaps(&format!("{n} {what}"), &text, "no-such-secret");
         }
     }

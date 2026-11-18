@@ -13,6 +13,8 @@ Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a durable filesyste
 
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): replay also stops at an authorization change, and a cursor resume that loses events to it gets a gap without `missed`.
 
+Amended by [ADR-0169](0169-response-byte-budget.md): no gap carries a count, so the gap-count remarks below are historical (accepted 2026-11-18 by Chris Byrd).
+
 Proposed 2026-11-04; accepted 2026-11-04 by Chris Byrd. Amends ADR-0050 (the best-effort publish
 rule, for the deletion boundary only), ADR-0096 (what a replay contains) and ADR-0039 (when onDelete
 is recorded). No feature token. **No `wit/` change.**

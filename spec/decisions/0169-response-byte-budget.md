@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [166, 159, 156, 50]
+amends: [166, 159, 156, 143, 158, 50]
 summary: >-
   A per-node byte budget for response bodies over 64 KiB, held until written to the socket: a safe request
   that does not fit gets 503 unavailable, any other method waits. SSE replay is charged lazily, live events
@@ -326,7 +326,7 @@ trim gap (`EventBus::signal_gap` no longer takes a count). The Events draft make
 change. A client's response to any gap is unchanged: refetch, or reconnect with `Last-Event-ID`. The count still goes
 to the operator: the dropped-events metric records it, and the PostgreSQL drain logs how many rows were trimmed.
 
-**Extension: no gap carries a count, the open-time replay gap included.** *Awaiting the maintainer's ruling.*
+**Extension: no gap carries a count, the open-time replay gap included.** Accepted 2026-11-18 by Chris Byrd.
 
 A resume that finds events evicted from the ring or trimmed from the log was told how many. That figure is an upper
 bound, not an exact count, and its terms reach events the authorization floor hid:
@@ -348,8 +348,7 @@ and how many are sent for one run are unchanged. A client's response is the same
 refetch, or reconnect with `Last-Event-ID`. The operator still sees counts, in the dropped-events metric and in the
 PostgreSQL drain's log line.
 
-If the maintainer rules against the extension, the replay gap returns to carrying `missed` only when the figure is
-exact (no untracked eviction and no distance term in it), and every other gap stays count-less.
+This holds on every backend (Chris, 2026-11-18).
 
 ## References
 

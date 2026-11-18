@@ -351,12 +351,12 @@ matrix() { # LABEL MODE [KEY=VAL...]
 }
 
 # B8: the live window (ADR-0169). W is 1 MiB; a subscriber that stalls while about 8.1 MiB is published to a child
-# of its topic must be told how much it lost, and still receive the newest events.
+# of its topic must be told it lost events (a gap, with no count), and still receive the newest events.
 live_window() { # LABEL MODE [KEY=VAL...]
   local label="$1" mode="$2" i n=43 per=3 total o="$RUN_DIR/b8.out" go="$RUN_DIR/b8.go"; shift 2
   total=$(((n + 1) * per))
   start_host "$mode" RESTACT_EVENT_TOTAL_MAX_BYTES=1048576 RESTACT_EVENT_RING_MAX_BYTES=262144 "$@" || return
-  say "[$label] B8 a stalled live subscriber is told what it lost (W = 1 MiB, $total events of 63 KiB)"
+  say "[$label] B8 a stalled live subscriber is told it lost events (W = 1 MiB, $total events of 63 KiB)"
   local body='var d = JSON.stringify({d: "e".repeat(63 * 1024 - 40), mark: "MARK"}); for (var n = 0; n < 3; n++) publish("rbw/t/c", "say", d); return "ok";'
   local mk
   for mk in pub last; do
