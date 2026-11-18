@@ -45,7 +45,7 @@ fx env_prefix "env $V=process ./restactd";                         want env_pref
 fx helper_arg "run_conf process-isolation $V=process FOO=1";       want helper_arg fire     # the pre-fix release smoke
 fx cond_word  "env \${2:+$V=process} ./restactd";                  want cond_word fire      # the pre-fix egress suite
 fx export_it  "export $V=process";                                 want export_it fire
-fx docker_e   "docker run -e $V=process img";                      want docker_e fire
+fx docker_e   "docker run -e $V=process \"\$IMAGE\"";                      want docker_e fire
 fx quoted     "env $V=\"process\" ./restactd";                     want quoted fire
 fx squoted    "env $V='process' ./restactd";                       want squoted fire
 fx var_value  "env $V=\$iso ./restactd";                           want var_value fire
