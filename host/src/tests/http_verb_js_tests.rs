@@ -45,7 +45,11 @@ fn runner() -> Option<String> {
 }
 
 fn open(store: Arc<dyn Store>, js: &str) -> Arc<AppState> {
-    let st = build(store, Cfg { mcp: true, ..Default::default() });
+    open_at(store, js, false)
+}
+
+fn open_at(store: Arc<dyn Store>, js: &str, atomic: bool) -> Arc<AppState> {
+    let st = build(store, Cfg { mcp: true, atomic, ..Default::default() });
     crate::bootstrap::bootstrap_js_runner(&st, js);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.http_verbs = Some(HttpVerbsConfig::for_test(&["x-a", "x-b"], &[], false));
@@ -478,3 +482,75 @@ cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
     assert_eq!(l.status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired): {}", l.text);
     assert!(l.text.contains("null") && !l.text.contains("alpha") && !l.text.contains("ERR"), "[{be}] the hook read none: {}", l.text);
 });
+
+// ---- a trap ends only the trapping verb's invocation -----------------------------------------------------
+
+// The callee's own `request.method()` traps it, and the trap reaches the caller as a `trap` it can catch.
+cell!(a_calling_verb_catches_a_callees_trap, |st, tok, be| {
+    let kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t17k").await;
+    let src = format!(
+        "function invoke(i){{ var c; try {{ compose('{kid}', ''); c = 'returned'; }} catch (e) {{ c = String(e.message); }} return 'CAUGHT:' + c; }}"
+    );
+    let caller = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "t17a").await;
+    let o = post(&st, &tok, &caller, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] a caller that catches the callee's trap answers: {}", o.text);
+    assert!(o.text.contains("CAUGHT:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+    // The intercept: the same callee, run as the root, is the trap the caller caught.
+    let kid_route = deploy(&st, &tok, "action", "", "function invoke(i){ return request.method(); }", "t17r").await;
+    assert_trap(&post(&st, &tok, &kid_route, &[]).await, &format!("[{be}] the callee alone traps"));
+    // A caller that does not catch is the trap, so the catch above is what saved the invocation.
+    let src = format!("function invoke(i){{ return 'RAN_OK ' + compose('{kid}', ''); }}");
+    let bare = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "t17b").await;
+    assert_trap(&post(&st, &tok, &bare, &[]).await, &format!("[{be}] an uncaught callee trap"));
+});
+
+cell!(an_http_verb_catches_a_callees_trap, |st, tok, be| {
+    let kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t17k").await;
+    let src = format!("function handle(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return {{body: 'caught:' + String(e.message)}}; }} return {{body: 'returned'}}; }}");
+    let route = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("caught:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+});
+
+// The trap discards the callee's frame, never the caller's. The control callee makes the same write without the
+// call, so the missing `k` is the trap's discard and not a callee that never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_callee_trap_keeps_the_callers_writes() {
+    let Some(js) = runner() else { return };
+    for b in backends() {
+        for atomic in [false, true] {
+            let st = open_at(b.store.clone(), &js, atomic);
+            let tok = token("alice");
+            for (label, kid_src, want_k) in [
+                ("trapping callee", "function invoke(i){ obj.set('k', 'v'); return request.method(); }", false),
+                ("control callee", "function invoke(i){ obj.set('k', 'v'); return 'ok'; }", true),
+            ] {
+                let be = format!("{}/{}/{label}", b.name, if atomic { "atomic" } else { "default" });
+                let ns = uniq("t17w").replace('-', "");
+                let q = format!("verb={ns}/%7Bid%7D:kid&kind=action&lang=text/javascript&object=allow");
+                let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", kid_src.as_bytes().to_vec(), &[]).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the child: {}", r.text);
+                // The edge is the concrete object: `{id}` in a declared edge names a literal object.
+                let caller_src = format!(
+                    "function invoke(i){{ obj.set('mark', '1'); try {{ compose('{ns}/o1:kid', ''); }} catch (e) {{ return 'caught:' + String(e.message); }} return 'returned'; }}"
+                );
+                let q = format!("verb={ns}/%7Bid%7D:run&kind=action&lang=text/javascript&object=allow&calls={ns}/o1:kid");
+                let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", caller_src.into_bytes(), &[]).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the caller: {}", r.text);
+
+                let o = post(&st, &tok, &format!("{ns}/o1:run"), &[]).await;
+                assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+                if want_k {
+                    assert!(o.text.contains("returned"), "[{be}] control: the callee ran to completion: {}", o.text);
+                } else {
+                    assert!(o.text.contains("caught:") && o.text.contains("trap"), "[{be}] the callee trapped and the caller caught trap: {}", o.text);
+                }
+                let d = get(&st, &tok, &format!("{ns}/o1"), &[]).await;
+                assert_eq!(d.status, StatusCode::OK, "[{be}] the object exists: {}", d.text);
+                assert!(d.text.contains("mark"), "[{be}] the caller's write survived: {}", d.text);
+                assert_eq!(d.text.contains("\"k\""), want_k, "[{be}] the callee's write: {}", d.text);
+            }
+        }
+    }
+}

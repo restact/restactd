@@ -1524,8 +1524,8 @@ pub(crate) const TARGET_REGISTRATIONS: &str = "restact.registrations";
 /// excludes that whole prefix — never hands it to an exporter (D4 never-list).
 pub(crate) const TARGET_GUEST_REGISTRATIONS: &str = "restact.guest.registrations";
 /// ADR-0100 B.6 cluster 1: event diagnostics — `events.rs`'s durable event log
-/// persist-failure line, and the SSE framing refusals in `sse.rs`
-/// (`event_to_sse`, `event_to_sse_no_id`) and `process_exec.rs` — same reasoning as [`TARGET_REGISTRATIONS`] above (two consts
+/// persist-failure line, the SSE framing refusals in `sse.rs`
+/// (`event_to_sse`, `event_to_sse_no_id`), its failed-gate-read warning (`EventGate::gate_live`) and `process_exec.rs` — same reasoning as [`TARGET_REGISTRATIONS`] above (two consts
 /// back; [`TARGET_GUEST_REGISTRATIONS`] sits between them for the unrelated,
 /// guest-text reason documented on it).
 pub(crate) const TARGET_EVENTS: &str = "restact.events";

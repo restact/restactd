@@ -92,8 +92,8 @@ run-release: ## Run the host (release) on :8080, with the built-in site and the 
 	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
-kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
-	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
+kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
+	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"; test_host_kill_locked "$$p"
 
 ##@ Test / lint / CI gates
 .PHONY: test
@@ -500,6 +500,10 @@ compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and C
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
 
+.PHONY: worker-env-test
+worker-env-test: ## The isolation worker's environment is rebuilt from an allowlist
+	./scripts/worker-env-test.sh
+
 .PHONY: object-binding-test
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
@@ -606,6 +610,10 @@ response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIG
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
+
+.PHONY: pairwise-identity-test
+pairwise-identity-test: ## Pairwise caller identity: key lifecycle, refusals, identity-key create, restore, set-subject, both backends (ADR-0173)
+	./scripts/pairwise-identity-test.sh
 
 .PHONY: checkpoint-test
 checkpoint-test: ## Durable checkpoints (POST /admin/checkpoint): gating, @host events, restore drill, both backends (ADR-0048)
