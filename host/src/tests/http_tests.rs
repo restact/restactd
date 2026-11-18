@@ -4855,9 +4855,9 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
 /// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
 /// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
 /// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
-/// frame's `missed` is mallory's own evictions only, never alice's.
+/// frame carries no count and nothing of alice's reaches mallory (ADR-0169).
 #[tokio::test]
-async fn sse_gap_missed_excludes_the_earlier_incarnation() {
+async fn sse_gap_excludes_the_earlier_incarnation_and_names_no_count() {
     let st = auth_state_shared_bus();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
@@ -4891,14 +4891,11 @@ async fn sse_gap_missed_excludes_the_earlier_incarnation() {
     let (held, _rx) = st.event_bus.subscribe("rooms/gf", 0);
     let oldest = held[0].seq;
     assert!(oldest > del_seq, "setup: the ring evicted the onDelete");
-    let want = oldest - del_seq - 1;
 
     let text = sse_replay_as(&st, "/v1/rooms/gf", &mallory, Some(&cursor.to_string()), "event: n").await;
     assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
-    assert!(
-        text.contains(&format!("\"missed\":{want}")),
-        "missed must count only mallory's {want} evictions after the deletion: {text:?}"
-    );
+    assert!(!text.contains("\"missed\""), "the gap names no count: {text:?}");
+    assert!(!text.contains("alice"), "nothing of the earlier incarnation reaches mallory: {text:?}");
 }
 
 /// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the

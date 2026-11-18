@@ -709,14 +709,14 @@ mod tests {
         assert_eq!(rows[0].seq, seqs[300 - 256]);
         assert_eq!(rows.last().unwrap().seq, seqs[299]);
         assert!(rows.windows(2).all(|w| w[0].seq < w[1].seq), "oldest first");
-        assert_eq!(missed, (300 - 256 - 1) as u64, "rows after the cursor that were cut");
+        assert!(missed > 0, "rows after the cursor were cut: a gap");
 
         // Byte budget: about 100 rows of 20 KiB fit in 2 MiB.
         let (rows, missed) = t.replay(&topic, seqs[0], 256, 2 * 1024 * 1024);
         let held: usize = rows.iter().map(|e| e.data.len()).sum();
         assert!(held <= 2 * 1024 * 1024 && rows.len() < 120 && rows.len() > 50, "{} rows, {held} bytes", rows.len());
         assert_eq!(rows.last().unwrap().seq, seqs[299]);
-        assert_eq!(missed as usize, 299 - rows.len());
+        assert!(missed > 0, "rows after the cursor were cut: a gap");
 
         // No cursor: bounded, no gap. A cursor inside the window: no gap.
         let (rows, missed) = t.replay(&topic, 0, 256, 2 * 1024 * 1024);
@@ -741,7 +741,7 @@ mod tests {
         let (rows, _rx, missed) = bus.subscribe_with_gap(&topic, first);
         let held: usize = rows.iter().map(|e| e.data.len()).sum();
         assert!(held <= 4 * 1024 * 1024, "{held}");
-        assert!(missed > 0 && (rows.len() as u64) + missed == 99, "{} rows, missed {missed}", rows.len());
+        assert!(missed > 0, "{} rows replayed of 100: a gap", rows.len());
     }
 
     // ---- restact#669: the event log's byte and row bounds, per-topic prune marks -------------------------
@@ -1173,16 +1173,55 @@ mod tests {
             let (rows, missed) = t.replay("pgev/q", q2, 256, 1 << 20);
             assert_eq!((rows.len(), missed), (0, 0), "a cursor at the topic's own last event: no gap");
             let (rows, missed) = t.replay("pgev/q", q1, 256, 1 << 20);
-            assert_eq!((rows.len(), missed), (0, 1), "one Q event after the cursor was trimmed");
+            assert!(rows.is_empty() && missed > 0, "one Q event after the cursor was trimmed: a gap");
             assert_eq!(t.replay("pgev/q", 0, 256, 1 << 20).1, 0, "no cursor, no gap");
             assert_eq!(t.replay("pgev/never", q1, 256, 1 << 20).1, 0, "a topic that never lost a row has no gap");
             // T lost t1..t3, interleaved with X's rows: the count is T's three, not the seq span.
             assert!(t3 - q2 > 3, "the fixture interleaves another topic ({q2}..{t3})");
-            assert_eq!(t.replay("pgev/t", q2, 256, 1 << 20).1, 3);
-            // An upper bound, never silence: the true count is 2 (t2, t3), the mark's n is 3.
-            let m = t.replay("pgev/t", t1, 256, 1 << 20).1;
-            assert!((2..=3).contains(&m), "missed {m}: at least the true 2, at most the topic's 3 trimmed rows");
+            assert!(t.replay("pgev/t", q2, 256, 1 << 20).1 > 0, "T lost rows after the cursor: a gap");
+            assert!(t.replay("pgev/t", t1, 256, 1 << 20).1 > 0, "never silence for a cursor below a trimmed row");
             assert_eq!(t.replay("pgev/t", t3, 256, 1 << 20).1, 0);
+        })
+        .await;
+    }
+
+    /// bob reads `t`; alice narrows it, publishes events he cannot read, and restores his read; the log then
+    /// trims past them. He resumes at the restore. The gap names no count: the trimmed rows of `t` include
+    /// ones published while he was shut out, and a number would tell him how many (ADR-0169).
+    /// Kills: a replay gap that reports the topic's trimmed rows or the marks-floor distance.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_resume_gap_after_a_narrow_and_restore_names_no_count() {
+        use crate::tests::replay_floor_tests::{parse_mark, policy, Cur, Fx, FLOOR};
+        with_scratch_db(bounds(1 << 30, 12), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            bus.set_transport(pg.event_transport.clone());
+            let fx = Fx::over(pg.store.clone(), Arc::new(exec), bus, false);
+            let t = fx.p("gap1");
+            let noise = fx.p("noise");
+            let readable = format!(r#"{{"k":"v",{}"#, &policy(&["owner", "sub:bob"], false)[1..]);
+            fx.must_put(&fx.alice, &t, &readable).await;
+            fx.must_put(&fx.alice, &t, &policy(&["owner"], false)).await;
+            for i in 0..8 {
+                fx.publish(&t, &format!("HIDDEN{i}"));
+            }
+            fx.must_put(&fx.alice, &t, &readable).await;
+            let restore = parse_mark(fx.stored(&t).get(FLOOR).and_then(|v| v.as_str()).expect("the restore's mark")).1;
+            // Other topics' rows between the restore and t's next event, so a distance over the sequence
+            // cannot pass for a count of t's own rows.
+            for i in 0..20 {
+                fx.publish(&noise, &format!("n{i}"));
+            }
+            fx.publish(&t, "AFTER");
+            for i in 0..20 {
+                fx.publish(&noise, &format!("m{i}"));
+            }
+            let s = fx.sse(&fx.bob, &t, Cur::Header(restore), "event: gap").await;
+            let gaps = s.gaps();
+            assert_eq!(gaps.len(), 1, "control: the resume past trimmed rows is told with one gap: {}", s.text);
+            assert!(!s.text.contains("HIDDEN"), "an event published while bob was shut out reached him: {}", s.text);
+            let v: serde_json::Value = serde_json::from_str(&gaps[0].data).expect("gap data is JSON");
+            assert!(v.get("missed").is_none(), "the gap counts rows trimmed while bob could not read t: {}", gaps[0].data);
         })
         .await;
     }
@@ -1197,7 +1236,7 @@ mod tests {
             let b: Vec<u64> = (0..2).map(|i| t.publish("pgev/b", &format!("o{i}"), "{}", None)).collect();
             let (rows, missed) = t.replay("pgev/a", a[0], 256, 1 << 20);
             assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![a[4]]);
-            assert_eq!(missed, 3, "a1..a3 were trimmed");
+            assert!(missed > 0, "a1..a3 were trimmed: a gap");
             assert_eq!(t.replay("pgev/a", a[4], 256, 1 << 20).1, 0);
             assert_eq!(t.replay("pgev/a", 0, 256, 1 << 20).1, 0);
             assert_eq!(t.replay("pgev/b", b[0] - 1, 256, 1 << 20).1, 0, "B lost nothing");
@@ -1254,10 +1293,10 @@ mod tests {
             // Replay bounded to 2 rows: only the one post-delete row it cuts is missed, never alice's.
             let (rows, missed) = t.replay("pgev/del", a[0], 2, 1 << 20);
             assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![m[1], m[2]]);
-            assert_eq!(missed, 1, "only the post-delete row the bound cut");
-            assert_eq!(t.replay("pgev/del", a[0], 1, 1 << 20).1, 2);
+            assert!(missed > 0, "the post-delete row the bound cut is a gap");
+            assert!(t.replay("pgev/del", a[0], 1, 1 << 20).1 > 0);
             // Guard (passes before the fix): a cursor already past the deletion is unaffected.
-            assert_eq!(t.replay("pgev/del", m[0], 1, 1 << 20).1, 1);
+            assert!(t.replay("pgev/del", m[0], 1, 1 << 20).1 > 0);
             assert_eq!(t.replay("pgev/del", m[0], 256, 1 << 20).1, 0);
         })
         .await;

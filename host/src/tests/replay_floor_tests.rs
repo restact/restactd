@@ -422,7 +422,7 @@ async fn a_fresh_subscribe_starts_after_the_floor_without_a_gap() {
     }
 }
 
-/// A floor at or below the cursor changes nothing: events the ring evicted still give a `gap` with `missed`.
+/// A floor at or below the cursor changes nothing: events the ring evicted still give one `gap`, with no count (ADR-0169).
 #[tokio::test]
 async fn a_floor_below_the_cursor_leaves_the_eviction_gap_alone() {
     for b in backends() {
@@ -440,7 +440,40 @@ async fn a_floor_below_the_cursor_leaves_the_eviction_gap_alone() {
         let gaps = s.gaps();
         assert_eq!(gaps.len(), 1, "[{n}] the eviction gap: {}", s.text);
         let v: Value = serde_json::from_str(&gaps[0].data).unwrap();
-        assert!(v["missed"].as_u64().is_some_and(|m| m > 0), "[{n}] the eviction gap keeps its count: {}", gaps[0].data);
+        assert!(v.get("missed").is_none(), "[{n}] the eviction gap names no count: {}", gaps[0].data);
+    }
+}
+
+/// bob reads `t`; alice narrows it, publishes events he cannot read, and restores his read; the ring then
+/// evicts far past them. He resumes at the restore. The gap names no count: the eviction tally that reaches
+/// the resume includes the events published while he was shut out, and a number would tell him how many
+/// (ADR-0169). More events follow the restore than the ring tracks one by one, so the tally's untracked
+/// term is in play.
+#[tokio::test]
+async fn a_resume_gap_after_a_narrow_and_restore_names_no_count() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), false);
+        let o = fx.p("r12");
+        let readable = format!(r#"{{"k":"v",{}"#, &policy(&["owner", "sub:bob"], false)[1..]);
+        fx.must_put(&fx.alice, &o, &readable).await;
+        fx.must_put(&fx.alice, &o, &policy(&["owner"], false)).await;
+        for i in 0..300 {
+            fx.publish(&o, &format!("HIDDEN{i}"));
+        }
+        fx.must_put(&fx.alice, &o, &readable).await;
+        let restore = fx.mark(&o).expect("the restore's mark").1;
+        for i in 0..4500 {
+            fx.publish(&o, &format!("later{i}"));
+        }
+        fx.publish(&o, "TAIL");
+        let s = fx.sse(&fx.bob, &o, Cur::Header(restore), "TAIL").await;
+        assert!(s.has("TAIL"), "[{n}] the stream is live: {:.300}", s.text);
+        assert!(!s.has("HIDDEN"), "[{n}] an event published while bob was shut out reached him: {:.300}", s.text);
+        let gaps = s.gaps();
+        assert_eq!(gaps.len(), 1, "[{n}] control: the resume past evicted events gets one gap: {:.300}", s.text);
+        let v: Value = serde_json::from_str(&gaps[0].data).expect("gap data is JSON");
+        assert!(v.get("missed").is_none(), "[{n}] the gap counts events evicted while bob could not read t: {}", gaps[0].data);
     }
 }
 

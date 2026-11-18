@@ -181,15 +181,14 @@ mod event_to_sse_frame_tests {
         assert!(frame.contains("id: 7"), "control: an ordinary event carries its id: {frame:?}");
     }
 
-    /// restact#669: a gap whose count is unknown (`u64::MAX`, a failed replay read) omits `missed` rather than
-    /// print 18446744073709551615, which is past 2^53 and so not a number most clients can hold. A known count
-    /// is carried as before.
+    /// No gap frame names a count, however many events the replay lost: a count could include events the
+    /// authorization floor hid from the subscriber (ADR-0169).
     #[test]
-    fn the_gap_data_omits_missed_when_it_is_unknown() {
-        let unknown: serde_json::Value = serde_json::from_str(&gap_data(u64::MAX)).expect("json");
-        assert!(unknown.get("missed").is_none(), "{unknown}");
-        let known: serde_json::Value = serde_json::from_str(&gap_data(3)).expect("json");
-        assert_eq!(known["missed"], 3);
+    fn the_gap_data_never_carries_missed() {
+        for lost in [u64::MAX, 3, 1] {
+            let v: serde_json::Value = serde_json::from_str(&gap_data(lost)).expect("json");
+            assert!(v.get("missed").is_none(), "a gap that lost {lost} events names no count: {v}");
+        }
     }
 
     /// The defect this pins: `event.publish(topic, "onChange", "")` (empty data —
