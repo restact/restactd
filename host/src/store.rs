@@ -9072,8 +9072,9 @@ mod scan_deadline_tests {
         assert_eq!(reads, HELD, "{what}: a read followed the one that passed the deadline");
     }
 
+    // No row matches, so the check must sit above the predicate's `continue`, not beside the push.
     fn base() -> Query {
-        Query { prefix: "s/".to_string(), limit: 20, ..Default::default() }
+        Query { prefix: "s/".to_string(), limit: 20, predicate: Some(("v".into(), "none".into())), ..Default::default() }
     }
 
     #[test]
