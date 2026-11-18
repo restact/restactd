@@ -19,9 +19,10 @@ pub(super) fn run(replace: bool) -> Result<Done, Failure> {
         return open_pg(replace);
     }
     let dir = data_dir("create a key in", false)?;
-    // A missing or empty directory is fine (the key is made before the first boot); anything else must be a
-    // complete store, so a mistyped RESTACT_DATA_DIR is refused instead of gaining a store layout and a key.
-    let fresh = std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(true);
+    // A missing or empty directory is fine (the key is made before the first boot), and so is a fresh volume
+    // holding only `lost+found`; anything else must be a complete store, so a mistyped RESTACT_DATA_DIR is
+    // refused instead of gaining a store layout and a key.
+    let fresh = std::fs::read_dir(&dir).map(|d| d.flatten().all(|e| e.file_name() == "lost+found")).unwrap_or(true);
     if !fresh {
         super::checkpoint::check_offline_root(&dir, "creating a key", "identity-key create")?;
     }
