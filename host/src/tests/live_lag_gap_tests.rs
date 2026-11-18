@@ -7,7 +7,6 @@
 //! published seq is above any authorization mark the executor's own bus stamped.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value;
 
@@ -105,7 +104,7 @@ async fn a_trim_gap_carries_no_count_on_either_stream() {
         exact.start();
         subtree.start();
         for (what, live) in [("exact", &exact), ("subtree", &subtree)] {
-            assert!(live.until("event: gap", Duration::from_secs(10)).await, "[{n}] control: the {what} stream is told of the trim gap");
+            assert!(live.until("event: gap", std::time::Duration::from_secs(10)).await, "[{n}] control: the {what} stream is told of the trim gap");
             let text = live.quiet().await;
             assert!(!text.contains("777") && !text.contains("missed"), "[{n}] the {what} stream's trim gap names the bus-wide count: {text}");
             assert_uncounted_gaps(&format!("{n} {what}"), &text, "no-such-secret");
