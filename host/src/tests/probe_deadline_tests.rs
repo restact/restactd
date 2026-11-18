@@ -551,11 +551,12 @@ fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb() {
     }
 }
 
-// ---- cells that tell the write scope and the trap apart from the tree's own deadline ------------
+// ---- the write scope and the probe trap, each alone ----------------------------------------------
 //
-// The cells above end at the wall even without the write import's probe scope or trap: for a root
-// frame the tree deadline already bounds the walk at the wall, and the epoch tick traps any guest code
-// once the import returns past it. These two set it up so only the scope, or only the trap, ends it.
+// For a root frame the tree deadline bounds the walk at the wall and the epoch tick traps the guest once
+// the import returns, so the cells above pass on those alone. Here a composed child's wall is shorter
+// than the tree deadline, and a request deadline is shorter than the frame's epoch deadline, so only
+// the write scope, or only the trap, can end the cell.
 
 /// A composed child with a 300 ms wall under a root with 5 s: the tree deadline is the root's, so only
 /// the child's own write scope stops its probe after `c0`. Without it the walk blocks on `c1`, which
@@ -593,19 +594,23 @@ fn assert_child_ends_at_its_wall(what: &str, out: Out) {
     let (r, took, wrote, p_exists) = out;
     assert!(wrote, "{what}: the read of c0 was never held, so the rig proved nothing");
     assert!(took >= Duration::from_millis(500), "{what}: ended after {took:?}, before c0's FIFO was written");
-    assert!(r.is_err(), "{what}: the child's write timed out, so the call fails; got {r:?}");
+    // The child's frame times out; the root's `call` rethrows that as its own error.
+    assert!(
+        matches!(&r, Err(InvokeError::Guest { code, message }) if code == "timeout" && message.contains("sub-verb wall-clock")),
+        "{what}: the child's write timed out and the root rethrows it; got {r:?}"
+    );
     assert!(took < Duration::from_secs(3), "{what}: ended after {took:?}, near the root's 5 s wall, not the child's 300 ms");
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }
 
 #[test]
-fn a_composed_childs_creating_set_at_stops_at_the_childs_wall() {
+fn a_composed_child_creating_set_at_stops_at_its_wall() {
     let Some(out) = run_composed_child("composed set-at", "setat p k v") else { return };
     assert_child_ends_at_its_wall("composed set-at", out);
 }
 
 #[test]
-fn a_composed_childs_creating_set_subject_at_stops_at_the_childs_wall() {
+fn a_composed_child_creating_set_subject_at_stops_at_its_wall() {
     let Some(out) = run_composed_child("composed set-subject-at", "setsubjectat p k") else { return };
     assert_child_ends_at_its_wall("composed set-subject-at", out);
 }
@@ -613,7 +618,7 @@ fn a_composed_childs_creating_set_subject_at_stops_at_the_childs_wall() {
 /// A request deadline of 300 ms inside a 5 s verb wall: the probe stops at the request deadline, but the
 /// epoch deadline follows the wall, so nothing else ends the frame. Without the trap `multi` renders the
 /// timeout as an `ERR:` line, runs the next command and the call returns its output. That command is a
-/// read: a second write would meet the passed deadline in its own probe and trap there instead. `parent` is the
+/// read, since a write would meet the passed deadline in its own probe and trap there. `parent` is the
 /// object being created: `p` for a foreign create, `wl` (the route's bound object) for a bound one.
 fn run_past_request_deadline(what: &'static str, parent: &'static str, input: &'static str) -> Option<Out> {
     let wasm = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo)?;
@@ -661,6 +666,13 @@ fn a_set_at_probe_timeout_traps_before_the_wall() {
 fn a_set_subject_at_probe_timeout_traps_before_the_wall() {
     let Some(out) = run_past_request_deadline("set-subject-at trap", "p", "multi\nsetsubjectat p k\nget x") else { return };
     assert_trapped("set-subject-at", out);
+}
+
+/// The bound form: `set-subject` creating the route's own object runs the same probe over its children.
+#[test]
+fn a_bound_set_subject_probe_timeout_traps_before_the_wall() {
+    let Some(out) = run_past_request_deadline("bound set-subject trap", "wl", "multi\nsetsubject k\nget x") else { return };
+    assert_trapped("bound set-subject", out);
 }
 
 // ---- over HTTP: commit time and the data plane --------------------------------------------------
@@ -839,11 +851,4 @@ async fn a_data_plane_create_with_a_distant_request_deadline_is_unchanged() {
     let st = app(store, false);
     let r = http(&st, "PUT", "/v1/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_secs(3600))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-}
-
-/// The bound form: `set-subject` creating the route's own object runs the same probe over its children.
-#[test]
-fn a_bound_set_subject_probe_timeout_traps_before_the_wall() {
-    let Some(out) = run_past_request_deadline("bound set-subject trap", "wl", "multi\nsetsubject k\nget x") else { return };
-    assert_trapped("bound set-subject", out);
 }
