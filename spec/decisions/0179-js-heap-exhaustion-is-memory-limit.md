@@ -1,0 +1,121 @@
+---
+status: accepted
+amends: [24, 171]
+summary: >-
+  A JS verb that exhausts the runner's heap answers 507 memory-limit with a fixed message, not 422
+  script-error. A counting allocator replaces QuickJS's memory limit and records the call's first refusal; a
+  script-error after a refusal becomes memory-limit. Python stays 422 until monty reports a resource-limit outcome.
+---
+# ADR-0179 — JS heap exhaustion is `memory-limit`
+
+**Status.** Accepted 2026-11-17, a coordinator design for restactd#1239, within the maintainers' standing approval
+of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. **Amends:** ADR-0024 (the runner's error mapping) and ADR-0171 (D4, the
+"Mapping capped exhaustion" alternative, D9's "at the maximum" bullet, and the last Residual-risk bullet).
+**Feature token:** none. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
+limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
+registry, draft or discovery change.**
+
+## Context
+
+The runner builds one QuickJS runtime per call with a 24 MiB heap, or a lower cap from the frame (ADR-0171).
+Exhausting it threw an `InternalError: out of memory` inside the script, which ended as `script-error` (`422`). A
+caller reading the draft expects `507` `memory-limit` for a verb that ran out of memory. ADR-0171 D4 kept `422`
+so the code would not depend on whether a cap was sent, and named this issue as the way to move both bands
+together.
+
+QuickJS cannot say afterwards that a refusal happened. It checks its `malloc_limit` in front of any allocator,
+and `JS_ThrowOutOfMemory` clears its own out-of-memory flag as it throws. The `memory-limit` of a script and the
+`out of memory` of a script that throws the same words look identical from outside, so matching the message is
+not an option: the script writes it.
+
+## Decisions
+
+- **D1 — Exhaustion answers `507` `memory-limit`, with a fixed message.** The runner returns the code
+  `memory-limit` and the message `script heap limit exceeded` when its own heap count reached the cap, or the
+  host's `memory limit exceeded` when the linear memory under it could not grow. The script's own message is
+  dropped, so no script-written text rides on an attested code (ADR-0147). The host already trusts
+  `memory-limit` from a script frame and maps it to `507`, so no host code changes. The same tail serves HTTP
+  mode (`0x03`).
+- **D2 — A counting allocator replaces QuickJS's `set_memory_limit`.** `examples/js-runner/src/heap.rs` wraps
+  rquickjs's `RustAllocator`. It charges each block's size rounded up to 8 bytes plus an 8-byte header, as
+  QuickJS's own accounting does, so native and wasm builds agree, and it refuses (returns null) when the count
+  would pass the heap. A refused `realloc` keeps the old block; a shrink always passes; `calloc` refuses a size
+  product that overflows instead of reaching the panic in `RustAllocator`; a free refunds, saturating at zero.
+  `malloc_limit` stays at QuickJS's unset 0, which a native test pins. The call's first refusal goes into a
+  record shared with `run_mode`: `Cap` when the count reached the heap, `Backing` when the allocator under it
+  returned null. The record lasts the runtime's life and JavaScript cannot reach it.
+- **D3 — The cap is armed after the runtime exists.** rquickjs 0.14.0 dereferences the new runtime's pointer
+  before it checks it for null, so a refusal of the runtime's own first block at a tiny cap is a segfault, not an
+  error. The allocator starts unarmed and `new_runtime` arms the cap once `Runtime::new_with_alloc` returns.
+  The ADR-0171 floor of 1 MiB keeps the case from arising in a well-formed frame; the deferral keeps a
+  hand-built tiny cap an `internal` answer instead of a crash.
+- **D4 — Precedence.** `cpu-budget` (the tick cap tripped) wins; then `memory-limit` when a refusal was
+  recorded and the call ended in a `script-error`; then the result as it stands. Only `script-error` converts.
+  `syntax-error`, `invalid-verb-response`, `internal` and the host codes a script let through (minted tags,
+  ADR-0147) keep theirs, and a script's own typed `memory-limit` tag is unminted and stays `invalid-input`.
+  ADR-0147's gate is unchanged. A result too large to convert (a 12 MiB string of wide characters, which
+  QuickJS reports as an unknown error) is a `script-error` raised in the same runtime after a refusal, so it
+  converts too. Validate mode ignores the record: a source too large to compile in the cap is still a
+  `syntax-error` (ADR-0171 D5).
+- **D5 — The false `507` is accepted.** A script that catches a refusal, or whose engine absorbs one, and then
+  fails with an unrelated `script-error` in the same call gets `memory-limit`. The answer is true of the call,
+  not of the line that threw. A call with no real refusal never gets it, and a script that catches the refusal
+  and returns normally still succeeds.
+- **D6 — `s += s` is not a refusal.** Ropes let a doubling string pass QuickJS's maximum string length before
+  anything is allocated, so it throws `InternalError: string too long` and stays `422`. A string bomb that
+  exhausts the heap keeps distinct strings.
+- **D7 — Python stays `422`.** monty's soft cap raises `MemoryError`, uncatchable by the script, but the public
+  error gives it the same type as a raised `MemoryError(...)`, and the tracker keeps no record. Mapping the type
+  would attest a code the script chose. The Python runner keeps `422` `script-error` `MemoryError` at its 24 MiB
+  soft cap and gives `507` when a lower `mem_mb` binds first. This changes when monty exposes a resource-limit
+  outcome on its error (pydantic/monty#585, tracked in restactd#1633).
+- **D8 — Trusted computing base.** One `unsafe impl Allocator` of about 70 lines forwards to `RustAllocator`,
+  and about 15 lines of `lib.rs` change. No FFI, C, crate or feature is added. A review checks two rules: every
+  refusal returns null, and a refused `realloc` leaves the old block valid.
+
+## Alternatives considered
+
+- **A host-side conversion**, where the host turns a runner `script-error` into `507` when `oom` is set.
+  Rejected: wherever the limiter's `oom` fires under a JavaScript verb the runner already answers
+  `memory-limit`, and under Python it never fires at the soft cap. Its only own case is a runner built before
+  this change under a `mem_mb` below about 24 MiB, which has no deployment. It would also hide a runner that
+  stopped recording behind restactd's limiter while an embedder without a limiter regressed, and it would
+  rewrite a compiled verb's own `script-error`.
+- **A sticky out-of-memory flag patched into QuickJS.** Rejected: it keeps QuickJS's accounting but adds a C patch
+  to re-apply at every QuickJS update and an accessor over the raw runtime pointer, more `unsafe` in two languages.
+- **Reading `JS_ComputeMemoryUsage` when the error is caught.** Rejected: the frames that held the memory are
+  freed by then.
+- **Matching `out of memory` in the message.** Rejected: a script can throw it.
+- **Mapping `ExcType::MemoryError` for Python.** Rejected: the runner would attest a code the script chose, and
+  a catch-and-marker wrapper fails because the real error is uncatchable and the script can call the marker.
+
+## Consequences
+
+- A JavaScript verb that exhausts the heap, default or capped, gets `507` `memory-limit`. Both bands move together,
+  so ADR-0171's one rule holds. A script that catches the failure and recovers still succeeds.
+- The heap cap is slightly stricter than before, since the count includes block headers and the arena's slabs. A
+  test pins the heap at 24 MiB and 8 MiB within the same ranges, and the 1 MiB floor and ADR-0171 D9's measured
+  inputs still pass.
+- An embedder re-pins the runner to get the code; the runner's hash changes. restactd gets it for verbs deployed
+  after the new runner.
+- Conformance gains `CORE/LIM-05` (Should; skipped without a JavaScript tier): a script that retains distinct
+  1 MiB strings under `mem_mb=16` answers `507` `memory-limit`. It is a Should because the draft names the memory
+  limit but not a script engine's heap; a Must needs a draft sentence.
+
+## Channel reach
+
+HTTP API: `422` becomes `507` for JS heap exhaustion. The `restact mcp` bridge relays the code unchanged.
+Discovery and the OpenAPI document are unchanged. The JavaScript guide, the language-tier page, the
+troubleshooting `507` row, the runner README and two plugin cheat-sheets carry the new rule.
+
+## Residual risk
+
+- A runner-minted `memory-limit`, like a runner-minted `cpu-budget`, shares two gaps outside this change: a
+  refused setter can beat it where ADR-0161 says the limit wins, and telemetry counts it as a verb error
+  (restactd#1634).
+- The Python runner still answers `422` at its soft cap (D7).
+- The false `507` of D5.
+
+## References
+
+ADR-0024 (the runner), ADR-0147 (attested codes), ADR-0161 (HTTP mode), ADR-0171 (the heap cap and D4).

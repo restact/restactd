@@ -282,6 +282,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/LIM-01",
     "CORE/LIM-02",
     "CORE/LIM-04",
+    "CORE/LIM-05",
     "CORE/METH-01",
     "CORE/METH-02",
     "CORE/METH-03",
@@ -850,7 +851,7 @@ fn the_reserved_name_checks_are_core() {
 /// and recommends a compute limit in a deterministic unit.)
 #[test]
 fn the_limit_checks_are_core_limits() {
-    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04"] {
+    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04", "CORE/LIM-05"] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Core, "Resource Limits"), "{id}");
     }
