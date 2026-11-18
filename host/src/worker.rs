@@ -195,9 +195,8 @@ fn print_test_probe() {
 pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
-    // A worker is the disposable process the OOM killer should take first, as the compile child is. The write
-    // comes before the process turns non-dumpable (its /proc files are then root-owned and refuse it) and before
-    // the domain applies (which makes /proc read-only).
+    // The OOM killer takes a worker first, as it does the compile child. Written before the process turns
+    // non-dumpable, since a non-dumpable process cannot write its own `oom_score_adj` (ADR-0177 D7, ADR-0178).
     #[cfg(target_os = "linux")]
     let _ = std::fs::write("/proc/self/oom_score_adj", b"1000");
     // Non-dumpable before anything is read, stdin included (ADR-0178).

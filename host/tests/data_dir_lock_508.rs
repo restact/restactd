@@ -537,15 +537,14 @@ fn children_of(parent: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Boots a host with a verb that spins to its wall budget and waits until a worker is running it.
-fn host_with_a_spinning_worker(d: &Path, runner: &Path) -> (Host, Vec<u32>) {
-    let env = [
-        ("RESTACT_ISOLATION", "process"),
-        // Dumpable, so the test can read /proc/<pid>/fd and /proc/<pid>/task of the server and its workers.
-        ("RESTACT_PARENT_DUMPABLE", "1"),
-        ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
-        CONFINE_BEST_EFFORT,
-    ];
+/// Boots a host with a verb that spins to its wall budget and waits until a worker is running it. `dumpable` opts
+/// the server and its workers out of non-dumpability, which a test needs to read their `/proc/<pid>/fd`; the
+/// `stat` files this helper waits on stay readable either way.
+fn host_with_a_spinning_worker(d: &Path, runner: &Path, dumpable: bool) -> (Host, Vec<u32>) {
+    let mut env = vec![("RESTACT_ISOLATION", "process"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()), CONFINE_BEST_EFFORT];
+    if dumpable {
+        env.push(("RESTACT_PARENT_DUMPABLE", "1"));
+    }
     let a = boot(d, &env);
     assert_eq!(a.deploy_js_with_fuel("spin/1:burn", 15000, 100_000_000_000, "function invoke(i){ while(true){} }"), 201);
     let url = format!("{}/v1/spin/1:burn", a.base);
@@ -569,7 +568,7 @@ fn host_with_a_spinning_worker(d: &Path, runner: &Path) -> (Host, Vec<u32>) {
 fn case4_a_worker_holds_no_descriptor_for_the_data_dir_lock() {
     let runner = require_js_runner!();
     let d = private_tempdir::private_tempdir();
-    let (a, workers) = host_with_a_spinning_worker(d.path(), &runner);
+    let (a, workers) = host_with_a_spinning_worker(d.path(), &runner, true);
     let lock = std::fs::canonicalize(lock_path(d.path())).unwrap();
     let holders_of = |pid: u32| -> Vec<std::path::PathBuf> {
         let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap_or_else(|e| panic!("cannot inspect the descriptors of {pid}: {e}"));
@@ -593,7 +592,7 @@ fn case4_workers_die_with_a_killed_parent_and_a_new_host_takes_the_directory() {
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
         CONFINE_BEST_EFFORT,
     ];
-    let (mut a, workers) = host_with_a_spinning_worker(d.path(), &runner);
+    let (mut a, workers) = host_with_a_spinning_worker(d.path(), &runner, false);
     a.crash_and_wait();
     let killed = Instant::now();
     let deadline = killed + Duration::from_secs(5);

@@ -175,6 +175,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/worker.rs", r#"eprintln!("{P} threads="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} fds="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} read {path}: "#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     (
         "src/telemetry.rs",

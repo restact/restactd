@@ -494,9 +494,6 @@ const WORKER_INHERITED: &[&str] = &[
     "RUST_LOG",
     "RUST_BACKTRACE",
     "TZ",
-    // The CA roots of a PostgreSQL TLS handshake.
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
     // Engine behaviour the worker builds from its own environment and that must match the parent's.
     "RESTACT_CONSISTENCY",
     "RESTACT_LIFECYCLE_HOOKS",
@@ -592,6 +589,9 @@ const WORKER_NEVER: &[&str] = &[
     "RESTACT_COMPILE_CPU_SECONDS",
     "RESTACT_COMPILE_CONCURRENCY",
     "RESTACT_COMPILE_ALLOW_UNENFORCED",
+    // PostgreSQL TLS verifies against bundled roots, so a worker reads no trust store and Landlock grants none.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 
 #[cfg(test)]
@@ -5757,6 +5757,8 @@ mod tests {
         ("OIDC_CLIENT_SECRET", "canary-oidc"),
         ("GITHUB_TOKEN", "canary-gh"),
         ("KUBECONFIG", "/canary/kubeconfig"),
+        ("SSL_CERT_FILE", "/canary/ca.pem"),
+        ("SSL_CERT_DIR", "/canary/certs"),
         ("SSH_AUTH_SOCK", "/canary/agent.sock"),
         ("RESTACT_JWT_SECRET", "canary-jwt"),
         ("RESTACT_OIDC_AUDIENCE", "canary-aud"),
@@ -5843,8 +5845,6 @@ mod tests {
                 ("RUST_LOG", "warn"),
                 ("RUST_BACKTRACE", "0"),
                 ("TZ", "UTC"),
-                ("SSL_CERT_FILE", "/canary/ca.pem"),
-                ("SSL_CERT_DIR", "/canary/certs"),
                 ("RESTACT_DEMO_NATIVE", "1"),
             ],
         ) else {
@@ -5854,8 +5854,6 @@ mod tests {
             ("RUST_LOG", "warn"),
             ("RUST_BACKTRACE", "0"),
             ("TZ", "UTC"),
-            ("SSL_CERT_FILE", "/canary/ca.pem"),
-            ("SSL_CERT_DIR", "/canary/certs"),
             ("RESTACT_DEMO_NATIVE", "1"),
             ("RESTACT_WORKER", "1"),
             ("RESTACT_DATA_DIR", data_dir.as_str()),
@@ -6332,13 +6330,13 @@ mod tests {
         ("RESTACT_CHECKPOINT_DIR", "only the serving parent checkpoints"),
         ("RESTACT_COMPILE_ALLOW_UNENFORCED", "a worker compiles in a child under the limits the parent sends on stdin"),
         ("RESTACT_COMPILE_CACHE_DIR", "the cache root travels in the request, never the environment"),
-        ("RESTACT_CONFINE_PROBE_CHILD", "the parent sets it on its boot probe child alone, whose environment is otherwise empty; a worker never holds it"),
         ("RESTACT_COMPILE_CACHE_KEY_FILE", "the cache key travels in the request; a worker never reads the key file"),
         ("RESTACT_COMPILE_CACHE_MAX_BYTES", "the cap travels in the request"),
         ("RESTACT_COMPILE_CHILD", "marks a compile child, which the parent starts with its own cleared environment; a worker must never carry it"),
         ("RESTACT_COMPILE_CONCURRENCY", "the pool size travels in the request"),
         ("RESTACT_COMPILE_CPU_SECONDS", "the compile limit travels in the request"),
         ("RESTACT_COMPILE_MAX_MEMORY_MB", "the compile limit travels in the request"),
+        ("RESTACT_CONFINE_PROBE_CHILD", "the parent sets it on its boot probe child alone, whose environment is otherwise empty; a worker never holds it"),
         ("RESTACT_DURABLE_EVENTS", "only the serving parent opens the durable event log"),
         ("RESTACT_EGRESS_ALLOW", "the worker's own read finds nothing; the parent hands over the resolved connector prefix"),
         ("RESTACT_EGRESS_ALLOW_LOOPBACK", "mediated_call runs only in the server"),

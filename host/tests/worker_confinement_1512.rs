@@ -253,3 +253,42 @@ fn a_filter_that_installs_is_named_on_the_boot_line() {
     let line = worker_line(&log).unwrap_or_else(|| panic!("no boot line; log: {log}"));
     assert!(line.to_lowercase().contains("seccomp"), "the boot line says the socket filter is on, so the network claim reads exactly: {line}");
 }
+
+/// A worker whose recorded spawner is not its parent exits 1 with the refusal on stderr and nothing on stdout: the
+/// check is what stops a request replayed by some other process from running a verb with the server gone. It
+/// comes before the store, the runner and the verb, so the worker needs none of them.
+#[test]
+fn a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
+        .env("RESTACT_ANCESTRY_GUARD", "off")
+        .env("RESTACT_WASI_MAX_RANDOM_BYTES", "65536")
+        .env("RESTACT_WASI_MAX_HANDLES", "10000")
+        .env("RESTACT_WASI_MAX_POLL_LIST", "10000")
+        .env("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536")
+        .env("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096")
+        .env("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn restactd as a worker");
+    let wire = serde_json::json!({
+        "root": "w/1:touch",
+        "input_b64": "",
+        "principal": null,
+        "required": null,
+        "parent_pid": std::process::id() + 1,
+        "confinement": "skip",
+    });
+    child.stdin.take().expect("worker stdin").write_all(wire.to_string().as_bytes()).expect("write WireRequest");
+    let out = child.wait_with_output().expect("worker exits");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "the worker must refuse with the boot-refusal status; stderr:\n{stderr}");
+    assert!(stderr.contains("the server that spawned this worker has exited"), "the refusal must say why; stderr:\n{stderr}");
+    assert!(out.stdout.is_empty(), "a refusing worker writes nothing to stdout; got {:?}", String::from_utf8_lossy(&out.stdout));
+}
