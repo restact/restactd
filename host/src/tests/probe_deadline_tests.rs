@@ -10,8 +10,8 @@
 //! FAILS the cell rather than hanging the suite. Run without `RESTACT_DATABASE_URL`: a
 //! process-isolation worker inherits it.
 //!
-//! The verb cells need the obj-probe artifact (and, for JavaScript, the js-runner); they skip with a
-//! note when it is absent and panic under `RESTACT_REQUIRE_DEMO=1` / `RESTACT_REQUIRE_JS=1`.
+//! The verb cells need the obj-probe artifact (and, for a script, the js-runner or py-runner); they skip
+//! with a note when it is absent and panic under `RESTACT_REQUIRE_DEMO=1` / `_JS=1` / `_PY=1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -36,6 +36,7 @@ use crate::wasm_exec::{DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 const JS_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
+const PY_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
 const CHILDREN: usize = 10;
 /// How long a read of `c0`'s FIFO is held before it is answered: past every deadline below.
 const WRITE_C0_AT: Duration = Duration::from_millis(600);
@@ -333,26 +334,36 @@ struct Cell {
     atomic: bool,
 }
 
-fn opts(js: bool) -> DeployOptions {
+fn opts(media: Option<&str>) -> DeployOptions {
     let mut o = wait_opts();
     o.grant_data = true;
     o.policy = crate::policy::Policy::default_for("alice");
-    if js {
-        o.source_media_type = "text/javascript".to_string();
+    if let Some(m) = media {
+        o.source_media_type = m.to_string();
     }
     o
 }
+
+const JS: &str = "text/javascript";
+const PY: &str = "text/x-python";
 
 /// Deploy `verb` (obj-probe, or the JS `src`), seed `p/c0..c9` as alice's, hold their reads, and run
 /// `input`, which creates `p`. Returns the outcome, the elapsed time, whether `c0`'s write fired and
 /// whether `p` exists afterwards.
 fn run_creating(what: &'static str, cell: Cell, js_src: Option<&'static str>, input: &'static str) -> Option<Out> {
-    let wasm = match js_src {
+    run_creating_in(what, cell, js_src.map(|s| (JS, s)), input)
+}
+
+/// `run_creating` with a script of either tier: `(media type, source)`.
+fn run_creating_in(what: &'static str, cell: Cell, script: Option<(&'static str, &'static str)>, input: &'static str) -> Option<Out> {
+    let wasm = match script {
         None => Some(read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo)?),
         Some(_) => None,
     };
-    let runner = match js_src {
-        Some(_) => Some(read_artifact(JS_REL, "js-runner.wasm", crate::tests::require_artifact::Artifact::Js)?),
+    let runner = match script {
+        Some((JS, _)) => Some((JS, read_artifact(JS_REL, "js-runner.wasm", crate::tests::require_artifact::Artifact::Js)?)),
+        Some((PY, _)) => Some((PY, read_artifact(PY_REL, "py_runner.wasm", crate::tests::require_artifact::Artifact::Py)?)),
+        Some((m, _)) => panic!("no runner for {m}"),
         None => None,
     };
     let bin = if cell.process {
@@ -381,19 +392,19 @@ fn run_creating(what: &'static str, cell: Cell, js_src: Option<&'static str>, in
             let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
             pe.set_exe(bin);
             pe.set_worker_timeout_ms(10_000);
-            if let Some(r) = &runner {
-                pe.register_script_runtime("text/javascript", r).expect("register js runner");
+            if let Some((m, r)) = &runner {
+                pe.register_script_runtime(m, r).expect("register the runner");
             }
             Arc::new(pe)
         } else {
-            if let Some(r) = &runner {
-                inner.register_script_runtime("text/javascript", r).expect("register js runner");
+            if let Some((m, r)) = &runner {
+                inner.register_script_runtime(m, r).expect("register the runner");
             }
             Arc::new(inner)
         };
-        match (&wasm, js_src) {
-            (Some(w), _) => exec.deploy("wl:mk", w, opts(false)).expect("deploy obj-probe"),
-            (None, Some(src)) => exec.deploy_source("wl:mk", src.as_bytes(), opts(true)).expect("deploy js"),
+        match (&wasm, script) {
+            (Some(w), _) => exec.deploy("wl:mk", w, opts(None)).expect("deploy obj-probe"),
+            (None, Some((m, src))) => exec.deploy_source("wl:mk", src.as_bytes(), opts(Some(m))).expect("deploy the script"),
             (None, None) => unreachable!("a cell has a wasm or a script"),
         };
         let saved = to_fifos(&d, &paths);
@@ -464,7 +475,7 @@ fn a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value() 
         let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
         exec.set_ancestry_guard(AncestryGuard::Objects);
         exec.set_atomic_invocation(atomic);
-        exec.deploy("wl:mk", &wasm, opts(false)).expect("deploy obj-probe");
+        exec.deploy("wl:mk", &wasm, opts(None)).expect("deploy obj-probe");
         let out = exec
             .invoke("wl:mk", Some(VerbKind::Action), &alice(), b"multi\nsetat q k v\nsetat r k w".to_vec())
             .unwrap_or_else(|e| panic!("{n}: a claim is a value the guest catches, got {e:?}"));
@@ -494,6 +505,50 @@ fn a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb() {
 fn a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_times_out() {
     let Some(out) = run_creating("swallow js ok", IN_PROCESS, Some(JS_SWALLOW_AND_RETURN), "") else { return };
     assert_ends_at_wall("js catch and return", out);
+}
+
+// ---- set-subject-at writes through the same path, so it stops at the same wall ------------------
+
+/// A creating `set-subject-at` runs the ancestor-creation probe as `set-at` does, so it ends at the wall too.
+#[test]
+fn a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it() {
+    for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
+        let Some(out) = run_creating("set-subject-at probe wall", cell, None, "setsubjectat p k") else { return };
+        assert_ends_at_wall(&format!("set-subject-at, {n}"), out);
+    }
+}
+
+#[test]
+fn a_creating_set_subject_at_ends_at_the_wall_under_process_isolation() {
+    let Some(out) = run_creating("set-subject-at probe wall, isolated", ISOLATED, None, "setsubjectat p k") else { return };
+    assert_ends_at_wall("set-subject-at, process isolation", out);
+}
+
+#[test]
+fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb() {
+    for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
+        let Some(out) = run_creating("swallow set-subject-at wasm", cell, None, "multi\nsetsubjectat p k\nsetsubjectat p j\ntrap") else { return };
+        assert_ends_at_wall(&format!("multi swallow set-subject-at, {n}"), out);
+    }
+}
+
+const JS_SUBJECT_RETHROW: &str = r#"function invoke(i){ try { obj.setSubjectAt("p","k"); } catch (e) { throw new Error("swallowed:" + String(e && e.message)); } return "returned"; }"#;
+const PY_SUBJECT_SWALLOW: &str = "def invoke(i):\n    try:\n        obj.set_subject_at('p', 'k')\n    except Exception as e:\n        raise Exception('swallowed:' + str(e))\n    return 'returned'\n";
+
+#[test]
+fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb() {
+    for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
+        let Some(out) = run_creating("swallow set-subject-at js", cell, Some(JS_SUBJECT_RETHROW), "") else { return };
+        assert_ends_at_wall(&format!("js set-subject-at catch and rethrow, {n}"), out);
+    }
+}
+
+#[test]
+fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb() {
+    for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
+        let Some(out) = run_creating_in("swallow set-subject-at py", cell, Some((PY, PY_SUBJECT_SWALLOW)), "") else { return };
+        assert_ends_at_wall(&format!("python set-subject-at catch and rethrow, {n}"), out);
+    }
 }
 
 // ---- over HTTP: commit time and the data plane --------------------------------------------------
