@@ -161,28 +161,46 @@ pub(crate) struct BootKey {
 /// refuses a boot whose mode differs from the recorded one, before any key row is read; the configured mode is
 /// recorded once the boot is accepted.
 pub(crate) fn resolve_boot_key(store: &dyn crate::store::Store, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {
-    let io = |e: std::io::Error| format!("identity mode: {e}");
     let want = IdentityMode::of(disclose_real);
     // `holds_data` is read first: a node of this build stores the key before it writes data, so data seen
     // before the key read implies a key.
-    let data = store.holds_data().map_err(io)?;
-    let recorded = store.identity_mode().map_err(io)?;
+    let data = store.holds_data().map_err(|e| format!("identity key: {e}"))?;
+    let recorded = store.identity_mode().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            // The record is there but unreadable as a mode; only the operator knows which mode the data was written under.
+            format!("identity mode: {e}. Stop the server and run `restactd identity-key mode <pairwise|real>` to record the mode this store's data was written under")
+        } else {
+            format!("identity mode: {e}")
+        }
+    })?;
+    let io = |e: std::io::Error| format!("identity mode: {e}");
     if let (true, Some(was)) = (data, recorded) {
         if was != want {
-            return Err(format!(
-                "identity mode: this store's data was written under the {was} identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for {want}. \
-                 Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run \
-                 `restactd identity-key mode {want}`, which changes every identifier verbs read.",
-                was = was.as_str(),
-                want = want.as_str(),
-            ));
+            return Err(mode_mismatch(was, want));
         }
     }
     let boot = resolve_key_rows(store, data, disclose_real, fresh)?;
-    if recorded != Some(want) {
+    if recorded.is_none() {
+        // Insert-if-absent, so two nodes first-booting under different settings cannot both record: the loser
+        // refuses and the winner's record stands.
+        let won = store.claim_identity_mode(want).map_err(io)?;
+        if won != want {
+            return Err(mode_mismatch(won, want));
+        }
+    } else if recorded != Some(want) {
         store.put_identity_mode(want).map_err(io)?;
     }
     Ok(boot)
+}
+
+fn mode_mismatch(was: IdentityMode, want: IdentityMode) -> String {
+    format!(
+        "identity mode: this store's data was written under the {was} identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for {want}. \
+         Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run \
+         `restactd identity-key mode {want}`, which changes every identifier verbs read.",
+        was = was.as_str(),
+        want = want.as_str(),
+    )
 }
 
 fn resolve_key_rows(store: &dyn crate::store::Store, data: bool, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {

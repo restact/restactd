@@ -31,13 +31,13 @@ fn url_with_db(url: &str, db: &str) -> String {
     }
 }
 
-fn node(url: &str) -> Arc<dyn Store> {
+pub(crate) fn node(url: &str) -> Arc<dyn Store> {
     let backend = super::test_support::backend(url).expect("connect postgres");
     Arc::new(super::store::PgStore::from_backend_with_object_cap(backend, None))
 }
 
 /// Run `body` against a store over a fresh scratch database, dropping it afterwards.
-async fn with_scratch(what: &str, body: impl FnOnce(String)) {
+pub(crate) async fn with_scratch(what: &str, body: impl FnOnce(String)) {
     let Some(base) = url(what) else { return };
     let _scope = super::test_support::scope_for(3, super::test_support::MAX_EXTRA_LOCKERS);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -51,6 +51,17 @@ async fn with_scratch(what: &str, body: impl FnOnce(String)) {
     if let Err(p) = r {
         std::panic::resume_unwind(p);
     }
+}
+
+/// Take the `identity_mode` table away, as a database an upgrade has not migrated yet lacks it.
+pub(crate) fn drop_identity_mode_table(url: &str) {
+    let url = url.to_string();
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async move {
+            let mut c = super::test_support::raw_connect(&url).await.expect("scratch connection");
+            c.execute(sqlx::raw_sql("DROP TABLE identity_mode")).await.expect("drop identity_mode");
+        })
+    });
 }
 
 fn attrs() -> Attrs {
@@ -163,6 +174,31 @@ async fn pg_boot_with_data_and_no_recorded_mode_writes_the_configured_mode() {
         s.put_identity_key_id(&key_id(&KA)).unwrap();
         resolve_boot_key(s.as_ref(), false, &[0xC3u8; 32]).unwrap_or_else(|e| panic!("a database from before the mode runs: {e}"));
         assert_eq!(s.identity_mode().unwrap(), Some(Pairwise), "the mode is learned");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_claim_identity_mode_is_insert_if_absent_and_the_loser_reads_the_winners_mode() {
+    with_scratch("pg_claim_identity_mode_is_insert_if_absent_and_the_loser_reads_the_winners_mode", |u| {
+        let (a, b) = (node(&u), node(&u));
+        assert_eq!(a.claim_identity_mode(Pairwise).unwrap(), Pairwise, "the first claim records");
+        assert_eq!(b.claim_identity_mode(Real).unwrap(), Pairwise, "the second gets the winner's mode back");
+        assert_eq!(b.identity_mode().unwrap(), Some(Pairwise), "and does not overwrite it");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_data_with_no_record_adopts_the_first_claim_and_the_other_setting_then_refuses() {
+    with_scratch("pg_data_with_no_record_adopts_the_first_claim_and_the_other_setting_then_refuses", |u| {
+        let s = node(&u);
+        s.put_attrs("things/1", &attrs()).unwrap();
+        s.put_identity_key(&KA, false).unwrap();
+        s.put_identity_key_id(&key_id(&KA)).unwrap();
+        resolve_boot_key(s.as_ref(), false, &[0xC3u8; 32]).unwrap_or_else(|e| panic!("the first boot adopts its mode: {e}"));
+        let e = resolve_boot_key(node(&u).as_ref(), true, &[0xC3u8; 32]).err().expect("the other setting refuses over data");
+        assert!(e.contains("identity-key mode"), "{e}");
     })
     .await;
 }

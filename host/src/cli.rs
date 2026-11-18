@@ -337,7 +337,13 @@ fn run_identity_key_mode(mode: ModeArg) -> std::process::ExitCode {
     };
     let name = mode.as_str();
     let (code, msg) = match identity_key::run_mode(mode) {
-        Ok(identity_key::ModeDone::Switched) => (0, format!("switched the identity mode to {name}; every identifier verbs read has changed")),
+        Ok(identity_key::ModeDone::Switched) => {
+            let setting = match mode {
+                crate::identity::IdentityMode::Real => "RESTACT_IDENTITY_DISCLOSE_REAL=1",
+                crate::identity::IdentityMode::Pairwise => "RESTACT_IDENTITY_DISCLOSE_REAL unset or 0",
+            };
+            (0, format!("switched the identity mode to {name}; every identifier verbs read has changed. Start the server with {setting}"))
+        }
         Ok(identity_key::ModeDone::Already) => (3, format!("the identity mode is already {name}; nothing changed")),
         Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
     };

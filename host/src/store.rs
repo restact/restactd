@@ -2038,6 +2038,17 @@ pub trait Store: Send + Sync {
     /// Record the identity mode: an upsert.
     fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()>;
 
+    /// Record `mode` only if none is recorded, and return the mode on record afterwards: `mode` for the node that
+    /// recorded it, the winner's for one that lost. Two nodes first-booting under different settings must not both
+    /// win. The default is read-then-write, which holds where one process owns the store (Mem, and Fs under the
+    /// data-directory lock); PostgreSQL overrides it with an atomic insert.
+    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<crate::identity::IdentityMode> {
+        match self.identity_mode()? {
+            Some(recorded) => Ok(recorded),
+            None => self.put_identity_mode(mode).map(|()| mode),
+        }
+    }
+
     /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
     /// by pairwise subjects can live. Registrations, grants and blobs alone cannot.
     fn holds_data(&self) -> io::Result<bool> {
@@ -4776,7 +4787,7 @@ impl Store for FsStore {
     }
     fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
         // Same bounded, no-symlink read as the key id: a planted file can neither redirect nor flood it.
-        let bad = |why: &str| io::Error::other(format!("{IDENTITY_MODE_FILE} {why}"));
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{IDENTITY_MODE_FILE} {why}"));
         match crate::datadir_lock::open_regular(&self.root_dir().join(IDENTITY_MODE_FILE)) {
             Ok(f) => {
                 let mut b = Vec::new();
@@ -8155,6 +8166,32 @@ mod tests {
             std::fs::write(dir.path().join(IDENTITY_MODE_FILE), bytes).unwrap();
             assert!(store.identity_mode().is_err(), "{what} must be refused, not read as absent");
         }
+    }
+
+    #[test]
+    fn claim_identity_mode_records_if_absent_and_returns_the_recorded_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<(&str, Box<dyn Store>)> = vec![("mem", Box::new(MemStore::new())), ("fs", Box::new(FsStore::open(dir.path()).unwrap()))];
+        for (what, store) in stores {
+            assert_eq!(store.claim_identity_mode(Pairwise).unwrap(), Pairwise, "{what}: the first claim records its mode");
+            assert_eq!(store.identity_mode().unwrap(), Some(Pairwise), "{what}");
+            assert_eq!(store.claim_identity_mode(Real).unwrap(), Pairwise, "{what}: a later claim gets the recorded mode back");
+            assert_eq!(store.identity_mode().unwrap(), Some(Pairwise), "{what}: and changes nothing");
+        }
+    }
+
+    #[test]
+    fn identity_mode_fs_names_a_malformed_file_as_invalid_data_and_an_unreadable_one_as_something_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join(IDENTITY_MODE_FILE), b"sideways").unwrap();
+        assert_eq!(store.identity_mode().unwrap_err().kind(), std::io::ErrorKind::InvalidData, "a parse failure is InvalidData");
+        std::fs::write(dir.path().join(IDENTITY_MODE_FILE), [0xFFu8, 0xFE]).unwrap();
+        assert_eq!(store.identity_mode().unwrap_err().kind(), std::io::ErrorKind::InvalidData, "so is non-UTF-8");
+        std::fs::remove_file(dir.path().join(IDENTITY_MODE_FILE)).unwrap();
+        std::fs::create_dir(dir.path().join(IDENTITY_MODE_FILE)).unwrap();
+        let e = store.identity_mode().unwrap_err();
+        assert_ne!(e.kind(), std::io::ErrorKind::InvalidData, "a read failure is not a malformed record: {e}");
     }
 
     #[test]

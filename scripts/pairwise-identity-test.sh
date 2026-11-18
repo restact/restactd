@@ -299,10 +299,12 @@ matrix() {
   [ -n "$SNAP" ] && ok "[$LABEL] checkpoint taken ($SNAP)" || bad "[$LABEL] no snapshot in: $resp"
   stop_host
   [ -f "$W/snapshots/$SNAP/store/identity.key-id" ] && ok "[$LABEL] the snapshot carries identity.key-id" || bad "[$LABEL] snapshot lacks identity.key-id"
+  [ "$(tr -d '[:space:]' <"$W/snapshots/$SNAP/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the snapshot carries identity.mode" || bad "[$LABEL] snapshot lacks identity.mode"
   [ -n "$(find "$W/snapshots/$SNAP" -name identity.key 2>/dev/null)" ] && bad "[$LABEL] the snapshot carries the key" || ok "[$LABEL] the snapshot does not carry the key"
   R="$(fresh_dir)"
   ctl "$R" restore --from "$W/snapshots/$SNAP"; want_rc "[$LABEL] restore into a fresh directory" 0
   [ -f "$R/store/identity.key-id" ] && ok "[$LABEL] restore installed identity.key-id" || bad "[$LABEL] restore left no identity.key-id"
+  [ "$(tr -d '[:space:]' <"$R/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] restore installed identity.mode" || bad "[$LABEL] restore left no identity.mode"
   refuses "[$LABEL] the restored store with no key refuses (lost)" 'identity key that is missing' "$R"
   cp -p "$SEED/identity.key" "$R/identity.key"
   runs "[$LABEL] the restored store boots once the key is placed" "$R"
@@ -318,6 +320,7 @@ matrix() {
   code "[$LABEL] a write before the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"1"}' "$B/v1/rst/one"
   code "[$LABEL] POST /admin/reset" 200 -X POST -H "Authorization: Bearer $WIZ" "$B/admin/reset"
   [ -f "$W/store/identity.key-id" ] && ok "[$LABEL] the reset kept identity.key-id" || bad "[$LABEL] the reset removed identity.key-id"
+  [ "$(tr -d '[:space:]' <"$W/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the reset kept identity.mode" || bad "[$LABEL] the reset removed identity.mode"
   code "[$LABEL] a write after the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"2"}' "$B/v1/rst/two"
   resp="$(curl -gs -X POST -H "Authorization: Bearer $WIZ" "$B/admin/checkpoint")"
   SNAP="$(printf '%s' "$resp" | sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p')"

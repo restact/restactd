@@ -2,7 +2,7 @@
 //! the offline acts that give a store its identity key and switch the mode its data is read under. Neither
 //! prints the key. Exit codes for `create`: 0 created or replaced, 1 a key id is recorded but the key is gone,
 //! 2 usage or no store, 3 a key is already present, 6 busy (see `acquire_offline`). For `mode`: 0 switched,
-//! 1 pairwise with no key, 2 usage or no store, 3 already that mode, 6 busy.
+//! 1 pairwise with no key or an unreadable record, 2 usage or no store, 3 already that mode, 6 busy.
 
 use super::checkpoint::{data_dir, fail};
 use super::healthcheck::Failure;
@@ -53,7 +53,8 @@ fn with_store<T>(
         super::checkpoint::check_offline_root(&dir, doing, who)?;
     }
     let _lock = acquire_offline(&dir, "identity-key", &FlockProbe).map_err(|e| {
-        // `Unsupported` is 3 on the lock, which here means "key already present".
+        // `Unsupported` is 3 on the lock, which these commands use for "key already present" (`create`) and
+        // "already that mode" (`mode`).
         fail(if e.exit_code() == 6 { 6 } else { 1 }, e.to_string())
     })?;
     let store = FsStore::open(fs_store_root(&dir))
@@ -66,8 +67,9 @@ fn with_store<T>(
 fn open_pg<T>(f: impl FnOnce(&dyn Store) -> Result<T, Failure>) -> Result<T, Failure> {
     use std::io::ErrorKind::{InvalidData, InvalidInput};
     let url = crate::env_opt("RESTACT_DATABASE_URL").unwrap_or_default();
-    // Connects as `restactd audit` does and migrates nothing, so it works on a database an upgrade has not
-    // migrated yet; the docs say to stop every node first.
+    // Connects as `restactd audit` does and migrates nothing, so `create` works on a database an upgrade has not
+    // migrated yet; `mode` needs the `identity_mode` table and says so when it is missing. The docs say to stop
+    // every node first.
     match crate::pg::connect_audit(&url) {
         Ok(b) => f(b.store.as_ref()),
         Err(e) => {
@@ -105,8 +107,13 @@ fn apply(store: &dyn Store, replace: bool) -> Result<Done, Failure> {
 
 fn apply_mode(store: &dyn Store, mode: IdentityMode) -> Result<ModeDone, Failure> {
     let io = |e: std::io::Error| fail(1, format!("identity mode: {e}"));
-    if store.identity_mode().map_err(io)? == Some(mode) {
-        return Ok(ModeDone::Already);
+    // A record that fails to parse is the thing this command repairs, so it is overwritten; one that fails to be
+    // read (permissions, a directory in its place) is left for the operator.
+    match store.identity_mode() {
+        Ok(Some(recorded)) if recorded == mode => return Ok(ModeDone::Already),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+        Err(e) => return Err(io(e)),
     }
     // A pairwise store with no key would boot into a refusal (or run keyless), so the switch is refused here.
     if mode == IdentityMode::Pairwise && store.load_identity_key().map_err(io)?.is_none() {
@@ -114,4 +121,44 @@ fn apply_mode(store: &dyn Store, mode: IdentityMode) -> Result<ModeDone, Failure
     }
     store.put_identity_mode(mode).map_err(io)?;
     Ok(ModeDone::Switched)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod pg_tests {
+    use super::*;
+    use crate::identity::IdentityMode::{Pairwise, Real};
+
+    const KEY: [u8; 32] = [0x5A; 32];
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_mode_switches_reports_already_and_refuses_pairwise_without_a_key() {
+        crate::pg::identity_key_tests::with_scratch("pg_mode_switches_reports_already_and_refuses_pairwise_without_a_key", |u| {
+            let s = crate::pg::identity_key_tests::node(&u);
+            let refused = apply_mode(s.as_ref(), Pairwise).err().expect("pairwise with no key is refused");
+            assert_eq!((refused.code, refused.msg.contains("identity-key create")), (1, true), "{}", refused.msg);
+            assert!(s.identity_mode().unwrap().is_none(), "a refusal records nothing");
+
+            assert!(matches!(apply_mode(s.as_ref(), Real), Ok(ModeDone::Switched)), "real needs no key");
+            assert_eq!(s.identity_mode().unwrap(), Some(Real));
+            assert!(matches!(apply_mode(s.as_ref(), Real), Ok(ModeDone::Already)));
+
+            s.put_identity_key(&KEY, false).unwrap();
+            assert!(matches!(apply_mode(s.as_ref(), Pairwise), Ok(ModeDone::Switched)), "with a key, pairwise switches");
+            assert_eq!(crate::pg::identity_key_tests::node(&u).identity_mode().unwrap(), Some(Pairwise), "another node sees it");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_mode_on_a_database_without_the_identity_mode_table_says_to_start_a_node_once() {
+        crate::pg::identity_key_tests::with_scratch("pg_mode_on_a_database_without_the_identity_mode_table_says_to_start_a_node_once", |u| {
+            let s = crate::pg::identity_key_tests::node(&u);
+            crate::pg::identity_key_tests::drop_identity_mode_table(&u);
+            let e = apply_mode(s.as_ref(), Real).err().expect("a missing table is refused");
+            assert_eq!(e.code, 1, "{}", e.msg);
+            assert!(!e.msg.contains("does not exist"), "no raw driver text: {}", e.msg);
+            assert!(e.msg.contains("identity_mode") && e.msg.contains("start a restactd node"), "names the table and the remedy: {}", e.msg);
+        })
+        .await;
+    }
 }

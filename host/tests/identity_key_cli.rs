@@ -332,3 +332,35 @@ fn identity_key_mode_exits_2_with_no_store_and_on_a_bad_or_missing_mode() {
     }
     assert_eq!(mode_file(t.path()), "real", "a usage error changes nothing");
 }
+
+#[test]
+fn identity_key_mode_repairs_a_malformed_record_that_refuses_boot_and_leaves_an_unreadable_one() {
+    let t = seeded();
+    let file = t.path().join("store/identity.mode");
+    std::fs::write(&file, b"sideways").unwrap();
+    let refused = try_boot(t.path(), false).expect_err("a malformed record refuses boot");
+    assert!(refused.contains("identity-key mode"), "the refusal names the repair: {refused}");
+
+    let o = mode(t.path(), "pairwise");
+    assert_eq!(o.code, 0, "a record that fails to parse is overwritten: {}", o.dump());
+    assert_eq!(mode_file(t.path()), "pairwise");
+    try_boot(t.path(), false).expect("after the repair, the boot runs");
+
+    // A record that cannot be read at all (here a directory) is not overwritten: the command exits 1.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let o = mode(t.path(), "real");
+    assert_eq!(o.code, 1, "{}", o.dump());
+    assert!(file.is_dir(), "an unreadable record is left as found");
+}
+
+#[test]
+fn identity_key_mode_success_line_names_the_setting_to_run_under() {
+    let t = seeded();
+    let o = mode(t.path(), "real");
+    assert_eq!(o.code, 0, "{}", o.dump());
+    assert!(o.stderr.contains("RESTACT_IDENTITY_DISCLOSE_REAL=1"), "real: {}", o.dump());
+    let o = mode(t.path(), "pairwise");
+    assert_eq!(o.code, 0, "{}", o.dump());
+    assert!(o.stderr.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && o.stderr.contains("unset"), "pairwise: {}", o.dump());
+}

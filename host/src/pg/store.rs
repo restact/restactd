@@ -41,6 +41,16 @@ use super::{to_io, PgBackend};
 /// exactly as is -- deployments really is the right noun there). See
 /// [`map_stored_row_err`] for the sibling used by every OTHER
 /// `serde_json::from_value` call site in this file.
+/// A database whose last migration predates `identity_mode` says to run a node once, not "relation does not exist".
+fn mode_table_err(e: sqlx::Error) -> io::Error {
+    match &e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("42P01") => io::Error::other(
+            "the database has no identity_mode table, so it has not been migrated by this build: start a restactd node on it once, then run this again",
+        ),
+        _ => to_io(e),
+    }
+}
+
 fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
     if e.classify() == serde_json::error::Category::Data {
         io::Error::other("invalid deployments record (schema mismatch)")
@@ -1808,9 +1818,11 @@ impl Store for PgStore {
             let got: Option<String> = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1")
                 .fetch_optional(&pool)
                 .await
-                .map_err(to_io)?;
-            got.map(|m| crate::identity::IdentityMode::parse(&m).ok_or_else(|| io::Error::other("identity_mode holds an unknown mode")))
-                .transpose()
+                .map_err(mode_table_err)?;
+            got.map(|m| {
+                crate::identity::IdentityMode::parse(&m).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
+            })
+            .transpose()
         })
     }
 
@@ -1821,8 +1833,22 @@ impl Store for PgStore {
                 .bind(mode.as_str())
                 .execute(&pool)
                 .await
-                .map_err(to_io)?;
+                .map_err(mode_table_err)?;
             Ok(())
+        })
+    }
+
+    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<crate::identity::IdentityMode> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // The read is its own statement: after a conflicting insert it sees the winner's committed row.
+            sqlx::query("INSERT INTO identity_mode (id, mode) VALUES (1, $1) ON CONFLICT (id) DO NOTHING")
+                .bind(mode.as_str())
+                .execute(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            let recorded: String = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1").fetch_one(&pool).await.map_err(mode_table_err)?;
+            crate::identity::IdentityMode::parse(&recorded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
         })
     }
 

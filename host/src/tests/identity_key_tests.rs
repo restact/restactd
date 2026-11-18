@@ -398,6 +398,26 @@ fn the_mode_check_comes_before_the_key_rows() {
 }
 
 #[test]
+fn a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_winners_record() {
+    for disclose in [false, true] {
+        let store = RacedStore::new();
+        // Another node records the other mode after this boot read "no record" and before it records its own.
+        *store.racing_mode.lock().unwrap() = Some(mode_of(!disclose));
+        let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose}: the loser must refuse"));
+        assert!(e.contains("pairwise") && e.contains("real") && e.contains("identity-key mode"), "disclose={disclose}: {e}");
+        assert_eq!(store.inner.identity_mode().unwrap(), Some(mode_of(!disclose)), "disclose={disclose}: the winner's record stands");
+    }
+}
+
+#[test]
+fn a_boot_that_races_a_node_of_the_same_mode_runs() {
+    let store = RacedStore::new();
+    *store.racing_mode.lock().unwrap() = Some(Pairwise);
+    resolve_boot_key(&store, false, &FRESH).unwrap_or_else(|e| panic!("the same mode is no conflict: {e}"));
+    assert_eq!(store.inner.identity_mode().unwrap(), Some(Pairwise));
+}
+
+#[test]
 fn a_malformed_mode_file_refuses_boot_with_and_without_data() {
     for data in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -412,6 +432,8 @@ fn a_malformed_mode_file_refuses_boot_with_and_without_data() {
         std::fs::write(dir.path().join("identity.mode"), b"sideways").unwrap();
         let e = resolve_boot_key(&store, true, &FRESH).err().unwrap_or_else(|| panic!("data={data}: a malformed mode file must refuse"));
         assert!(e.contains("identity"), "data={data}: {e}");
+        assert!(e.contains("identity-key mode"), "data={data}: the refusal names the repair command: {e}");
+        assert!(e.contains("pairwise") && e.contains("real"), "data={data}: and the two modes it takes: {e}");
         assert_eq!(std::fs::read(dir.path().join("identity.mode")).unwrap(), b"sideways", "the bad file is left as found");
     }
 }
@@ -424,11 +446,13 @@ struct RacedStore {
     inner: Arc<MemStore>,
     armed: AtomicBool,
     fired: AtomicBool,
+    /// A mode another node records right after this store's first read of the mode.
+    racing_mode: std::sync::Mutex<Option<IdentityMode>>,
 }
 
 impl RacedStore {
     fn new() -> Self {
-        Self { inner: Arc::new(MemStore::new()), armed: AtomicBool::new(true), fired: AtomicBool::new(false) }
+        Self { inner: Arc::new(MemStore::new()), armed: AtomicBool::new(true), fired: AtomicBool::new(false), racing_mode: std::sync::Mutex::new(None) }
     }
     fn tick(&self) {
         if self.armed.swap(false, Ordering::SeqCst) {
@@ -462,8 +486,15 @@ impl Store for RacedStore {
     }
     fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        let r = self.inner.identity_mode();
+        if let Some(m) = self.racing_mode.lock().unwrap().take() {
+            self.inner.put_identity_mode(m).unwrap();
+        }
+        r
+    }
     fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
+    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<crate::identity::IdentityMode> { self.inner.claim_identity_mode(mode) }
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> { self.inner.put_blob(sha256, bytes) }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> { self.inner.put_data_blob(sha256, bytes, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> { self.inner.release_blob_pins(scope, tree) }
