@@ -41,6 +41,14 @@ use super::{to_io, PgBackend};
 /// exactly as is -- deployments really is the right noun there). See
 /// [`map_stored_row_err`] for the sibling used by every OTHER
 /// `serde_json::from_value` call site in this file.
+fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
+    if e.classify() == serde_json::error::Category::Data {
+        io::Error::other("invalid deployments record (schema mismatch)")
+    } else {
+        to_io(e)
+    }
+}
+
 /// A database whose last migration predates `identity_mode` says to run a node once, not "relation does not exist".
 fn mode_table_err(e: sqlx::Error) -> io::Error {
     match &e {
@@ -48,14 +56,6 @@ fn mode_table_err(e: sqlx::Error) -> io::Error {
             "the database has no identity_mode table, so it has not been migrated by this build: start a restactd node on it once, then run this again",
         ),
         _ => to_io(e),
-    }
-}
-
-fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
-    if e.classify() == serde_json::error::Category::Data {
-        io::Error::other("invalid deployments record (schema mismatch)")
-    } else {
-        to_io(e)
     }
 }
 

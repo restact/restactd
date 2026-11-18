@@ -136,8 +136,9 @@ verb data keyed by pairwise subjects can live; registrations, grants and blobs a
 **The recorded mode.** The store also holds the mode the data was written under, `pairwise` or `real`: Fs
 `<RESTACT_DATA_DIR>/store/identity.mode` (the word and an optional newline, an optional member of `STORE_ARTIFACTS`),
 PostgreSQL a one-row table `identity_mode` (migration 0022), Mem a field. A record that is not one of the two words
-refuses boot, with data or without. The host writes the configured mode after the boot is accepted, when it differs
-from the record.
+refuses boot, with data or without. After the boot is accepted the host records the configured mode: it replaces a
+differing record, and where there is none it claims the record insert-if-absent and refuses if another node
+recorded the other mode first.
 
 **Boot resolution** (`serve()`, right after the page-token key at `host/src/server/serve.rs:270`, before the executor
 is built and before any bootstrap writes). `holds_data()` is read **first**: a node of this build always stores the key
@@ -147,8 +148,10 @@ cannot see each other's bootstrap rows without also seeing the key. The mode row
 | Store | Recorded mode | Boot |
 |---|---|---|
 | data | differs from the configured mode | refuse: this data was written under the other mode |
-| data | matches, or none recorded | continue to the key rows |
-| no data | any | continue to the key rows; the configured mode is recorded |
+| data | matches | continue to the key rows |
+| data | none recorded | continue to the key rows; claim the record as for no data |
+| no data | none recorded | continue to the key rows; claim the record insert-if-absent, refuse if another node recorded the other mode first |
+| no data | recorded | continue to the key rows; the record is replaced with the configured mode |
 
 | Store | Key | Key id | Boot |
 |---|---|---|---|
@@ -482,9 +485,10 @@ the setting:
   nodes run is under Consequences.)
 - **A flipped disclosure setting on an empty store** is not detected: a record may exist on an empty store, and a boot
   over no data replaces it with the configured mode, because nothing was written under it. A store that holds data
-  but has no record adopts the configured mode at its first boot. The record is written insert-if-absent and read
-  back, so two PostgreSQL nodes first-booting under different settings do not both win: the loser refuses and the
-  winner's record stands. A PostgreSQL node that is not restarted after `identity-key mode` keeps serving under the
+  but has no record adopts the configured mode at its first boot. A boot that read no record claims it
+  insert-if-absent and reads it back, so two PostgreSQL nodes that both read no record under different settings do
+  not both win: the loser refuses and the winner's record stands. A node that read a record on an empty database
+  replaces it, so staggered boots over an empty database can still flip. A PostgreSQL node that is not restarted after `identity-key mode` keeps serving under the
   setting it booted with; the record is read only at boot.
 
 ## References

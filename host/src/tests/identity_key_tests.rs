@@ -405,6 +405,7 @@ fn a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_wi
         *store.racing_mode.lock().unwrap() = Some(mode_of(!disclose));
         let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose}: the loser must refuse"));
         assert!(e.contains("pairwise") && e.contains("real") && e.contains("identity-key mode"), "disclose={disclose}: {e}");
+        assert!(e.contains("another node recorded") && !e.contains("written under") && !e.contains("changes every identifier"), "disclose={disclose}: the store may be empty: {e}");
         assert_eq!(store.inner.identity_mode().unwrap(), Some(mode_of(!disclose)), "disclose={disclose}: the winner's record stands");
     }
 }

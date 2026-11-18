@@ -185,7 +185,7 @@ pub(crate) fn resolve_boot_key(store: &dyn crate::store::Store, disclose_real: b
         // refuses and the winner's record stands.
         let won = store.claim_identity_mode(want).map_err(io)?;
         if won != want {
-            return Err(mode_mismatch(won, want));
+            return Err(mode_claim_lost(won, want));
         }
     } else if recorded != Some(want) {
         store.put_identity_mode(want).map_err(io)?;
@@ -199,6 +199,17 @@ fn mode_mismatch(was: IdentityMode, want: IdentityMode) -> String {
          Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run \
          `restactd identity-key mode {want}`, which changes every identifier verbs read.",
         was = was.as_str(),
+        want = want.as_str(),
+    )
+}
+
+/// The store may hold no data, so this does not say anything was written under the winner's mode.
+fn mode_claim_lost(won: IdentityMode, want: IdentityMode) -> String {
+    format!(
+        "identity mode: another node recorded the {won} identity mode first, but RESTACT_IDENTITY_DISCLOSE_REAL asks for {want}. \
+         Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the servers and run \
+         `restactd identity-key mode {want}`.",
+        won = won.as_str(),
         want = want.as_str(),
     )
 }
