@@ -54,6 +54,8 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A verb's `shape` and `shape-at` list an object's children by parent instead of listing the whole store, in all three stores, and end the invocation with `504` `timeout` once its wall-clock limit has passed, as any overrun does.
+- A verb's `query` ends the invocation with `504` `timeout` once its wall-clock limit has passed, instead of reading on to the end of its page, as any overrun does.
 - A verb that returns success after its wall-clock deadline now ends `504` `timeout`, even when the time went on host calls such as a clock wait or an object write; its buffered writes are discarded.
 - A store read fault on a budget's state or ledger row, or on an `llm` connector's record, answers `503 unavailable` instead of `budget-unconfigured` or `egress-denied`. A reconcile or release that cannot read its ledger row no longer settles the totals as if the row were absent; the reservation stays open and the expiry fold settles it at the estimate.
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
