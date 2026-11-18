@@ -16,6 +16,7 @@
 //!   - `worker confinement probe: threads=<n>`, the thread count of the process;
 //!   - `worker confinement probe: oom_score_adj=<n>`;
 //!   - `worker confinement probe: seccomp=<n>`, the `Seccomp:` mode of `/proc/self/status`;
+//!   - `worker confinement probe: fds=<n>,<n>...`, the open descriptor numbers;
 //!   - `worker confinement probe: read <path>: allowed|denied` for each path; the token `PARENT_ENVIRON` stands for
 //!     `/proc/<ppid>/environ` and is printed as written.
 //!
@@ -152,7 +153,19 @@ impl Drop for Host {
 }
 
 fn boot(dir: &Path, runner: &Path, env: &[(&str, &str)]) -> Host {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
+    boot_with(dir, runner, env, false)
+}
+
+/// `clean_fds` starts the host through `sh` with descriptors 3 to 9 closed, so a descriptor the test harness's own
+/// parent leaked (a CI runner's or `flock`'s lock file) is not mistaken for one the host passed to its workers.
+fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -> Host {
+    let mut cmd = if clean_fds {
+        let mut c = Command::new("sh");
+        c.args(["-c", "exec \"$0\" 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-", env!("CARGO_BIN_EXE_restactd")]);
+        c
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_restactd"))
+    };
     cmd.env("RESTACT_BIND", "127.0.0.1:0")
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove(VAR)
@@ -232,7 +245,7 @@ fn a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfi
         let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, &probe), ("RESTACT_PARENT_DUMPABLE", "1")]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
         assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
-        h.probe_lines_at_least(3).into_iter().filter(|l| l.starts_with("read ")).collect()
+        h.probe_lines_at_least(6).into_iter().filter(|l| l.starts_with("read ")).collect()
     };
     let off = run("off");
     assert_eq!(off.len(), 2, "an off worker still prints the probe (so the seam is live): {off:?}");
@@ -317,7 +330,20 @@ fn best_effort_without_the_filter_still_confines_the_filesystem() {
     let h = boot(d.path(), &runner, &[(VAR, "best-effort"), (SEAM, "seccomp"), (PROBE, &probe)]);
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
     assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
-    let lines = h.probe_lines_at_least(3);
+    let lines = h.probe_lines_at_least(5);
     assert_eq!(fact(&lines, "seccomp="), "0", "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("read ") && l.ends_with(": denied")), "Landlock still applies: {lines:?}");
+}
+
+/// A confined worker holds only stdin, stdout and stderr. Close-on-exec on every other descriptor the server holds
+/// (the data-directory lock above all) is what keeps an escaped worker from releasing or reusing them.
+#[test]
+fn a_confined_worker_holds_only_the_three_standard_descriptors() {
+    let Some(runner) = prerequisites() else { return };
+    let d = private_tempdir::private_tempdir();
+    let h = boot_with(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.probe_lines_at_least(4);
+    assert_eq!(fact(&lines, "fds="), "0,1,2", "a worker inherited a descriptor from the server: {lines:?}");
 }

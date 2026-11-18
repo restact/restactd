@@ -153,6 +153,19 @@ fn confine_worker(req: &process_exec::WireRequest) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The descriptor numbers this process holds, comma-separated, without the directory handle the listing itself opens.
+#[cfg(debug_assertions)]
+fn open_fds() -> String {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return "?".into() };
+    let mut fds: Vec<u32> = dir
+        .filter_map(Result::ok)
+        .filter(|e| !std::fs::read_link(e.path()).is_ok_and(|t| t.starts_with("/proc") && t.ends_with("fd")))
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    fds.sort_unstable();
+    fds.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
 /// The debug-only self-description behind [`TEST_PROBE_VAR`]: one `worker confinement probe: ` line per fact.
 #[cfg(debug_assertions)]
 fn print_test_probe() {
@@ -163,6 +176,7 @@ fn print_test_probe() {
     eprintln!("{P} threads={}", field("Threads:"));
     eprintln!("{P} oom_score_adj={}", std::fs::read_to_string("/proc/self/oom_score_adj").map(|s| s.trim().to_string()).unwrap_or_else(|_| "?".into()));
     eprintln!("{P} seccomp={}", field("Seccomp:"));
+    eprintln!("{P} fds={}", open_fds());
     for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
         let target = if path == "PARENT_ENVIRON" {
             format!("/proc/{}/environ", crate::confine::parent_pid().unwrap_or(0))
