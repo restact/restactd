@@ -92,7 +92,8 @@ test_host_adopt() { TEST_HOST_ADOPTED="$TEST_HOST_ADOPTED ${2:-$RESTACT_TEST_POR
 
 # test_host_wait_exit PID SECS [PROBE...] : 0 once a host this shell started exits by itself (status in
 # TEST_HOST_EXIT); 1 if it is still running after SECS or PROBE (a command) succeeds, and it is then killed
-# and reaped (TEST_HOST_SERVED=1 when PROBE succeeded). A short fixed poll misreads a slow boot as a start.
+# and reaped (TEST_HOST_SERVED=1 when PROBE succeeded), or if a signal ended it (TEST_HOST_EXIT above 128).
+# A short fixed poll misreads a slow boot as a start.
 # shellcheck disable=SC2034  # the TEST_HOST_* results are read by the calling suite
 test_host_wait_exit() {
   local pid="$1" bound="$2" t0=$SECONDS; shift 2
@@ -108,11 +109,14 @@ test_host_wait_exit() {
   done
   wait "$pid"; TEST_HOST_EXIT=$?
   TEST_HOST_WAITED=$((SECONDS - t0))
+  [ "$TEST_HOST_EXIT" -le 128 ]
 }
 
 # test_host_not_refused LOG : why test_host_wait_exit returned 1, with the tail of the host's LOG.
 test_host_not_refused() {
-  if [ "$TEST_HOST_SERVED" = 1 ]; then printf 'serving, did not refuse'; else printf 'still running after %s s' "$TEST_HOST_WAITED"; fi
+  if [ "$TEST_HOST_SERVED" = 1 ]; then printf 'serving, did not refuse'
+  elif [ -n "$TEST_HOST_EXIT" ]; then printf 'ended by signal %s, not a refusal' "$((TEST_HOST_EXIT - 128))"
+  else printf 'still running after %s s' "$TEST_HOST_WAITED"; fi
   printf '; log tail: %s' "$(tail -3 "$1" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
 }
 
