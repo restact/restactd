@@ -3,8 +3,9 @@ status: accepted
 summary: >-
   Verbs get object.query (feature verb-object-query): an ACL-filtered, cursor-paginated page of
   objects under a prefix with order-by, one equality predicate and a host-clamped per-call limit
-  (1000). Pure read, committed state only. The cursor is AEAD-sealed (restact#291). A verb's query
-  ends at the invocation's wall clock (restactd#1600).
+  (1000), the primitive GET /v1 uses. Pure read, committed state only. Its cursor and the GET /v1
+  pageToken are AEAD-sealed under a store-held key, bound to query and subject (restact#291).
+  Wall-clock bounded.
 ---
 # ADR-0071 — A verb-tier object query (`object.query`, feature `verb-object-query`)
 
