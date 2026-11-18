@@ -5,6 +5,8 @@
 #   fx_changelog_file PATH KIND      write a fixture CHANGELOG.md of one KIND (see below)
 #   fx_repo TMP NAME WS_VERSION KIND a work repo + bare origin, on `main`, pushed and fetched;
 #                                    prints the work repo's path
+#   fx_pins_file PATH TAG REV X A D  write a restact-pins.env: a short header and the five assignments (values verbatim)
+#   fx_pins REPO TAG REV X A D       fx_pins_file into REPO's tree, committed, pushed and fetched
 #
 # KINDs of CHANGELOG:
 #   final        empty [Unreleased], a non-empty [0.1.0] section, an older [0.0.9]
@@ -42,10 +44,28 @@ fx_changelog_file() { # PATH KIND
   } > "$f"
 }
 
+FX_PINS_REL=plugins/restact-client/mcp/restact-pins.env
+fx_pins_file() { # PATH TAG REV X86_LINUX ARM_LINUX ARM_DARWIN : the values are written as given, quoted
+  mkdir -p "$(dirname "$1")"
+  {
+    printf '# Pinned restact release for the restact-client plugin MCP bootstrap (fixture copy).\n\n'
+    printf 'RESTACT_MCP_RELEASE_TAG="%s"            # empty means no release yet\n' "$2"
+    printf 'RESTACT_MCP_RELEASE_REV="%s"\n' "$3"
+    printf 'SHA256_X86_64_UNKNOWN_LINUX_GNU="%s"\n' "$4"
+    printf 'SHA256_AARCH64_UNKNOWN_LINUX_GNU="%s"\n' "$5"
+    printf 'SHA256_AARCH64_APPLE_DARWIN="%s"\n' "$6"
+  } > "$1"
+}
+fx_pins() { # REPO TAG REV X86_LINUX ARM_LINUX ARM_DARWIN : a pins commit on main, pushed
+  fx_pins_file "$1/$FX_PINS_REL" "$2" "$3" "$4" "$5" "$6"
+  ( cd "$1" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "pins" \
+    && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+}
+
 fx_tree() { # DIR WS_VERSION KIND : a lockstep workspace the real bump-version.sh --check accepts
   local d="$1" v="$2" kind="$3" s="0.1.0" c lk
   mkdir -p "$d/host/cwasm/src" "$d/host/src" "$d/conformance/src" "$d/cli/src" "$d/sdk/rust/src" "$d/scripts/release" \
-    "$d/examples/word-count-sdk" "$d/examples/summarize-sdk" "$d/examples/clock-probe-sdk" "$d/examples/obj-probe-sdk" "$d/examples/bytes-sdk"
+    "$d/examples/word-count-sdk" "$d/examples/summarize-sdk" "$d/examples/clock-probe-sdk" "$d/examples/obj-probe-sdk" "$d/examples/bytes-sdk" "$d/examples/http-sdk"
   for c in host/cwasm host conformance cli sdk/rust; do : > "$d/$c/src/lib.rs"; done
   cat > "$d/Cargo.toml" <<TOML
 [workspace]
@@ -87,9 +107,10 @@ dependencies = [
 ]
 LOCK
   fx_changelog_file "$d/CHANGELOG.md" "$kind"
+  fx_pins_file "$d/$FX_PINS_REL" "" "" "" "" ""
   printf '[package]\nname = "restact-sdk"\nversion = "%s"\nedition = "2021"\n' "$s" > "$d/sdk/rust/Cargo.toml"
   printf '# Changelog\n\n## [Unreleased]\n\n- An SDK entry.\n' > "$d/sdk/rust/CHANGELOG.md"
-  for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-sdk examples/bytes-sdk; do
+  for lk in sdk/rust examples/word-count-sdk examples/summarize-sdk examples/clock-probe-sdk examples/obj-probe-sdk examples/bytes-sdk examples/http-sdk; do
     printf 'version = 4\n\n[[package]]\nname = "restact-sdk"\nversion = "%s"\n' "$s" > "$d/$lk/Cargo.lock"
   done
 }
@@ -101,7 +122,6 @@ fx_repo() { # TMP NAME WS_VERSION KIND -> prints the work repo path
   for s in bump-version.sh preflight.sh notes.sh; do
     [ -f "$here/$s" ] && cp "$here/$s" "$d/scripts/release/$s" && chmod +x "$d/scripts/release/$s"
   done
-  [ -f "$here/../check-release-gate.sh" ] && cp "$here/../check-release-gate.sh" "$d/scripts/check-release-gate.sh" && chmod +x "$d/scripts/check-release-gate.sh"
   git init -q --bare -b main "$tmp/$name.git"
   ( cd "$d" && git init -q -b main . && git remote add origin "$tmp/$name.git" && git add -A \
     && git -c user.name=t -c user.email=t@example.invalid commit -q -m "release $v" \

@@ -48,7 +48,7 @@ fn refuse<T>(detail: impl Into<String>) -> Result<T, Refusal> {
 }
 
 /// A field name safe to print: a verb-chosen name is echoed only when it is a short token.
-fn printable(name: &str) -> &str {
+pub(crate) fn printable(name: &str) -> &str {
     if !name.is_empty() && name.len() <= 64 && name.bytes().all(is_tchar) {
         name
     } else {
@@ -174,21 +174,23 @@ fn is_attr_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b)
 }
 
-/// Unicode category Cf plus the line and paragraph separators: a name could otherwise display as
-/// another (a right-to-left override turns `fdp.exe` around).
-fn is_format_char(c: char) -> bool {
-    matches!(c as u32,
-        0xAD | 0x600..=0x605 | 0x61C | 0x890..=0x891 | 0x6DD | 0x70F | 0x8E2 | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E
-        | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD
-        | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+/// A format character can make a name look like another (a right-to-left override turns `fdp.exe`
+/// around); Cn makes a host on an older Unicode table refuse a newer character instead of passing it.
+fn is_refused_name_char(c: char) -> bool {
+    use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
+    match c.general_category() {
+        G::Control | G::Format | G::Unassigned | G::PrivateUse | G::LineSeparator | G::ParagraphSeparator => true,
+        G::SpaceSeparator => c != ' ',
+        _ => false,
+    }
 }
 
-/// A decoded file name: at most 255 bytes, none of `/ \ " %` or a control character.
+/// A decoded file name: at most 255 bytes, none of `/ \ " %` or a character `is_refused_name_char` names.
 fn check_filename(name: &str) -> Result<(), Refusal> {
     if name.len() > 255 {
         return cd_refuse("the file name is longer than 255 bytes");
     }
-    if name.chars().any(|c| matches!(c, '/' | '\\' | '"' | '%') || c.is_control() || is_format_char(c)) {
+    if name.chars().any(|c| matches!(c, '/' | '\\' | '"' | '%') || is_refused_name_char(c)) {
         return cd_refuse("the file name holds a character that is not allowed");
     }
     Ok(())

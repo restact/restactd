@@ -1,9 +1,47 @@
 //! The host's unit-test modules. Declared here so the crate root holds production code only.
 
+/// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
+#[cfg(test)]
+pub(crate) mod listen_hyper_cap_tests;
+/// The owned accept loop's bounds.
+#[cfg(test)]
+pub(crate) mod listen_tests;
+#[cfg(test)]
+pub(crate) mod body_budget_http_tests;
+/// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
+#[cfg(test)]
+pub(crate) mod unread_body_keepalive_tests;
+#[cfg(test)]
+pub(crate) mod body_budget_tests;
+/// ADR-0170: the anonymous shares of the body budget and the in-flight permits.
+#[cfg(test)]
+pub(crate) mod body_share_classify_tests;
+#[cfg(test)]
+pub(crate) mod body_share_http_tests;
+#[cfg(test)]
+pub(crate) mod inflight_share_tests;
+#[cfg(test)]
+pub(crate) mod oidc_refresh_tests;
+#[cfg(test)]
+pub(crate) mod live_window_http_tests;
+#[cfg(test)]
+pub(crate) mod live_window_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_http_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_socket_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_tests;
+#[cfg(test)]
+pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
+pub(crate) mod object_read_shares_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
+#[cfg(test)]
+pub(crate) mod idem_lost_worker_tests;
 #[cfg(test)]
 pub(crate) mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
@@ -27,12 +65,34 @@ pub(crate) mod typed_values_tests;
 #[cfg(test)]
 pub(crate) mod store_checkpoint_tests;
 #[cfg(test)]
+pub(crate) mod store_subdir_tests;
+#[cfg(test)]
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
+#[cfg(test)]
+pub(crate) mod probe_deadline_tests;
+/// The compile child (ADR-0164): limits, driver, probe, hand-off.
+#[cfg(test)]
+pub(crate) mod compile_child_tests;
+#[cfg(test)]
+pub(crate) mod compile_deploy_tests;
+#[cfg(test)]
+pub(crate) mod compile_lazy_tests;
+#[cfg(test)]
+pub(crate) mod compile_instance_tests;
+#[cfg(test)]
+pub(crate) mod compile_iso_tests;
+#[cfg(test)]
+pub(crate) mod compile_child_calibration;
+#[cfg(test)]
+pub(crate) mod budget_read_fault_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+pub(crate) mod webhook_replay_tests;
 
 #[cfg(test)]
 pub(crate) mod require_artifact;
@@ -86,6 +146,8 @@ pub(crate) mod delegation_advert_tests;
 pub(crate) mod delegation_client_subject_tests;
 #[cfg(test)]
 pub(crate) mod fault_store_tests;
+#[cfg(test)]
+pub(crate) mod blocking_offload_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -132,6 +194,8 @@ pub(crate) mod put_create_tests;
 pub(crate) mod cron_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
+#[cfg(test)]
+pub(crate) mod verb_alias_1482_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
@@ -182,6 +246,33 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// A declared call's kind is recorded at the caller's write; the `calls` parse.
+#[cfg(test)]
+pub(crate) mod call_edge_kind_tests;
+
+// The JavaScript runner's `handle`, `request` and `response` over HTTP.
+#[cfg(test)]
+pub(crate) mod http_verb_js_tests;
+// The Python tier's `handle`, `request` and `response` (ADR-0161 D16).
+#[cfg(test)]
+pub(crate) mod http_verb_py_tests;
+
+// An HTTP verb fired by a hook, schedule or subscription, or dispatched as an accessor (ADR-0161 D15).
+#[cfg(test)]
+pub(crate) mod http_verb_entries_tests;
+
+// Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
+#[cfg(test)]
+pub(crate) mod http_verb_discovery_tests;
+
+// Webhook verification at deployment.
+#[cfg(test)]
+pub(crate) mod http_verb_verify_deploy_tests;
+
+// The webhook verifier pipeline through the host (ADR-0161 D17 to D21).
+#[cfg(test)]
+pub(crate) mod webhook_verify_tests;
+
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
 pub(crate) mod requires_features_1159_tests;
@@ -205,6 +296,12 @@ pub(crate) mod blob_write_tests;
 pub(crate) mod binary_reaction_tests;
 #[cfg(test)]
 pub(crate) mod link_at_deploy_tests;
+/// The wasm-runner's import-policy vector against restactd's own import functions.
+#[cfg(test)]
+pub(crate) mod wasm_runner_policy_tests;
+/// The wasm-runner's compiler-memory contract against restactd's own compile child.
+#[cfg(test)]
+pub(crate) mod wasm_runner_compile_parity_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
 #[cfg(test)]
 pub(crate) mod verb_section_pg_tests;
@@ -236,3 +333,37 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+
+#[cfg(test)]
+pub(crate) mod store_children_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_cost_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod wall_rig;
+
+#[cfg(test)]
+pub(crate) mod query_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod store_query_deadline_tests;
+
+/// ADR-0173: pairwise caller identity: derivation vectors, the key and its id, the boot matrix, the settings.
+#[cfg(test)]
+pub(crate) mod identity_key_tests;
+
+/// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
+#[cfg(test)]
+pub(crate) mod set_subject_tests;
+/// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
+#[cfg(test)]
+pub(crate) mod read_limiter_tests;
+pub(crate) mod sse_event_gate_tests;
+
+/// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
+#[cfg(test)]
+pub(crate) mod frames_tests;

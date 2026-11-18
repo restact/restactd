@@ -3,7 +3,6 @@
 //! schema every REST:ACT verb gets (verbs carry no schema of their own).
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
@@ -40,37 +39,26 @@ fn encode_route(route: &str) -> String {
     encoded
 }
 
-/// The single-host tool name for `route`: `encode_route` plus the M0 length-cap
-/// path — unchanged since M0 (see `truncate_if_needed`). Multi-host names go through
-/// `build_tool_name` instead, which host-prefixes and applies its own,
-/// prefix-aware length budget.
+/// The single-host tool name for `route` when nothing contests it: `encode_route`, truncated
+/// with a hash suffix past `MAX_NAME_LEN`. Multi-host names go through `build_tool_name`.
+#[cfg(test)]
 pub fn tool_name_for_route(route: &str) -> String {
-    let encoded = encode_route(route);
-    truncate_if_needed(encoded, route)
+    build_tool_name(route, None)
 }
 
-/// The MCP tool name for `route`, host-prefixed (`<host>--<encoded-route>`) when
-/// `host_name` is `Some` (multi-host mode; see `build_catalog`) — `None` is exactly
-/// `tool_name_for_route`, unchanged.
+/// The uncontested MCP tool name for `route`, host-prefixed (`<host>--<encoded-route>`) when
+/// `host_name` is `Some` (multi-host mode). `build_catalog` decides whether a name is
+/// contested and, if so, swaps it for `contested_name`.
 ///
-/// The prefix's length is subtracted from the truncation budget BEFORE truncating, so
-/// the FINAL name (prefix + body + hash suffix, when truncation kicks in) never
-/// exceeds `MAX_NAME_LEN` — reusing `tool_name_for_route`'s own fixed
-/// `TRUNCATED_PREFIX_LEN` budget here would let a host prefix push an
-/// already-at-the-cap name over 128 (a real residual: `tool_name_for_route` alone
-/// never knows a prefix is coming).
+/// The prefix counts against the length budget before truncating, so the final name never
+/// exceeds `MAX_NAME_LEN`.
 pub fn build_tool_name(route: &str, host_name: Option<&str>) -> String {
-    let Some(host_name) = host_name else {
-        return tool_name_for_route(route);
-    };
-
-    let prefix = format!("{host_name}--");
+    let prefix = host_name.map(|h| format!("{h}--")).unwrap_or_default();
     let encoded = encode_route(route);
     if prefix.chars().count() + encoded.chars().count() <= MAX_NAME_LEN {
         return format!("{prefix}{encoded}");
     }
-
-    let suffix = hash_suffix(route);
+    let suffix = format!("_{}", route_hash(route, host_name));
     let body_budget = MAX_NAME_LEN
         .saturating_sub(prefix.chars().count())
         .saturating_sub(suffix.chars().count());
@@ -79,29 +67,144 @@ pub fn build_tool_name(route: &str, host_name: Option<&str>) -> String {
 }
 
 const MAX_NAME_LEN: usize = 128;
-const TRUNCATED_PREFIX_LEN: usize = 118;
 
-/// An 8-hex-char hash of `route` (NOT the encoded name), prefixed with `_` — 9 chars
-/// total. Shared by `truncate_if_needed` (single-host) and `build_tool_name`
-/// (multi-host) so two long routes sharing an encoded prefix never collide silently
-/// under either path.
-fn hash_suffix(route: &str) -> String {
-    let mut hasher = std::hash::DefaultHasher::new();
-    route.hash(&mut hasher);
-    let hash = hasher.finish() as u32;
-    format!("_{hash:08x}")
+/// The first 16 hex characters of SHA-256 over the route, preceded by the host name and a
+/// newline in multi-host mode (neither can contain one). A fixed-width cryptographic digest:
+/// an attacker cannot search for a colliding route quickly, and the value is the same on
+/// every Rust release.
+fn route_hash(route: &str, host_name: Option<&str>) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    if let Some(host) = host_name {
+        ctx.update(host.as_bytes());
+        ctx.update(b"\n");
+    }
+    ctx.update(route.as_bytes());
+    let digest = ctx.finish();
+    digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// MCP tool names have no hard length limit in the spec, but 128 chars is a
-/// conservative bound several clients enforce in practice. Truncate to a stable
-/// prefix plus an 8-hex-char hash of the *original route* (not the encoded name) so
-/// two long routes sharing a 118-char encoded prefix don't collide silently.
-fn truncate_if_needed(encoded: String, route: &str) -> String {
-    if encoded.chars().count() <= MAX_NAME_LEN {
-        return encoded;
+/// A contested name: `base` plus `_<hash>`, trimming the base (never the hash) to stay
+/// within `MAX_NAME_LEN`. A function of the route alone, so it cannot move when other routes
+/// come and go. A truncated name already has this shape and comes back unchanged.
+fn contested_name(base: &str, hash: &str) -> String {
+    let suffix = format!("_{hash}");
+    let max_base = MAX_NAME_LEN.saturating_sub(suffix.chars().count());
+    let trimmed: String = base.chars().take(max_base).collect();
+    format!("{trimmed}{suffix}")
+}
+
+/// Whether a name already looks like a contested one: `_` then 16 lowercase hex characters.
+/// A route whose plain encoding looks like that is always suffixed itself, so it can never
+/// hold another route's contested name.
+fn ends_in_hash_suffix(name: &str) -> bool {
+    name.rsplit_once('_').is_some_and(|(_, tail)| {
+        tail.len() == 16 && tail.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// One route to name: its host, route, and whether it gets a tool at all (a verify-gated
+/// verb does not).
+struct NameEntry<'a> {
+    pub host_name: &'a str,
+    pub route: &'a str,
+    pub listed: bool,
+}
+
+/// The reserved built-in names a discovered route may never take bare.
+fn reserved_names() -> std::collections::HashSet<String> {
+    RESERVED_NAMES
+        .iter()
+        .chain(crate::mcp::admin_tools::ALL.iter())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The one naming rule, shared by `tools/list` and the deploy/delete announcements: each entry's
+/// final tool name, or `None` for an unlisted entry or one that ties with another route's name.
+///
+/// A route keeps its plain name only when no other route and no built-in encodes to it and it
+/// does not look like a contested name; otherwise it is `<plain>_<hash>`. The result never
+/// depends on entry order. If two routes still end up with one name, neither is listed.
+fn assign_names(
+    entries: &[NameEntry<'_>],
+    multi_host: bool,
+    hash: &dyn Fn(&str, Option<&str>) -> String,
+) -> Vec<Option<String>> {
+    let reserved = reserved_names();
+    fn host_of<'a>(e: &NameEntry<'a>, multi_host: bool) -> Option<&'a str> {
+        multi_host.then_some(e.host_name)
     }
-    let prefix: String = encoded.chars().take(TRUNCATED_PREFIX_LEN).collect();
-    format!("{prefix}{}", hash_suffix(route))
+    let plain: Vec<String> = entries.iter().map(|e| build_tool_name(e.route, host_of(e, multi_host))).collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (e, name) in entries.iter().zip(&plain) {
+        if e.listed {
+            *counts.entry(name.as_str()).or_default() += 1;
+        }
+    }
+    let mut names: Vec<Option<String>> = entries
+        .iter()
+        .zip(&plain)
+        .map(|(e, plain)| {
+            if !e.listed {
+                return None;
+            }
+            let contested = reserved.contains(plain)
+                || counts.get(plain.as_str()).copied().unwrap_or(0) > 1
+                || ends_in_hash_suffix(plain);
+            if !contested {
+                return Some(plain.clone());
+            }
+            let name = contested_name(plain, &hash(e.route, host_of(e, multi_host)));
+            if name != *plain {
+                eprintln!(
+                    "restact mcp: tool name collision for route '{}': '{}' cannot be listed as is, listing it as '{}'",
+                    restact::output::sanitize_line(e.route),
+                    restact::output::sanitize_line(plain),
+                    restact::output::sanitize_line(&name)
+                );
+            }
+            Some(name)
+        })
+        .collect();
+    let mut holders: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, name) in names.iter().enumerate() {
+        if let Some(name) = name {
+            holders.entry(name.clone()).or_default().push(i);
+        }
+    }
+    for (name, idx) in holders.into_iter().filter(|(_, idx)| idx.len() > 1) {
+        let routes: Vec<String> =
+            idx.iter().map(|&i| restact::output::sanitize_line(entries[i].route)).collect();
+        eprintln!(
+            "restact mcp: tool name '{}' is claimed by routes {}; none of them is listed",
+            restact::output::sanitize_line(&name),
+            routes.join(", ")
+        );
+        for i in idx {
+            names[i] = None;
+        }
+    }
+    names
+}
+
+/// The name `tools/list` gives `route` on `host_name`, given that host's other routes: the
+/// deployed or deleted route is counted even when `doc` does not list it. `None` when the
+/// route would get no tool.
+pub fn listed_tool_name(
+    doc: &DiscoveryDoc,
+    host_name: &str,
+    route: &str,
+    multi_host: bool,
+) -> Option<String> {
+    let mut entries: Vec<NameEntry<'_>> = doc
+        .verbs
+        .iter()
+        .filter(|v| v.route != route)
+        .map(|v| NameEntry { host_name, route: v.route.as_str(), listed: !v.verb.is_verify_gated() })
+        .collect();
+    entries.push(NameEntry { host_name, route, listed: true });
+    let names = assign_names(&entries, multi_host, &route_hash);
+    names.into_iter().next_back().flatten()
 }
 
 /// The bridge's two built-in tool names — the forge (`deploy_verb`/`delete_verb`,
@@ -181,13 +284,47 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
 pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 
+/// What `reachable` says of a verify-gated verb (ADR-0161 D22).
+pub(crate) const SIGNED_DELIVERIES_ONLY: &str = "signed deliveries only";
+
 #[derive(Debug, Default)]
 pub struct Catalog {
     pub tools: Vec<Tool>,
     pub by_name: HashMap<String, CatalogEntry>,
+    /// Every listed verb's discovery entry, `(host, route text)`: what a call needs to decide
+    /// whose error an answer is and what its redirect means.
+    verbs: Vec<(usize, String, restact::discovery::VerbDescriptor)>,
 }
 
 impl Catalog {
+    /// Whether `name` is the plain encoding of a route this catalog lists under a hashed name:
+    /// a name a caller may have learned while the route held it alone, which no longer works.
+    pub fn is_plain_name_of_a_contested_route(
+        &self,
+        name: &str,
+        host_names: &[String],
+        multi_host: bool,
+    ) -> bool {
+        self.by_name.iter().any(|(listed, entry)| {
+            listed != name
+                && host_names.get(entry.host).is_some_and(|host| {
+                    build_tool_name(&entry.route, multi_host.then_some(host.as_str())) == name
+                })
+        })
+    }
+
+    /// The discovery entry of the HTTP verb that serves `route` on `host` (an exact route, else
+    /// its best wildcard template); `None` for a plain verb or a route discovery does not list.
+    /// The match runs over every listed verb first, so a plain verb is never taken for the HTTP
+    /// template beside it.
+    pub fn http_verb(&self, host: usize, route: &str) -> Option<&restact::discovery::VerbDescriptor> {
+        restact::http_verb::find_in(
+            self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v)),
+            route,
+        )
+        .filter(|v| v.http_verb.is_some())
+    }
+
     /// Resolve a route to its verb kind on the given host, `invoke_verb`'s kind lookup (M8). The
     /// rules (exact match first, then the wildcard template the host's leftmost-literal
     /// precedence picks) live in [`restact::route::resolve_route_kind`], which tells "no such
@@ -332,7 +469,7 @@ fn merge_path_param_into_schema(schema: &Arc<JsonObject>, template_route: &str) 
 /// property always wins in the merged schema (`merge_path_param_into_schema` inserts
 /// unconditionally) and any value the caller sends under that name is consumed as the
 /// routing argument and stripped before the verb ever sees `arguments` — never both.
-/// Matches `dedupe_name`'s existing stderr-warn-on-collision posture elsewhere in this
+/// Matches the catalog's contested-name stderr-warn-on-collision posture elsewhere in this
 /// file rather than failing catalog construction outright.
 fn warn_if_path_param_collision(schema: &Arc<JsonObject>, route: &str) {
     let collides = schema
@@ -422,9 +559,8 @@ pub fn build_catalog_with_gates(
         schemas: Option<&'a SchemaIndex>,
     }
 
-    // Flatten every host's routes into one list, then process in lexicographic route
-    // order so collision suffixes (`_2`, `_3`, ...) are deterministic across runs
-    // regardless of the discovery document's original verb ordering.
+    // Flatten every host's routes into one list, then sort by route so the tool
+    // list is ordered the same whatever the discovery document's verb ordering.
     let mut entries: Vec<Entry> = Vec::new();
     for hd in docs {
         for route_entry in &hd.doc.verbs {
@@ -439,16 +575,19 @@ pub fn build_catalog_with_gates(
         }
     }
     entries.sort_by(|a, b| a.route.cmp(b.route));
+    let ceilings: HashMap<usize, Option<Vec<String>>> =
+        docs.iter().map(|hd| (hd.host, hd.doc.service.http_verb_header_ceiling())).collect();
 
-    let mut used_names: std::collections::HashSet<String> = RESERVED_NAMES
+    let name_entries: Vec<NameEntry<'_>> = entries
         .iter()
-        .chain(crate::mcp::admin_tools::ALL.iter())
-        .map(|s| s.to_string())
+        .map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: !e.verb.is_verify_gated() })
         .collect();
+    let final_names = assign_names(&name_entries, multi_host, &route_hash);
     let mut tools = Vec::with_capacity(entries.len());
     let mut by_name = HashMap::with_capacity(entries.len());
+    let verbs: Vec<_> = entries.iter().map(|e| (e.host, e.route.to_string(), e.verb.clone())).collect();
 
-    for entry in entries {
+    for (entry, final_name) in entries.into_iter().zip(final_names) {
         let Entry {
             host,
             host_name,
@@ -457,14 +596,11 @@ pub fn build_catalog_with_gates(
             verb,
             schemas,
         } = entry;
-        let base_name = if multi_host {
-            build_tool_name(route, Some(host_name))
-        } else {
-            tool_name_for_route(route)
-        };
-        let name = dedupe_name(base_name, route, &mut used_names);
+        // A verify-gated verb takes no unsigned call, and a tied name is listed for no route
+        // (ADR-0161 D22).
+        let Some(name) = final_name else { continue };
 
-        let description = describe(verb, kind, route, host_name, multi_host);
+        let mut description = describe(verb, kind, route, host_name, multi_host);
         let route_schemas = schemas.and_then(|index| index.lookup(route, kind));
         // ADR-0137 D8: per half, the verb's declared schema beats the OpenAPI chain, and a
         // declared half is never backed by the chain even when it yields no MCP schema.
@@ -491,6 +627,16 @@ pub fn build_catalog_with_gates(
             }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
+        if let Some(http) = &verb.http_verb {
+            description.push_str(HTTP_RESULT_NOTE);
+            let ceiling = ceilings.get(&host).and_then(Option::as_ref);
+            if let Some(over) = ceiling.and_then(|c| names_outside_ceiling(&http.request_headers, c)) {
+                description.push_str(&format!(
+                    "\n\nThis verb declares the request header(s) {over}, which this host's \
+                     ceiling does not allow: always 501 on this host."
+                ));
+            }
+        }
         let mut tool = Tool::new(name.clone(), description, input_schema);
         let mut declared_output = false;
         tool.output_schema = match &verb.output_schema {
@@ -507,6 +653,11 @@ pub fn build_catalog_with_gates(
         // be either, and the discovery document doesn't say which.
         if matches!(kind, VerbKind::Function) {
             tool = tool.annotate(ToolAnnotations::new().read_only(true).idempotent(true));
+        }
+        if verb.http_verb.is_some() {
+            // ADR-0161 Channel reach: an HTTP verb's result is always the envelope, so the
+            // declared output (any root type) is the schema of `body`, never the tool's own.
+            tool.output_schema = Some(Arc::new(http_envelope_schema(verb.output_schema.as_ref())));
         }
         let declared_output_schema = declared_output;
         tools.push(tool);
@@ -582,7 +733,7 @@ pub fn build_catalog_with_gates(
         &host_names,
     ));
 
-    Catalog { tools, by_name }
+    Catalog { tools, by_name, verbs }
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
@@ -956,6 +1107,51 @@ fn deploy_verb_tool(
         );
     }
     properties.insert(
+        "http".to_string(),
+        serde_json::json!({
+            "type": "boolean",
+            "description": "true declares an HTTP-shaped verb: the host hands it the request (method, headers, query, body) and takes its status, headers and body back, so its tool result is {status, location?, body?}. false drops the declaration from an existing verb and is the only way to; an options redeploy otherwise carries `http`, `request_headers`, `http_produces` and `redirects` over from the verb. Needs the host's `verb-http-handler` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
+        }),
+    );
+    properties.insert(
+        "request_headers".to_string(),
+        serde_json::json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "The request header names an HTTP verb reads, e.g. [\"accept\"]; the host allows only names inside its own ceiling. [] declares none. Needs `http`."
+        }),
+    );
+    properties.insert(
+        "http_produces".to_string(),
+        serde_json::json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Media types the HTTP verb may answer in besides its `produces` type, e.g. [\"application/json\"]. An error answer is the verb's own only in `produces` or one of these types. Needs `http`."
+        }),
+    );
+    properties.insert(
+        "redirects".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "enum": ["none", "same-origin", "listed-origins"],
+            "description": "Which redirects an HTTP verb may answer: a 302 from a function or a 303 from an action, reported to the caller and never followed. Default none. Needs `http`."
+        }),
+    );
+    properties.insert(
+        "verify".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no invoke_verb recipe. \"none\" clears the gate (needs verb admin). Naming a scheme on a create also sets exec=public and llm=deny, which the host requires of a signed receiver (it is the one place a call without verb admin sets execute; the sender calls anonymously and the signature is its authentication). An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
+        }),
+    );
+    properties.insert(
+        "verify_secret".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The secret reference the signature is checked against, e.g. \"ws/1/secrets/hook-key\" (the host reads the secret; it is never shown). Sent with `verify`. Needs `webhook-verification`."
+        }),
+    );
+    properties.insert(
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
@@ -980,8 +1176,8 @@ fn deploy_verb_tool(
             "runs_as".to_string(),
             serde_json::json!({
                 "type": "string",
-                "enum": ["owner"],
-                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
+                "enum": ["owner", "caller"],
+                "description": "Who the verb runs as: its owner, or the caller (the default). Hazard of owner: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
             }),
         );
         properties.insert(
@@ -1017,6 +1213,18 @@ fn deploy_verb_tool(
              either way the verb receives it decoded as a UTF-8 string. Its return \
              value becomes the response body: a string passes through verbatim, an \
              object/array is JSON-stringified, and null/undefined is an empty body.\n\n\
+             HTTP section: with `http: true` (plus `request_headers`, `http_produces` and \
+             `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
+             {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
+             and a status of 400 or more the verb set is a tool error with the same shape. \
+             `runs_as` takes owner or caller (with verb admin enabled); the llm option stays \
+             \"deny\" only. An options redeploy keeps the declaration unless you name it; \
+             `http: false` drops it.\n\n\
+             Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
+             the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
+             no invoke_verb recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
+             that runs as its owner also needs runs_as (the bridge does not restate the owner); the host refuses \
+             it otherwise, and its detail comes back as the tool error.\n\n\
              Read the MCP resource {} before writing source — it covers the full IO \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
@@ -1505,6 +1713,152 @@ pub(crate) fn redirect_success(
     Some(result)
 }
 
+/// The `_meta` key carrying an HTTP verb's response facts for apps; never the only carrier.
+pub(crate) const HTTP_RESPONSE_META: &str = "restact/http-response";
+
+/// What the host answered to an HTTP verb's call.
+struct HttpAnswer<'a> {
+    status: u16,
+    location: Option<&'a str>,
+    content_type: Option<&'a str>,
+    body: &'a [u8],
+    /// The body was cut at the error-body cap.
+    truncated: bool,
+}
+
+/// The ADR-0137 D8 sentence for a declared object output answered with a non-object.
+fn non_object_sentence(route: &str) -> String {
+    format!(
+        "verb '{}' returned non-object output; its declared outputSchema expects a JSON object",
+        restact::output::sanitize_line(route)
+    )
+}
+
+/// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
+/// verb's own answer is a success or an error is applied here, using the rule in `restact::http_verb`: a 2xx and a
+/// redirect the verb is granted are successes, an error answer in a type the verb produces is a
+/// tool error with the same envelope, and anything else keeps the host's problem shape (it may
+/// have come from the server or a proxy in front of it).
+pub(crate) fn http_verb_result(
+    verb: &restact::discovery::VerbDescriptor,
+    route: &str,
+    base_url: &str,
+    invocation: Invocation,
+) -> CallToolResult {
+    let uri = crate::mcp::resources::build_uri(base_url, route);
+    match invocation {
+        Invocation::Ok { status, bytes, content_type, location, .. } => http_envelope_result(
+            verb,
+            route,
+            base_url,
+            &uri,
+            &HttpAnswer { status, location: location.as_deref(), content_type: content_type.as_deref(), body: &bytes, truncated: false },
+            false,
+        ),
+        Invocation::Problem(problem) => {
+            let status = problem.status.unwrap_or(0);
+            if let (true, Some(location)) =
+                (restact::http_verb::redirect_admitted(verb, status), problem.location.as_deref())
+            {
+                let answer = HttpAnswer { status, location: Some(location), content_type: problem.content_type.as_deref(), body: &[], truncated: false };
+                return http_envelope_result(verb, route, base_url, &uri, &answer, false);
+            }
+            if restact::http_verb::is_verbs_own_error(Some(verb), status, problem.content_type.as_deref()) {
+                let answer = HttpAnswer {
+                    status,
+                    location: None,
+                    content_type: problem.content_type.as_deref(),
+                    body: &problem.body,
+                    truncated: problem.body_truncated,
+                };
+                return http_envelope_result(verb, route, base_url, &uri, &answer, true);
+            }
+            problem.into_tool_error()
+        }
+    }
+}
+
+fn http_envelope_result(
+    verb: &restact::discovery::VerbDescriptor,
+    route: &str,
+    base_url: &str,
+    uri: &str,
+    a: &HttpAnswer<'_>,
+    is_error: bool,
+) -> CallToolResult {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("status".into(), Value::from(a.status));
+    let mut lead = format!("the verb answered {}", a.status);
+    let mut hint = None;
+    if let Some(location) = a.location {
+        envelope.insert("location".into(), Value::from(location));
+        lead.push_str(&format!("; Location: {}", restact::output::sanitize_line(location)));
+        if is_cross_origin(location, base_url) {
+            lead.push_str(" (cross-origin; not followed)");
+        } else if let Some(path) = same_origin_object_path(location, base_url) {
+            hint = Some(format!("read it with get_object, path \"{}\"", restact::output::sanitize_line(&path)));
+        }
+    }
+    let mut blocks = vec![ContentBlock::text(lead)];
+    let mut non_object = false;
+    if !a.body.is_empty() {
+        // The success shape's own classification, so the body member and the content block agree.
+        match classify_body(a.body, a.content_type) {
+            Body::Json { value, .. } => {
+                envelope.insert("body".into(), value);
+            }
+            Body::Text { text, .. } => {
+                envelope.insert("body".into(), Value::from(text));
+            }
+            Body::Binary { .. } => {}
+        }
+        // ADR-0137 D8 holds for `body`: a declared object output makes any other body an error.
+        let declared_object = matches!(&verb.output_schema,
+            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object"));
+        if !is_error && declared_object && !envelope.get("body").is_some_and(Value::is_object) {
+            // The verb answered, so the status and `Location` stay: the call may have written
+            // something the agent must not repeat. Only `body` is withheld, so the envelope
+            // still validates against the declared schema.
+            envelope.remove("body");
+            blocks.push(ContentBlock::text(non_object_sentence(route)));
+            non_object = true;
+        }
+        blocks.extend(body_result(a.body, a.content_type, uri).content);
+    }
+    let is_error = is_error || non_object;
+    if a.truncated {
+        blocks.push(ContentBlock::text(format!("(truncated at {} KiB)", restact::host::PROBLEM_BODY_CAP / 1024)));
+    }
+    blocks.extend(hint.map(ContentBlock::text));
+    let mut result = if is_error { CallToolResult::error(blocks) } else { CallToolResult::success(blocks) };
+    result.structured_content = Some(Value::Object(envelope));
+    let mut meta = serde_json::Map::new();
+    meta.insert("status".into(), Value::from(a.status));
+    if let Some(l) = a.location {
+        meta.insert("location".into(), Value::from(l));
+    }
+    if let Some(c) = a.content_type {
+        meta.insert("contentType".into(), Value::from(c));
+    }
+    if a.truncated {
+        meta.insert("truncated".into(), Value::Bool(true));
+    }
+    let mut outer = serde_json::Map::new();
+    outer.insert(HTTP_RESPONSE_META.into(), Value::Object(meta));
+    result.meta = Some(rmcp::model::MetaObject::from(outer));
+    result
+}
+
+/// Whether `location` names another origin than the host's, resolved against the host's URL. An
+/// unparseable one is not claimed to be anything.
+fn is_cross_origin(location: &str, base_url: &str) -> bool {
+    let Some(base) = reqwest::Url::parse(base_url).ok() else { return false };
+    let Some(target) = base.join(location).ok() else { return false };
+    target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+}
+
 /// The object path a `Location` names, when it is on the host's own origin under `{base path}/v1/`
 /// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
 fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
@@ -1547,10 +1901,7 @@ pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, rou
         ),
     };
     CallToolResult::error(vec![
-        ContentBlock::text(format!(
-            "verb '{}' returned non-object output; its declared outputSchema expects a JSON object",
-            restact::output::sanitize_line(route)
-        )),
+        ContentBlock::text(non_object_sentence(route)),
         ContentBlock::text(debug),
     ])
 }
@@ -1699,52 +2050,45 @@ fn delete_object_success_result(path: &str) -> CallToolResult {
     result
 }
 
-/// Resolve `base_name` against the in-progress `used_names` set, appending `_2`,
-/// `_3`, ... until free. Warns to stderr on every collision (including against the
-/// reserved built-in tool names) so a route rename surfacing a new collision is
-/// noticeable in the bridge's logs, not just silently renumbered.
-fn dedupe_name(
-    base_name: String,
-    route: &str,
-    used_names: &mut std::collections::HashSet<String>,
-) -> String {
-    if used_names.insert(base_name.clone()) {
-        return base_name;
-    }
-    let mut suffix = 2u32;
-    loop {
-        // `base_name` may already be at (or very near) `MAX_NAME_LEN` — either from
-        // `tool_name_for_route`'s own truncate-and-hash-suffix path, or from
-        // `build_tool_name`'s host-prefix-aware budget — so gluing `_2`/`_3`/... on
-        // top without checking could push the TOTAL over the cap (a residual present
-        // since M0, since collision suffixing was never budget-aware before).
-        // `append_within_cap` reserves room for the suffix by trimming `base_name`'s
-        // tail first when needed, so this stays true regardless of which path built
-        // `base_name`.
-        let candidate = append_within_cap(&base_name, &format!("_{suffix}"));
-        if used_names.insert(candidate.clone()) {
-            eprintln!(
-                "restact mcp: tool name collision for route '{}': '{}' taken, using '{}'",
-                restact::output::sanitize_line(route),
-                restact::output::sanitize_line(&base_name),
-                restact::output::sanitize_line(&candidate)
-            );
-            return candidate;
-        }
-        suffix += 1;
-    }
+/// Appended to an HTTP verb's tool description: where its answer is read.
+const HTTP_RESULT_NOTE: &str = "\n\nThis verb answers as an HTTP handler: the result's structuredContent is \
+{status, location?, body?}. Read the verb's own output at structuredContent.body; status is the HTTP \
+status the verb answered, and a redirect it answered (302 or 303) is reported, never followed.";
+
+/// The declared names the ceiling does not list (case-insensitively), joined, or `None` when
+/// every one is inside it.
+fn names_outside_ceiling(declared: &[String], ceiling: &[String]) -> Option<String> {
+    let out: Vec<&str> = declared
+        .iter()
+        .filter(|d| !ceiling.iter().any(|c| c.eq_ignore_ascii_case(d)))
+        .map(String::as_str)
+        .collect();
+    (!out.is_empty()).then(|| out.iter().map(|n| restact::output::sanitize_line(n)).collect::<Vec<_>>().join(", "))
 }
 
-/// Append `suffix` to `base`, trimming `base`'s trailing characters first if the
-/// combination would exceed `MAX_NAME_LEN` — see `dedupe_name`'s doc comment.
-fn append_within_cap(base: &str, suffix: &str) -> String {
-    let max_base_len = MAX_NAME_LEN.saturating_sub(suffix.chars().count());
-    if base.chars().count() <= max_base_len {
-        format!("{base}{suffix}")
-    } else {
-        let trimmed: String = base.chars().take(max_base_len).collect();
-        format!("{trimmed}{suffix}")
-    }
+/// The `outputSchema` of an HTTP verb's tool: `{status, location?, body?}` with `status` required
+/// and `declared` (the verb's own output schema, of any root type) as the schema of `body`.
+pub(crate) fn http_envelope_schema(declared: Option<&Value>) -> JsonObject {
+    let body = match declared {
+        Some(Value::Object(_)) => {
+            let mut inner = relocate_refs(declared.unwrap_or(&Value::Null), "/properties/body");
+            if let Value::Object(o) = &mut inner {
+                o.remove("$schema");
+            }
+            inner
+        }
+        Some(Value::Bool(false)) => json!({"not": {}}),
+        _ => json!({}),
+    };
+    let mut props = serde_json::Map::new();
+    props.insert("status".into(), json!({"type": "integer", "description": "the HTTP status the verb answered"}));
+    props.insert("location".into(), json!({"type": "string", "description": "the Location header of the answer, when it had one"}));
+    props.insert("body".into(), body);
+    let mut w = serde_json::Map::new();
+    w.insert("type".into(), json!("object"));
+    w.insert("properties".into(), Value::Object(props));
+    w.insert("required".into(), json!(["status"]));
+    w
 }
 
 fn describe(
@@ -1904,20 +2248,32 @@ mod tests {
         assert_eq!(tool_name_for_route("weird$chars!"), "weird-chars-");
     }
 
+    /// The last `_` plus 16 lowercase hex characters, or `None`.
+    fn hex16_suffix(name: &str) -> Option<&str> {
+        let (_, tail) = name.rsplit_once('_')?;
+        (tail.len() == 16 && tail.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))).then_some(tail)
+    }
+
     #[test]
     fn truncation_over_128_chars_is_stable_and_hash_suffixed() {
         let long_route = format!("docs:{}", "x".repeat(200));
         let name = tool_name_for_route(&long_route);
-        assert_eq!(name.chars().count(), TRUNCATED_PREFIX_LEN + 1 + 8);
-        // Same route → same hash suffix, every time.
-        let name_again = tool_name_for_route(&long_route);
-        assert_eq!(name, name_again);
+        assert!(name.chars().count() <= MAX_NAME_LEN, "name: {name}");
+        // The first 16 hex characters of SHA-256 over the route string; a change of hash
+        // function changes every long name, so the value is pinned.
+        assert_eq!(hex16_suffix(&name), Some("bc4e8bd4bfd2e898"), "name: {name}");
+        assert_eq!(name, tool_name_for_route(&long_route));
+    }
 
-        // A different long route sharing the same 118-char encoded prefix gets a
-        // different suffix (no silent collision).
-        let other_long_route = format!("docs:{}", "y".repeat(200));
-        let other_name = tool_name_for_route(&other_long_route);
-        assert_ne!(name, other_name);
+    #[test]
+    fn two_long_routes_sharing_their_first_111_encoded_chars_get_distinct_names() {
+        let a = format!("docs:{}", "x".repeat(200));
+        let b = format!("docs:{}", "y".repeat(200));
+        let (na, nb) = (tool_name_for_route(&a), tool_name_for_route(&b));
+        assert_ne!(na, nb);
+        assert_eq!(hex16_suffix(&na), Some("bc4e8bd4bfd2e898"), "name: {na}");
+        assert_eq!(hex16_suffix(&nb), Some("df680c7ec40bbf1f"), "name: {nb}");
+        assert!(na.chars().count() <= MAX_NAME_LEN && nb.chars().count() <= MAX_NAME_LEN);
     }
 
     fn doc_with_routes(routes: &[(&str, VerbKind)]) -> DiscoveryDoc {
@@ -2133,46 +2489,178 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collision_suffix_is_deterministic() {
-        // "docs:a-b" and "docs:a_b" both encode to "docs__a-b"/"docs__a_b"... use two
-        // routes that truly collide: differing only in a character that both map to
-        // '-' under the encoding.
-        let routes: Vec<(&str, VerbKind)> = vec![
-            ("docs:a!b", VerbKind::Function),
-            ("docs:a$b", VerbKind::Function),
-            ("docs:a%b", VerbKind::Function),
-        ];
+    /// Every discovered-route tool name mapped to its route (built-ins are not in `by_name`).
+    fn name_to_route(catalog: &Catalog) -> std::collections::BTreeMap<String, String> {
+        catalog.by_name.iter().map(|(n, e)| (n.clone(), e.route.clone())).collect()
+    }
+
+    fn catalog_of(routes: &[&str]) -> Catalog {
+        let routes: Vec<(&str, VerbKind)> = routes.iter().map(|r| (*r, VerbKind::Function)).collect();
         let doc = doc_with_routes(&routes);
-        let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true, true);
+        build_catalog(&[hd(0, "default", &doc)], false, true, true)
+    }
 
-        // Filtered to the discovered-route names: `catalog.tools` also carries
-        // `deploy_verb`/`delete_verb` now (`allow_deploy: true`), which this test isn't
-        // about — see the built-in-catalog tests below for those.
-        let mut names: Vec<&str> = catalog
-            .tools
-            .iter()
-            .map(|t| t.name.as_ref())
-            .filter(|name| name.starts_with("docs"))
-            .collect();
-        names.sort();
-        assert_eq!(names, vec!["docs__a-b", "docs__a-b_2", "docs__a-b_3"]);
+    // Both encode to `team-x_y__run`; `-` sorts before `.`, so the second sorts first.
+    const VICTIM: &str = "team.x/y:run";
+    const SQUATTER: &str = "team-x/y:run";
+    const SHARED_BASE: &str = "team-x_y__run";
 
-        // Lexicographic route order determines who keeps the bare name: "docs:a!b" <
-        // "docs:a$b" < "docs:a%b" (ASCII: '!'=0x21 < '$'=0x24 < '%'=0x25).
-        let entry = catalog.by_name.get("docs__a-b").unwrap();
-        assert_eq!(entry.route, "docs:a!b");
+    #[test]
+    fn a_colliding_route_never_takes_over_a_name_another_route_held() {
+        let before = name_to_route(&catalog_of(&[VICTIM]));
+        assert_eq!(before.get(SHARED_BASE).map(String::as_str), Some(VICTIM), "setup: alone it holds the bare name");
+
+        let after = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
+        assert_ne!(after.get(SHARED_BASE).map(String::as_str), Some(SQUATTER));
+        for (name, route) in &after {
+            if let Some(held) = before.get(name) {
+                assert_eq!(held, route, "name {name} moved to a different route");
+            }
+        }
+        // Both routes stay reachable, each under its own name.
+        let routes: Vec<&str> = after.values().map(String::as_str).collect();
+        assert!(routes.contains(&VICTIM) && routes.contains(&SQUATTER), "{after:?}");
+    }
+
+    const VICTIM_CONTESTED: &str = "team-x_y__run_99d9192ccf366d42";
+
+    /// No name in `after` may map to a route other than the one it mapped to in `before`.
+    fn assert_no_name_moves(before: &std::collections::BTreeMap<String, String>, after: &std::collections::BTreeMap<String, String>) {
+        for (name, route) in after {
+            if let Some(held) = before.get(name) {
+                assert_eq!(held, route, "name {name} moved to a different route");
+            }
+        }
     }
 
     #[test]
-    fn collision_against_reserved_name_gets_suffixed() {
-        // No encoding of a real-looking route produces literally "deploy_verb", so
-        // simulate the collision path directly via dedupe_name.
-        let mut used: std::collections::HashSet<String> =
-            RESERVED_NAMES.iter().map(|s| s.to_string()).collect();
-        let name = dedupe_name("deploy_verb".to_string(), "svc:deployVerb", &mut used);
-        assert_eq!(name, "deploy_verb_2");
+    fn a_route_whose_plain_name_equals_a_contested_name_cannot_take_it_over() {
+        let before = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
+        assert_eq!(before.get(VICTIM_CONTESTED).map(String::as_str), Some(VICTIM), "setup");
+
+        // Its plain encoding is exactly the victim's contested name.
+        let third = "team-x/y:run_99d9192ccf366d42";
+        assert_eq!(tool_name_for_route(third), VICTIM_CONTESTED, "setup: the plain encodings tie");
+        let after = name_to_route(&catalog_of(&[VICTIM, SQUATTER, third]));
+        assert_no_name_moves(&before, &after);
+        assert_eq!(after.get(VICTIM_CONTESTED).map(String::as_str), Some(VICTIM), "{after:?}");
+        // Order of the set does not matter either.
+        let reordered = name_to_route(&catalog_of(&[third, SQUATTER, VICTIM]));
+        assert_eq!(after, reordered);
+    }
+
+    #[test]
+    fn a_long_path_route_cannot_reach_a_contested_name_through_the_trim() {
+        // The victim's contested name is its 111-character trimmed base plus the hash; a route
+        // whose plain name is that exact string reaches it on the reference host's long paths.
+        let path = "p".repeat(103);
+        let victim = format!("team.x/{path}:run");
+        let squatter = format!("team-x/{path}:run");
+        let victim_name = format!("team-x_{path}__f3d35c2490179f04");
+        let third = format!("team-x/{path}:f3d35c2490179f04");
+        assert_eq!(tool_name_for_route(&third), victim_name, "setup: the plain encodings tie");
+
+        let before = name_to_route(&catalog_of(&[&victim, &squatter]));
+        assert_eq!(before.get(&victim_name), Some(&victim), "setup: {before:?}");
+        let after = name_to_route(&catalog_of(&[&victim, &squatter, &third]));
+        assert_no_name_moves(&before, &after);
+        assert_eq!(after.get(&victim_name), Some(&victim), "{after:?}");
+    }
+
+    #[test]
+    fn a_plain_name_ending_in_underscore_and_16_hex_is_always_suffixed() {
+        for (route, plain, hash) in [
+            ("x:0123456789abcdef", "x__0123456789abcdef", "f8295051ef9870d5"),
+            ("x/0123456789abcdef", "x_0123456789abcdef", "ed301c0bf14626d7"),
+        ] {
+            assert_eq!(tool_name_for_route(route), plain, "setup");
+            let names = name_to_route(&catalog_of(&[route]));
+            assert!(!names.contains_key(plain), "{plain} is listed bare: {names:?}");
+            assert_eq!(names.get(&format!("{plain}_{hash}")).map(String::as_str), Some(route), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn contested_routes_get_base_plus_a_16_hex_sha256_prefix_of_the_route() {
+        let names = name_to_route(&catalog_of(&[VICTIM, SQUATTER]));
+        assert!(!names.contains_key(SHARED_BASE), "no route keeps a contested bare name: {names:?}");
+        // First 16 hex characters of SHA-256 over each route string (computed with sha256sum).
+        assert_eq!(names.get("team-x_y__run_99d9192ccf366d42").map(String::as_str), Some(VICTIM), "{names:?}");
+        assert_eq!(names.get("team-x_y__run_9a6b6cc39d78b367").map(String::as_str), Some(SQUATTER), "{names:?}");
+        // Stable across builds, whatever else is in the catalog.
+        let again = name_to_route(&catalog_of(&["docs:q", SQUATTER, VICTIM]));
+        assert_eq!(again.get("team-x_y__run_99d9192ccf366d42").map(String::as_str), Some(VICTIM));
+    }
+
+    #[test]
+    fn two_routes_that_still_tie_on_a_final_name_are_both_unlisted() {
+        // A constant hash forces two contested routes onto one final name; the real hash cannot
+        // be made to collide, so the seam takes it as a parameter.
+        let entries = [
+            NameEntry { host_name: "default", route: VICTIM, listed: true },
+            NameEntry { host_name: "default", route: SQUATTER, listed: true },
+            NameEntry { host_name: "default", route: "docs:a", listed: true },
+        ];
+        let constant = |_: &str, _: Option<&str>| "0123456789abcdef".to_string();
+        let names = assign_names(&entries, false, &constant);
+        assert_eq!(names, vec![None, None, Some("docs__a".to_string())]);
+        // The same entries in another order give the same answer.
+        let reversed = [&entries[2], &entries[1], &entries[0]].map(|e| NameEntry {
+            host_name: e.host_name,
+            route: e.route,
+            listed: e.listed,
+        });
+        assert_eq!(assign_names(&reversed, false, &constant), vec![Some("docs__a".to_string()), None, None]);
+    }
+
+    #[test]
+    fn the_multi_host_suffix_hashes_the_host_name_a_newline_and_the_route() {
+        // `printf 'h\nroute' | sha256sum | cut -c1-16`
+        assert_eq!(route_hash("route", Some("h")), "e173987e7a8a690f");
+        assert_ne!(route_hash("route", Some("h")), route_hash("route", None));
+        // Two hosts serving the same route stay apart.
+        assert_ne!(route_hash("route", Some("h")), route_hash("route", Some("g")));
+    }
+
+    #[test]
+    fn a_contested_multi_host_name_is_host_prefixed_base_plus_the_host_route_hash() {
+        // The same route on two hosts has two host-prefixed names, so it is not contested.
+        let doc = doc_with_routes(&[("docs:a", VerbKind::Function)]);
+        let docs = vec![hd(0, "alpha", &doc), hd(1, "beta", &doc)];
+        let names = name_to_route(&build_catalog(&docs, true, true, true));
+        assert!(names.contains_key("alpha--docs__a") && names.contains_key("beta--docs__a"), "{names:?}");
+
+        // Two routes on one host that share an encoded name are both suffixed.
+        let doc = doc_with_routes(&[("docs:a!b", VerbKind::Function), ("docs:a$b", VerbKind::Function)]);
+        let names = name_to_route(&build_catalog(&[hd(0, "beta", &doc)], true, true, true));
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(!names.contains_key("beta--docs__a-b"), "{names:?}");
+        assert!(names.keys().all(|n| n.starts_with("beta--docs__a-b_") && hex16_suffix(n).is_some()), "{names:?}");
+    }
+
+    #[test]
+    fn a_route_colliding_with_a_reserved_name_is_suffixed_not_dropped_or_bare() {
+        // `deploy/verb` encodes to the reserved built-in `deploy_verb`.
+        let catalog = catalog_of(&["deploy/verb"]);
+        let names = name_to_route(&catalog);
+        assert!(!names.contains_key("deploy_verb"), "{names:?}");
+        assert_eq!(names.get("deploy_verb_94015d5863be030b").map(String::as_str), Some("deploy/verb"), "{names:?}");
+    }
+
+    #[test]
+    fn a_contested_name_stays_within_the_cap_by_trimming_the_base() {
+        // A shared 120-character name: 137 with the suffix, 128 after the base is trimmed.
+        let long = "a".repeat(119);
+        let (r1, r2) = (format!("{long}!"), format!("{long}$"));
+        assert_eq!(tool_name_for_route(&r1).chars().count(), 120, "setup");
+        let names = name_to_route(&catalog_of(&[&r1, &r2]));
+        assert_eq!(names.len(), 2, "{names:?}");
+        for (name, route) in &names {
+            assert_eq!(name.chars().count(), MAX_NAME_LEN, "name: {name}");
+            // The hash is never the part that is trimmed.
+            let hash = if *route == r1 { "12eadc8bc3a26108" } else { "25aa3c48a67278bf" };
+            assert!(name.ends_with(&format!("_{hash}")), "name: {name}");
+        }
     }
 
     #[test]
@@ -2412,17 +2900,6 @@ mod tests {
         let other_route = format!("docs:{}", "y".repeat(200));
         let other_name = build_tool_name(&other_route, Some("alpha"));
         assert_ne!(name, other_name);
-    }
-
-    #[test]
-    fn dedupe_name_trims_an_already_at_cap_name_to_make_room_for_the_collision_suffix() {
-        let at_cap_name = "a".repeat(MAX_NAME_LEN);
-        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-        used.insert(at_cap_name.clone());
-
-        let name = dedupe_name(at_cap_name, "some:route", &mut used);
-        assert!(name.chars().count() <= MAX_NAME_LEN, "name: {name}");
-        assert!(name.ends_with("_2"));
     }
 
     // --- M4: built-ins' `host` schema property ---------------------------------------
@@ -4627,7 +5104,7 @@ mod tests {
         };
         let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
         let props = deploy_properties(&catalog);
-        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner"]));
+        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner", "caller"]));
         assert_eq!(props["invoker"]["type"], "boolean");
         assert_eq!(
             props["exec"]["enum"],
@@ -5350,5 +5827,211 @@ mod tests {
             assert_eq!(props[k]["type"], json!(["object", "null"]), "{k}: {props}");
             assert!(props[k]["description"].is_string(), "{k}");
         }
+    }
+
+    // --- HTTP-shaped verbs (ADR-0161 Channel reach) -----------------------------------------
+
+    /// A discovery doc with an HTTP verb `demo:go` declaring `headers`, and a plain `demo:plain`.
+    /// `ceiling` is the host's advertised `service.httpVerbs.requestHeaders` (`None`: not advertised).
+    fn http_doc(headers: &[&str], ceiling: Option<&[&str]>, output: Option<serde_json::Value>) -> DiscoveryDoc {
+        let mut go = serde_json::json!({
+            "name": "go", "kind": "action",
+            "httpVerb": {"requestHeaders": headers, "produces": ["application/json"], "redirects": "none"}
+        });
+        if let Some(o) = output {
+            go["outputSchema"] = o;
+        }
+        let mut service = serde_json::json!({"features": ["verb-http-handler", "verb-schemas"]});
+        if let Some(c) = ceiling {
+            service["httpVerbs"] = serde_json::json!({"requestHeaders": c});
+        }
+        serde_json::from_value(serde_json::json!({
+            "service": service,
+            "verbs": [
+                {"route": "demo:go", "verb": go},
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn tool_named<'a>(catalog: &'a Catalog, name: &str) -> &'a rmcp::model::Tool {
+        catalog.tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no tool {name}"))
+    }
+
+    fn out_schema(t: &rmcp::model::Tool) -> serde_json::Value {
+        serde_json::Value::Object((**t.output_schema.as_ref().expect("an outputSchema")).clone())
+    }
+
+    /// The envelope is declared whether or not the verb declares an output: `status` required,
+    /// `location` a string, `body` any value.
+    #[test]
+    fn an_http_verbs_tool_declares_the_envelope_with_an_unconstrained_body() {
+        let doc = http_doc(&[], None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let s = out_schema(tool_named(&catalog, "demo__go"));
+        assert_eq!(s["type"], "object", "{s}");
+        assert_eq!(s["required"], serde_json::json!(["status"]), "{s}");
+        assert_eq!(s["properties"]["status"]["type"], "integer", "{s}");
+        assert_eq!(s["properties"]["location"]["type"], "string", "{s}");
+        let body = &s["properties"]["body"];
+        assert!(
+            body == &serde_json::json!(true) || body.as_object().is_some_and(|o| !o.contains_key("type")),
+            "body is any value: {body}"
+        );
+    }
+
+    /// A declared output schema, of any root type, is the schema of `body` and no longer the tool's.
+    #[test]
+    fn a_declared_output_becomes_the_schema_of_the_body_member() {
+        for declared in [
+            serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            serde_json::json!({"type": "array", "items": {"type": "string"}}),
+        ] {
+            let doc = http_doc(&[], None, Some(declared.clone()));
+            let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+            let s = out_schema(tool_named(&catalog, "demo__go"));
+            assert_eq!(s["properties"]["body"], declared, "{s}");
+            assert_eq!(s["required"], serde_json::json!(["status"]), "{s}");
+            assert_eq!(s["type"], "object", "the root is the envelope, not the declared schema: {s}");
+        }
+    }
+
+    /// A declared schema's own `$ref`s are relocated under `body`, and its `$schema` is dropped
+    /// (2020-12 allows it only at a resource root).
+    #[test]
+    fn a_declared_output_with_refs_is_relocated_under_body() {
+        let declared = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/x"}},
+            "$defs": {"x": {"type": "string"}}
+        });
+        let doc = http_doc(&[], None, Some(declared));
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let s = out_schema(tool_named(&catalog, "demo__go"));
+        assert_eq!(s["properties"]["body"]["properties"]["x"]["$ref"], "#/properties/body/$defs/x", "{s}");
+        assert!(s["properties"]["body"].get("$schema").is_none(), "{s}");
+    }
+
+    #[test]
+    fn a_plain_verbs_tool_keeps_its_own_output_schema_or_none() {
+        let doc = http_doc(&[], None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        assert!(tool_named(&catalog, "demo__plain").output_schema.is_none());
+    }
+
+    #[test]
+    fn an_http_verbs_description_says_where_the_result_is_read() {
+        let doc = http_doc(&[], None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let d = tool_named(&catalog, "demo__go").description.clone().unwrap_or_default();
+        assert!(d.contains("structuredContent.body"), "{d}");
+    }
+
+    /// A verb whose declared header names leave the host's ceiling answers 501 on every call; its
+    /// tool is annotated, and a verb inside the ceiling (or a host that advertises none) is not.
+    #[test]
+    fn a_tool_whose_header_names_leave_the_ceiling_is_annotated_always_501() {
+        let note = "always 501 on this host";
+        let outside = http_doc(&["accept", "x-tenant"], Some(&["accept"]), None);
+        let catalog = build_catalog(&[hd(0, "default", &outside)], false, true, true);
+        let d = tool_named(&catalog, "demo__go").description.clone().unwrap_or_default();
+        assert!(d.contains(note), "{d}");
+
+        for (headers, ceiling) in [
+            (&["accept"][..], Some(&["accept"][..])),
+            (&["Accept"][..], Some(&["accept"][..])),
+            (&["x-tenant"][..], None),
+            (&[][..], Some(&[][..])),
+        ] {
+            let doc = http_doc(headers, ceiling, None);
+            let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+            let d = tool_named(&catalog, "demo__go").description.clone().unwrap_or_default();
+            assert!(!d.contains(note), "{headers:?} within {ceiling:?}: {d}");
+        }
+    }
+
+    /// `deploy_verb` offers the HTTP parameters, takes `runs_as` caller as well as owner, and its
+    /// description has an HTTP section.
+    #[test]
+    fn deploy_verb_declares_the_http_parameters_and_a_description_section() {
+        let doc = http_doc(&[], None, None);
+        let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: true, ..Gates::default() };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let t = tool_named(&catalog, "deploy_verb");
+        let props = &tool_input(t)["properties"];
+        assert_eq!(props["http"]["type"], "boolean", "{props}");
+        for k in ["request_headers", "http_produces"] {
+            assert_eq!(props[k]["type"], "array", "{k}: {props}");
+            assert_eq!(props[k]["items"]["type"], "string", "{k}");
+        }
+        assert_eq!(props["redirects"]["enum"], serde_json::json!(["none", "same-origin", "listed-origins"]), "{props}");
+        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner", "caller"]), "{props}");
+        let d = t.description.clone().unwrap_or_default();
+        for want in ["HTTP", "http", "redirects", "structuredContent.body"] {
+            assert!(d.contains(want), "the description names {want}: {d}");
+        }
+        assert!(d.contains("llm") && d.contains("deny"), "llm stays deny only: {d}");
+    }
+
+    /// `runs_as` stays behind `allow_verb_admin`: without it the parameter is not offered.
+    #[test]
+    fn runs_as_is_offered_only_with_verb_admin() {
+        let doc = http_doc(&[], None, None);
+        let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: false, ..Gates::default() };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = &tool_input(tool_named(&catalog, "deploy_verb"))["properties"];
+        assert!(props.get("runs_as").is_none(), "{props}");
+        assert!(props.get("http").is_some(), "control: the HTTP parameters need no admin gate: {props}");
+    }
+
+    // --- verify-gated verbs (ADR-0161 D22, Channel reach) -----------------------------------
+
+    /// A discovery doc with a verify-gated receiver `demo:hook`, a plain HTTP verb `demo:go` and a
+    /// plain verb `demo:plain`.
+    fn webhook_doc() -> DiscoveryDoc {
+        serde_json::from_value(serde_json::json!({
+            "service": {"features": ["verb-http-handler", "webhook-verification"]},
+            "verbs": [
+                {"route": "demo:hook", "verb": {"name": "hook", "kind": "action", "httpVerb": {
+                    "requestHeaders": ["x-github-event"], "produces": ["application/json"], "redirects": "none",
+                    "verify": {"scheme": "github"}}}},
+                {"route": "demo:go", "verb": {"name": "go", "kind": "action", "httpVerb": {
+                    "requestHeaders": [], "produces": ["application/json"], "redirects": "none"}}},
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// A call without a signature is a 403 at the host, so a tool for the verb would only ever fail.
+    #[test]
+    fn a_verify_gated_verb_is_not_a_tool_and_its_neighbours_stay_tools() {
+        let doc = webhook_doc();
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let names: Vec<&str> = catalog.tools.iter().map(|t| t.name.as_ref()).collect();
+        assert!(!names.iter().any(|n| n.contains("hook")), "no tool for the signed receiver: {names:?}");
+        assert!(catalog.by_name.values().all(|e| e.route != "demo:hook"), "nor a dispatch entry");
+        assert!(names.contains(&"demo__go"), "control: a plain HTTP verb stays a tool: {names:?}");
+        assert!(names.contains(&"demo__plain"), "control: a plain verb stays a tool: {names:?}");
+    }
+
+    /// `deploy_verb` offers `verify` and `verify_secret`, and its description carries the D22 rule
+    /// on clearing `verify` verbatim.
+    #[test]
+    fn deploy_verb_declares_verify_and_names_the_clearing_rule() {
+        let doc = webhook_doc();
+        let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: false, ..Gates::default() };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let t = tool_named(&catalog, "deploy_verb");
+        let props = &tool_input(t)["properties"];
+        for k in ["verify", "verify_secret"] {
+            assert_eq!(props[k]["type"], "string", "{k}: {props}");
+            assert!(props[k]["description"].is_string(), "{k}");
+        }
+        let d = t.description.clone().unwrap_or_default();
+        assert!(d.contains("clearing verify on a verb that runs as its owner also needs runs_as"), "{d}");
+        assert!(d.contains("verify_secret"), "{d}");
     }
 }

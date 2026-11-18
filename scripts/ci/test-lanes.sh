@@ -22,9 +22,10 @@ cd "$(dirname "$0")/../.." || exit 2
 fail=0
 
 # Black-box scripts/*-test.sh that are NOT lane suites. Each needs a reason.
-EXCLUDE="postgres-test.sh check-verb-types-test.sh"
+EXCLUDE="postgres-test.sh check-verb-types-test.sh js-runner-repro-test.sh"
 #   postgres-test.sh          own CI job (postgres), needs a database service
 #   check-verb-types-test.sh  a static-gate self-test (Makefile check-verb-types), starts no host
+#   js-runner-repro-test.sh   builds the JS runner twice from source and starts no host (make js-runner-repro)
 
 suites() { # the expected placed set: every scripts/*-test.sh minus EXCLUDE, plus spike-smoke.sh
   local f b
@@ -59,11 +60,22 @@ check_lanes() {
   dup="$(printf '%s' "$allcmds" | sort | uniq -d)"; [ -z "$dup" ] || err "duplicate command(s): $dup"
 
   lane_of() { grep -E "^[^|]*\|[^|]*\|.*($1)" <<<"$rows" | cut -d'|' -f1; }
-  # 1. every suite placed; exactly once except conformance (legs) and cli-test (variants + run).
+  # 1. every suite placed; exactly once except conformance (legs), cli-test (variants + run) and compile-ceiling (backends).
   for s in $(suites); do
     n="$(grep -cE "scripts/$s([^A-Za-z0-9_.-]|\$)" <<<"$allcmds")"
     case "$s" in
       conformance-test.sh|cli-test.sh) [ "$n" -ge 1 ] || err "$s is not in the manifest" ;;
+      compile-ceiling-test.sh)  # one entry runs both backends; split entries must cover both, so no row goes unrun
+        if [ "$n" -gt 1 ]; then
+          for b in inproc process; do
+            grep -qE "RESTACT_COMPILE_CEILING_BACKENDS=$b (\\./)?scripts/$s" <<<"$allcmds" \
+              || err "$s is split across entries but none runs RESTACT_COMPILE_CEILING_BACKENDS=$b"
+          done
+        else
+          [ "$n" -eq 1 ] || err "$s is not in the manifest"
+          grep -E "scripts/$s" <<<"$allcmds" | grep -q 'RESTACT_COMPILE_CEILING_BACKENDS=' \
+            && err "$s has one entry and it names one backend; the other backend's rows would go unrun"
+        fi ;;
       *) [ "$n" -eq 1 ] || err "$s appears $n times in the manifest (want exactly 1, or add it to EXCLUDE with a reason)" ;;
     esac
   done
@@ -171,6 +183,17 @@ grep -v 'cas-test' "$good" >"$T/neg-missing.txt"
 expect fail "negative: a suite missing (cas-test)" "$T/neg-missing.txt" "$T/lanes.sh"
 { cat "$good"; echo "A|dup|./scripts/auth-test.sh"; } >"$T/neg-dup.txt"
 expect fail "negative: a duplicate (auth-test twice)" "$T/neg-dup.txt" "$T/lanes.sh"
+# compile-ceiling may split by backend, but the split must cover both backends.
+{ grep -v 'compile-ceiling-test' "$good"; echo "A|cc-p|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh"
+  echo "B|cc-i|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compile-ceiling-test.sh"; } >"$T/cc-split.txt"
+expect pass "compile-ceiling split into its two backends" "$T/cc-split.txt" "$T/lanes.sh"
+{ grep -v 'compile-ceiling-test' "$good"; echo "A|cc-p|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh"
+  echo "B|cc-p2|RESTACT_COMPILE_CEILING_BACKENDS=process RESTACT_X=1 ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc.txt"
+expect fail "negative: compile-ceiling split with no inproc entry" "$T/neg-cc.txt" "$T/lanes.sh"
+for b in inproc process; do
+  { grep -v 'compile-ceiling-test' "$good"; echo "B|cc-$b|RESTACT_COMPILE_CEILING_BACKENDS=$b ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc-$b.txt"
+  expect fail "negative: compile-ceiling's only entry runs $b alone" "$T/neg-cc-$b.txt" "$T/lanes.sh"
+done
 sed 's/^C|mcp?mcp/A|mcp?mcp/' "$good" >"$T/neg-mcp.txt"
 expect fail "negative: mcp in lane A" "$T/neg-mcp.txt" "$T/lanes.sh"
 sed 's/^C|cli-test/A|cli-test/' "$good" >"$T/neg-cli.txt"
@@ -213,6 +236,21 @@ runner "serial entries see RESTACT_GUESTS_PREBUILT=1" pass $'A|a|test "$RESTACT_
 t0=$SECONDS
 runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 12 & echo done' "leak PASS" RESTACT_LANES=1
 [ $((SECONDS - t0)) -lt 8 ] || { echo "FAIL runner: serial run took $((SECONDS - t0))s with a leaked sleep 12 (want < 8)"; fail=1; }
+# A restactd the entry leaks (an isolating host is non-dumpable, so no port lookup finds it) is reaped by process group;
+# one outside the entry's group is left alone.
+if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
+  . scripts/lib/test-host.sh
+  mkdir -p "$T/bin"; cp "$(command -v sleep)" "$T/bin/restactd"
+  rm -f "$T/leak.pid"
+  "$T/bin/restactd" 60 & outside=$!
+  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & echo \$! >\"$T/leak.pid\"" "leak PASS" RESTACT_LANES=1
+  # the reap line is in the entry's own log, not the console tail (which stops 0.6 s after the entry)
+  if grep -q 'reaping leaked restactd' "$T/rt/lanes/A/leak.log" 2>/dev/null; then echo "ok   runner: the reap is logged in the entry's log"; else echo "FAIL runner: no reap line in the entry's log"; fail=1; fi
+  leaked="$(cat "$T/leak.pid" 2>/dev/null)"
+  if [ -n "$leaked" ] && ! test_host_running "$leaked"; then echo "ok   runner: the leaked restactd is gone"; else echo "FAIL runner: leaked restactd pid '$leaked' still alive"; kill "$leaked" 2>/dev/null; fail=1; fi
+  if test_host_running "$outside"; then echo "ok   runner: a restactd outside the entry's group is untouched"; else echo "FAIL runner: reaped a restactd outside the entry's group"; fail=1; fi
+  kill "$outside" 2>/dev/null; wait "$outside" 2>/dev/null
+else echo "skip runner: process-group reap case (no setsid here)"; fi
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
   runner "a timed-out entry -> non-zero, says so" fail $'A|slow|sleep 30' "timed out after 1s" RESTACT_LANES=3 RESTACT_LANES_TIMEOUT=1
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi

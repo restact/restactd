@@ -15,7 +15,7 @@ require_js_runner
 test_host_kill_port
 test_host_preflight
 
-WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
+WIZ_JWT=$(mint_sub wiz)
 
 GREET_JS='function invoke(input) {
   var body = {};

@@ -23,8 +23,8 @@ test_host_kill_port
 test_host_preflight
 
 HTTP_PORT="${HTTP_PORT:-18080}"
-WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
-RIVAL_JWT=$(mint '{"sub":"rival","exp":9999999999}')
+WIZ_JWT=$(mint_sub wiz)
+RIVAL_JWT=$(mint_sub rival)
 
 # --- second REST:ACT host (round 4 needs two hosts alive at once; lib.sh's start_host/stop_host
 # assume a single $BASE, so this is suite-local rather than a change to lib.sh's existing
@@ -617,8 +617,8 @@ run_http_catalog_round() {
   say "M4 — HTTP per-caller catalog (JWT host): concurrent tools/list as alice and bob never cross"
 
   local alice_jwt bob_jwt
-  alice_jwt=$(mint '{"sub":"alice","exp":9999999999}')
-  bob_jwt=$(mint '{"sub":"bob","exp":9999999999}')
+  alice_jwt=$(mint_sub alice)
+  bob_jwt=$(mint_sub bob)
 
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
 

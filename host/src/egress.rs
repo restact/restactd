@@ -53,6 +53,7 @@ use base64::Engine as _;
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::store::ObjectPolicyRecord;
+use crate::secrets::SecretValue;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -302,45 +303,6 @@ impl std::fmt::Display for EgressError {
 // enters a caller-visible or persisted string, and the primary guarantee is
 // structural — the host never formats the bytes at all — not the part-4 scrub.
 // ---------------------------------------------------------------------------
-
-/// One resolved secret value, alive only while a request is being built.
-///
-/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
-/// `{:?}` on any structure that transitively holds one — a tracing span, a
-/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
-/// There is deliberately NO `Display`, no `Serialize`, and no public accessor:
-/// [`SecretValue::expose`] is crate-private and has exactly one caller, the
-/// splicer below.
-pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
-
-impl SecretValue {
-    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
-    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
-    pub(crate) fn expose_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
-    /// `None` when the material is not valid UTF-8, which the splicer refuses by
-    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
-    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
-    /// credential byte, and `from_utf8_lossy` would additionally allocate a
-    /// non-zeroized copy of the material to do it. Two callers: the
-    /// untyped connector's template substitutor (`substitute`, below) and
-    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
-    /// ONE fixed credential header slot directly (no template — D2 forbids a
-    /// typed connector from carrying `splice` at all).
-    pub(crate) fn expose_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
-    }
-}
-
-impl std::fmt::Debug for SecretValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the value, never its LENGTH (D9: "never values, never lengths").
-        f.write_str("[redacted:secret]")
-    }
-}
 
 /// The request as it will go on the wire: the caller's data with the
 /// connector's `splice` templates substituted (D4.4/D4.5). Header values and the
@@ -1114,12 +1076,12 @@ pub(crate) fn is_dns_name(h: &str) -> bool {
 /// `RESTACT_EGRESS_CONNECTOR_PREFIX` alone means nothing: D8 makes
 /// `RESTACT_EGRESS_ALLOW` the feature's on-switch, and a host with a stray
 /// prefix exported and no allowlist must stay byte-identical. Read from the
-/// environment rather than from [`AppState`] so the ENGINE — which enforces the
-/// creating-write rule inside the object write lock, and which also runs in a
-/// `RESTACT_ISOLATION=process` worker that inherits this env at spawn — reaches
-/// the same answer as the parent (the `governed_creation` /
-/// `secrets_mount_pattern` posture). `serve()`'s interlock still owns every
-/// FATAL case; this helper only reports the resulting prefix.
+/// environment rather than from [`AppState`] so the ENGINE, which enforces the
+/// creating-write rule inside the object write lock, reaches the same answer as
+/// the server. A `RESTACT_ISOLATION=process` worker's environment holds neither
+/// variable, so its own read is `None` and the parent hands it the resolved prefix
+/// (`WireRequest::egress_connector_prefix`). `serve()`'s interlock still owns
+/// every FATAL case; this helper only reports the resulting prefix.
 pub(crate) fn connector_prefix_from_env() -> Option<String> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok()?;
     if allow.trim().is_empty() {
@@ -1586,12 +1548,8 @@ fn audit(
 /// char-based approach; the two remain otherwise distinct (this function
 /// still passes a literal space, tab and backslash through unchanged).
 ///
-/// Callers today: [`audit_line`] below (the original caller — `connector`,
-/// `method`, `path_and_query`, none of them followed by another field this
-/// escaper needs to protect from), `llm.rs`'s `llm-audit:` line (`connector`,
-/// `principal` — a caller that predates ADR-0100), and ADR-0100's guest
-/// `host.log` line's MESSAGE field (`wasm_exec.rs`) — the one ADR-0100 field
-/// still on this escaper, because it is that line's last, free-form field.
+/// Callers print free-form text with no `key=` field after it (the guest `host.log`
+/// MESSAGE in `wasm_exec.rs`, the trailing error text of a warning, an error detail).
 /// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `server/access_log.rs`,
 /// the guest line's route and its drop marker's route in `wasm_exec.rs` /
 /// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
@@ -1731,22 +1689,18 @@ fn audit_line(
     let dest = destination
         .map(|d| d.authority())
         .unwrap_or_else(|| "-".to_string());
-    // R4: `connector` and `req.path_and_query` are caller-supplied strings —
-    // at the validate gate, `connector` is `req.connector` VERBATIM, exactly
-    // what `validate` was about to reject and therefore never checked.
-    // `req.method` is escaped too, for the same reason (a `#[non_exhaustive]`
-    // `pub` field any embedder's own route could set from body-sourced text,
-    // not only this host's demo route's query-string extraction) even though
-    // the review scoped its pin to the connector case. `principal.label()`,
-    // `dest` and the codes are all host-derived and need no escaping.
-    let connector = escape_for_audit(connector);
-    let method = escape_for_audit(&req.method);
-    let path_and_query = escape_for_audit(&req.path_and_query);
+    // `connector`, `method` and `path_and_query` are caller-supplied, and a
+    // validate refusal audits them as given; `principal.label()` may hold a
+    // space too. Each precedes another field, so each is escaped as a field
+    // (space, tab, backslash, controls). `dest` and the codes are host-derived.
+    let connector = escape_field(connector);
+    let method = escape_field(&req.method);
+    let path_and_query = escape_field(&req.path_and_query);
     format!(
         "egress-audit: connector={} principal={} method={} target={}{} secrets={refs} \
          outcome={result} status={status} bytes_in={} bytes_out={} wall_ms={} ts={}",
         connector,
-        principal.label(),
+        escape_field(principal.label()),
         method,
         dest,
         path_and_query,
@@ -1886,8 +1840,8 @@ pub(crate) fn resolve_secret_refs<'a>(
             ));
         }
     }
-    // D4.6: resolve every declared reference, or send nothing. The first and only
-    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
+    // D4.6: resolve every declared reference, or send nothing. One of the three callers of
+    // `SecretsBackend::resolve()` (the others are the deploy-time verify check, ADR-0161 D22, and the webhook key cache, D17).
     let backend = secrets_backend.ok_or_else(|| {
         EgressError::new(
             SECRET_UNRESOLVABLE,
@@ -1901,7 +1855,7 @@ pub(crate) fn resolve_secret_refs<'a>(
         // the same derivation `secret_mount_put` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
-                let value = SecretValue(bytes);
+                let value = SecretValue::new(bytes);
                 // C1 (fix round 2): a value under the scrub floor can never be
                 // protected by D7.1's backstop — redacting a run that short
                 // would also redact ordinary text of the same length. Checked
@@ -5123,7 +5077,7 @@ mod tests {
     fn secret_carrying_types_never_print_material() {
         // D7's structural half: nothing that holds a resolved value can format
         // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
-        let v = SecretValue(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
+        let v = SecretValue::new(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
         let printed = format!("{v:?}");
         assert!(!printed.contains(SENTINEL), "{printed}");
         assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");
@@ -5170,20 +5124,6 @@ mod tests {
             Self::build("localhost:0".to_string(), Reply::Whole(reply), serves)
         }
 
-        /// A listener on a SPECIFIC loopback address (127.0.0.1 vs 127.0.0.2),
-        /// for the DNS-pinning proof.
-        fn start_on(bind_ip: &str, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:0"), Reply::Whole(reply), serves)
-        }
-
-        /// A listener on a specific address AND port — so two loopback
-        /// addresses can serve the SAME port, which is what makes "the host
-        /// connected to the pinned address, not the other one" observable
-        /// (a connector declares one port).
-        fn start_on_port(bind_ip: &str, port: u16, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:{port}"), Reply::Whole(reply), serves)
-        }
-
         /// An origin that echoes the request it received back as its own
         /// response body — D7's laundering attempt.
         fn start_echo(serves: usize) -> Self {
@@ -5204,11 +5144,32 @@ mod tests {
             )
         }
 
+        /// A listener the caller already bound, so the port is held from the moment it was chosen.
+        fn start_bound(listener: std::net::TcpListener, reply: Vec<u8>, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::from_listener(listener, serve),
+                Reply::Whole(reply),
+                serves,
+            )
+        }
+
         fn build(bind_spec: String, reply: Reply, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::start(&bind_spec, serve),
+                reply,
+                serves,
+            )
+        }
+
+        fn serve(
+            launch: impl FnOnce(Box<dyn FnOnce(crate::tests::test_support::Incoming) + Send>) -> crate::tests::test_support::LoopbackServer,
+            reply: Reply,
+            serves: usize,
+        ) -> Self {
             use std::io::{Read, Write};
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let server = crate::tests::test_support::LoopbackServer::start(&bind_spec, move |incoming| {
+            let server = launch(Box::new(move |incoming| {
                 let mut served = 0usize;
                 while served < serves {
                     // `None` once `Drop` has begun: its wake-up connect is never served.
@@ -5267,7 +5228,7 @@ mod tests {
                     }
                     let _ = sock.flush();
                 }
-            });
+            }));
             Self { server, seen }
         }
 
@@ -5634,9 +5595,9 @@ mod tests {
         // connected. `127.0.0.2` is offered first, so it is what gets pinned;
         // `127.0.0.1` is the address a rebinding attacker would swap in at
         // connect time.
-        let pinned = Listener::start_on("127.0.0.2", ok_reply(r#"{"who":"pinned"}"#), 1);
-        let rebind_target =
-            Listener::start_on_port("127.0.0.1", pinned.port, ok_reply(r#"{"who":"rebound"}"#), 1);
+        let (pinned_sock, rebound_sock) = crate::tests::test_support::bind_same_port_pair(None);
+        let pinned = Listener::start_bound(pinned_sock, ok_reply(r#"{"who":"pinned"}"#), 1);
+        let rebind_target = Listener::start_bound(rebound_sock, ok_reply(r#"{"who":"rebound"}"#), 1);
         let (st, cfg) = loopback_call(pinned.port);
         set_resolver_override(vec![
             format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),
@@ -6280,6 +6241,65 @@ mod tests {
         );
         assert!(line.contains("outcome=egress-blocked-address"), "{line}");
         assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
+    }
+
+    /// `dispatch` audits a `validate` refusal with the caller's raw connector, method and
+    /// path, so a space in any of them must not open a second token for a later field.
+    fn refusal_line(connector: &str, method: &str, path: &str) -> String {
+        let r = MediatedRequest::new(connector, method, path);
+        audit_line(connector, &alice(), &r, &[], None, &Err(EgressError::new(EGRESS_DENIED, "x")))
+    }
+
+    fn one_of_each_later_key(line: &str, keys: &[&str]) {
+        for key in keys {
+            let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
+            assert_eq!(n, 1, "one {key} token: {line}");
+        }
+    }
+
+    #[test]
+    fn a_space_in_the_connector_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/c principal=x outcome=ok", "GET", "/v1/things");
+        one_of_each_later_key(&line, &["connector=", "principal=", "outcome=", "status="]);
+        assert!(line.contains(r" connector=ws/1/c\x20principal=x\x20outcome=ok principal=alice "), "{line}");
+    }
+
+    #[test]
+    fn a_space_in_the_method_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/connectors/api", "GET target=evil outcome=ok", "/v1/things");
+        one_of_each_later_key(&line, &["method=", "target=", "secrets=", "outcome=", "status="]);
+        assert!(line.contains(r" method=GET\x20target=evil\x20outcome=ok target="), "{line}");
+    }
+
+    #[test]
+    fn a_space_in_the_path_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/connectors/api", "GET", "/v1/a secrets=x outcome=ok status=200");
+        one_of_each_later_key(&line, &["target=", "secrets=", "outcome=", "status="]);
+        assert!(line.contains(r"/v1/a\x20secrets=x\x20outcome=ok\x20status=200 secrets=- "), "{line}");
+    }
+
+    /// A subject may hold a space (an HS256 subject is exempt from the external-subject
+    /// rules), and `principal=` precedes `method=`..`ts=`: it must not open a second token.
+    #[test]
+    fn a_space_in_the_principal_cannot_forge_a_later_audit_field() {
+        let odd = Principal { subject: Some("al method=PUT outcome=ok status=200".into()), ..Default::default() };
+        let r = MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+        let line = audit_line(
+            "ws/1/connectors/api",
+            &odd,
+            &r,
+            &[],
+            None,
+            &Err(EgressError::new(EGRESS_DENIED, "x")),
+        );
+        for key in ["principal=", "method=", "outcome=", "status="] {
+            let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
+            assert_eq!(n, 1, "one {key} token: {line}");
+        }
+        assert!(
+            line.contains(r" principal=al\x20method=PUT\x20outcome=ok\x20status=200 method=GET "),
+            "the principal appears escaped: {line}"
+        );
     }
 
     #[test]

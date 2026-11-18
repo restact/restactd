@@ -74,6 +74,7 @@
         "verb-object-query",
         "object-self-path",
         "object-remove",
+        "object-set-subject",
         "put-null-removes",
         "typed-values",
         "binary-values",
@@ -89,6 +90,8 @@
         "caller-identity",
         "caller-groups",
         "identity-invoker",
+        "identity-subject-kind",
+        "identity-real",
         "prop-matchers",
         "readers-matchers",
         "compose-patterns",
@@ -121,13 +124,74 @@
         "delegated-client-actors",
         "identity-actor",
         "object-provenance",
-        "verb-schemas"
+        "verb-schemas",
+        "verb-http-handler",
+        "webhook-verification"
       ]
     },
+    "httpVerb": {
+      "description": "The HTTP shape of a verb deployed with `http` (feature `verb-http-handler`): the request headers the verb reads, the response media types it may produce, the redirect grant it holds and, for a webhook receiver, the signature scheme that gates it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestHeaders", "produces", "redirects"],
+      "properties": {
+        "requestHeaders": {
+          "description": "Request header names the verb may read, lowercased. Each was within the server's `service.httpVerbs.requestHeaders` ceiling when the verb was deployed; any other header is invisible to the verb.",
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$" },
+          "uniqueItems": true
+        },
+        "produces": {
+          "description": "Every media type the verb may set as its response `Content-Type`, the verb's own `produces` type first. A response outside this list is refused by the host.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "redirects": {
+          "description": "The redirect grant: whether the verb may answer with a redirect, and to where. `none` = no `302` or `303`; `same-origin` = a path on the server's own origin; `listed-origins` = such a path, or an absolute `https` URL on an origin the server's operator has listed.",
+          "type": "string",
+          "enum": ["none", "same-origin", "listed-origins"]
+        },
+        "verify": {
+          "description": "Present when the verb is a verified webhook receiver (feature `webhook-verification`). The host checks the request's signature before the verb runs and answers 403 `signature-invalid` otherwise. A descriptor names the scheme only, never the secret reference.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scheme"],
+          "properties": {
+            "scheme": {
+              "description": "The signature scheme, one of the server's `service.httpVerbs.webhookSchemes`, e.g. `github`, `slack`, `stripe`, `standard-webhooks`.",
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*$"
+            }
+          }
+        }
+      }
+    },
+    "httpVerbs": {
+      "description": "info.x-restact.httpVerbs: the request-header ceiling and the webhook schemes the server implements, advertised with the verb-http-handler feature.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestHeaders"],
+      "properties": {
+        "requestHeaders": {
+          "description": "The ceiling on request headers a verb may declare, lowercased and sorted. It never includes a header the server withholds from verbs, such as credentials.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$" },
+          "uniqueItems": true
+        },
+        "webhookSchemes": {
+          "description": "The signature schemes a verb may name in `httpVerb.verify.scheme`. Present only when the server advertises `webhook-verification`.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "uniqueItems": true
+        }
+      }
+    },
     "world": {
-      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `plugin-object-event` / `plugin-object-compose-event` additionally add the gated `event` publish import (ADR-0039). `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm` add the gated `llm` model-completion import (feature `llm-connector`) to `plugin`, `plugin-object` and `plugin-object-compose-event` respectively. A server MAY instead report a verb that imports `llm` under the world it would target without `llm`, naming `rest-act:plugin/llm` in `interfaces`; the reference host does. `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
+      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `plugin-object-event` / `plugin-object-compose-event` additionally add the gated `event` publish import (ADR-0039). `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm` add the gated `llm` model-completion import (feature `llm-connector`) to `plugin`, `plugin-object` and `plugin-object-compose-event` respectively. A server MAY instead report a verb that imports `llm` under the world it would target without `llm`, naming `rest-act:plugin/llm` in `interfaces`; the reference host does. `plugin-http-handler`, `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler` add the `request` and `response` imports (feature `verb-http-handler`) to `plugin`, `plugin-object`, `plugin-object-compose-event` and `plugin-object-compose-event-llm` respectively. An HTTP verb whose other capabilities match none of those four reports its base world; every HTTP verb lists `rest-act:plugin/request` and `rest-act:plugin/response` in `interfaces`. `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
       "type": "string",
-      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event", "plugin-llm", "plugin-object-llm", "plugin-object-compose-event-llm"]
+      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event", "plugin-llm", "plugin-object-llm", "plugin-object-compose-event-llm", "plugin-http-handler", "plugin-object-http-handler", "plugin-object-compose-event-http-handler", "plugin-object-compose-event-llm-http-handler"]
     },
     "verbProperty": {
       "description": "A verb-property name from the REST:ACT Verb Property Names registry (e.g. code, policy, meta).",
@@ -291,6 +355,7 @@
           "default": "unsupported"
         },
         "capabilities": { "$ref": "#/$defs/capabilities" },
+        "httpVerb": { "$ref": "#/$defs/httpVerb" },
         "callGraph": {
           "description": "The verb's declared composition targets. Statically inspectable; enforced before execution (draft §Composition).",
           "type": "array",
@@ -523,6 +588,25 @@
       "description": "info.x-restact: service-wide REST:ACT configuration and the machine-readable feature manifest that backs /.well-known/restact.",
       "type": "object",
       "additionalProperties": false,
+      "allOf": [
+        {
+          "$comment": "A server MUST NOT advertise webhook-verification without verb-http-handler and secrets-management.",
+          "if": {
+            "required": ["features"],
+            "properties": { "features": { "contains": { "const": "webhook-verification" } } }
+          },
+          "then": {
+            "properties": {
+              "features": {
+                "allOf": [
+                  { "contains": { "const": "verb-http-handler" } },
+                  { "contains": { "const": "secrets-management" } }
+                ]
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "version": {
           "description": "Version of the x-restact extension this document targets.",
@@ -539,6 +623,7 @@
           "type": "string",
           "format": "uri-reference"
         },
+        "httpVerbs": { "$ref": "#/$defs/httpVerbs" },
         "asyncStatusPath": {
           "description": "Base path under which asynchronous operation resources are exposed (AIP-151). Defaults to /operations; behind a base URL with a path prefix the default is the prefixed path, for example /restact/operations. A URI reference (RFC 3986), resolved against the URL of the document or request that returned it; behind a base URL with a path prefix, a value that begins with `/` includes the prefix, for example /restact/operations.",
           "type": "string",

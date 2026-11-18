@@ -9,7 +9,14 @@ use std::path::{Path, PathBuf};
 
 /// (file relative to `host/src`, the line's trimmed text, why the process must end there).
 /// Empty on purpose: add an entry only when returning an error cannot work, and say why.
-const ALLOWED: &[(&str, &str, &str)] = &[];
+const ALLOWED: &[(&str, &str, &str)] = &[
+    // The compile child is a re-exec entry like the RESTACT_WORKER path: it is its own process and reports
+    // to its parent through an exit code the parent classifies (ADR-0164 D1), so there is no caller to return to.
+    ("compile_child.rs", "std::process::exit(0)", "the child's panic hook: an out-of-memory panic answered as a refusal"),
+    ("compile_child.rs", "std::process::exit(EXIT_PANIC)", "the child's panic hook: any other panic"),
+    ("compile_child.rs", "std::process::exit(code)", "child_main: the code run_child chose"),
+    ("compile_child.rs", "std::process::exit(EXIT_WATCHDOG)", "the child's wall watchdog thread"),
+];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {

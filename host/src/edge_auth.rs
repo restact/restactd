@@ -1,4 +1,5 @@
-//! Request authentication: the identity chain and anonymous-mutation refusal.
+//! Request authentication: the identity chain, anonymous-mutation refusal, and the pre-permit budget
+//! classifier (ADR-0170).
 
 use crate::*;
 
@@ -17,8 +18,8 @@ use crate::*;
 /// authenticates (and a genuinely-bad token then yields a 401 there or via the
 /// no-secret path — a present-but-invalid token never silently becomes anonymous).
 ///
-/// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
-/// reactor via `spawn_blocking`.
+/// `async` because the OIDC step may wait on a JWKS fetch, which it does without blocking the
+/// reactor or holding a blocking-pool thread.
 /// ADR-0100 D4: records onto whatever `restact.auth` span is already
 /// CURRENT, rather than minting its own — this function is shared by every
 /// authenticated call site. The span itself is
@@ -102,6 +103,9 @@ pub(crate) async fn authenticate_in_span(
         .await
 }
 
+/// [`budget_class`] mirrors this order for the anonymous shares; a new mechanism or a new refusal
+/// here belongs there too, or the classifier is more generous than the chain (ADR-0170).
+///
 /// [`authenticate_request`]'s body, additionally returning WHICH mechanism
 /// (if any) produced the principal — `None` for anonymous (D4: "there is no
 /// `anonymous` mechanism value") — so the wrapper above can record
@@ -135,10 +139,22 @@ pub(crate) async fn authenticate_request_inner(
         if let Some(token) = verifier.extract_bearer(headers) {
             let verifier = verifier.clone();
             let now = store::now_unix();
-            // The verify is sync + may block on a JWKS fetch — run it off the
-            // async reactor.
-            match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
+            // A key the host lacks waits on the async side for the fetch already running, so it holds
+            // no blocking thread and stops when the request does.
+            match verifier.verify_async(token, now).await {
                 Ok(Ok(p)) => return reserve_subject(state, p, "oidc", D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
+                // The host cannot decide the token yet: never a fall-through to HS256 or anonymous, and
+                // no log line per request (the access log records the 503).
+                Ok(Err(oidc::OidcError::KeysBusy)) => {
+                    let mut resp = problem(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        "the server is fetching its identity provider's keys; retry later".into(),
+                        "",
+                    );
+                    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+                    return Err(resp);
+                }
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -183,13 +199,13 @@ pub(crate) async fn authenticate_request_inner(
     // the ordinary path, which refuses the delegated audience `401`.
     if delegation_recognised() {
         if let (Some(tok), Some(secret)) = (token, state.jwt_secret.as_deref()) {
-            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix()) {
+            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix(), state.jwt_max_ttl) {
                 let (p, d) = delegated_principal(state, dc).await?;
                 return Ok((p, mechanism, Some(d)));
             }
         }
     }
-    match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
+    match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix(), state.jwt_max_ttl) {
         Ok(p) => reserve_subject(state, p, "hs256", D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
@@ -348,4 +364,71 @@ pub(crate) fn deny_anonymous_mutation(
         ));
     }
     None
+}
+
+/// A caller the classifier verified: the subject, and for a delegated token the actor (`act.sub`).
+#[derive(Clone, Debug)]
+pub(crate) struct Verified {
+    pub(crate) subject: String,
+    pub(crate) actor: Option<String>,
+}
+
+/// Which request-body and slot shares a request counts against (ADR-0170 D3): `Some` only when
+/// [`authenticate_request_inner`] would authenticate the same non-anonymous principal, with no
+/// `sub_scope`; everything else, errors included, is anonymous. It mirrors the chain's order and
+/// reads no store and records nothing, so a delegated token whose grant was revoked keeps its
+/// subject here until it expires, and the handler still answers `401`.
+pub(crate) async fn budget_class(state: &AppState, headers: &HeaderMap) -> Option<Verified> {
+    let token = bearer_token(headers);
+    if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
+        if token.is_some_and(auth::names_delegated_aud) {
+            return None;
+        }
+        return budget_class_subject(state, p, "trusted-header");
+    }
+    if let Some(verifier) = &state.oidc {
+        if let Some(token) = verifier.extract_bearer(headers) {
+            let verifier = verifier.clone();
+            let now = store::now_unix();
+            let for_refresh = verifier.clone();
+            let tok = token.clone();
+            match tokio::task::spawn_blocking(move || verifier.verify_cached(&token, now)).await {
+                Ok(Ok(p)) => return budget_class_subject(state, p, "oidc"),
+                Ok(Err(crate::oidc::OidcError::UnknownKid)) => {
+                    // This request stays anonymous; the next one finds the key.
+                    for_refresh.refresh_detached(&tok, now);
+                    return None;
+                }
+                Ok(Err(e)) if !e.is_benign_fallthrough() => return None,
+                Ok(Err(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    let secret = state.jwt_secret.as_deref();
+    if delegation_recognised() {
+        if let (Some(tok), Some(secret)) = (token, secret) {
+            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix(), state.jwt_max_ttl) {
+                return budget_class_delegated(dc);
+            }
+        }
+    }
+    let p = auth::authenticate(token, secret, store::now_unix(), state.jwt_max_ttl).ok()?;
+    budget_class_subject(state, p, "hs256")
+}
+
+/// An ordinary principal passes the same subject rules as the chain's `reserve_subject`.
+fn budget_class_subject(state: &AppState, p: Principal, mechanism: &'static str) -> Option<Verified> {
+    let sub = p.subject.as_deref()?;
+    if p.sub_scope.is_some() || state.subject_rules.classify(sub, mechanism, client_subjects_reserved()).is_some() {
+        return None;
+    }
+    Some(Verified { subject: sub.to_string(), actor: None })
+}
+
+/// A verified delegated token with all three claims and a subject other than `anonymous`, the
+/// shape `delegated_principal` accepts before it reads the grant.
+fn budget_class_delegated(dc: auth::DelegatedClaims) -> Option<Verified> {
+    let (Some(sub), Some(act), Some(_grant)) = (dc.sub, dc.act_sub, dc.grant) else { return None };
+    (sub != ANONYMOUS_SUBJECT).then_some(Verified { subject: sub, actor: Some(act) })
 }

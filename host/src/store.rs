@@ -81,6 +81,10 @@ pub struct DeploymentRecord {
     pub wall_clock_ms: u64,
     #[serde(default)]
     pub allowed_calls: Vec<String>,
+    /// The declared edges recorded as action calls, a sorted subset of `allowed_calls`; every other edge
+    /// is a function call, so a record without the field reads as all function calls (ADR-0043).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_calls: Vec<String>,
     /// Interface ids the verb imports (its capability manifest), captured at
     /// deploy time so the verb can be indexed WITHOUT recompiling on load
     /// (PERF-C2). Authoritative: an empty list means the verb imports nothing.
@@ -764,6 +768,17 @@ pub struct Query {
     pub limit: usize,
     /// Keyset continuation: return rows strictly after this `(order_value, path)`.
     pub cursor: Option<Cursor>,
+    /// Wall limit of the calling invocation: Mem, Fs and the default `Store::query` fail `TimedOut` before a
+    /// row read past it. PostgreSQL ignores it; its LIMIT and `statement_timeout` bound a round trip.
+    pub deadline: Option<std::time::Instant>,
+}
+
+/// `TimedOut` once `q`'s deadline has passed, checked before each row read of a scan.
+fn query_deadline_check(q: &Query) -> io::Result<()> {
+    if q.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the query's deadline passed"));
+    }
+    Ok(())
 }
 
 /// One row of a [`Query`] result: the object path and its full attribute map.
@@ -1000,6 +1015,7 @@ fn query_path_ordered_resume(
         let cur_path = cur_path.as_str();
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1021,6 +1037,7 @@ fn query_path_ordered_resume(
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1055,6 +1072,7 @@ fn query_full_prefix_scan(
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
+        query_deadline_check(q)?;
         let attrs = get_attrs(path)?;
         if let Some(p) = &pred {
             if !p.matches(&attrs) {
@@ -1105,6 +1123,74 @@ pub(crate) fn check_probe_prefix(prefix: &str) -> io::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    /// When the ancestor-creation probe running on this thread must stop. The probe is synchronous on
+    /// the calling thread, in a process-isolation worker too, so a thread-local reaches every store
+    /// without widening `Store::probe_foreign_descendant`.
+    static PROBE_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scopes the deadline the ancestor-creation probe on this thread must end by (ADR-0118). Dropping the
+/// guard restores the previous deadline, so scopes nest and only tighten.
+#[must_use]
+pub(crate) struct ProbeDeadline(Option<std::time::Instant>);
+
+impl ProbeDeadline {
+    /// Make the tighter of this thread's probe deadline and `deadline` apply until the guard drops, so a
+    /// nested scope (a hook inside its parent's host call) never loosens the caller's wall.
+    pub(crate) fn enter(deadline: Option<std::time::Instant>) -> ProbeDeadline {
+        let previous = PROBE_DEADLINE.with(std::cell::Cell::get);
+        let tighter = match (previous, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        PROBE_DEADLINE.with(|c| c.set(tighter));
+        ProbeDeadline(previous)
+    }
+}
+
+impl Drop for ProbeDeadline {
+    fn drop(&mut self) {
+        PROBE_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+
+/// This thread's probe deadline, if a scope set one.
+pub(crate) fn probe_deadline() -> Option<std::time::Instant> {
+    PROBE_DEADLINE.with(std::cell::Cell::get)
+}
+
+/// Whether this thread's probe deadline has passed (`false` with none set); the same predicate as
+/// the frame's wall verdict, with no slack.
+pub(crate) fn probe_deadline_passed() -> bool {
+    probe_deadline().is_some_and(|d| std::time::Instant::now() >= d)
+}
+
+/// The typed marker inside the `TimedOut` error a probe returns once its deadline has passed.
+#[derive(Debug)]
+struct ProbeTimeout;
+
+impl std::fmt::Display for ProbeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the ancestor-creation probe ran past its deadline")
+    }
+}
+
+impl std::error::Error for ProbeTimeout {}
+
+/// Whether `e` is the probe's typed deadline error (kind `TimedOut` carrying the marker).
+pub(crate) fn is_probe_timeout(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::TimedOut && e.get_ref().is_some_and(|inner| inner.is::<ProbeTimeout>())
+}
+
+/// The check each probe step makes before it reads: a passed deadline ends the walk with the typed error.
+pub(crate) fn check_probe_deadline() -> io::Result<()> {
+    if probe_deadline_passed() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, ProbeTimeout));
+    }
+    Ok(())
+}
+
 /// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
 fn probe_over_index(
     index: &BTreeSet<String>,
@@ -1120,6 +1206,7 @@ fn probe_over_index(
         if visited >= bound {
             break;
         }
+        check_probe_deadline()?;
         let attrs = get_attrs(path)?;
         let stored = attrs.str_of("$owner");
         if probe_row_is_foreign(stored, owner) {
@@ -1128,6 +1215,82 @@ fn probe_over_index(
         visited += 1;
     }
     Ok(if visited >= bound { Probe::BoundReached } else { Probe::None })
+}
+
+/// Index steps one children page may take before it hands back a resume cursor, so a parent with many
+/// segments that hold only descendants cannot keep Mem's index lock, or one store call, busy for long.
+const CHILDREN_PAGE_STEPS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    static CHILDREN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The ordered-set steps the children helper took on this thread since the last call; zeroes the count.
+#[cfg(test)]
+pub(crate) fn children_steps_take() -> usize {
+    CHILDREN_STEPS.with(|c| c.replace(0))
+}
+
+/// One page of the direct children of `parent` in `index` (byte order), strictly after `after`.
+///
+/// A child is a key `parent/seg` with `seg` non-empty, no `/`, and the whole key within
+/// `MAX_OBJECT_PATH_BYTES`. A child's subtree is skipped with one seek to `parent/seg0` (`0` is the byte
+/// after `/`), so the cost is the children plus the child segments that have descendants, never the
+/// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
+fn children_over_index(
+    index: &BTreeSet<String>,
+    parent: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> (Vec<String>, Option<String>) {
+    use std::ops::Bound;
+    let none = (Vec::new(), None);
+    if parent.is_empty() || limit == 0 || parent.contains('\0') || after.is_some_and(|a| a.contains('\0')) {
+        return none;
+    }
+    let pre = format!("{parent}/");
+    let mut lo: (String, bool) = match after {
+        Some(a) if a > pre.as_str() => {
+            let Some(rest) = a.strip_prefix(pre.as_str()) else { return none };
+            match rest.find('/') {
+                Some(i) => (format!("{pre}{}0", &rest[..i]), true),
+                None => (a.to_string(), false),
+            }
+        }
+        _ => (pre.clone(), false),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for steps in 0.. {
+        if steps >= CHILDREN_PAGE_STEPS {
+            // Every step before this one set a cursor, so this is always `Some`.
+            debug_assert!(cursor.is_some());
+            return (out, cursor);
+        }
+        #[cfg(test)]
+        CHILDREN_STEPS.with(|c| c.set(c.get() + 1));
+        let from = if lo.1 { Bound::Included(lo.0.as_str()) } else { Bound::Excluded(lo.0.as_str()) };
+        let Some(k) = index.range::<str, _>((from, Bound::Unbounded)).next() else { break };
+        let Some(rest) = k.strip_prefix(pre.as_str()) else { break };
+        match rest.find('/') {
+            None => {
+                if k.len() <= crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                    out.push(k.clone());
+                }
+                cursor = Some(k.clone());
+                lo = (k.clone(), false);
+                if out.len() >= limit {
+                    return (out, cursor);
+                }
+            }
+            Some(i) => {
+                cursor = Some(format!("{pre}{}/", &rest[..i]));
+                lo = (format!("{pre}{}0", &rest[..i]), true);
+            }
+        }
+    }
+    (out, None)
 }
 
 /// The result of [`Store::probe_foreign_descendant`].
@@ -1816,6 +1979,7 @@ pub trait Store: Send + Sync {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
+            query_deadline_check(q)?;
             let attrs = self.get_attrs(&path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1845,6 +2009,27 @@ pub trait Store: Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this store does not implement the foreign-descendant probe",
+        ))
+    }
+
+    /// One page of the direct children of `parent`: stored keys `parent/seg` with `seg` non-empty, no `/`,
+    /// and the whole key within `MAX_OBJECT_PATH_BYTES`, in byte order and strictly after `after`
+    /// (everything when `None`), at most `limit` of them. `Some(resume)` means more may follow, so call
+    /// again with `after = resume`; a page may be short, even empty, and still resume; `None` means the
+    /// listing is complete. An empty `parent`, a NUL in `parent` or `after`, or a `limit` of 0 lists
+    /// nothing. The cursor is defined only by byte order and never leaves the host.
+    ///
+    /// Every store must override this: a default built on `list_objects` would silently cost the whole
+    /// store, so the default fails closed.
+    fn object_children(
+        &self,
+        _parent: &str,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this store does not implement the children listing",
         ))
     }
 
@@ -2013,6 +2198,36 @@ pub trait Store: Send + Sync {
     /// Load-only twin of [`page_token_key`](Self::page_token_key) (ADR-0071 A4) for the
     /// isolation worker: `Ok(None)` when no key exists, creating nothing.
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>>;
+
+    /// The identity key (ADR-0173 D3), or `Ok(None)` when none exists; creates nothing. A key file that
+    /// fails its checks is an error.
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>>;
+
+    /// Store `key` as the identity key and return the stored one: insert-if-absent, or an overwrite when
+    /// `replace`. Outside the object namespace, and kept by `wipe_all`.
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>>;
+
+    /// The recorded id of the key the store's data was written under (not a secret), if any.
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>>;
+
+    /// Record the key id.
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()>;
+
+    /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
+    /// by pairwise subjects can live. Registrations, grants and blobs alone cannot.
+    fn holds_data(&self) -> io::Result<bool> {
+        if !self.deployments()?.is_empty() {
+            return Ok(true);
+        }
+        match self.query(&Query { limit: 1, ..Query::default() }) {
+            Ok((rows, _)) => Ok(!rows.is_empty()),
+            // A row that cannot be decoded is still a row: boot must not turn corruption into "no data".
+            Err(e) => match self.list_objects() {
+                Ok(paths) if !paths.is_empty() => Ok(true),
+                _ => Err(e),
+            },
+        }
+    }
 
     /// Copy the durable state to `dest` (created). Best-effort point-in-time:
     /// each source file is internally atomic (`write_atomic`), but there is no
@@ -2410,6 +2625,9 @@ pub struct MemStore {
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
+    /// The identity key and its id (ADR-0173 D3); `wipe_all` leaves both.
+    identity_key: Mutex<Option<[u8; 32]>>,
+    identity_key_id: Mutex<Option<[u8; 32]>>,
     /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
     /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
     /// by observing this counter's delta across two calls, rather than by timing
@@ -2819,6 +3037,16 @@ impl Store for MemStore {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        // Borrows the index under its lock, never clones it, and reads no attrs: delete_attrs takes
+        // the attrs lock before this one.
+        Ok(children_over_index(&self.index.lock_safe(), parent, after, limit))
+    }
     fn probe_foreign_descendant(
         &self,
         prefix: &str,
@@ -2826,6 +3054,7 @@ impl Store for MemStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let lo = format!("{prefix}/");
         let window: BTreeSet<String> = self
             .index
@@ -2859,6 +3088,23 @@ impl Store for MemStore {
     }
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         Ok(self.page_token_key.get().map(|k| zeroize::Zeroizing::new(*k)))
+    }
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        Ok((*self.identity_key.lock_safe()).map(zeroize::Zeroizing::new))
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        let mut slot = self.identity_key.lock_safe();
+        if replace || slot.is_none() {
+            *slot = Some(*key);
+        }
+        Ok(zeroize::Zeroizing::new(slot.unwrap_or(*key)))
+    }
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        Ok(*self.identity_key_id.lock_safe())
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        *self.identity_key_id.lock_safe() = Some(*id);
+        Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // A single-file JSON dump (testability; restore is an FsStore story —
@@ -2941,6 +3187,12 @@ pub struct FsStore {
     /// The blobs each (scope, tree) pinned through this handle, so releasing a tree touches those
     /// blobs only. The pins themselves live in the meta files.
     pin_index: Mutex<HashMap<(String, String), BTreeSet<String>>>,
+    /// The parent's webhook replay log, which a live checkpoint carries beside `store/`: it lives in the
+    /// data directory, outside the store root (`None`: no log to carry, as in a worker).
+    replay_log: Option<PathBuf>,
+    /// Where `identity.key` lives: the data directory, beside `store/`, because only the parent reads the key and
+    /// the store root is what a worker is granted. `None` (a bare store in a test) keeps it in the store root.
+    identity_key_dir: Option<PathBuf>,
     /// Set when the boot rebuild met a state file it could not read: that row's blob would look
     /// unreferenced, so the boot pass deletes nothing.
     rebuild_incomplete: std::sync::atomic::AtomicBool,
@@ -3193,14 +3445,14 @@ impl FsStore {
         // holds data is ADOPTED (refusing would brick every pre-stamp
         // deployment) and stamped going forward.
         //
-        // R2-M2: when a stamp is ALREADY present, this
+        // When a stamp is ALREADY present, this
         // half of the check is read-only (parse + compare, no write), so it
         // runs FIRST — before the two manifest tripwires below. Run after
         // them, a foreign-format root with a coincidentally-unparseable
         // manifest would surface the manifest refusal's remediation ("restore
         // deployments from a backup, or move the file aside") for a directory
         // that was never restact's to begin with; ADR-0048's own text ("this
-        // host reads restact-fsstore/1") is the one an operator actually
+        // host reads restact-fsstore/2") is the one an operator actually
         // needs there. Adopting a MISSING stamp IS a write, so that half stays
         // below, alongside the other post-tripwire side effects (`create_dir_all`
         // and the stamp write itself) — this half alone must never run before
@@ -3225,7 +3477,7 @@ impl FsStore {
                 ));
             }
         }
-        // M-2: validate BOTH manifests BEFORE any side effect —
+        // Validate BOTH manifests BEFORE any side effect —
         // a refused corrupt manifest must never leave `blobs/`, `state/` or a
         // freshly-written `format.json` behind first. The refusal's own
         // remediation text ("restore <kind> from a backup, or move the file
@@ -3300,6 +3552,8 @@ impl FsStore {
             blob_refs_dir,
             blob_pins_dir,
             pin_index: Mutex::new(HashMap::new()),
+            replay_log: None,
+            identity_key_dir: None,
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_cache: Mutex::new(None),
             index_gen: std::sync::atomic::AtomicU64::new(0),
@@ -3316,6 +3570,22 @@ impl FsStore {
             #[cfg(test)]
             checkpoint_pause_dir: Mutex::new(None),
         })
+    }
+
+    /// The replay log a live checkpoint copies beside `store/` (the parent's data-directory file).
+    pub(crate) fn with_replay_log(mut self, log: PathBuf) -> Self {
+        self.replay_log = Some(log);
+        self
+    }
+
+    /// Keep `identity.key` in `dir` (the data directory), out of the store root a worker opens (ADR-0173 D3).
+    pub(crate) fn with_identity_key_dir(mut self, dir: PathBuf) -> Self {
+        self.identity_key_dir = Some(dir);
+        self
+    }
+
+    fn identity_key_dir(&self) -> &Path {
+        self.identity_key_dir.as_deref().unwrap_or_else(|| self.root_dir())
     }
 
     /// Make the `objects.json` write fail (or work again): the state file lands, the index write does not.
@@ -3614,6 +3884,7 @@ impl FsStore {
         // The meta is derived state that the boot rebuild recreates, so it is replaced atomically but not
         // fsynced: a torn file after a crash is discarded with the rest.
         let path = self.meta_path(sha256);
+        // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
         let tmp = path.with_extension(format!(
             "{}.{}.tmp",
             std::process::id(),
@@ -4548,6 +4819,17 @@ impl Store for FsStore {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
+    /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
+    /// lock held, and an unreadable index is an error, not an empty listing.
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        let index = self.index_for_read()?;
+        Ok(children_over_index(&index, parent, after, limit))
+    }
     /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
     /// process on the same directory is seen, and refuses on an unreadable or unparsable index
     /// instead of reading it as empty.
@@ -4558,6 +4840,7 @@ impl Store for FsStore {
         bound: usize,
     ) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
+        check_probe_deadline()?;
         let index = {
             let _cached = self.objects.lock_safe();
             read_object_index(&self.objects_path)?
@@ -4589,7 +4872,8 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                } else if name != FORMAT_FILE {
+                // The key id stays with the key: a reset keeps the key, so a later checkpoint must still name it (ADR-0173 D3).
+                } else if name != FORMAT_FILE && name != IDENTITY_KEY_ID_FILE {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4654,12 +4938,38 @@ impl Store for FsStore {
     fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
+    fn load_identity_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        crate::keyfile::read_if_present(self.identity_key_dir(), IDENTITY_KEY_FILE).map_err(io::Error::other)
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        if replace {
+            crate::keyfile::replace(self.identity_key_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+        } else {
+            crate::keyfile::get_or_create(self.identity_key_dir(), IDENTITY_KEY_FILE, key).map_err(io::Error::other)
+        }
+    }
+    fn identity_key_id(&self) -> io::Result<Option<[u8; 32]>> {
+        // No symlink followed and at most 33 octets read, so a planted file can neither redirect nor flood the read.
+        let bad = || io::Error::other(format!("{IDENTITY_KEY_ID_FILE} is not 32 octets"));
+        match crate::datadir_lock::open_regular(&self.root_dir().join(IDENTITY_KEY_ID_FILE)) {
+            Ok(f) => {
+                let mut b = Vec::new();
+                io::Read::read_to_end(&mut io::Read::take(f, 33), &mut b)?;
+                <[u8; 32]>::try_from(b.as_slice()).map(Some).map_err(|_| bad())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
+        write_atomic(&self.root_dir().join(IDENTITY_KEY_ID_FILE), id)
+    }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
         let _hold = self.begin_reclaim_hold()?;
         // Test hook (restact#551), on the live path only: park after `state/`, before `blobs/`.
         // The offline `checkpoint` and `restore` copies never reach it.
-        copy_store_root_with(self.root_dir(), dest, |p| {
+        copy_snapshot_with(self.root_dir(), self.replay_log.as_deref(), dest, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
@@ -4701,17 +5011,111 @@ impl Drop for ReclaimHold<'_> {
 /// The page-token key file in an `FsStore` root (ADR-0071 A4).
 pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 
+/// The identity key and its id (ADR-0173 D3). The key is never a store artifact (a snapshot does not carry it) and
+/// lives in the data directory beside `store/`; the id is a store artifact, and a store without it is still a store.
+pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
+pub(crate) const IDENTITY_KEY_ID_FILE: &str = "identity.key-id";
+
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
 pub(crate) const FORMAT_FILE: &str = "format.json";
-pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
+pub(crate) const STORE_FORMAT: &str = "restact-fsstore/2";
 
-/// The store artifacts of a filesystem root, and nothing else: what a snapshot carries, what
-/// `wipe_all` empties and what `restactd restore` replaces (ADR-0125 D3). Everything else in a data
-/// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
-/// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
-/// The derived `object-counts.json` is left out on purpose: the boot recount rebuilds it from the rows.
-pub(crate) const STORE_ARTIFACTS: [&str; 7] =
-    ["blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json", FORMAT_FILE];
+/// The data-dir subdirectory holding the filesystem store: the only data-dir path an isolation worker opens.
+/// Anything only the parent uses (the data-dir lock, the webhook replay log, the identity key) stays beside it (#1512).
+pub(crate) const STORE_SUBDIR: &str = "store";
+
+/// The store root of the data directory `data_dir`.
+pub(crate) fn fs_store_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(STORE_SUBDIR)
+}
+
+/// The top-level entries of the layout that kept the store's files directly in the data directory.
+const TOP_LEVEL_STORE_ENTRIES: [&str; 5] = [FORMAT_FILE, "deployments.json", "objects.json", "state", "blobs"];
+
+/// The refusal for a data directory holding the store's files at its top level (nothing migrates them),
+/// or `None`; a top-level `format.json` already in this format means the data dir was set to `store/`.
+pub(crate) fn old_layout_refusal(data_dir: &Path) -> Option<String> {
+    let shown = one_line_path(data_dir);
+    let stamp_is_current = fs::symlink_metadata(data_dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false)
+        && fs::read(data_dir.join(FORMAT_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v.get("format").and_then(|f| f.as_str()) == Some(STORE_FORMAT));
+    if stamp_is_current {
+        return Some(format!(
+            "{shown} is a store directory ({FORMAT_FILE} naming {STORE_FORMAT} at its top level), not a data directory; set RESTACT_DATA_DIR to its parent, which keeps the store in {STORE_SUBDIR}/"
+        ));
+    }
+    if !TOP_LEVEL_STORE_ENTRIES.iter().any(|n| fs::symlink_metadata(data_dir.join(n)).is_ok()) {
+        return None;
+    }
+    Some(format!(
+        "{shown} has the store's files at its top level ({FORMAT_FILE}, deployments.json, objects.json, state/ or blobs/), a data-directory layout this host does not read; it keeps the store in {STORE_SUBDIR}/ and reads {STORE_FORMAT}, and nothing migrates the old files, so start from a new data directory or restore a current snapshot into one"
+    ))
+}
+
+/// A path that may not exist yet, made absolute and resolved through its deepest existing ancestor
+/// (links and `..` included), without creating anything.
+pub(crate) fn resolve_loose(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                if part == ".." {
+                    out.pop();
+                } else if part != "." {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(p)) => {
+                rest.push(n.to_os_string());
+                cur = p;
+            }
+            _ => return abs,
+        }
+    }
+}
+
+/// Whether the resolved `path` is the store root of `data_dir` or anything inside it: a place an
+/// isolation worker is granted, so a snapshot never goes there. Both are canonical; a `store/` that is
+/// itself a link counts by its target too.
+pub(crate) fn under_store_root(path: &Path, data_dir: &Path) -> bool {
+    let root = fs_store_root(data_dir);
+    path.starts_with(&root) || fs::canonicalize(&root).is_ok_and(|real| path.starts_with(real))
+}
+
+fn one_line_path(p: &Path) -> String {
+    crate::datadir_lock::one_line(&p.display().to_string())
+}
+
+/// The store artifacts of a filesystem store root, and nothing else: what a snapshot carries, what
+/// `wipe_all` empties and what `restactd restore` replaces (ADR-0125 D3). Everything else under the
+/// root (`locks/`) is not a store artifact. `page-token.key` is not one either: a snapshot never
+/// carries it (ADR-0071 A4) and only a restore moves it aside. The derived `object-counts.json` is
+/// left out on purpose: the boot recount rebuilds it from the rows. The webhook replay log is a
+/// snapshot artifact too but lives in the data directory, not here ([`WEBHOOK_REPLAY_LOG`]). The identity
+/// key id is one (ADR-0173 D3); the key itself is not, so a snapshot never carries it.
+pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
+    "blobs",
+    "state",
+    "deployments.json",
+    "objects.json",
+    "registrations.json",
+    "grants.json",
+    IDENTITY_KEY_ID_FILE,
+    FORMAT_FILE,
+];
+
+/// The webhook replay guard's append-only log (ADR-0161 D21), at the data-directory root: only the
+/// parent opens it, so it stays out of the store a worker is granted. A reset never unlinks it: the
+/// open guard appends to it, and forgetting accepted identities would reopen replay.
+pub(crate) const WEBHOOK_REPLAY_LOG: &str = "webhook-replay.log";
 
 /// Whether an artifact is a directory of content files (`blobs/`, `state/`).
 pub(crate) fn is_dir_artifact(name: &str) -> bool {
@@ -4825,39 +5229,77 @@ pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
 
 /// Flush a directory's entries (a rename into it) to disk.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    sync_trace::note(format!("sync {}", dir.display()));
     fs::File::open(dir)?.sync_all()
 }
 
-/// Copy `plan`'s artifacts into `dest` in the order given, calling `done` after each. A missing
-/// artifact is skipped. Anything that is not a regular file or directory is refused before the
-/// first byte is copied.
-pub(crate) fn copy_plan(plan: &[PathBuf], dest: &Path, mut done: impl FnMut(&Path)) -> io::Result<()> {
-    for src in plan {
-        ensure_regular_tree(src)?;
+/// A per-thread trace of directory flushes, so a unit test can pin which directories a step flushes
+/// and in what order relative to the renames it notes itself.
+#[cfg(test)]
+pub(crate) mod sync_trace {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     }
-    fs::create_dir_all(dest)?;
-    for src in plan {
-        let name = src
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
-        copy_tree(src, &dest.join(name))?;
-        done(src);
+
+    pub(crate) fn note(entry: String) {
+        TRACE.with(|t| {
+            if let Some(v) = t.borrow_mut().as_mut() {
+                v.push(entry);
+            }
+        });
     }
-    Ok(())
+
+    pub(crate) fn start() {
+        TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn take() -> Vec<String> {
+        TRACE.with(|t| t.borrow_mut().take().unwrap_or_default())
+    }
 }
 
-/// Copy the store artifacts of the root `src_root` into `dest` (created), in
-/// [`checkpoint_plan`]'s order. Only the known artifacts are enumerated, never a walk of the root,
-/// which may hold the snapshots directory itself. The result is itself a valid store root. A
-/// failure removes a `dest` this call created.
-pub(crate) fn copy_store_root(src_root: &Path, dest: &Path) -> io::Result<()> {
-    copy_store_root_with(src_root, dest, |_| {})
+/// Copy a snapshot of the store at `store_root` into `dest` (created), in [`checkpoint_plan`]'s
+/// order. The snapshot mirrors the data directory: the artifacts go to `dest/store/` and the webhook
+/// replay log (when there is one at `replay_log`) to `dest/webhook-replay.log`. Only the known
+/// artifacts are enumerated, never a walk of a directory, which may hold the snapshots directory
+/// itself. A failure removes a `dest` this call created.
+pub(crate) fn copy_snapshot(store_root: &Path, replay_log: Option<&Path>, dest: &Path) -> io::Result<()> {
+    copy_snapshot_with(store_root, replay_log, dest, |_| {})
 }
 
-/// [`copy_store_root`] calling `after` with each artifact path once it is copied.
-fn copy_store_root_with(src_root: &Path, dest: &Path, after: impl FnMut(&Path)) -> io::Result<()> {
+/// [`copy_snapshot`] calling `after` with each store artifact path once it is copied. The log is copied
+/// right after `state/`: a delivery that commits during the copy may be missing from the snapshot, and
+/// its identity is copied after its effect, which narrows replay after a restore to a delivery whose
+/// commit and identity append straddle the log copy.
+pub(crate) fn copy_snapshot_with(
+    store_root: &Path,
+    replay_log: Option<&Path>,
+    dest: &Path,
+    mut after: impl FnMut(&Path),
+) -> io::Result<()> {
     let existed = dest.exists();
-    let r = copy_plan(&checkpoint_plan(src_root), dest, after);
+    let r = (|| {
+        let plan = checkpoint_plan(store_root);
+        for src in plan.iter().map(PathBuf::as_path).chain(replay_log) {
+            ensure_regular_tree(src)?;
+        }
+        let store_dest = dest.join(STORE_SUBDIR);
+        fs::create_dir_all(&store_dest)?;
+        for src in &plan {
+            let name = src
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
+            copy_tree(src, &store_dest.join(name))?;
+            after(src);
+            if let (Some(log), true) = (replay_log, name == "state") {
+                copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG))?;
+            }
+        }
+        Ok(())
+    })();
     if r.is_err() && !existed {
         let _ = fs::remove_dir_all(dest);
     }
@@ -4897,6 +5339,26 @@ fn sha256_of_file(path: &Path) -> io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Check a snapshot directory without writing anything: its `store/` is a store root that
+/// [`verify_store_root`] accepts. A directory holding the store's files at its top level, not under
+/// `store/`, is named as such, and nothing converts it.
+pub(crate) fn verify_snapshot(dir: &Path) -> Result<(), String> {
+    let store = dir.join(STORE_SUBDIR);
+    if !fs::symlink_metadata(&store).map(|m| m.is_dir()).unwrap_or(false) {
+        let shown = dir.display();
+        return Err(if fs::symlink_metadata(&store).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            format!("{shown}/{STORE_SUBDIR} is a symbolic link; a snapshot keeps its store in a real {STORE_SUBDIR}/ directory")
+        } else if dir.join("memstore.json").is_file() {
+            format!("{shown} is an in-memory diagnostic dump (memstore.json), not a filesystem store")
+        } else if dir.join(FORMAT_FILE).is_file() {
+            format!("{shown} keeps {FORMAT_FILE} at its top level, not under {STORE_SUBDIR}/; this host reads {STORE_FORMAT} snapshots with the store in {STORE_SUBDIR}/ and nothing converts one")
+        } else {
+            format!("{shown} has no {STORE_SUBDIR}/ directory, so it is not a snapshot")
+        });
+    }
+    verify_store_root(&store)
 }
 
 /// Check a store root without writing anything (ADR-0125 D3): `format.json` names a layout this
@@ -5038,6 +5500,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id(),
         TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
+    // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
     let tmp = match path.parent() {
         Some(dir) => dir.join(tmp_name),
         None => PathBuf::from(tmp_name),
@@ -5835,6 +6298,7 @@ mod tests {
             memory_bytes: 2,
             wall_clock_ms: 3,
             allowed_calls: vec!["x:y".to_string()],
+            action_calls: Default::default(),
             imports: vec!["rest-act:plugin/host".to_string()],
             source_media_type: "application/wasm".to_string(),
             created_at_unix: 42,
@@ -6932,7 +7396,7 @@ mod tests {
             &fs::read_to_string(dir.path().join("format.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(v["format"], "restact-fsstore/1");
+        assert_eq!(v["format"], "restact-fsstore/2");
         assert!(v["createdAt"].as_u64().is_some(), "stamp records creation time");
         let _again = FsStore::open(dir.path()).unwrap(); // reload accepts its own stamp
     }
@@ -6953,7 +7417,7 @@ mod tests {
     /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
     /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
     /// refusal and wording ("declares format … this host reads
-    /// restact-fsstore/1") — not the manifest tripwire's, whose remediation
+    /// restact-fsstore/2") — not the manifest tripwire's, whose remediation
     /// ("restore deployments from a backup, or move the file aside") makes no
     /// sense for a store this host never owned. Side-effect-free either way:
     /// the dir listing must be unchanged (M-2's own guarantee still holds).
@@ -6973,7 +7437,7 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(
-            msg.contains("declares format") && msg.contains("restact-fsstore/1"),
+            msg.contains("declares format") && msg.contains("restact-fsstore/2"),
             "expected ADR-0048's foreign-format wording, got: {msg}"
         );
         assert!(
@@ -6991,7 +7455,7 @@ mod tests {
     #[test]
     fn fsstore_checkpoint_copies_durable_state() {
         // ADR-0048: a checkpoint of an FsStore is layout-compatible — the
-        // snapshot directory IS a valid store root an FsStore can open.
+        // snapshot's `store/` IS a valid store root an FsStore can open.
         let dir = tempfile::tempdir().unwrap();
         let s = FsStore::open(dir.path()).unwrap();
         let mut attrs = BTreeMap::new();
@@ -7002,7 +7466,7 @@ mod tests {
         s.put_registration(&sample_registration("sub-1")).unwrap();
         let dest = dir.path().join("snapshots").join("checkpoint-test-1");
         s.checkpoint(&dest).unwrap();
-        let restored = FsStore::open(&dest).unwrap();
+        let restored = FsStore::open(dest.join(STORE_SUBDIR)).unwrap();
         assert_eq!(
             restored.get_attrs("moo/thing/1").unwrap().str_of("name"),
             Some("a coin")
@@ -7022,7 +7486,7 @@ mod tests {
         s.checkpoint(&first).unwrap();
         let second = dir.path().join("snapshots").join("checkpoint-2");
         s.checkpoint(&second).unwrap();
-        assert!(!second.join("snapshots").exists(), "no nested snapshots dir");
+        assert!(!second.join(STORE_SUBDIR).join("snapshots").exists(), "no nested snapshots dir");
     }
 
     #[test]
@@ -7556,7 +8020,7 @@ mod tests {
         store.checkpoint(&dest).unwrap();
         assert!(dest.exists(), "precondition: the checkpoint was written");
         assert!(
-            !dest.join(KEY_FILE).exists(),
+            !dest.join(KEY_FILE).exists() && !dest.join(STORE_SUBDIR).join(KEY_FILE).exists(),
             "a checkpoint must not carry the page-token key (a restore regenerates it)"
         );
 
@@ -7596,6 +8060,264 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(store.load_page_token_key().is_err(), "{what} must be refused");
         }
+    }
+
+    // ---- ADR-0173 D3: the identity key slot, its id, and `holds_data` -----------------
+
+    use super::{IDENTITY_KEY_FILE, IDENTITY_KEY_ID_FILE};
+
+    fn some_attrs() -> Attrs {
+        let mut a = Attrs::new();
+        a.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        a
+    }
+
+    #[test]
+    fn identity_key_mem_is_insert_if_absent_replaceable_and_survives_wipe() {
+        let store = MemStore::new();
+        assert!(store.load_identity_key().unwrap().is_none(), "a fresh store holds no key");
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), false).unwrap(), key_a(), "the stored key wins");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), true).unwrap(), key_b(), "replace stores the new key");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b());
+        store.wipe_all().unwrap();
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b(), "wipe_all keeps the key");
+    }
+
+    #[test]
+    fn identity_key_id_mem_round_trips() {
+        let store = MemStore::new();
+        assert!(store.identity_key_id().unwrap().is_none());
+        let id = crate::identity::key_id(&key_a());
+        store.put_identity_key_id(&id).unwrap();
+        assert_eq!(store.identity_key_id().unwrap(), Some(id));
+    }
+
+    #[test]
+    fn identity_key_fs_is_insert_if_absent_persistent_and_0600() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        assert_eq!(*store.put_identity_key(&key_b(), false).unwrap(), key_a(), "stored key wins");
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(*reopened.load_identity_key().unwrap().expect("present"), key_a(), "survives a reopen");
+        let path = dir.path().join(IDENTITY_KEY_FILE);
+        let md = std::fs::metadata(&path).expect("identity.key exists");
+        assert_eq!(md.len(), 32);
+        assert_eq!(md.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), key_a().to_vec());
+
+        assert_eq!(*store.put_identity_key(&key_b(), true).unwrap(), key_b(), "replace stores the new key");
+        assert_eq!(std::fs::read(&path).unwrap(), key_b().to_vec());
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600, "a replacement is 0600 too");
+        assert_eq!(*FsStore::open(dir.path()).unwrap().load_identity_key().unwrap().expect("present"), key_b());
+    }
+
+    #[test]
+    fn identity_key_fs_concurrent_first_boots_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8u8)
+            .map(|i| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let store = FsStore::open(&root).unwrap();
+                    let fresh = [i + 1; 32];
+                    barrier.wait();
+                    *store.put_identity_key(&fresh, false).unwrap()
+                })
+            })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let on_disk = std::fs::read(root.join(IDENTITY_KEY_FILE)).unwrap();
+        for k in &keys {
+            assert_eq!(k.to_vec(), on_disk, "every racer returns the single stored key");
+        }
+    }
+
+    #[test]
+    fn identity_key_fs_refuses_a_bad_key_file() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+        let write = |path: &std::path::Path, len: usize, mode: u32| {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path).unwrap();
+            std::io::Write::write_all(&mut f, &vec![0x5Au8; len]).unwrap();
+            // create_new honours the umask; force the mode under test.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, Setup)> = vec![
+            ("mode 0644", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_FILE), 32, 0o644))),
+            ("31 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_FILE), 31, 0o600))),
+            (
+                "a symlink to a valid key",
+                Box::new(move |d: &std::path::Path| {
+                    write(&d.join("real.key"), 32, 0o600);
+                    symlink(d.join("real.key"), d.join(IDENTITY_KEY_FILE)).unwrap();
+                }),
+            ),
+            ("a directory", Box::new(|d: &std::path::Path| std::fs::create_dir(d.join(IDENTITY_KEY_FILE)).unwrap())),
+        ];
+        for (what, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            setup(dir.path());
+            assert!(store.put_identity_key(&key_a(), false).is_err(), "{what} must be refused");
+            assert!(store.load_identity_key().is_err(), "{what} must be refused on load too");
+        }
+    }
+
+    #[test]
+    fn identity_key_id_fs_refuses_a_bad_id_file() {
+        use std::os::unix::fs::symlink;
+        let write = |path: &std::path::Path, len: usize| std::fs::write(path, vec![0x5Au8; len]).unwrap();
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, Setup)> = vec![
+            ("31 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_ID_FILE), 31))),
+            ("33 octets", Box::new(move |d: &std::path::Path| write(&d.join(IDENTITY_KEY_ID_FILE), 33))),
+            (
+                "a symlink to a valid id",
+                Box::new(move |d: &std::path::Path| {
+                    write(&d.join("real.id"), 32);
+                    symlink(d.join("real.id"), d.join(IDENTITY_KEY_ID_FILE)).unwrap();
+                }),
+            ),
+            ("a directory", Box::new(|d: &std::path::Path| std::fs::create_dir(d.join(IDENTITY_KEY_ID_FILE)).unwrap())),
+        ];
+        for (what, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            setup(dir.path());
+            assert!(store.identity_key_id().is_err(), "{what} must be refused");
+        }
+        // Control: a 32-octet regular file reads back.
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        write(&dir.path().join(IDENTITY_KEY_ID_FILE), 32);
+        assert_eq!(store.identity_key_id().unwrap(), Some([0x5Au8; 32]));
+    }
+
+    #[test]
+    fn identity_key_load_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert!(store.load_identity_key().unwrap().is_none(), "absent is Ok(None)");
+        assert!(store.identity_key_id().unwrap().is_none(), "an absent id is Ok(None)");
+        let strays: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("identity"))
+            .collect();
+        assert!(strays.is_empty(), "a load must create nothing, found {strays:?}");
+    }
+
+    #[test]
+    fn identity_key_id_fs_round_trips_and_survives_wipe_with_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_key(&key_a(), false).unwrap();
+        let id = crate::identity::key_id(&key_a());
+        store.put_identity_key_id(&id).unwrap();
+        assert_eq!(FsStore::open(dir.path()).unwrap().identity_key_id().unwrap(), Some(id), "survives a reopen");
+        assert!(dir.path().join(IDENTITY_KEY_ID_FILE).exists());
+
+        store.wipe_all().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(IDENTITY_KEY_FILE)).unwrap(),
+            key_a().to_vec(),
+            "wipe_all leaves the key"
+        );
+        assert_eq!(store.identity_key_id().unwrap(), Some(id), "wipe_all keeps the key id beside the key");
+    }
+
+    /// A server opens the store root and sets the key directory to the data directory: the key lands beside
+    /// `store/`, the id stays a store artifact, and a bare store keeps both in its root.
+    #[test]
+    fn identity_key_fs_lives_beside_store_and_the_id_in_it() {
+        let data = tempfile::tempdir().unwrap();
+        let root = fs_store_root(data.path());
+        let store = FsStore::open(&root).unwrap().with_identity_key_dir(data.path().to_path_buf());
+        assert_eq!(*store.put_identity_key(&key_a(), false).unwrap(), key_a());
+        store.put_identity_key_id(&crate::identity::key_id(&key_a())).unwrap();
+        assert!(data.path().join(IDENTITY_KEY_FILE).is_file(), "the key is at the data-directory root");
+        assert!(!root.join(IDENTITY_KEY_FILE).exists(), "and not under store/");
+        assert!(root.join(IDENTITY_KEY_ID_FILE).is_file(), "the id is a store artifact");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_a());
+        store.put_identity_key(&key_b(), true).unwrap();
+        assert!(!root.join(IDENTITY_KEY_FILE).exists(), "replace keeps it out of store/ too");
+        assert_eq!(*store.load_identity_key().unwrap().expect("present"), key_b());
+
+        let bare = tempfile::tempdir().unwrap();
+        let bare_store = FsStore::open(bare.path()).unwrap();
+        bare_store.put_identity_key(&key_a(), false).unwrap();
+        assert!(bare.path().join(IDENTITY_KEY_FILE).is_file(), "a store with no key directory set keeps the key in its root");
+    }
+
+    #[test]
+    fn identity_key_checkpoint_carries_the_id_but_not_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_key(&key_a(), false).unwrap();
+        store.put_identity_key_id(&crate::identity::key_id(&key_a())).unwrap();
+        store.put_attrs("things/1", &some_attrs()).unwrap();
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let dest = dest_root.path().join("snap");
+        store.checkpoint(&dest).unwrap();
+        let snap = dest.join(STORE_SUBDIR);
+        assert!(snap.join("objects.json").exists(), "precondition: the checkpoint was written");
+        assert_eq!(
+            std::fs::read(snap.join(IDENTITY_KEY_ID_FILE)).unwrap(),
+            std::fs::read(dir.path().join(IDENTITY_KEY_ID_FILE)).unwrap(),
+            "the checkpoint carries the key id"
+        );
+        assert!(
+            !snap.join(IDENTITY_KEY_FILE).exists() && !dest.join(IDENTITY_KEY_FILE).exists(),
+            "a checkpoint must not carry the identity key"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<(&str, Box<dyn Fn() -> Arc<dyn Store>>)> = vec![
+            ("mem", Box::new(|| Arc::new(MemStore::new()) as Arc<dyn Store>)),
+            ("fs", {
+                let root = dir.path().to_path_buf();
+                let n = std::sync::atomic::AtomicUsize::new(0);
+                Box::new(move || {
+                    let sub = root.join(format!("s{}", n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+                    std::fs::create_dir(&sub).unwrap();
+                    Arc::new(FsStore::open(&sub).unwrap()) as Arc<dyn Store>
+                })
+            }),
+        ];
+        for (name, fresh) in stores {
+            let s = fresh();
+            assert!(!s.holds_data().unwrap(), "{name}: an empty store holds no data");
+            s.put_attrs("things/1", &some_attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one object is data");
+
+            let s = fresh();
+            s.put_deployment(&sample_deployment("things/{id}:go")).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one deployment is data");
+
+            let s = fresh();
+            s.put_attrs("@shared/counters/{id}", &some_attrs()).unwrap();
+            assert!(s.holds_data().unwrap(), "{name}: one @shared row is data");
+        }
+    }
+
+    #[test]
+    fn holds_data_ignores_registrations_and_blobs_alone() {
+        let s = MemStore::new();
+        s.put_registration(&sample_registration("r1")).unwrap();
+        s.put_blob(&sha256_hex(b"x"), b"x").unwrap();
+        assert!(!s.holds_data().unwrap(), "registrations and blobs alone cannot hold pairwise-keyed data");
     }
 }
 
@@ -8731,5 +9453,72 @@ mod ownerbytes_tests {
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 60, "holdings survive a lowered cap");
         lowered.delete_attrs("ob10f/a1").unwrap();
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 0, "and can still be deleted");
+    }
+}
+
+/// The deadline is checked before EVERY row read of a scan, not once before the loop: the read in
+/// hand sleeps past a deadline set just ahead, and the next read must not happen.
+#[cfg(test)]
+mod scan_deadline_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    const HELD: usize = 3;
+
+    type Scanned = io::Result<(Vec<QueryRow>, Option<Cursor>)>;
+
+    fn index() -> BTreeSet<String> {
+        (0..10).map(|i| format!("s/r{i:02}")).collect()
+    }
+
+    /// Run `scan` with a `get_attrs` whose `HELD`th call sleeps past the query's deadline. Returns the
+    /// scan's result and how many reads it made.
+    fn run_held(
+        q: Query,
+        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Attrs>) -> Scanned,
+    ) -> (Scanned, usize) {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let q = Query { deadline: Some(deadline), ..q };
+        let reads = Cell::new(0usize);
+        let mut get = |_: &str| -> io::Result<Attrs> {
+            reads.set(reads.get() + 1);
+            if reads.get() == HELD {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
+            }
+            Ok(Attrs::new())
+        };
+        let r = scan(&index(), &q, &mut get);
+        (r, reads.get())
+    }
+
+    fn assert_stops(what: &str, out: (Scanned, usize)) {
+        let (r, reads) = out;
+        assert!(reads >= HELD, "{what}: the scan never reached read {HELD} ({reads} reads), so the deadline was never held");
+        assert_eq!(r.as_ref().err().map(io::Error::kind), Some(io::ErrorKind::TimedOut), "{what}: want TimedOut, got {:?}", r.as_ref().map(|p| p.0.len()));
+        assert_eq!(reads, HELD, "{what}: a read followed the one that passed the deadline");
+    }
+
+    // No row matches, so the check must sit above the predicate's `continue`, not beside the push.
+    fn base() -> Query {
+        Query { prefix: "s/".to_string(), limit: 20, predicate: Some(("v".into(), "none".into())), ..Default::default() }
+    }
+
+    #[test]
+    fn store_query_deadline_full_scan_checks_every_read() {
+        let q = Query { order_by: Some("v".into()), ..base() };
+        assert_stops("full prefix scan", run_held(q, |i, q, g| query_full_prefix_scan(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_ascending_resume_checks_every_read() {
+        let q = Query { cursor: Some(Cursor::with_rank("s/r00", "s/r00", 1)), ..base() };
+        assert_stops("ascending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_descending_resume_checks_every_read() {
+        let q = Query { descending: true, cursor: Some(Cursor::with_rank("s/r09", "s/r09", 1)), ..base() };
+        assert_stops("descending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
     }
 }

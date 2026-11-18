@@ -23,9 +23,13 @@ with a host-clamped per-call page cap) and **learn the CONCRETE path of the obje
 to** (`path`, feature `object-self-path` — the invoked object, never the deployed `{id}` route
 pattern, so a verb can address itself without a stored self-reference; ADR-0080); that data is also
 a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
-runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`is-anonymous`/
-`roles`/`scopes`/`groups`/`claim` — ungated, like `log`, since it grants no authority; `groups` is
-the ADR-0027 addition, feature `caller-groups`). Every verb is a wasip2
+runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`subject-kind`/`is-anonymous`/
+`roles`/`scopes`/`groups`/`claim` — ungated, like `log`; `groups` is feature `caller-groups`). The subject a verb
+reads is **pairwise** by default (ADR-0173: a keyed HMAC over the verb owner and the caller, never the real
+subject; `claim()` withheld; `RESTACT_IDENTITY_DISCLOSE_REAL` restores the real one), and `set-subject`/`set-subject-at`
+under the `object` capability store the real subject for `prop:` matchers. A verb deployed with `http=true` can also **shape its own HTTP
+response** (status, a few header fields, `Location`, content type) and read declared request header fields, through
+the gated `request`/`response` interfaces (feature `verb-http-handler`, ADR-0161; `docs/authoring-verbs.md`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
 no per-upload compilation). The threat model is **untrusted, possibly malicious uploads** from day
@@ -43,7 +47,7 @@ one.
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
   every unpinned `-D warnings` clippy run red the day it shipped (2026-10-01).
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time; restart by killing whatever is
-  *listening on that port* — `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` — **never**
+  *listening on that port* — `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` (not an isolating host; see below) — **never**
   `pkill -f target/debug/restactd`: that regex matches by binary path, not port, so it kills
   every restactd on the machine, including other sessions' hosts on unrelated ports (`make
   kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it
@@ -76,9 +80,9 @@ one.
   `monty-alloc` and `monty-macros` at the same version, + committed `Cargo.lock`). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
   415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj`
   (the `object` capability) and `caller` (the ambient `identity` capability, ADR-0027:
-  `caller.subject()`/`is_anonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`) are host dataclasses whose
+  `caller.subject()`/`subject_kind()`/`is_anonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`) are host dataclasses whose
   methods bridge to the matching WIT import. (The JS runner exposes the same identity as a `caller`
-  global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`.)
+  global, camelCased: `caller.subject()`/`subjectKind()`/`isAnonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`.)
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
   `%7Bid%7D`, else curl's glob expansion mangles it. `restact` (docs/cli.md) sends it as written.
 - **Scripts give `mktemp` a template under `${TMPDIR:-/tmp}`** (`mktemp -d "${TMPDIR:-/tmp}/<name>.XXXXXX"`).
@@ -110,21 +114,26 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/self-path-test.sh     # verb self-path (obj.path(), feature object-self-path): the CONCRETE invoked object not the route pattern, none for unbound/withheld-grant, per-frame under composition, unchanged by runs_as=owner, concrete under accessor dispatch + lifecycle hooks, both backends (ADR-0080)
+./scripts/pairwise-identity-test.sh # pairwise caller identity (ADR-0173): a verb's subject() is the same keyed name for every verb of one owner and differs across owners, claim() withheld, set-subject* writes the real subject for prop: matchers, the boot refusal and `restactd identity-key create`, DISCLOSE_REAL, in-process and under isolation, both backends
 ./scripts/replay-floor-test.sh # event replay stops at an authorization change (ADR-0158): a policy narrow-and-restore, a change to a property a `prop:` read matcher names (data plane, verb commits, isolation `pending`), an ancestor policy created/changed/removed or deleted (tombstone), online and offline reown, durable restart; a cursor resume gets one gap without missed, a fresh subscribe none, both backends
 ./scripts/remove-test.sh        # property removal: a null PUT member (feature put-null-removes) and the verb tier's remove/remove-at (feature object-remove) in Wasm, JS and Python: authority, final, $policy, restart, both backends (ADR-0127)
+./scripts/identity-scrub-test.sh # refusal details a verb can read name no principal (restactd#1495): JS and Python probes provoke each refusal as a marker subject and the marker never appears in a code, message or data-plane error body, both backends
 ./scripts/path-cap-test.sh   # object path cap: a path over 1024 bytes (the event-topic bound, counted in bytes) is 400 invalid-input naming the cap on every data-plane method, `:verb` routes and the verb tier's writes, while exactly 1024 bytes lives a full life incl. events, in-process and under isolation
 ./scripts/attested-codes-test.sh # only the host attests host codes: a verb that returns (Wasm) or forges (JS, Python) a reserved error code (unauthorized, quota, cpu-budget, ...) gets no host status or header and answers 422 invalid-input naming it; the host's own 401/429 and a runner-minted cpu-budget keep theirs, both backends (ADR-0147)
 ./scripts/object-parity-test.sh # object-capability parity: a verb's bound set/get decide against stored state like the data plane and the commit, inherited bound get, read-set holder, both backends and both consistency levels
 ./scripts/py-parity-test.sh    # Python-tier parity (needs the py runner): obj.path()/obj.query()/obj.set_at_if(), caller.actor()/caller.invoker(), ACL parity under HS256 auth; the object cells run on both backends, the cap and HS256 legs in-process only
 ./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
 ./scripts/transport-test.sh     # Host allowlist (forged Host refused, /healthz exempt), cross-origin (CSRF) refusal incl. /mcp and the identity-header case, non-loopback bind interlock; both backends (ADR-0117)
+./scripts/body-budget-test.sh   # per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES) and the anonymous shares of it and of the request slots (429): 503 + Retry-After when full, bodiless exempt, async inputs stay charged, `off`, boot refusal of malformed limit variables, both backends (ADR-0165, ADR-0170)
+./scripts/response-budget-test.sh # per-node response byte budget and send buffer (ADR-0169): safe-method 503 vs write wait, replay charge, live-window gaps, SO_SNDBUF queue bound, boot refusals, both backends
+./scripts/connection-limit-test.sh # connection bounds (ADR-0166): the cap resets at accept, the header deadline and keep-alive idle close, the send-stall deadline, the 128 KiB head limit (`414`/`431`), the open-file raise, the probe listener, boot refusals; both backends
 ./scripts/body-deadline-test.sh  # total request-body deadline: a trickled body is cut with 408 (SSE-shaped GET and POST), a verb that outlives the outer request deadline answers 504, permits return, a bodyless SSE subscribe stays exempt; both backends (restact#215)
 ./scripts/plugins-e2e.sh        # `restact`, `restactd token mint` and the remaining plugin scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
-make mcp-black-box              # the `restact mcp` bridge's sixteen milestone black-box suites (cli/scripts/mcp/m0..m13); needs the JS runner
+make mcp-black-box              # the `restact mcp` bridge's eighteen milestone black-box suites (cli/scripts/mcp/m0..m15); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
@@ -142,6 +151,10 @@ below are the ones a session can break by not knowing them:
 - **Delegated-aud posture.** A verified token whose `aud` names `restact-delegated` is never an ordinary
   bearer. HS256 refuses it `401` unless delegation is live and the host recognises it; an OIDC token naming it
   is refused `401` unconditionally (delegated tokens are HS256-only), and is not a fall-through to HS256.
+- **HS256 tokens must expire (ADR-0176).** An HS256 token with no `exp` is refused `401` (no switch turns
+  that off), and `RESTACT_JWT_MAX_TTL_SECS` (7 days by default; `off` or `0` removes the cap, the floor is 1 h, a
+  malformed value refuses boot) refuses one whose `exp` is further ahead, plus 60 s of leeway, so a fixture minted with `exp: 9999999999` gets `401` on a default host. Mint test
+  tokens with `exp = now + N`, N within the cap.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open (but `?meta=policy` is `404` to it, since it may set no `$policy`). With no auth configured the deployment is intentionally
@@ -157,6 +170,7 @@ below are the ones a session can break by not knowing them:
   downgradeable modes (`disable`/`allow`/`prefer`) are refused unless
   `RESTACT_PG_ALLOW_PLAINTEXT=1`, a loopback/dev opt-out. `RESTACT_DATABASE_URL` on a binary built
   without the `postgres` feature refuses to start.
+- **Identity key boot refusal (ADR-0173).** A store that holds data but has no identity key refuses to boot until `restactd identity-key create` is run or `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set; stored real subjects compared against `subject()` no longer match.
 - **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without the ADR-0087 secrets
   mount, or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
   entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`.
@@ -165,7 +179,13 @@ below are the ones a session can break by not knowing them:
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
-- **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it.
+- **Worker environment is an allowlist.** Under `RESTACT_ISOLATION=process` a worker gets only the variables `worker_command` lists. A new env read on the worker path (the engine, `configure_host`, a `HostBuilder`) must be allowlisted or handed over resolved, or the two backends split; the guard test in `process_exec.rs` fails on an unclassified literal.
+- **An isolating host is invisible to `lsof` (ADR-0178).** Under `RESTACT_ISOLATION=process` the parent and every worker are non-dumpable on Linux (`RESTACT_PARENT_DUMPABLE=1` opts out of both), so `lsof`, `ss -p` and `fuser` cannot map the parent's port to its pid, and gdb, perf and core dumps do not work on it. A suite, script or session kills the pid it started (`HOST=$!`; `test_host_adopt PID PORT` records it for `test_host_kill_port`). `make kill` with `RESTACT_DATA_DIR` set reads the pid from the data-dir lock and signals it only when `/proc/locks` shows that pid holding the flock; `scripts/ci/lanes.sh` reaps a leaked host by process group. Nothing guesses a hidden host from its parentage.
+- **Request-body budget is on by default (ADR-0165, ADR-0170).** `RESTACT_MAX_INFLIGHT_BODY_BYTES` (256 MiB per node, floor 12 MiB): concurrent large uploads past it get `503` + `Retry-After: 1`, so a test that sends many at once needs it raised or `off`. Under authentication, anonymous requests also have shares: past half of `RESTACT_MAX_INFLIGHT` slots, or half the budget, they get `429` `quota`, so a test that sends many anonymous requests at once needs `RESTACT_MAX_INFLIGHT_ANONYMOUS` / `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` raised or `off`.
+- **Blocking-read limit is on by default (ADR-0175).** `RESTACT_MAX_BLOCKING_READS` (64 per node): a listing, `?meta`, `:verb` property read, discovery, `/openapi.json`, an SSE subscribe (object or host topic; an open stream's per-event gate reads take a permit each and wait for it), an `/mcp` list tool or a webhook delivery's reads before its signature check waits up to 1 s for a permit, then gets `503` + `Retry-After: 1`. Under authentication anonymous callers (a webhook sender included) hold at most half (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`) and get `429` `quota` past it, so a test that fires many concurrent listings, discovery calls, subscribes or webhook deliveries needs the limit raised or `off`.
+- **Response budget and send buffer are on by default (ADR-0169).** `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` (256 MiB per node, floor 12 MiB) charges response bodies over 64 KiB until written: a `GET` that does not fit gets `503` + `Retry-After: 1`, a write waits (`504` past the deadline). `RESTACT_SEND_BUFFER_BYTES` (64 KiB) sets `SO_SNDBUF` per socket, so a test that reads many large bodies slowly may need either raised or `off`.
+- **Connection cap is on by default (ADR-0166).** `RESTACT_MAX_CONNECTIONS` (1024): a connection over it is reset at accept, main-port health probes included, so a test that opens many connections needs it raised or `off`. `RESTACT_HEADER_READ_TIMEOUT_MS` (75 s) is also the keep-alive idle close, so a test that idles a connection past it sees it closed. `RESTACT_SEND_TIMEOUT_MS` (60 s) resets a client that stopped reading. The image sets `RESTACT_PROBE_BIND=127.0.0.1:8081`, a loopback listener for `/healthz` and `/readyz` outside the cap; the binary leaves it off.
+- **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. It covers data-plane object reads (`GET`/`HEAD`) and the facet's `get_object` too, so a test that sends many concurrent object `GET`s as one principal may need the cap raised. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it.
 - **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
   configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when
   restactd is reachable solely through a proxy that removes the client's copy of every one of those
@@ -257,8 +277,9 @@ features and runs against any compliant server.
   dispatched, and the implementer makes them pass without weakening them. **code-reviewer**
   reviews every task's diff before it is done; findings are fixed and re-reviewed. docs-keeper
   updates docs as part of every program close, not after.
-- **Model tiers:** implementers run on sonnet; design, review and board work (architect,
-  code-reviewer, `board-*`) runs on Opus at `effort: xhigh`. **No agent runs on Fable** (Chris,
+- **Model tiers:** implementers run on sonnet (`host-engineer` at `effort: high`); design, review and
+  board work (architect, code-reviewer, the voting `board-*` experts) runs on Opus at `effort: xhigh`;
+  `board-researcher` runs on sonnet (Chris, 2026-11-17). **No agent runs on Fable** (Chris,
   2026-09-08: Fable is for the main session only). Each agent file pins its `model:`. A dispatch
   of a non-roster type (general-purpose, Explore, Plan) must set `model:` explicitly, or it
   inherits the main session's model.

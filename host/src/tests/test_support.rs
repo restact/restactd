@@ -148,12 +148,34 @@ impl LoopbackServer {
             .next()
             .expect("at least one address");
         let listener = std::net::TcpListener::bind(bind_to).expect("bind a loopback listener");
+        Self::from_listener(listener, serve)
+    }
+
+    /// Run `serve` on an already-bound listener, so a caller that must pick the port itself (see
+    /// [`bind_same_port_pair`]) holds it from the moment it is chosen.
+    pub(crate) fn from_listener(listener: std::net::TcpListener, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
         let addr = listener.local_addr().expect("addr");
         let keep_bound = listener.try_clone().expect("clone the listening socket");
         let stop = Arc::new(AtomicBool::new(false));
         let incoming = Incoming { listener, stop: stop.clone() };
         let handle = std::thread::spawn(move || serve(incoming));
         Self { addr, port: addr.port(), handle: Some(handle), stop, _keep_bound: keep_bound }
+    }
+}
+
+/// Two bound listeners on one port: `127.0.0.2` and `127.0.0.1`. The kernel proves a port free
+/// on one address only, so the second bind can lose to another process; that retries with a fresh
+/// port. `first` is the first `127.0.0.2` candidate (a test injects one whose port is taken).
+pub(crate) fn bind_same_port_pair(first: Option<std::net::TcpListener>) -> (std::net::TcpListener, std::net::TcpListener) {
+    let mut first = first;
+    loop {
+        let a = first.take().unwrap_or_else(|| std::net::TcpListener::bind("127.0.0.2:0").expect("bind 127.0.0.2"));
+        let port = a.local_addr().expect("addr").port();
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(b) => return (a, b),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("bind 127.0.0.1:{port}: {e}"),
+        }
     }
 }
 
@@ -215,6 +237,12 @@ fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         .collect()
 }
 
+/// Whether [`scrub_inherited_env`] strips `name` from a spawned host. The worker command reads the
+/// process environment itself, so it asks this instead of removing names after the fact.
+pub(crate) fn is_scrubbed(name: &str) -> bool {
+    !keys_to_scrub(std::iter::once(name)).is_empty()
+}
+
 /// Remove every inherited `RESTACT_*`, OpenTelemetry and proxy variable that is not in [`FORWARD`]
 /// from `cmd`. A `Command` captures the parent's environment at `spawn()`, so this strips what
 /// is present when it is called (a variable a parallel test sets later is still inherited);
@@ -271,6 +299,20 @@ impl crate::events::EventTransport for OrderProbe {
     fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
         false
     }
+}
+
+/// The name a verb owned by `owner` sees for `subject` under the key this test store holds (ADR-0173 D2).
+/// A test computes the expected value with it rather than comparing against the real subject.
+pub(crate) fn pw(store: &dyn crate::store::Store, owner: &str, subject: &str) -> String {
+    let key = store.load_identity_key().expect("identity key readable").expect("the test executor stored a key");
+    crate::identity::pairwise(&key, owner, subject)
+}
+
+/// What a verb that reads its caller must see: 43 characters of unpadded base64url, never the real name.
+pub(crate) fn assert_pairwise_shape(seen: &str, real: &str, what: &str) {
+    assert_eq!(seen.len(), 43, "{what}: a pairwise subject is 43 characters, got {seen:?}");
+    assert!(seen.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{what}: base64url alphabet: {seen:?}");
+    assert_ne!(seen, real, "{what}: the real subject must not reach the verb");
 }
 
 #[cfg(test)]
@@ -338,6 +380,20 @@ mod tests {
             .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).is_ok())
             .map(|p| format!("127.0.0.1:{p}"))
             .expect("a free port in 20000..30000")
+    }
+
+    /// The pair helper moves to a fresh port when the first candidate's port is taken on 127.0.0.1.
+    #[test]
+    fn a_taken_port_on_the_second_address_gets_a_fresh_pair() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("hold 127.0.0.1");
+        let taken = held.local_addr().expect("addr").port();
+        let candidate = std::net::TcpListener::bind(("127.0.0.2", taken)).expect("bind 127.0.0.2 on the same port");
+        let (a, b) = bind_same_port_pair(Some(candidate));
+        let (pa, pb) = (a.local_addr().expect("a").port(), b.local_addr().expect("b").port());
+        assert_ne!(pa, taken, "the taken port is not reused");
+        assert_eq!(pa, pb, "one port on both addresses");
+        assert_eq!(a.local_addr().expect("a").ip().to_string(), "127.0.0.2");
+        assert_eq!(b.local_addr().expect("b").ip().to_string(), "127.0.0.1");
     }
 
     /// restact#1033, held once for every one-shot listener (restact#1054): after the handler has

@@ -78,6 +78,8 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
+    /// The HTTP declaration, which holds the verify gate a deployment keeps or clears (ADR-0161 D4).
+    pub http: Option<crate::http_verb::HttpDecl>,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
@@ -120,6 +122,36 @@ pub(crate) trait Executor: Send + Sync {
         want_wasm: bool,
         opts: &DeployOptions,
     ) -> Result<PreparedDeploy, DeployError>;
+
+    /// How a deploy gets its component without a wasm permit or a lock (ADR-0164 D4): `Some` when this
+    /// executor compiles uploads in a compile child. The default compiles in the closure that prepares.
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        None
+    }
+
+    /// The cheap, bytes-independent refusals of [`Self::prepare_deploy`] for a component upload, run before
+    /// any compile is paid for. Default: none.
+    fn precheck_deploy(&self, _route: &str, _opts: &DeployOptions) -> Result<(), DeployError> {
+        Ok(())
+    }
+
+    /// [`Self::prepare_deploy`] for a component upload whose compile already ran ([`Self::deploy_compiler`]).
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        _component: wasmtime::component::Component,
+    ) -> Result<PreparedDeploy, DeployError> {
+        self.prepare_deploy(route, bytes, true, opts)
+    }
+
+    /// Whether verbs are given real caller identities (ADR-0173 D1); drives discovery's `identity-real`.
+    fn identity_disclosed(&self) -> bool;
+
+    /// Test seam: park inside the deploy's blocking closure.
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {}
 
     /// The short half of a deploy: persist and index what [`Self::prepare_deploy`]
     /// validated. `deploy`/`deploy_source` are the two halves back to back.
@@ -178,6 +210,23 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError>;
+
+    /// [`Self::invoke`] for an HTTP request root (ADR-0161 D8): the entry is the root frame's
+    /// request and its cost account is the quota key. A verb that is not an HTTP verb answers
+    /// `200` and its bytes. Never a second path: each backend runs its `invoke` path. In process the
+    /// root sees the entry's method and the outcome carries the frame's content type. Under
+    /// `RESTACT_ISOLATION=process` the parent hands the worker the method, the entry kind, the declared
+    /// request header fields it extracted and a pin of the record it resolved; the worker answers the response its frame assembled, and the parent
+    /// checks it again against its own record, so the outcome is what the parent accepted. A worker
+    /// whose record differs from the pin runs nothing and the call is [`InvokeError::Superseded`].
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
 
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
@@ -271,6 +320,45 @@ pub(crate) trait Executor: Send + Sync {
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
+
+    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4).
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
+    ) -> Option<Result<(), DeployError>> {
+        let _ = hint;
+        self.set_policy(route, policy, deployed_by, via)
+    }
+
+    /// The compile scheduler, when compiles run in a child (ADR-0164). `None` compiles in this process.
+    fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        None
+    }
+
+    /// The stored code a policy write would re-validate, by digest, for a write's plan.
+    fn plan_policy_digest(&self, _route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        None
+    }
+
+    /// The Wasm history entry a rollback names, by the entry's own digest, for a write's plan.
+    fn plan_rollback_digest(
+        &self,
+        _route: &str,
+        _target_sha256: &str,
+        _target_source_sha256: Option<&str>,
+        _target_source_media_type: Option<&str>,
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
+        Ok(None)
+    }
+
+    /// The stored blob a plan named, read once its compile slot is held.
+    fn read_stored_blob(&self, _digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        None
+    }
 
     /// The resolved verb's declared data properties (`props` property; ADR-0020).
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>>;

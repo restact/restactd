@@ -61,9 +61,9 @@ neither document answers.
 > **The `restact` CLI.** The commands below use `restact`, the REST:ACT command
 > line. Point it at a server with `--url <base-url>` or `RESTACT_URL`, and give
 > it a token in `RESTACT_TOKEN` (never on the command line). If `restact` is not
-> on `PATH`, install it with `cargo install --locked --git
-> https://github.com/stackumi/restactd restact`; the plugin's MCP bootstrap
-> caches the same binary under `~/.cache/restact/restact/`.
+> on `PATH`, install it with
+> `cargo install --locked --git https://github.com/stackumi/restactd restact`.
+> The plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
@@ -98,6 +98,7 @@ restact call docs:wordCount --query input='some text'      # function (GET)
 restact call demo:run --input 'echo hi'                    # action (POST); demo:run exists only on a host started with RESTACT_EXAMPLES=1
 restact call notes:publish --idempotency-key k1            # retry-safe
 restact call docs:render --accept text/html -o out.html    # pick the Accept type, save the body
+restact call hooks:recv --input x --header x-event-type=push  # only headers the verb declares
 ```
 
 Raw curl equivalents (when you need something `restact call` doesn't cover):
@@ -119,6 +120,10 @@ Non-negotiables:
   (a reference, resolved against the base URL) — `../restact-schedules-events/scripts/watch-operation.sh`
   does this.
 - Verb output `Content-Type` is whatever the verb declared as `produces`.
+- An HTTP verb (`httpVerb` in its discovery descriptor) sets its own status, `Location` and header fields:
+  a `201`/`302`/`303` carries a `Location` to resolve against the request URL, never auto-follow. Over
+  `restact mcp` its tool result is `{status, location?, body?}`, not the bare body: read
+  `structuredContent.body`. `references/http-cheatsheet.md` has the status table.
 
 The full endpoint map (invocation, data plane, management plane, operations,
 schedules): `references/http-cheatsheet.md`.

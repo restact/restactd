@@ -30,7 +30,7 @@ mkdir -p "$out"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/restact-package.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 python3 -I - "$product" "$version" "$target" "$out" "$tmp" "$bin" "$runners" "$fixtures" "$docs" "$mtime" <<'PY'
-import gzip, io, os, shutil, sys, tarfile
+import gzip, hashlib, io, os, re, shutil, sys, tarfile
 product, version, target, out, tmp, binf, runners, fixtures, docs, mtime = sys.argv[1:11]
 mtime = int(mtime)
 def die(msg):
@@ -59,8 +59,33 @@ if product in BIN:
 if product in ("restactd", "restactd-full", "restactd-runners"):
     for f in ("js_runner.wasm", "py_runner.wasm", "SHA256SUMS"):
         files["share/restactd/runners/" + f] = (need(os.path.join(runners, f), "runner " + f), 0o644)
+if product == "restactd-runners":
+    wr = os.path.join(runners, "wasm-runner")
+    names = ["wasm-runner.json", "wasm_compiler.wasm", "wasm_runner.wasm"]
+    if not os.path.isdir(wr):
+        die("missing wasm-runner directory: " + wr)
+    for f in names + ["SHA256SUMS"]:
+        need(os.path.join(wr, f), "wasm-runner " + f)
+    # The sums are written from inside the directory: three bare names in byte order, matching the files.
+    with open(os.path.join(wr, "SHA256SUMS"), "rb") as fh:
+        lines = fh.read().decode("ascii", "replace").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if len(lines) != 3:
+        die("wasm-runner SHA256SUMS must have exactly three lines, has %d" % len(lines))
+    for line, f in zip(lines, names):
+        m = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+        if not m or m.group(2) != f:
+            die("wasm-runner SHA256SUMS line does not name " + f + " (bare names in byte order): " + line)
+        h = hashlib.sha256()
+        with open(os.path.join(wr, f), "rb") as fh:
+            h.update(fh.read())
+        if h.hexdigest() != m.group(1):
+            die("wasm-runner SHA256SUMS does not match " + f)
+    for f in names + ["SHA256SUMS"]:
+        files["share/restactd/runners/wasm-runner/" + f] = (os.path.join(wr, f), 0o644)
 if product == "restact-conformance":
-    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "counter.js"):
+    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "http_probe.wasm", "counter.js"):
         files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures, f), "fixture " + f), 0o644)
 if docs:
     for f in ("README.md", "CHANGELOG.md"):

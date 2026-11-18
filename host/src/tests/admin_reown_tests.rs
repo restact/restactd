@@ -266,10 +266,27 @@ impl Fx {
         assert_eq!(self.put_obj("carol", path).await, StatusCode::CREATED, "carol creates {path}");
     }
 
-    /// Did the marker `label` run as `who` for `object`? (Reads `who`'s own hits object.)
-    async fn fired(&self, who: &str, label: &str, object: &str) -> bool {
-        let r = raw(&self.st, "GET", &format!("/v1/mk{}s{who}/hits", self.tag), Some(self.tok(who)), None, "").await;
+    /// What a verb owned by `owner` sees for `caller` under this fixture's key.
+    fn pw(&self, owner: &str, caller: &str) -> String {
+        crate::tests::test_support::pw(self.st.store.as_ref(), owner, caller)
+    }
+
+    /// Did the marker `label`, owned by `owner`, run as `who` for `object`? The marker names its hits object by
+    /// the subject it reads, which is `pw(owner, who)`, so the owner is part of the answer.
+    async fn fired(&self, owner: &str, who: &str, label: &str, object: &str) -> bool {
+        let name = sanitize(&self.pw(owner, who));
+        let r = raw(&self.st, "GET", &format!("/v1/mk{}s{name}/hits", self.tag), Some(self.tok(who)), None, "").await;
         r.text.contains(&format!("\"{label}_{}\"", sanitize(object)))
+    }
+
+    /// `fired` under any owner: for the "never ran as" checks, where the marker's owner is not the point.
+    async fn fired_under_any_owner(&self, who: &str, label: &str, object: &str) -> bool {
+        for owner in ["alice", "bob", "carol"] {
+            if self.fired(owner, who, label, object).await {
+                return true;
+            }
+        }
+        false
     }
 
     async fn invoke(&self, who: &str, route: &str) -> Resp {
@@ -702,8 +719,9 @@ async fn reown_clears_runs_as_and_invoker_grant() {
         assert_eq!(m["verb"]["runsAs"], json!("owner"), "{m}");
         assert_eq!(m["verb"]["invoker"], json!(true), "{m}");
         let r = fx.invoke("carol", &fx.elev()).await;
-        assert!(r.text.contains("\"subj\":\"bob\""), "control: the elevated frame acts as bob: {}", r.text);
-        assert!(r.text.contains("\"inv\":\"carol\""), "control: the grant exposes the originator: {}", r.text);
+        let (bob_in_bobs, carol_in_bobs) = (fx.pw("bob", "bob"), fx.pw("bob", "carol"));
+        assert!(r.text.contains(&format!("\"subj\":\"{bob_in_bobs}\"")), "control: the elevated frame acts as bob: {}", r.text);
+        assert!(r.text.contains(&format!("\"inv\":\"{carol_in_bobs}\"")), "control: the grant exposes the originator: {}", r.text);
 
         let resp = fx.op_ok(&fx.acme, false).await;
         let e = entry(&resp, &fx.elev());
@@ -720,8 +738,8 @@ async fn reown_clears_runs_as_and_invoker_grant() {
         assert!(m["verb"].get("invoker").is_none(), "no invoker grant after the move: {m}");
         let r = fx.invoke("carol", &fx.elev()).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert!(r.text.contains("\"subj\":\"carol\""), "now it runs as its caller: {}", r.text);
-        assert!(!r.text.contains("alice") && !r.text.contains("bob"), "as neither owner: {}", r.text);
+        assert!(r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "carol"))), "now it runs as its caller: {}", r.text);
+        assert!(!r.text.contains(&bob_in_bobs) && !r.text.contains(&fx.pw("alice", "alice")), "as neither owner: {}", r.text);
     });
 }
 
@@ -733,7 +751,7 @@ async fn reown_pauses_a_moved_hook() {
         // Control: the hook fires before the move (so "did not fire" below means something).
         let pre = format!("{}/pre", fx.acme);
         fx.create(&pre).await;
-        assert!(fx.fired("bob", "h", &pre).await, "control: bob's hook fires before the reown");
+        assert!(fx.fired("bob", "bob", "h", &pre).await, "control: bob's hook fires before the reown");
 
         let resp = fx.op_ok(&fx.acme, true).await;
         let e = entry(&resp, &fx.hook());
@@ -743,8 +761,8 @@ async fn reown_pauses_a_moved_hook() {
         assert_eq!(m["verb"]["paused"], json!(true), "{m}");
         let n1 = format!("{}/n1", fx.acme);
         fx.create(&n1).await;
-        assert!(!fx.fired("bob", "h", &n1).await, "the paused hook must not fire as bob");
-        assert!(!fx.fired("alice", "h", &n1).await, "nor as alice");
+        assert!(!fx.fired_under_any_owner("bob", "h", &n1).await, "the paused hook must not fire as bob");
+        assert!(!fx.fired_under_any_owner("alice", "h", &n1).await, "nor as alice");
     });
 }
 
@@ -794,7 +812,7 @@ async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
         let n1 = format!("{}/n1", fx.acme);
         fx.create(&n1).await;
         assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
-        assert!(!fx.fired("bob", "h", &n1).await && !fx.fired("alice", "h", &n1).await, "precondition: not fired");
+        assert!(!fx.fired_under_any_owner("bob", "h", &n1).await && !fx.fired_under_any_owner("alice", "h", &n1).await, "precondition: not fired");
 
         // Alice PUTs the hook's code, unchanged.
         let put = raw(
@@ -806,8 +824,8 @@ async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
         assert!(fx.meta("alice", &fx.hook()).await["verb"].get("paused").is_none(), "paused is gone");
         let n2 = format!("{}/n2", fx.acme);
         fx.create(&n2).await;
-        assert!(fx.fired("alice", "h", &n2).await, "it runs as alice now");
-        assert!(!fx.fired("bob", "h", &n2).await, "and never as bob");
+        assert!(fx.fired("alice", "alice", "h", &n2).await, "it runs as alice now");
+        assert!(!fx.fired_under_any_owner("bob", "h", &n2).await, "and never as bob");
     });
 }
 
@@ -833,7 +851,7 @@ async fn reown_code_put_keeps_runs_as_off_until_reregistration() {
         let m = fx.meta("alice", &fx.elev()).await;
         assert_eq!(m["verb"]["runsAs"], json!("owner"), "{m}");
         let r = fx.invoke("carol", &fx.elev()).await;
-        assert!(r.text.contains("\"subj\":\"alice\""), "now it acts as its new owner: {}", r.text);
+        assert!(r.text.contains(&format!("\"subj\":\"{}\"", fx.pw("alice", "alice"))), "now it acts as its new owner: {}", r.text);
     });
 }
 
@@ -909,13 +927,13 @@ async fn reown_object_move_fires_no_hook() {
         // Control: a data-plane change of one of carol's objects fires the hook and publishes.
         let carols = format!("{}/carols", fx.acme);
         assert_eq!(fx.put_obj("carol", &carols).await, StatusCode::NO_CONTENT);
-        assert!(fx.fired("carol", "c", &carols).await, "control: the onChange hook fires for a data-plane change");
+        assert!(fx.fired("carol", "carol", "c", &carols).await, "control: the onChange hook fires for a data-plane change");
 
         let x = format!("{}/x", fx.acme);
         let resp = fx.op_ok(&fx.acme, true).await;
         assert_eq!(resp["objects"], json!(2), "{resp}");
         assert_eq!(fx.obj_owner(&x).await, "alice");
-        assert!(!fx.fired("carol", "c", &x).await, "no hook ran for the moved object");
+        assert!(!fx.fired_under_any_owner("carol", "c", &x).await, "no hook ran for the moved object");
         // NOTE: "publishes no event" (ADR-0111 D3) is NOT pinned here. A data-plane PUT publishes
         // no event on this base (events come from verbs' `publish` and from deletes, through the
         // executor's own bus), so there is no control that proves an observer would see one.
@@ -986,7 +1004,7 @@ async fn reown_dry_run_changes_nothing_and_matches_the_real_shape() {
         assert!(fx.meta("bob", &fx.hook()).await["verb"].get("paused").is_none(), "no hook paused");
         let pre = format!("{}/pre", fx.acme);
         fx.create(&pre).await;
-        assert!(fx.fired("bob", "h", &pre).await, "bob's hook still fires");
+        assert!(fx.fired("bob", "bob", "h", &pre).await, "bob's hook still fires");
         // The real call has the same shape and values, except `dryRun`.
         let real = fx.op_ok(&fx.acme, true).await;
         let mut d = dry.json.clone();
@@ -1058,6 +1076,7 @@ impl Store for FailStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
@@ -1083,6 +1102,10 @@ impl Store for FailStore {
     fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
     fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
     fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -1132,7 +1155,7 @@ async fn reown_is_visible_to_a_peer_after_reload_route() {
         // The peer does not fire the paused hook either.
         let n1 = format!("{}/n1", a.acme);
         peer.create(&n1).await;
-        assert!(!peer.fired("bob", "h", &n1).await, "[{}] node B must not fire the paused hook", b.name);
+        assert!(!peer.fired_under_any_owner("bob", "h", &n1).await, "[{}] node B must not fire the paused hook", b.name);
     }
 }
 
@@ -1358,6 +1381,7 @@ impl Store for ProbeStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
@@ -1383,6 +1407,10 @@ impl Store for ProbeStore {
     fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
     fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
     fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -1443,6 +1471,7 @@ struct ConflictExec {
 }
 
 impl Executor for ConflictExec {
+    fn identity_disclosed(&self) -> bool { self.inner.identity_disclosed() }
     fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> { self.inner.verb_creation_gate(route, owner) }
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
     fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
@@ -1457,6 +1486,9 @@ impl Executor for ConflictExec {
     fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> { self.inner.replay_floor(topic) }
     fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
+    }
+    fn invoke_http(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>, entry: crate::http_verb::frame::HttpEntry) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        self.inner.invoke_http(route, required, principal, input, entry)
     }
     fn descriptors(&self) -> Vec<crate::registry::VerbInfo> { self.inner.descriptors() }
     fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }

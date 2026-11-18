@@ -1,6 +1,6 @@
-//! ADR-0109 D11 -- a NATIVE verb's `NativeCtx::actor()` answers what a guest
-//! verb's `caller.actor()` answers ("`NativeCtx` gains `actor()`, so native verbs see what
-//! guest verbs see").
+//! ADR-0109 D11 -- a NATIVE verb's `NativeCtx::actor()` answers the real actor, and a guest
+//! verb's `caller.actor()` answers the fixed string `delegated` on a host that does not disclose (ADR-0173 D4, D9):
+//! the native verb is host code and keeps the real name, the guest never reads the actor.
 //!
 //! A native verb needs an embedder `HostBuilder`, so this test re-executes ITSELF as the
 //! embedding host: the parent spawns `current_exe() --exact host_child` with
@@ -17,7 +17,8 @@
 //!
 //! Matrix, for both verbs, each answering the actor (or `none`) as its response body:
 //! the subject's own call -> none; the actor's own bearer -> none; the delegated token ->
-//! bob. The two verbs must agree on every row.
+//! bob. The native verb answers the real name; the guest's actor on the delegated row equals the subject the
+//! same guest reads on the actor's own-bearer row.
 //!
 //! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_actor_native`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -46,7 +47,7 @@ const GUEST_ROUTE: &str = "guestactor:probe";
 fn builder() -> HostBuilder {
     let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
     spec.granted_data = false;
-    HostBuilder::new().register_native_verb(
+    HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_native_verb(
         NATIVE_ROUTE,
         spec,
         Arc::new(|ctx: &mut NativeCtx| Ok(ctx.actor().unwrap_or_else(|| "none".to_string()).into_bytes())),
@@ -80,7 +81,8 @@ fn b64(b: &[u8]) -> String {
 
 fn mint(sub: &str) -> String {
     let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = b64(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#).as_bytes());
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = b64(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#).as_bytes());
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", b64(&mac.finalize().into_bytes()))
@@ -121,7 +123,7 @@ fn json_get(body: &str, key: &str) -> String {
 }
 
 #[test]
-fn a_native_verbs_actor_matches_a_guests() {
+fn a_native_verbs_actor_is_the_real_name_and_a_guests_is_delegated() {
     if std::env::var("ACTOR_NATIVE_CHILD").as_deref() == Ok("1") || !have_runner() {
         return;
     }
@@ -159,7 +161,7 @@ fn a_native_verbs_actor_matches_a_guests() {
         assert!(s == 201 || s == 204 || s == 200, "create {o}: {s} {b}");
     }
     let js = vec![("Authorization".to_string(), format!("Bearer {at}")), ("Content-Type".to_string(), "text/javascript".to_string())];
-    let guest = r#"function invoke(i){ return (typeof caller.actor === "function" ? (caller.actor() || "none") : "NOAPI"); }"#;
+    let guest = r#"function invoke(i){ return JSON.stringify({s: caller.subject() || "none", a: (typeof caller.actor === "function" ? (caller.actor() || "none") : "NOAPI")}); }"#;
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call("POST", &format!("/v1/modules?verb={GUEST_ROUTE}&lang=text/javascript&wall_ms=30000&kind=action&exec=public"), &js, guest);
     assert!(s == 200 || s == 201, "deploy guest verb: {s} {b}");
@@ -183,6 +185,9 @@ fn a_native_verbs_actor_matches_a_guests() {
         ("the delegated token", dt.as_str(), bob.clone()),
     ];
     let mut failures = Vec::new();
+    // What the guest reads of the actor's own bearer: its pairwise name, which a delegated frame must not report as its actor.
+    let (_, own) = call("POST", &format!("/v1/{GUEST_ROUTE}"), &jh(bt.as_str()), "{}");
+    let bob_as_read = json_get(&own, "s");
     for (label, tok, want) in &rows {
         let (gs, gb) = call("POST", &format!("/v1/{GUEST_ROUTE}"), &jh(tok), "{}");
         let (ns, nb) = call("POST", &format!("/v1/{NATIVE_ROUTE}"), &jh(tok), "{}");
@@ -190,17 +195,15 @@ fn a_native_verbs_actor_matches_a_guests() {
             failures.push(format!("{label}: statuses guest={gs} native={ns} ({gb:?} / {nb:?})"));
             continue;
         }
-        // The guest's NOAPI is allowed to equal "none" only for the none rows (the control
-        // half); after the binding exists NOAPI can never appear.
-        let guest_ok = gb == *want || (want == "none" && gb == "NOAPI");
+        // A guest reads the fixed string `delegated`; a native verb is host code and keeps the real name (D9).
+        // NOAPI may equal "none" only on the none rows.
+        let ga = json_get(&gb, "a");
+        let guest_ok = if want == "none" { ga == "none" || ga == "NOAPI" } else { ga == "delegated" && ga != bob_as_read && ga != *want };
         if !guest_ok {
-            failures.push(format!("{label}: guest caller.actor() = {gb:?}, want {want:?}"));
+            failures.push(format!("{label}: guest caller.actor() = {ga:?}, want none or \"delegated\", never {bob_as_read:?} (what the guest reads of bob) or {want:?}"));
         }
         if nb != *want {
             failures.push(format!("{label}: native ctx.actor() = {nb:?}, want {want:?}"));
-        }
-        if want != "none" && nb != gb {
-            failures.push(format!("{label}: native {nb:?} != guest {gb:?}"));
         }
     }
     let _ = child.kill();

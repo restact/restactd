@@ -182,8 +182,7 @@ impl PgBackend {
         let opts = connect_options(url)?;
         let acquire = Duration::from_millis(env_u64("RESTACT_PG_ACQUIRE_TIMEOUT_MS", 10_000).max(1));
         let op_timeout = Duration::from_millis(
-            env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000) + 5_000)
-                .max(1),
+            crate::pg_op_timeout_ms_from_env().max(1),
         );
         // The eager connect retries a TRANSIENT failure (review 4B-H4: a slow/restarting/
         // failing-over DB would otherwise crash-loop the pod), so give run_blocking a
@@ -334,6 +333,7 @@ fn connect_inner(
     sizes: PoolSizes,
 ) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
+    let replay = crate::webhook_replay::ReplayConfig::from_env().map_err(io::Error::other)?;
     let backend = PgBackend::connect_sized(url, sizes)?;
     spawn_prune_loop(&backend);
     // The log head at connect: this node's listener starts here, so it attempts only events committed after it
@@ -350,7 +350,7 @@ fn connect_inner(
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
-        shared: Arc::new(PgSharedState::new(backend.clone())),
+        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
         )))),
@@ -625,6 +625,18 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         cutoff,
     )
     .await;
+    // The replay guard ages out on its own `retain_until` against the database's now(), so the leader's
+    // cutoff, a different quantity, never decides it. A pending row goes only once its lease has lapsed too:
+    // it is kept until its outcome, as on Mem and Fs.
+    prune(
+        conn,
+        "DELETE FROM webhook_replay WHERE id = ANY(ARRAY(\
+         SELECT id FROM webhook_replay WHERE retain_until < extract(epoch FROM now())::bigint \
+         AND (state = 'accepted' OR COALESCE(lapse_at < now(), true)) \
+         AND $1::bigint IS NOT NULL LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
     // The set is needed only until every node has drained its row; a row past the window keeps its place
     // in the log and loses the set (a late reader withholds it). SKIP LOCKED, so a tick never waits on an
     // append or a reader.
@@ -867,6 +879,15 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
 #[cfg(test)]
 #[allow(clippy::assertions_on_constants)]
 mod budget_tests;
+
+#[cfg(test)]
+mod webhook_replay_tests;
+
+#[cfg(test)]
+mod webhook_account_tests;
+
+#[cfg(test)]
+mod identity_key_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

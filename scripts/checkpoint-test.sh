@@ -105,11 +105,14 @@ ckpt_matrix() {
   [ -n "$SNAP" ] && ok "[$label] snapshot named ($SNAP)" || bad "[$label] no snapshot name in $resp"
   [ -d "$DATA/snapshots/$SNAP" ] && ok "[$label] snapshot dir exists under snapshots/" || bad "[$label] missing $DATA/snapshots/$SNAP"
   [ -f "$DATA/snapshots/$SNAP/CHECKPOINT.json" ] && ok "[$label] CHECKPOINT.json stamped" || bad "[$label] CHECKPOINT.json missing"
-  [ -f "$DATA/snapshots/$SNAP/format.json" ] && ok "[$label] store format stamp copied" || bad "[$label] format.json missing in snapshot"
-  [ -d "$DATA/snapshots/$SNAP/state" ] && ok "[$label] state/ copied" || bad "[$label] state/ missing in snapshot"
+  [ -f "$DATA/snapshots/$SNAP/store/format.json" ] && ok "[$label] store format stamp copied" || bad "[$label] store/format.json missing in snapshot"
+  [ -d "$DATA/snapshots/$SNAP/store/state" ] && ok "[$label] store/state/ copied" || bad "[$label] store/state/ missing in snapshot"
+  [ ! -e "$DATA/snapshots/$SNAP/format.json" ] && ok "[$label] the snapshot top level carries no format.json (it is under store/)" || bad "[$label] a format.json sits at the snapshot top level"
 
-  # The events arrived on the stream.
-  sleep 0.5; kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
+  # The events arrived on the stream. The finished event is published before the POST answers, but a loaded
+  # box can delay its frame, so poll for its data line (8 s at most).
+  for _ in $(seq 1 80); do grep -q '^data: .*"ok":' "$sse" && break; sleep 0.1; done
+  kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
   grep -q 'checkpoint-started'  "$sse" && ok "[$label] SSE saw checkpoint-started"  || bad "[$label] no checkpoint-started in SSE ($(cat "$sse"))"
   grep -q 'checkpoint-finished' "$sse" && ok "[$label] SSE saw checkpoint-finished" || bad "[$label] no checkpoint-finished in SSE"
   grep -q '"ok":true' "$sse" && ok "[$label] finished event reports ok:true" || bad "[$label] finished event not ok"
@@ -132,17 +135,17 @@ code "mutate AFTER the snapshot" 204 -X PUT -H "$JA" -H "Authorization: Bearer $
   --data-binary '{"v":"after"}' "$B/v1/ck/probe"
 body "the live value is the mutation" '"after"' -H "Authorization: Bearer $WIZ" "$B/v1/ck/probe"
 stop_host
-# Restore: wipe the live artifacts, copy the snapshot over the root.
-rm -rf "$DATA/blobs" "$DATA/state" "$DATA/deployments.json" "$DATA/objects.json" "$DATA/registrations.json" "$DATA/format.json"
+# Restore: wipe the live store, copy the snapshot (store/ + the root-level files) over the data dir.
+rm -rf "$DATA/store"
 cp -R "$DATA/snapshots/$SNAP/." "$DATA/"
 rm -f "$DATA/CHECKPOINT.json"
 start_host_same RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_JWT_SECRET="$SECRET" || exit 1
 body "the pre-mutation value is restored" '"before"' -H "Authorization: Bearer $WIZ" "$B/v1/ck/probe"
 
-say "(5) the format stamp guards the root"
-[ -f "$DATA/format.json" ] && ok "restored root carries format.json" || bad "format.json missing after restore"
+say "(5) the format stamp guards the store root"
+[ -f "$DATA/store/format.json" ] && ok "restored store/ carries format.json" || bad "store/format.json missing after restore"
 stop_host
-printf '%s' '{"format":"something-else/9"}' > "$DATA/format.json"
+printf '%s' '{"format":"something-else/9"}' > "$DATA/store/format.json"
 env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT ./target/debug/restactd >"$LOG" 2>&1 &
 FOREIGN=$!; sleep 1
 # ADR-0100's F-2 amendment (2026-09-24): open_backends no longer falls back to an
@@ -162,6 +165,20 @@ else
   fi
 fi
 HOST=
+
+say "(5b) a format.json at the data dir top level (not under store/) is refused, never migrated (#1512)"
+cp "$DATA/snapshots/$SNAP/store/format.json" "$DATA/store/format.json"
+printf '%s' '{"format":"restact-fsstore/1","createdAt":1}' > "$DATA/format.json"
+env RESTACT_DATA_DIR="$DATA" RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT" ./target/debug/restactd >"$LOG" 2>&1 &
+TOPL=$!; sleep 1
+if kill -0 "$TOPL" 2>/dev/null; then
+  bad "a top-level format.json must be a fatal boot refusal, but the host is still running"
+  kill "$TOPL" 2>/dev/null; wait "$TOPL" 2>/dev/null
+else
+  wait "$TOPL" 2>/dev/null
+  if grep -qi 'layout' "$LOG" && grep -qi 'migrat' "$LOG"; then ok "top-level format.json refused at startup, naming the layout and that nothing migrates it"
+  else bad "host exited but not with the layout refusal ($(cat "$LOG"))"; fi
+fi
 
 say "(6) the matrix under process isolation (ADR-0019)"
 start_host RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process || exit 1

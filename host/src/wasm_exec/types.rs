@@ -240,6 +240,8 @@ pub enum DeployError {
     /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
     /// accessor must be a function, a mutating one an action → 400.
     InvalidAccessor(String),
+    /// A record whose HTTP shape breaks an invariant (ADR-0161 D9, D22) → 400.
+    InvalidInput(String),
     /// A `function` declared a call edge to a (currently-deployed) action, which
     /// the function-purity rule forbids — "a function MUST NOT invoke an action"
     /// (C2, draft §HTTP Method Semantics) → 400.
@@ -251,6 +253,13 @@ pub enum DeployError {
     /// `GET`, cacheable, side-effect-free by the draft's §HTTP Method
     /// Semantics). Carries the reserved code `forbidden-side-effect` (D8) → 400.
     FunctionEffectfulImport(String),
+    /// The host is busy compiling, or the verb changed between a write's planning and its commit → 503 with
+    /// `Retry-After`; nothing was written (ADR-0164 D4, D6).
+    Busy(String),
+    /// The caller already has the most compiles it may have waiting → 429 `quota` with `Retry-After`.
+    QueueFull(String),
+    /// The compile outlived the request's deadline → 504 `timeout`.
+    CompileTimeout(String),
 }
 
 /// The lead the management plane puts before an `invalid-component` detail.
@@ -328,8 +337,12 @@ impl std::fmt::Display for DeployError {
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
             DeployError::Internal(m) => write!(f, "internal: {m}"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
+            DeployError::InvalidInput(m) => write!(f, "invalid input: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
             DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),
+            DeployError::Busy(m) => write!(f, "busy: {m}"),
+            DeployError::QueueFull(m) => write!(f, "too many compiles waiting: {m}"),
+            DeployError::CompileTimeout(m) => write!(f, "compile timed out: {m}"),
         }
     }
 }
@@ -366,6 +379,14 @@ impl ScriptGrants {
             _ => true,
         }
     }
+}
+
+/// How a deploy decides the kinds of a verb's declared call edges (ADR-0043).
+pub(crate) enum EdgeKinds {
+    /// A write that carries code or declarations: resolve each edge now.
+    Record,
+    /// A write that restates the stored verb (a policy write): carry the stored action edges forward.
+    Keep(std::collections::HashSet<String>),
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
@@ -459,6 +480,9 @@ pub fn split_route(route: &str) -> (&str, &str) {
 /// pattern form). Deny-by-default is preserved: a wildcard is itself an explicit
 /// deploy-time declaration.
 pub fn call_allowed(allowed: &std::collections::HashSet<String>, target: &str) -> bool {
+    // `a/:x` names the route `a:x`; the declared entries are canonical from deploy.
+    let target = crate::registry::join_verb_alias(target);
+    let target = target.as_ref();
     if allowed.contains(target) {
         return true;
     }
@@ -500,8 +524,8 @@ pub fn policy_inheritance_from_env() -> bool {
 /// feature token) so the advert can't drift from the behavior. Off by default →
 /// `check_creation_gate`'s ungoverned branch stays today's unconditional
 /// first-writer-owns, so an unconfigured host is byte-identical to before this
-/// ADR. The same env reaches the isolation worker (not stripped at spawn), so
-/// parent and worker resolve identically — no separate mirroring is needed.
+/// ADR. The variable is on the worker allowlist, so parent and worker resolve
+/// identically — no separate mirroring is needed.
 pub fn governed_creation_from_env() -> bool {
     matches!(
         std::env::var("RESTACT_GOVERNED_CREATION")
@@ -567,9 +591,12 @@ pub struct Limits {
     pub wall_clock_ms: u64,
 }
 
+/// A verb's default fuel budget; the webhook account's fuel default is a count of these.
+pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
+
 impl Default for Limits {
     fn default() -> Self {
-        Limits { fuel: 200_000_000, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
+        Limits { fuel: DEFAULT_VERB_FUEL, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
     }
 }
 
@@ -583,6 +610,11 @@ impl Default for Limits {
 /// metering-game/overflow surface), so an epoch-dominant verb that requests lots of
 /// fuel to let the wall deadline fire first still works.
 pub const DEFAULT_MAX_VERB_FUEL: u64 = 100_000_000_000; // 500× the default 200M
+/// The webhook account's default per-window caps (ADR-0161 D20), for each of calls and fuel the operator leaves
+/// unset: 65536 calls, and 65536 default verbs' worth of fuel, over a day.
+pub const DEFAULT_WEBHOOK_ACCOUNT_CALLS: u64 = 65_536;
+pub const DEFAULT_WEBHOOK_ACCOUNT_FUEL: u64 = DEFAULT_WEBHOOK_ACCOUNT_CALLS * DEFAULT_VERB_FUEL;
+pub const DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
 pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
 
@@ -672,6 +704,13 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// The host cannot serve the call right now (a compile it needs is waiting on load) → `503` with
+    /// `Retry-After: retry_after_secs`.
+    Busy { detail: String, retry_after_secs: u64 },
+    /// An isolated worker found the verb's deployment changed between the parent's resolution and its
+    /// own, so it ran nothing and committed nothing (ADR-0161 D13) → `503 unavailable` with
+    /// `Retry-After: 1`. The one error a caller may treat as "the verb never ran".
+    Superseded(String),
     /// The host's own stored data is damaged (a `$blob` reference whose bytes are missing, or fail
     /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
     /// store error go to the log, never the caller (restact#999).
@@ -709,7 +748,8 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
-            InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }

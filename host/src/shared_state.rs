@@ -22,6 +22,9 @@ use std::sync::Mutex;
 
 use crate::app_state::BoundedMap;
 use crate::sync::LockExt;
+use crate::webhook_replay::{
+    HolderToken, OwnerTag, ReplayClock, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
+};
 
 /// Caps on the idempotency cache and operations table. Both hold attacker-
 /// influenced entries (distinct Idempotency-Keys / async POSTs), so without a
@@ -120,6 +123,21 @@ pub(crate) trait SharedState: Send + Sync {
     /// table, exactly as a restart would. Any monotonic id counter SURVIVES so
     /// async-operation ids stay unique across the reset.
     fn reset(&self);
+
+    // --- Webhook replay guard (ADR-0161 D21) ---
+
+    /// Claim the identity: `Claimed` with the holder's token, `Accepted` or `InFlight` for an identity
+    /// already present (answered before either cap is tested), or `Full`.
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim;
+    /// The holder's start re-stamp. Anything but `Run` means the claim was lost and the verb must not run.
+    fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart;
+    /// Accept for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool;
+    /// Release for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool;
+    /// Fill of the guard for `owner` and for the host (node-local on Mem and Fs).
+    #[allow(dead_code)]
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill;
 }
 
 /// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` before
@@ -151,6 +169,12 @@ impl Operation {
     }
 }
 
+/// The in-memory claim table and, on a filesystem store, the log that makes accepted identities survive a restart.
+struct ReplayGuard {
+    table: crate::webhook_replay::ReplayTable,
+    log: Option<crate::webhook_replay_fs::ReplayLog>,
+}
+
 /// The default single-node shared state: the process-local `BoundedMap`s that used
 /// to live directly on `AppState`. Selecting it keeps the host byte-identical to
 /// its pre-ADR-0050 self.
@@ -158,6 +182,8 @@ pub(crate) struct InProcessSharedState {
     idempotency: Mutex<BoundedMap<IdemEntry>>,
     operations: Mutex<BoundedMap<Operation>>,
     op_counter: AtomicU64,
+    replay: Mutex<ReplayGuard>,
+    replay_clock: std::sync::Arc<dyn ReplayClock>,
 }
 
 impl Default for InProcessSharedState {
@@ -168,11 +194,46 @@ impl Default for InProcessSharedState {
 
 impl InProcessSharedState {
     pub(crate) fn new() -> Self {
+        let caps = crate::webhook_replay::ReplayCaps {
+            host: crate::webhook_replay::DEFAULT_HOST_CAP,
+            per_owner: Some(crate::webhook_replay::DEFAULT_HOST_CAP / 4),
+        };
+        let cfg = ReplayConfig { caps, lease_secs: 0, count_refresh_secs: 0 };
+        Self::with_replay(cfg, std::sync::Arc::new(crate::webhook_replay::SystemClock))
+    }
+
+    /// A state whose replay guard is in memory, aged by `clock`.
+    pub(crate) fn with_replay(cfg: ReplayConfig, clock: std::sync::Arc<dyn ReplayClock>) -> Self {
         Self {
             idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
             operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
             op_counter: AtomicU64::new(0),
+            replay: Mutex::new(ReplayGuard { table: crate::webhook_replay::ReplayTable::new(cfg.caps), log: None }),
+            replay_clock: clock,
         }
+    }
+
+    /// The switch that makes the Fs log's writes fail, for a test.
+    #[cfg(test)]
+    pub(crate) fn replay_fault(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.replay.lock_safe().log.as_ref().map(|l| l.fault.clone()).unwrap_or_default()
+    }
+
+    /// A state whose replay guard is the file `webhook-replay.log` in the data directory `root` (beside
+    /// `store/`, not in it): loaded and compacted here, never in `FsStore::open`.
+    pub(crate) fn with_replay_fs(
+        root: &std::path::Path,
+        cfg: ReplayConfig,
+        clock: std::sync::Arc<dyn ReplayClock>,
+    ) -> std::io::Result<Self> {
+        let state = Self::with_replay(cfg, clock);
+        {
+            let mut g = state.replay.lock_safe();
+            let now = state.replay_clock.now_secs();
+            let log = crate::webhook_replay_fs::ReplayLog::open(root, &mut g.table, now)?;
+            g.log = Some(log);
+        }
+        Ok(state)
     }
 }
 
@@ -319,6 +380,70 @@ impl SharedState for InProcessSharedState {
         // async op ids stay unique (the admin-reset contract, ADR-0047).
         *self.idempotency.lock_safe() = BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES);
         *self.operations.lock_safe() = BoundedMap::new(MAX_OPERATIONS);
+        // The replay guard is deliberately kept: forgetting accepted identities would reopen replay.
+    }
+
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
+        let now = self.replay_clock.now_secs();
+        let (claim, warn) = {
+            let mut guard = self.replay.lock_safe();
+            let g = &mut *guard;
+            // A log that cannot be written admits no new identity: a restart would forget it and run it again.
+            // An identity already present still answers, since that refuses the replay.
+            let writable = g.log.as_mut().is_none_or(|log| log.recover(&mut g.table, now));
+            if writable {
+                g.table.claim(now, id, owner, retention)
+            } else {
+                let c = g.table.peek(now, id).unwrap_or(WebhookClaim::Full(crate::webhook_replay::FullScope::Host));
+                (c, None)
+            }
+        };
+        if let Some(w) = warn {
+            crate::webhook_replay::audit_near_full(&w);
+        }
+        claim
+    }
+
+    fn webhook_start(&self, _id: &ReplayId, _token: &HolderToken) -> WebhookStart {
+        // A pending claim never lapses here, so the holder always still holds it.
+        WebhookStart::Run
+    }
+
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let ok = {
+            let mut g = self.replay.lock_safe();
+            let g = &mut *g;
+            let now = self.replay_clock.now_secs();
+            let ok = g.table.accept(now, id, token);
+            if ok {
+                if let Some(log) = g.log.as_mut() {
+                    // The identity stays accepted in memory; the log then blocks new claims until it is writable again.
+                    if let Err(e) = log.append_accepted(&mut g.table, now, id) {
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "webhook replay guard: cannot persist an accepted identity: {e}; new deliveries are refused until the log can be written"
+                        );
+                    }
+                }
+            }
+            ok
+        };
+        if !ok {
+            crate::webhook_replay::audit_claim_lost("accept");
+        }
+        ok
+    }
+
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let ok = self.replay.lock_safe().table.release(id, token);
+        if !ok {
+            crate::webhook_replay::audit_claim_lost("release");
+        }
+        ok
+    }
+
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
+        self.replay.lock_safe().table.fill(self.replay_clock.now_secs(), owner)
     }
 }
 

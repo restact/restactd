@@ -115,6 +115,7 @@ pub(crate) fn mk_state_bound(
         delegation_enabled: true,
         exec,
         jwt_secret: jwt,
+        jwt_max_ttl: None,
         trusted_headers,
         subject_rules: Default::default(),
         oidc: None,
@@ -175,7 +176,12 @@ pub(crate) fn mk_state_bound(
         egress: None,
         http_verbs: None,
         secrets_backend: None,
+        webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -574,6 +580,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: None,
+        jwt_max_ttl: None,
         trusted_headers: Default::default(),
         subject_rules: Default::default(),
         oidc: None,
@@ -619,7 +626,12 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         egress: None,
         http_verbs: None,
         secrets_backend: None,
+        webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -1295,6 +1307,19 @@ async fn produces_bound_is_256_bytes() {
     assert!(body.contains("invalid-input"), "{body}");
     assert!(body.contains("produces exceeds 256 bytes (got 257)"), "{body}");
     assert_verb_not_deployed(&st, "bad:v").await;
+}
+
+#[test]
+fn parse_max_component_functions_default_and_refusals() {
+    use crate::wasm_exec::parse_max_component_functions as parse;
+    use std::ffi::OsStr;
+    assert_eq!(parse(None), Ok(50_000));
+    assert_eq!(parse(Some(OsStr::new("1"))), Ok(1));
+    assert_eq!(parse(Some(OsStr::new("1000000"))), Ok(1_000_000));
+    for bad in ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999"] {
+        let e = parse(Some(OsStr::new(bad))).expect_err(bad);
+        assert!(e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{bad:?}: {e}");
+    }
 }
 
 /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
@@ -9399,6 +9424,8 @@ async fn js_runner_verb_globals_are_exactly_the_pinned_allowlist() {
         "ReferenceError",
         "Reflect",
         "RegExp",
+        "request",
+        "response",
         "Set",
         "SharedArrayBuffer",
         "String",
@@ -10043,10 +10070,22 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 15] = [
+    let probes: [(&str, &str); 17] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
+        ),
+        // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
+        // leaves on unless the pin turns them off, and it brings a GC heap into reach.
+        (
+            "gc-types-externref",
+            "(core module (table 1 externref))",
+        ),
+        // GC reference types are a GC-heap surface of their own: wasm_gc(false) leaves them on
+        // unless the engine's GC support is off too, and no component toolchain emits them.
+        (
+            "gc-reference-types",
+            "(core module (func (result externref) unreachable))",
         ),
         (
             "function-references",
@@ -10152,6 +10191,25 @@ async fn wasm_proposal_surface_is_pinned() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "control: a plain verb with no proposal feature must deploy: {body}");
+    // Control: the reference-types shapes toolchains emit (a funcref table, call_indirect,
+    // ref.func, table.get/table.set, ref.null func; the pool allows one table per instance, so a
+    // second table cannot be probed) still deploy, so refusing GC support does not reach funcref
+    // reference types.
+    let (s, body) = upload(
+        &st,
+        "verb=pinprobe:funcref",
+        Some("application/wasm"),
+        &crate::tests::link_at_deploy_tests::verb_component(
+            "(core module (type $t (func)) (table $a 1 funcref) (func $f) \
+             (elem (table $a) (i32.const 0) func $f) \
+             (func (call_indirect $a (type $t) (i32.const 0)) \
+                   (table.set $a (i32.const 0) (ref.func $f)) \
+                   (drop (table.get $a (i32.const 0))) \
+                   (table.set $a (i32.const 0) (ref.null func))))",
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "control: funcref reference-types code (call_indirect, ref.func, table.get/set, ref.null func) must deploy: {body}");
     for (proposal, extra) in probes {
         let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
         let (s, body) = upload(
@@ -10178,6 +10236,12 @@ async fn wasm_proposal_surface_is_pinned() {
             body.contains("failed to parse") || body.contains("failed to compile"),
             "{proposal} refusal should be a parse/compile failure: {body}"
         );
+        if proposal == "gc-reference-types" {
+            assert!(
+                body.contains("gc types are disallowed"),
+                "{proposal} refusal should name the engine's gc-types check: {body}"
+            );
+        }
     }
 }
 
@@ -10216,9 +10280,10 @@ fn assert_no_host_paths(detail: &str, ctx: &str) {
 async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
     let st = fresh_state();
     // (probe, a substring wasmtime's validator chain carries for that proposal)
-    let probes: [(&str, &str, &str); 2] = [
+    let probes: [(&str, &str, &str); 3] = [
         ("exception-handling", "(core module (tag (param i32)))", "exception"),
         ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+        ("externref", "(core module (table 1 externref))", "gc types are disallowed"),
     ];
     let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::tests::link_at_deploy_tests::verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");
@@ -10604,7 +10669,7 @@ async fn deploy_js_llm_grant_follows_connector_availability() {
         assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
         let vi = st.exec.verb_info("g932:act").expect("deployed");
         assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
-        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let d = crate::discovery::verb_descriptor_json(&vi);
         let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
             .as_array()
             .unwrap()
@@ -10713,11 +10778,10 @@ fn js_auth_state() -> Option<Arc<AppState>> {
         return None;
     }
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = share_store(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
     );
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
@@ -12336,11 +12400,10 @@ fn py_auth_state() -> Option<Arc<AppState>> {
         return None;
     }
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = share_store(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
     );
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
     Some(st)
@@ -12426,12 +12489,19 @@ fn mint(payload_json: &str) -> String {
 
 fn auth_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
-    mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    share_store(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
     )
+}
+
+/// `mk_state` gives `AppState.store` a fresh MemStore; a test that reads the executor's identity key
+/// (`test_support::pw`) needs the executor's own store there, as production wires it.
+fn share_store(st: Arc<AppState>, store: Arc<MemStore>) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    Arc::new(st)
 }
 
 /// An HS256-auth state with prefix-policy inheritance enabled (ADR-0062), via the
@@ -12581,7 +12651,7 @@ async fn caller_identity_wasm_tier() {
     // Authenticated caller: the full principal is visible.
     let (s, b) = post_as(&st, "/v1/who:me", &alice, b"whoami").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"anon").await;
     assert_eq!(b, "false");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"roles").await;
@@ -12591,7 +12661,7 @@ async fn caller_identity_wasm_tier() {
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"groups").await;
     assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim absent").await;
     assert_eq!(b, "<none>");
 
@@ -12837,7 +12907,7 @@ async fn verb_policy_canonical_matchers() {
 /// the full chain including the OIDC→HS256 fall-through.
 fn oidc_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
     let event_bus = exec.event_bus();
     let cfg = crate::oidc::OidcConfig {
         issuer: "https://issuer.test/".into(),
@@ -12858,6 +12928,7 @@ fn oidc_state() -> Arc<AppState> {
         delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
+        jwt_max_ttl: None,
         trusted_headers: Default::default(),
         subject_rules: Default::default(),
         oidc: Some(verifier),
@@ -12868,7 +12939,7 @@ fn oidc_state() -> Arc<AppState> {
         coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
-        store: Arc::new(MemStore::new()),
+        store,
         event_bus,
         wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -12903,7 +12974,12 @@ fn oidc_state() -> Arc<AppState> {
         egress: None,
         http_verbs: None,
         secrets_backend: None,
+        webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -12935,7 +13011,7 @@ async fn oidc_token_establishes_full_principal() {
 
     let (s, b) = post_as(&st, "/v1/oidc:me", tok, b"whoami").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice@example.com");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice@example.com", "alice@example.com"), "an OIDC subject reads as a pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"anon").await;
     assert_eq!(b, "false");
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"roles").await;
@@ -12943,7 +13019,7 @@ async fn oidc_token_establishes_full_principal() {
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"scopes").await;
     assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"claim dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
 }
 
 #[tokio::test]
@@ -13424,7 +13500,7 @@ async fn js_caller_identity() {
 
     let (s, b) = post_as(&st, "/v1/jid:who", &alice, b"who").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"anon").await;
     assert_eq!(b, "false");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"roles").await;
@@ -13434,7 +13510,7 @@ async fn js_caller_identity() {
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"groups").await;
     assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
 
     // Anonymous caller through the JS bridge.
     let (_, b) = post(&st, "/v1/jid:who", b"who").await;
@@ -13458,6 +13534,80 @@ async fn js_caller_identity() {
         ifaces.iter().any(|i| i == "rest-act:plugin/identity"),
         "manifest: {ifaces:?}"
     );
+}
+
+// ADR-0173 D6/D7: the new WIT functions link in every tier. `subject-kind` answers `pairwise` and
+// `set-subject` and `set-subject-at` store alice's real subject.
+
+#[tokio::test]
+async fn subject_functions_link_wasm_tier() {
+    let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(ID_CLAIMS);
+    deploy_demo_as(&st, "verb=sk:who&kind=action&exec=public", &alice, &ident).await;
+    deploy_demo_as(&st, "verb=sk:obj&kind=action&exec=public", &alice, &obj).await;
+
+    let (s, b) = post_as(&st, "/v1/sk:who", &alice, b"kind").await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "pairwise"), "subject-kind: {b}");
+    // subject-kind depends on the host setting, not on the caller.
+    let (_, b) = post(&st, "/v1/sk:who", b"kind").await;
+    assert_eq!(b, "pairwise", "anonymous subject-kind");
+
+    // `multi` renders a refused line as `ERR:<code>:<message>` instead of ending the call, so the
+    // assertion sees the code the host answered.
+    let (s, b) = post_as(&st, "/v1/sk:obj", &alice, b"multi\nsetsubject who\nsetsubjectat other/1 who").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let lines: Vec<&str> = b.lines().collect();
+    assert_eq!(lines.len(), 2, "{b}");
+    for l in lines {
+        assert_eq!(l, "ok", "set-subject writes: {b}");
+    }
+    let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
+}
+
+#[tokio::test]
+async fn subject_functions_link_js_tier() {
+    let Some(st) = js_auth_state() else { return };
+    let alice = mint(ID_CLAIMS);
+    let src = "function invoke(i){\
+        if(i=='kind') return caller.subjectKind();\
+        try { if(i=='set') obj.setSubject('who'); else obj.setSubjectAt('other/1','who'); return 'ok'; }\
+        catch(e){ return 'ERR:'+String(e); } }";
+    let (s, b) = upload_src_as(&st, "verb=skjs:v&kind=action&lang=text/javascript&exec=public", &alice, "text/javascript", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/skjs:v", &alice, b"kind").await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "pairwise"), "caller.subjectKind(): {b}");
+    for cmd in [&b"set"[..], &b"setat"[..]] {
+        let (s, b) = post_as(&st, "/v1/skjs:v", &alice, cmd).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b.trim_matches('"'), "ok", "{} writes: {b}", String::from_utf8_lossy(cmd));
+    }
+    let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
+}
+
+#[tokio::test]
+async fn subject_functions_link_python_tier() {
+    let Some(st) = py_auth_state() else { return };
+    let alice = mint(ID_CLAIMS);
+    let src = "def invoke(i):\n    if i == 'kind':\n        return caller.subject_kind()\n    try:\n        if i == 'set':\n            obj.set_subject('who')\n        else:\n            obj.set_subject_at('other/1', 'who')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
+    let (s, b) = upload_src_as(&st, "verb=skpy:v&kind=action&lang=text/x-python&exec=public", &alice, "text/x-python", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/skpy:v", &alice, b"kind").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.trim_matches('"') == "pairwise", "caller.subject_kind(): {b}");
+    for cmd in [&b"set"[..], &b"setat"[..]] {
+        let (s, b) = post_as(&st, "/v1/skpy:v", &alice, cmd).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b.trim_matches('"'), "ok", "{} writes: {b}", String::from_utf8_lossy(cmd));
+    }
+    let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
 }
 
 #[tokio::test]
@@ -13515,7 +13665,8 @@ async fn wildcard_compose_and_runs_as_owner() {
     // capability reports the owner and the owner-gated write lands.
     let (s, b) = post_as(&st, "/v1/box:accept", &bob, b"sword").await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b, "alice", "the frame runs as the owner, not the invoker");
+    // A verb reads pairwise names (ADR-0173): the owner's frame is whatever name the owner reads when she calls.
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "the frame runs as the owner");
     let (_, repr) = get_as(&st, "/v1/box", &bob).await;
     assert!(repr.contains("sword"), "owner-gated write landed: {repr}");
     // Bob's own authority still can't write that prop through the data plane.
@@ -13525,6 +13676,9 @@ async fn wildcard_compose_and_runs_as_owner() {
         StatusCode::FORBIDDEN,
         "the ACL still gates the real caller's writes"
     );
+    let (s, owner_reads) = post_as(&st, "/v1/box:accept", &alice, b"sword2").await;
+    assert_eq!(s, StatusCode::OK, "{owner_reads}");
+    assert_eq!(b, owner_reads, "the frame runs as the owner, not the invoker");
 
     // Control: the same verb WITHOUT the flag runs as the caller — bob's
     // authority fails the owner-gated write and the invocation aborts.
@@ -13563,7 +13717,7 @@ async fn wildcard_compose_and_runs_as_owner() {
         "dynamic dispatch through the pattern: {b}"
     );
     assert_eq!(
-        b, "alice",
+        b, owner_reads,
         "the composed runs-as-owner callee acts as its owner"
     );
 
@@ -13637,6 +13791,13 @@ async fn wildcard_compose_and_runs_as_owner() {
 /// pins the exact contrast between the two.
 const INVOKER_JS: &str = r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
 
+/// The `(subject, invoker)` a probe body reports. Both are pairwise names (ADR-0173 D4), so a test asserts
+/// relations between them, read from the owner and from a caller, never a literal subject.
+fn ident(b: &str) -> (Option<String>, Option<String>) {
+    let v: serde_json::Value = serde_json::from_str(b).unwrap_or_else(|_| panic!("probe body is not JSON: {b}"));
+    (v["subj"].as_str().map(str::to_string), v["inv"].as_str().map(str::to_string))
+}
+
 #[tokio::test]
 async fn invoker_equals_subject_in_an_unswitched_tree() {
     // Rule 2: "total within a granted frame, never trap" — in a tree with NO
@@ -13659,9 +13820,14 @@ async fn invoker_equals_subject_in_an_unswitched_tree() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/plain/x1:where", &alice).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b, r#"{"subj":"alice","inv":"alice"}"#, "alice: invoker == subject");
+    let (a_subj, a_inv) = ident(&b);
+    assert_eq!(a_subj, a_inv, "alice: invoker == subject");
+    crate::tests::test_support::assert_pairwise_shape(a_subj.as_deref().unwrap_or(""), "alice", "alice's name in alice's verb");
     let (_, b) = get_as(&st, "/v1/plain/x1:where", &bob).await;
-    assert_eq!(b, r#"{"subj":"bob","inv":"bob"}"#, "bob: invoker == subject too");
+    let (b_subj, b_inv) = ident(&b);
+    assert_eq!(b_subj, b_inv, "bob: invoker == subject too");
+    crate::tests::test_support::assert_pairwise_shape(b_subj.as_deref().unwrap_or(""), "bob", "bob's name in alice's verb");
+    assert_ne!(a_subj, b_subj, "two callers of one verb read two names");
 }
 
 #[tokio::test]
@@ -13712,22 +13878,20 @@ async fn invoker_is_the_frame_originator_not_the_active_principal() {
     // still names bob — the real trigger, not the code's authority.
     let (s, b) = get_as(&st, "/v1/rao/x1:where", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"subj":"alice","inv":"bob"}"#,
-        "the frame acts as alice; the originator is bob"
-    );
+    let (b_subj, b_inv) = ident(&b);
     // alice invoking her own setuid verb: authority and origin coincide (the
     // one genuinely ambiguous case the ADR calls harmless).
     let (_, b) = get_as(&st, "/v1/rao/x2:where", &alice).await;
-    assert_eq!(b, r#"{"subj":"alice","inv":"alice"}"#);
+    let (a_subj, a_inv) = ident(&b);
+    assert_eq!(a_subj, a_inv, "alice's own call: authority and origin coincide");
+    assert_eq!(b_subj, a_subj, "the frame acts as alice (the name alice reads for herself)");
+    assert_ne!(b_inv, a_inv, "the originator is bob, not the owner");
+    crate::tests::test_support::assert_pairwise_shape(b_inv.as_deref().unwrap_or(""), "bob", "bob as the originator");
     // Anonymous can still trigger it (execute policy defaults to public): the
     // frame still runs as alice, but the anonymous originator reads none —
     // ANONYMOUS overrides even a switched, granted frame (rule 2).
     let (_, b) = get(&st, "/v1/rao/x3:where").await;
-    assert_eq!(
-        b, r#"{"subj":"alice","inv":null}"#,
-        "anonymous originator reads none even through a switch"
-    );
+    assert_eq!(ident(&b), (a_subj, None), "anonymous originator reads none even through a switch");
 }
 
 #[tokio::test]
@@ -13754,10 +13918,9 @@ async fn invoker_is_none_when_the_verb_lacks_the_grant() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/rao2/x1:where", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"subj":"alice","inv":null}"#,
-        "ungranted: the frame still switches, but invoker() stays none"
-    );
+    let (u_subj, u_inv) = ident(&b);
+    assert_eq!(u_inv, None, "ungranted: invoker() stays none");
+    crate::tests::test_support::assert_pairwise_shape(u_subj.as_deref().unwrap_or(""), "alice", "ungranted: the frame still switches to the owner");
     // POSITIVE CONTROL: the same script, granted, at a sibling route DOES
     // report bob — pinning that the null above is the grant, not a broken probe.
     let (s, b) = upload_src_as(
@@ -13770,7 +13933,10 @@ async fn invoker_is_none_when_the_verb_lacks_the_grant() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, b) = get_as(&st, "/v1/rao2/x1:granted", &bob).await;
-    assert_eq!(b, r#"{"subj":"alice","inv":"bob"}"#, "control: granted -> bob");
+    let (g_subj, g_inv) = ident(&b);
+    assert_eq!(g_subj, u_subj, "control: granted: the same switched frame");
+    crate::tests::test_support::assert_pairwise_shape(g_inv.as_deref().unwrap_or(""), "bob", "control: granted -> bob");
+    assert_ne!(g_inv, g_subj, "control: the originator is not the owner");
 }
 
 #[tokio::test]
@@ -13813,10 +13979,15 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     // very first, outermost caller — never re-anchored to alice.
     let (s, b) = get_as(&st, "/v1/nestout:outer", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"subj":"charlie","inv":"bob"}"#,
-        "a nested switch must not re-anchor the frame originator"
-    );
+    let (n_subj, n_inv) = ident(&b);
+    // The same inner verb called directly: charlie reads his own name, bob reads his name in charlie's verb.
+    let (_, by_charlie) = get_as(&st, "/v1/nest/x9:inner", &charlie).await;
+    let (_, by_bob) = get_as(&st, "/v1/nest/x9:inner", &bob).await;
+    assert_eq!(n_subj, ident(&by_charlie).0, "the inner frame's own subject is charlie (its own switch)");
+    assert_eq!(n_inv, ident(&by_bob).1, "a nested switch must not re-anchor the frame originator");
+    assert_ne!(n_inv, n_subj, "the originator is not the inner owner");
+    crate::tests::test_support::assert_pairwise_shape(n_subj.as_deref().unwrap_or(""), "charlie", "the inner frame's subject");
+    crate::tests::test_support::assert_pairwise_shape(n_inv.as_deref().unwrap_or(""), "bob", "the originator");
 }
 
 #[tokio::test]
@@ -13847,10 +14018,24 @@ async fn invoker_reads_the_registrant_in_a_server_initiated_tree() {
     let s = put_json_as(&st, "/v1/hki/z1", &bob, br#"{"v":"1"}"#).await;
     assert_eq!(s, StatusCode::CREATED);
     let (_, b) = get(&st, "/v1/hookwitness").await;
-    assert!(
-        b.contains(r#""saw":"{\"subj\":\"alice\",\"inv\":\"alice\"}""#),
-        "the hook's originator is its OWN registrant (alice), never bob's triggering write: {b}"
-    );
+    let saw: serde_json::Value = serde_json::from_str(&b).unwrap_or_else(|_| panic!("hookwitness body: {b}"));
+    let (h_subj, h_inv) = ident(saw["saw"].as_str().unwrap_or_else(|| panic!("the hook recorded nothing: {b}")));
+    // What an alice-owned verb reads for alice and for bob, from a plain probe.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=hkref/{id}:where&kind=function&lang=text/javascript&invoker=1&exec=public",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, by_alice) = get_as(&st, "/v1/hkref/x1:where", &alice).await;
+    let (_, by_bob) = get_as(&st, "/v1/hkref/x1:where", &bob).await;
+    assert_eq!(h_subj, ident(&by_alice).0, "the hook runs as its owner");
+    assert_eq!(h_inv, h_subj, "the hook's originator is its OWN registrant");
+    assert_ne!(h_inv, ident(&by_bob).0, "never bob's triggering write");
+    crate::tests::test_support::assert_pairwise_shape(h_inv.as_deref().unwrap_or(""), "alice", "the registrant as originator");
 }
 
 #[tokio::test]
@@ -13888,10 +14073,15 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/frmu:ungrantedCaller", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, d_direct) = get_as(&st, "/v1/frm/x1:granted", &dave).await;
+    let (_, b_direct) = get_as(&st, "/v1/frm/x1:granted", &bob).await;
     assert_eq!(
-        b, r#"{"subj":"dave","inv":"bob"}"#,
+        ident(&b),
+        (ident(&d_direct).0, ident(&b_direct).1),
         "a granted callee reads the originator regardless of its caller's own grant"
     );
+    crate::tests::test_support::assert_pairwise_shape(ident(&b).1.as_deref().unwrap_or(""), "bob", "the originator");
+    assert_ne!(ident(&b).0, ident(&b).1, "the invoker is the real caller, not the frame's subject");
 
     // (b) The converse: an UNGRANTED callee composed into by a GRANTED caller
     // still reads none — a caller's own grant does not extend to its callee.
@@ -13915,10 +14105,9 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, b) = get_as(&st, "/v1/frmg:grantedCaller", &bob).await;
-    assert_eq!(
-        b, r#"{"subj":"dave","inv":null}"#,
-        "an ungranted callee reads none even under a granted caller"
-    );
+    let (u_subj, u_inv) = ident(&b);
+    assert_eq!(u_subj, ident(&d_direct).0, "the callee still runs as dave");
+    assert_eq!(u_inv, None, "an ungranted callee reads none even under a granted caller");
 }
 
 #[tokio::test]
@@ -13942,10 +14131,15 @@ async fn invoker_resolves_through_accessor_dispatch() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/acc3/x1", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, a_direct) = get_as(&st, "/v1/acc3/x1:get", &alice).await;
+    let (_, b_direct) = get_as(&st, "/v1/acc3/x1:get", &bob).await;
     assert_eq!(
-        b, r#"{"subj":"alice","inv":"bob"}"#,
+        ident(&b),
+        (ident(&a_direct).0, ident(&b_direct).1),
         "accessor dispatch still resolves the frame originator"
     );
+    assert_ne!(ident(&b).0, ident(&b).1, "the originator is bob, the frame is alice's");
+    crate::tests::test_support::assert_pairwise_shape(ident(&b).1.as_deref().unwrap_or(""), "bob", "the originator");
 }
 
 #[tokio::test]
@@ -14431,7 +14625,7 @@ async fn py_caller_identity() {
 
     let (s, b) = post_as(&st, "/v1/pid:who", &alice, b"who").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"anon").await;
     assert_eq!(b, "False"); // Python str(False)
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"roles").await;
@@ -14439,7 +14633,7 @@ async fn py_caller_identity() {
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"groups").await;
     assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
 
     // Anonymous caller through the Python bridge.
     let (_, b) = post(&st, "/v1/pid:who", b"who").await;
@@ -15228,16 +15422,17 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
     let snap = v["snapshot"].as_str().expect("snapshot name in response");
     assert!(snap.starts_with("checkpoint-"), "{snap}");
 
-    // The snapshot is a valid FsStore root carrying the pre-checkpoint write.
+    // The snapshot's `store/` is a valid FsStore root carrying the pre-checkpoint write.
     let dir = snaps.path().join(snap);
-    assert!(dir.join("state").is_dir(), "state/ copied");
-    assert!(dir.join("format.json").is_file(), "store stamp copied");
+    let store_dir = dir.join(crate::store::STORE_SUBDIR);
+    assert!(store_dir.join("state").is_dir(), "state/ copied");
+    assert!(store_dir.join("format.json").is_file(), "store stamp copied");
     assert!(
         dir.join("CHECKPOINT.json").is_file(),
         "checkpoint metadata stamped"
     );
     use crate::store::Store as _;
-    let restored = crate::store::FsStore::open(&dir).unwrap();
+    let restored = crate::store::FsStore::open(&store_dir).unwrap();
     assert_eq!(
         restored
             .get_attrs("ck/probe")
@@ -15622,6 +15817,30 @@ impl crate::shared_state::SharedState for ListFailsShared {
     }
     fn reset(&self) {
         self.0.reset()
+    }
+    fn webhook_claim(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        owner: &crate::webhook_replay::OwnerTag,
+        retention: crate::webhook_replay::Retention,
+    ) -> crate::webhook_replay::WebhookClaim {
+        self.0.webhook_claim(id, owner, retention)
+    }
+    fn webhook_start(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        token: &crate::webhook_replay::HolderToken,
+    ) -> crate::webhook_replay::WebhookStart {
+        self.0.webhook_start(id, token)
+    }
+    fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_accept(id, token)
+    }
+    fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_release(id, token)
+    }
+    fn webhook_replay_fill(&self, owner: &crate::webhook_replay::OwnerTag) -> crate::webhook_replay::ReplayFill {
+        self.0.webhook_replay_fill(owner)
     }
 }
 
@@ -16013,12 +16232,13 @@ async fn self_path_is_unchanged_by_runs_as_owner() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/rao/x1:where", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"p":"rao/x1","as":"alice"}"#,
-        "runs-as-owner rewrites the principal; the bound object is untouched"
-    );
-    let (_, b) = get_as(&st, "/v1/rao/x2:where", &alice).await;
-    assert_eq!(b, r#"{"p":"rao/x2","as":"alice"}"#);
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["p"], "rao/x1", "runs-as-owner rewrites the principal; the bound object is untouched");
+    let (_, b2) = get_as(&st, "/v1/rao/x2:where", &alice).await;
+    let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(v2["p"], "rao/x2");
+    assert_eq!(v["as"], v2["as"], "bob's call runs as the owner: the name alice reads for herself");
+    assert_eq!(v["as"].as_str().unwrap_or(""), crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "the frame's subject");
 }
 
 #[tokio::test]
@@ -16839,6 +17059,64 @@ async fn mint_sub_token_as(
     let (s, b) = post_as(state, "/v1/tokens/sub", token, body.to_string().as_bytes()).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     serde_json::from_str(&b).unwrap()
+}
+
+/// The same state with the HS256 lifetime cap set (`RESTACT_JWT_MAX_TTL_SECS`). Call
+/// BEFORE any router/request holds a second `Arc` reference.
+pub(crate) fn with_jwt_max_ttl(state: Arc<AppState>, cap: Option<u64>) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.jwt_max_ttl = cap;
+    Arc::new(st)
+}
+
+/// An HS256 token must carry `exp` and, under a cap, expire within it: both refusals are `401`
+/// with the reason in the problem body, on a data read and on the sub-token mint, and the refused
+/// credential mints nothing. The within-cap bearer and a host-minted sub-token still work.
+#[tokio::test]
+async fn hs256_without_exp_or_over_the_cap_is_401_and_a_within_cap_token_works() {
+    let st = with_jwt_max_ttl(auth_state(), Some(3600));
+    let now = crate::store::now_unix();
+    let ok = mint(&format!(r#"{{"sub":"alice","exp":{}}}"#, now + 600));
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &ok, br#"{"name":"mine"}"#).await,
+        StatusCode::CREATED,
+        "control: a within-cap bearer writes"
+    );
+    let (s, b) = get_as(&st, "/v1/ws/1", &ok).await;
+    assert_eq!(s, StatusCode::OK, "control: {b}");
+
+    let no_exp = mint(r#"{"sub":"alice"}"#);
+    let (s, b) = get_as(&st, "/v1/ws/1", &no_exp).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert!(b.contains("missing exp"), "the reason is named: {b}");
+
+    let over = mint(&format!(r#"{{"sub":"alice","exp":{}}}"#, now + 3600 + 3600));
+    let (s, b) = get_as(&st, "/v1/ws/1", &over).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert!(b.contains("lifetime"), "the reason is named: {b}");
+
+    // An exp-less token must not mint a sub-token it could then outlive.
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &no_exp, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &over, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+
+    // A sub-token this host mints lives at most 900 s, so it is within any accepted cap.
+    let minted = mint_sub_token_as(&st, &ok, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = minted["token"].as_str().expect("token");
+    let (s, b) = get_as(&st, "/v1/ws/1", sub).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// With the cap off `exp` is still required: only the lifetime check goes away.
+#[tokio::test]
+async fn hs256_cap_off_still_requires_exp() {
+    let st = with_jwt_max_ttl(auth_state(), None);
+    let far = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = get_as(&st, "/v1/ws/none", &far).await;
+    assert_ne!(s, StatusCode::UNAUTHORIZED, "control: a far exp passes authentication: {b}");
+    let (s, b) = get_as(&st, "/v1/ws/none", &mint(r#"{"sub":"alice"}"#)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
 }
 
 /// L10 fix: the feature is advertised only when an HS256 issuer is
@@ -21607,8 +21885,9 @@ const C1_HOOK_SRC: &str = r#"function invoke(i){ if (obj.path() !== "carolwitnes
 /// wildcard in the registry (it drops empty segments) but are NOT canonical.
 const C1_ROOT_SPELLINGS: [&str; 4] = ["/", "//", "/{id}", "//{id}/x"];
 
-/// Non-canonical spellings of a NON-root object path (leading, trailing, interior).
-const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a/", "a//b"];
+/// Non-canonical spellings of a NON-root object path (leading, trailing, interior). A single trailing
+/// `/` before `:verb` is the `/a/:verb` alias of `a:verb`, not a non-canonical path.
+const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a//", "a//b"];
 
 /// (a) Deploy: every non-canonical spelling x every reserved accessor and
 /// lifecycle hook name x {mem,fs} x {implicit,strict} x {non-operator, operator}
@@ -28111,7 +28390,7 @@ mod gap_669 {
         assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
         let _ = sse_drain(&mut alice_stream, 300).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        st.event_bus.signal_gap(7);
+        st.event_bus.signal_gap(7, 0);
         let a = read_until(&mut alice_stream, "event: gap").await;
         assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
         let b = sse_drain(&mut bob_stream, 1500).await;
@@ -28134,7 +28413,7 @@ mod gap_669 {
         assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut gone, 300).await;
         let _ = sse_drain(&mut ok, 300).await;
-        st.event_bus.signal_gap(4);
+        st.event_bus.signal_gap(4, 0);
         let c = read_until(&mut ok, "event: gap").await;
         assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
         let g = sse_drain(&mut gone, 1500).await;
@@ -28153,7 +28432,7 @@ mod gap_669 {
         tracing::callsite::rebuild_interest_cache();
         let st = fresh_state();
         crate::registrations::spawn_subscription_loop(st.clone());
-        st.event_bus.signal_gap(5);
+        st.event_bus.signal_gap(5, 0);
         let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
             layer.events().into_iter().any(|e| {
                 e.level == "WARN"
@@ -30965,11 +31244,11 @@ async fn adv_core(st: Arc<AppState>, t: &str) {
     let (s, h, b) = adv_deploy(&st, &format!("verb={t}docs/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(adv_warn(&h).as_deref(), Some(ADV_INSTANCE_GET), "born-private get must warn");
-    // The 201 body is unchanged: no new member.
+    // The advisory is a header, not a body member: the body is the deploy's own members.
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["imports", "kind", "sha256", "verb"], "{b}");
+    assert_eq!(keys, ["imports", "kind", "sha256", "verb", "warnings"], "{b}");
     assert!(h.get(header::LOCATION).is_some());
 
     // Control: exec=public admits everyone the object read admits.
@@ -31325,7 +31604,7 @@ async fn accessor_advisory_open_host_universe() {
 async fn accessor_advisory_under_process_isolation() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = WasmtimeExecutor::new(store).expect("executor");
     let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
         .expect("process executor");

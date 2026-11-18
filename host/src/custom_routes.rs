@@ -395,7 +395,7 @@ pub(crate) fn custom_route_handler(
                 }
                 // Bound the body read; an oversized body is a clean 413, not a silently
                 // empty request fed to the handler (B3).
-                let bytes = match axum::body::to_bytes(body, MAX_MODULE_BYTES + 2 * 1024 * 1024)
+                let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
                     .await
                 {
                     Ok(b) => b,
@@ -428,10 +428,16 @@ pub(crate) fn custom_route_handler(
                 // `restact.egress.call`.
                 let carry_span = tracing::Span::current();
                 let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+                // A handler's writes and invokes can first-compile a stored component; the
+                // request deadline bounds that wait like it does on the data plane.
+                let deadline = parts
+                    .extensions
+                    .get::<crate::compile_cache::sched::RequestDeadline>()
+                    .map(|d| d.0);
                 let resp = match tokio::task::spawn_blocking(move || {
                     tracing::dispatcher::with_default(&carry_dispatch, || {
                         let _entered = carry_span.enter();
-                        handler(rc)
+                        crate::wasm_exec::with_request_deadline(deadline, || handler(rc))
                     })
                 })
                 .await

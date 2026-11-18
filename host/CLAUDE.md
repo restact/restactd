@@ -15,12 +15,12 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`boot.rs`** (env helpers, auth-env and OIDC checks, the data-dir lock, coordinator selection,
   `open_backends`, the `fatal_*` boot refusals), **`server/`** (`serve.rs` the `serve()` boot sequence and
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
-  CORS layers, `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
+  CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
-  **`tests.rs`** and live under **`tests/`**. **`main.rs`** is a thin binary that
+  **`tests.rs`** and live under **`tests/`** (`host/tests/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
@@ -41,8 +41,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
   D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
-  and the host-side splice — the first and only caller of `SecretsBackend::resolve()` (ADR-0087's
-  reserved seam), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  and the host-side splice — one of the three callers of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam; the others are the deploy-time verify check in `http_verb/verify_deploy.rs` and the webhook key cache in `http_verb/webhook/keys.rs`), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
@@ -63,11 +63,12 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
-  and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
-  bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
+  and **lend** the frame's unburned fuel to the shared pool at each compose call (`refund_fuel`) and
+  reclaim what is left afterwards (`reserve_fuel`), bounding a call tree to ~one budget instead of
+  ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
-  core lives on `ExecCtx` — `read_object`/`write_object_props_as`/`object_shape` — shared by the data plane
+  core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
   and the capability; the write-authorization core is the factored `check_object_write`/
   `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
   checks, and ADR-0046's atomic commit (`persist_atomic` in `wasm_exec.rs`: under
@@ -76,12 +77,14 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   resolve through `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` and `get-at` through
   `object_get_at`, all of which apply the SAME whole-object `$policy` gate (`object_read_allowed` /
   `object_policy_from_attrs`) and resolve each property's ACL **registry-wide** against the OBJECT's
-  `$owner` — identical to `read_object`/`write_object_props_as` — so a verb bound to a foreign object can
+  `$owner` — identical to `read_object_checked`/`write_object_props_as` — so a verb bound to a foreign object can
   read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
   `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at` and `event.publish`
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
-  `GET` root yields a side-effect-free, cacheable tree). Deploy additionally rejects a function that
+  `GET` root yields a side-effect-free, cacheable tree). Each edge's kind is recorded at the record write
+  (`DeploymentRecord.action_calls`; a deploy, code replacement or rollback records it, policy/props/reown/restore keep it), and a call
+  over an edge recorded as a function whose target is now an action is refused too; an exact edge beats a `*:` pattern (ADR-0043). Deploy additionally rejects a function that
   declares a call to a currently-deployed action (`400 invalid-call-graph`, `validate_function_call_edges`)
   so a function's advertised call graph stays function-only. The declared call list may include
   **`*:<verbName>` patterns** (ADR-0043, feature `compose-patterns`: dynamic dispatch to any object's
@@ -96,8 +99,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
   the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Then the
   ambient `identity` capability
-  (ADR-0027: `subject`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` — a trivial `identity::Host`
-  reading `HostState.principal`, ungated like `host.log`), and data-property enforcement
+  (ADR-0027, amended by ADR-0173: `subject`/`subject-kind`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` —
+  `identity::Host` answers pairwise values over the frame's `HostState.owner` via `identity.rs`, real only when the
+  operator discloses, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
   shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
   verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and
@@ -105,7 +109,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
   `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
-  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`.
+  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The compiled-unit count and
+  instance cap are `wasm_exec/component_count.rs`, which also builds into the wasm-runner (`std` + `wasmparser` only).
   **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
   dispatches to a host fn (`invoke_native`) via `wasm_exec/native.rs`'s `NativeCtx` — the trusted
   analogue of `HostState` reusing the object/compose/event/identity capability logic + an ordered
@@ -131,7 +136,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on
   PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
   the content-addressed bytes (`object_put_blob`/`object_get_blob_checked`, ADR-0053). The per-key write lock
-  is a fixed striped array (`coordinator.rs`), not an unbounded map; its key-to-stripe hash is HMAC-SHA256 under a seed: `locks/stripe.key` under `RESTACT_ISOLATION=process` (created by the server, only loaded by workers), else a random per-process seed.
+  is a fixed striped array (`coordinator.rs`), not an unbounded map; its key-to-stripe hash is HMAC-SHA256 under a seed: `store/locks/stripe.key` under `RESTACT_ISOLATION=process` (created by the server, only loaded by workers), else a random per-process seed.
 - **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
   (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the
   per-instance `prop:<name>` of ADR-0042 — "the subject named by THIS object's `<name>` value",
@@ -143,13 +148,14 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
   RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 11 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
-  injectable seam, run off-reactor via `spawn_blocking`).
+  injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
   **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
   Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
   decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
   it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
   a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
   `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
+  The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/2`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`, `identity.key`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.
@@ -161,6 +167,10 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
-  compile cache's default key and the Fs page-token key (`page-token.key`).
+  compile cache's default key, the Fs page-token key (`store/page-token.key`) and the identity key beside `store/` (`<data-dir>/identity.key`, with `store/identity.key-id`). `identity.rs` = the pairwise derivation, the key id and the `RESTACT_IDENTITY_*` settings (ADR-0173).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
-  compiled, with the sealed entry format in the `host/cwasm` crate.
+  compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
+  deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in
+  turn; 8 waiting per key and 64 host-wide), the deploy negative cache and the `RequestDeadline` extension the
+  timeout layer sets; `compile_cache/charge.rs` is the one holder-counted charge a deploy debits once, however
+  its request ends (ADR-0164). The server probes the compile child at boot (`serve.rs`, `install_compile_ceiling`).

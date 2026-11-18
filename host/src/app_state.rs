@@ -128,6 +128,8 @@ pub(crate) struct AppState {
     pub(crate) exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
     pub(crate) jwt_secret: Option<Vec<u8>>,
+    /// `RESTACT_JWT_MAX_TTL_SECS`: the longest remaining lifetime an HS256 token may carry; `None` is no cap.
+    pub(crate) jwt_max_ttl: Option<u64>,
     /// Names of the trusted forwarded-identity headers a perimeter proxy sets;
     /// consulted ahead of the bearer path. Off unless `subject_header` is set
     /// (ADR-0026 Phase 1).
@@ -290,14 +292,32 @@ pub(crate) struct AppState {
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
     /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
     /// is configured. The SAME handle `serve()` wired into the engine, held here
-    /// so ADR-0094's splice — `resolve()`'s first and only caller — can reach it
+    /// so ADR-0094's splice, the deploy-time verify check and the webhook key cache — `resolve()`'s callers — can reach it
     /// from the server process WITHOUT a value-returning method on the
     /// `Executor` seam. Present only in the parent: an `AppState` exists only
     /// where the HTTP plane is served, which is exactly D2.2's "one execution
     /// locus" for a credentialed call.
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
+    /// The webhook verify-key cache over `secrets_backend` (ADR-0161 D17); `None` with no backend.
+    pub(crate) webhook_keys: Option<std::sync::Arc<crate::http_verb::webhook::keys::KeyCache>>,
     /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
+    /// ADR-0175: the bound on concurrent blocking store reads (listings, `?meta`, discovery, `/openapi.json`,
+    /// `:verb` property reads, event subscribes, a webhook delivery's pre-signature reads, the facet's list tools).
+    pub(crate) read_limiter: std::sync::Arc<crate::read_limiter::ReadLimiter>,
+    /// The per-node byte budget for buffered request bodies (ADR-0165); `None` is off.
+    pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
+    /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
+    pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
+    /// The store ping `/readyz` probes share while one runs (ADR-0170 D6).
+    pub(crate) ready_ping: std::sync::Mutex<Option<ReadyPing>>,
+}
+
+/// One store ping, awaited by every concurrent readiness probe until `done`. `Err(None)` is a ping task
+/// that failed to run.
+pub(crate) struct ReadyPing {
+    pub(crate) done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) result: futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
 }
 
 impl AppState {
@@ -326,6 +346,18 @@ impl AppState {
     /// treat it as having no identity of its own.
     pub(crate) fn is_anonymous_under_auth(&self, principal: &crate::Principal) -> bool {
         principal.is_anonymous() && self.auth_configured()
+    }
+
+    /// Take a blocking-read permit for the authenticated `principal` (ADR-0175). The anonymous class comes
+    /// from `is_anonymous_under_auth` (an open stream takes it once at its subscribe), from the principal and
+    /// never from a header.
+    #[allow(clippy::result_large_err)] // the refusal is the response the handler returns as is
+    pub(crate) async fn acquire_read(
+        &self,
+        principal: &crate::Principal,
+        instance: &str,
+    ) -> Result<crate::read_limiter::ReadPermit, axum::response::Response> {
+        self.read_limiter.acquire(self.is_anonymous_under_auth(principal), instance).await
     }
 }
 

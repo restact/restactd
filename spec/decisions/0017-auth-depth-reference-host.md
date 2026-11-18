@@ -7,6 +7,8 @@ summary: >-
 ---
 # ADR-0017 — Authentication & authorization depth for the reference host
 
+Amended by [ADR-0176](0176-hs256-tokens-must-expire.md): an HS256 token must carry `exp`, and its lifetime is capped.
+
 ## Context
 
 The reference host needs identity and authorization (draft §Authorization,

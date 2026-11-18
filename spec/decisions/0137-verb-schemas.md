@@ -11,7 +11,8 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's bridge tool result is always the envelope `{status, location?, body?}`, which is also the tool's `outputSchema`.
 
-**Status.** Accepted 2026-11-02 (the maintainer approved the design the same day). Implemented on restactd#808.
+**Status.** Accepted 2026-11-02 (the maintainer approved the design the same day). Implemented on restactd#808. D8 was amended on 2026-11-10 by
+Chris Byrd for HTTP verbs (ADR-0161 Channel reach).
 
 **Origin.** Driven by restactd#808. The spec side is stackumi/restact#38. It closes the request-schema
 half of #239. Deriving schemas from a TypeScript signature is #819, which fills the same two members
@@ -260,6 +261,19 @@ When the descriptor declares a half, the OpenAPI half is never consulted for it.
 - Any other `outputSchema` produces none.
 - (Nathan, 2026-11-02) The bridge returns `isError` when a tool with the verb's declared object
   `outputSchema` gets a non-object body. OpenAPI-derived schemas are exempt.
+
+**Output of an HTTP verb (amended 2026-11-10).** A verb declared with `http=true` answers a status,
+headers and a body, so its result is not the body alone.
+- The tool's `outputSchema` is always `{status: integer, location?: string, body?: S}` with `status`
+  required, where `S` is the verb's declared output schema of any root type, or any value when it
+  declares none. The object-root rule above does not apply: the root is the envelope.
+- `structuredContent` is that envelope. `status` is the status the bridge received, never a member of
+  the body. `body` is the parsed JSON or the text of a text body; a binary body stays in its content
+  block and has no `body`. A `204`, or a `201` or `202` with no body, is `{status: N}`.
+- The non-object rule above applies to `body`: a declared object output and a body that is not an
+  object is `isError`. An error answer the verb owns (400 or more, in a type it produces) is `isError`
+  with the same envelope.
+- A plain verb's result is unchanged.
 
 **`deploy_verb`.** It gains `input_schema` and `output_schema`.
 - They count as option arguments.

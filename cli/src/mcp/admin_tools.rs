@@ -173,6 +173,13 @@ pub(crate) fn check_deploy_args(
             ));
         }
     }
+    // `verify=none` drops the signature check, so it is a verb-admin act; a scheme needs none (a create sets `exec=public`, which a signed receiver requires, D33).
+    if arguments.get("verify").and_then(Value::as_str) == Some("none") && !gates.allow_verb_admin {
+        return Err(McpError::invalid_params(
+            "deploy_verb argument 'verify' = \"none\" is disabled: RESTACT_MCP_ALLOW_VERB_ADMIN is not set",
+            None,
+        ));
+    }
     Ok(())
 }
 
@@ -687,5 +694,45 @@ mod get_blob_overwrite_gate_tests {
     fn overwrite_true_is_accepted_with_data_writes_on() {
         let a = args(json!({"path": "a/b", "file": "x.bin", "overwrite": true}));
         assert!(check_get_blob_args(Some(&a), &gates(true)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod verify_admin_gate_tests {
+    use super::*;
+    use rmcp::model::ErrorCode;
+
+    fn args(v: serde_json::Value) -> JsonObject {
+        v.as_object().cloned().expect("an object")
+    }
+
+    fn gates(allow_verb_admin: bool) -> Gates {
+        Gates { allow_deploy: true, allow_verb_admin, ..Gates::default() }
+    }
+
+    /// `verify=none` removes the signature check, so it is a verb-admin act like `runs_as`: refused
+    /// at call time without `RESTACT_MCP_ALLOW_VERB_ADMIN`, whatever `tools/list` showed.
+    #[test]
+    fn verify_none_needs_verb_admin() {
+        let a = args(json!({"object": "demo", "verb": "hook", "verify": "none"}));
+        let err = check_deploy_args(Some(&a), &gates(false)).expect_err("refused without verb admin");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("verify") && err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"), "{}", err.message);
+        check_deploy_args(Some(&a), &gates(true)).expect("allowed with verb admin");
+    }
+
+    /// Control: setting a scheme is not admin-gated, and neither is the secret reference.
+    #[test]
+    fn a_scheme_and_a_secret_reference_need_no_verb_admin() {
+        let a = args(json!({"verify": "github", "verify_secret": "ws/1/secrets/k"}));
+        check_deploy_args(Some(&a), &gates(false)).expect("a signature gate only narrows who can run the verb");
+    }
+
+    /// `runs_as` on a verify-gated verb stays behind verb admin.
+    #[test]
+    fn runs_as_with_a_scheme_still_needs_verb_admin() {
+        let a = args(json!({"verify": "github", "verify_secret": "ws/1/secrets/k", "runs_as": "owner"}));
+        assert!(check_deploy_args(Some(&a), &gates(false)).is_err());
+        check_deploy_args(Some(&a), &gates(true)).expect("allowed with verb admin");
     }
 }

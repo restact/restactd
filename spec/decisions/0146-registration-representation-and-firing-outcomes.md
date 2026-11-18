@@ -11,6 +11,10 @@ summary: >-
 **Status.** Accepted 2026-11-08 by Chris Byrd. Proposed 2026-11-04. Amends [ADR-0045](0045-schedules-and-subscriptions.md). Later work on the
 registration representation extends this record.
 
+**Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md) D15.** A firing of an HTTP verb that answers 400 or more is an
+`error` firing recorded with the code the composition table maps the status to (`invalid-input`, `forbidden`,
+`not-found` or `conflict`).
+
 A registrant could not tell a schedule that works from one that has failed every run since it was made.
 The record now says how the last firing went.
 

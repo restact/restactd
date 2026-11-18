@@ -857,7 +857,8 @@ fn a_hosts_entry_on_remote_http_with_its_own_bearer_is_refused_and_named() {
     );
 }
 
-// The global RESTACT_MCP_BEARER applies to every entry without its own override.
+// The global RESTACT_MCP_BEARER applies to every entry without its own override once
+// RESTACT_MCP_SHARED_BEARER acknowledges sharing it.
 #[test]
 fn a_hosts_entry_on_remote_http_takes_the_global_bearer_and_is_refused() {
     let r = probe(
@@ -867,6 +868,7 @@ fn a_hosts_entry_on_remote_http_takes_the_global_bearer_and_is_refused() {
                 "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9",
             ),
             ("RESTACT_MCP_BEARER", EXPLICIT),
+            ("RESTACT_MCP_SHARED_BEARER", "1"),
         ],
         false,
     );

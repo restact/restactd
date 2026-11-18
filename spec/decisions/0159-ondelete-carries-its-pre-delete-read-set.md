@@ -273,8 +273,8 @@ bridge needs no edit.
 
 1. **A PostgreSQL node more than `RESTACT_PG_RETENTION_SECS` behind** withholds the `onDelete` rows it
    drains late. It fails closed.
-2. **Broadcast slots** hold a set in memory until a later event overwrites the slot. The bound is the
-   channel capacity, and nothing reaches disk.
+2. **Live delivery** holds a set in memory until the live window drops its event. The bound is the window,
+   not the channel capacity, and nothing reaches disk (ADR-0169).
 3. **Principal-side matchers** use the principal the gate is given, as every read gate does: the SSE
    subscriber's credentials from open, and the registrant's subject-only principal for subscriptions
    and hooks.

@@ -48,12 +48,21 @@ otel = [
 ]
 
 [dependencies]
+# SO_SNDBUF on every accepted socket (ADR-0169); already in the tree, adds no crate.
+socket2 = "0.6"
 # Command line (restact#478): parsing, help, usage and suggestions only, in step with the restact client.
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # HTTP surface.
 axum = "0.8"
+# The owned accept loop (`server/listen.rs`): HTTP/1 only, so enabling axum's `http2` feature cannot turn h2 on by accident. Both are in the tree through axum; adds no crate.
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "service", "server-graceful", "http1"] }
+# `Frame` and the `Body` trait for the request-body byte budget; already in the tree, adds no crate.
+http-body = "1"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["full"] }
+# `CancellationToken`, the type of an MCP call's `RequestContext::ct`; already in the tree through rmcp, adds no crate.
+tokio-util = { version = "0.7", default-features = false }
 # Outer request timeout and a global in-flight cap so slow verbs can't saturate the blocking pool.
 tower = { version = "0.5", features = ["limit"] }
 # Only `cors::CorsLayer` is used; it derives `Vary` from the config, so this host emits `Vary: origin` alone.
@@ -102,6 +111,8 @@ wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow",
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
 wasmtime-wasi = "50.0.1"
+# Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
+wasmparser = { version = "0.261", default-features = false, features = ["std", "component-model"] }
 anyhow = "1"
 
 # Upload content addressing.
@@ -120,6 +131,8 @@ ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip
 ring = "0.17"
 # Spec-correct URL parsing for `redact_url` (ADR-0100 D10); already in the tree, adds no crate.
 url = "2.5.8"
+# General categories for the Content-Disposition file name rule.
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
 # Zeroize-on-drop secret values (ADR-0087); already in the tree, adds no crate.
 zeroize = { version = "1", features = ["serde"] }
@@ -144,6 +157,10 @@ rmcp = { version = "3.7", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+# The type-walk tests time the walking thread's CPU, which load does not inflate.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [dev-dependencies]
 # `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.
 tower = { version = "0.5", features = ["util"] }
@@ -154,5 +171,5 @@ wat = "1"
 rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
 # The listener for that fixture, on the same rustls as ureq.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# Stable `set_linger`; already in the tree, adds no crate.
-socket2 = "0.6"
+# Paused time (`start_paused`) for the connection-deadline tests; dev-only, so a release build never links it.
+tokio = { version = "1", features = ["test-util"] }

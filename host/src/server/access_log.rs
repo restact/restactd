@@ -61,6 +61,28 @@ pub(crate) fn access_log(method: &str, path: &str, subject: &str, status: Status
     }
 }
 
+/// A verified caller's body that did not reach its end: refused by the body budget, cut by the
+/// deadline, or abandoned by the client (ADR-0170 D10). It names who held the bytes. `path` is
+/// the URI path, never the query, which can carry verb input; `actor` is the client of a delegated
+/// token, whose `subject` is the grantor.
+pub(crate) fn body_incomplete(method: &str, path: &str, subject: &str, actor: Option<&str>, held: usize) {
+    if access_log_enabled() {
+        let path = crate::egress::escape_field(path);
+        let subject = crate::egress::escape_field(subject);
+        let actor_field = actor.map(crate::egress::escape_field).unwrap_or_default();
+        let actor = actor.map(|a| format!(" actor={}", crate::egress::escape_field(a))).unwrap_or_default();
+        tracing::info!(
+            target: telemetry::facade::TARGET_ACCESS,
+            method = %method,
+            path = %path,
+            subject = %subject,
+            actor = %actor_field,
+            held = held,
+            "access body-incomplete method={method} path={path} subject={subject}{actor} held={held}"
+        );
+    }
+}
+
 /// Whether `RESTACT_ACCESS_LOG_INVOCATIONS` is set — ADR-0100 D10's scope
 /// widener on the already-opt-in access log: inert unless `RESTACT_ACCESS_LOG`
 /// is ALSO on. That inertness needs no extra check here — this flag only gates

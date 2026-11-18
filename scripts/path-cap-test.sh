@@ -35,6 +35,11 @@ refused() {
   else bad "$d - wanted 400 invalid-input naming 1024 and no echoed path, got $c: ${g:0:200}"; fi
 }
 want() { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2*, got '$3'";; esac; }
+# poll_file FILE PATTERN: wait up to 15 s for a capture file to contain PATTERN.
+poll_file() {
+  local end=$((SECONDS + 15))
+  until grep -aq "$2" "$1" 2>/dev/null; do [ "$SECONDS" -ge "$end" ] && return 1; sleep 0.1; done
+}
 
 # path_of PREFIX LEN: an ASCII path of exactly LEN bytes under PREFIX, 64-byte segments after a first
 # segment that takes the remainder (no segment nears a file-name limit, none is empty).
@@ -88,13 +93,18 @@ matrix() {
     if [ "$kind" = anchor ]; then b1="{\"k\":\"1\",$pol}"; fi
     code "[$p] $kind: PUT creates" 201 -X PUT -H "$JA" -d "$b1" "$B/v1/$path"
     # The topic is readable only while the object exists: subscribe from the first event, then change and delete.
-    ( curl -gs -N -m 4 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/$path" >"$EVF" ) & rd=$!
+    : >"$EVF"
+    ( curl -gs -N -m 30 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/$path" >"$EVF" ) & rd=$!
     sleep 0.5
     code "[$p] $kind: PUT changes" 204 -X PUT -H "$JA" -d '{"k":"2"}' "$B/v1/$path"
     want "[$p] $kind: GET reads it back" '"k":"2"' "$(curl -gs "$B/v1/$path")"
+    # A stream that has not read its pre-delete events loses them once the delete reaches its node (ADR-0156 D6).
+    poll_file "$EVF" '^event: onChange' \
+      || bad "[$p] $kind: the stream showed no onChange within 15s of the change, so the delete would race it"
     code "[$p] $kind: DELETE removes it" 204 -X DELETE "$B/v1/$path"
     code "[$p] $kind: it is gone" 404 "$B/v1/$path"
-    wait "$rd" 2>/dev/null
+    poll_file "$EVF" '^event: onDelete'   # the stream stays open after a delete, so stop it once the onDelete is in
+    kill "$rd" 2>/dev/null; wait "$rd" 2>/dev/null
     for e in onCreate onChange onDelete; do
       grep -aq "^event: $e" "$EVF" && ok "[$p] $kind: the $e event reached the same-named topic" || bad "[$p] $kind: no $e event on the 1024-byte topic: $(head -c 200 "$EVF" | tr '\n' ' ')"
     done

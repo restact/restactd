@@ -13,14 +13,20 @@
 //! **open** — the cumulative circuit breaker opens on a DB blip rather than blocking
 //! everyone (a soft cap, not a hard gate).
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::invoke::random_op_suffix;
 use crate::quota::QuotaStore;
 use crate::shared_state::{IdemOutcome, OpCreate, OperationView, SharedState, MAX_OPERATIONS};
 use crate::store::sha256_hex;
+use crate::sync::LockExt;
+use crate::webhook_replay::{
+    FullScope, HolderToken, NearFull, OwnerTag, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
+};
 
 use super::{to_io, PgBackend};
 
@@ -39,12 +45,140 @@ pub struct PgSharedState {
     /// Node-local monotonic prefix for operation ids; the random suffix makes the id
     /// globally unique across nodes even though the counter resets per process.
     op_counter: AtomicU64,
+    replay: ReplayState,
 }
 
-impl PgSharedState {
-    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend, op_counter: AtomicU64::new(0) }
+/// This node's replay-guard configuration and its cached counts. The counts are refreshed from the
+/// table at most every `count_refresh_secs`; claims this node made since are added on top.
+struct ReplayState {
+    cfg: ReplayConfig,
+    counts: Mutex<ReplayCounts>,
+}
+
+#[derive(Default)]
+struct ReplayCounts {
+    host: Option<CachedCount>,
+    owners: HashMap<OwnerTag, CachedCount>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedCount {
+    at: Instant,
+    /// The table's count at `at`.
+    base: usize,
+    /// Claims this node made since, less its releases.
+    mine: usize,
+}
+
+impl CachedCount {
+    fn total(&self) -> usize {
+        self.base + self.mine
     }
+}
+
+/// Owners tracked in the count cache before it is dropped and refilled.
+const MAX_CACHED_OWNERS: usize = 4096;
+
+impl PgSharedState {
+    #[cfg(test)]
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
+        use crate::webhook_replay::{ReplayCaps, DEFAULT_HOST_CAP};
+        let caps = ReplayCaps { host: DEFAULT_HOST_CAP, per_owner: Some(DEFAULT_HOST_CAP / 4) };
+        Self::with_replay(backend, ReplayConfig { caps, lease_secs: 95, count_refresh_secs: 10 })
+    }
+
+    /// A node with its own caps, lease and count refresh, for the replay guard.
+    pub(crate) fn with_replay(backend: Arc<PgBackend>, cfg: ReplayConfig) -> Self {
+        Self { backend, op_counter: AtomicU64::new(0), replay: ReplayState { cfg, counts: Mutex::new(ReplayCounts::default()) } }
+    }
+
+    fn replay_error(&self, op: &str, e: &io::Error) {
+        tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard {op} failed err={e}");
+    }
+
+    /// The table's count of live identities (accepted and unexpired, or pending), for the host (`owner` `None`) or one owner.
+    fn count_now(&self, owner: Option<OwnerTag>) -> io::Result<usize> {
+        let pool = self.backend.pool();
+        let n: i64 = self.backend.block(async move {
+            let q = match owner {
+                None => sqlx::query_scalar("SELECT count(*) FROM webhook_replay WHERE (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)"),
+                Some(o) => sqlx::query_scalar(
+                    "SELECT count(*) FROM webhook_replay WHERE owner = $1 AND (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)",
+                )
+                .bind(o.to_vec()),
+            };
+            q.fetch_one(&pool).await.map_err(to_io)
+        })?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// The cached count for the host or `owner`, re-read when older than the refresh interval.
+    fn cached_count(&self, owner: Option<OwnerTag>) -> io::Result<usize> {
+        let ttl = Duration::from_secs(self.replay.cfg.count_refresh_secs);
+        {
+            let c = self.replay.counts.lock_safe();
+            let hit = match owner {
+                None => c.host,
+                Some(o) => c.owners.get(&o).copied(),
+            };
+            if let Some(h) = hit.filter(|h| h.at.elapsed() < ttl) {
+                return Ok(h.total());
+            }
+        }
+        let base = self.count_now(owner)?;
+        let fresh = CachedCount { at: Instant::now(), base, mine: 0 };
+        let mut c = self.replay.counts.lock_safe();
+        match owner {
+            None => c.host = Some(fresh),
+            Some(o) => {
+                if c.owners.len() >= MAX_CACHED_OWNERS {
+                    c.owners.clear();
+                }
+                c.owners.insert(o, fresh);
+            }
+        }
+        Ok(base)
+    }
+
+    /// Add `delta` (+1 for a claim, -1 for a release) to this node's tally beside the cached counts.
+    fn bump_counts(&self, owner: &OwnerTag, claimed: bool) {
+        let mut c = self.replay.counts.lock_safe();
+        let step = |n: &mut CachedCount| n.mine = if claimed { n.mine + 1 } else { n.mine.saturating_sub(1) };
+        if let Some(h) = c.host.as_mut() {
+            step(h);
+        }
+        if let Some(o) = c.owners.get_mut(owner) {
+            step(o);
+        }
+    }
+}
+
+/// The claim statement. `$1` id, `$2` owner, `$3` holder, `$4` retain-until (or NULL), `$5` retain-for
+/// seconds, `$6` lease seconds, `$7` whether a cap forbids a new identity. It inserts, or takes over a row
+/// that expired or whose claim lapsed, and reports what the table held.
+const CLAIM_SQL: &str = "\
+    WITH t AS (SELECT extract(epoch FROM now())::bigint AS secs), \
+    ins AS ( \
+        INSERT INTO webhook_replay (id, owner, holder, state, retain_until, retain_for, claimed_at, lapse_at) \
+        SELECT $1, $2, $3, 'pending', COALESCE($4::bigint, t.secs + $5::bigint), CASE WHEN $4::bigint IS NULL THEN $5::bigint END, t.secs, \
+               now() + make_interval(secs => $6::bigint::float8) \
+        FROM t WHERE NOT $7 \
+        ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, holder = EXCLUDED.holder, state = 'pending', \
+            retain_until = EXCLUDED.retain_until, retain_for = EXCLUDED.retain_for, claimed_at = EXCLUDED.claimed_at, lapse_at = EXCLUDED.lapse_at \
+        WHERE (webhook_replay.state = 'accepted' AND webhook_replay.retain_until < (SELECT secs FROM t)) \
+           OR (webhook_replay.state = 'pending' AND COALESCE(webhook_replay.lapse_at < now(), false)) \
+        RETURNING 1 \
+    ) \
+    SELECT EXISTS (SELECT 1 FROM ins), \
+           (SELECT w.state FROM webhook_replay w WHERE w.id = $1 \
+             AND ((w.state = 'accepted' AND w.retain_until >= (SELECT secs FROM t)) \
+               OR (w.state = 'pending' AND NOT COALESCE(w.lapse_at < now(), false))))";
+
+/// What a claim found: it won, an identity is live in this state, or nothing is there to claim.
+enum ClaimRow {
+    Won,
+    Live(String),
+    Absent,
 }
 
 /// The owner column of an idempotency row, derived from the ck ("principal\0route\0
@@ -391,33 +525,205 @@ impl SharedState for PgSharedState {
             );
         }
     }
+
+    // The replay guard fails closed: a database error answers `InFlight` (a 409 the sender retries), never a claim.
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
+        let Some(token) = HolderToken::random() else {
+            tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard: the system random source failed; refusing the claim");
+            return WebhookClaim::Full(FullScope::Host);
+        };
+        let caps = self.replay.cfg.caps;
+        let counts = self.cached_count(None).and_then(|h| match caps.per_owner {
+            Some(_) => self.cached_count(Some(*owner)).map(|o| (h, o)),
+            None => Ok((h, 0)),
+        });
+        let (host_n, owner_n) = match counts {
+            Ok(c) => c,
+            Err(e) => {
+                self.replay_error("count", &e);
+                return WebhookClaim::InFlight;
+            }
+        };
+        let host_full = host_n >= caps.host;
+        let owner_full = caps.per_owner.is_some_and(|c| owner_n >= c);
+        let (until, for_secs) = match retention {
+            Retention::Until(t) => (Some(t.min(i64::MAX as u64) as i64), 0i64),
+            Retention::For(s) => (None, s.min(i64::MAX as u64 / 2) as i64),
+        };
+        for _ in 0..3 {
+            let (pool, id_b, owner_b, holder_b) = (self.backend.pool(), id.to_vec(), owner.to_vec(), token.as_bytes().to_vec());
+            let lease = self.replay.cfg.lease_secs.min(i64::MAX as u64 / 2) as i64;
+            let full = host_full || owner_full;
+            let row: io::Result<ClaimRow> = self.backend.block(async move {
+                let (won, live): (bool, Option<String>) = sqlx::query_as(CLAIM_SQL)
+                    .bind(id_b)
+                    .bind(owner_b)
+                    .bind(holder_b)
+                    .bind(until)
+                    .bind(for_secs)
+                    .bind(lease)
+                    .bind(full)
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
+                Ok(match (won, live) {
+                    (true, _) => ClaimRow::Won,
+                    (false, Some(state)) => ClaimRow::Live(state),
+                    (false, None) => ClaimRow::Absent,
+                })
+            });
+            match row {
+                Ok(ClaimRow::Won) => {
+                    self.bump_counts(owner, true);
+                    if let Some(cap) = caps.per_owner {
+                        let after = owner_n + 1;
+                        if after.saturating_mul(5) >= cap.saturating_mul(4) && owner_n.saturating_mul(5) < cap.saturating_mul(4) {
+                            crate::webhook_replay::audit_near_full(&NearFull { owner: *owner, count: after, cap });
+                        }
+                    }
+                    return WebhookClaim::Claimed(token);
+                }
+                Ok(ClaimRow::Live(state)) if state == "accepted" => return WebhookClaim::Accepted,
+                Ok(ClaimRow::Live(_)) => return WebhookClaim::InFlight,
+                Ok(ClaimRow::Absent) if full => {
+                    return WebhookClaim::Full(if owner_full { FullScope::Owner } else { FullScope::Host });
+                }
+                // The row went between the insert and the read (a prune or a release); claim again.
+                Ok(ClaimRow::Absent) => {}
+                Err(e) => {
+                    self.replay_error("claim", &e);
+                    return WebhookClaim::InFlight;
+                }
+            }
+        }
+        WebhookClaim::InFlight
+    }
+
+    fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let lease = self.replay.cfg.lease_secs.min(i64::MAX as u64 / 2) as i64;
+        let r: io::Result<WebhookStart> = self.backend.block(async move {
+            let done = sqlx::query(
+                "UPDATE webhook_replay SET lapse_at = now() + make_interval(secs => $3::bigint::float8) \
+                 WHERE id = $1 AND holder = $2 AND state = 'pending'",
+            )
+            .bind(&id_b)
+            .bind(&holder_b)
+            .bind(lease)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            if done.rows_affected() > 0 {
+                return Ok(WebhookStart::Run);
+            }
+            // The claim was lost; answer as a claim would now.
+            let state: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM webhook_replay WHERE id = $1 AND (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)",
+            )
+            .bind(&id_b)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(match state.as_deref() {
+                Some("accepted") => WebhookStart::Accepted,
+                _ => WebhookStart::InFlight,
+            })
+        });
+        r.unwrap_or_else(|e| {
+            self.replay_error("start", &e);
+            WebhookStart::InFlight
+        })
+    }
+
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query(
+                "UPDATE webhook_replay SET state = 'accepted', lapse_at = NULL, \
+                 retain_until = CASE WHEN retain_for IS NULL THEN retain_until \
+                                     ELSE extract(epoch FROM now())::bigint + retain_for END \
+                 WHERE id = $1 AND holder = $2 AND state = 'pending'",
+            )
+            .bind(id_b)
+            .bind(holder_b)
+            .execute(&pool)
+            .await
+            .map(|d| d.rows_affected() > 0)
+            .map_err(to_io)
+        });
+        match r {
+            Ok(true) => true,
+            Ok(false) => {
+                crate::webhook_replay::audit_claim_lost("accept");
+                false
+            }
+            Err(e) => {
+                self.replay_error("accept", &e);
+                false
+            }
+        }
+    }
+
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query("DELETE FROM webhook_replay WHERE id = $1 AND holder = $2 AND state = 'pending' RETURNING owner")
+                .bind(id_b)
+                .bind(holder_b)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)
+        });
+        match r {
+            Ok(Some(row)) => {
+                use sqlx::Row;
+                if let Some(owner) = row.try_get::<Vec<u8>, _>(0).ok().and_then(|o| OwnerTag::try_from(o).ok()) {
+                    self.bump_counts(&owner, false);
+                }
+                true
+            }
+            Ok(None) => {
+                crate::webhook_replay::audit_claim_lost("release");
+                false
+            }
+            Err(e) => {
+                self.replay_error("release", &e);
+                false
+            }
+        }
+    }
+
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
+        let cfg = self.replay.cfg.caps;
+        let read = |o: Option<OwnerTag>| {
+            self.count_now(o).unwrap_or_else(|e| {
+                self.replay_error("fill", &e);
+                0
+            })
+        };
+        ReplayFill { owner_count: read(Some(*owner)), owner_cap: cfg.per_owner, host_count: read(None), host_cap: cfg.host }
+    }
 }
 
-/// Cross-node cumulative quota over PostgreSQL (ADR-0050).
+/// Cross-node cumulative quota over PostgreSQL (ADR-0050). The accounting window arrives with each call
+/// (ADR-0057, ADR-0161 D20), already bounded to 100 years by `quota.rs`'s one reader, so the `as i64`
+/// cast can't wrap and the interval math can't overflow; expiry is judged by the DB clock
+/// (`now() - window_start`), so every node agrees on the rollover.
 pub struct PgQuotaStore {
     backend: Arc<PgBackend>,
-    /// Accounting window (`RESTACT_QUOTA_WINDOW_SECS`, ADR-0057; unset/`0` → lifetime).
-    /// Expiry is judged by the DB clock (`now() - window_start`), not a node's, so
-    /// every node agrees on the rollover. Parsed by the ONE shared reader in
-    /// `quota.rs` (bounded ≤ 100 years, so the `as i64` cast can't wrap and the
-    /// interval math can't overflow) so this backend and the in-process tally can
-    /// never disagree on the window.
-    window_secs: Option<i64>,
 }
 
 impl PgQuotaStore {
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        let window_secs =
-            crate::quota::window_secs_from_env().ok().flatten().map(|s| s as i64);
-        Self { backend, window_secs }
+        Self { backend }
     }
 }
 
 impl QuotaStore for PgQuotaStore {
-    fn usage(&self, tenant: &str) -> (u64, u64) {
+    fn usage(&self, tenant: &str, window_secs: Option<u64>) -> (u64, u64) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r: io::Result<(u64, u64)> = self.backend.block(async move {
             // An expired window reads as zero (the row simply doesn't match); the
             // next debit does the actual reset — lazy, like the in-process tally.
@@ -449,10 +755,10 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
-    fn usage_many(&self, tenants: &[String]) -> std::collections::HashMap<String, (u64, u64)> {
+    fn usage_many(&self, tenants: &[String], window_secs: Option<u64>) -> std::collections::HashMap<String, (u64, u64)> {
         let pool = self.backend.pool();
         let tenants_v = tenants.to_vec();
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r: io::Result<std::collections::HashMap<String, (u64, u64)>> = self.backend.block(async move {
             // The same expiry rule as `usage`, for every tenant at once.
             let rows: Vec<(String, i64, i64)> = sqlx::query_as(
@@ -479,11 +785,11 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
-    fn debit(&self, tenant: &str, fuel: u64) {
+    fn debit(&self, tenant: &str, fuel: u64, window_secs: Option<u64>) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
         let fuel_i = fuel as i64;
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r = self.backend.block(async move {
             // Atomic cumulative upsert: one round-trip, cluster-wide. With a window
             // configured, a debit landing after the window elapsed restarts the tally
@@ -527,10 +833,10 @@ impl QuotaStore for PgQuotaStore {
         }
     }
 
-    fn window_remaining_secs(&self, tenant: &str) -> Option<u64> {
+    fn window_remaining_secs(&self, tenant: &str, window_secs: Option<u64>) -> Option<u64> {
         // Advisory Retry-After for an already-refused caller (cold path, one
         // round-trip). Judged by the same DB clock as the rollover itself.
-        let window = self.window_secs?;
+        let window = window_secs? as i64;
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
         let r: io::Result<Option<i64>> = self.backend.block(async move {

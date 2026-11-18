@@ -130,7 +130,8 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
 - [ ] `RESTACT_ISOLATION=process` for cross-tenant memory isolation.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set.
-- [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_MAX_INFLIGHT_BODY_BYTES` / `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` / `RESTACT_MAX_BLOCKING_READS` / `RESTACT_SEND_BUFFER_BYTES` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_MAX_CONNECTIONS` sized for SSE streams + in-flight requests + idle proxy connections; `RESTACT_HEADER_READ_TIMEOUT_MS` above any fronting proxy's idle timeout; liveness through `RESTACT_PROBE_BIND`.
 - [ ] `RESTACT_BIND` set deliberately, behind TLS termination.
 - [ ] `RESTACT_ALLOWED_HOSTS` lists exactly the names clients use (avoid `*` unless the proxy pins `Host`).
 - [ ] Management plane reachable only by trusted principals (policy review).

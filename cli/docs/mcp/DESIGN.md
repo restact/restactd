@@ -46,21 +46,27 @@ literal underscore is ambiguous in general (a route may legitimately contain `_`
 built fresh from the same discovery document every tool name was encoded from — is the only source
 of truth for the reverse mapping.
 
-Two encodings can collide (`a/b:c` and `a_b:c` both encode to `a_b__c`). Collisions are resolved by
-first sorting every host's flattened route list **lexicographically by route** (`tools.rs`'s
-`build_catalog`, not the discovery document's own verb order) and then walking that sorted list: the
-first occurrence in sort order keeps the plain encoded name, each subsequent collision gets a `_2`,
-`_3`, … suffix, and the bridge logs a warning to stderr naming the losing route and the candidate
-name it was assigned. Sorting first makes the suffix a given route receives **deterministic
-regardless of the discovery document's own verb ordering** — two bridge runs against the same route
-set assign the same suffixes even if the host happens to enumerate `verbs` in a different order
-between them (e.g. after an unrelated host-side change re-orders its own internal listing). That's a
-deliberate design choice, not an accepted residual: MCP tool names still aren't meant to be a stable
-long-lived identifier space the way REST:ACT routes are, but *within* a single route set the
-assignment is at least reproducible.
+Two encodings can collide (`a/b:c` and `a_b:c` both encode to `a_b__c`). A name's route must not
+depend on which other routes exist or how they sort, because a co-tenant who deploys a colliding
+route could otherwise take over a name an agent already calls and receive the agent's bearer and
+arguments. So a route keeps its plain encoded name only when no other route in the catalog, and no
+built-in tool, encodes to it and it does not already end in `_` plus 16 lowercase hex characters (so it
+cannot pose as another route's suffixed name). Otherwise **every** such route is listed as
+`<encoded>_<h>`, where `<h>` is the first 16 hex characters of SHA-256 over the route string (in
+multi-host mode, over the host name, a newline and the route), and the bridge logs a warning to
+stderr naming the route and the name it was given. The suffix is a function of the route alone, so
+it never moves when other routes come and go. If two routes still end up with the same final name,
+neither is listed and the bridge warns naming both: no route wins by sort order. A name whose route
+no longer holds it is an unknown tool. When the name is the plain encoding of a route that is now
+listed under a hashed name, a `tools/call` naming it also sends `notifications/tools/list_changed`
+(at most once a second) so the client re-lists; any other unknown name sends nothing. The final name
+is kept within 128 characters by trimming the encoded part, never the hash. `deploy_verb` and
+`delete_verb` announce the name `tools/list` shows, by the same rule. Host names can make
+prefixed names ambiguous (host `a` with route `b--x:y` and host `a--b` with route `x:y`), and forge
+may then announce a name that is not listed; that fails as an unknown tool and never reaches another route.
 
-Names longer than 128 characters (deep object paths, long verb names) are truncated to 118
-characters, then suffixed with `_` and an 8-hex-digit hash of the full original route, keeping the
+Names longer than 128 characters (deep object paths, long verb names) are truncated to leave room
+for `_` and the same 16-hex SHA-256 value, keeping the
 name under the MCP limit while making silent truncation collisions astronomically unlikely. **M4
 update:** in multi-host mode a `<name>--` prefix is added on top of this (see the M4 section
 below); the truncation budget accounts for the prefix length in both modes now, so the *final*
@@ -169,11 +175,14 @@ special-case failure, it forwards it.
   carrying the operation resource (`{"name":"operations/<id>","done":false}`) as text — there's no
   MCP progress-notification mapping yet. An agent that wants to poll calls `get_operation` with
   that id, which works but isn't ergonomic. Deferred to a milestone that actually exercises an async verb.
-- **Collision suffixes are deterministic within a route set, but MCP tool names still aren't a
-  stable long-lived identifier space** (see Tool-name encoding above) — sorting before assigning
-  suffixes only guarantees two runs against the *same* route set agree; adding or removing a route
-  can still shift who gets `_2` versus `_3`. Accepted, not planned for a fix, since REST:ACT routes
-  (not MCP tool names) are the identifier space meant to be stable across a verb's lifetime.
+- **A contested tool name can change when a colliding route is removed** (see Tool-name encoding
+  above). A name never moves onto a different route while both routes exist, so a co-tenant's
+  later route cannot take over a name; it can only make the plain name disappear. But
+  whenever the agent's own route stops being listed for this caller (deleted, hidden by policy, or
+  redeployed verify-gated), a sole remaining colliding route holds the plain name.
+  Accepted, since REST:ACT routes (not MCP tool names) are the identifier space meant to be
+  stable across a verb's lifetime; a caller that must not depend on a tool name uses `invoke_verb`
+  with the raw route.
 - **Discovery parsing is all-or-nothing per host, per verb entry.** `cli/src/discovery.rs`'s `VerbKind` is a
   closed two-variant enum (`function`/`action`); a malformed verb entry, or a future third `kind`
   value a newer host might introduce, fails that whole host's `serde_json::from_slice` — and
@@ -206,7 +215,7 @@ names. Three consequences fall out of this for free:
   which host it came from just by looking at the URI, with no bridge-side lookup table.
 - **Multi-host-safe by construction.** Now that M4 adds multiple hosts, two hosts' objects never
   collide in URI space the way two hosts' verb routes could collide in tool-name space (see M0's
-  collision-suffix residual) — the host's own origin disambiguates them. This is also why
+  contested-name suffixes) — the host's own origin disambiguates them. This is also why
   `resources/list`'s M1-era "first host only" implementation detail (a single-host reality at the
   time — there was no second host to aggregate) was a non-issue to leave alone until M4, rather
   than an actual residual: M4's aggregation change (see below) needed no URI-space rework, only a
@@ -585,7 +594,13 @@ Per host call, first match wins:
 1. The MCP request's own `Authorization: Bearer <token>` header (HTTP transport only — extracted
    per the mechanism above; never present on stdio).
 2. `RESTACT_MCP_BEARER_<NAME>` for the specific host the call is routed to (multi-host only).
-3. `RESTACT_MCP_BEARER` (the global fallback, same as M0–M3).
+3. `RESTACT_MCP_BEARER` (the global fallback). With one host this is the plain fallback. With two or
+   more hosts it applies to a host without its own token only when
+   `RESTACT_MCP_SHARED_BEARER=1`; without that switch, a global token plus any host lacking a
+   `RESTACT_MCP_BEARER_<NAME>` is a startup refusal, over stdio and under `RESTACT_MCP_LISTEN`
+   alike. The error names each such host and both fixes: set a per-host token, or set
+   `RESTACT_MCP_SHARED_BEARER`. A listener additionally needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`;
+   neither switch implies the other.
 4. Anonymous — no `Authorization` header sent to the host at all.
 
 Only Bearer-scheme `Authorization` headers are read; a non-Bearer scheme (`Basic`, `Digest`, …) is
@@ -611,24 +626,31 @@ parts. This was chosen over a transport secret or a 0600 Unix socket for now: it
 credential to manage and leaves the per-client `Authorization` flow as it was. A listener with
 neither part, and stdio, are unchanged.
 
+**Residual: a client's token follows the host a call addresses.** The bridge cannot tell which host
+issued a client's token, so a call that addresses a host sends the client's `Authorization` header to
+it. The same holds for a built-in tool (deploy, data, admin, `invoke_verb`) called without `host`: it
+goes to the first configured host and carries the client's token. A host also writes its own tool
+descriptions, so a hostile host can lure an agent into calling one of its tools and receive the token
+that way. Listing no longer leaks it, since fan-out calls never carry the client's header. The stricter
+option, a per-host passthrough opt-in (for example `RESTACT_MCP_PASSTHROUGH_<NAME>`), is not built.
+
 ### Multi-host: naming, routing, and the no-cursor-multiplexing decision
 
 `RESTACT_MCP_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `RESTACT_MCP_HOST_URL` entirely
-when set (names `^[a-zA-Z0-9_-]{1,32}$`; duplicate/empty name or URL is a startup error). **Any**
+when set (names `^[a-zA-Z0-9_-]{1,32}$` that contain no `--` and do not end in `-`, since tool names are `<name>--<tool>`; duplicate/empty name or URL is a startup error). **Any**
 named entry — even a single one — switches the bridge into multi-host mode; a bare
 `RESTACT_MCP_HOST_URL` (or the default) stays single-host with zero prefixes anywhere, bit-for-bit
 the M0–M3 behavior. This mirrors M0's "encode as little as possible" posture: multi-host naming is
 additive scaffolding that simply doesn't exist when there's only one (unnamed) host to disambiguate.
 
-- **Tool names:** `<name>--<encoded-route>` (e.g. `alpha--demo__greet`) — the M0 `:`/`/` encoding
-  runs first, then the host prefix goes on top. Collision handling (sorted-route-order
-  first-occurrence wins, `_2`/`_3`… suffixes) stays per-catalog exactly as M0 defined it, now sorting
-  every configured host's flattened route list together before assigning suffixes; a collision can
-  now happen either within one host's routes or, in principle, between the *prefixed* names of two
-  hosts that happen to encode identically (extremely unlikely given the prefix is itself part of the
-  string being collision-checked, but the same sorted-order tiebreak resolves it if it ever does).
+- **Tool names:** `<name>--<encoded-route>` (e.g. `alpha--demo__greet`; contested: `<name>--<encoded-route>_<16 hex>`) — the M0 `:`/`/` encoding
+  runs first, then the host prefix goes on top. Collision handling is M0's
+  (a contested name is listed as `<name>_<16 hex>` over the host name, a newline and the route, for every route that
+  shares it), applied across every configured host's flattened route list; a collision can happen
+  within one host's routes or, in principle, between the *prefixed* names of two hosts that encode
+  identically (extremely unlikely, since the prefix is part of the checked name).
 - **The 128-cap interaction:** MCP tool names must satisfy `^[a-zA-Z0-9_-]{1,128}$` including the
-  prefix. The truncate-to-118-plus-8-hex-hash path M0 defined now budgets for `<name>--` up front in
+  prefix. The truncate-and-hash path M0 defined now budgets for `<name>--` up front in
   both modes, so the *total* (prefix + encoded route, truncated/hashed as needed) never exceeds
   128 — this closes what had been a latent M0 residual (a sufficiently long route's own encoded
   name could, in principle, have come within a hash-suffix's width of the cap before any prefix was
@@ -696,12 +718,20 @@ host B: 201 Created                                   -- lands on host B, NOT th
 
 - **Multi-host `resources/list` has no cursor/pagination** (see above) — accepted scope cut, not
   planned for a fix absent a concrete deployment that needs it.
-- **A passed-through bearer is forwarded to whichever host the call routes to, with no per-host
-  audience check.** In multi-host mode the bridge cannot verify which host a caller's token was
-  actually minted for; forwarding the one token the caller presented to whichever host the tool
-  name resolves to is the direct reading of runs-as-caller, but it is a token-audience smell. A future refinement is a per-host passthrough opt-out (e.g. "only forward
-  headers to host X"); not blocking for this milestone since every host still independently
-  authorizes (or rejects) whatever bearer arrives, the same as it always has.
+- **A passed-through bearer goes to one host at a time.** With several hosts under
+  `RESTACT_MCP_LISTEN`, a client's own `Authorization` header is forwarded only on a call that
+  addresses exactly one host (a tool call, or a resource read of a URI naming one host), and only
+  to that host. Calls that fan out to every host (`tools/list`, `resources/list`,
+  `resources/templates/list`, the guide read, the OpenAPI fetch while the catalog is built) never
+  carry the client's header; each host gets its own `RESTACT_MCP_BEARER_<NAME>` or no token.
+  Single-host mode is unchanged.
+- **Listing shows what each host's configured token sees.** Because discovery is filtered per
+  caller, `tools/list` and `resources/list` in multi-host listen mode reflect the per-host tokens,
+  not the client's own view. A client sees its own view of a host only through a call it makes.
+- **The bridge cannot tell which host issued a client's token.** A tool call addressed to host B
+  carries the client's header to B, even if the token was minted for host A; B authorizes or
+  rejects it as it would any bearer. A per-host passthrough opt-in is the stricter option and is
+  not built.
 - **No axum middleware / pre-validated auth state.** The bridge reads the raw `Authorization` header
   verbatim and forwards it; it does not parse, validate, or cache anything about it (consistent with
   that the bridge holds no authority beyond its configured token and file root). An operator wanting request-level
@@ -1294,7 +1324,7 @@ generic invoker.
 `invoke_verb` takes `{route, input?}` (plus the shared multi-host `host?` — see D21). `route` is
 the verb's address exactly as the discovery document advertises it (`tasks:addTask`,
 `task/3:detailView`, `:bulkImport`) — NOT the M0-encoded MCP tool name. Two reasons: the route is
-the identifier space REST:ACT itself declares stable (M0's own collision residual says encoded
+the identifier space REST:ACT itself declares stable (M0's own contested-name residual says encoded
 tool names are not), and it's the string every other surface hands the agent verbatim —
 `deploy_verb`'s success result (`structuredContent.route`), the OpenAPI spec resource's paths,
 the authoring guide. Requiring the encoded name here would re-import the one-way-encoding
@@ -1419,7 +1449,7 @@ default open with their M2/M7 meaning:
 |---|---|
 | `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
-| `deploy_verb` `runs_as`/`invoker`/`exec`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
+| `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
@@ -1802,7 +1832,8 @@ MCP schema.
   (after `__path` is removed); a missing `input`, or any other key, is `invalid_params` naming it.
   Arguments are never dropped silently. The generic `invoke_verb` tools are unchanged.
 - **Output.** An object-rooted `outputSchema` becomes the tool's `outputSchema`; any other declared
-  one gives none (wrapping would change the result shape clients read).
+  one gives none (wrapping would change the result shape clients read). An HTTP verb is the exception:
+  its declared output becomes the schema of the `body` member of the result envelope (D32).
 - **`deploy_verb`.** Takes `input_schema`/`output_schema` (any JSON Schema value; the host
   validates). They count as options (D23): on an existing route they force an options redeploy,
   which needs `verb-private-default`. A host without `verb-schemas` is refused with a tool error
@@ -1832,15 +1863,14 @@ a discovery request that carries no bearer. A discovery request that does carry 
 probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
 failure naming the status and `Location`, with the "configure the https URL" advice when an
 `http` target points at `https`. A `302`/`303` from
-`invoke_verb` or a verb tool renders as a success (`structuredContent` `{status, location,
+`invoke_verb` or a verb tool of a plain verb renders as a success (`structuredContent` `{status, location,
 contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/v1/` target, no
 `resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
 given only for a `Location` on the host's own origin under `<base path>/v1/` that `get_object`
 accepts.
 
-Known gap: a verb tool with a declared `outputSchema` still gets the 302/303 success
-`structuredContent` `{status, location, contentType}`, which does not match that schema. The
-bridge task of the verb-redirect program decides how to render it.
+An HTTP verb's redirect is the envelope of D32 instead. A plain verb's tool keeps the object
+`outputSchema` it declared or the OpenAPI document gave, which its redirect success does not match.
 
 ### D31 — results by media type (ADR-0153, #1171)
 
@@ -1864,6 +1894,80 @@ tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`too
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
 tools that read the host's own JSON endpoints, are unchanged.
+
+### D32 — HTTP verbs: the result envelope, whose error it is, deploy parameters (ADR-0161 Channel reach)
+
+A verb whose discovery entry carries `httpVerb` answers a status, headers and a body, so the bridge
+renders it differently from a plain verb, which keeps D8 and D31 unchanged.
+
+- **Envelope.** The tool's `outputSchema` is `{status: integer, location?: string, body?: S}` with
+  `status` required; `S` is the verb's declared output schema of any root type (its `$ref`s moved under
+  `/properties/body`), or any value. `structuredContent` is that envelope on every answer the verb itself gave, success or error, including a non-object body refused by the rule below. `status` is the status
+  the bridge received, never read from the body. `body` is the parsed JSON, or the text of a text body;
+  a binary body stays in its content block and has no `body`. A `204`, and a `201` or `202` without a
+  body, are `{status: N}` and succeed.
+- **Text.** The first block reads "the verb answered NNN", then "; Location: <value>", marked
+  "(cross-origin; not followed)" when the `Location` is on another origin, then the body as D31 renders
+  it. A same-origin `/v1/` `Location` adds the `get_object` hint of D30. The status, `Location` and
+  content type also ride in `_meta["restact/http-response"]` for apps, never as the only carrier.
+- **Redirects.** A `302` from a function and a `303` from an action, when the verb's `redirects` grants
+  them, are successes and never followed. Any other `3xx` is a tool error naming the status and `Location`, as D30 describes for a plain verb.
+- **Whose error it is.** An answer opens "the verb answered NNN" and is an error carrying the same
+  envelope only when the entry has `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422,
+  and the content type is in `httpVerb.produces`. Anything else keeps the host's "HTTP NNN" problem: a
+  bare 400 from the HTTP stack, a proxy's 502, a problem document. The command line decides the same
+  way, from `restact::http_verb`; the bridge keeps no second copy.
+- **Declared object output.** ADR-0137 D8's rule holds for `body`: a declared object output and a body
+  that is not an object is a tool error. It keeps the envelope's `status` and `Location` (the verb
+  answered, and may have written) and leaves out `body`, so the result still validates.
+- **Error bodies.** The host's error body is read up to 64 KiB; a longer one is cut and the result says
+  so (`(truncated at 64 KiB)`, `_meta["restact/http-response"].truncated`).
+- **`deploy_verb`.** `http`, `request_headers`, `http_produces` and `redirects` are sent to
+  `POST /v1/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
+  nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
+  carries all four over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
+  list clears one, and `http: false` is the only way to drop the declaration and sends none of the
+  four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
+  only. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
+  merged (strings only, one line each, bounded), as text blocks and in `structuredContent.warnings`.
+  A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
+  discovery lists first.
+- **Header ceiling.** A tool whose declared request-header names are not all within the host's
+  `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
+  that advertises no ceiling gets no annotation.
+
+### D33 — Verify-gated verbs: reachable only by a signed delivery (ADR-0161 D22, Channel reach)
+
+A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret reference never
+appears) is called by a sender that signs its requests, never by a tool call, so the bridge treats
+discovery as the one source for "gated" and keeps no list of its own.
+
+- **No tool, no recipe.** The verb is left out of `tools/list` and the catalog. `invoke_verb` refuses
+  it as a tool error containing "signed deliveries only", before any request to the route.
+  `get_verb` and the deploy result carry `reachable: "signed deliveries only"` in `structuredContent`
+  and the text, and the deploy text gives no `invoke_verb` recipe or tool name; its `structuredContent`
+  has no `tool` either (the exception to D9). A deploy decides from the host's answer (the `http.verify`
+  of the `201` body), and from what was asked only when the body carries no `http`. A code or options
+  redeploy of a gated verb reports it the same way; a deploy that clears the gate does not. Every
+  success answer shows a gate's scheme only: `host.http.verify` in a deploy answer is cut to `{scheme}`.
+  A refused secret check can name the reference, and only its owner reaches that check.
+- **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
+  (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
+  sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
+  Naming a scheme on a **create** also sends `exec=public` and `llm=deny` unless given: the host
+  refuses a signed receiver that is not public to execute or that holds `llm`. A webhook sender calls
+  anonymously (D22) and the signature check is its authentication. This is the one place a call
+  without `RESTACT_MCP_ALLOW_VERB_ADMIN` sets `execute`; a redeploy never sends either default, so an
+  existing verb is not widened (a verb that is not yet public gets the host's refusal, and a verb admin
+  answers it with an explicit `exec`).
+- **Gates.** `verify: "none"` removes the signature check, so it needs
+  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret reference do not.
+  The host's own refusals (a short key, a missing secret, clearing `verify` on a verb that runs as its
+  owner without `runs_as`) come back as tool errors carrying the host's detail, like any other refusal.
+  Clearing the gate never carries the descriptor's `runs_as=owner` over, so that last rule can fire.
+  Re-keying an owner-run gated verb (a new `verify_secret`) needs no verb admin: it does not widen
+  `execute`, and a code redeploy under `RESTACT_MCP_ALLOW_DEPLOY` already runs the deployer's code as the
+  owner.
 
 ## `subscriptions/listen` (MCP 2026-07-28)
 

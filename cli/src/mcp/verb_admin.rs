@@ -427,6 +427,12 @@ async fn get_verb(
         }
     };
     out.entry("route").or_insert_with(|| json!(route));
+    // Discovery shows a signature gate as `httpVerb.verify`; say what it means for a caller (ADR-0161 D22).
+    let descriptor = out.get("verb").unwrap_or(&Value::Null);
+    let gated = descriptor.get("httpVerb").or_else(|| out.get("httpVerb")).is_some_and(|h| h.get("verify").is_some_and(|v| !v.is_null()));
+    if gated {
+        out.insert("reachable".to_string(), json!(tools::SIGNED_DELIVERIES_ONLY));
+    }
 
     // The facet validators `if_match` needs (ADR-0108 D8/D12), only when the host honours
     // them; a facet whose read returned no ETag is simply absent.

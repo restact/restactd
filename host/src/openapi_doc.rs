@@ -69,9 +69,9 @@ fn operation_id(method: &str, route: &str) -> String {
 /// body schemas. `descriptor` MUST be the redacted descriptor (never the full
 /// one) so the document never exceeds unauthenticated discovery. `route` here
 /// is always the CANONICAL route string (verbatim from the registry, possibly
-/// with a duplicate `{id}` for a multi-wildcard binding) — it only feeds the
-/// operationId/summary text, so it stays untouched by the path-key
-/// disambiguation `openapi_paths` does. `param_names` is the (already
+/// with a duplicate `{id}` for a multi-wildcard binding) — it feeds the
+/// operationId/summary text and names the accessor an HTTP verb's statuses
+/// depend on, so it stays untouched by the path-key disambiguation `openapi_paths` does. `param_names` is the (already
 /// disambiguated, in path order) list of path-parameter names for the PATH KEY
 /// this operation is nested under; OpenAPI 3.1 requires a `parameters` entry
 /// for every `{...}` template variable in the path, so an entity-bound (`{id}`)
@@ -98,8 +98,50 @@ fn verb_operation(
             }
         }
     });
+    // An HTTP verb (ADR-0161 D24) lists the statuses its kind and grant admit and its declared
+    // request headers; the statuses the draft refuses never appear.
+    let mut parameters: Vec<serde_json::Value> = Vec::new();
+    if let Some(h) = descriptor.get("httpVerb") {
+        let action = kind == VerbKind::Action;
+        // The accessor name narrows 201 and 204 as `response::check_status` does; an accessor never redirects.
+        let leaf = crate::wasm_exec::split_route(route).1;
+        let accessor = crate::wasm_exec::accessor_required_kind(leaf).is_some();
+        let mut codes: Vec<&str> = vec!["200", "400", "403", "404", "409", "410", "415", "422"];
+        if !accessor || matches!(leaf, "create" | "update" | "set" | "delete") {
+            codes.push("204");
+        }
+        if action {
+            codes.push("202");
+            if !accessor || leaf == "create" {
+                codes.push("201");
+            }
+        }
+        if !accessor && h["redirects"].as_str().is_some_and(|r| r != "none") {
+            codes.push(if action { "303" } else { "302" });
+        }
+        codes.sort_unstable();
+        let responses = op["responses"].as_object_mut();
+        if let Some(responses) = responses {
+            for c in codes {
+                responses.entry(c).or_insert_with(|| {
+                    let mut r = serde_json::json!({ "description": http_status_text(c) });
+                    if c == "302" || c == "303" {
+                        r["headers"] = serde_json::json!({ "Location": { "description": "The redirect target", "schema": { "type": "string" } } });
+                    }
+                    r
+                });
+            }
+        }
+        for name in h["requestHeaders"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+            // OpenAPI 3.1 ignores a header parameter named Accept, Content-Type or Authorization.
+            if ["accept", "content-type", "authorization"].iter().any(|r| name.eq_ignore_ascii_case(r)) {
+                continue;
+            }
+            parameters.push(serde_json::json!({ "name": name, "in": "header", "required": false, "schema": { "type": "string" } }));
+        }
+    }
     if !param_names.is_empty() {
-        let parameters: Vec<serde_json::Value> = param_names
+        let path_parameters: Vec<serde_json::Value> = param_names
             .iter()
             .map(|name| {
                 serde_json::json!({
@@ -110,9 +152,29 @@ fn verb_operation(
                 })
             })
             .collect();
+        parameters.splice(0..0, path_parameters);
+    }
+    if !parameters.is_empty() {
         op["parameters"] = serde_json::Value::Array(parameters);
     }
     op
+}
+
+fn http_status_text(code: &str) -> &'static str {
+    match code {
+        "201" => "Created",
+        "202" => "Accepted",
+        "204" => "No content",
+        "302" | "303" => "Redirect",
+        "400" => "Bad request",
+        "403" => "Forbidden",
+        "404" => "Not found",
+        "409" => "Conflict",
+        "410" => "Gone",
+        "415" => "Unsupported media type",
+        "422" => "Invalid input",
+        _ => "Invocation result",
+    }
 }
 
 /// One generated `components.schemas` entry and the operation site that must still reference it
@@ -223,7 +285,7 @@ fn openapi_paths(state: &AppState, principal: &Principal) -> (serde_json::Map<St
     let mut comps = Vec::new();
     for vi in crate::discovery::visible_descriptors(state, principal) {
         let method = method_for_kind(vi.kind);
-        let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
+        let descriptor = crate::discovery::verb_descriptor_redacted(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
         let path_key = format!("/v1/{disambiguated_path}:{verb}");
@@ -407,7 +469,21 @@ pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: He
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
     let authenticated = principal.subject.is_some();
-    let doc = openapi_document(&state, &principal);
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
+    let (st, pr) = (state.clone(), principal.clone());
+    let doc = match crate::invoke::run_blocking_read(permit, move || openapi_document(&st, &pr)).await {
+        Ok(d) => d,
+        Err(j) => {
+            return with_identity_headers(
+                &state,
+                crate::http_util::problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("openapi task failed: {j}"), ""),
+                false,
+            )
+        }
+    };
     let body = serde_json::to_vec(&doc).unwrap_or_default();
     let etag = body_etag(&body);
     // Conditional GET: a matching `If-None-Match` is a cache revalidation → 304. The tag is a hash of

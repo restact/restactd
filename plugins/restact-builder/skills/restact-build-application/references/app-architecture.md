@@ -10,7 +10,7 @@ noun you `GET`/`PUT`/`DELETE`. Model the domain as an object tree before you thi
 
 - **Prototype/collection nodes** (`app`, `app/widget`) hold shared config and are the anchor for
   inherited verbs. Concrete instances live beneath them (`app/widget/1001`).
-- **Per-principal objects** key on the subject (`users/<subject>`) so a caller owns their own row.
+- **Per-principal objects** key on the subject (`users/<subject>`) so a caller owns their own row. A verb's `caller.subject()` is a pairwise id by default (ADR-0173), so it keys per-owner data but is not the login name; record the real subject with `obj.setSubject` when a `prop:` matcher or a `sub:` grant must name the caller.
 - **System objects** (`system`, `registry`) hold app-wide singletons (config, counters).
 
 The path *is* the hierarchy, and the hierarchy *is* the inheritance chain (next section). Choose
@@ -92,7 +92,7 @@ Design the token vocabulary alongside the ACLs — they must agree:
   externally-issued authority.
 - **`prop:<name>`** — the subject named by *this object's* `<name>` value (needs `prop-matchers`);
   valid only in property ACLs / object `$policy`. The per-instance pattern: a mailbox's `letters`
-  readable by `prop:for` reads only to the subject that instance's `for` field names.
+  readable by `prop:for` reads only to the subject that instance's `for` field names. A verb fills `for` with `obj.setSubject`/`setSubjectAt` (the real subject; ADR-0173).
 - **`owner` / `public` / `sub:<id>`** — the object owner, everyone, a specific subject.
 
 Keep the set small and mint tokens whose claims exactly match the matchers your ACLs use.
@@ -109,7 +109,7 @@ subscribes to its topic. For a **browser** client:
   refused (ADR-0117).
 - **An open SSE stream is exempt from the request timeout** (its request body is still bounded by it), but the stream is capped by
   `RESTACT_MAX_SSE_STREAMS` and `RESTACT_SSE_MAX_SECS` (after which the client reconnects with
-  `Last-Event-ID`). Design the client to reconnect and resume from the cursor.
+  `Last-Event-ID`). Each open stream also holds a connection counted by `RESTACT_MAX_CONNECTIONS`. Design the client to reconnect and resume from the cursor.
 - Every verb response gets `nosniff` + a strict CSP from the host (SVG/XML downloads as an attachment), so a verb
   emitting attacker-controlled data cannot run script in the browser (the CSP blocks it) and cannot be sniffed into another type, but **don't serve such output same-origin with privileged cookies** — keep the API on its
   own origin, or rely on bearer auth (no ambient cookie authority). The CSP's bare `sandbox` gives the response an opaque origin and stops a meta refresh from navigating the reader, but remote images and CSS URLs still load. Its `frame-ancestors 'self'` means an app on

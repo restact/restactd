@@ -277,20 +277,25 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
 /// (issuer `https://issuer.test/`, audience `restact-test`, `kid` `sp-ec-1`).
 pub(crate) struct OidcKey {
     pub(crate) jwks: String,
+    pub(crate) kid: String,
     enc: jsonwebtoken::EncodingKey,
 }
 
 impl OidcKey {
     pub(crate) fn generate() -> Self {
+        Self::generate_with_kid("sp-ec-1")
+    }
+
+    pub(crate) fn generate_with_kid(kid: &str) -> Self {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
         let raw = rcgen::PublicKeyData::der_bytes(&kp).to_vec(); // 0x04 || x || y
         assert_eq!(raw.len(), 65, "uncompressed P-256 point");
         let b64 = |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b);
-        let jwks = json!({"keys": [{"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "sp-ec-1",
+        let jwks = json!({"keys": [{"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
             "x": b64(&raw[1..33]), "y": b64(&raw[33..65])}]})
         .to_string();
         let enc = jsonwebtoken::EncodingKey::from_ec_der(&kp.serialize_der());
-        OidcKey { jwks, enc }
+        OidcKey { jwks, kid: kid.to_string(), enc }
     }
 
     pub(crate) fn token(&self, sub: &str) -> String {
@@ -300,7 +305,7 @@ impl OidcKey {
     /// As [`OidcKey::token`], with `extra` claims merged over the defaults (e.g. a different `aud`).
     pub(crate) fn token_with(&self, sub: &str, extra: Value) -> String {
         let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-        h.kid = Some("sp-ec-1".into());
+        h.kid = Some(self.kid.clone());
         let now = crate::store::now_unix();
         let mut claims = json!({"sub": sub, "iss": "https://issuer.test/", "aud": "restact-test", "exp": now + 600, "nbf": now - 60, "iat": now});
         for (k, v) in extra.as_object().expect("extra claims object") {
@@ -322,10 +327,13 @@ pub(crate) struct Cfg {
     /// `RESTACT_RESERVED_SUBJECT_PREFIXES` and `RESTACT_EXTERNAL_SUBJECT_ALLOW`, fed through the real parsers.
     pub(crate) reserved_prefixes: &'static str,
     pub(crate) external_allow: &'static str,
+    /// `RESTACT_CONSISTENCY=atomic-invocation`, set on the executor so no process-wide env is touched.
+    pub(crate) atomic: bool,
 }
 
 pub(crate) fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
-    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_atomic_invocation(cfg.atomic);
     let secret = (!cfg.no_secret).then(|| SECRET.to_vec());
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), secret, cfg.trusted);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));

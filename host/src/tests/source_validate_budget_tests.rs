@@ -319,7 +319,7 @@ async fn source_validation_timeout_is_503_and_changes_nothing_under_process_isol
     }
     for t in TIERS {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         run_paths(store, Some(dir.path()), t, "process/fs").await;
     }
 }
