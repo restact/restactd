@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::auth::Principal;
 use crate::page_token::{PageTokenError, TokenPlane};
-use crate::store::{Attrs, FsStore, Store};
+use crate::store::{Attrs, FsStore, MemStore, Store};
 use crate::tests::fault_store_tests::{FaultStore, Park};
 use crate::tests::grants_tests::{backends, SECRET};
 use crate::tests::wall_rig::{self, assert_ends_at_wall, http, run_rig, FifoGuard, Rig};
@@ -81,12 +81,18 @@ type Page = Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenEr
 /// Once `park` is reached, sleep past the deadline and release it.
 #[allow(clippy::too_many_arguments)]
 fn run_held(name: &str, exec: &Arc<WasmtimeExecutor>, prefix: &str, limit: usize, predicate: Option<(&'static str, &'static str)>, as_who: &str, park: &Arc<Park>, what: &str) -> Page {
+    run_held_caps(name, exec, prefix, limit, predicate, (SCAN_CAP, ANCESTOR_CAP), as_who, park, what)
+}
+
+/// As [`run_held`], with the scan cap and the ancestor-read cap named.
+#[allow(clippy::too_many_arguments)]
+fn run_held_caps(name: &str, exec: &Arc<WasmtimeExecutor>, prefix: &str, limit: usize, predicate: Option<(&'static str, &'static str)>, caps: (usize, usize), as_who: &str, park: &Arc<Park>, what: &str) -> Page {
     // Generous against a slow store: the test sleeps past it anyway once the call is held.
     let deadline = Instant::now() + Duration::from_millis(500);
     let (tx, rx) = std::sync::mpsc::channel();
     let (e, pre, w) = (exec.clone(), prefix.to_string(), who(as_who));
     std::thread::spawn(move || {
-        let r = e.ctx().query_objects_until(TokenPlane::Query, &pre, None, false, predicate, limit, None, &w, SCAN_CAP, ANCESTOR_CAP, Some(deadline));
+        let r = e.ctx().query_objects_until(TokenPlane::Query, &pre, None, false, predicate, limit, None, &w, caps.0, caps.1, Some(deadline));
         let _ = tx.send(r);
     });
     assert!(park.wait_reached(Duration::from_secs(15)), "{name}: {what} was never read, so nothing was held");
@@ -194,6 +200,50 @@ fn query_wall_without_a_deadline_returns_the_full_page() {
     }
 }
 
+/// The deadline is checked ahead of the scan cap and the ancestor-read cap: when the row after the
+/// held one would trip a cap, the call still ends `DeadlinePassed`, never a short page with a cursor.
+/// The held row is the first, so the cap trips at the very next row's check.
+#[test]
+fn query_wall_deadline_outranks_the_caps() {
+    for (what, caps) in [("scan cap", (1, ANCESTOR_CAP)), ("ancestor-read cap", (SCAN_CAP, 1))] {
+        for b in backends() {
+            let q = tag("qw7");
+            let fault = FaultStore::new(b.store.clone());
+            let exec = exec_inheriting(&fault);
+            seed_groups(&b.store, &q, 20, "alice", PUBLIC_READ);
+            let held = group_parent(&q, 0);
+            let park = fault.park_next_get_attrs(&held);
+            let r = run_held_caps(b.name, &exec, &format!("{q}/"), 100, None, caps, "alice", &park, &held);
+            assert!(timed_out(&r), "{} ({what}): want Err(DeadlinePassed), got {:?}", b.name, r.as_ref().map(|p| (p.0.len(), p.1.is_some())));
+        }
+    }
+}
+
+/// A property-ordered query and a descending first page are one whole-prefix scan inside a single
+/// store call, so the per-batch check never runs in it: the store itself must stop at the deadline.
+/// The deadline passes inside the store call, before its first read (a hook on the call); the
+/// store must read nothing and the call ends `DeadlinePassed`, not `Unavailable`. Mem here; the
+/// filesystem store's mid-scan stop is the FIFO cells below. PostgreSQL ignores the field.
+#[test]
+fn query_wall_whole_prefix_scan_stops_at_the_deadline() {
+    for (what, order_by, descending) in [("descending", None, true), ("order_by", Some("v"), false)] {
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn Store> = mem.clone();
+        let q = tag("qw6");
+        let fault = FaultStore::new(store.clone());
+        let exec = exec_inheriting(&fault);
+        seed_groups(&store, &q, 20, "alice", PUBLIC_READ);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        fault.before_query_after(0, Box::new(move || std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100))));
+        let reads = mem.read_calls();
+        let r = exec.ctx().query_objects_until(TokenPlane::Query, &format!("{q}/"), order_by, descending, None, 100, None, &who("alice"), SCAN_CAP, ANCESTOR_CAP, Some(deadline));
+        assert_eq!(fault.query_calls(), 1, "{what}: the hook did not run in the first store call, so nothing was held");
+        assert!(timed_out(&r), "{what}: want Err(DeadlinePassed), got {:?}", r.as_ref().map(|p| p.0.len()));
+        assert_eq!(mem.read_calls(), reads, "{what}: the store read objects after the deadline passed");
+        assert!(fault.get_attrs_log().is_empty(), "{what}: a record was judged after the deadline: {:?}", fault.get_attrs_log());
+    }
+}
+
 // ---- end to end ------------------------------------------------------------------------------
 
 const ROWS: usize = 80;
@@ -231,6 +281,9 @@ fn seed_dir(dir: &std::path::Path) {
 const JS_PLAIN: &str = r#"function invoke(i){ obj.query({prefix: "p/", limit: 1}); return "returned"; }"#;
 const JS_SWALLOW: &str = r#"function invoke(i){ try { obj.query({prefix: "p/", limit: 1}); } catch (e) { return "caught"; } return "returned"; }"#;
 
+const JS_DESCENDING: &str = r#"function invoke(i){ obj.query({prefix: "p/", limit: 1, descending: true}); return "returned"; }"#;
+const JS_ORDER_BY: &str = r#"function invoke(i){ obj.query({prefix: "p/", limit: 1, orderBy: "v"}); return "returned"; }"#;
+
 fn run(what: &'static str, process: bool, src: &'static str) -> Option<wall_rig::Outcome> {
     run_rig(Rig { what, process, js_source: Some(src), input: b"", seed: seed_rows, fifos: fifos() })
 }
@@ -239,6 +292,20 @@ fn run(what: &'static str, process: bool, src: &'static str) -> Option<wall_rig:
 fn query_wall_ends_at_the_wall_in_process() {
     let Some(out) = run("query in-process", false, JS_PLAIN) else { return };
     assert_ends_at_wall("query in-process", out);
+}
+
+/// A descending first page and a property-ordered query read the whole prefix inside one store
+/// call; the rows from `p/r70` never come back, so a scan that carries on after the wall hangs.
+#[test]
+fn query_wall_descending_ends_at_the_wall_in_process() {
+    let Some(out) = run("js descending in-process", false, JS_DESCENDING) else { return };
+    assert_ends_at_wall("js descending in-process", out);
+}
+
+#[test]
+fn query_wall_order_by_ends_at_the_wall_in_process() {
+    let Some(out) = run("js order_by in-process", false, JS_ORDER_BY) else { return };
+    assert_ends_at_wall("js order_by in-process", out);
 }
 
 #[test]
