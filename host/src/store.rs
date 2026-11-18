@@ -768,6 +768,17 @@ pub struct Query {
     pub limit: usize,
     /// Keyset continuation: return rows strictly after this `(order_value, path)`.
     pub cursor: Option<Cursor>,
+    /// Wall limit of the calling invocation: Mem, Fs and the default `Store::query` fail `TimedOut` before a
+    /// row read past it. PostgreSQL ignores it; its LIMIT and `statement_timeout` bound a round trip.
+    pub deadline: Option<std::time::Instant>,
+}
+
+/// `TimedOut` once `q`'s deadline has passed, checked before each row read of a scan.
+fn query_deadline_check(q: &Query) -> io::Result<()> {
+    if q.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the query's deadline passed"));
+    }
+    Ok(())
 }
 
 /// One row of a [`Query`] result: the object path and its full attribute map.
@@ -1004,6 +1015,7 @@ fn query_path_ordered_resume(
         let cur_path = cur_path.as_str();
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1025,6 +1037,7 @@ fn query_path_ordered_resume(
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
+            query_deadline_check(q)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1059,6 +1072,7 @@ fn query_full_prefix_scan(
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
+        query_deadline_check(q)?;
         let attrs = get_attrs(path)?;
         if let Some(p) = &pred {
             if !p.matches(&attrs) {
@@ -1965,6 +1979,7 @@ pub trait Store: Send + Sync {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
+            query_deadline_check(q)?;
             let attrs = self.get_attrs(&path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -9082,5 +9097,72 @@ mod ownerbytes_tests {
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 60, "holdings survive a lowered cap");
         lowered.delete_attrs("ob10f/a1").unwrap();
         assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 0, "and can still be deleted");
+    }
+}
+
+/// The deadline is checked before EVERY row read of a scan, not once before the loop: the read in
+/// hand sleeps past a deadline set just ahead, and the next read must not happen.
+#[cfg(test)]
+mod scan_deadline_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    const HELD: usize = 3;
+
+    type Scanned = io::Result<(Vec<QueryRow>, Option<Cursor>)>;
+
+    fn index() -> BTreeSet<String> {
+        (0..10).map(|i| format!("s/r{i:02}")).collect()
+    }
+
+    /// Run `scan` with a `get_attrs` whose `HELD`th call sleeps past the query's deadline. Returns the
+    /// scan's result and how many reads it made.
+    fn run_held(
+        q: Query,
+        scan: impl FnOnce(&BTreeSet<String>, &Query, &mut dyn FnMut(&str) -> io::Result<Attrs>) -> Scanned,
+    ) -> (Scanned, usize) {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let q = Query { deadline: Some(deadline), ..q };
+        let reads = Cell::new(0usize);
+        let mut get = |_: &str| -> io::Result<Attrs> {
+            reads.set(reads.get() + 1);
+            if reads.get() == HELD {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
+            }
+            Ok(Attrs::new())
+        };
+        let r = scan(&index(), &q, &mut get);
+        (r, reads.get())
+    }
+
+    fn assert_stops(what: &str, out: (Scanned, usize)) {
+        let (r, reads) = out;
+        assert!(reads >= HELD, "{what}: the scan never reached read {HELD} ({reads} reads), so the deadline was never held");
+        assert_eq!(r.as_ref().err().map(io::Error::kind), Some(io::ErrorKind::TimedOut), "{what}: want TimedOut, got {:?}", r.as_ref().map(|p| p.0.len()));
+        assert_eq!(reads, HELD, "{what}: a read followed the one that passed the deadline");
+    }
+
+    // No row matches, so the check must sit above the predicate's `continue`, not beside the push.
+    fn base() -> Query {
+        Query { prefix: "s/".to_string(), limit: 20, predicate: Some(("v".into(), "none".into())), ..Default::default() }
+    }
+
+    #[test]
+    fn store_query_deadline_full_scan_checks_every_read() {
+        let q = Query { order_by: Some("v".into()), ..base() };
+        assert_stops("full prefix scan", run_held(q, |i, q, g| query_full_prefix_scan(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_ascending_resume_checks_every_read() {
+        let q = Query { cursor: Some(Cursor::with_rank("s/r00", "s/r00", 1)), ..base() };
+        assert_stops("ascending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
+    }
+
+    #[test]
+    fn store_query_deadline_descending_resume_checks_every_read() {
+        let q = Query { descending: true, cursor: Some(Cursor::with_rank("s/r09", "s/r09", 1)), ..base() };
+        assert_stops("descending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
     }
 }

@@ -2218,6 +2218,7 @@ mod tests {
             predicate: Some(("p".to_string(), "v".to_string())),
             limit: 51,
             cursor: Some(Cursor::new("m", "ws/5")),
+            deadline: None,
         };
         for (label, q) in [("path order", &path_order), ("property order desc", &prop_desc)] {
             let built = build_query(q);
