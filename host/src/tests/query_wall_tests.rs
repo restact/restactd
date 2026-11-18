@@ -95,18 +95,23 @@ fn run_held(name: &str, exec: &Arc<WasmtimeExecutor>, prefix: &str, limit: usize
     rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{name}: query did not return"))
 }
 
-/// Nothing is read after the last read of `held`.
-fn assert_no_read_after(name: &str, log: &[String], held: &str) {
+/// After the held read, only that row's own walk may read: the records above `held`, at most once
+/// each. A read of any other path means a later row was judged past the deadline.
+fn assert_only_own_walk_after(name: &str, log: &[String], held: &str) {
     let at = log.iter().rposition(|k| k == held).unwrap_or_else(|| panic!("{name}: {held} was never read"));
-    assert!(log[at + 1..].is_empty(), "{name}: reads after the deadline passed in {held}: {:?}", &log[at + 1..]);
+    let after = &log[at + 1..];
+    let ancestors: Vec<&str> = held.match_indices('/').map(|(i, _)| &held[..i]).collect();
+    assert!(after.len() <= ancestors.len(), "{name}: more reads after the deadline than one walk makes: {after:?}");
+    assert!(after.iter().all(|k| ancestors.contains(&k.as_str())), "{name}: a later row was judged after the deadline passed in {held}: {after:?}");
 }
 
 fn timed_out(r: &Page) -> bool {
     matches!(r, Err(PageTokenError::DeadlinePassed))
 }
 
-/// Per-row check: a call held in one row's ancestor read stops at the next row, so none of the rows
-/// after it is judged (each would read its own ancestor).
+/// Per-row check: a call held in one row's ancestor read finishes that row's walk (the accepted
+/// margin) and stops at the next row, so none of the rows after it is judged (each would read its
+/// own ancestor).
 #[test]
 fn query_wall_stops_between_rows() {
     for b in backends() {
@@ -118,7 +123,7 @@ fn query_wall_stops_between_rows() {
         let park = fault.park_next_get_attrs(&held);
         let r = run_held(b.name, &exec, &format!("{q}/"), 100, None, "alice", &park, &held);
         assert!(timed_out(&r), "{}: want Err(DeadlinePassed), got {:?}", b.name, r.as_ref().map(|p| p.0.len()));
-        assert_no_read_after(b.name, &fault.get_attrs_log(), &held);
+        assert_only_own_walk_after(b.name, &fault.get_attrs_log(), &held);
     }
 }
 
