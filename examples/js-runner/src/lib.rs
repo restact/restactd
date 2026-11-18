@@ -2597,8 +2597,8 @@ mod builtin_abort_tests {
         );
     }
 
-    /// Each forward `\k<a>` once rescanned the whole pattern twice, so compiling 16,000 of them was quadratic and ran
-    /// past the cap. It is linear now, and finishes inside it: the cost is held by the host cell that compares sizes.
+    /// Compiling a pattern of 16,000 forward `\k<a>` references costs linear fuel, so it finishes inside the cap: the
+    /// host cell that compares sizes holds the cost.
     #[test]
     fn regexp_forward_named_back_references_finish_under_the_cap() {
         expect_ok("forward back-references", "function invoke(i){ var p = '\\\\k<a>'.repeat(16000) + '(?<a>x)'; new RegExp(p); return 'done'; }");

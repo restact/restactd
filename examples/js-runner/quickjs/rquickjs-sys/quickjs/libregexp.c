@@ -105,6 +105,8 @@ typedef struct {
     int has_named_captures; /* -1 = don't know, 0 = no, 1 = yes */
     void *opaque;
     DynBuf group_names;
+    DynBuf all_names; /* every named group of the pattern, for \k<name> before its group: capture index, name, 0 */
+    bool all_names_done;
     union {
         char error_msg[TMP_BUF_SIZE];
         char tmp_buf[TMP_BUF_SIZE];
@@ -1791,6 +1793,77 @@ static int re_parse_captures(REParseState *s, int *phas_named_captures,
     }
 }
 
+/* The named groups of the whole pattern, in order, collected by the same scan as re_parse_captures. A reference to a
+   group that comes later in the pattern looked for it with a scan of its own, which made a pattern of n such
+   references quadratic; one scan serves them all. */
+static int re_collect_group_names(REParseState *s)
+{
+    const uint8_t *p;
+    int capture_index;
+    char name[TMP_BUF_SIZE];
+
+    s->all_names_done = true;
+    capture_index = 1;
+    for (p = s->buf_start; p < s->buf_end; p++) {
+        switch (*p) {
+        case '(':
+            if (p[1] == '?') {
+                if (p[2] == '<' && p[3] != '=' && p[3] != '!') {
+                    p += 3;
+                    if (re_parse_group_name(name, sizeof(name), &p) == 0) {
+                        dbuf_putc(&s->all_names, capture_index);
+                        dbuf_put(&s->all_names, (uint8_t *)name, strlen(name) + 1);
+                    }
+                    capture_index++;
+                    if (capture_index >= CAPTURE_COUNT_MAX)
+                        goto done;
+                }
+            } else {
+                capture_index++;
+                if (capture_index >= CAPTURE_COUNT_MAX)
+                    goto done;
+            }
+            break;
+        case '\\':
+            p++;
+            break;
+        case '[':
+            for (p += 1 + (*p == ']'); p < s->buf_end && *p != ']'; p++) {
+                if (*p == '\\')
+                    p++;
+            }
+            break;
+        }
+    }
+ done:
+    return dbuf_error(&s->all_names) ? -1 : 0;
+}
+
+/* The number of groups named `name` anywhere in the pattern, and with emit_group_index their capture indexes
+   appended to the bytecode; -1 when collecting the names ran out of memory. */
+static int re_find_group_name_anywhere(REParseState *s, const char *name, bool emit_group_index)
+{
+    const uint8_t *p, *end;
+    size_t len;
+    int n;
+
+    if (!s->all_names_done && re_collect_group_names(s))
+        return -1;
+    p = s->all_names.buf;
+    end = p + s->all_names.size;
+    n = 0;
+    while (p < end) {
+        len = strlen((const char *)p + 1);
+        if (!strcmp((const char *)p + 1, name)) {
+            if (emit_group_index)
+                dbuf_putc(&s->byte_code, p[0]);
+            n++;
+        }
+        p += 1 + len + 1;
+    }
+    return n;
+}
+
 static int re_count_captures(REParseState *s)
 {
     if (s->total_capture_count < 0) {
@@ -2097,7 +2170,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
         case 'k':
             {
                 const uint8_t *p1;
-                int dummy_res, n;
+                int n;
                 bool is_forward;
                 
                 p1 = p;
@@ -2123,7 +2196,9 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 if (n == 0) {
                     /* no capture name parsed before, try to look
                        after (inefficient, but hopefully not common */
-                    n = re_parse_captures(s, &dummy_res, s->u.tmp_buf, false);
+                    n = re_find_group_name_anywhere(s, s->u.tmp_buf, false);
+                    if (n < 0)
+                        return re_parse_out_of_memory(s);
                     if (n == 0) {
                         if (s->is_unicode || re_has_named_captures(s))
                             return re_parse_error(s, "group name not defined");
@@ -2138,7 +2213,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 /* emit back references to all the captures indexes matching the group name */
                 re_emit_op_u8(s, REOP_back_reference + 2 * is_backward_dir + s->ignore_case, n);
                 if (is_forward) {
-                    re_parse_captures(s, &dummy_res, s->u.tmp_buf, true);
+                    re_find_group_name_anywhere(s, s->u.tmp_buf, true);
                 } else {
                     find_group_name(s, s->u.tmp_buf, true);
                 }
@@ -2607,6 +2682,8 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
 
     dbuf_init2(&s->byte_code, opaque, lre_bytecode_realloc);
     dbuf_init2(&s->group_names, opaque, lre_realloc);
+    dbuf_init2(&s->all_names, opaque, lre_realloc);
+    s->all_names_done = false;
 
     dbuf_put_u16(&s->byte_code, re_flags); /* first element is the flags */
     dbuf_putc(&s->byte_code, 0); /* second element is the number of captures */
@@ -2628,6 +2705,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
     error:
         dbuf_free(&s->byte_code);
         dbuf_free(&s->group_names);
+        dbuf_free(&s->all_names);
         js__pstrcpy(error_msg, error_msg_size, s->u.error_msg);
         *plen = 0;
         return NULL;
@@ -2668,6 +2746,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
                 lre_get_flags(s->byte_code.buf) | LRE_FLAG_NAMED_GROUPS);
     }
     dbuf_free(&s->group_names);
+    dbuf_free(&s->all_names);
 
 #ifdef DUMP_REOP
     lre_dump_bytecode(s->byte_code.buf, s->byte_code.size);

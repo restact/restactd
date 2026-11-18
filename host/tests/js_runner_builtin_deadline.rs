@@ -595,9 +595,9 @@ deadline_cases! {
     deadline_ends_set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r);";
 }
 
-/// A `\k<name>` that comes before its group was found by two scans of the whole pattern, so a pattern of n of them
-/// compiled in time quadratic in n (16,000 were about 46G fuel in one stretch). The compile is now linear, so there is
-/// no runaway to cut off: the cell holds the cost linear, which is what ended the stretch.
+/// The names of every group in a pattern are collected by one scan, so a pattern of n forward `\k<name>` references
+/// compiles in time linear in n and there is no runaway to cut off: the cell holds the cost linear (two scans per
+/// reference would be quadratic, 16,000 of them about 46G fuel in one stretch).
 #[test]
 fn regexp_forward_named_back_references_compile_in_linear_time() {
     let Some(sh) = shared() else { return };
