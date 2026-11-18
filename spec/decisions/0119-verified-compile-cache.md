@@ -161,8 +161,10 @@ ruled on 2026-11-18 that the fix is option 1, in this crate:
 - The crate now holds two `#[allow(unsafe_code)]` sites, each with a `SAFETY:` comment: `Component::deserialize` in
   `lib.rs` and one `sys` function in `inherited_fds.rs`. The `close_range` syscall and `fcntl(F_GETFD/F_SETFD)` are
   integer-only, so they share that one site.
-- `scripts/check-unsafe.sh` counts exactly two allows and two `unsafe` tokens anywhere under `host/cwasm/src`, requires a
-  `SAFETY:` comment in the `//` block directly above each `unsafe`, and still fails on any `unsafe` in the host crate.
+- `scripts/check-unsafe.sh` counts exactly two allows and two `unsafe` tokens in the crate's source (everything but its
+  own `target/`), requires a `SAFETY:` comment in the `//` block directly above each `unsafe`, and still fails on any
+  `unsafe` in the host crate. Its compiler count is pinned per file, one site each in `lib.rs` and `inherited_fds.rs`,
+  so moving a site is a reviewed change to the guard.
   A third site, or one without a `SAFETY:` comment, fails the guard.
 
 **D8 — Both executor backends and every store.**

@@ -127,7 +127,7 @@ RS
 printf '\n#[path = "../extra/x.rs"]\nmod x;\n' >>"$d/src/lib.rs"
 expect_fail "$d" "a #[path] module outside src/"
 
-# ---- re-review variants (restact#323): the reviewer's exact probes
+# ---- variants: the allow spelled other ways the lexer must still count
 
 # 9. #[path] to a file OUTSIDE the crate directory
 d="$(fresh path_outside_crate)"
@@ -233,9 +233,8 @@ sed -i '/SAFETY:/d' "$d/src/inherited_fds.rs"
 grep -q 'SAFETY:' "$d/src/inherited_fds.rs" && bad "safety_missing: the mutation did not apply"
 expect_fail "$d" "an unsafe in inherited_fds.rs with no SAFETY: comment (lib.rs keeps its own)"
 
-# 34b. a module named `target` is source, not the crate's build directory: its site is counted by the lexer (a
-# third allow), and with the real second site compiled out by #[cfg(any())] the totals alone would look right, so
-# the compiler's per-file count catches it too.
+# 34b. a module named `target` is source, not the crate's build directory, so the lexer reads it and counts its
+# site as a third allow.
 d="$(fresh site_in_a_module_named_target)"
 mkdir "$d/src/target"
 cat >"$d/src/target/mod.rs" <<'RS'
@@ -266,7 +265,7 @@ if run_fake "$d"; then bad "host_src_unsafe: the guard PASSED an unsafe block in
 printf '#![allow(unsafe_code)]\npub fn f() {}\n' >"$fake/host/src/x.rs"
 if run_fake "$d"; then bad "host_src_allow: the guard PASSED an allow(unsafe_code) in host/src"; else echo "ok (fails as required): an allow(unsafe_code) in host/src"; fi
 
-# ---- third review (restact#323): the guard counts with the compiler (`cargo rustc -p
+# ---- compiler count: the guard counts with the compiler (`cargo rustc -p
 # restact-cwasm --lib -- -F unsafe_code`: one E0453 and one unsafe_code diagnostic in each of src/lib.rs and
 # src/inherited_fds.rs, none elsewhere) and rejects manifest keys that move code. Which check catches which:
 #   15 (C raw string, 6 hashes)       compiler count (a lexer can be desynced)
@@ -336,7 +335,7 @@ for kind in bin test example bench; do
   expect_fail "$d" "[[$kind]] with a path key"
 done
 
-# ---- review 4 (N1): build-time code the guard must not allow in the crate
+# ---- build-time code the guard must not allow in the crate
 # 25. a bare build.rs (cargo auto-detects it and runs it at build time)
 d="$(fresh bare_build_rs)"
 printf 'fn main() {}\n' >"$d/build.rs"

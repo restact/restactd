@@ -177,6 +177,9 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} fds="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} read {path}: "#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{who} confinement probe: fds={}", open_fds())"#, "debug-builds-only descriptor line a compile or probe child prints first, for the inherited-descriptor tests (ADR-0177)"),
+    ("src/confine.rs", r#"eprintln!("{l}")"#, "debug-builds-only: the server passes on the boot probe child's descriptor line from the stderr it drains (ADR-0177)"),
+    ("src/main.rs", r#"eprintln!("fatal: {e}")"#, "rule P: the binary cannot mark inherited descriptors close-on-exec, before the CLI or any subscriber exists (ADR-0119 D7)"),
     (
         "src/telemetry.rs",
         ".with_writer(std::io::stderr)",

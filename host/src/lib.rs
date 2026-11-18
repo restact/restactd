@@ -483,7 +483,6 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // Idempotent after `main`'s own call (ADR-0177).
     #[cfg(unix)]
     if let Err(e) = restact_cwasm::inherited_fds::mark_inherited_fds_cloexec() {
-        eprintln!("fatal: {e}");
         return Err(BootError::refused(e.to_string()));
     }
     // The compile child (ADR-0164) is this binary re-executed with the marker: it sets its limits

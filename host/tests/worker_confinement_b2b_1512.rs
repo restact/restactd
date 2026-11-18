@@ -28,7 +28,7 @@
 //!   - `boot probe child confinement probe: fds=<n>,<n>...`, from the confinement boot probe child.
 //!
 //! Needs the JS runner and a Landlock kernel; each test skips with a printed reason without them
-//! (`RESTACT_REQUIRE_JS=1` turns a missing runner into a failure).
+//! (`RESTACT_REQUIRE_JS=1` turns a missing runner into a failure). The in-process compile cell needs no Landlock.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
