@@ -225,6 +225,21 @@ runner() { # runner DESC want(pass|fail) MANIFEST-CONTENT [grep-pattern-in-outpu
   else echo "ok   runner: $desc"; fi
 }
 runner "all entries pass -> exit 0" pass $'warmup|w|true\nA|a|true' "PASS" RESTACT_LANES=3
+if grep -q 'memory:' "$T/out.txt" || [ -e "$T/rt/lanes/A/a.mem" ]; then echo "FAIL runner: a passing entry printed memory counters"; fail=1
+else echo "ok   runner: a passing entry prints no memory counters"; fi
+runner "a failing entry's line carries the memory counters" fail $'A|bad|exit 1' '\[A\] bad FAIL\(rc=1\) [0-9.]+m \(memory: memory\.max=[^ ]+ memory\.peak=[^ ]+ oom=[^ ]+ oom_kill=[^ ]+ psi\.cpu:' RESTACT_LANES=3
+if grep -q '^lanes.sh: bad failed (memory: memory.max=' "$T/rt/lanes/A/bad.log" 2>/dev/null; then echo "ok   runner: the memory counters are in the failing entry's log"
+else echo "FAIL runner: no memory line in the failing entry's log"; fail=1; fi
+# The counters' values, from a fixture cgroup: a misread oom_kill is the one thing they exist to show.
+mkdir -p "$T/cg"; echo max >"$T/cg/memory.max"; echo 123456 >"$T/cg/memory.peak"
+printf 'low 0\nhigh 5\nmax 7\noom 2\noom_kill 1\noom_group_kill 0\n' >"$T/cg/memory.events"
+got="$(MEMORY_COUNTERS_CGROUP="$T/cg" bash scripts/ci/memory-counters.sh)"
+case "$got" in "memory.max=max memory.peak=123456 oom=2 oom_kill=1 psi.cpu:"*) echo "ok   memory counters read the cgroup's files" ;;
+  *) echo "FAIL memory counters from a fixture cgroup: $got"; fail=1 ;; esac
+rm -f "$T/cg/memory.peak" "$T/cg/memory.events"
+got="$(MEMORY_COUNTERS_CGROUP="$T/cg" bash scripts/ci/memory-counters.sh)"
+case "$got" in "memory.max=max memory.peak=n/a oom=n/a oom_kill=n/a psi.cpu:"*) echo "ok   memory counters print n/a for missing files" ;;
+  *) echo "FAIL memory counters with missing files: $got"; fail=1 ;; esac
 runner "a failing entry -> non-zero (serial)" fail $'warmup|w|true\nA|bad|exit 1\nB|b|true' "FAIL\(rc=1\)" RESTACT_LANES=1
 runner "a failing entry does not stop its lane, still non-zero" fail $'A|bad|exit 1\nA|after|echo ran' "after PASS" RESTACT_LANES=3
 runner "warmup failure under 3 lanes -> non-zero, lanes NOT RUN" fail $'warmup|w|exit 1\nA|a|true' "NOT RUN" RESTACT_LANES=3
@@ -253,6 +268,8 @@ if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
 else echo "skip runner: process-group reap case (no setsid here)"; fi
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
   runner "a timed-out entry -> non-zero, says so" fail $'A|slow|sleep 30' "timed out after 1s" RESTACT_LANES=3 RESTACT_LANES_TIMEOUT=1
+  if grep -q '^\[A\] slow FAIL(rc=124) .*(memory: memory.max=' "$T/out.txt"; then echo "ok   runner: a cut entry's line carries the memory counters"
+  else echo "FAIL runner: a cut entry's line lacks the memory counters"; fail=1; fi
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
 
 # --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---

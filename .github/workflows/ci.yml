@@ -583,6 +583,8 @@ jobs:
             ${{ runner.temp }}/lanes/*/*.log
             ${{ runner.temp }}/lanes/*/*.rc
             ${{ runner.temp }}/lanes/*/*.secs
+            ${{ runner.temp }}/lanes/*/*.mem
+            ${{ runner.temp }}/lanes/*/tmp/restact-*/*.log
           retention-days: 7
           if-no-files-found: ignore
       - name: cpu throttling probe (end)
