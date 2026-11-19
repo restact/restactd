@@ -20522,7 +20522,7 @@ async fn readers_matcher_refused_in_property_acl() {
 // Sites covered (the verified inventory is pinned by
 // `tests/adr0108_d7_readers_sites.rs`):
 //   direct invoke + compose hop .. wasm_exec.rs  (`invoke_core` execute gate)
-//   registration create .......... registrations.rs (`validate_target`)
+//   registration create .......... registrations.rs (`execute_refusal`)
 //   registration firing .......... wasm_exec.rs execute gate, registrant authority
 //   management read .............. management.rs `deny(.., Action::Read, ..)`
 //   verb replace (write) ......... management.rs POST /v1/modules replacement gate

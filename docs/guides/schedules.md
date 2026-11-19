@@ -73,6 +73,7 @@ Registration is validated up front:
 | `intervalSeconds` below the floor (10 seconds by default) | `400`, `intervalSeconds=1 is below the server floor 10` |
 | a `target` that is not a deployed verb | `400`, `target 'nope:x' does not resolve to a deployed verb` |
 | a `target` that is a function | `400`; only actions can be scheduled |
+| any create while the host is busy with reads | `503` with `Retry-After: 1`; nothing was registered, so retry it |
 
 ## 3. Register a subscription
 

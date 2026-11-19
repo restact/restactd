@@ -587,9 +587,8 @@ async fn create_registration(
         // object; the anonymous refusal above is their registration-side gate.
         topic.clone().filter(|t| !is_host_topic(t)),
     );
-    let noun_c = noun.to_string();
     let refusal = crate::invoke::run_blocking_read(permit, move || -> Option<Response> {
-        if let Some(resp) = execute_refusal(&st, &tgt, &reg, &noun_c) {
+        if let Some(resp) = execute_refusal(&st, &tgt, &reg, noun) {
             return Some(resp);
         }
         let t = topic_to_check?;
@@ -603,10 +602,10 @@ async fn create_registration(
                     StatusCode::NOT_FOUND,
                     "not-found",
                     format!("no readable topic at '{t}'"),
-                    &noun_c,
+                    noun,
                 ))
             }
-            Err(_) => return Some(crate::data_plane::store_fault_problem(&noun_c)),
+            Err(_) => return Some(crate::data_plane::store_fault_problem(noun)),
         }
         // Stage 2, against the attenuated REGISTRANT (subject only): the
         // authority every delivery will be checked with. Runs only for a
@@ -620,9 +619,9 @@ async fn create_registration(
                     "the registrant's subject-only authority cannot read '{t}'; every delivery \
                      is checked against that authority, so this subscription would never deliver"
                 ),
-                &noun_c,
+                noun,
             )),
-            Err(_) => Some(crate::data_plane::store_fault_problem(&noun_c)),
+            Err(_) => Some(crate::data_plane::store_fault_problem(noun)),
         }
     })
     .await;
@@ -948,11 +947,11 @@ pub(crate) async fn subscription_item(
 /// (`fire_due_schedules`) AND subscription delivery (`deliver_event`), and D5's
 /// `restact.schedule.fired` row is schedule fires ONLY. `fire_due_schedules` records the metric,
 /// `deliver_event` discards it; both record the registration outcome. The metric is `None` when
-/// the target never ran: a dead or read-only grant, the quota gate, a pre-check hop that failed, a schedule removed while this
-/// firing waited for its permit, or an unreadable shared row -- none of those is a
-/// schedule/subscription metric point. The registration outcome (restact#1002) is a skip for the
-/// grant and quota refusals, an `internal` error for the unreadable row or a failed pre-check hop, and nothing at all for a
-/// registration removed while the firing waited.
+/// the target never ran: a dead or read-only grant, the quota gate, a pre-check hop that failed, a
+/// schedule removed while this firing waited for its permit, or an unreadable shared row -- none of
+/// those is a schedule/subscription metric point. The registration outcome (restact#1002) is a skip
+/// for the grant and quota refusals, an `internal` error for the unreadable row or a failed
+/// pre-check hop, and nothing at all for a registration removed while the firing waited.
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -> Fired {
     // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
     // follows a grant fires only while that grant is live, and -- a target is
