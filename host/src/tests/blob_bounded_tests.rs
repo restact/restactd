@@ -323,16 +323,10 @@ fn alice() -> Principal {
     }
 }
 
+/// The JS runner, or a panic: these cells guard the source ceiling and must not pass by skipping.
 fn runner_or_skip() -> Option<Vec<u8>> {
     let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
-    match std::fs::read(&p) {
-        Ok(b) => Some(b),
-        Err(_) => {
-            assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but js-runner unavailable");
-            eprintln!("  (skip) js-runner unavailable");
-            None
-        }
-    }
+    Some(std::fs::read(&p).unwrap_or_else(|_| panic!("the js-runner is not built at {}: run scripts/build-js-runner.sh", p.display())))
 }
 
 fn data_ceiling() -> u64 {
@@ -441,4 +435,70 @@ fn c1_an_oversize_data_value_is_damage_at_every_data_reader() {
         Err(crate::wasm_exec::InvokeError::Internal(m)) => assert_eq!(m, crate::executors::DAMAGED_VALUE),
         other => panic!("a verb's read of an oversize blob is the damaged-value 500, got {other:?}"),
     }
+}
+
+/// The management sites: a policy write, a property write and a rollback each read the code blob with the
+/// component ceiling.
+#[test]
+fn c1_management_sites_read_with_the_component_ceiling() {
+    let mem = Arc::new(MemStore::new());
+    let comp1 = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f1")))"#);
+    let comp2 = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f2")))"#);
+    let (sha1, sha2);
+    {
+        let exec = WasmtimeExecutor::new(mem.clone()).unwrap();
+        sha1 = exec.deploy("blob:m1", &comp1, opts("application/wasm")).unwrap().sha256;
+        sha2 = exec.deploy("blob:m1", &comp2, opts("application/wasm")).unwrap().sha256;
+    }
+    let rec = RecordingStore::new(mem);
+    let exec = WasmtimeExecutor::new(rec.clone()).unwrap();
+    rec.reset();
+    let _ = exec.set_policy_hinted("blob:m1", Policy::default_for("anonymous"), None, None, None);
+    let _ = exec.set_properties("blob:m1", Vec::new(), None, None);
+    let _ = exec.rollback("blob:m1", &sha1, None, None, None, None, None);
+    let reads = rec.reads();
+    assert!(reads.iter().any(|(s, _)| s == &sha1 || s == &sha2), "the management calls must read a code blob through the store: {reads:?}");
+    for (sha, max) in reads.iter().filter(|(s, _)| s == &sha1 || s == &sha2) {
+        assert_eq!(*max, crate::MAX_MODULE_BYTES as u64, "management read of {sha} must use the component ceiling");
+    }
+    assert_no_uncapped(&rec, "set_policy_hinted / set_properties / rollback");
+}
+
+/// Re-owning a verb record reads its code blob with the component ceiling. (If the call stops before reading, there is
+/// nothing recorded and only the uncapped check can fail: the cell then bites only on the read path that exists.)
+#[test]
+fn c1_reown_reads_with_the_component_ceiling() {
+    let mem = Arc::new(MemStore::new());
+    let comp = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f")))"#);
+    let sha;
+    {
+        let exec = WasmtimeExecutor::new(mem.clone()).unwrap();
+        sha = exec.deploy("blob:ro", &comp, opts("application/wasm")).unwrap().sha256;
+    }
+    let owner = mem.deployment("blob:ro").unwrap().expect("record").deployed_by.unwrap_or_else(|| "anonymous".to_string());
+    let rec = RecordingStore::new(mem);
+    let _ = crate::reown::reown_verb_record(rec.as_ref(), "blob:ro", &owner, "someone-else");
+    for m in rec.maxes_of(&sha) {
+        assert_eq!(m, crate::MAX_MODULE_BYTES as u64, "reown reads the code blob with the component ceiling");
+    }
+    assert_no_uncapped(&rec, "reown_verb_record");
+}
+
+/// A stored component over the ceiling is not served as code: `verb_code` answers `None`, the same as for a corrupt one.
+#[test]
+fn c1_an_oversize_component_is_not_served_as_code() {
+    let mem = Arc::new(MemStore::new());
+    let comp = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f")))"#);
+    {
+        let exec = WasmtimeExecutor::new(mem.clone()).unwrap();
+        exec.deploy("blob:big", &comp, opts("application/wasm")).unwrap();
+    }
+    let over = vec![0u8; crate::MAX_MODULE_BYTES + 1];
+    let over_sha = sha256_hex(&over);
+    mem.put_blob(&over_sha, &over).unwrap();
+    let mut rec = mem.deployment("blob:big").unwrap().expect("record");
+    rec.sha256 = over_sha;
+    mem.put_deployment(&rec).unwrap();
+    let exec = WasmtimeExecutor::new(mem).unwrap();
+    assert!(exec.verb_code("blob:big").is_none(), "a component over MAX_MODULE_BYTES is damage, not code to serve");
 }

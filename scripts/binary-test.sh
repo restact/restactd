@@ -285,6 +285,81 @@ else
   fi
 fi
 
+# restact#1690 on the script tier (JavaScript), HS256 so the read gate has a second caller. RESTACT_MAX_BLOB_BYTES is
+# 16 MiB here, above the script heap's quarter (6 MiB), so the two bounds differ.
+#   O2: a value between the two is still memory-limit (the caller's own cap); a file planted over the 16 MiB ceiling is
+#       a 500, not memory-limit (the stored size, not the cap, decided it).
+#   O4: a script source planted over 256 KiB is a 500 and is logged with its size; put back it runs again.
+#   O6: a caller denied read gets the same answer for a planted object as for an absent one (the gate runs first).
+oversize_script_matrix() {  # oversize_script_matrix <label> [extra env...]
+  local label="$1"; shift
+  local P="[$label/js]" CEIL=16777216 SRC_CEIL=262144
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
+  local U="$B/v1/modules" DEP="exec=public&$WALL"
+  say "Oversize blob reads, script tier (restact#1690) — $label"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
+  local rd='function invoke(i){ var r = obj.getBytesAt(i); return r === undefined ? "undefined" : "read:" + r.data.length; }'
+  code "$P PUT tools/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
+  code "$P deploy tools/x:rd" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$rd" "$U?verb=tools/x:rd&kind=action&lang=text/javascript&$DEP"
+  mkblob 8388608
+  code "$P PUT an 8 MiB value (between heap/4 and the ceiling)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-8388608" "$B/v1/media/mid"
+  code "$P O2: 8 MiB script get-bytes is memory-limit (507), as before" 507 "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
+  local sha f; sha="$(sha256sum "$TMP/blob-8388608" | cut -d' ' -f1)"
+  f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
+  if [ -z "$f" ]; then bad "$P no blob file for $sha"; else
+    cp "$f" "$TMP/mid.blob"
+    truncate -s $((CEIL + 1)) "$f"
+    local before n; before="$(wc -l <"$LOG")"
+    code "$P O2: a blob planted over the ceiling is a 500, not memory-limit" 500 "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
+    nbody "$P O2: ... and the body does not say memory-limit" 'memory-limit' "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
+    sleep 0.3
+    n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$sha.*$((CEIL + 1))\|$((CEIL + 1)).*$sha")"
+    [ "$n" -ge 1 ] && ok "$P O2: the log names the sha and the stored size" || bad "$P O2: no log line names $sha and $((CEIL + 1))"
+    cp "$TMP/mid.blob" "$f"
+  fi
+
+  # O6: media/priv is readable by alice only; its blob is planted over the ceiling. Bob gets what an absent object gets.
+  head -c 3000 /dev/urandom > "$TMP/priv.bin"
+  code "$P PUT \$policy read=alice on media/priv" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/v1/media/priv"
+  code "$P PUT blob onto media/priv" 204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/priv.bin" "$B/v1/media/priv"
+  local psha pf; psha="$(sha256sum "$TMP/priv.bin" | cut -d' ' -f1)"
+  pf="$(find "$DATA/store/blobs" -name "$psha.*" -type f | head -1)"
+  if [ -z "$pf" ]; then bad "$P no blob file for $psha"; else
+    cp "$pf" "$TMP/priv.blob"; truncate -s $((CEIL + 1)) "$pf"
+    local absent planted
+    absent="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/nope' "$B/v1/tools/x:rd")"
+    planted="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/priv' "$B/v1/tools/x:rd")"
+    [ "$absent" = "$planted" ] && [ -n "$absent" ] && ok "$P O6: a denied caller gets the absent answer for a planted object ($absent)" || bad "$P O6: absent='$absent' planted='$planted'"
+    code "$P O6: the denied caller's data-plane GET is 404, as for an absent object" 404 "${BOB[@]}" "$B/v1/media/priv"
+    code "$P O6: the owner's GET of the planted object is 500" 500 "${A[@]}" "$B/v1/media/priv"
+    cp "$TMP/priv.blob" "$pf"
+  fi
+
+  # O4: a planted source. Restart so no cached copy hides the read.
+  local src='function invoke(i){ return "src-ok"; }' ssha sf
+  code "$P deploy tools/x:src" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$src" "$U?verb=tools/x:src&kind=action&lang=text/javascript&$DEP"
+  ssha="$(printf '%s' "$src" | sha256sum | cut -d' ' -f1)"
+  sf="$(find "$DATA/store/blobs" -name "$ssha.*" -type f | head -1)"
+  if [ -z "$sf" ]; then bad "$P O4: no source blob file for $ssha"; else
+    cp "$sf" "$TMP/src.blob"
+    stop_host; truncate -s $((SRC_CEIL + 1)) "$sf"
+    KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
+    local before n; before="$(wc -l <"$LOG")"
+    code "$P O4: invoking a verb whose source is over 256 KiB -> 500" 500 "${A[@]}" -X POST "$B/v1/tools/x:src"
+    sleep 0.3
+    n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$ssha.*$((SRC_CEIL + 1))\|$((SRC_CEIL + 1)).*$ssha")"
+    [ "$n" -ge 1 ] && ok "$P O4: the log names the source sha and its stored size" || bad "$P O4: no log line names $ssha and $((SRC_CEIL + 1))"
+    stop_host; cp "$TMP/src.blob" "$sf"
+    KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
+    body "$P O4: the source put back runs again" "src-ok" "${A[@]}" -X POST "$B/v1/tools/x:src"
+  fi
+  stop_host; rm -rf "$DATA"; DATA=
+}
+if command -v openssl >/dev/null 2>&1 && need_runner "$JS_RUNNER" "JavaScript" RESTACT_REQUIRE_JS; then
+  oversize_script_matrix "in-process"
+  oversize_script_matrix "process-isolation" RESTACT_ISOLATION=process
+fi
+
 # restact#227: an uploaded verb WRITES a binary value (`object.set-bytes` / `set-bytes-at`, feature
 # `object-binary-write`). obj-probe is the compiled verb: `setbytes <ct> <text>`, `setbytesat <path> <ct>
 # <text>`, `setbytesn <ct> <n>` (n pattern bytes), `setbytes-trap <ct> <text>` / `setbytesat-trap ...` (write,

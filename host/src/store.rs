@@ -5793,6 +5793,38 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// A reader that panics when read: a reported length over max must refuse without touching the reader.
+    struct NeverRead;
+    impl io::Read for NeverRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("an oversize blob must be refused unread");
+        }
+    }
+
+    /// A reader that yields `n` bytes however large the buffer, so a missing take() allocates without bound.
+    struct Endless(u64);
+    impl io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (buf.len() as u64).min(self.0) as usize;
+            buf[..n].fill(1);
+            self.0 -= n as u64;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_reported_length_over_max_is_refused_without_a_read() {
+        assert!(read_within(NeverRead, 11, 10).unwrap().is_none());
+        assert!(read_within(NeverRead, u64::MAX, 10).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stale_length_cannot_make_the_read_unbounded() {
+        let got = read_within(Endless(1 << 20), 4, 10).unwrap();
+        assert!(got.is_none(), "a source that outgrew its reported length is refused at max + 1 bytes");
+        assert_eq!(read_within(Endless(10), 10, 10).unwrap().map(|b| b.len()), Some(10));
+    }
+
     #[test]
     fn a_bounded_read_refuses_what_grew_past_the_bound() {
         // The reported length is stale (it says 4), but max + 1 bytes arrive: the read cap catches it.

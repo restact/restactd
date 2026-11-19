@@ -1,5 +1,9 @@
 //! #1690 on PostgreSQL: a bounded blob read measures the row with `octet_length` and never sends an
 //! over-max row's bytes. Gated on `RESTACT_DATABASE_URL` like the other PG cells.
+//!
+//! API the implementer must provide: `pg::store::BLOB_BOUNDED_SQL`, the `&str` constant holding the single bounded-read
+//! statement (`$1` the sha, `$2` the max; it returns `(octet_length(bytes)::bigint, bytes or NULL)`). `get_blob_bounded`
+//! runs it and these cells run it directly. The name is the tests' choice: rename it here if another is picked.
 
 use crate::store::{is_blob_integrity_fault, sha256_hex, BlobRead, Store};
 use std::sync::Arc;
