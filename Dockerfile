@@ -26,15 +26,15 @@ ARG WITH_PY=true
 # The runtime bases are literal FROM lines so Dependabot sees and refreshes their digests.
 # runtime-debug-base (busybox) is used only when `make docker-build-debug` passes
 # RUNTIME_BASE=runtime-debug-base; BuildKit skips it in every other build.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:08476c244888bfb425bae1ae4dd7c17f093e972aab8426883d97f3c6f280f7c1 AS runtime-base
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:8b33d821344902366f6ac0fd2cabf4c39d5b98abe37ebc9eb8c35943f8ede923 AS runtime-debug-base
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS runtime-base
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:7de8839a160a71a27345cc21929f1403099579b907bddd2d05f6816ee385a2c6 AS runtime-debug-base
 
 # ---- Runners: the JS (ADR-0024) and Python (ADR-0025) runner components -------
 # Built exactly as the release builds them (restact#795): scripts/release/runners-inner.sh, the script
 # release/build.Dockerfile's `runners` stage runs, with release/versions.env's pins (cargo-component, and a WASI
 # SDK checked against its sha256), the same Rust image and the same /src path, so these are the release bytes.
 # linux/amd64 as in the release: the pinned WASI SDK is the x86_64 build, and the output is wasm either way.
-FROM --platform=linux/amd64 rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS runners
+FROM --platform=linux/amd64 rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS runners
 COPY release/versions.env scripts/release/runners-inner.sh /opt/runners/
 RUN bash /opt/runners/runners-inner.sh toolchain
 ENV WASI_SDK=/opt/wasi-sdk
@@ -57,7 +57,7 @@ FROM js-${WITH_JS} AS js
 FROM py-${WITH_PY} AS py
 
 # ---- Builder: native host (glibc) + the Rust wasm guests via cargo-component ----
-FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS builder
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
