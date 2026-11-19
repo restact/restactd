@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0094 — The mediated outbound call: the host-side splice-and-send consumer of `resolve()` (feature `mediated-egress`)
 
+Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D2.2's worker channel is a framed exchange, not one request and one reply.
+
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `resolve`, and `SecretValue` moves to `secrets.rs`.
 
 - Env flags: `RESTACT_EGRESS_ALLOW` (the operator destination allowlist; unset by default — unset

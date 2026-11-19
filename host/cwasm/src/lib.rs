@@ -280,6 +280,6 @@ fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, E
     // caller can tag other bytes through this crate. A holder of the raw key can forge a tag by hand and is
     // inside the trust boundary (ADR-0119 Residual risk), and so is the compile child, which holds the
     // per-compile key and runs this binary (ADR-0164). A worker holds only the per-boot key the server
-    // re-tags its entries under, never the cache key, so it can forge an entry only for itself (ADR-0180). wasmtime's own header check still runs inside `deserialize`.
+    // re-tags its entries under, never the cache key, so a confined worker can forge an entry only for itself (ADR-0180). wasmtime's own header check still runs inside `deserialize`.
     unsafe { Component::deserialize(engine, artifact) }.map_err(|e| Error::Artifact(e.to_string()))
 }

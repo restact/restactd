@@ -152,7 +152,7 @@ Three quarters is the low-water mark the boot sweep already used, and it makes a
 cap written. Past P + Q > C/2 that amortization fails and every write that needs room runs a pass; the pinned bytes are
 chosen by the host, and the boot line reports them.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md): a worker no longer runs a pass, so the budget in the next two paragraphs describes a mechanism that exists only in a server's writer, where it has no deadline.*
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md): a worker no longer runs a pass, so the budget in the next two paragraphs, and the deadline it reads, describe code that ADR-0180 removed and that no longer runs; the server's pass has no budget.*
 
 In a worker, a pass has a budget. A worker whose deadline is less than 1 s away skips the write without scanning ("no
 time for a pass"). Otherwise the budget starts when the reservation's lock acquisition returns, and the worker reads the

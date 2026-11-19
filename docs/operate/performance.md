@@ -46,7 +46,7 @@ A fresh upload is a new content hash, so the host has not seen it before. The co
 | First call of a stored verb after a restart, in process (Rust / JavaScript / Python) | 1.7 / 1.3 / 1.6 ms | 16 / 1.3 / 1.4 ms |
 | First call of a stored verb after a restart, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 36–89 / 203–464 / 732–1,796 ms |
 
-In process, the first call after an upload is within 0.3 ms of the second. The cache matters in two places. It cuts host start-up in process from about 0.9 s to about 0.06 s, and under process isolation it saves each worker from compiling the runner: with the cache off, a JavaScript call took 190 to 370 ms and a Python call 0.7 to 1.6 s in our runs, on every request. With process isolation, leave the cache on.
+In process, the first call after an upload is within 0.3 ms of the second. The cache matters in two places. It cuts host start-up in process from about 0.9 s to about 0.06 s, and under process isolation it saves the host from compiling the runner for each worker: with the cache off, a JavaScript call took 190 to 370 ms and a Python call 0.7 to 1.6 s in our runs, on every request. With process isolation, leave the cache on.
 
 ### Memory
 

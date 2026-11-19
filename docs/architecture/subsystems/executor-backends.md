@@ -10,7 +10,6 @@ sources:
   - path: host/src/compile_cache/artifact.rs
   - path: host/src/compile_cache/instance.rs
   - path: host/src/compile_cache/slots.rs
-  - path: host/src/compile_cache/markers.rs
   - path: host/src/boot.rs
   - path: host/src/confine.rs
   - path: host/src/confine/socket_filter.rs
@@ -82,7 +81,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
   `Undecided`, which a worker refuses, so an embedder that never decides gets no unconfined worker. Boot builds the plan from
   the configuration (`boot::plan_worker_confinement`): the store directory `<data-dir>/store` or, on PostgreSQL, the URL's port
-  plus the resolver, TLS and password files it names; the system library paths, read-only and with no execute right; `/proc/self` read-only; `/dev/null` and `/dev/urandom`. The plan grants no execute right at all, so no `execve` succeeds in a worker, and it names neither the host binary nor the compile-cache root. A secret path (the secrets files,
+  plus the resolver, TLS and password files it names; the system library paths, read-only; the loader's library cache; `/proc/self` read-only; `/dev/urandom`. No rule carries execute, so no program file can be run by path; a memfd can still run code (Landlock does not path-check it), but under the same domain, filter and `no_new_privs`, so with no added reach. The plan names neither the host binary nor the compile-cache root. A secret path (the secrets files,
   the compile-cache root with its key file, `identity.key` and `identity.key-id` at the data-directory root) under any of those grants refuses
   boot. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
   refuses, `best-effort` drops the socket filter and then the whole plan with a warning, `off` skips all of it. The boot
@@ -108,11 +107,14 @@ execution. Two implementations exist, and **every observable behavior must hold 
   different engine fingerprint is refused. A worker may ask at most 256 times per request. The request carries K_b
   (`artifact_key_b64`, generated once per boot and held in memory) and `artifact_answer_cap`, the largest answer the
   worker accepts. It carries no cache key, no cache root, no compile limits, no pool size and no instance id, and
-  `worker_command` starts from an empty environment, so no `RESTACT_COMPILE_*` variable reaches the worker. Any broken
-  exchange (an unknown frame type, a wrong id, an oversize frame, a stray write on stdout, EOF, a query past its cap
-  or the deadline) ends the worker and answers the request `internal`. The parent's own compiles still draw from its
-  `slots/<id>/compile-<i>.lock` pool (ADR-0164 D4; `compile_cache/{instance,slots,markers}.rs`), which no worker
-  touches.
+  `worker_command` starts from an empty environment, so no `RESTACT_COMPILE_*` variable reaches the worker. A broken exchange
+  ends the worker, and the parent reaps it and answers by cause. The deadline answers a timeout. On EOF without a
+  reply (a crash, or an answer lost after the write committed) the parent waits up to the deadline for the worker to
+  exit, so a worker still running is not cut early, and answers a timeout if it is still running then. Any other
+  fault (an unknown frame type, a wrong id, an oversize frame, a stray write on stdout, a query past its cap) kills
+  the worker at once and answers `internal`; an oversize reply is refused from its header and answers the
+  over-limit error. The parent's own compiles still draw from its `slots/<id>/compile-<i>.lock` pool (ADR-0164 D4;
+  `compile_cache/{instance,slots}.rs`), which no worker touches.
 
   **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
   boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`

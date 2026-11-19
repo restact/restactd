@@ -73,9 +73,7 @@ Stdout carries only frames: a stray write fails the request at its first byte in
 code path in a worker that would compile answers `internal`.
 
 **D6. The pinned-runner memo (R4).** The server keeps the K_b bytes of the pinned script runners in its own memory, about 34 MB for the
-two, with no setting, so the hot path of a JavaScript or Python request does no hashing in the server. The cost per request with and
-without the memo is measured when the memo is built.
-<!-- measured per-request cost with/without the memo goes here -->
+two, with no setting, so a JavaScript or Python request makes the server do no per-request hashing or reading of the runner entry.
 
 **D7. The worker's Landlock plan, and a withheld cache root.**
 
@@ -83,15 +81,17 @@ without the memo is measured when the memo is built.
 |---|---|
 | the server binary, execute | removed; it served only the compile child's exec |
 | `/usr/lib*`, `/lib*` | read only, no execute; `dlopen` needs `open` and `mmap`, which Landlock does not mediate |
-| `ld.so.cache`, `ld.so.preload` | unchanged, read |
+| the loader's library cache | unchanged, read |
 | `/proc` | `/proc/self` only, which resolves to the applying worker's own entry; the grant no longer shows other workers' `cmdline` and `status` |
 | the cache root | removed, and the root becomes a withheld path |
 | `/dev/null`, `/dev/urandom`, the store, the PostgreSQL files and port | unchanged |
 
 A cache root at or beneath any granted path is `SecretUnderGrant`, and boot refuses in `required` and `best-effort` (R5), naming the
 variable. The default root sits outside the data directory, so only a `RESTACT_COMPILE_CACHE_DIR` inside `<data-dir>/store` is
-affected. With no execute right in any rule, every `execve` in a worker fails under Landlock; the seccomp denial of exec, fork and
-ptrace that ADR-0177 D6 deferred becomes possible and is tracked separately.
+affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, still runs code; whatever a worker runs keeps the same Landlock domain, seccomp filter and `no_new_privs`, so it gains no reach. The seccomp denial of exec, fork and
+ptrace that ADR-0177 D6 deferred stays possible and is tracked separately.
+
+`/proc/self` stays granted in release builds so the shipped plan is the tested plan; only the debug-build probe reads it after the apply. The residual is `/proc/self/net`, documented in `docs/project/limits.md`.
 
 **D8. In-process mode is unchanged.** With no worker the server loads under K through the existing paths and `frames` is unused. The
 conformance suite runs on both backends and stays identical. Process isolation with the cache off still refuses to start (ADR-0164),
