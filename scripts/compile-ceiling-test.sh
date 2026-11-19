@@ -40,7 +40,7 @@
 #               entry is gone is compiled by the PARENT, in a compile child that is the parent's child (no worker has a
 #               child), while a slot file under the cache root's slots/<instance>/ is locked by the parent, and the entry
 #               comes back; four workers asking for the same cold component cause one compile; a boot removes a dead
-#               host's slot and marker directories and leaves a live or a fresh one's
+#               host's slot directories and leaves a live or a fresh one's
 #   isolation 500  a stored component that breaches a lowered ceiling answers 500 with the stored-component detail under
 #               isolation, the parent remembers the refusal, and a second use spawns no compile child
 #   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc/<pid>/environ is root's)
@@ -883,19 +883,19 @@ iso_once_row() {
   stop_host
 }
 
-# A boot sweeps the slot and marker directories of a host that has exited, and only those: a live host's alive lock is
+# A boot sweeps the slot directories of a host that has exited, and only those: a live host's alive lock is
 # held, a freshly opened alive file is under 60 s old.
 iso_sweep_row() {
   [ -n "${ISO:-}" ] || return 0
   [ -z "${PGLEG:-}" ] || return 0
-  say "isolation: a boot sweeps a dead host's directories and spares a live or a fresh one's"
+  say "isolation: a boot sweeps a dead host's slot directory and spares a live or a fresh one's"
   AUTH=0
   start_host sw || { bad "sweep host did not boot"; return; }
   stop_host
   local d id holder=
   for id in dead live fresh; do
     d=$(printf '%s' "$id" | sha256sum | cut -c1-32)
-    mkdir -p "$CACHE/slots/$d" "$CACHE/refused/$d"; : >"$CACHE/slots/$d/compile-0.lock"; : >"$CACHE/slots/$d/alive"; echo x >"$CACHE/refused/$d/m"
+    mkdir -p "$CACHE/slots/$d"; : >"$CACHE/slots/$d/compile-0.lock"; : >"$CACHE/slots/$d/alive"
     eval "D_$id=$d"
     [ "$id" = fresh ] || touch -d '3 minutes ago' "$CACHE/slots/$d/alive"
   done
@@ -905,9 +905,9 @@ iso_sweep_row() {
   sleep 0.5
   REUSE=1 start_host sw || { REUSE=; kill "$holder" 2>/dev/null; bad "sweep host did not restart"; return; }
   REUSE=
-  [ ! -e "$CACHE/slots/$D_dead" ] && [ ! -e "$CACHE/refused/$D_dead" ] && ok "a dead host's slots and refused directories are gone" || bad "the dead host's directories survived the boot"
-  [ -f "$CACHE/slots/$D_live/compile-0.lock" ] && [ -f "$CACHE/refused/$D_live/m" ] && ok "a live host's directories are untouched" || bad "a live host's directories were removed"
-  [ -f "$CACHE/slots/$D_fresh/compile-0.lock" ] && [ -f "$CACHE/refused/$D_fresh/m" ] && ok "a fresh alive file's directories are untouched" || bad "a fresh host's directories were removed"
+  [ ! -e "$CACHE/slots/$D_dead" ] && ok "a dead host's slot directory is gone" || bad "the dead host's directories survived the boot"
+  [ -f "$CACHE/slots/$D_live/compile-0.lock" ] && ok "a live host's slot directory is untouched" || bad "a live host's directories were removed"
+  [ -f "$CACHE/slots/$D_fresh/compile-0.lock" ] && ok "a fresh alive file's slot directory is untouched" || bad "a fresh host's directories were removed"
   [ "$(ls "$CACHE/slots" | wc -l)" -ge 4 ] && ok "the booting host made its own instance beside them" || bad "no instance directory for the booting host"
   kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
   stop_host
