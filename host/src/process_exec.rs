@@ -605,7 +605,8 @@ const WORKER_NEVER: &[&str] = &[
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
     "OTEL_SDK_DISABLED",
     "TRACEPARENT",
-    // The compile cache root, key and limits travel in the stdin request (ADR-0119 D3, ADR-0164 D5).
+    // The compile cache root, key and limits, and the loaded-component bound, travel in the stdin request
+    // (ADR-0119 D3, ADR-0164 D5, ADR-0168 D7).
     "RESTACT_COMPILE_CACHE_DIR",
     "RESTACT_COMPILE_CACHE_KEY_FILE",
     "RESTACT_COMPILE_CACHE_MAX_BYTES",
@@ -2446,15 +2447,20 @@ mod tests {
     /// The worker reads its bound from the request only: a parent that holds the variable does not hand it over.
     #[test]
     fn the_spawned_worker_environment_does_not_contain_the_loaded_component_variable() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        let held = [(std::ffi::OsString::from("RESTACT_LOADED_COMPONENTS_MAX_BYTES"), std::ffi::OsString::from("1"))];
-        let cmd = pe.worker_command_from(held.into_iter());
-        let var = cmd.get_envs().find(|(k, _)| *k == "RESTACT_LOADED_COMPONENTS_MAX_BYTES");
-        assert!(var.is_none_or(|(_, v)| v.is_none()), "the worker command hands the variable over: {var:?}");
+        // Both parents (`data_dir: None` is the PostgreSQL one), each with an allowlisted control that must pass.
+        for postgres_parent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let pe = ProcessExecutor::new(inner, (!postgres_parent).then(|| dir.path().to_str().unwrap().to_string())).unwrap();
+            let held = [("RESTACT_LOADED_COMPONENTS_MAX_BYTES", "1"), ("RESTACT_LOG", "debug")]
+                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+            let cmd = pe.worker_command_from(held.into_iter());
+            let env_of = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+            assert_eq!(env_of("RESTACT_LOG").as_deref(), Some(std::ffi::OsStr::new("debug")), "postgres_parent={postgres_parent}: the allowlisted control is handed over");
+            let var = env_of("RESTACT_LOADED_COMPONENTS_MAX_BYTES");
+            assert!(var.is_none(), "postgres_parent={postgres_parent}: the worker command hands the variable over: {var:?}");
+        }
     }
 
     /// ADR-0168 D7: the isolation parent runs data-plane hook trees and loads them through its bounded cache under
