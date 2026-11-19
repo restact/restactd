@@ -40,25 +40,12 @@ pub(crate) type SweepHook =
     Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 const WRITE_CAP_VAR: &str = "RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL";
-const DEFAULT_WRITE_CAP: Option<u32> = Some(4);
+const DEFAULT_WRITE_CAP: u32 = 4;
 
 /// Parse `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`: unset is 4, `0`/`off` disables, anything
 /// other than a whole number is an `Err` naming the variable (a boot refusal).
 pub(crate) fn parse_registration_writes_cap(raw: Option<&str>) -> Result<Option<u32>, String> {
-    let Some(raw) = raw else { return Ok(DEFAULT_WRITE_CAP) };
-    let v = raw.trim();
-    if v == "off" {
-        return Ok(None);
-    }
-    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(n) = v.parse::<u32>() {
-            return Ok((n != 0).then_some(n));
-        }
-    }
-    Err(format!(
-        "{WRITE_CAP_VAR}='{}' is not a whole number of writes, `0` or `off`; refusing to start",
-        crate::egress::escape_field(raw)
-    ))
+    crate::principal_inflight::parse_cap(raw, WRITE_CAP_VAR, "writes", DEFAULT_WRITE_CAP)
 }
 
 /// Read the cap from the environment once at boot and echo it.
@@ -193,7 +180,7 @@ impl RegState {
             max_subscriptions,
             sub_min_gap_ms,
             pool: FiringPool::new(FIRING_SLOTS),
-            write_slots: Arc::new(crate::principal_inflight::PrincipalInflight::new(DEFAULT_WRITE_CAP, None)),
+            write_slots: Arc::new(crate::principal_inflight::PrincipalInflight::new(Some(DEFAULT_WRITE_CAP), None)),
             #[cfg(test)]
             sweep_hook: Mutex::new(None),
         }

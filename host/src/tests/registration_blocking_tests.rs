@@ -481,7 +481,8 @@ async fn concurrent_creates_at_the_cap_cannot_exceed_it() {
 async fn creates_over_the_cap_never_take_the_live_write_lock() {
     let Some(runner) = have_runner() else { return };
     for leg in LEGS {
-        let f = fx(leg, &runner, 1);
+        // The write cap is off so the refusal tested is the per-owner count cap's.
+        let f = fx_with_cap(leg, &runner, 1, None);
         let root = format!("ovr{}", uniq());
         f.deploy_tick(&root).await;
         let (s, b) = f.post_schedule(&root).await;

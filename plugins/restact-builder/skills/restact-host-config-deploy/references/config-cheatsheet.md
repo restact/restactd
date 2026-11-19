@@ -122,7 +122,7 @@ tokens `401`).
 | `RESTACT_DISABLE_SCHEDULES` | *(on)* | Kill the schedule timer (registration → `501`). |
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Registration floor for `intervalSeconds`. |
 | `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps; past one, `429` `quota`. |
-| `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` | `4` | Schedule/subscription creates and deletes one caller may have running at once; past it, `429` `quota` + `Retry-After: 1`. `0`/`off` disables. |
+| `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` | `4` | Schedule/subscription creates and deletes one authenticated caller may have running at once; past it, `429` `quota` + `Retry-After: 1`. `0`/`off` disables. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Min gap between two firings of one subscription. |
 | `RESTACT_LIFECYCLE_HOOKS` | on | `off`/`0`/`false` makes deployed onCreate/onChange/onDelete hooks inert. A JSON or binary PUT fires onCreate (new) or onChange (existing). |
 | `RESTACT_OBJECT_BINDING` | `strict` if auth is configured (JWT secret / OIDC / trusted header), else `implicit` | `implicit` (independent planes) / `auto-create` (create missing object, caller-owned) / `strict` (`409`). **Also the deploy-time authorization on a multi-tenant host:** only the coupled modes require you to OWN the object a verb binds to, so under `implicit` (an explicit choice on an auth host, which warns at boot) any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. A `{id}` route is gated on its deepest **concrete ancestor** (`ws/{id}:pageView` → `ws`); a *leading* wildcard (`{id}:v`) is refused `409`; a truly unbound `:v` is exempt. |

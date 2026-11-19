@@ -121,7 +121,9 @@ impl PrincipalInflight {
     }
 }
 
-fn parse_cap(raw: Option<&str>, var: &str, default: u32) -> Result<Option<u32>, String> {
+/// Parse a per-principal cap variable: unset is `default`, `0`/`off` disables, anything but a whole
+/// number of `unit` is an `Err` naming the variable (a boot refusal).
+pub(crate) fn parse_cap(raw: Option<&str>, var: &str, unit: &str, default: u32) -> Result<Option<u32>, String> {
     let Some(raw) = raw else { return Ok(Some(default)) };
     let v = raw.trim();
     if v == "off" {
@@ -134,7 +136,7 @@ fn parse_cap(raw: Option<&str>, var: &str, default: u32) -> Result<Option<u32>, 
         }
     }
     Err(format!(
-        "{var}='{}' is not a whole number of invocations, `0` or `off`; refusing to start",
+        "{var}='{}' is not a whole number of {unit}, `0` or `off`; refusing to start",
         crate::egress::escape_field(raw)
     ))
 }
@@ -148,13 +150,13 @@ fn effective_global(global: usize) -> usize {
 /// Anything else not a whole number >= 1: `Err` naming the variable.
 pub(crate) fn parse_per_principal(raw: Option<&str>, global: usize) -> Result<Option<u32>, String> {
     let d = (effective_global(global) / 4).clamp(1, u32::MAX as usize) as u32;
-    parse_cap(raw, "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", d)
+    parse_cap(raw, "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", "invocations", d)
 }
 
 /// Parse `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS`. Unset: max(1, global/2). Otherwise as above.
 pub(crate) fn parse_anonymous(raw: Option<&str>, global: usize) -> Result<Option<u32>, String> {
     let d = (effective_global(global) / 2).clamp(1, u32::MAX as usize) as u32;
-    parse_cap(raw, "RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS", d)
+    parse_cap(raw, "RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS", "invocations", d)
 }
 
 /// Read both caps from the environment: the boot refusal for an unusable value. Echoes the

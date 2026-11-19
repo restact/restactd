@@ -152,29 +152,6 @@ async fn another_principals_create_is_not_queued_behind_a_churner() {
     bob_delay().await;
 }
 
-/// The same churn with alice held to `CAP` loops: what a capped host looks like on any base.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn simulated_cap_bounds_bobs_create() {
-    let Some(runner) = have_runner() else { return };
-    for leg in TIMED {
-        let f = fx_capped(leg, &runner, None);
-        let (root_a, root_b) = (format!("sca{}", uniq()), format!("scb{}", uniq()));
-        let bob = token("bob");
-        deploy(&f.st, &f.tok, &root_a).await;
-        deploy(&f.st, &bob, &root_b).await;
-        f.gate.set_delay(D);
-        let w = write_cost(&f, &bob, &root_b).await;
-        let stop = Arc::new(AtomicBool::new(false));
-        let tasks = churn(&f, &root_a, &stop, CAP as usize);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let worst = bob_worst_create(&f, &bob, &root_b, 8).await;
-        stop_churn(&stop, tasks).await;
-        f.gate.set_delay(Duration::ZERO);
-        eprintln!("[{leg}] simulated-cap worst create {worst:?}, one write {w:?}");
-        assert!(worst <= bound(w), "[{leg}] with only {CAP} churn loops bob's worst create took {worst:?}; bound {:?} (one write {w:?})", bound(w));
-    }
-}
-
 /// bob's schedule fires while alice churns: the claim and the outcome are both registration
 /// writes, so each may wait for at most the capped queue. Bound: the warm firing time without
 /// churn, plus two writes' worth of (CAP + 2) x D, plus 250 ms of slack per write.
@@ -342,6 +319,83 @@ async fn a_delete_over_the_cap_is_refused_at_once_and_the_slot_is_released() {
         assert_eq!(s, StatusCode::NO_CONTENT, "[{leg}] bob's concurrent delete: {b}");
         let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{leg}] alice's retry after the first finished: {b}");
+    }
+}
+
+/// Cap 1, create: a client that drops its request once the write has started does not free the
+/// slot; it is held until the write ends, so aborting requests is no way around the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_create_keeps_its_slot_until_the_write_ends() {
+    let Some(runner) = have_runner() else { return };
+    for leg in LEGS {
+        let f = fx_capped(leg, &runner, Some("1"));
+        let root = format!("dca{}", uniq());
+        deploy(&f.st, &f.tok, &root).await;
+        f.gate.arm(0, 1);
+        let _release = ReleaseOnDrop(f.gate.clone());
+        let first = tokio::spawn({
+            let (st, tok, root) = (f.st.clone(), f.tok.clone(), root.clone());
+            async move { create(&st, &tok, &root).await }
+        });
+        until_held(&f, &format!("[{leg}] create")).await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled(), "[{leg}] the client request was dropped");
+
+        let (s, h, b) = raw_full(&f.st, "POST", "/v1/schedules", &f.tok, &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#)).await;
+        assert_quota_refusal(leg, "create after the client dropped its first", s, &h, &b);
+
+        f.gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (s, b) = create(&f.st, &f.tok, &root).await;
+            if s == StatusCode::CREATED {
+                break;
+            }
+            assert!(s == StatusCode::TOO_MANY_REQUESTS && Instant::now() < deadline, "[{leg}] the slot never freed after the write ended: {s} {b}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// Cap 1, DELETE: the same hold-until-the-write-ends on the delete path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_delete_keeps_its_slot_until_the_write_ends() {
+    let Some(runner) = have_runner() else { return };
+    for leg in LEGS {
+        let f = fx_capped(leg, &runner, Some("1"));
+        let root = format!("dda{}", uniq());
+        deploy(&f.st, &f.tok, &root).await;
+        let (s, b) = create(&f.st, &f.tok, &root).await;
+        assert_eq!(s, StatusCode::CREATED, "[{leg}] {b}");
+        let d1 = id_of(&b);
+        let (s, b) = create(&f.st, &f.tok, &root).await;
+        assert_eq!(s, StatusCode::CREATED, "[{leg}] {b}");
+        let d2 = id_of(&b);
+
+        f.gate.arm(0, 1);
+        let _release = ReleaseOnDrop(f.gate.clone());
+        let first = tokio::spawn({
+            let (st, tok, uri) = (f.st.clone(), f.tok.clone(), format!("/v1/schedules/{d1}"));
+            async move { raw(&st, "DELETE", &uri, &tok, None, "").await }
+        });
+        until_held(&f, &format!("[{leg}] delete")).await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled(), "[{leg}] the client request was dropped");
+
+        let (s, h, b) = raw_full(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, "").await;
+        assert_quota_refusal(leg, "delete after the client dropped its first", s, &h, &b);
+        assert!(f.stored(&d2).is_some(), "[{leg}] the refused delete left the schedule in place");
+
+        f.gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, None, "").await;
+            if s == StatusCode::NO_CONTENT {
+                break;
+            }
+            assert!(s == StatusCode::TOO_MANY_REQUESTS && Instant::now() < deadline, "[{leg}] the slot never freed after the write ended: {s} {b}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
