@@ -285,7 +285,7 @@ else
   fi
 fi
 
-# restact#1690 on the script tier (JavaScript), HS256 so the read gate has a second caller. RESTACT_MAX_BLOB_BYTES is
+# Oversize blob reads on the script tier (JavaScript), HS256 so the read gate has a second caller. RESTACT_MAX_BLOB_BYTES is
 # 16 MiB here, above the script heap's quarter (6 MiB), so the two bounds differ.
 #   a value between the two is still memory-limit (the caller's own cap); a file planted over the 16 MiB ceiling is
 #       a 500, not memory-limit (the stored size, not the cap, decided it).
@@ -296,7 +296,7 @@ oversize_script_matrix() {  # oversize_script_matrix <label> [extra env...]
   local P="[$label/js]" CEIL=16777216 SRC_CEIL=262144
   local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
   local U="$B/v1/modules" DEP="exec=public&$WALL"
-  say "Oversize blob reads, script tier (restact#1690) — $label"
+  say "Oversize blob reads, script tier — $label"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
   local rd='function invoke(i){ var r = obj.getBytesAt(i); return r === undefined ? "undefined" : "read:" + r.data.length; }'
   code "$P PUT tools/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
@@ -590,14 +590,14 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 fault_matrix "in-process"
 fault_matrix "process-isolation" RESTACT_ISOLATION=process
 
-# restact#1690: a read is bounded by its class ceiling. A blob file planted one byte over the ceiling (a sparse
+# A read is bounded by its class ceiling. A blob file planted one byte over the ceiling (a sparse
 # file, as a writer that bypassed the host would leave) is refused as damaged and logged ONCE with its stored size;
 # the body never names the size, and the original reads again once it is put back. Filesystem store, both backends.
 CAP=1048576
 big_planted() { truncate -s "$1" "$2"; }  # big_planted <bytes> <file>: a sparse file of that length
 oversize_matrix() {  # oversize_matrix <label> [extra env...]
   local label="$1"; shift
-  say "Oversize blob reads (restact#1690) — $label"
+  say "Oversize blob reads — $label"
   start_host "$@" || return
   local obj=users/erin/avatar over=$((CAP + 1)) sha f
   printf 'PNGDATA-1690' > "$TMP/erin.png"
@@ -652,7 +652,7 @@ oversize_matrix "process-isolation" RESTACT_ISOLATION=process
 # 500 plus a log line naming its size; raising the cap reads the same bytes again, nothing deleted.
 lowered_cap_matrix() {  # lowered_cap_matrix <label> [extra env...]
   local label="$1"; shift
-  say "Lowered RESTACT_MAX_BLOB_BYTES (restact#1690) — $label"
+  say "Lowered RESTACT_MAX_BLOB_BYTES — $label"
   start_host "$@" || return
   head -c 2048 /dev/zero | LC_ALL=C tr '\0' 'x' > "$TMP/two-k.bin"
   local sha; sha="$(sha256sum "$TMP/two-k.bin" | cut -d' ' -f1)"

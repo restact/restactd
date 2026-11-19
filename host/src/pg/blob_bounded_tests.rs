@@ -23,7 +23,7 @@ fn unique(kind: &str) -> String {
     format!("{kind}{}x{nanos}", std::process::id())
 }
 
-/// S1 on PostgreSQL: exactly `max` bytes is found, one more is `TooLarge` carrying the stored length, an absent
+/// The edges of `max` on PostgreSQL: exactly `max` bytes is found, one more is `TooLarge` carrying the stored length, an absent
 /// hash is `Missing`, and bytes under the wrong hash are an integrity fault.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_s1_bounded_read_edges() {
@@ -45,7 +45,7 @@ async fn pg_s1_bounded_read_edges() {
     assert!(is_blob_integrity_fault(&e), "bytes that do not hash to their key are an integrity fault: {e}");
 }
 
-/// S4: a 4 MiB row planted by SQL, whose bytes do not hash, read with max 1 MiB is `TooLarge`, not an integrity
+/// A 4 MiB row planted by SQL, whose bytes do not hash, read with max 1 MiB is `TooLarge`, not an integrity
 /// fault (size is checked before the hash), and the store's own statement sends no bytes for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_s4_an_oversize_row_is_refused_by_size_and_its_bytes_stay_on_the_server() {

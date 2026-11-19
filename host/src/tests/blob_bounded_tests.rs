@@ -31,7 +31,7 @@ fn found(r: BlobRead) -> Option<Vec<u8>> {
     }
 }
 
-// ---- S1: the edges of `max`, per store ---------------------------------------------------------
+// ---- The edges of `max`, per store ---------------------------------------------------------
 
 /// Plants raw bytes under a blob name, bypassing the store's own write.
 type Plant<'a> = &'a dyn Fn(&str, &[u8]);
@@ -67,15 +67,15 @@ fn s1_fs_store_bounded_read_edges() {
     s1_edges(&fs, Some(&|sha, b| std::fs::write(blobs.join(format!("{sha}.wasm")), b).unwrap()));
 }
 
-// ---- S2: an oversize Fs blob is refused unread ---------------------------------------------------
+// ---- An oversize Fs blob is refused without being read ---------------------------------------------------
 
-const S2_ENV: &str = "RESTACT_S2_BLOB_DIR";
+const CHILD_ENV: &str = "RESTACT_BOUNDED_READ_BLOB_DIR";
 const GIB: u64 = 1 << 30;
 
-/// Re-executed by `s2_an_oversize_fs_blob_is_refused_without_reading_it`: no-op unless the parent set `S2_ENV`.
+/// Re-executed by `s2_an_oversize_fs_blob_is_refused_without_reading_it`: no-op unless the parent set `CHILD_ENV`.
 #[test]
 fn s2_child() {
-    let Ok(dir) = std::env::var(S2_ENV) else { return };
+    let Ok(dir) = std::env::var(CHILD_ENV) else { return };
     // A refusal that fails must exit non-zero, never abort: no core dump, ever.
     let _ = rustix::process::setrlimit(rustix::process::Resource::Core, rustix::process::Rlimit { current: Some(0), maximum: Some(0) });
     let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
@@ -96,7 +96,7 @@ fn s2_child() {
     let orig = rustix::process::getrlimit(rustix::process::Resource::As);
     let lim = rustix::process::Rlimit { current: Some(limit), maximum: orig.maximum };
     if rustix::process::setrlimit(rustix::process::Resource::As, lim).is_err() {
-        println!("S2-NOLIMIT");
+        println!("NOLIMIT-MARK");
         return;
     }
     let out = match fs.get_blob_bounded(&sha, 10 * 1024 * 1024) {
@@ -104,7 +104,7 @@ fn s2_child() {
         Err(e) => format!("Err({e})"),
     };
     rustix::process::setrlimit(rustix::process::Resource::As, orig).expect("lift the address-space limit");
-    println!("S2-RESULT {out}");
+    println!("READ-RESULT {out}");
 }
 
 /// A read-then-check store cannot allocate the gibibyte under the child's address-space limit, so it answers an
@@ -118,22 +118,22 @@ fn s2_an_oversize_fs_blob_is_refused_without_reading_it() {
     std::fs::create_dir_all(dir.path().join("blobs")).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "tests::blob_bounded_tests::s2_child", "--nocapture", "--test-threads=1"])
-        .env(S2_ENV, dir.path())
+        .env(CHILD_ENV, dir.path())
         .output()
-        .expect("spawn the S2 child");
+        .expect("spawn the bounded-read child");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "the S2 child must exit 0: {:?}\n{text}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
-    if text.contains("S2-NOLIMIT") {
+    assert!(out.status.success(), "the bounded-read child must exit 0: {:?}\n{text}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    if text.contains("NOLIMIT-MARK") {
         panic!("RLIMIT_AS could not be set, so the no-whole-read proof did not run");
     }
-    let line = text.lines().find(|l| l.contains("S2-RESULT")).unwrap_or_else(|| panic!("no S2 result in: {text}"));
+    let line = text.lines().find(|l| l.contains("READ-RESULT")).unwrap_or_else(|| panic!("no read result in: {text}"));
     assert!(
         line.contains(&format!("TooLarge {{ len: {GIB} }}")),
         "a 1 GiB blob over a 10 MiB max must be TooLarge with its length, refused unread; got: {line}"
     );
 }
 
-// ---- S3: a link or a special file at the blob name is damage, never followed ---------------------
+// ---- A link or a special file at the blob name is damage, never followed ---------------------
 
 #[test]
 fn s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault() {
@@ -484,6 +484,7 @@ fn c1_source_management_sites_read_with_the_source_ceiling() {
     let _ = exec.set_policy_hinted("blob:sm", Policy::default_for("anonymous"), None, None, None);
     assert!(!rec.maxes_of(&s2).is_empty(), "a policy change on a script verb must read its source");
     let _ = exec.rollback("blob:sm", &first.sha256, Some(&s1), Some("text/javascript"), None, None, None);
+    assert!(!rec.maxes_of(&s1).is_empty(), "a rollback to a script version must read its source");
     for sha in [&s1, &s2] {
         for m in rec.maxes_of(sha) {
             assert_eq!(m, MAX_SOURCE_BYTES, "management read of source {sha} must use the source ceiling");
