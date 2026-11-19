@@ -597,12 +597,16 @@ fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
     let s = Arc::new(r.server());
     s.hide_entry_files(true);
     let (tx, rx) = std::sync::mpsc::channel();
+    let loads = Arc::new(AtomicUsize::new(0));
     let asker = {
-        let s = s.clone();
+        let (s, loads2) = (s.clone(), loads.clone());
         std::thread::spawn(move || {
             let blob = {
                 let b = bytes.clone();
-                move |_: &str| Some(b.clone())
+                move |_: &str| {
+                    loads2.fetch_add(1, Ordering::SeqCst);
+                    Some(b.clone())
+                }
             };
             let _ = tx.send(s.answer(&sha, AskClass::First, "alice", None, &blob));
         })
@@ -613,7 +617,49 @@ fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
         Err(_) => panic!("the ask is still looping after 20 s with no deadline (the passes are not bounded)"),
     }
     asker.join().unwrap();
-    let _ = crate::compile_cache::artifact::AGAIN_MAX;
+    // One blob read per leading pass: the bound is exact.
+    assert_eq!(loads.load(Ordering::SeqCst), crate::compile_cache::artifact::AGAIN_MAX + 1, "passes before busy");
+}
+
+/// Six simultaneous reloads of one missing sha from three principals share the ring's one compile: a herd's
+/// later askers must not run out of passes while the compile waits for its turn.
+#[test]
+fn a_reload_herd_shares_one_compile_and_none_is_busy() {
+    let r = rig(1);
+    let bytes = wat_unique(42);
+    let sha = hex_of(&bytes);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let s = Arc::new(r.server());
+    let blob = {
+        let b = bytes.clone();
+        Arc::new(move |_: &str| Some(b.clone()))
+    };
+    let handles: Vec<_> = (0..6)
+        .map(|i| {
+            let (s, sha, blob) = (s.clone(), sha.clone(), blob.clone());
+            std::thread::spawn(move || s.answer(&sha, AskClass::Reload, ["p", "q", "r"][i % 3], soon(), &*blob))
+        })
+        .collect();
+    let end = Instant::now() + Duration::from_secs(10);
+    while r.sched.queued_keys().is_empty() {
+        assert!(Instant::now() < end, "no reload ever queued in the ring");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Let every asker pass through its flight and queue.
+    std::thread::sleep(Duration::from_secs(1));
+    drop(lease);
+    let answers: Vec<Answer> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let entries: Vec<Vec<u8>> = answers
+        .into_iter()
+        .map(|a| match a {
+            Answer::Entry(e) => e,
+            other => panic!("every asker of the herd shares the compile, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(r.spawned(), 1, "one compile for the herd");
+    assert!(entries.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(r.opens(s.boot_key(), &bytes, &entries[0]), Ok(()));
 }
 
 #[test]
