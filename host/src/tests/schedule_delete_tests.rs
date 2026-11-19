@@ -143,6 +143,12 @@ impl HoldCoord {
         }
         let Some(claimed) = self.last_claimed.lock().unwrap().clone() else { return };
         let Some(victim) = self.ids.lock().unwrap().iter().find(|i| **i != claimed).cloned() else { return };
+        // The sweep claims on the blocking pool and yields between claims, so the first firing can
+        // reach this point before the victim's claim: wait for it, or the DELETE lands before the claim.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !self.claims.lock().unwrap().contains(&victim) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let st = self.state.get().and_then(Weak::upgrade).expect("state wired");
         let status = self.delete_over_http(st, &victim);
         *self.deleted.lock().unwrap() = Some((victim, status));
