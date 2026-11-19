@@ -334,7 +334,7 @@ pub(crate) struct ExecCtx {
     census: component_charge::CensusPolicy,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
-    /// An isolation worker remembers refusals as files its siblings share (ADR-0164 D4).
+    /// Unused: always `None`. Refusals are remembered in memory only; a later task removes the field.
     lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
@@ -1205,7 +1205,7 @@ pub(crate) fn request_deadline() -> Option<std::time::Instant> {
 fn lazy_deadline() -> Option<std::time::Instant> {
     let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
     let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
-    // The process's own deadline ends the compile too, so it is cut as a deadline and not killed with the process.
+    // The process's own deadline also bounds the work, so it is cut as a deadline and not killed with the process; in a worker it bounds the artifact ask.
     let tree = match (tree, WORKER_DEADLINE.get().copied()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),

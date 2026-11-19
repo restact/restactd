@@ -198,6 +198,16 @@ impl Host {
         }
     }
 
+    /// `n` first-load asks wait in the parent's pool: the worker's ask arrived and is queued behind the running compiles.
+    fn waiting(&self, n: usize, what: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        let sched = self.pe.compile_scheduler().expect("the parent has a compile pool");
+        while sched.priority_waiters() < n {
+            assert!(Instant::now() < end, "{what}: {n} ask(s) never queued in the parent's pool");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The count stays at `n` for `for_ms`.
     fn stays_at(&self, n: usize, for_ms: u64, why: &str) {
         let end = Instant::now() + Duration::from_millis(for_ms);
@@ -457,7 +467,6 @@ fn a_parents_compile_for_a_worker_ends_at_the_request_deadline() {
     assert!(timed_out, "a lazy compile cut at the deadline answers as a deadline does (504): {out:?}");
 }
 
-
 #[test]
 fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_waits() {
     // The worker's own RESTACT_COMPILE_CONCURRENCY=3 is ignored: only the parent's pool of two bounds the compiles.
@@ -470,6 +479,7 @@ fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_wai
     h.flag("gate.3");
     let running: Vec<_> = vs.iter().map(|(r, _)| h.start(r)).collect();
     h.child_spawned(2, "two concurrent compiles");
+    h.waiting(1, "the third worker's ask reaches the parent");
     h.stays_at(2, 900, "a third compile started: the pool is larger than the parent's two slots");
     let id = only_instance(&h.cache);
     let files: BTreeSet<String> = std::fs::read_dir(h.cache.join("slots").join(&id))

@@ -231,7 +231,7 @@ fn control_an_unedited_request_runs_the_verb_and_replies() {
     assert_eq!(r.exit_status(), Some(0), "control: the worker exits cleanly");
 }
 
-/// B19. The proxy points every string of the request that equals the parent's cache root at a directory the parent
+/// The proxy points every string of the request that equals the parent's cache root at a directory the parent
 /// never uses. The request must name no root, the worker must create nothing in that directory, and the entry the
 /// verb needed must be in the parent's root: the parent counted the miss, compiled, wrote it and answered the
 /// worker's query.
@@ -245,6 +245,8 @@ fn a_worker_never_writes_the_compile_cache_directory() {
     let before = r.cache.stats();
     r.invoke().unwrap_or_else(|e| panic!("{e:?}"));
     let after = r.cache.stats();
+    let served = r.pe.artifact_stats().expect("the executor serves artifacts");
+    assert!(served.compiles >= 1, "the artifact server answered the worker's ask with a compile: {served:?}");
     assert!(r.out.join("request.json").exists(), "the proxy saw the request (the intercept fired)");
     assert!(!r.out.join("redirected").exists(), "no string of the request names the cache root");
     let entries: Vec<PathBuf> = files_under(&r.root).into_iter().filter(|p| p.extension().is_some_and(|x| x == "cwasm")).collect();
@@ -253,12 +255,13 @@ fn a_worker_never_writes_the_compile_cache_directory() {
     assert_eq!(after.refused_writes, before.refused_writes, "the parent's write of the entry was not refused: {after:?}");
     assert!(r.types().contains(&1), "the worker asked the parent for its component: {:?}", r.types());
     assert!(r.types().contains(&3), "and replied after it was answered: {:?}", r.types());
-    let decoy = files_under(&r.out.join("decoy"));
-    assert!(decoy.is_empty(), "the worker wrote under a cache root: {decoy:?}");
+    assert!(std::fs::read_dir(r.out.join("decoy")).unwrap().next().is_none(), "the worker wrote under a cache root");
     let refused: Vec<PathBuf> = files_under(&r.root.join("refused"));
     assert!(refused.is_empty(), "no refusal marker anywhere: {refused:?}");
     // Nothing holds a compile slot once the invocation ended, so a worker did not take one and leak it.
-    for p in files_under(&r.root).into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("compile-"))) {
+    let slots: Vec<PathBuf> = files_under(&r.root).into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("compile-"))).collect();
+    assert!(!slots.is_empty(), "the scan found the parent's compile slot files: {:?}", files_under(&r.root));
+    for p in slots {
         let f = std::fs::OpenOptions::new().write(true).open(r.root.join(&p)).unwrap();
         rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap_or_else(|e| panic!("{} is held after the invocation: {e}", p.display()));
     }

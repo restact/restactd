@@ -802,6 +802,12 @@ impl ProcessExecutor {
         self.artifact = self.inner.artifact_compiler().map(|c| crate::compile_cache::artifact::ArtifactServer::try_new(c).expect("artifact server"));
     }
 
+    /// The artifact server's own counters, `None` when this executor serves none.
+    #[cfg(test)]
+    pub(crate) fn artifact_stats(&self) -> Option<crate::compile_cache::artifact::ArtifactStats> {
+        self.artifact.as_ref().map(|a| a.stats())
+    }
+
     #[cfg(test)]
     pub(crate) fn set_stdout_limit(&mut self, limit: usize) {
         self.stdout_limit = limit;
@@ -2502,7 +2508,10 @@ mod tests {
         let bare = WasmtimeExecutor::new(store).unwrap();
         let err = ProcessExecutor::for_boot(bare, Some(dir.path().to_str().unwrap().to_string())).err().expect("a bare executor has no artifact server");
         assert!(err.to_string().contains("compile cache and compile child"), "{err}");
-        let Some(host) = host_binary() else { return };
+        let Some(host) = host_binary() else {
+            eprintln!("  (skip) restactd binary not built");
+            return;
+        };
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cc_tiny_cfg(dir.path()))).unwrap();
         inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host).memory_mb(512).cpu_seconds(60)));

@@ -147,7 +147,7 @@ impl Negative {
         }
     }
 
-    /// Workers in other processes share what is remembered, so one that waited for a slot asks again afterwards.
+    /// Whether the memory is shared through files, so a caller that waited for a slot asks again afterwards.
     fn shared(&self) -> bool {
         matches!(self, Negative::Files(_))
     }

@@ -1,5 +1,6 @@
 //! ADR-0164 D4: the compile slots of one isolating host, as lock files under its instance directory of the
-//! compile-cache root. The kernel frees a dead holder's lock, so a killed process never strands a slot. std opens files close-on-exec, so a compile child inherits none.
+//! compile-cache root. The kernel frees a dead holder's lock, so a killed process never strands a slot.
+//! std opens files close-on-exec, so a compile child inherits none.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;

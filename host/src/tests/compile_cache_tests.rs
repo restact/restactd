@@ -17,7 +17,7 @@
 //! - `WasmtimeExecutor::new_with_compile_cache(store, Option<CompileCacheConfig>)`
 //!   (`#[cfg(test)]`, like `new`; `new` and `with_backends` use ONE shared test cache under the checkout's
 //!   `target/test-compile-cache`, so process-isolation tests do not cold-compile in every
-//!   worker; the cache tests here build their own roots) and `WasmtimeExecutor::compile_cache_stats() -> CompileCacheStats`
+//!   test; the cache tests here build their own roots) and `WasmtimeExecutor::compile_cache_stats() -> CompileCacheStats`
 //!   (this executor's own counters).
 //! - `WasmtimeExecutor::compile(bytes)` (existing, the deploy-time compile) and the lazy
 //!   compile in `pre_for_sha` both go through `ExecCtx::load_component` (D1).
@@ -2344,7 +2344,7 @@ mod bound {
         assert_eq!(std::fs::read(&precious).unwrap(), b"precious", "the link's target is untouched");
     }
 
-    // ------------------------------------------------ the per-entry floor and a worker pass's budget
+    // ------------------------------------------------ the per-entry floor and a pass's budget
 
     /// `m`, the per-entry floor for `cap`: a block-rounded sixteen-thousandth of it.
     fn floor_of(cap: u64) -> u64 {
@@ -2601,7 +2601,7 @@ mod needs_new_api {
 
 // ==========================================================================================
 // ADR-0172 wiring: the bound reaches the callers that load components (the executor's lazy
-// load, runner registration, record indexing) and the worker's wire. Cells here run on names
+// load, runner registration, record indexing). Cells here run on names
 // that exist; `needs_wiring` below holds the ones that need an API the wiring adds.
 // ==========================================================================================
 
