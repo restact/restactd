@@ -2305,7 +2305,7 @@ impl ExecCtx {
                 detail: "content type is not a single media type".into(),
             });
         }
-        let cap = max_blob_bytes();
+        let cap = crate::store::max_blob_bytes();
         if len > cap {
             return Err(InvokeError::TooLarge(format!("blob is {len} bytes; limit is {cap}")));
         }
@@ -2682,17 +2682,24 @@ impl ExecCtx {
                 return Err(BlobReadError::OverCap);
             }
         }
-        let bytes = match self.store.get_blob(sha) {
-            Ok(Some(b)) => b,
-            Ok(None) => return Ok(BlobStep::Missing(sha.to_string())),
+        // The store bounds the read by the caller's cap and by the class ceiling, whichever is lower. A stored
+        // blob over the ceiling is damage (the caller's cap does not apply); one between the cap and the ceiling
+        // is the caller's own over-cap refusal.
+        let ceiling = crate::store::BlobClass::Data.ceiling();
+        let max = (cap as u64).min(ceiling);
+        let bytes = match self.store.get_blob_bounded(sha, max) {
+            Ok(crate::store::BlobRead::Found(b)) => b,
+            Ok(crate::store::BlobRead::Missing) => return Ok(BlobStep::Missing(sha.to_string())),
+            Ok(crate::store::BlobRead::TooLarge { len }) if len <= ceiling => return Err(BlobReadError::OverCap),
+            Ok(crate::store::BlobRead::TooLarge { len }) => {
+                let e = crate::store::blob_oversize_error(sha, crate::store::BlobClass::Data, len);
+                return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, Some(&e))));
+            }
             Err(e) if crate::store::is_blob_integrity_fault(&e) => {
                 return Err(BlobReadError::Fault(blob_integrity_fault(path, sha, Some(&e))))
             }
             Err(e) => return Err(BlobReadError::Fault(store_fault(path, "read", &e))),
         };
-        if bytes.len() > cap {
-            return Err(BlobReadError::OverCap);
-        }
         Ok(BlobStep::Done(Some((ct, bytes))))
     }
 
@@ -2789,7 +2796,7 @@ impl ExecCtx {
                 .str_of("$blob-type")
                 .map(String::from)
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            return match self.store.get_blob(sha) {
+            return match crate::store::read_blob(&*self.store, sha, crate::store::BlobClass::Data) {
                 Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes, etag },
                 // A miss with changed attributes is an overwrite and a reclaim that ran after the
                 // attribute read: start over on the fresh ones, so the bytes, type and ETag agree
@@ -5211,18 +5218,6 @@ pub(crate) fn insert_blob_ref(attrs: &mut crate::store::Attrs, sha: &str, ct: &s
     attrs.insert("$blob-size".to_string(), serde_json::Value::from(len.to_string()));
 }
 
-/// The per-blob size ceiling for binary object values (ADR-0053),
-/// `RESTACT_MAX_BLOB_BYTES` (default 8 MiB). Bounds a single media upload; the bytes
-/// live in the content-addressed blob store, so this is independent of the per-object
-/// attribute-map cap (which only sees the tiny `$blob` reference).
-fn max_blob_bytes() -> usize {
-    std::env::var("RESTACT_MAX_BLOB_BYTES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(8 * 1024 * 1024)
-}
-
 /// The object-size caps (keys and bytes) over the attribute map about to be stored: the
 /// candidate post-merge map, shared by `write_object_props` and the atomic-invocation
 /// buffered/commit paths.
@@ -5313,6 +5308,7 @@ mod hook_gate_carried_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BlobUnbounded;
     use crate::page_token::{QueryIdentity, TokenPlane};
     use crate::policy::{PropAcl, Subject};
     use crate::store::MemStore;
@@ -6360,7 +6356,7 @@ mod tests {
         rec.history[0].sha256 = bogus_runner_sha.clone();
         store.put_deployment(&rec).expect("persist the corrupted entry");
         assert!(
-            store.get_blob(&bogus_runner_sha).unwrap().is_none(),
+            store.blob_unbounded(&bogus_runner_sha).unwrap().is_none(),
             "the bogus sha256 truly names no blob"
         );
 

@@ -1069,19 +1069,15 @@ impl ProcessExecutor {
         // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
         // operator's only sight of it.
         let too_big = std::cell::Cell::new(false);
-        let load = |s: &str| {
-            use crate::store::BlobRead;
-            match store.get_blob_bounded(s, crate::MAX_MODULE_BYTES as u64) {
-                Ok(BlobRead::Found(b)) => Some(b),
-                Ok(BlobRead::Missing) => None,
-                Ok(BlobRead::TooLarge) => {
-                    too_big.set(true);
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
-                    None
-                }
+        let load = |s: &str| match crate::store::read_blob(&**store, s, crate::store::BlobClass::Component) {
+            Ok(b) => b,
+            Err(e) if crate::store::blob_oversize_len(&e).is_some() => {
+                too_big.set(true);
+                None
+            }
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
+                None
             }
         };
         let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
@@ -2302,6 +2298,7 @@ impl ProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BlobUnbounded;
     use crate::store::{FsStore, Store};
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
@@ -3741,7 +3738,7 @@ mod tests {
         assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "the worker never wrote its blob before the kill, so the case is vacuous");
         assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
         assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
-        assert!(store.get_blob(&sha).unwrap().is_none(), "and the store agrees");
+        assert!(store.blob_unbounded(&sha).unwrap().is_none(), "and the store agrees");
     }
 
     /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.

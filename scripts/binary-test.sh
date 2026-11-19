@@ -285,6 +285,87 @@ else
   fi
 fi
 
+# Oversize blob reads on the script tier (JavaScript), HS256 so the read gate has a second caller. RESTACT_MAX_BLOB_BYTES is
+# 16 MiB here, above the script heap's quarter (6 MiB), so the two bounds differ.
+#   a value between the two is still memory-limit (the caller's own cap); a file planted over the 16 MiB ceiling is
+#       a 500, not memory-limit (the stored size, not the cap, decided it).
+#   a script source planted over 256 KiB is a 500 and is logged with its size; put back it runs again.
+#   a caller denied read gets the same answer for a planted object as for an absent one (the gate runs first).
+oversize_script_matrix() {  # oversize_script_matrix <label> [extra env...]
+  local label="$1"; shift
+  local P="[$label/js]" CEIL=16777216 SRC_CEIL=262144
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
+  local U="$B/v1/modules" DEP="exec=public&$WALL"
+  say "Oversize blob reads, script tier — $label"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
+  local rd='function invoke(i){ var r = obj.getBytesAt(i); return r === undefined ? "undefined" : "read:" + r.data.length; }'
+  code "$P PUT tools/x" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
+  code "$P deploy tools/x:rd" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$rd" "$U?verb=tools/x:rd&kind=action&lang=text/javascript&$DEP"
+  mkblob 8388608
+  code "$P PUT an 8 MiB value (between heap/4 and the ceiling)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-8388608" "$B/v1/media/mid"
+  code "$P 8 MiB script get-bytes is memory-limit (507), as before" 507 "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
+  # A file planted over the ceiling under an honest, small `$blob-size`: the size pre-check passes, so the store's
+  # bound is what refuses it, as damage and not as the caller's memory-limit.
+  head -c 3000 /dev/urandom > "$TMP/small.bin"
+  code "$P PUT a 3000-byte value" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/small.bin" "$B/v1/media/small"
+  local sha f; sha="$(sha256sum "$TMP/small.bin" | cut -d' ' -f1)"
+  f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
+  if [ -z "$f" ]; then bad "$P no blob file for $sha"; else
+    cp "$f" "$TMP/small.blob"
+    truncate -s $((CEIL + 1)) "$f"
+    local before n; before="$(wc -l <"$LOG")"
+    code "$P a blob planted over the ceiling is a 500, not memory-limit" 500 "${A[@]}" -X POST --data-binary 'media/small' "$B/v1/tools/x:rd"
+    nbody "$P ... and the body does not say memory-limit" 'memory-limit' "${A[@]}" -X POST --data-binary 'media/small' "$B/v1/tools/x:rd"
+    sleep 0.3
+    n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$sha.*$((CEIL + 1))\|$((CEIL + 1)).*$sha")"
+    [ "$n" -ge 1 ] && ok "$P the log names the sha and the stored size" || bad "$P no log line names $sha and $((CEIL + 1))"
+    cp "$TMP/small.blob" "$f"
+  fi
+
+  # media/priv is readable by alice only; its blob is planted over the ceiling. Bob gets what an absent object gets.
+  head -c 3000 /dev/urandom > "$TMP/priv.bin"
+  code "$P PUT \$policy read=alice on media/priv" 201 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/v1/media/priv"
+  code "$P PUT blob onto media/priv" 204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/priv.bin" "$B/v1/media/priv"
+  local psha pf; psha="$(sha256sum "$TMP/priv.bin" | cut -d' ' -f1)"
+  pf="$(find "$DATA/store/blobs" -name "$psha.*" -type f | head -1)"
+  if [ -z "$pf" ]; then bad "$P no blob file for $psha"; else
+    cp "$pf" "$TMP/priv.blob"; truncate -s $((CEIL + 1)) "$pf"
+    local absent planted
+    absent="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/nope' "$B/v1/tools/x:rd")"
+    planted="$(curl -gs -w ' %{http_code}' "${BOB[@]}" -X POST --data-binary 'media/priv' "$B/v1/tools/x:rd")"
+    [ "$absent" = "$planted" ] && [ -n "$absent" ] && ok "$P a denied caller gets the absent answer for a planted object ($absent)" || bad "$P absent='$absent' planted='$planted'"
+    code "$P the denied caller's data-plane GET is 404, as for an absent object" 404 "${BOB[@]}" "$B/v1/media/priv"
+    code "$P the owner's GET of the planted object is 500" 500 "${A[@]}" "$B/v1/media/priv"
+    cp "$TMP/priv.blob" "$pf"
+  fi
+
+  # a planted source. Restart so no cached copy hides the read.
+  local src='function invoke(i){ return "src-ok"; }' ssha sf
+  code "$P deploy tools/x:src" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$src" "$U?verb=tools/x:src&kind=action&lang=text/javascript&$DEP"
+  ssha="$(printf '%s' "$src" | sha256sum | cut -d' ' -f1)"
+  sf="$(find "$DATA/store/blobs" -name "$ssha.*" -type f | head -1)"
+  if [ -z "$sf" ]; then bad "$P no source blob file for $ssha"; else
+    cp "$sf" "$TMP/src.blob"
+    stop_host; truncate -s $((SRC_CEIL + 1)) "$sf"
+    KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
+    local before n; before="$(wc -l <"$LOG")"
+    code "$P invoking a verb whose source is over 256 KiB -> 500" 500 "${A[@]}" -X POST "$B/v1/tools/x:src"
+    sleep 0.3
+    n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$ssha.*$((SRC_CEIL + 1))\|$((SRC_CEIL + 1)).*$ssha")"
+    [ "$n" -ge 1 ] && ok "$P the log names the source sha and its stored size" || bad "$P no log line names $ssha and $((SRC_CEIL + 1))"
+    stop_host; cp "$TMP/src.blob" "$sf"
+    KEEP_DATA=1 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=$CEIL "$@" || return
+    body "$P the source put back runs again" "src-ok" "${A[@]}" -X POST "$B/v1/tools/x:src"
+  fi
+  stop_host; rm -rf "$DATA"; DATA=
+}
+if ! command -v openssl >/dev/null 2>&1; then
+  say "skip: the oversize script-tier legs need openssl to mint JWTs"
+elif need_runner "$JS_RUNNER" "JavaScript" RESTACT_REQUIRE_JS; then
+  oversize_script_matrix "in-process"
+  oversize_script_matrix "process-isolation" RESTACT_ISOLATION=process
+fi
+
 # restact#227: an uploaded verb WRITES a binary value (`object.set-bytes` / `set-bytes-at`, feature
 # `object-binary-write`). obj-probe is the compiled verb: `setbytes <ct> <text>`, `setbytesat <path> <ct>
 # <text>`, `setbytesn <ct> <n>` (n pattern bytes), `setbytes-trap <ct> <text>` / `setbytesat-trap ...` (write,
@@ -494,8 +575,9 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   cp "$TMP/dave.blob" "$f"
 
   rm -f "$f"; mkdir "$f"
-  reads "blob path is a directory (read error)" 503 503
-  nbody "[$label] the 503 never names a host path" "$DATA" "$B/v1/$obj"
+  # A directory in place of the blob file is not a stored blob: damage, like a link.
+  reads "blob path is a directory (not a regular file)" 500 500
+  nbody "[$label] the 500 never names a host path" "$DATA" "$B/v1/$obj"
   rmdir "$f"; cp "$TMP/dave.blob" "$f"
   if [ "$(id -u)" != 0 ]; then
     chmod 000 "$f"
@@ -507,6 +589,87 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 }
 fault_matrix "in-process"
 fault_matrix "process-isolation" RESTACT_ISOLATION=process
+
+# A read is bounded by its class ceiling. A blob file planted one byte over the ceiling (a sparse
+# file, as a writer that bypassed the host would leave) is refused as damaged and logged ONCE with its stored size;
+# the body never names the size, and the original reads again once it is put back. Filesystem store, both backends.
+CAP=1048576
+big_planted() { truncate -s "$1" "$2"; }  # big_planted <bytes> <file>: a sparse file of that length
+oversize_matrix() {  # oversize_matrix <label> [extra env...]
+  local label="$1"; shift
+  say "Oversize blob reads — $label"
+  start_host "$@" || return
+  local obj=users/erin/avatar over=$((CAP + 1)) sha f
+  printf 'PNGDATA-1690' > "$TMP/erin.png"
+  sha="$(sha256sum "$TMP/erin.png" | cut -d' ' -f1)"
+  code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/erin.png" "$B/v1/$obj"
+  f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
+  if [ -z "$f" ]; then bad "[$label] no blob file for $sha"; return; fi
+  cp "$f" "$TMP/erin.blob"
+  code "[$label] control: GET" 200 "$B/v1/$obj"
+  # the planted file is the damaged-value 500; the log names the sha and the stored size, exactly once.
+  big_planted "$over" "$f"
+  local before n; before="$(wc -l <"$LOG")"
+  code "[$label] GET of a blob one byte over RESTACT_MAX_BLOB_BYTES -> 500" 500 "$B/v1/$obj"
+  sleep 0.3
+  n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$sha.*$over\|$over.*$sha")"
+  [ "$n" -eq 1 ] && ok "[$label] exactly one log line names the sha and the stored size ($over)" || bad "[$label] $n log lines name $sha and $over, wanted 1"
+  body "[$label] the body says the value is damaged" "damaged" "$B/v1/$obj"
+  nbody "[$label] the body never names the stored size" "$over" "$B/v1/$obj"
+  nbody "[$label] the body never names a host path" "$DATA" "$B/v1/$obj"
+  cp "$TMP/erin.blob" "$f"
+  code "[$label] the original put back reads again -> 200" 200 "$B/v1/$obj"
+  # Compiled get-bytes: the verb tier is refused the same way.
+  if [ -n "$OP" ]; then
+    code "[$label] deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=$obj:probe&kind=action&$WALL"
+    big_planted "$over" "$f"
+    code "[$label] compiled get-bytes of an oversize blob -> 500" 500 -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
+    cp "$TMP/erin.blob" "$f"
+    code "[$label] restored -> 200" 200 -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
+    # a planted component is refused as damaged, logged with its size, and reads again once restored.
+    local csha cf; csha="$(sha256sum "$OP" | cut -d' ' -f1)"
+    cf="$(find "$DATA/store/blobs" -name "$csha.*" -type f | head -1)"
+    if [ -z "$cf" ]; then bad "[$label] no component blob file for $csha"; else
+      cp "$cf" "$TMP/probe.blob"
+      stop_host; big_planted $((10 * 1048576 + 1)) "$cf"
+      KEEP_DATA=1 start_host "$@" || return
+      # The index load at boot reads the component (and logs it); a restart starts a fresh log.
+      code "[$label] GET :verb/code of an oversize component -> 404" 404 "$B/v1/$obj:probe/code"
+      sleep 0.3
+      n="$(grep -c -- "$csha.*10485761\|10485761.*$csha" "$LOG")"
+      [ "$n" -ge 1 ] && ok "[$label] the log names the component sha and its stored size" || bad "[$label] no log line names $csha and 10485761"
+      stop_host; cp "$TMP/probe.blob" "$cf"
+      KEEP_DATA=1 start_host "$@" || return
+      code "[$label] restored component -> GET :verb/code 200" 200 "$B/v1/$obj:probe/code"
+    fi
+  fi
+  stop_host; rm -rf "$DATA"; DATA=
+}
+oversize_matrix "in-process"
+oversize_matrix "process-isolation" RESTACT_ISOLATION=process
+
+# the write cap is the read ceiling. A 2 KiB value read under a 1 KiB cap is the damaged-value
+# 500 plus a log line naming its size; raising the cap reads the same bytes again, nothing deleted.
+lowered_cap_matrix() {  # lowered_cap_matrix <label> [extra env...]
+  local label="$1"; shift
+  say "Lowered RESTACT_MAX_BLOB_BYTES — $label"
+  start_host "$@" || return
+  head -c 2048 /dev/zero | LC_ALL=C tr '\0' 'x' > "$TMP/two-k.bin"
+  local sha; sha="$(sha256sum "$TMP/two-k.bin" | cut -d' ' -f1)"
+  code "[$label] PUT 2 KiB under the 1 MiB cap" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/two-k.bin" "$B/v1/lowcap/v"
+  stop_host
+  KEEP_DATA=1 start_host "$@" RESTACT_MAX_BLOB_BYTES=1024 || return
+  code "[$label] GET with the cap lowered to 1024 -> 500" 500 "$B/v1/lowcap/v"
+  sleep 0.3
+  grep -q -- "$sha.*2048\|2048.*$sha" "$LOG" && ok "[$label] the log names the sha and the stored size (2048)" || bad "[$label] no log line names $sha and 2048"
+  stop_host
+  KEEP_DATA=1 start_host "$@" RESTACT_MAX_BLOB_BYTES=4096 || return
+  curl -gs "$B/v1/lowcap/v" -o "$TMP/two-k.back"
+  cmp -s "$TMP/two-k.bin" "$TMP/two-k.back" && ok "[$label] cap raised, the same bytes read again" || bad "[$label] bytes differ or the read failed after raising the cap"
+  stop_host; rm -rf "$DATA"; DATA=
+}
+lowered_cap_matrix "in-process"
+lowered_cap_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # restact#722: a blob nothing references is deleted, and a blob something references never is. Observed on
 # the filesystem store: `$DATA/store/blobs/<sha>.wasm` exists or it does not. Three legs: in-process, in-process

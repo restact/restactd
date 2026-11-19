@@ -12,6 +12,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::tests::BlobUnbounded;
 use std::path::PathBuf;
 use crate::store::AttrsExt;
 use std::sync::atomic::AtomicU64;
@@ -3619,7 +3620,7 @@ async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
     let purged_sha = "e".repeat(64);
     rec.history[0].sha256 = purged_sha.clone();
     store.put_deployment(&rec).unwrap();
-    assert!(store.get_blob(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
+    assert!(store.blob_unbounded(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
 
     let (s, b) = rollback_as(&st, "/v1/rb:purged/rollback", &alice, &purged_sha, None, None).await;
     assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 503 unavailable: {b}");

@@ -45,7 +45,7 @@ impl WasmtimeExecutor {
     pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
-        let bytes = self.store.get_blob(&dv.sha256).ok().flatten()?;
+        let bytes = crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component).ok().flatten()?;
         Some((bytes, dv.sha256.clone()))
     }
 
@@ -55,7 +55,7 @@ impl WasmtimeExecutor {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
         let src_sha = dv.source_sha256.clone()?;
-        let bytes = self.store.get_blob(&src_sha).ok().flatten()?;
+        let bytes = crate::store::read_blob(&*self.store, &src_sha, crate::store::BlobClass::Source).ok().flatten()?;
         Some((bytes, src_sha, dv.source_media_type.clone()))
     }
 
@@ -251,7 +251,7 @@ impl WasmtimeExecutor {
         // runner expects a framed payload). Re-persist via deploy_source instead,
         // preserving the source binding while swapping the policy.
         if let Some(src_sha) = &dv.source_sha256 {
-            let source = match self.store.get_blob(src_sha) {
+            let source = match crate::store::read_blob(&*self.store, src_sha, crate::store::BlobClass::Source) {
                 Ok(Some(b)) => b,
                 _ => return Some(Err(DeployError::Io("source blob missing".into()))),
             };
@@ -315,7 +315,7 @@ impl WasmtimeExecutor {
         // on retry. A changed record is a real race and any other read error is a fault the client may retry: both
         // are the 503 below.
         if hint.as_ref().and_then(PreparedReplace::recheck_sha256) == Some(dv.sha256.as_str())
-            && match self.store.get_blob(&dv.sha256) {
+            && match crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component) {
                 Ok(None) => true,
                 Err(e) => crate::store::is_blob_integrity_fault(&e),
                 Ok(Some(_)) => false,
@@ -333,7 +333,7 @@ impl WasmtimeExecutor {
             };
             return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts, EdgeKinds::Keep(dv.action_calls.clone())).map(|_| ()));
         }
-        let bytes = match self.store.get_blob(&dv.sha256) {
+        let bytes = match crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component) {
             Ok(Some(b)) => b,
             _ => return Some(Err(DeployError::Io("code blob missing".into()))),
         };
@@ -390,7 +390,7 @@ impl WasmtimeExecutor {
 
     /// The stored blob a plan named, read once the compile slot is held.
     pub(crate) fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
-        self.store.get_blob(&digest.hex()).ok().flatten()
+        crate::store::read_blob(&*self.store, &digest.hex(), crate::store::BlobClass::Component).ok().flatten()
     }
 
     /// The full deployment record at EXACT `route` — current triple, owner,
@@ -485,7 +485,7 @@ impl WasmtimeExecutor {
             // CURRENT runner for its media type — never resurrect the prior
             // runner blob (runners are host-integrity artifacts, re-registered
             // at startup; the semantic unit of a source verb is its source).
-            let source = match self.store.get_blob(src_sha) {
+            let source = match crate::store::read_blob(&*self.store, src_sha, crate::store::BlobClass::Source) {
                 Ok(Some(b)) => b,
                 _ => {
                     // ADR-0089 D7: after `/admin/reset` or checkpoint-restore, a
@@ -507,10 +507,10 @@ impl WasmtimeExecutor {
             let opts = Self::replace_options(&dv, media_type, deployed_by, stamp);
             Some(Ok(RollbackPlan { bytes: source, want_wasm: false, opts }))
         } else {
-            // Wasm verb: rebind `code` to the prior blob. `get_blob` re-verifies
+            // Wasm verb: rebind `code` to the prior blob. `read_blob` re-verifies
             // the content address on read, so a corrupted/missing blob fails
             // loud here rather than silently no-op'ing (ADR-0089 D7).
-            let bytes = match self.store.get_blob(&target.sha256) {
+            let bytes = match crate::store::read_blob(&*self.store, &target.sha256, crate::store::BlobClass::Component) {
                 Ok(Some(b)) => b,
                 _ => {
                     // See the source branch above: 409/`conflict`, not 500.
@@ -626,7 +626,7 @@ impl WasmtimeExecutor {
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
-        let bytes = match self.store.get_blob(&rec.sha256) {
+        let bytes = match crate::store::read_blob(&*self.store, &rec.sha256, crate::store::BlobClass::Component) {
             Ok(Some(b)) => b,
             _ => return Some(Err(DeployError::Io("code blob missing".into()))),
         };

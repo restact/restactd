@@ -4,6 +4,7 @@
 //! stamp, and the rename invariant: a store file's temp file is a sibling of its target, because
 //! Landlock below ABI 2 refuses a cross-directory rename.
 
+use crate::tests::BlobUnbounded;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -216,5 +217,5 @@ fn a_blob_write_needs_only_the_blob_directories_not_the_store_root() {
     let _ro = ReadOnly::new(root.path());
     let second = b"second blob".to_vec();
     store.put_blob(&sha256_hex(&second), &second).expect("temp files are siblings of their targets");
-    assert_eq!(store.get_blob(&sha256_hex(&second)).unwrap().as_deref(), Some(second.as_slice()));
+    assert_eq!(store.blob_unbounded(&sha256_hex(&second)).unwrap().as_deref(), Some(second.as_slice()));
 }

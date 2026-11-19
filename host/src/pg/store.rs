@@ -563,6 +563,11 @@ fn map_blob_write_err(e: sqlx::Error) -> io::Error {
 /// per-object locks use the one-bigint form, a different key space.
 const PATH_LOCK_CLASS: i32 = 0x0722;
 
+/// The bounded blob read: `$1` the sha, `$2` the max. `octet_length` reads the value's header without detoasting
+/// it, and `CASE` leaves an over-max row's bytes on the server, so the row's size is known and its bytes never leave.
+pub(crate) const BLOB_BOUNDED_SQL: &str = "SELECT octet_length(bytes)::bigint, \
+     CASE WHEN octet_length(bytes) <= $2::bigint THEN bytes END FROM blobs WHERE sha256 = $1";
+
 /// The SQLSTATE the blob triggers raise for a row or deployment that names bytes that are not stored.
 const BLOB_GONE_SQLSTATE: &str = "RB722";
 
@@ -841,34 +846,6 @@ impl Store for PgStore {
         Ok(crate::store::Reclaimed::default())
     }
 
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
-        if has_nul(sha256) {
-            return Ok(None);
-        }
-        let pool = self.backend.pool();
-        let key = sha256.to_string();
-        self.backend.block(async move {
-            let row: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT bytes FROM blobs WHERE sha256 = $1")
-                    .bind(&key)
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(to_io)?;
-            // MIN-1: re-verify the content address on read — the blob is the
-            // untrusted-code TCB; a mismatch is corruption/tampering. Identical to
-            // FsStore's check.
-            if let Some(ref b) = row {
-                let actual = sha256_hex(b);
-                if actual != key {
-                    return Err(crate::store::blob_integrity_error(format!(
-                        "blob {key} failed content-address verification (db hash {actual})"
-                    )));
-                }
-            }
-            Ok(row)
-        })
-    }
-
     fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<crate::store::BlobRead> {
         use crate::store::BlobRead;
         if has_nul(sha256) {
@@ -879,9 +856,7 @@ impl Store for PgStore {
         let max = i64::try_from(max).unwrap_or(i64::MAX);
         self.backend.block(async move {
             // One statement, so the size and the bytes are one snapshot; an oversize row is never sent.
-            let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
-                "SELECT octet_length(bytes)::bigint, CASE WHEN octet_length(bytes) <= $2 THEN bytes END FROM blobs WHERE sha256 = $1",
-            )
+            let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(BLOB_BOUNDED_SQL)
             .bind(&key)
             .bind(max)
             .fetch_optional(&pool)
@@ -889,7 +864,7 @@ impl Store for PgStore {
             .map_err(to_io)?;
             match row {
                 None => Ok(BlobRead::Missing),
-                Some((_, None)) => Ok(BlobRead::TooLarge),
+                Some((len, None)) => Ok(BlobRead::TooLarge { len: u64::try_from(len).unwrap_or(u64::MAX) }),
                 Some((_, Some(b))) => {
                     let actual = sha256_hex(&b);
                     if actual != key {

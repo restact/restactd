@@ -27,6 +27,7 @@
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::tests::BlobUnbounded;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -1198,7 +1199,6 @@ fn a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into() {
 
 #[test]
 fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() {
-    use crate::store::Store as _;
     // Needs a component that fits the plugin world (so the pre-instantiation is cached): the
     // real JS runner, as process_exec's tests do; skipped when it is not built.
     let Ok(wasm) = std::fs::read(
@@ -1223,12 +1223,12 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
     exec.reset().expect("reset");
     // The reset guarantee: the wipe drops the registration and the blob (a fresh boot's state)...
     assert!(exec.script_languages().is_empty(), "reset clears the runner registration");
-    assert!(store.get_blob(&sha).unwrap().is_none(), "reset wipes the stored runner blob");
+    assert!(store.blob_unbounded(&sha).unwrap().is_none(), "reset wipes the stored runner blob");
     let again = exec.register_script_runtime("text/javascript", &wasm).expect("register after reset");
     assert_eq!(again, sha, "same runner hash");
     // ...and the warm re-registration restores exactly what a fresh boot registers.
     assert_eq!(exec.script_languages(), ["text/javascript"]);
-    assert_eq!(store.get_blob(&sha).unwrap().as_deref(), Some(&wasm[..]), "blob re-stored");
+    assert_eq!(store.blob_unbounded(&sha).unwrap().as_deref(), Some(&wasm[..]), "blob re-stored");
     let after = stats(&exec);
     assert_eq!(
         (after.hits, after.misses, after.rejected),
