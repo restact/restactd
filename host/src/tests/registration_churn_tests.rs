@@ -10,16 +10,14 @@
 //! `RESTACT_REQUIRE_JS=1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 
 use crate::app_state::AppState;
 use crate::tests::grants_tests::token;
-use crate::tests::registration_blocking_tests::{fx, have_runner, raw, uniq, Fx, ReleaseOnDrop, LEGS};
-
-const CAP_VAR: &str = "RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL";
+use crate::tests::registration_blocking_tests::{fx_with_cap, have_runner, raw, uniq, Fx, ReleaseOnDrop, LEGS};
 
 /// The latency cells run on the in-memory store only: a filesystem write is an fsync, and a stall on a
 /// shared disk (seconds, measured) dwarfs the queue being bounded. The refusal cells run on both.
@@ -32,19 +30,10 @@ const K: usize = 64;
 /// The default cap the bounds are derived from.
 const CAP: u32 = 4;
 
-/// The fixture reads the cap from the environment when it builds the registry, so the variable is
-/// set only around construction and the cells that build a state do not race one another.
-static ENV: Mutex<()> = Mutex::new(());
-
+/// `None` is the default cap; a value goes through the boot parser, so the variable's spelling is what is tested.
 fn fx_capped(leg: &str, runner: &str, cap: Option<&str>) -> Fx {
-    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    match cap {
-        Some(v) => std::env::set_var(CAP_VAR, v),
-        None => std::env::remove_var(CAP_VAR),
-    }
-    let f = fx(leg, runner, 100_000);
-    std::env::remove_var(CAP_VAR);
-    f
+    let cap = crate::registrations::parse_registration_writes_cap(cap).expect("a valid cap");
+    fx_with_cap(leg, runner, 100_000, cap)
 }
 
 async fn deploy(st: &Arc<AppState>, tok: &str, root: &str) {
@@ -270,7 +259,7 @@ fn assert_quota_refusal(leg: &str, what: &str, s: StatusCode, h: &axum::http::He
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "[{leg}] {what}: {b}");
     assert_eq!(retry_after(h).as_deref(), Some("1"), "[{leg}] {what}: Retry-After");
     let v: serde_json::Value = serde_json::from_str(b).unwrap_or_else(|_| panic!("[{leg}] {what}: problem body: {b}"));
-    assert_eq!(v["code"], "quota", "[{leg}] {what}: {b}");
+    assert_eq!(v["restact_code"], "quota", "[{leg}] {what}: {b}");
 }
 
 /// Cap 1: alice's second concurrent create is refused at once; bob's is not; her slot frees.

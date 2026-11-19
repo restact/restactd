@@ -214,6 +214,11 @@ pub(super) struct Fx {
 /// A host state whose registry AND coordinator write through the gated store, so a schedule claim
 /// (the coordinator's write) is held too.
 pub(super) fn fx(leg: &str, runner: &str, max_schedules: usize) -> Fx {
+    fx_with_cap(leg, runner, max_schedules, Some(4))
+}
+
+/// `fx` with the per-principal registration-write cap set (`None` = uncapped).
+pub(super) fn fx_with_cap(leg: &str, runner: &str, max_schedules: usize, write_cap: Option<u32>) -> Fx {
     let (inner, dir): (Arc<dyn Store>, Option<tempfile::TempDir>) = match leg {
         "mem" => (Arc::new(MemStore::new()), None),
         _ => {
@@ -235,7 +240,7 @@ pub(super) fn fx(leg: &str, runner: &str, max_schedules: usize) -> Fx {
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
     st.coordinator = coord;
-    st.regs = Arc::new(RegState::new(store, true, 10, max_schedules, 32, 1000));
+    st.regs = Arc::new(RegState::new(store, true, 10, max_schedules, 32, 1000).with_write_cap(write_cap));
     crate::bootstrap::bootstrap_js_runner(&st, runner);
     Fx { st: Arc::new(st), inner, gate, tok: token("alice"), _dir: dir }
 }

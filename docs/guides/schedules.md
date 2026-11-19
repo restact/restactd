@@ -150,6 +150,7 @@ Delete any anonymous registrations, such as the ones made earlier in this guide,
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Smallest accepted `intervalSeconds`. |
 | `RESTACT_MAX_SCHEDULES` | `32` | Live schedules per tenant. A registration past it answers `429` `quota`. |
 | `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. A registration past it answers `429` `quota`. |
+| `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` | `4` | Creates and deletes of schedules and subscriptions one caller may have running at once. Past it, `429` `quota` with `Retry-After: 1`; retry. `0` or `off` disables. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of one subscription. This bounds a loop where a subscribed action writes the object it subscribes to. |
 | `RESTACT_DISABLE_SCHEDULES` | off | `1` turns the schedule timer off. Registration answers `501` and discovery omits the `schedules` feature. |
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. It also stops the events the host publishes on each data-plane write and the server-sent event stream. Lifecycle hooks still fire. A delete still records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or PostgreSQL), and is refused `503` if it cannot, so the object's earlier events never replay after you turn eventing back on. |
