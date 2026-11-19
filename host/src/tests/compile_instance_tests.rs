@@ -126,6 +126,32 @@ fn a_parents_lease_holds_a_slot_file_a_worker_waits_on_and_the_other_way_round()
 }
 
 #[test]
+fn a_reload_whose_slot_file_never_comes_answers_busy_and_hands_the_turn_on() {
+    // A leaked count or a lost wakeup here would answer every compile on the host busy until restart.
+    use crate::compile_cache::sched::Joined;
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("compile-0.lock");
+    let sched = Scheduler::with_slot_files(1, 1, SlotFiles::new(d.path().to_path_buf(), 1));
+    let held = SlotFiles::new(d.path().to_path_buf(), 1).acquire(Duration::from_millis(100)).unwrap();
+    let rt = rt();
+    let (a, b, _) = rt.block_on(async {
+        tokio::join!(
+            // First in line, with a deadline that leaves 0.5 s for the file.
+            sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_millis(1500))),
+            sched.join_reload("t", "kb", Some(Instant::now() + Duration::from_secs(10))),
+            // Freed well after ka's wait ends, so a stalled runtime cannot hand ka the file.
+            async { tokio::time::sleep(Duration::from_millis(2000)).await; drop(held) },
+        )
+    });
+    assert!(matches!(a, Joined::Busy), "no slot file within the wait is busy");
+    let Joined::Run(lease, run) = b else { panic!("the turn the busy waiter gave back reaches the next key") };
+    assert!(locked(&file), "and its run holds the freed slot file");
+    drop(lease);
+    drop(run);
+    assert_eq!((sched.running(), locked(&file)), (0, false), "a run that ends releases both");
+}
+
+#[test]
 fn two_schedulers_over_two_directories_never_contend() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let sa = Scheduler::with_slot_files(1, 1, SlotFiles::new(a.path().to_path_buf(), 1));

@@ -55,6 +55,8 @@ mod types;
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
 mod ancestry;
 mod clocks;
+// Charged-bytes rule for the loaded-component cache (ADR-0168).
+pub(crate) mod component_charge;
 mod data;
 mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};
@@ -68,6 +70,7 @@ pub(crate) use lifecycle::parse_max_component_functions;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
+mod pre_cache;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
 // unused; they become live API once the crate is consumed as a library (Phase 3) and
@@ -203,6 +206,84 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
 type VerbPre = Arc<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>;
 
+/// The cache key a deploy is charged to: its deployer, or the host when none is named.
+fn deployer_key(deployed_by: Option<&str>) -> pre_cache::Key {
+    match deployed_by {
+        None => pre_cache::Key::Host,
+        Some("anonymous") => pre_cache::Key::Anonymous,
+        Some(s) => pre_cache::Key::Principal(s.to_string()),
+    }
+}
+
+/// The cache key of a request's principal (ADR-0168 D4): one principal is one key everywhere.
+pub(crate) fn load_key_of(p: &Principal) -> pre_cache::Key {
+    match p.subject.as_deref() {
+        None | Some("anonymous") => pre_cache::Key::Anonymous,
+        Some(s) => pre_cache::Key::Principal(s.to_string()),
+    }
+}
+
+thread_local! {
+    /// Whose account a load on this thread is charged to; none outside a request, a hook or a firing.
+    static LOAD_KEY: std::cell::RefCell<Option<pre_cache::Key>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Names the key for loads on this thread until dropped. The outermost scope wins, so a verb's
+/// composed callees and the hooks its writes fire (which run under their registrants) are all
+/// charged to the request's own principal, never to a registrant the writer could pick.
+pub(crate) struct LoadKeyScope(bool);
+
+impl LoadKeyScope {
+    pub(crate) fn enter(key: pre_cache::Key) -> Self {
+        LOAD_KEY.with(|k| {
+            let mut k = k.borrow_mut();
+            let fresh = k.is_none();
+            if fresh {
+                *k = Some(key);
+            }
+            Self(fresh)
+        })
+    }
+}
+
+impl Drop for LoadKeyScope {
+    fn drop(&mut self) {
+        if self.0 {
+            LOAD_KEY.with(|k| *k.borrow_mut() = None);
+        }
+    }
+}
+
+pub(crate) fn scoped_load_key() -> Option<pre_cache::Key> {
+    LOAD_KEY.with(|k| k.borrow().clone())
+}
+
+fn current_load_key() -> pre_cache::Key {
+    scoped_load_key().unwrap_or(pre_cache::Key::Host)
+}
+
+/// Which kind of load a miss is (ADR-0168 D6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    First,
+    Reload,
+}
+
+/// Counts one served load: a first use, or a reload that was opened from the disk cache or compiled.
+/// An in-process first-use compile has no priority class to count.
+fn note_load<V>(cache: &mut pre_cache::PreCache<V>, miss: Miss, compiled: bool, in_process: bool) {
+    cache.count(|c| match (miss, compiled) {
+        (Miss::First, compiled) => {
+            c.first_loads += 1;
+            if compiled && !in_process {
+                c.priority_compiles += 1;
+            }
+        }
+        (Miss::Reload, true) => c.reload_compiles += 1,
+        (Miss::Reload, false) => c.reload_opens += 1,
+    });
+}
+
 /// A registered source-language runtime (ADR-0024): the shared interpreter
 /// component that backs every verb authored in some source media type. Built
 /// once at bootstrap; every script verb reuses its compiled artifact.
@@ -234,6 +315,8 @@ pub(crate) struct ExecCtx {
     compile_sched: Option<Arc<crate::compile_cache::sched::Scheduler>>,
     /// Bytes the host refused to compile, answered again without a child.
     compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
+    /// The charge ceiling every compile and cache open is held to (ADR-0168).
+    census: component_charge::CensusPolicy,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
     /// An isolation worker remembers refusals as files its siblings share (ADR-0164 D4).
@@ -250,7 +333,8 @@ pub(crate) struct ExecCtx {
     /// ADR-0173 D4: the pairwise key and the disclosure settings, handed in like the page-token key.
     identity: Arc<crate::identity::IdentityConfig>,
     linker: Arc<Linker<HostState>>,
-    pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
+    /// The loaded-component cache (ADR-0168): byte-bounded, fair-share evicting; runner shas are pinned.
+    pre_cache: Arc<Mutex<pre_cache::PreCache<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>>>,
     /// Component content hash -> the import that does not link, for a stored verb the host can no
     /// longer link. Consulted before `pre_cache` so a repeat call neither loads nor links again;
     /// its insertion is also the once-per-hash guard for the operator log line. Keyed by the
@@ -262,7 +346,7 @@ pub(crate) struct ExecCtx {
     /// during the request, reported to the parent on the wire.
     unlinkable_reports: Arc<Mutex<Vec<(String, String, String)>>>,
     /// Import ids of each registered script runner, by content hash (restact#381). Like
-    /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
+    /// a pinned `pre_cache` entry it survives `reset`, so a reset re-registers a runner it already compiled
     /// without a second load. Written only by `register_script_runtime` (boot), so it is
     /// bounded by the number of distinct runner builds registered over the process lifetime,
     /// never by uploads.
@@ -307,6 +391,8 @@ pub(crate) struct ExecCtx {
     /// (`RESTACT_LIFECYCLE_HOOKS=off`), the host never fires `on<Event>` hook verbs
     /// — closing the denial-of-wallet / amplification surface. Default on.
     hooks_enabled: bool,
+    /// False in an isolation parent: a deploy keeps nothing loaded, so the parent's cache holds only what a write's hook loads.
+    warm_on_deploy: bool,
     /// `RESTACT_DELEGATION` (ADR-0109 D12): false when this node runs with
     /// delegation switched off. The D6 b/c stamp checks treat every grant as not
     /// live then, even one another node created after boot. Read from the env
@@ -613,27 +699,67 @@ impl ExecCtx {
     /// The first-use compile in this process, under the cache lock. Only executors built without a compile
     /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        let key = current_load_key();
         let mut cache = self.pre_cache.lock_safe();
-        if let Some(p) = cache.get(sha) {
-            let p = p.clone();
-            drop(cache);
-            self.note_cache_use(sha);
-            return Ok(p);
+        let miss = match cache.classify(sha, &key) {
+            pre_cache::Classified::Hit(p) => {
+                drop(cache);
+                self.note_cache_use(sha);
+                return Ok(p);
+            }
+            pre_cache::Classified::Revive(ins) => {
+                drop(cache);
+                self.note_cache_use(sha);
+                return Ok(ins.value);
+            }
+            pre_cache::Classified::Reload => Miss::Reload,
+            pre_cache::Classified::FirstUse => Miss::First,
+        };
+        // A component refused for its charge is remembered, so a repeat call neither reads nor compiles it again.
+        let refused = digest_of_hex(sha).map(|d| self.census_tuple(&d));
+        if let Some(detail) = refused.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
+            return Err(InvokeError::Trap(detail).into());
         }
         let bytes = self.load_blob(sha)?;
-        let (component, pending) = crate::compile_cache::load_component_deferred(self.compile_cache.as_deref(), &self.engine, &bytes)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let built = self.pre_of(&component);
-        if let Ok(pre) = &built {
-            cache.insert(sha.to_string(), pre.clone());
+        let (component, census, pending, opened) =
+            match crate::compile_cache::load_component_deferred_under(&self.census, self.compile_cache.as_deref(), &self.engine, &bytes) {
+                Ok(loaded) => loaded,
+                Err(f) => {
+                    if f.reason == Some(crate::compile_child::Refusal::Charge) {
+                        if let Some(t) = refused {
+                            self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                        }
+                    }
+                    return Err(InvokeError::Trap(f.detail).into());
+                }
+            };
+        let mut built = self.pre_of(&component);
+        let mut released = Vec::new();
+        if let Ok(pre) = &mut built {
+            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(&component, &census), &key);
+            *pre = ins.value;
+            released = ins.released;
+            note_load(&mut cache, miss, !opened, true);
         }
         // The entry's write can wait on the bound lock, so it runs after the guard drops: a warm call
-        // never queues behind a cold load (ADR-0172 D9).
+        // never queues behind a cold load (ADR-0172 D9). What the cache let go drops after it too.
         drop(cache);
+        drop(released);
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
             pending.store(disk);
         }
         built
+    }
+
+    /// The negative-cache key of a lazy load of the component `digest` under this ceiling and engine.
+    fn census_tuple(&self, digest: &[u8; 32]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"lazy-load");
+        h.update(digest);
+        h.update(self.census.ceiling.to_le_bytes());
+        h.update(restact_cwasm::Fingerprint::of(&self.engine).as_bytes());
+        h.finalize().into()
     }
 
     fn pre_of(&self, component: &Component) -> std::result::Result<VerbPre, PreError> {
@@ -645,11 +771,59 @@ impl ExecCtx {
         }
     }
 
+    /// A loaded component for `sha`: a hit, or a value a call still held when the cache let it go (inserted
+    /// again under `key`). A miss says whether the sha is a first use or a reload (ADR-0168 D6).
+    fn cached_as(&self, sha: &str, key: &pre_cache::Key) -> std::result::Result<VerbPre, Miss> {
+        let classified = self.pre_cache.lock_safe().classify(sha, key);
+        match classified {
+            pre_cache::Classified::Hit(p) => Ok(p),
+            pre_cache::Classified::Revive(ins) => Ok(ins.value),
+            pre_cache::Classified::Reload => Err(Miss::Reload),
+            pre_cache::Classified::FirstUse => Err(Miss::First),
+        }
+    }
+
+    fn cached(&self, sha: &str) -> Option<VerbPre> {
+        self.cached_as(sha, &current_load_key()).ok()
+    }
+
+    /// Insert into the cache charged `charge` to `key`; what it lets go drops after the lock. Returns the value to use.
+    fn cache_insert(&self, sha: &str, pre: VerbPre, charge: u64, key: &pre_cache::Key) -> VerbPre {
+        let ins = self.pre_cache.lock_safe().insert(sha, pre, charge, key);
+        drop(ins.released);
+        ins.value
+    }
+
+    /// Pin `sha` for the script language `lang`: never evicted, charged to no key, and kept by `reset`.
+    fn pin_loaded(&self, sha: &str, pre: VerbPre, charge: u64, lang: &str) {
+        let released = self.pre_cache.lock_safe().pin(sha, pre, charge, lang);
+        drop(released);
+    }
+
+    /// `lang` stops holding any pin except `keep`'s; a runner nothing else pins is dropped with a ghost.
+    fn unpin_runners(&self, lang: &str, keep: Option<&str>) {
+        let released = self.pre_cache.lock_safe().unpin_lang(lang, keep);
+        drop(released);
+    }
+
+    /// The shas no route references any more leave the cache (a pinned one stays); each leaves a ghost.
+    fn drop_unreferenced(&self, shas: Vec<String>) {
+        let mut released = Vec::new();
+        {
+            let mut cache = self.pre_cache.lock_safe();
+            for sha in &shas {
+                released.extend(cache.drop_sha(sha));
+            }
+        }
+        drop(released);
+    }
+
     /// How a first use compiles in a child; `None` when this executor compiles in process.
     fn lazy_compiler(&self) -> Option<crate::compile_cache::lazy::LazyCompiler> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.compile_mode else { return None };
         Some(crate::compile_cache::lazy::LazyCompiler {
             cfg: cfg.clone(),
+            policy: self.census.clone(),
             engine: self.engine.clone(),
             cache: self.compile_cache.clone(),
             sched: self.compile_sched.clone()?,
@@ -666,9 +840,9 @@ impl ExecCtx {
     fn pre_for_sha_lazy(&self, lazy: &crate::compile_cache::lazy::LazyCompiler, sha: &str) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::{Role, Shared};
         let deadline = lazy_deadline();
+        let key = current_load_key();
         loop {
-            let hit = self.pre_cache.lock_safe().get(sha).cloned();
-            if let Some(p) = hit {
+            if let Ok(p) = self.cached_as(sha, &key) {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
@@ -678,7 +852,7 @@ impl ExecCtx {
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 // Built: the leader cached it, so the next pass hits. Nothing shared: this caller takes the lead.
                 Role::Follower(_) => continue,
-                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline),
+                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline, &key),
             }
         }
     }
@@ -689,13 +863,23 @@ impl ExecCtx {
         lead: crate::compile_cache::lazy::Lead,
         sha: &str,
         deadline: Option<std::time::Instant>,
+        key: &pre_cache::Key,
     ) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::Shared;
         // A flight that ended between this caller's miss and its election has already cached the sha.
-        let hit = self.pre_cache.lock_safe().get(sha).cloned();
-        if let Some(p) = hit {
-            lead.finish(Some(Shared::Built));
-            return Ok(p);
+        let miss = match self.cached_as(sha, key) {
+            Ok(p) => {
+                lead.finish(Some(Shared::Built));
+                return Ok(p);
+            }
+            Err(m) => m,
+        };
+        // A component refused for its charge answers before the blob is read, like an in-process load's.
+        let charged = digest_of_hex(sha).map(|d| self.census_tuple(&d));
+        if let Some(detail) = charged.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
+            let f = crate::compile_cache::lazy::LazyFailure::charged(detail);
+            lead.finish(crate::compile_cache::lazy::Shared::of_failure(&f));
+            return Err(lazy_invoke_error(&f).into());
         }
         // A remembered refusal answers before the blob is read.
         if let Some(f) = digest_of_hex(sha).and_then(|d| lazy.remembered(&d)) {
@@ -709,30 +893,129 @@ impl ExecCtx {
                 return Err(e.into());
             }
         };
-        let (component, pending, lease) = match lazy.compile(&bytes, deadline) {
+        if miss == Miss::Reload {
+            // The open is this flight's; a compile is a ring item shared by the waiters (ADR-0168 D6).
+            return match lazy.open_reload(&bytes, deadline) {
+                Ok(Some((component, census, _, opened, _))) => {
+                    let (built, shared) = self.cache_built(sha, miss, key, &component, &census, opened);
+                    lead.finish(shared);
+                    built
+                }
+                Ok(None) => {
+                    lead.finish(None);
+                    // `None`: another waiter's run built it, so the cache answers.
+                    self.reload_lazy(lazy, sha, &bytes, deadline, key).unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
+                }
+                Err(f) => {
+                    lead.finish(Shared::of_failure(&f));
+                    Err(lazy_invoke_error(&f).into())
+                }
+            };
+        }
+        let (component, census, pending, opened, lease) = match lazy.compile(&bytes, deadline) {
             Ok(x) => x,
             Err(f) => {
+                if f.charge {
+                    if let Some(t) = charged {
+                        self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                    }
+                }
                 lead.finish(Shared::of_failure(&f));
                 return Err(lazy_invoke_error(&f).into());
             }
         };
-        let built = self.pre_of(&component);
-        if let Ok(pre) = &built {
-            self.pre_cache.lock_safe().insert(sha.to_string(), pre.clone());
-        }
-        lead.finish(match &built {
-            Ok(_) => Some(Shared::Built),
-            Err(PreError::Link(e)) => Some(Shared::Link(format!("{e:#}"))),
-            Err(_) => None,
-        });
-        // Written after the cache lock is free and the followers are released (ADR-0172 D9).
+        let (built, shared) = self.cache_built(sha, miss, key, &component, &census, opened);
+        // Written after the cache lock is free (ADR-0172 D9) and before the followers are told, so one whose
+        // lookup misses (the entry evicted meanwhile) reopens it instead of compiling again.
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
             crate::compile_cache::store_delay_pause();
             pending.store(disk);
         }
         // Freed only now: the next worker to take the slot must find the entry on disk.
         drop(lease);
+        lead.finish(shared);
         built
+    }
+
+    /// Cache a freshly loaded component under `key`; with what a flight or ring item shares of it.
+    fn cache_built(
+        &self,
+        sha: &str,
+        miss: Miss,
+        key: &pre_cache::Key,
+        component: &wasmtime::component::Component,
+        census: &component_charge::Census,
+        opened: bool,
+    ) -> (std::result::Result<VerbPre, PreError>, Option<crate::compile_cache::lazy::Shared>) {
+        use crate::compile_cache::lazy::Shared;
+        let mut built = self.pre_of(component);
+        if let Ok(pre) = &mut built {
+            let mut cache = self.pre_cache.lock_safe();
+            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(component, census), key);
+            if !ins.hit {
+                note_load(&mut cache, miss, !opened, false);
+            }
+            drop(cache);
+            *pre = ins.value;
+            drop(ins.released);
+        }
+        let shared = match &built {
+            Ok(_) => Some(Shared::Built),
+            Err(PreError::Link(e)) => Some(Shared::Link(format!("{e:#}"))),
+            Err(_) => None,
+        };
+        (built, shared)
+    }
+
+    /// A reload that must compile (ADR-0168 D6): a ring turn, shared with every key that waits on the same sha,
+    /// charged to the key whose turn ran it. `None`: another waiter's run built it, so the caller looks again.
+    fn reload_lazy(
+        &self,
+        lazy: &crate::compile_cache::lazy::LazyCompiler,
+        sha: &str,
+        bytes: &[u8],
+        deadline: Option<std::time::Instant>,
+        key: &pre_cache::Key,
+    ) -> Option<std::result::Result<VerbPre, PreError>> {
+        use crate::compile_cache::lazy::{Reloaded, Shared};
+        // `lead_lazy` checked both negative caches under this sha's flight just before.
+        let charged = digest_of_hex(sha).map(|d| self.census_tuple(&d));
+        let (out, run) = lazy.compile_reload(bytes, deadline, sha, &pre_cache::ring_key(key), &|| self.cached_as(sha, key).is_ok());
+        let end = |shared: Option<Shared>| {
+            if let Some(run) = run {
+                run.finish(shared);
+            }
+        };
+        match out {
+            Reloaded::Shared(Shared::Built) => {
+                end(Some(Shared::Built));
+                None
+            }
+            Reloaded::Shared(Shared::Link(m)) => Some(Err(PreError::Link(anyhow::anyhow!(m)))),
+            Reloaded::Shared(Shared::Failed(f)) => Some(Err(lazy_invoke_error(&f).into())),
+            Reloaded::Failed(f) => {
+                if f.charge {
+                    if let Some(t) = charged {
+                        self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                    }
+                }
+                end(Shared::of_failure(&f));
+                Some(Err(lazy_invoke_error(&f).into()))
+            }
+            Reloaded::Built(built) => {
+                let (component, census, pending, opened, lease) = *built;
+                let (built, shared) = self.cache_built(sha, Miss::Reload, key, &component, &census, opened);
+                // Stored before the waiters are told: one whose cache lookup misses (evicted meanwhile) then
+                // reopens this entry instead of compiling again.
+                if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+                    pending.store(disk);
+                }
+                // Freed only now: the next worker to take the slot must find the entry on disk.
+                drop(lease);
+                end(shared);
+                Some(built)
+            }
+        }
     }
 
     /// Keep a script runner's disk entry whatever the bound evicts (ADR-0172 D5).
@@ -750,8 +1033,9 @@ impl ExecCtx {
 
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
     /// The only way a component is compiled (D1).
-    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<Component> {
-        crate::compile_cache::load_component(self.compile_cache.as_deref(), &self.engine, bytes)
+    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<crate::compile_cache::Loaded> {
+        crate::compile_cache::load_component_under(&self.census, &crate::compile_child::CompileMode::InProcess, self.compile_cache.as_deref(), &self.engine, bytes)
+            .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
     /// The registered runtime for a source media type (ADR-0024), if any.
@@ -803,6 +1087,9 @@ fn lazy_deadline() -> Option<std::time::Instant> {
 /// What a failed first-use compile answers (ADR-0164 D6).
 fn lazy_invoke_error(f: &crate::compile_cache::lazy::LazyFailure) -> InvokeError {
     use crate::compile_child::Class;
+    if f.charge {
+        return InvokeError::Trap(f.detail.clone());
+    }
     match f.class {
         Class::Deadline => InvokeError::Timeout,
         Class::Cpu | Class::Busy | Class::OomKilled => InvokeError::Busy { detail: f.detail.clone(), retry_after_secs: f.retry_after.max(1) },
@@ -1124,8 +1411,10 @@ fn publish_write_event(ctx: &ExecCtx, object_path: &str, created: bool, subject:
 
 /// Fire the object's guest `on<Event>` hook for a successful write, after the object lock is released
 /// (a hook may write the same object). The bus event was already recorded by [`publish_write_event`].
-fn fire_write_hook(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
-    let (kind, payload) = write_event_payload(object_path, created, subject);
+fn fire_write_hook(ctx: &ExecCtx, object_path: &str, created: bool, writer: &Principal) {
+    let (kind, payload) = write_event_payload(object_path, created, writer.subject.as_deref());
+    // The hook's loads are the writer's, not the registrant's (ADR-0168 D4).
+    let _key = LoadKeyScope::enter(load_key_of(writer));
     // A hook runs under the registrant's authority, not as this request, but its
     // frame carries the writer's actor (D6 a): handed over by value, never read
     // back from the thread by the hook's own writes.
@@ -1874,7 +2163,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
     // Lifecycle hook (ADR-0035/0039) for the `object.set` write path, fired after the lock is
     // released; its bus event was already recorded under the lock (ADR-0156).
     if let Some(created) = instance_change {
-        fire_write_hook(ctx, &d.object_path, created, principal.subject.as_deref());
+        fire_write_hook(ctx, &d.object_path, created, principal);
     }
     claim.map_or(Ok(()), Err)
 }
@@ -2259,7 +2548,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 continue;
             }
             if let Some(op) = p.object_path {
-                fire_write_hook(ctx, op, *created, principal.subject.as_deref());
+                fire_write_hook(ctx, op, *created, principal);
             }
         }
     }
@@ -5977,6 +6266,24 @@ impl WasmtimeExecutor {
         self.ctx.max_component_functions = n;
     }
 
+    /// The ceiling this executor compiles and opens under.
+    #[cfg(test)]
+    pub(crate) fn set_charge_ceiling(&mut self, ceiling: u64) {
+        self.ctx.census.ceiling = ceiling;
+    }
+
+    /// Make the census decode fail in this executor's in-process compiles.
+    #[cfg(test)]
+    pub(crate) fn set_census_decode_fault(&mut self, on: bool) {
+        self.ctx.census.decode_fault = on;
+    }
+
+    /// Loads that began a compile, in this process or a child.
+    #[cfg(test)]
+    pub(crate) fn compiles_started(&self) -> u64 {
+        self.ctx.census.compiles.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
     pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
         self.ctx.compile_mode = mode;
@@ -5985,6 +6292,16 @@ impl WasmtimeExecutor {
     /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
     pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
         self.ctx.lazy_markers = Some(markers);
+    }
+
+    /// An isolation parent stops warming its loaded-component cache with deploys.
+    pub(crate) fn set_warm_on_deploy(&mut self, on: bool) {
+        self.ctx.warm_on_deploy = on;
+    }
+
+    /// The bound of this executor's loaded-component cache, handed to an isolation worker.
+    pub(crate) fn loaded_bound(&self) -> u64 {
+        self.ctx.pre_cache.lock_safe().bound()
     }
 
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
@@ -6010,6 +6327,7 @@ impl WasmtimeExecutor {
             self.ctx.compile_cache.clone(),
             sched,
             self.ctx.compile_negative.clone(),
+            self.ctx.census.clone(),
         );
         #[cfg(test)]
         let c = c.with_seams(Some(self.ctx.seams.clone()));
@@ -6162,9 +6480,10 @@ impl WasmtimeExecutor {
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
     /// (ADR-0047). Order: registry first, so new invocations 404 immediately
     /// while the rest of the wipe proceeds; then the execution caches, the
-    /// store, and the event rings. Three caches deliberately SURVIVE: `pre_cache`
-    /// and `runner_imports` (both keyed by content hash of immutable bytes — they can never
-    /// serve wrong code, and keeping them leaves the runners warm) and `locks` (an in-flight
+    /// store, and the event rings. The loaded-component cache drops every unpinned entry and ghost
+    /// but keeps the pinned runners; two caches deliberately SURVIVE: `runner_imports` (keyed by
+    /// content hash of immutable bytes, so it can never serve wrong code, and it keeps the runners warm)
+    /// and `locks` (an in-flight
     /// frame holds an `Arc<Mutex>` cloned out of that map; clearing it would
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
@@ -6173,6 +6492,8 @@ impl WasmtimeExecutor {
         // and can, on PostgreSQL only; the next resync heals it.)
         let (_reconcile, _) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
+        let released = self.ctx.pre_cache.lock_safe().reset();
+        drop(released);
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();
@@ -6466,6 +6787,8 @@ fn run_tree(
     entry: Option<&crate::http_verb::frame::HttpEntry>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
+    // Every load of this tree, composed callees and the hooks its writes fire included, is the root caller's.
+    let _load_key = LoadKeyScope::enter(load_key_of(principal));
     // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
@@ -7597,6 +7920,9 @@ pub(crate) mod store_read_fault_tests;
 mod set_at_if_non_reader_tests;
 
 #[cfg(test)]
+mod component_charge_tests;
+
+#[cfg(test)]
 mod http_world_tests;
 
 #[cfg(test)]
@@ -7642,6 +7968,12 @@ mod js_tick_env_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;
+
+#[cfg(test)]
+mod pre_cache_tests;
+
+#[cfg(test)]
+pub(crate) mod loaded_cache_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {

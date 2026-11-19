@@ -759,7 +759,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | Code | Meaning |
 |---|---|
 | `200` / `202` | success / accepted (async) |
-| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or uses GC types (nothing is stored) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or would need more than 128 MiB to keep loaded once compiled, or uses GC types (nothing is stored) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and `not-declared` for a call edge the verb did not declare) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
