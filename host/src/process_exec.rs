@@ -3775,6 +3775,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let mut o = opts();
         o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
@@ -3815,9 +3816,9 @@ mod tests {
             .expect_err("the killed worker answers no result");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         watcher.join().unwrap();
-        // A SIGKILLed worker writes nothing, so its reply cannot be decoded: not the deadline's `Timeout`.
+        // A SIGKILLed worker writes no reply frame, so the exchange breaks: not the deadline's `Timeout`.
         assert!(
-            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("decode worker response")),
+            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("worker exchange: frame i/o")),
             "the worker must die by the kill, not its own deadline: got {err:?}"
         );
         let planted = worker_tmp.lock().unwrap().clone().expect("the watcher never found the live worker, so the case is vacuous");
