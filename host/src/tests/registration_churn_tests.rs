@@ -4,7 +4,7 @@
 //! holds the live-table lock across it, so without a per-principal cap an authenticated churner
 //! (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, default 4) puts every other principal and the
 //! firing path behind as many writes as it has in flight. The refusal cells run on the in-memory and
-//! the filesystem store, the latency cells on the in-memory one, all on a multi-thread runtime.
+//! the filesystem store, the cells that count writes ahead of bob on the in-memory one, all on a multi-thread runtime.
 //!
 //! Needs the JS runner (targets are JavaScript): skips with a note when absent, panics when
 //! `RESTACT_REQUIRE_JS=1`.
@@ -19,15 +19,15 @@ use crate::app_state::AppState;
 use crate::tests::grants_tests::token;
 use crate::tests::registration_blocking_tests::{fx_with_cap, have_runner, raw, uniq, Fx, ReleaseOnDrop, LEGS};
 
-/// The latency cells run on the in-memory store only: a filesystem write is an fsync, and a stall on a
-/// shared disk (seconds, measured) dwarfs the queue being bounded. The refusal cells run on both.
-const TIMED: [&str; 1] = ["mem"];
+/// The counting cells run on the in-memory store only, to keep their run time down: a filesystem write
+/// is an fsync, and a stall on a shared disk takes seconds (measured). The refusal cells run on both.
+const COUNTED: [&str; 1] = ["mem"];
 
 /// Per-write delay under churn.
 const D: Duration = Duration::from_millis(40);
 /// Concurrent churn loops, far above the default cap of 4: uncapped, the lock queue is this deep.
 const K: usize = 64;
-/// The default cap the bounds are derived from.
+/// The default cap the limit is derived from.
 const CAP: u32 = 4;
 
 /// `None` is the default cap; a value goes through the boot parser, so the variable's spelling is what is tested.
@@ -84,8 +84,10 @@ async fn stop_churn(stop: &Arc<AtomicBool>, tasks: Vec<tokio::task::JoinHandle<(
     }
 }
 
-/// bob's creates under churn.
+/// Rounds per counting cell: bob's creates, or his schedule's firings.
 const ROUNDS: usize = 12;
+/// Writes allowed ahead of bob over `ROUNDS` rounds: a mean of 2 x `CAP`.
+const LIMIT: usize = 2 * CAP as usize * ROUNDS;
 
 /// bob creates and deletes while alice churns; returns, for each create, how many registration
 /// writes reached the store between his request and his own write.
@@ -107,11 +109,11 @@ async fn bob_writes_ahead(f: &Fx, bob: &str, root: &str) -> Vec<usize> {
 /// bob's create waits behind the writes that reach the store before his. alice holds at most `CAP`
 /// slots, but the registry lock does not serve its waiters in order, so one create can lose the race
 /// to her later writes: on average it waits behind about `CAP`, uncapped behind several times that.
-/// The cell counts those writes instead of timing them, so a loaded runner cannot stretch it, and
-/// holds the mean to 2 x `CAP`.
+/// The cell counts those writes, so slow writes on a loaded runner do not stretch it as they would a
+/// time bound, and holds the mean to 2 x `CAP`.
 async fn bob_delay() {
     let Some(runner) = have_runner() else { return };
-    for leg in TIMED {
+    for leg in COUNTED {
         let f = fx_capped(leg, &runner, None);
         let (root_a, root_b) = (format!("cha{}", uniq()), format!("chb{}", uniq()));
         let bob = token("bob");
@@ -125,11 +127,10 @@ async fn bob_delay() {
         stop_churn(&stop, tasks).await;
         f.gate.set_delay(Duration::ZERO);
         let total: usize = ahead.iter().sum();
-        let limit = 2 * CAP as usize * ROUNDS;
         assert!(
-            total <= limit,
+            total <= LIMIT,
             "[{leg}] failed: {total} writes reached the store ahead of bob's {ROUNDS} creates while alice churned {K} loops \
-             (per create {ahead:?}); limit {limit}, a mean of 2 x the cap of {CAP}"
+             (per create {ahead:?}); limit {LIMIT}, a mean of 2 x the cap of {CAP}"
         );
     }
 }
@@ -146,7 +147,7 @@ async fn another_principals_create_is_not_queued_behind_a_churner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_firing_is_not_queued_behind_a_churner() {
     let Some(runner) = have_runner() else { return };
-    for leg in TIMED {
+    for leg in COUNTED {
         let f = fx_capped(leg, &runner, None);
         let (root_a, root_b) = (format!("fra{}", uniq()), format!("frb{}", uniq()));
         let bob = token("bob");
@@ -186,11 +187,10 @@ async fn a_firing_is_not_queued_behind_a_churner() {
         stop_churn(&stop, tasks).await;
         f.gate.set_delay(Duration::ZERO);
         let total: usize = ahead.iter().sum();
-        let limit = 2 * CAP as usize * ROUNDS;
         assert!(
-            total <= limit,
+            total <= LIMIT,
             "[{leg}] failed: {total} writes reached the store ahead of {ROUNDS} firings' claims while alice churned {K} loops \
-             (per firing {ahead:?}); limit {limit}, a mean of 2 x the cap of {CAP}"
+             (per firing {ahead:?}); limit {LIMIT}, a mean of 2 x the cap of {CAP}"
         );
     }
 }

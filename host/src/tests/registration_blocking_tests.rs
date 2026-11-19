@@ -48,7 +48,8 @@ pub(super) fn have_runner() -> Option<String> {
 }
 
 /// Holds registration writes while armed. The first `skip` writes pass, the next `blocks` wait for
-/// `release` (or `HOLD`); later writes pass.
+/// `release` (or `HOLD`); later writes pass. It also counts every write, in lock order, and records
+/// where each `put_registration` fell, for the cells that count writes ahead of a caller.
 pub(super) struct Gate {
     delay_ms: AtomicUsize,
     armed: AtomicBool,
@@ -60,7 +61,8 @@ pub(super) struct Gate {
     cv: Condvar,
     /// Registration writes that have reached the store, in the order they held the registry lock.
     writes: AtomicUsize,
-    /// Each record write's owner and how many writes reached the store before it.
+    /// Each `put_registration`'s owner (creates, claims and firing outcomes) and how many writes reached
+    /// the store before it.
     puts: Mutex<Vec<(String, usize)>>,
 }
 
@@ -122,7 +124,7 @@ impl Gate {
         self.entered.load(Ordering::SeqCst)
     }
 
-    /// Counts a write that reached the store; a record write (a create, a claim) also records its place.
+    /// Counts a write that reached the store; a `put_registration` (owner set) also records its place.
     fn note(&self, owner: Option<&str>) {
         let n = self.writes.fetch_add(1, Ordering::SeqCst);
         if let Some(o) = owner {
