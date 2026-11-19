@@ -179,10 +179,10 @@ async fn u11_readers_are_independent() {
 }
 
 /// U12a. The topic gap signal is a window entry like any event, and reaches a reader that has not fallen
-/// behind with its `late` cell intact.
-/// Kills: a signal that bypasses the window (live_bytes does not move); a signal that loses its cell.
+/// behind with its `floor_gap` flag intact.
+/// Kills: a signal that bypasses the window (live_bytes does not move); a signal that loses its flag.
 #[tokio::test]
-async fn u12_a_topic_gap_signal_goes_through_the_window_with_its_cell() {
+async fn u12_a_topic_gap_signal_goes_through_the_window_with_its_flag() {
     let bus = bus();
     let mut rx = bus.subscribe("g", 0).1;
     let before = bus.live_bytes();
@@ -190,8 +190,7 @@ async fn u12_a_topic_gap_signal_goes_through_the_window_with_its_cell() {
     assert!(bus.live_bytes() > before, "the signal is held in the window");
     let ev = rx.recv().await.expect("the signal reaches a reader that has not fallen behind");
     assert_eq!((ev.name.as_str(), ev.seq), ("gap", 0));
-    let cell = ev.late.expect("the floor-gap marker survives");
-    assert!(cell.get().is_none(), "the cell is still empty: it marks a floor gap");
+    assert!(ev.floor_gap, "the floor-gap marker survives");
 }
 
 /// U12b. An `onDelete`'s read set rides the window to a subtree reader, and the window charges sixteen times

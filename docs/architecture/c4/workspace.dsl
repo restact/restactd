@@ -52,6 +52,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "Executor backends" {
                     boot = component "boot" "Process environment to running backends: env checks, data-dir lock, coordinator and store selection." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
+                    confine = component "confine" "Landlock confinement of the isolation worker." "Rust module" "Component"
                     coordinator = component "coordinator" "The Coordinator seam: object-write coordination + server-initiated-work claims behind a trait." "Rust module" "Component"
                     executors = component "executors" "The Executor seam." "Rust module" "Component"
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
@@ -221,6 +222,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_cli_egress = restactd.host.cli -> restactd.host.egress "uses" "" "Minor"
         r_cli_events = restactd.host.cli -> restactd.host.events "uses" "" "Minor"
         r_cli_executors = restactd.host.cli -> restactd.host.executors "uses" "" "Minor"
+        r_cli_identity = restactd.host.cli -> restactd.host.identity "uses" "" "Minor"
         r_cli_pg = restactd.host.cli -> restactd.host.pg "uses" "" "Minor"
         r_cli_reown = restactd.host.cli -> restactd.host.reown "uses" "" "Minor"
         r_cli_shared_state = restactd.host.cli -> restactd.host.shared_state "uses" "" "Minor"
@@ -343,7 +345,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_coordinator = restactd.host.pg -> restactd.host.coordinator "uses" "" "Minor"
         r_pg_events = restactd.host.pg -> restactd.host.events "uses" "" "Minor"
         r_pg_http_verb = restactd.host.pg -> restactd.host.http_verb "uses" "" "Minor"
-        r_pg_identity = restactd.host.pg -> restactd.host.identity "uses" "" "Minor"
+        r_pg_identity = restactd.host.pg -> restactd.host.identity "uses"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
         r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
@@ -439,6 +441,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_wasi_limits = restactd.host.wasm_exec -> restactd.host.wasi_limits "uses" "" "Minor"
         r_webhook_replay_fs_store = restactd.host.webhook_replay_fs -> restactd.host.store "uses" "" "Minor"
         r_webhook_replay_fs_webhook_replay = restactd.host.webhook_replay_fs -> restactd.host.webhook_replay "uses" "" "Minor"
+        r_worker_confine = restactd.host.worker -> restactd.host.confine "uses" "" "Minor"
         r_worker_lib = restactd.host.worker -> restactd.host.lib "uses" "" "Minor"
         cli.core.client -> cli.core.exit "uses"
         cli.core.client -> cli.core.output "uses"
@@ -554,6 +557,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.executors
             include restactd.host.grants
             include restactd.host.http_verb
+            include restactd.host.identity
             include restactd.host.invoke
             include restactd.host.llm
             include restactd.host.management
@@ -637,6 +641,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.http_verb
             include restactd.host.identity
             include restactd.host.management
+            include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.quota
@@ -661,6 +666,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_http_verb_management
             exclude r_management_http_verb
             exclude r_management_policy
+            exclude r_pg_auth
+            exclude r_pg_http_verb
+            exclude r_pg_quota
+            exclude r_pg_wasm_exec
             exclude r_policy_auth
             exclude r_process_exec_auth
             exclude r_process_exec_executors
@@ -703,8 +712,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.boot
             include restactd.host.compile_cache
             include restactd.host.compile_child
+            include restactd.host.confine
             include restactd.host.coordinator
             include restactd.host.executors
+            include restactd.host.identity
             include restactd.host.management
             include restactd.host.pg
             include restactd.host.process_exec
@@ -719,6 +730,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_coordinator_store
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
+            exclude r_identity_boot
             exclude r_pg_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child

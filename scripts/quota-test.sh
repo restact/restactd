@@ -341,12 +341,10 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_QUOTA_OBJECTS=abc ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local waited=0
-  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
-  if kill -0 "$HOST" 2>/dev/null; then bad "[$p] RESTACT_QUOTA_OBJECTS=abc must stop the host"; else ok "[$p] RESTACT_QUOTA_OBJECTS=abc stops the host"; fi
+  if ! test_host_wait_exit "$HOST" 60 curl -sf -m 2 "$B/healthz"; then bad "[$p] RESTACT_QUOTA_OBJECTS=abc must stop the host: $(test_host_not_refused "$LOG")"
+  elif [ "$TEST_HOST_EXIT" = 0 ]; then bad "[$p] RESTACT_QUOTA_OBJECTS=abc exited 0"
+  else ok "[$p] RESTACT_QUOTA_OBJECTS=abc stops the host (exit $TEST_HOST_EXIT)"; fi
   grep -q 'RESTACT_QUOTA_OBJECTS' "$LOG" && ok "[$p] and names the variable" || bad "[$p] the refusal does not name RESTACT_QUOTA_OBJECTS"
-  # Reap it either way: a host that wrongly kept serving would hold the port for the next leg.
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$OBJ_DATA"
 }
@@ -381,11 +379,10 @@ sq_junk() { # sq_junk <value>: the host refuses to start and names the variable
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_QUOTA_STORAGE_BYTES="$val" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local waited=0
-  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
-  if kill -0 "$HOST" 2>/dev/null; then bad "RESTACT_QUOTA_STORAGE_BYTES=$val must stop the host"; else ok "RESTACT_QUOTA_STORAGE_BYTES=$val stops the host"; fi
+  if ! test_host_wait_exit "$HOST" 60 curl -sf -m 2 "$B/healthz"; then bad "RESTACT_QUOTA_STORAGE_BYTES=$val must stop the host: $(test_host_not_refused "$LOG")"
+  elif [ "$TEST_HOST_EXIT" = 0 ]; then bad "RESTACT_QUOTA_STORAGE_BYTES=$val exited 0"
+  else ok "RESTACT_QUOTA_STORAGE_BYTES=$val stops the host (exit $TEST_HOST_EXIT)"; fi
   grep -q 'RESTACT_QUOTA_STORAGE_BYTES' "$LOG" && ok "... and names the variable" || bad "the refusal does not name RESTACT_QUOTA_STORAGE_BYTES"
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
 }
 
@@ -597,11 +594,10 @@ pi_junk() { # pi_junk <var> <value>: the host refuses to start and names the var
   local data; data="$(mktemp -d "${TMPDIR:-/tmp}/restact-pi-junk.XXXXXX")"
   env RESTACT_DATA_DIR="$data" RESTACT_JWT_SECRET="$SECRET" "$var=$val" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local waited=0
-  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
-  if kill -0 "$HOST" 2>/dev/null; then bad "$var=$val must stop the host"; else ok "$var=$val stops the host"; fi
+  if ! test_host_wait_exit "$HOST" 60 curl -sf -m 2 "$B/healthz"; then bad "$var=$val must stop the host: $(test_host_not_refused "$LOG")"
+  elif [ "$TEST_HOST_EXIT" = 0 ]; then bad "$var=$val exited 0"
+  else ok "$var=$val stops the host (exit $TEST_HOST_EXIT)"; fi
   grep -q "$var" "$LOG" && ok "... and names $var" || bad "the refusal does not name $var"
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$data"
 }

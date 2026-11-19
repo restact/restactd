@@ -287,8 +287,8 @@ impl crate::events::EventTransport for OrderProbe {
         order.push(name.to_string());
         order.len() as u64
     }
-    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-        (Vec::new(), 0)
+    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+        (Vec::new(), false)
     }
     fn replay_mark(&self) -> Option<(String, u64)> {
         Some(("test".to_string(), 0))

@@ -2138,10 +2138,9 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     const PLANTED: &str = "SECRET-VALUE-SENTINEL-sk-1122334455";
     let (layer, _guard) = install_capture();
 
-    let dir = std::env::temp_dir().join(format!("restact-spans-battery-secret-{}", std::process::id()));
-    crate::secrets::test_dirs::create_private_dir(&dir);
-    let file = dir.join("secrets.json");
-    let _ = std::fs::remove_file(&file);
+    // Removed on drop.
+    let tmp = crate::secrets::test_dirs::private_tempdir();
+    let file = tmp.path().join("secrets.json");
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
     crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
         .expect("plant the secret");
@@ -2205,8 +2204,6 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
         "paired presence: the outcome IS there; got {:?}",
         calls[0].fields
     );
-
-    let _ = std::fs::remove_file(&file);
 }
 
 // ═════════════════════════════════════════════════════════════════════════

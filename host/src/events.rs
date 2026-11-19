@@ -113,12 +113,10 @@ pub struct Event {
     /// gate decides from instead of a store read. Never serialized, never held by the ring or durable log.
     #[serde(skip, default)]
     pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
-    /// ADR-0158 D7: set on an event drained from the shared log rather than published on this node. Its
-    /// delivery gates hold it to the topic's authorization floor, computed once for all subscribers (`None`
-    /// inside the cell is a failed floor read, which refuses). An empty cell on a seq-0 `gap` instead marks
-    /// a floor gap, as distinct from a trim gap (`late` is `None`). Never serialized.
+    /// ADR-0158 D7: set only on the seq-0 `gap` that tells a topic's readers a floor withheld events, as
+    /// distinct from a trim gap. Never serialized.
     #[serde(skip, default)]
-    pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
+    pub floor_gap: bool,
     /// On a catch-up `gap` only: the newest seq the shared log had already trimmed. A stream that was owed
     /// nothing at or below it (see [`live_head_for`]) drops the gap. Never serialized.
     #[serde(skip, default)]
@@ -136,13 +134,8 @@ struct Topic {
     arrivals: VecDeque<u64>,
     /// Bytes the ring holds (see [`event_bytes`]), kept running so eviction never re-measures.
     ring_bytes: usize,
-    /// Seqs of the most recently evicted events (newest last), at most [`EVICTED_TRACKED`], so a
-    /// resuming subscriber can be told how many events it missed.
-    evicted: VecDeque<u64>,
-    /// Evicted events no longer in `evicted`.
-    evicted_untracked: u64,
     /// Seq of the topic's last `onDelete`, kept after the ring evicts it: nothing at or below it belongs to the
-    /// current incarnation, so neither the gap count nor the replay includes it (ADR-0156).
+    /// current incarnation, so neither the gap decision nor the replay includes it (ADR-0156).
     deleted_at: u64,
     /// ADR-0083 half 2: a SEPARATE broadcast channel fed only by descendant
     /// writes/deletes under this topic (the ancestor-walk mechanism), consumed
@@ -151,7 +144,8 @@ struct Topic {
     /// completely unaffected by whether anyone, anywhere, opted into subtree
     /// delivery — zero cost while nothing has opted in, per the ADR's own framing.
     subtree_tx: Option<broadcast::Sender<std::sync::Weak<Event>>>,
-    /// Highest seq of an event this topic lost, kept for [`Rings::dropped_watermark`] when the topic leaves the map.
+    /// Highest seq of an event this topic lost: kept for [`Rings::dropped_watermark`] when the topic leaves the map,
+    /// and the resume gap's trigger (`lost_after`) while it stays.
     evicted_max: u64,
     /// The bus-wide dropped watermark when this topic was created: a cursor below it may have missed
     /// events the topic lost before it was recreated.
@@ -168,8 +162,6 @@ impl Topic {
             ring: VecDeque::new(),
             arrivals: VecDeque::new(),
             ring_bytes: 0,
-            evicted: VecDeque::new(),
-            evicted_untracked: 0,
             deleted_at: 0,
             subtree_tx: None,
             evicted_max: 0,
@@ -213,55 +205,33 @@ impl Topic {
         if let Some(at) = deleted_at {
             if at > self.deleted_at {
                 self.deleted_at = at;
-                // Free the tracked window for the new incarnation (ADR-0156).
-                self.evicted.retain(|s| *s > at);
-                self.evicted_untracked = 0;
             }
         }
         (bytes, n)
     }
 
-    /// Drop the oldest retained event, remembering its seq for gap counting; returns its bytes.
+    /// Drop the oldest retained event, remembering its seq for the gap decision; returns its bytes.
     fn evict_front(&mut self) -> Option<usize> {
         let old = self.ring.pop_front()?;
         self.arrivals.pop_front();
         self.evicted_max = self.evicted_max.max(old.seq);
         let b = event_bytes(&old);
         self.ring_bytes -= b;
-        // The earlier incarnation's leftovers are never counted, so they never reach the gap (ADR-0156).
-        if old.seq <= self.deleted_at {
-            return Some(b);
-        }
-        if self.evicted.len() >= EVICTED_TRACKED {
-            self.evicted.pop_front();
-            self.evicted_untracked += 1;
-        }
-        self.evicted.push_back(old.seq);
         Some(b)
     }
 
-    /// How many events a subscriber resuming after `after` missed to eviction. Zero for a fresh
-    /// subscriber (`after == 0`) and when the ring still reaches back to the cursor. When the
-    /// cursor predates the tracked evictions the untracked ones are counted too, so the figure is
-    /// an upper bound there.
-    fn missed_after(&self, after: u64) -> u64 {
+    /// Whether a subscriber resuming after `after` lost events to eviction. Never for a fresh subscriber
+    /// (`after == 0`). Nothing at or below the last deletion counts: it belongs to an earlier incarnation
+    /// (ADR-0156). A topic recreated after the host dropped it lost its own record, so the drop watermark
+    /// above the cursor may hide what it lost. A yes/no, because a gap carries no count (ADR-0169).
+    fn lost_after(&self, after: u64) -> bool {
         if after == 0 {
-            return 0;
+            return false;
         }
         let after = after.max(self.deleted_at);
-        let tracked = self.evicted.iter().filter(|s| **s > after).count() as u64;
-        let counted = match self.evicted.front() {
-            Some(first) if *first > after => tracked + self.evicted_untracked,
-            _ => tracked,
-        };
-        // A topic recreated after the host dropped it lost its own record: the distance to the drop
-        // watermark bounds what it may have lost.
-        counted.max(self.floor.saturating_sub(after))
+        self.evicted_max > after || self.floor > after
     }
 }
-
-/// Evicted seqs remembered per topic for gap counting.
-const EVICTED_TRACKED: usize = 4096;
 
 /// The default cap on one event's data as stored, `$publisher` stamp included.
 pub const DEFAULT_EVENT_MAX_DATA_BYTES: usize = 64 * 1024;
@@ -623,15 +593,15 @@ pub trait EventTransport: Send + Sync {
     /// NOT recorded (a failed append); [`EventBus::publish_delete_checked`] relies on that to fail closed.
     fn publish(&self, topic: &str, name: &str, data: &str, pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64;
     /// Persisted events on `topic` with `seq > after` (cross-node replay history): the newest at most
-    /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
-    /// cut to stay in those bounds (zero without a cursor).
-    fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64);
+    /// `max_events` of them within `max_bytes`, oldest first, and whether any event after the cursor was lost
+    /// to those bounds or to a trim (never without a cursor). A yes/no: a gap carries no count (ADR-0169).
+    fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, bool);
     /// [`Self::replay`] plus the newest committed seq in the same snapshot (`0` when the transport cannot
     /// say): every row at or below it was visible to the replay, which delivered, cut or counted it, so a
     /// live event at or below it is one the stream already has (ADR-0156 D6).
-    fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64, u64) {
-        let (events, missed) = self.replay(topic, after, max_events, max_bytes);
-        (events, missed, 0)
+    fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, bool, u64) {
+        let (events, gap) = self.replay(topic, after, max_events, max_bytes);
+        (events, gap, 0)
     }
     /// The newest committed seq now, which a stream that replays nothing takes at subscribe; `None` when the read
     /// failed, so a stream that cannot learn its snapshot head is refused rather than opened against a head of
@@ -796,13 +766,13 @@ pub struct EventBus {
 #[derive(Debug, Clone, Copy)]
 pub struct HeadUnavailable;
 
-/// What [`EventBus::subscribe_live`] hands a stream: the replay, the live receiver, the evicted count, and the
+/// What [`EventBus::subscribe_live`] hands a stream: the replay, the live receiver, whether the cursor lost events, and the
 /// newest seq the replay's snapshot already covered (`0` in-process), and the newest committed seq from before
 /// the receiver existed (`0` in-process).
 pub struct LiveSubscription {
     pub replay: Vec<Event>,
     pub rx: LiveReceiver,
-    pub missed: u64,
+    pub gap: bool,
     pub head: u64,
     pub pre_head: u64,
 }
@@ -1121,7 +1091,7 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
-                late: None,
+                floor_gap: false,
                 trimmed_to: 0,
             }, true);
         }
@@ -1137,13 +1107,13 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
-                late: None,
+                floor_gap: false,
                 trimmed_to: 0,
             }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None, trimmed_to: 0 };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, floor_gap: false, trimmed_to: 0 };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1254,15 +1224,16 @@ impl EventBus {
         self.topics.lock_safe().window_bytes
     }
 
-    /// Tell every live subscriber, and the global tap, that up to `missed` events never reached this
-    /// node: a lagging node whose catch-up found the shared log trimmed past its cursor. The frame is a
-    /// `gap` event with seq 0 (it is not part of any topic's history, so it is never retained and
-    /// carries no SSE id). PostgreSQL-only (the only caller is the LISTEN loop).
+    /// Tell every live subscriber, and the global tap, that events never reached this node: a lagging node
+    /// whose catch-up found the shared log trimmed past its cursor. The frame is a `gap` event with seq 0 (it
+    /// is not part of any topic's history, so it is never retained and carries no SSE id). It carries no
+    /// count: the trim is bus-wide, so a number would tell every stream the node's whole publish volume
+    /// (ADR-0169). PostgreSQL-only (the only caller is the LISTEN loop).
     /// `trimmed_to` is the newest seq the log had trimmed (`0` for none), so a stream that was owed nothing
     /// at or below it drops the frame ([`Self::live_floor_refusal`]).
     #[cfg(feature = "postgres")]
-    pub fn signal_gap(&self, missed: u64, trimmed_to: u64) {
-        let data = with_host_publisher(serde_json::json!({ "missed": missed })).to_string();
+    pub fn signal_gap(&self, trimmed_to: u64) {
+        let data = with_host_publisher(serde_json::json!({})).to_string();
         let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), trimmed_to, ..Default::default() };
         {
             let max = self.live_window_max();
@@ -1283,15 +1254,14 @@ impl EventBus {
 
     /// Tell `topic`'s live exact subscribers that events on it were withheld because an authorization change
     /// overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained, and never on a subtree
-    /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries an empty
-    /// `late` cell, which marks it as a floor gap so a stream sends it only to a reader of the topic.
+    /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries the
+    /// `floor_gap` flag, which a stream sends only to a reader of the topic.
     pub fn signal_topic_gap(&self, topic: &str) {
         let data = with_host_publisher(serde_json::json!({})).to_string();
         let max = self.live_window_max();
         let mut rings = self.topics.lock_safe();
         if rings.map.get(topic).and_then(|t| t.tx.as_ref()).is_some_and(|tx| tx.receiver_count() > 0) {
-            let late = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
-            let held = rings.hold(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, late, ..Default::default() }, max);
+            let held = rings.hold(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, floor_gap: true, ..Default::default() }, max);
             if let Some(tx) = rings.map.get(topic).and_then(|t| t.tx.as_ref()) {
                 let _ = tx.send(std::sync::Arc::downgrade(&held));
             }
@@ -1317,18 +1287,18 @@ impl EventBus {
     #[cfg(test)]
     pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, LiveReceiver) {
         // Unfloored: tests use this to inspect the whole ring, including what precedes a deletion.
-        let (replay, rx, _missed, _head, _pre) = self.subscribe_snapshot(topic, after, false, 0);
+        let (replay, rx, _gap, _head, _pre) = self.subscribe_snapshot(topic, after, false, 0);
         (replay, rx)
     }
 
-    /// [`Self::subscribe`] plus how many events after the cursor were evicted from the topic's
-    /// ring before the replay begins (zero without a cursor, and on a cross-node transport, whose
-    /// replay comes from the shared log). The replay starts at the topic's last deletion.
+    /// [`Self::subscribe`] plus whether events after the cursor were evicted from the topic's
+    /// ring before the replay begins (never without a cursor; on a cross-node transport, the shared log
+    /// decides). The replay starts at the topic's last deletion.
     #[cfg(test)]
-    pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, LiveReceiver, u64) {
+    pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, LiveReceiver, bool) {
         let pre_head = self.transport.get().map_or(0, |t| t.try_head().unwrap_or(0));
-        let (replay, rx, missed, _head, _pre) = self.subscribe_snapshot(topic, after, true, pre_head);
-        (replay, rx, missed)
+        let (replay, rx, gap, _head, _pre) = self.subscribe_snapshot(topic, after, true, pre_head);
+        (replay, rx, gap)
     }
 
     /// [`Self::subscribe_with_gap`] for a live stream, which also needs the snapshot head. Refused when the
@@ -1336,8 +1306,8 @@ impl EventBus {
     pub fn subscribe_live(&self, topic: &str, after: u64) -> Result<LiveSubscription, HeadUnavailable> {
         // Read before the receiver exists, so a row above it can reach the receiver.
         let pre_head = self.head_now()?;
-        let (replay, rx, missed, head, pre_head) = self.subscribe_snapshot(topic, after, true, pre_head);
-        Ok(LiveSubscription { replay, rx, missed, head, pre_head })
+        let (replay, rx, gap, head, pre_head) = self.subscribe_snapshot(topic, after, true, pre_head);
+        Ok(LiveSubscription { replay, rx, gap, head, pre_head })
     }
 
     fn head_now(&self) -> Result<u64, HeadUnavailable> {
@@ -1347,25 +1317,25 @@ impl EventBus {
         }
     }
 
-    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool, pre_head: u64) -> (Vec<Event>, LiveReceiver, u64, u64, u64) {
+    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool, pre_head: u64) -> (Vec<Event>, LiveReceiver, bool, u64, u64) {
         // Take the receiver + the local ring replay under the lock; do the (DB-backed)
         // transport replay OUTSIDE it so a query never blocks other publishes.
         let chan_cap = self.chan_cap;
         // The deletion floor is read under this same lock, so a delete cannot land between the snapshot and
         // the receiver and leave the replay filtered to nothing without a gap (ADR-0156). The `onDelete`
         // itself stays (seq == floor) so a caller still sees the boundary.
-        let (ring_replay, rx, ring_missed, floor) = self.with_topic(topic, |t| {
+        let (ring_replay, rx, ring_gap, floor) = self.with_topic(topic, |t| {
             let floor = if floored { t.deleted_at } else { 0 };
             let replay: Vec<Event> = t.ring.iter().filter(|e| e.seq > after && e.seq >= floor).cloned().collect();
-            (replay, LiveReceiver::new(t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe()), t.missed_after(after), floor)
+            (replay, LiveReceiver::new(t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe()), t.lost_after(after), floor)
         });
         match self.transport.get() {
             Some(t) => {
-                let (mut replay, missed, head) = t.replay_head(topic, after, self.ring_cap, self.ring_max_bytes);
+                let (mut replay, gap, head) = t.replay_head(topic, after, self.ring_cap, self.ring_max_bytes);
                 replay.retain(|e| e.seq >= floor);
-                (replay, rx, missed, head, pre_head)
+                (replay, rx, gap, head, pre_head)
             }
-            None => (ring_replay, rx, ring_missed, 0, 0),
+            None => (ring_replay, rx, ring_gap, 0, 0),
         }
     }
 
@@ -1453,7 +1423,7 @@ impl EventBus {
                 }
             };
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None, trimmed_to: 0 };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, floor_gap: false, trimmed_to: 0 };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 
@@ -2130,7 +2100,7 @@ mod tests {
     }
 
     /// restact#1020 / ADR-0156: the snapshot `subscribe_with_gap` returns is already floored under the same
-    /// lock as the receiver and the gap count, so a delete cannot land between them. A late entry below the
+    /// lock as the receiver and the gap decision, so a delete cannot land between them. A late entry below the
     /// deletion is dropped; the `onDelete` itself stays so callers still see the boundary. The race window
     /// itself cannot be made deterministic from outside the lock, so the locked-snapshot contract is tested.
     #[test]
@@ -2140,7 +2110,7 @@ mod tests {
         let d = bus.publish_delete("rooms/f", "onDelete", "{}", read_set(vec![])).seq;
         bus.publish_local(Event { seq: d - 1, topic: "rooms/f".into(), name: "late".into(), data: "{}".into(), ..Default::default() });
         bus.publish("rooms/f", "mine", "{}");
-        let (replay, _rx, _missed) = bus.subscribe_with_gap("rooms/f", 0);
+        let (replay, _rx, _gap) = bus.subscribe_with_gap("rooms/f", 0);
         let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["onDelete", "mine"], "nothing below the deletion survives the snapshot");
     }
@@ -2193,10 +2163,10 @@ mod tests {
         assert!(!replay.is_empty() && replay.last().unwrap().seq == last, "the newest event survives the reopen");
     }
 
-    // ---- restact#645: a resume behind the retained range is told how much it missed ----
+    // ---- a resume behind the retained range is told it lost events ----
 
     #[test]
-    fn a_resume_behind_the_ring_learns_how_many_events_were_evicted() {
+    fn a_resume_behind_the_ring_learns_events_were_evicted() {
         let bus = EventBus::new();
         for _ in 0..100 {
             bus.publish("evb/g", "big", &payload(60 * 1024, 'g'));
@@ -2205,18 +2175,18 @@ mod tests {
         let oldest = replay[0].seq;
         assert!(oldest > 2, "premise: the ring evicted past seq 2");
         // Cursor at seq 1: events 2..oldest were evicted.
-        let (resumed, _rx, missed) = bus.subscribe_with_gap("evb/g", 1);
-        assert_eq!(missed, oldest - 2, "evicted events between the cursor and the oldest retained one");
+        let (resumed, _rx, gap) = bus.subscribe_with_gap("evb/g", 1);
+        assert!(gap, "evicted events between the cursor and the oldest retained one signal a gap");
         assert_eq!(resumed[0].seq, oldest);
         // A cursor at the newest retained event, or a fresh subscriber, missed nothing.
         let newest = replay.last().unwrap().seq;
-        assert_eq!(bus.subscribe_with_gap("evb/g", newest).2, 0);
-        assert_eq!(bus.subscribe_with_gap("evb/g", 0).2, 0, "no cursor, no gap");
+        assert!(!bus.subscribe_with_gap("evb/g", newest).2);
+        assert!(!bus.subscribe_with_gap("evb/g", 0).2, "no cursor, no gap");
         // A cursor exactly at the last evicted event missed nothing either.
-        assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
+        assert!(!bus.subscribe_with_gap("evb/g", oldest - 1).2);
     }
 
-    // ---- ADR-0156 D5: a gap's missed count stops at the topic's last deletion ----
+    // ---- ADR-0156 D5: a gap is signalled only for evictions after the topic's last deletion ----
 
     /// `before` events, an `onDelete`, then `after` more on one topic, small enough that the 256-event ring
     /// evicts. Returns the delete's seq and the oldest seq the ring still holds.
@@ -2233,46 +2203,35 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_across_an_evicted_deletion_counts_only_the_later_evictions() {
+    fn a_resume_across_an_evicted_deletion_gaps_only_for_the_later_evictions() {
         let bus = EventBus::new();
         let (del, oldest) = fill_around_a_delete(&bus, "evb/df", 10, 300);
         assert!(oldest > del, "premise: the ring evicted the onDelete itself");
-        let later = oldest - del - 1;
-        assert!(later > 0, "premise: events published after the deletion were evicted too");
-        // A cursor before the deletion (alice's) and one inside the old incarnation both see only what the
-        // new incarnation lost.
-        assert_eq!(bus.subscribe_with_gap("evb/df", 1).2, later, "the earlier incarnation's evictions are not counted");
-        assert_eq!(bus.subscribe_with_gap("evb/df", del - 1).2, later);
+        assert!(oldest - del - 1 > 0, "premise: events published after the deletion were evicted too");
+        // A cursor before the deletion (alice's) and one inside the old incarnation both see what the new
+        // incarnation lost.
+        assert!(bus.subscribe_with_gap("evb/df", 1).2);
+        assert!(bus.subscribe_with_gap("evb/df", del - 1).2);
     }
 
     #[test]
-    fn a_resume_after_the_deletion_counts_its_own_evictions_as_before() {
+    fn evictions_before_the_deletion_alone_leave_no_gap() {
+        // Many events before the deletion, few after: the ring evicts only the earlier incarnation's.
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/dn", 400, 10);
+        assert!(oldest < del + 1 && oldest > 1, "premise: the ring evicted old events but nothing after the deletion");
+        assert!(!bus.subscribe_with_gap("evb/dn", 1).2, "the earlier incarnation's evictions are not a gap");
+        assert!(!bus.subscribe_with_gap("evb/dn", del - 1).2);
+    }
+
+    #[test]
+    fn a_resume_after_the_deletion_still_gaps_on_its_own_evictions() {
         // Guard: the floor only cuts what is at or below the deletion.
         let bus = EventBus::new();
         let (del, oldest) = fill_around_a_delete(&bus, "evb/dg", 10, 300);
-        let cursor = del + 5;
-        assert_eq!(bus.subscribe_with_gap("evb/dg", cursor).2, oldest - 1 - cursor);
-        assert_eq!(bus.subscribe_with_gap("evb/dg", del).2, oldest - del - 1);
-    }
-
-    #[test]
-    fn post_deletion_evictions_past_the_tracked_window_do_not_count_the_old_incarnation() {
-        // The old events still in the ring at the deletion are evicted after it; once later evictions
-        // overflow the tracked window they spill into the untracked count, which must not re-add them.
-        let bus = EventBus::new();
-        let (del, oldest) = fill_around_a_delete(&bus, "evb/ds", 10, 256 + EVICTED_TRACKED + 200);
-        let (_held, _rx, missed) = bus.subscribe_with_gap("evb/ds", 1);
-        assert_eq!(missed, oldest - del - 1, "only evictions after the deletion count");
-    }
-
-    #[test]
-    fn the_untracked_eviction_count_resets_at_a_deletion() {
-        // More evictions than the tracked window hold before the deletion, so the old incarnation sits in
-        // the untracked overflow; none of it may reach a resume's count.
-        let bus = EventBus::new();
-        let (del, oldest) = fill_around_a_delete(&bus, "evb/du", 256 + EVICTED_TRACKED + 200, 300);
-        let (_held, _rx, missed) = bus.subscribe_with_gap("evb/du", 1);
-        assert_eq!(missed, oldest - del - 1, "untracked pre-deletion evictions are not counted");
+        assert!(bus.subscribe_with_gap("evb/dg", del + 5).2);
+        assert!(bus.subscribe_with_gap("evb/dg", del).2);
+        assert!(!bus.subscribe_with_gap("evb/dg", oldest - 1).2, "a cursor at the last evicted event lost nothing");
     }
 
     // ---- the ring budget counts the topic string, and not an onDelete's read set ----
@@ -2341,7 +2300,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_after_global_eviction_learns_how_many_events_were_lost() {
+    fn a_resume_after_global_eviction_learns_events_were_lost() {
         // Room for about seven 60 KiB events across all topics.
         let bus = EventBus::with_budgets(RING_BUDGET, 460 * 1024);
         let mut seqs = Vec::new();
@@ -2352,10 +2311,10 @@ mod tests {
         for i in 0..4 {
             bus.publish(&format!("evb/gx/{i}"), "big", &payload(60 * 1024, 'b'));
         }
-        let (kept, _rx, missed) = bus.subscribe_with_gap("evb/gt", seqs[0]);
+        let (kept, _rx, gap) = bus.subscribe_with_gap("evb/gt", seqs[0]);
         assert_eq!(kept.len(), 3, "premise: global eviction took evb/gt's two oldest events");
-        assert_eq!(missed, 1, "the one lost event after the cursor is counted");
-        assert_eq!(bus.subscribe_with_gap("evb/gt", seqs[1]).2, 0);
+        assert!(gap, "the lost event after the cursor signals a gap");
+        assert!(!bus.subscribe_with_gap("evb/gt", seqs[1]).2);
     }
 
     #[test]
@@ -2438,9 +2397,9 @@ mod tests {
             bus.publish(&format!("evb/dx/{i}"), "big", &payload(40 * 1024, 'c'));
         }
         assert!(!bus.topic_exists("evb/dt"), "premise: the emptied topic left the map");
-        let (kept, _rx, missed) = bus.subscribe_with_gap("evb/dt", first);
+        let (kept, _rx, gap) = bus.subscribe_with_gap("evb/dt", first);
         assert!(kept.is_empty());
-        assert!(missed > 0, "the lost event after the cursor is signalled");
+        assert!(gap, "the lost event after the cursor is signalled");
     }
 
     #[test]
@@ -2451,7 +2410,7 @@ mod tests {
         }
         let own = bus.publish("evb/fresh", "e", "{}").seq;
         bus.publish("evb/fresh", "e", "{}");
-        assert_eq!(bus.subscribe_with_gap("evb/fresh", own).2, 0);
+        assert!(!bus.subscribe_with_gap("evb/fresh", own).2);
     }
 
     #[test]
@@ -2591,8 +2550,8 @@ mod tests {
             fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
                 0
             }
-            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
-                (Vec::new(), 0)
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) {
+                (Vec::new(), false)
             }
             fn replay_mark(&self) -> Option<(String, u64)> {
                 Some(("const".to_string(), 7))
@@ -2707,8 +2666,8 @@ mod tests {
             fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
                 0
             }
-            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
-                (Vec::new(), 0)
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) {
+                (Vec::new(), false)
             }
             fn replay_mark(&self) -> Option<(String, u64)> {
                 None
@@ -2768,8 +2727,8 @@ mod tests {
     // ---- ADR-0158 D7/D10: a worker's dispatch value is reserved, so a hole in the sequence is harmless ----
 
     /// Values spent by dispatches that published nothing leave holes between two events. A resume across them
-    /// replays the next event and counts nothing missed: a seq no event used is not one the ring lost.
-    /// Kills: a missed count measured as a distance over the sequence rather than as events lost.
+    /// replays the next event and signals no gap: a seq no event used is not one the ring lost.
+    /// Kills: a gap decided by a distance over the sequence rather than by events lost.
     #[test]
     fn a_spent_dispatch_value_resumes_with_no_gap_in_process() {
         let bus = EventBus::new();
@@ -2778,9 +2737,9 @@ mod tests {
         assert!(a > e1 && b > a, "setup: each dispatch spent a value of its own ({e1} < {a} < {b})");
         let e2 = bus.publish("sp/t", "second", "{}").seq;
         assert!(e2 > b, "setup: the next event is above the spent values, leaving a hole after the first ({e1}..{e2})");
-        let (replay, _rx, missed) = bus.subscribe_with_gap("sp/t", e1);
+        let (replay, _rx, gap) = bus.subscribe_with_gap("sp/t", e1);
         assert_eq!(replay.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["second"], "the resume replays the next event");
-        assert_eq!(missed, 0, "and counts nothing missed across the holes");
+        assert!(!gap, "and signals no gap across the holes");
     }
 
     /// A transport that cannot reserve a value (a failed read of its sequence) dates the run at zero, which
@@ -2794,8 +2753,8 @@ mod tests {
             fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
                 0
             }
-            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
-                (Vec::new(), 0)
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) {
+                (Vec::new(), false)
             }
             fn replay_mark(&self) -> Option<(String, u64)> {
                 Some(("const".to_string(), 9))

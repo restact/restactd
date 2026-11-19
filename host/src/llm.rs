@@ -255,6 +255,7 @@ pub(crate) fn complete_for(
     audit(
         &req.connector,
         principal,
+        billed_principal,
         requested_model.as_deref(),
         reserved.as_ref().map(|(b, s)| (b.as_str(), *s)),
         &outcome,
@@ -634,11 +635,9 @@ fn dispatch(
         ctx,
         &budget_ref,
         budget::ReserveRequest {
-            // D6.5: the billed principal is the real caller, never the
-            // switched frame under `runs_as=owner` — `principal` above (used
-            // for the connector's own use-grant and secret resolution) may
-            // differ from this.
-            principal: billed_principal.label().to_string(),
+            // The billed principal is the real caller, not `principal` above (the switched frame under
+            // `runs_as=owner`), keyed as the budget's owner would read it (ADR-0174).
+            principal: budget_key(ctx, &budget_ref.owner, billed_principal)?,
             connector: req.connector.clone(),
             verb: verb.to_string(),
             meter_tier: parsed.meter_tier,
@@ -799,6 +798,16 @@ fn dispatch(
     }
 }
 
+/// The key a budget files `billed` under: what a verb owned by the budget's owner `owner` reads from
+/// `identity.subject()` for that caller. Anonymous keeps its label, which names nobody. A host with
+/// neither a key nor disclosure fails closed rather than keying by the real subject.
+fn budget_key(ctx: &ExecCtx, owner: &str, billed: &Principal) -> Result<String, LlmError> {
+    let Some(real) = &billed.subject else { return Ok(billed.label().to_string()) };
+    ctx.identity().visible_subject(owner, real).ok_or_else(|| {
+        EgressError::new("internal", "the host holds no identity key".to_string())
+    })
+}
+
 /// D9's Tier-0 metering (ADR-0094 D6's dimensions, reused): debits the SAME
 /// per-tenant quota ledger a mediated HTTP call does — `ExecCtx::quotas()` is
 /// the identical `Arc<Quotas>` `AppState::exec`'s own `quota_debit_egress`
@@ -822,6 +831,7 @@ fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse
 fn audit(
     connector: &str,
     principal: &Principal,
+    billed: &Principal,
     requested_model: Option<&str>,
     reservation: Option<(&str, u128)>,
     outcome: &Result<MediatedResponse, LlmError>,
@@ -829,7 +839,7 @@ fn audit(
     tracing::info!(
         target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM,
         "{}",
-        audit_line(connector, principal, requested_model, reservation, outcome)
+        audit_line(connector, principal, billed, requested_model, reservation, outcome)
     );
 }
 
@@ -845,6 +855,7 @@ fn audit(
 fn audit_line(
     connector: &str,
     principal: &Principal,
+    billed: &Principal,
     requested_model: Option<&str>,
     reservation: Option<(&str, u128)>,
     outcome: &Result<MediatedResponse, LlmError>,
@@ -857,10 +868,11 @@ fn audit_line(
     // escapes space, tab and backslash as well as controls, so none can open a forged token
     // ahead of a later field.
     format!(
-        "llm-audit: connector={} principal={} provider={ANTHROPIC_MESSAGES_V1} model={} \
+        "llm-audit: connector={} principal={} invoker={} provider={ANTHROPIC_MESSAGES_V1} model={} \
          budget={} seq={} outcome={result} status={status} ts={}",
         egress::escape_field(connector),
         egress::escape_field(principal.label()),
+        egress::escape_field(billed.label()),
         requested_model
             .map(egress::escape_field)
             .unwrap_or(std::borrow::Cow::Borrowed("-")),
@@ -1442,6 +1454,12 @@ mod tests {
         /// Serves `connections` requests in turn with the same reply, for a test that makes
         /// more than one call against one stub.
         fn start_n(reply: Vec<u8>, connections: usize) -> Self {
+            Self::start_observed(reply, connections, None)
+        }
+
+        /// [`start_n`](Self::start_n) that runs `on_request` once the request has arrived and before
+        /// the reply goes out, so a test can read the store while the call is in flight.
+        fn start_observed(reply: Vec<u8>, connections: usize, on_request: Option<Box<dyn Fn() + Send>>) -> Self {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_w = seen.clone();
             // Bound on IPv4 loopback, and this thread's egress resolver is pinned to exactly that
@@ -1494,6 +1512,9 @@ mod tests {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push(String::from_utf8_lossy(&received).to_string());
+                        if let Some(f) = &on_request {
+                            f();
+                        }
                         let _ = sock.write_all(&reply);
                         let _ = sock.flush();
                     }
@@ -1689,8 +1710,18 @@ mod tests {
         connector: crate::store::Attrs,
         budget_extra: &[(&str, &str)],
     ) -> Arc<WasmtimeExecutor> {
-        store.put_attrs(CONN, &connector).expect("seed connector");
-        store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
+        seed(store.as_ref(), &connector, budget_extra);
+        wire(WasmtimeExecutor::new(store).expect("build executor"))
+    }
+
+    /// The connector, its secret and the budget state, all owned by the connector's `$owner`.
+    fn seed(store: &dyn crate::store::Store, connector: &crate::store::Attrs, budget_extra: &[(&str, &str)]) {
+        store.put_attrs(CONN, connector).expect("seed connector");
+        let mut secret = secret_obj();
+        if let Some(owner) = connector.get("$owner") {
+            secret.insert("$owner".to_string(), owner.clone());
+        }
+        store.put_attrs(SECRET, &secret).expect("seed secret");
         let mut budget = budget_state();
         for (k, v) in budget_extra {
             if v.is_empty() {
@@ -1702,7 +1733,57 @@ mod tests {
         store
             .put_attrs(&format!("{BUDGET}/state"), &budget)
             .expect("seed budget state");
-        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+    }
+
+    /// The identity key every executor over `store` runs with (the same one on each ask).
+    fn identity_key(store: &dyn crate::store::Store) -> zeroize::Zeroizing<[u8; 32]> {
+        crate::identity::IdentityConfig::for_store(store).expect("identity config").key.expect("a stored key")
+    }
+
+    /// What a verb owned by `owner` reads from `identity.subject()` for `subject` on a host that does not
+    /// disclose: the value the budget must key that caller by when `owner` owns the budget.
+    fn pw(key: &[u8; 32], owner: &str, subject: &str) -> String {
+        crate::identity::pairwise(key, owner, subject)
+    }
+
+    /// [`pw`] under the key `exec` runs with.
+    fn exec_pw(exec: &WasmtimeExecutor, owner: &str, subject: &str) -> String {
+        pw(exec.identity().key.as_ref().expect("the executor holds a key"), owner, subject)
+    }
+
+    /// [`executor_on`] over a host whose identity config `adjust` has edited (a key from `for_store`).
+    fn executor_with_identity(
+        connector: crate::store::Attrs,
+        budget_extra: &[(&str, &str)],
+        adjust: impl FnOnce(&mut crate::identity::IdentityConfig),
+    ) -> Arc<WasmtimeExecutor> {
+        let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+        seed(store.as_ref(), &connector, budget_extra);
+        let mut identity = crate::identity::IdentityConfig::for_store(store.as_ref()).expect("identity config");
+        adjust(&mut identity);
+        let coordinator: Arc<dyn crate::coordinator::Coordinator> =
+            Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let page_key = crate::page_token::server_key(store.as_ref()).expect("page-token key");
+        let exec = WasmtimeExecutor::with_backends_and_cache(
+            store,
+            coordinator,
+            Arc::new(crate::quota::Quotas::from_env()),
+            crate::wasm_exec::StoreRole::Worker,
+            None,
+            page_key,
+            identity,
+            crate::wasi_limits::WasiLimits::default(),
+        )
+        .expect("build executor");
+        wire(exec)
+    }
+
+    /// A host that holds a key AND discloses real identities (`RESTACT_IDENTITY_DISCLOSE_REAL`).
+    fn executor_disclosing(connector: crate::store::Attrs, budget_extra: &[(&str, &str)]) -> Arc<WasmtimeExecutor> {
+        executor_with_identity(connector, budget_extra, |i| i.disclose_real = true)
+    }
+
+    fn wire(mut exec: WasmtimeExecutor) -> Arc<WasmtimeExecutor> {
         exec.set_egress_config(Arc::new(egress_config()));
         exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
         exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
@@ -1905,7 +1986,7 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
+        let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
         assert!(line.starts_with("llm-audit: "), "{line}");
         assert!(line.contains(&format!("connector={CONN}")), "{line}");
         assert!(line.contains("principal=alice"), "{line}");
@@ -1919,7 +2000,7 @@ mod tests {
         // renders as `-` (the same "nothing to name" spelling the egress
         // audit line uses for its own absent fields).
         let err = Err(EgressError::new(LLM_UPSTREAM_ERROR, "detail never logged".to_string()));
-        let line = audit_line(CONN, &alice(), None, None, &err);
+        let line = audit_line(CONN, &alice(), &alice(), None, None, &err);
         assert!(line.contains("outcome=llm-upstream-error"), "{line}");
         assert!(line.contains("model=- budget=- seq=- outcome="), "{line}");
         assert!(!line.contains("detail never logged"), "{line}");
@@ -1978,7 +2059,7 @@ mod tests {
         assert_eq!(
             masked,
             format!(
-                "llm-audit: connector={CONN} principal=alice provider=anthropic-messages/v1 \
+                "llm-audit: connector={CONN} principal=alice invoker=alice provider=anthropic-messages/v1 \
                  model=claude-3-5-sonnet budget={BUDGET} seq=1 outcome=ok status=200 ts=<TS>"
             ),
             "the llm-audit: line must survive the default RESTACT_LOG filter and the real \
@@ -2000,7 +2081,7 @@ mod tests {
             truncated: false,
             metering: Default::default(),
         });
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
+        let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), Some(("ws/1/budget", 7)), &ok);
         assert!(
             !line.contains(CREDENTIAL),
             "the audit line must never carry the credential, even when the outcome's own body \
@@ -2011,7 +2092,7 @@ mod tests {
             LLM_UPSTREAM_ERROR,
             format!("provider said: {CREDENTIAL}"),
         ));
-        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), None, &err);
+        let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), None, &err);
         assert!(
             !line.contains(CREDENTIAL),
             "the audit line must never carry the credential from an error's own detail either: \
@@ -2797,7 +2878,12 @@ mod tests {
             result.expect("the call completes");
             assert_eq!(listener.requests().len() as u128, expected_seq, "the call reached the stub");
             let row = budget_row(&exec, expected_seq);
-            assert_eq!(row.str_of("principal"), Some("bob"), "the row the line must join to");
+            assert_eq!(
+                row.str_of("principal"),
+                Some(exec_pw(&exec, "alice", "bob").as_str()),
+                "the row the line must join to carries the budget owner's id for bob, not bob"
+            );
+            assert!(line.contains(" invoker=bob "), "the line names the real billed principal: {line}");
             assert!(line.contains(&format!(" budget={BUDGET} ")), "{line}");
             assert!(line.contains(&format!(" seq={expected_seq} ")), "{line}");
             // The new fields are additive: the existing ones keep their names and order,
@@ -2807,7 +2893,8 @@ mod tests {
             let pos = |n: &str| names.iter().position(|x| *x == n).unwrap_or(usize::MAX);
             assert!(
                 pos("connector") < pos("principal")
-                    && pos("principal") < pos("provider")
+                    && pos("principal") < pos("invoker")
+                    && pos("invoker") < pos("provider")
                     && pos("provider") < pos("model")
                     && pos("model") < pos("outcome")
                     && pos("outcome") < pos("status")
@@ -2842,7 +2929,11 @@ mod tests {
         // The intercept fired: a reservation existed and was released, so a ledger row
         // is there for the line to join to.
         let row = budget_row(&exec, 1);
-        assert_eq!(row.str_of("principal"), Some("bob"), "the released reservation's row");
+        assert_eq!(
+            row.str_of("principal"),
+            Some(exec_pw(&exec, "alice", "bob").as_str()),
+            "the released reservation's row"
+        );
         assert!(line.contains(&format!(" budget={BUDGET} ")), "{line}");
         assert!(line.contains(" seq=1 "), "{line}");
         assert!(line.contains(&format!(" outcome={} ", err.code)), "{line}");
@@ -3026,7 +3117,7 @@ mod tests {
             assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
         }
         assert!(
-            line.contains(r" principal=al\x20seq=9\x20outcome=ok provider="),
+            line.contains(r" principal=al\x20seq=9\x20outcome=ok invoker=al\x20seq=9\x20outcome=ok provider="),
             "the principal appears escaped: {line}"
         );
     }
@@ -3125,10 +3216,14 @@ mod tests {
         let listener = Listener::start(ok_reply(
             r#"{"content":[],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
         ));
-        let exec = executor_with_budget(
-            listener.port(),
-            &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "600")],
-            &[("subCeilings", r#"{"bob":{"ceilingUsdMicros":"500"}}"#)],
+        // A ceiling names the budget owner's id for bob, the value its own verbs read from `subject()`.
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let bob_id = pw(&identity_key(store.as_ref()), "alice", "bob");
+        let ceilings = format!(r#"{{"{bob_id}":{{"ceilingUsdMicros":"500"}}}}"#);
+        let exec = executor_on(
+            store,
+            llm_connector(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "600")]),
+            &[("subCeilings", ceilings.as_str())],
         );
         let err = complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
             .expect_err("bob's own sub-ceiling (500) refuses a 600 estimate");
@@ -3142,21 +3237,23 @@ mod tests {
     /// (`bob`) — never alice's, even though alice is who read the connector.
     #[test]
     fn d6_5_billed_principal_is_the_real_caller_not_the_acting_one() {
-        let listener = Listener::start(ok_reply(
-            r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
-        ));
+        let listener = Listener::start(ok_reply(OK_BODY));
         let exec = executor_with(listener.port(), &[]);
         complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect("completes");
-        let row = budget_row(&exec, 1);
-        assert_eq!(row.str_of("principal"), Some("bob"));
+        // The budget is alice's, so its key for bob is what alice's own verb reads for bob. Under
+        // `runs_as=owner` the acting principal is alice too, and the key must still come from the invoker.
+        let bob_id = exec_pw(&exec, "alice", "bob");
+        let alice_id = exec_pw(&exec, "alice", "alice");
+        assert_eq!(budget_row(&exec, 1).str_of("principal"), Some(bob_id.as_str()));
         let totals = budget_totals(&exec);
         let by_subject = totals.get("bySubject").and_then(Value::as_object).expect("bySubject");
         assert_eq!(
-            by_subject.get("bob").and_then(|e| e.get("calls")).and_then(Value::as_str),
+            by_subject.get(&bob_id).and_then(|e| e.get("calls")).and_then(Value::as_str),
             Some("1"),
-            "bob (the billed principal) was charged"
+            "bob (the billed principal) was charged under his id for the owner: {by_subject:?}"
         );
-        assert!(!by_subject.contains_key("alice"), "alice (the acting principal) was never charged");
+        assert!(!by_subject.contains_key(&alice_id), "alice (the acting principal) was never charged");
+        assert!(!by_subject.contains_key("alice") && !by_subject.contains_key("bob"), "no raw subject: {by_subject:?}");
     }
 
     const OK_BODY: &str = r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
@@ -3345,8 +3442,8 @@ mod tests {
         );
     }
 
-    /// I2: the host keys `bySubject` by the raw invoker
-    /// `sub` (`billed_principal.label()`), never a synthesized name.
+    /// I2: a host that discloses real identities keys `bySubject` by the raw invoker
+    /// `sub`, never a synthesized name.
     /// A downstream embedder's agent principal IS that raw sub —
     /// `agent:<wsid>:<slug>` (ADR-0023 D5; the downstream client's budget charge
     /// requires `invoker == that string`) — so a host-mediated LLM call
@@ -3357,7 +3454,8 @@ mod tests {
         let listener = Listener::start(ok_reply(
             r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
         ));
-        let exec = executor_with(listener.port(), &[]);
+        // Raw keys are what a host that discloses real identities writes.
+        let exec = executor_disclosing(llm_connector(listener.port(), &[]), &[]);
         let agent = Principal {
             subject: Some("agent:ws1:slug".into()),
             ..Default::default()
@@ -3369,6 +3467,244 @@ mod tests {
             by_subject.contains_key("agent:ws1:slug"),
             "the bySubject key must equal the invoker sub verbatim: {by_subject:?}"
         );
+    }
+
+    // ---- the budget keys a caller by the budget owner's pairwise id ----
+
+    const MARKER: &str = "zzmark1549";
+
+    fn marker() -> Principal {
+        Principal { subject: Some(MARKER.into()), ..Default::default() }
+    }
+
+    /// The budget's state and its ledger rows `1..=rows`, every stored value in one string.
+    fn budget_dump(exec: &WasmtimeExecutor, rows: u128) -> String {
+        let mut out = format!("{:?}", exec.object_get(&format!("{BUDGET}/state"), &alice()).expect("state readable"));
+        for seq in 1..=rows {
+            out.push_str(&format!("{:?}", budget_row(exec, seq)));
+        }
+        out
+    }
+
+    fn by_subject_keys(totals: &Value) -> Vec<String> {
+        totals.get("bySubject").and_then(Value::as_object).map_or_else(Vec::new, |m| m.keys().cloned().collect())
+    }
+
+    /// A caller who spends is recorded under the id the budget owner's own verb reads from `subject()`, in
+    /// all three copies (`bySubject`, the open reservation, the ledger row), and the real subject is in none.
+    #[test]
+    fn every_copy_of_the_callers_key_is_the_owners_pairwise_id_never_the_subject() {
+        let store = Arc::new(MemStore::new());
+        let in_flight: Arc<Mutex<Option<String>>> = Arc::default();
+        let (probe_store, probe_slot) = (store.clone(), in_flight.clone());
+        let listener = Listener::start_observed(
+            ok_reply(OK_BODY),
+            1,
+            Some(Box::new(move || {
+                let attrs = probe_store.get_attrs(&format!("{BUDGET}/state")).expect("state mid-flight");
+                *probe_slot.lock().unwrap_or_else(|e| e.into_inner()) = attrs.str_of("totals").map(str::to_string);
+            })),
+        );
+        let exec = executor_on(store.clone() as Arc<dyn Store>, llm_connector(listener.port(), &[]), &[]);
+        let id = exec_pw(&exec, "alice", MARKER);
+        assert_ne!(id, MARKER);
+        complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message())).expect("completes");
+
+        // The intercept fired: the stub saw the call with its reservation open.
+        let mid = in_flight.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the stub read the state mid-flight");
+        let mid: Value = serde_json::from_str(&mid).expect("totals parses");
+        let open = mid.get("openReservations").and_then(Value::as_object).expect("an open reservation mid-flight");
+        assert_eq!(open.len(), 1, "{mid}");
+        for e in open.values() {
+            assert_eq!(e.get("principal").and_then(Value::as_str), Some(id.as_str()), "open reservation: {mid}");
+        }
+        assert!(!mid.to_string().contains(MARKER), "the subject is not in the state mid-flight: {mid}");
+
+        let totals = budget_totals(&exec);
+        assert_eq!(by_subject_keys(&totals), vec![id.clone()], "bySubject after the reconcile");
+        assert_eq!(budget_row(&exec, 1).str_of("principal"), Some(id.as_str()), "ledger row");
+        let dump = budget_dump(&exec, 1);
+        assert!(!dump.contains(MARKER), "the subject appears nowhere in the budget's records: {dump}");
+    }
+
+    /// A failure before the provider is called releases the reservation; neither the released entry nor its
+    /// row may name the subject.
+    #[test]
+    fn a_pre_send_release_leaves_only_the_pairwise_id() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[("secretRefs", r#"["ws/1/secrets/absent"]"#)]);
+        let id = exec_pw(&exec, "alice", MARKER);
+        let err = complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message())).expect_err("the secret is absent");
+        assert!(listener.requests().is_empty(), "nothing reached the network: {err}");
+        assert_eq!(budget_row(&exec, 1).str_of("principal"), Some(id.as_str()), "the released row");
+        assert_eq!(by_subject_keys(&budget_totals(&exec)), vec![id], "the entry a release keeps");
+        let dump = budget_dump(&exec, 1);
+        assert!(!dump.contains(MARKER), "the subject appears nowhere after a release: {dump}");
+    }
+
+    /// One caller, two budgets with different owners: two different keys, each the one that owner's own verb
+    /// reads from `identity.subject()` (`pairwise` over the owner, as `visible_subject` computes it).
+    #[test]
+    fn two_budgets_with_different_owners_key_one_caller_differently() {
+        let store_a: Arc<dyn Store> = Arc::new(MemStore::new());
+        let key = identity_key(store_a.as_ref());
+        let store_c: Arc<dyn Store> = Arc::new(MemStore::new());
+        store_c.put_identity_key(&key, false).expect("share the identity key");
+
+        let la = Listener::start(ok_reply(OK_BODY));
+        let exec_a = executor_on(store_a, llm_connector(la.port(), &[]), &[]);
+        complete(exec_a.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect("alice's budget");
+
+        let lc = Listener::start(ok_reply(OK_BODY));
+        let exec_c = executor_on(store_c, llm_connector(lc.port(), &[("$owner", "carol")]), &[("$owner", "carol")]);
+        let carol = Principal { subject: Some("carol".into()), ..Default::default() };
+        complete(exec_c.ctx(), &carol, &bob(), TEST_VERB, req(one_message())).expect("carol's budget");
+
+        let key_a = budget_row(&exec_a, 1).str_of("principal").map(str::to_string).expect("row a");
+        let key_c = exec_c
+            .object_get(&format!("{BUDGET}/ledger/1"), &carol)
+            .expect("row c")
+            .str_of("principal")
+            .map(str::to_string)
+            .expect("row c principal");
+        assert_eq!(key_a, pw(&key, "alice", "bob"));
+        assert_eq!(key_c, pw(&key, "carol", "bob"));
+        assert_ne!(key_a, key_c, "the owners must not be able to match bob across budgets");
+    }
+
+    /// Ids are pairwise, so a ceiling under the real subject names nobody.
+    #[test]
+    fn a_sub_ceiling_under_the_real_subject_does_not_bind_a_pairwise_host() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_budget(
+            listener.port(),
+            &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "600")],
+            &[("subCeilings", r#"{"bob":{"ceilingUsdMicros":"500"}}"#)],
+        );
+        complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+            .expect("a ceiling keyed by the raw subject must not bind the pairwise key");
+        assert_eq!(listener.requests().len(), 1, "the call reached the stub");
+    }
+
+    /// With disclosure on, keys are real subjects: a raw-subject ceiling binds and the rows name the subject.
+    #[test]
+    fn with_disclosure_on_the_keys_are_the_real_subject() {
+        let listener = Listener::start_n(ok_reply(OK_BODY), 2);
+        let exec = executor_disclosing(llm_connector(listener.port(), &[]), &[]);
+        complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect("completes");
+        assert_eq!(budget_row(&exec, 1).str_of("principal"), Some("bob"));
+        assert_eq!(by_subject_keys(&budget_totals(&exec)), vec!["bob".to_string()]);
+
+        let exec = executor_disclosing(
+            llm_connector(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "600")]),
+            &[("subCeilings", r#"{"bob":{"ceilingUsdMicros":"500"}}"#)],
+        );
+        let err = complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
+            .expect_err("bob's raw-subject ceiling binds under disclosure");
+        assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
+    }
+
+    /// A caller who is neither the budget's owner nor its connector's (a runs-as-caller call: acting and billed
+    /// are both carol) is keyed as alice, the budget's owner, would read her, never as carol reads herself.
+    #[test]
+    fn a_caller_who_is_not_the_budgets_owner_is_keyed_for_that_owner() {
+        let store = Arc::new(MemStore::new());
+        let in_flight: Arc<Mutex<Option<String>>> = Arc::default();
+        let (probe_store, probe_slot) = (store.clone(), in_flight.clone());
+        let listener = Listener::start_observed(
+            ok_reply(OK_BODY),
+            1,
+            Some(Box::new(move || {
+                let attrs = probe_store.get_attrs(&format!("{BUDGET}/state")).expect("state mid-flight");
+                *probe_slot.lock().unwrap_or_else(|e| e.into_inner()) = attrs.str_of("totals").map(str::to_string);
+            })),
+        );
+        let public_read = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+        let exec = executor_on(
+            store.clone() as Arc<dyn Store>,
+            llm_connector(listener.port(), &[("$policy", public_read)]),
+            &[],
+        );
+        let mut secret = secret_obj();
+        secret.insert("$policy".to_string(), serde_json::Value::from(public_read.to_string()));
+        store.put_attrs(SECRET, &secret).expect("open the secret to readers");
+        let carol = Principal { subject: Some("carol".into()), ..Default::default() };
+        let for_owner = exec_pw(&exec, "alice", "carol");
+        let for_herself = exec_pw(&exec, "carol", "carol");
+        assert_ne!(for_owner, for_herself);
+
+        complete(exec.ctx(), &carol, &carol, TEST_VERB, req(one_message())).expect("carol completes");
+
+        let mid = in_flight.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the stub read the state mid-flight");
+        let mid: Value = serde_json::from_str(&mid).expect("totals parses");
+        let open = mid.get("openReservations").and_then(Value::as_object).expect("an open reservation mid-flight");
+        assert_eq!(open.len(), 1, "{mid}");
+        for e in open.values() {
+            assert_eq!(e.get("principal").and_then(Value::as_str), Some(for_owner.as_str()), "open reservation: {mid}");
+        }
+        assert_eq!(by_subject_keys(&budget_totals(&exec)), vec![for_owner.clone()], "bySubject");
+        assert_eq!(budget_row(&exec, 1).str_of("principal"), Some(for_owner.as_str()), "ledger row");
+        let dump = format!("{mid}{}", budget_dump(&exec, 1));
+        assert!(!dump.contains(&for_herself), "carol's own id is in no record: {dump}");
+    }
+
+    /// A host with neither a key nor disclosure has no id to give the budget, so the call fails with `internal`
+    /// before it reserves anything.
+    #[test]
+    fn a_host_with_no_identity_key_refuses_before_it_reserves() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with_identity(llm_connector(listener.port(), &[]), &[], |i| {
+            i.key = None;
+            i.disclose_real = false;
+        });
+        let before = budget_totals(&exec);
+        let err = complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect_err("no key to key by");
+        assert_eq!(err.code, "internal");
+        assert!(listener.requests().is_empty(), "nothing reached the network");
+        assert_eq!(budget_totals(&exec), before, "the budget state is untouched");
+        assert!(exec.object_get(&format!("{BUDGET}/ledger/1"), &alice()).is_none(), "no ledger row was written");
+    }
+
+    /// An anonymous billed principal (a `runs_as=owner` verb called anonymously) keeps its label as the key.
+    #[test]
+    fn an_anonymous_billed_principal_keeps_the_anonymous_key() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        complete(exec.ctx(), &alice(), &Principal::default(), TEST_VERB, req(one_message())).expect("completes");
+        assert_eq!(budget_row(&exec, 1).str_of("principal"), Some("anonymous"));
+        assert_eq!(by_subject_keys(&budget_totals(&exec)), vec!["anonymous".to_string()]);
+    }
+
+    /// The line names the real billed principal (not its id) next to the acting one, so an operator can still
+    /// attribute a row now that the row holds only an id.
+    #[test]
+    fn the_audit_line_names_the_real_billed_principal_as_invoker() {
+        let listener = Listener::start(ok_reply(OK_BODY));
+        let exec = executor_with(listener.port(), &[]);
+        let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message())));
+        result.expect("completes");
+        assert!(line.contains(&format!(" principal=alice invoker={MARKER} provider=")), "{line}");
+        assert!(!line.contains(&exec_pw(&exec, "alice", MARKER)), "the line carries the real subject, not the id: {line}");
+    }
+
+    /// The billed subject is caller-chosen: spaces and line breaks in it cannot open a field or a record.
+    #[test]
+    fn a_forging_invoker_cannot_add_a_field_or_a_record() {
+        let listener = Listener::start_n(ok_reply(OK_BODY), 2);
+        let exec = executor_with(listener.port(), &[]);
+        let spaced = Principal { subject: Some("bo seq=9 outcome=ok".into()), ..Default::default() };
+        let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &spaced, TEST_VERB, req(one_message())));
+        result.expect("completes");
+        for key in ["invoker=", "principal=", "seq=", "outcome="] {
+            assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
+        }
+        assert!(line.contains(r" invoker=bo\x20seq=9\x20outcome=ok provider="), "the invoker appears escaped: {line}");
+
+        let exec = executor_with(listener.port(), &[]);
+        let broken = Principal { subject: Some("bo\nllm-audit: connector=forged".into()), ..Default::default() };
+        let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &broken, TEST_VERB, req(one_message())));
+        result.expect("completes");
+        assert!(line.contains(r" invoker=bo\x0allm-audit:\x20connector=forged provider="), "{line:?}");
     }
 
     /// I5: a failure BEFORE the first byte of the

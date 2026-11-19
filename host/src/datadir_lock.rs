@@ -8,9 +8,9 @@
 //! not on.
 //!
 //! The process-isolation worker, an in-memory host and a PostgreSQL host never reach this module.
-//! Workers keep the lock held by inheriting the descriptor ([`DataDirLock::inherit_across_exec`]);
-//! a `flock` belongs to the open file description, so it is released only when the parent and
-//! every worker have exited.
+//! The descriptor is close-on-exec, so a worker holds no handle on the lock (an escaped worker could
+//! otherwise release it or rewrite the holder text). Each worker dies with the server instead
+//! (`PR_SET_PDEATHSIG`, see `worker.rs`), so no writer outlives the process that holds the directory.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -87,17 +87,6 @@ impl DataDirLock {
     /// Shutdown has begun.
     pub(crate) fn mark_stopping(&self) {
         self.write_holder("stopping");
-    }
-
-    /// Clear close-on-exec so every process-isolation worker inherits the descriptor and keeps
-    /// the directory locked past a crashed parent. The worker never touches it.
-    pub(crate) fn inherit_across_exec(&self) {
-        if let Err(e) = rustix::io::fcntl_setfd(&self.file, rustix::io::FdFlags::empty()) {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: cannot let workers inherit the data directory lock: {e}"
-            );
-        }
     }
 }
 

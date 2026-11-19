@@ -290,6 +290,27 @@ fn invoker_probe_reading(real: bool, body: &str, subj: &str, inv: Option<&str>) 
     Ok((s, i))
 }
 
+/// Every string in a JSON value, member names included, at any depth.
+fn json_strings(v: &serde_json::Value) -> Vec<&str> {
+    match v {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(a) => a.iter().flat_map(json_strings).collect(),
+        serde_json::Value::Object(o) => o.iter().flat_map(|(k, v)| std::iter::once(k.as_str()).chain(json_strings(v))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A string that is wholly a base64url-alphabet token of 22 characters or more: a random id, hash or
+/// pairwise subject, in which a short name can appear by chance.
+fn token_shaped(s: &str) -> bool {
+    s.len() >= 22 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether any string in `v` other than a whole token contains `needle`.
+fn json_names(v: &serde_json::Value, needle: &str) -> bool {
+    json_strings(v).iter().any(|s| !token_shaped(s) && s.contains(needle))
+}
+
 fn truncate(s: &str) -> String {
     if s.len() > 160 {
         // MIN-13: back off to the nearest char boundary ≤ 160 so slicing a multi-byte
@@ -3560,6 +3581,25 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 504).and_then(|_| contains(&r.body, "timeout"))
     });
 
+    // A script engine that runs out of heap is the verb exceeding its memory limit: 507, not a script
+    // error. The draft names the memory limit but not a script heap, so this is a SHOULD. The
+    // verb's `mem_mb` bounds a server that has no separate script heap, so the probe cannot hang.
+    if disc.body.contains("text/javascript") {
+        r.run("CORE/LIM-05", Should, |c| {
+            // Typed arrays reach the heap limit in few instructions, so the CPU budget can't trip first.
+            let src = br#"function invoke(i){ var keep = []; for (var k = 0; k < 512; k++) { keep.push(new Uint8Array(1048576).fill(1)); } return String(keep.length); }"#;
+            let hs = [("content-type", "text/javascript")];
+            status(
+                &c.send("POST", "/v1/modules?verb=conflim5:heap&kind=action&lang=text/javascript&wall_ms=30000&mem_mb=16", &hs, Some(src))?,
+                201,
+            )?;
+            let r = c.send("POST", "/v1/conflim5:heap", &[], Some(b"x"))?;
+            status(&r, 507).and_then(|_| contains(&r.body, "memory-limit"))
+        });
+    } else {
+        r.skip("CORE/LIM-05", "needs a JS source tier to author the probe verb");
+    }
+
     // Composition depth bound → 508 (distinct from the cycle path). Draft
     // §Composition rule 4.
     r.run("OPT/COMP-05", Optional("composition"), |c| {
@@ -5506,7 +5546,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let refused = c.send("PUT", "/v1/acgx", &bj, Some(br#"{"k":"v"}"#))?;
         status(&refused, 409)?;
         contains(&refused.body, "ancestor-claim")?;
-        if refused.body.contains("alice") || refused.body.contains("acgx/inner") {
+        // Every decoded string is searched except one that is wholly a token (an id, a hash), which can hold
+        // "alice" by chance.
+        let problem = serde_json::from_str::<serde_json::Value>(&refused.body)
+            .map_err(|e| format!("the refusal is a JSON problem: {e}: {}", truncate(&refused.body)))?;
+        if json_names(&problem, "alice") || json_names(&problem, "acgx/inner") {
             return Err(format!("the refusal must not name the other principal or their object: {}", truncate(&refused.body)));
         }
         status(&c.send("GET", "/v1/acgx", &[("authorization", ah.as_str())], None)?, 404)
@@ -6939,7 +6983,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if plain.body.trim() != resp.body.trim() {
                 return Err(format!("the verb's owner must still be bob: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
             }
-            if resp.body.contains("alice") {
+            if resp.body.trim().trim_matches('"') == "alice" {
                 return Err(format!("the verb must never run as alice: {}", truncate(&resp.body)));
             }
             Ok(())
@@ -10038,6 +10082,17 @@ mod profile_tests;
 #[cfg(test)]
 mod tests {
     use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, Resp};
+
+    #[test]
+    fn a_leak_scan_passes_over_whole_tokens_only() {
+        let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
+        assert!(!super::json_names(&v(r#"{"id":"V99aS38PaYalicetsAzkvtmuRiRG64RmEKq9dcmhNimI"}"#), "alice"), "a whole token is passed over");
+        assert!(super::json_names(&v(r#"{"x":[{"detail":"held by alice"}]}"#), "alice"), "a nested value is searched");
+        assert!(super::json_names(&v(r#"{"owner":{"alice":true}}"#), "alice"), "a member name is searched");
+        assert!(super::json_names(&v(r#"{"instance":"acgx\/inner"}"#), "acgx/inner"), "an escaped path is searched decoded");
+        assert!(super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxalice"}"#), "alice"), "21 characters is not a token");
+        assert!(!super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxxalice"}"#), "alice"), "22 characters is");
+    }
 
     #[test]
     fn a_server_without_the_subject_kind_token_reads_real_and_one_advertising_it_does_not() {

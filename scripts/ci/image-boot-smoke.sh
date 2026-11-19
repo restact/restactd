@@ -10,7 +10,7 @@
 #     artifact skips it silently);
 #   - the compile cache is live under /home/nonroot/.cache/restactd (HOME resolves, is writable);
 #   - a JavaScript verb and a Python verb deploy and invoke in-process AND under
-#     RESTACT_ISOLATION=process (the worker re-exec);
+#     RESTACT_ISOLATION=process (the worker re-exec), whose boot line shows the workers confined;
 #   - `docker exec <c> restactd token mint` works, and its token is accepted by the server.
 #
 # Release mode (the release image of release/image.Dockerfile, restact#485):
@@ -169,6 +169,12 @@ L="$(logs "$C2")"
 # The intercept: this run really is the worker-process backend, and the first was not.
 if printf '%s' "$L" | grep -q 'isolation: per-request worker process'; then ok "[process] the host booted with the worker-process executor"
 else bad "[process] no 'isolation: per-request worker process' line, so this run did not exercise the worker backend"; fi
+# A healthy boot alone does not show the workers are confined: the default must log the enforced plan, not a downgrade.
+if printf '%s' "$L" | grep -Eq 'worker confinement: landlock abi [0-9]+.*seccomp socket filter.*\(RESTACT_WORKER_CONFINEMENT=required\)'; then
+  ok "[process] the boot line says the workers are confined (Landlock and the socket filter, required)"
+else bad "[process] no enforced 'worker confinement: landlock abi ...' boot line: $(printf '%s' "$L" | grep -i 'worker confinement' | head -2 | tr '\n' '|')"; fi
+printf '%s' "$L" | grep -q 'warning: worker confinement' && bad "[process] the log has a worker confinement warning: $(printf '%s' "$L" | grep 'warning: worker confinement' | head -1)" \
+  || ok "[process] no worker confinement warning"
 printf '%s' "$L" | grep -q 'compile cache: /home/nonroot/.cache/restactd' && ok "[process] compile cache is live under /home/nonroot/.cache/restactd" \
   || bad "[process] no 'compile cache: /home/nonroot/.cache/restactd' line"
 printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[process] the log has a 'compile cache disabled' warning" || ok "[process] no 'compile cache disabled' warning"
