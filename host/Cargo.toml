@@ -161,9 +161,18 @@ rmcp = { version = "3.7", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+# Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.7"
+# The worker's socket() filter, built as data and installed with seccomp(2); no serde, no JSON policy parsing.
+seccompiler = { version = "=0.5.0", default-features = false }
+# Syscall numbers and socket constants for that filter; already in the tree through seccompiler.
+libc = "0.2"
+
 # Type-walk tests time thread CPU (load can't inflate it); the heap-measuring child turns off THP so heap isn't 2 MiB-rounded.
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["time", "thread"] }
+# `net` builds the socket cells of the confinement probe (ADR-0177); test-only.
+rustix = { version = "1", features = ["time", "net", "thread"] }
 
 [dev-dependencies]
 # `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.

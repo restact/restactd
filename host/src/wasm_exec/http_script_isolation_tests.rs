@@ -55,6 +55,8 @@ struct Tier {
     read: &'static str,
     /// A plain verb that never touches either global.
     untouched: &'static str,
+    /// A plain verb that writes `disc/m`, composes `@K` inside the language's catch, and answers `caught` or `ran`.
+    catching_caller: &'static str,
 }
 
 const JS: Tier = Tier {
@@ -75,6 +77,7 @@ const JS: Tier = Tier {
     write_only: "function invoke(i){ obj.setAt('@P', 'k', 'v'); return 'ran'; }",
     read: "function invoke(i){ try { var v = obj.getAt('@P', 'k'); return v === undefined || v === null ? 'none' : String(v); } catch (e) { return 'none'; } }",
     untouched: "function invoke(i){ return 'ran'; }",
+    catching_caller: "function invoke(i){ obj.setAt('disc/m', 'k', '1'); try { compose('@K', ''); } catch (e) { return 'caught'; } return 'ran'; }",
 };
 
 const PY: Tier = Tier {
@@ -95,6 +98,7 @@ const PY: Tier = Tier {
     write_only: "def invoke(i):\n    obj.set_at('@P', 'k', 'v')\n    return 'ran'\n",
     read: "def invoke(i):\n    try:\n        v = obj.get_at('@P', 'k')\n        return 'none' if v is None else str(v)\n    except Exception:\n        return 'none'\n",
     untouched: "def invoke(i):\n    return 'ran'\n",
+    catching_caller: "def invoke(i):\n    obj.set_at('disc/m', 'k', '1')\n    try:\n        compose('@K', '')\n    except Exception:\n        return 'caught'\n    return 'ran'\n",
 };
 
 /// What a caller sees: the outcome's parts, or the problem the edge would serve.
@@ -138,6 +142,7 @@ fn rig(t: &Tier, be: Be, atomic: bool) -> Option<(Arc<dyn Executor>, tempfile::T
         Be::InProc => Arc::new(inner),
         Be::Proc => {
             let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+            pe.set_confinement(None);
             pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
             Arc::new(pe)
         }
@@ -148,15 +153,20 @@ fn rig(t: &Tier, be: Be, atomic: bool) -> Option<(Arc<dyn Executor>, tempfile::T
 
 /// Deploy `src` as an action on `exec`: an HTTP verb when `http`, a plain one otherwise. `data` grants `object`.
 fn deploy(exec: &Arc<dyn Executor>, t: &Tier, be: Be, src: &str, http: bool, data: bool) -> String {
+    deploy_calling(exec, t, be, src, http, data, &[])
+}
+
+/// As [`deploy`], granting `compose` with `calls` declared as the verb's edges.
+fn deploy_calling(exec: &Arc<dyn Executor>, t: &Tier, be: Be, src: &str, http: bool, data: bool, calls: &[&str]) -> String {
     let route = format!("scr{}:run", NEXT.fetch_add(1, Ordering::SeqCst));
     let opts = DeployOptions {
         http: http.then(|| HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }),
         kind: VerbKind::Action,
         limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
-        allowed_calls: Default::default(),
+        allowed_calls: calls.iter().map(|c| c.to_string()).collect(),
         source_media_type: t.media.to_string(),
         policy: Policy::default_for("alice"),
-        grant_compose: false,
+        grant_compose: !calls.is_empty(),
         grant_data: data,
         grant_event: false,
         grant_llm: false,
@@ -313,6 +323,37 @@ fn a_trap_discards_the_frames_writes(t: &Tier) {
         let wreader = deploy(&exec, t, be, &t.read.replace("@P", "disc/w"), false, true);
         assert_eq!(call_plain(&exec, &wreader).as_deref(), Ok("v"), "[{}/{be:?}] control: the write is readable", t.name);
     }
+}
+
+/// A callee's trap discards the callee's writes and not the caller's, on both backends. The control child makes the
+/// same write without the call, so the discard is the trap's and not an absent write.
+/// Kills: a trap that reaches past its own frame, or one that no longer discards it.
+fn a_callees_trap_keeps_the_callers_writes(t: &Tier) {
+    for be in [Be::InProc, Be::Proc] {
+        let Some((exec, _dir)) = rig(t, be, true) else { return };
+        let reader_m = deploy(&exec, t, be, &t.read.replace("@P", "disc/m"), false, true);
+        let reader_c = deploy(&exec, t, be, &t.read.replace("@P", "disc/c"), false, true);
+        for (label, child_src, want_c) in [
+            ("trapping callee", t.write_then_call.replace("@P", "disc/c"), "none"),
+            ("control callee", t.write_only.replace("@P", "disc/c"), "v"),
+        ] {
+            let kid = deploy(&exec, t, be, &child_src, false, true);
+            let caller = deploy_calling(&exec, t, be, &t.catching_caller.replace("@K", &kid), false, true, &[&kid]);
+            let want_answer = if want_c == "none" { "caught" } else { "ran" };
+            assert_eq!(call_plain(&exec, &caller).as_deref(), Ok(want_answer), "[{}/{be:?}] {label}: the caller's answer", t.name);
+            assert_eq!(call_plain(&exec, &reader_m).as_deref(), Ok("1"), "[{}/{be:?}] {label}: the caller's write survives", t.name);
+            assert_eq!(call_plain(&exec, &reader_c).as_deref(), Ok(want_c), "[{}/{be:?}] {label}: the callee's write", t.name);
+        }
+    }
+}
+
+#[test]
+fn a_py_callees_trap_keeps_the_callers_writes_under_isolation() {
+    a_callees_trap_keeps_the_callers_writes(&PY);
+}
+#[test]
+fn a_js_callees_trap_keeps_the_callers_writes_under_isolation() {
+    a_callees_trap_keeps_the_callers_writes(&JS);
 }
 
 /// Controls: a plain verb that never touches the globals answers 200, and an `http=true` verb's `method()` and

@@ -66,7 +66,8 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound())
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
@@ -75,7 +76,8 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, limits, component_charge::default_bound())
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, limits, component_charge::default_bound())
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -87,7 +89,8 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default(), component_charge::default_bound())
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, identity, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// Tests only: [`new_with_compile_cache`](Self::new_with_compile_cache) with the loaded-component bound
@@ -101,7 +104,8 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default(), bound)
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, identity, WasiLimits::default(), bound)
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -117,7 +121,8 @@ impl WasmtimeExecutor {
         role: StoreRole,
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound())
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
@@ -130,10 +135,11 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        identity: crate::identity::IdentityConfig,
         wasi_limits: WasiLimits,
         loaded_bound: u64,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, wasi_limits, loaded_bound, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, loaded_bound, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -146,7 +152,8 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound(), true, false)
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), true, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -156,7 +163,8 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound(), false, true)
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -167,6 +175,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        identity: crate::identity::IdentityConfig,
         wasi_limits: WasiLimits,
         loaded_bound: u64,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
@@ -256,6 +265,7 @@ impl WasmtimeExecutor {
             #[cfg(test)]
             seams: Arc::new(crate::compile_cache::TestSeams::default()),
             page_token_key: Arc::new(page_token_key),
+            identity: Arc::new(identity),
             linker,
             // The anonymous share follows whether authentication is configured, which the cache learns where the
             // invoking key is carried to the load; the constructor has only the bound.
@@ -323,19 +333,19 @@ impl WasmtimeExecutor {
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
             events_enabled: crate::events_enabled(),
             // Atomic-invocation consistency (ADR-0046): opt-in via
-            // RESTACT_CONSISTENCY. The same env reaches the isolation worker (it
-            // is not stripped at spawn), so both backends commit identically.
+            // RESTACT_CONSISTENCY. The variable is on the worker allowlist, so both
+            // backends commit identically.
             atomic_invocation: consistency_from_env() == "atomic-invocation",
             // Prefix-inherited object policy (ADR-0062), opt-in via
             // RESTACT_POLICY_INHERITANCE=1/true. Off by default → the policy
             // resolver never walks ancestors, so every object-plane gate is
-            // byte-identical to today. The same env reaches the isolation worker
-            // (not stripped at spawn), so parent and worker resolve identically.
+            // byte-identical to today. The variable is on the worker allowlist, so
+            // parent and worker resolve identically.
             policy_inheritance: policy_inheritance_from_env(),
             // Governed creation (ADR-0085), opt-in via RESTACT_GOVERNED_CREATION
             // =1/true. Off by default → check_creation_gate's ungoverned branch is
             // unconditional first-writer-owns, byte-identical to before this ADR.
-            // The same env reaches the isolation worker (not stripped at spawn).
+            // The variable is on the worker allowlist.
             governed_creation: governed_creation_from_env(),
             // The ancestor-creation guard (restact#292): a server overrides this with its
             // computed value; an isolation worker sets the one its parent handed it
@@ -359,6 +369,20 @@ impl WasmtimeExecutor {
         let exec = Self { ctx, store };
         exec.load_from_store(role)?;
         Ok(exec)
+    }
+
+    /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
+    /// and the secrets mount pattern. A worker's environment holds neither setting, so its own reads at
+    /// construction find nothing and the parent hands these over in the request.
+    pub(crate) fn worker_hand_over(&self) -> (Option<String>, Option<String>) {
+        (self.ctx.egress_connector_prefix.clone(), self.ctx.secrets_mount_pattern.clone())
+    }
+
+    /// Install what [`worker_hand_over`](Self::worker_hand_over) produced, replacing whatever the worker's own
+    /// environment yielded, so both backends decide a verb's writes the same way.
+    pub(crate) fn adopt_worker_hand_over(&mut self, connector_prefix: Option<String>, secrets_mount_pattern: Option<String>) {
+        self.ctx.egress_connector_prefix = connector_prefix;
+        self.ctx.secrets_mount_pattern = secrets_mount_pattern;
     }
 
     /// Rebuild the in-memory resolution index from the durable store. Each record goes

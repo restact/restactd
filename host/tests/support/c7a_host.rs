@@ -214,6 +214,14 @@ impl HostProc {
         h
     }
 
+    /// [`Self::start`] with the data dir on tmpfs where available.
+    pub fn start_fast(extra_env: &[(&str, &str)]) -> Self {
+        let data = crate::private_tempdir::private_tempdir_fast();
+        let mut h = Self::start_in(data.path(), extra_env);
+        h.data = Some(data);
+        h
+    }
+
     /// Start the host on an EXISTING data dir (the caller owns it).
     ///
     /// F-PORT (ADR-0100 C.10): hands the child a literal

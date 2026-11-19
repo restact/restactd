@@ -4855,9 +4855,9 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
 /// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
 /// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
 /// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
-/// frame's `missed` is mallory's own evictions only, never alice's.
+/// frame carries no count and nothing of alice's reaches mallory (ADR-0169).
 #[tokio::test]
-async fn sse_gap_missed_excludes_the_earlier_incarnation() {
+async fn sse_gap_excludes_the_earlier_incarnation_and_names_no_count() {
     let st = auth_state_shared_bus();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
@@ -4891,14 +4891,11 @@ async fn sse_gap_missed_excludes_the_earlier_incarnation() {
     let (held, _rx) = st.event_bus.subscribe("rooms/gf", 0);
     let oldest = held[0].seq;
     assert!(oldest > del_seq, "setup: the ring evicted the onDelete");
-    let want = oldest - del_seq - 1;
 
     let text = sse_replay_as(&st, "/v1/rooms/gf", &mallory, Some(&cursor.to_string()), "event: n").await;
     assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
-    assert!(
-        text.contains(&format!("\"missed\":{want}")),
-        "missed must count only mallory's {want} evictions after the deletion: {text:?}"
-    );
+    assert!(!text.contains("\"missed\""), "the gap names no count: {text:?}");
+    assert!(!text.contains("alice"), "nothing of the earlier incarnation reaches mallory: {text:?}");
 }
 
 /// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the
@@ -10778,11 +10775,10 @@ fn js_auth_state() -> Option<Arc<AppState>> {
         return None;
     }
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = share_store(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
     );
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
@@ -12401,11 +12397,10 @@ fn py_auth_state() -> Option<Arc<AppState>> {
         return None;
     }
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = share_store(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
     );
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
     Some(st)
@@ -12491,12 +12486,19 @@ fn mint(payload_json: &str) -> String {
 
 fn auth_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
-    mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    share_store(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
     )
+}
+
+/// `mk_state` gives `AppState.store` a fresh MemStore; a test that reads the executor's identity key
+/// (`test_support::pw`) needs the executor's own store there, as production wires it.
+fn share_store(st: Arc<AppState>, store: Arc<MemStore>) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    Arc::new(st)
 }
 
 /// An HS256-auth state with prefix-policy inheritance enabled (ADR-0062), via the
@@ -12646,7 +12648,7 @@ async fn caller_identity_wasm_tier() {
     // Authenticated caller: the full principal is visible.
     let (s, b) = post_as(&st, "/v1/who:me", &alice, b"whoami").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"anon").await;
     assert_eq!(b, "false");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"roles").await;
@@ -12656,7 +12658,7 @@ async fn caller_identity_wasm_tier() {
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"groups").await;
     assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim absent").await;
     assert_eq!(b, "<none>");
 
@@ -12902,7 +12904,7 @@ async fn verb_policy_canonical_matchers() {
 /// the full chain including the OIDC→HS256 fall-through.
 fn oidc_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
     let event_bus = exec.event_bus();
     let cfg = crate::oidc::OidcConfig {
         issuer: "https://issuer.test/".into(),
@@ -12934,7 +12936,7 @@ fn oidc_state() -> Arc<AppState> {
         coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
-        store: Arc::new(MemStore::new()),
+        store,
         event_bus,
         wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -13006,7 +13008,7 @@ async fn oidc_token_establishes_full_principal() {
 
     let (s, b) = post_as(&st, "/v1/oidc:me", tok, b"whoami").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice@example.com");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice@example.com", "alice@example.com"), "an OIDC subject reads as a pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"anon").await;
     assert_eq!(b, "false");
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"roles").await;
@@ -13014,7 +13016,7 @@ async fn oidc_token_establishes_full_principal() {
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"scopes").await;
     assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
     let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"claim dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
 }
 
 #[tokio::test]
@@ -13495,7 +13497,7 @@ async fn js_caller_identity() {
 
     let (s, b) = post_as(&st, "/v1/jid:who", &alice, b"who").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"anon").await;
     assert_eq!(b, "false");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"roles").await;
@@ -13505,7 +13507,7 @@ async fn js_caller_identity() {
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"groups").await;
     assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
 
     // Anonymous caller through the JS bridge.
     let (_, b) = post(&st, "/v1/jid:who", b"who").await;
@@ -13529,6 +13531,80 @@ async fn js_caller_identity() {
         ifaces.iter().any(|i| i == "rest-act:plugin/identity"),
         "manifest: {ifaces:?}"
     );
+}
+
+// ADR-0173 D6/D7: the new WIT functions link in every tier. `subject-kind` answers `pairwise` and
+// `set-subject` and `set-subject-at` store alice's real subject.
+
+#[tokio::test]
+async fn subject_functions_link_wasm_tier() {
+    let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(ID_CLAIMS);
+    deploy_demo_as(&st, "verb=sk:who&kind=action&exec=public", &alice, &ident).await;
+    deploy_demo_as(&st, "verb=sk:obj&kind=action&exec=public", &alice, &obj).await;
+
+    let (s, b) = post_as(&st, "/v1/sk:who", &alice, b"kind").await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "pairwise"), "subject-kind: {b}");
+    // subject-kind depends on the host setting, not on the caller.
+    let (_, b) = post(&st, "/v1/sk:who", b"kind").await;
+    assert_eq!(b, "pairwise", "anonymous subject-kind");
+
+    // `multi` renders a refused line as `ERR:<code>:<message>` instead of ending the call, so the
+    // assertion sees the code the host answered.
+    let (s, b) = post_as(&st, "/v1/sk:obj", &alice, b"multi\nsetsubject who\nsetsubjectat other/1 who").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let lines: Vec<&str> = b.lines().collect();
+    assert_eq!(lines.len(), 2, "{b}");
+    for l in lines {
+        assert_eq!(l, "ok", "set-subject writes: {b}");
+    }
+    let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
+}
+
+#[tokio::test]
+async fn subject_functions_link_js_tier() {
+    let Some(st) = js_auth_state() else { return };
+    let alice = mint(ID_CLAIMS);
+    let src = "function invoke(i){\
+        if(i=='kind') return caller.subjectKind();\
+        try { if(i=='set') obj.setSubject('who'); else obj.setSubjectAt('other/1','who'); return 'ok'; }\
+        catch(e){ return 'ERR:'+String(e); } }";
+    let (s, b) = upload_src_as(&st, "verb=skjs:v&kind=action&lang=text/javascript&exec=public", &alice, "text/javascript", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/skjs:v", &alice, b"kind").await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "pairwise"), "caller.subjectKind(): {b}");
+    for cmd in [&b"set"[..], &b"setat"[..]] {
+        let (s, b) = post_as(&st, "/v1/skjs:v", &alice, cmd).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b.trim_matches('"'), "ok", "{} writes: {b}", String::from_utf8_lossy(cmd));
+    }
+    let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
+}
+
+#[tokio::test]
+async fn subject_functions_link_python_tier() {
+    let Some(st) = py_auth_state() else { return };
+    let alice = mint(ID_CLAIMS);
+    let src = "def invoke(i):\n    if i == 'kind':\n        return caller.subject_kind()\n    try:\n        if i == 'set':\n            obj.set_subject('who')\n        else:\n            obj.set_subject_at('other/1', 'who')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
+    let (s, b) = upload_src_as(&st, "verb=skpy:v&kind=action&lang=text/x-python&exec=public", &alice, "text/x-python", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/skpy:v", &alice, b"kind").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.trim_matches('"') == "pairwise", "caller.subject_kind(): {b}");
+    for cmd in [&b"set"[..], &b"setat"[..]] {
+        let (s, b) = post_as(&st, "/v1/skpy:v", &alice, cmd).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b.trim_matches('"'), "ok", "{} writes: {b}", String::from_utf8_lossy(cmd));
+    }
+    let (s, b) = get_as(&st, "/v1/other/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["who"], "alice", "set-subject-at wrote the real subject: {b}");
 }
 
 #[tokio::test]
@@ -13586,7 +13662,8 @@ async fn wildcard_compose_and_runs_as_owner() {
     // capability reports the owner and the owner-gated write lands.
     let (s, b) = post_as(&st, "/v1/box:accept", &bob, b"sword").await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b, "alice", "the frame runs as the owner, not the invoker");
+    // A verb reads pairwise names (ADR-0173): the owner's frame is whatever name the owner reads when she calls.
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "the frame runs as the owner");
     let (_, repr) = get_as(&st, "/v1/box", &bob).await;
     assert!(repr.contains("sword"), "owner-gated write landed: {repr}");
     // Bob's own authority still can't write that prop through the data plane.
@@ -13596,6 +13673,9 @@ async fn wildcard_compose_and_runs_as_owner() {
         StatusCode::FORBIDDEN,
         "the ACL still gates the real caller's writes"
     );
+    let (s, owner_reads) = post_as(&st, "/v1/box:accept", &alice, b"sword2").await;
+    assert_eq!(s, StatusCode::OK, "{owner_reads}");
+    assert_eq!(b, owner_reads, "the frame runs as the owner, not the invoker");
 
     // Control: the same verb WITHOUT the flag runs as the caller — bob's
     // authority fails the owner-gated write and the invocation aborts.
@@ -13634,7 +13714,7 @@ async fn wildcard_compose_and_runs_as_owner() {
         "dynamic dispatch through the pattern: {b}"
     );
     assert_eq!(
-        b, "alice",
+        b, owner_reads,
         "the composed runs-as-owner callee acts as its owner"
     );
 
@@ -13708,6 +13788,13 @@ async fn wildcard_compose_and_runs_as_owner() {
 /// pins the exact contrast between the two.
 const INVOKER_JS: &str = r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
 
+/// The `(subject, invoker)` a probe body reports. Both are pairwise names (ADR-0173 D4), so a test asserts
+/// relations between them, read from the owner and from a caller, never a literal subject.
+fn ident(b: &str) -> (Option<String>, Option<String>) {
+    let v: serde_json::Value = serde_json::from_str(b).unwrap_or_else(|_| panic!("probe body is not JSON: {b}"));
+    (v["subj"].as_str().map(str::to_string), v["inv"].as_str().map(str::to_string))
+}
+
 #[tokio::test]
 async fn invoker_equals_subject_in_an_unswitched_tree() {
     // Rule 2: "total within a granted frame, never trap" — in a tree with NO
@@ -13730,9 +13817,14 @@ async fn invoker_equals_subject_in_an_unswitched_tree() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/plain/x1:where", &alice).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b, r#"{"subj":"alice","inv":"alice"}"#, "alice: invoker == subject");
+    let (a_subj, a_inv) = ident(&b);
+    assert_eq!(a_subj, a_inv, "alice: invoker == subject");
+    crate::tests::test_support::assert_pairwise_shape(a_subj.as_deref().unwrap_or(""), "alice", "alice's name in alice's verb");
     let (_, b) = get_as(&st, "/v1/plain/x1:where", &bob).await;
-    assert_eq!(b, r#"{"subj":"bob","inv":"bob"}"#, "bob: invoker == subject too");
+    let (b_subj, b_inv) = ident(&b);
+    assert_eq!(b_subj, b_inv, "bob: invoker == subject too");
+    crate::tests::test_support::assert_pairwise_shape(b_subj.as_deref().unwrap_or(""), "bob", "bob's name in alice's verb");
+    assert_ne!(a_subj, b_subj, "two callers of one verb read two names");
 }
 
 #[tokio::test]
@@ -13783,22 +13875,20 @@ async fn invoker_is_the_frame_originator_not_the_active_principal() {
     // still names bob — the real trigger, not the code's authority.
     let (s, b) = get_as(&st, "/v1/rao/x1:where", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"subj":"alice","inv":"bob"}"#,
-        "the frame acts as alice; the originator is bob"
-    );
+    let (b_subj, b_inv) = ident(&b);
     // alice invoking her own setuid verb: authority and origin coincide (the
     // one genuinely ambiguous case the ADR calls harmless).
     let (_, b) = get_as(&st, "/v1/rao/x2:where", &alice).await;
-    assert_eq!(b, r#"{"subj":"alice","inv":"alice"}"#);
+    let (a_subj, a_inv) = ident(&b);
+    assert_eq!(a_subj, a_inv, "alice's own call: authority and origin coincide");
+    assert_eq!(b_subj, a_subj, "the frame acts as alice (the name alice reads for herself)");
+    assert_ne!(b_inv, a_inv, "the originator is bob, not the owner");
+    crate::tests::test_support::assert_pairwise_shape(b_inv.as_deref().unwrap_or(""), "bob", "bob as the originator");
     // Anonymous can still trigger it (execute policy defaults to public): the
     // frame still runs as alice, but the anonymous originator reads none —
     // ANONYMOUS overrides even a switched, granted frame (rule 2).
     let (_, b) = get(&st, "/v1/rao/x3:where").await;
-    assert_eq!(
-        b, r#"{"subj":"alice","inv":null}"#,
-        "anonymous originator reads none even through a switch"
-    );
+    assert_eq!(ident(&b), (a_subj, None), "anonymous originator reads none even through a switch");
 }
 
 #[tokio::test]
@@ -13825,10 +13915,9 @@ async fn invoker_is_none_when_the_verb_lacks_the_grant() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/rao2/x1:where", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"subj":"alice","inv":null}"#,
-        "ungranted: the frame still switches, but invoker() stays none"
-    );
+    let (u_subj, u_inv) = ident(&b);
+    assert_eq!(u_inv, None, "ungranted: invoker() stays none");
+    crate::tests::test_support::assert_pairwise_shape(u_subj.as_deref().unwrap_or(""), "alice", "ungranted: the frame still switches to the owner");
     // POSITIVE CONTROL: the same script, granted, at a sibling route DOES
     // report bob — pinning that the null above is the grant, not a broken probe.
     let (s, b) = upload_src_as(
@@ -13841,7 +13930,10 @@ async fn invoker_is_none_when_the_verb_lacks_the_grant() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, b) = get_as(&st, "/v1/rao2/x1:granted", &bob).await;
-    assert_eq!(b, r#"{"subj":"alice","inv":"bob"}"#, "control: granted -> bob");
+    let (g_subj, g_inv) = ident(&b);
+    assert_eq!(g_subj, u_subj, "control: granted: the same switched frame");
+    crate::tests::test_support::assert_pairwise_shape(g_inv.as_deref().unwrap_or(""), "bob", "control: granted -> bob");
+    assert_ne!(g_inv, g_subj, "control: the originator is not the owner");
 }
 
 #[tokio::test]
@@ -13884,10 +13976,15 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     // very first, outermost caller — never re-anchored to alice.
     let (s, b) = get_as(&st, "/v1/nestout:outer", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"subj":"charlie","inv":"bob"}"#,
-        "a nested switch must not re-anchor the frame originator"
-    );
+    let (n_subj, n_inv) = ident(&b);
+    // The same inner verb called directly: charlie reads his own name, bob reads his name in charlie's verb.
+    let (_, by_charlie) = get_as(&st, "/v1/nest/x9:inner", &charlie).await;
+    let (_, by_bob) = get_as(&st, "/v1/nest/x9:inner", &bob).await;
+    assert_eq!(n_subj, ident(&by_charlie).0, "the inner frame's own subject is charlie (its own switch)");
+    assert_eq!(n_inv, ident(&by_bob).1, "a nested switch must not re-anchor the frame originator");
+    assert_ne!(n_inv, n_subj, "the originator is not the inner owner");
+    crate::tests::test_support::assert_pairwise_shape(n_subj.as_deref().unwrap_or(""), "charlie", "the inner frame's subject");
+    crate::tests::test_support::assert_pairwise_shape(n_inv.as_deref().unwrap_or(""), "bob", "the originator");
 }
 
 #[tokio::test]
@@ -13918,10 +14015,24 @@ async fn invoker_reads_the_registrant_in_a_server_initiated_tree() {
     let s = put_json_as(&st, "/v1/hki/z1", &bob, br#"{"v":"1"}"#).await;
     assert_eq!(s, StatusCode::CREATED);
     let (_, b) = get(&st, "/v1/hookwitness").await;
-    assert!(
-        b.contains(r#""saw":"{\"subj\":\"alice\",\"inv\":\"alice\"}""#),
-        "the hook's originator is its OWN registrant (alice), never bob's triggering write: {b}"
-    );
+    let saw: serde_json::Value = serde_json::from_str(&b).unwrap_or_else(|_| panic!("hookwitness body: {b}"));
+    let (h_subj, h_inv) = ident(saw["saw"].as_str().unwrap_or_else(|| panic!("the hook recorded nothing: {b}")));
+    // What an alice-owned verb reads for alice and for bob, from a plain probe.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=hkref/{id}:where&kind=function&lang=text/javascript&invoker=1&exec=public",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, by_alice) = get_as(&st, "/v1/hkref/x1:where", &alice).await;
+    let (_, by_bob) = get_as(&st, "/v1/hkref/x1:where", &bob).await;
+    assert_eq!(h_subj, ident(&by_alice).0, "the hook runs as its owner");
+    assert_eq!(h_inv, h_subj, "the hook's originator is its OWN registrant");
+    assert_ne!(h_inv, ident(&by_bob).0, "never bob's triggering write");
+    crate::tests::test_support::assert_pairwise_shape(h_inv.as_deref().unwrap_or(""), "alice", "the registrant as originator");
 }
 
 #[tokio::test]
@@ -13959,10 +14070,15 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/frmu:ungrantedCaller", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, d_direct) = get_as(&st, "/v1/frm/x1:granted", &dave).await;
+    let (_, b_direct) = get_as(&st, "/v1/frm/x1:granted", &bob).await;
     assert_eq!(
-        b, r#"{"subj":"dave","inv":"bob"}"#,
+        ident(&b),
+        (ident(&d_direct).0, ident(&b_direct).1),
         "a granted callee reads the originator regardless of its caller's own grant"
     );
+    crate::tests::test_support::assert_pairwise_shape(ident(&b).1.as_deref().unwrap_or(""), "bob", "the originator");
+    assert_ne!(ident(&b).0, ident(&b).1, "the invoker is the real caller, not the frame's subject");
 
     // (b) The converse: an UNGRANTED callee composed into by a GRANTED caller
     // still reads none — a caller's own grant does not extend to its callee.
@@ -13986,10 +14102,9 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, b) = get_as(&st, "/v1/frmg:grantedCaller", &bob).await;
-    assert_eq!(
-        b, r#"{"subj":"dave","inv":null}"#,
-        "an ungranted callee reads none even under a granted caller"
-    );
+    let (u_subj, u_inv) = ident(&b);
+    assert_eq!(u_subj, ident(&d_direct).0, "the callee still runs as dave");
+    assert_eq!(u_inv, None, "an ungranted callee reads none even under a granted caller");
 }
 
 #[tokio::test]
@@ -14013,10 +14128,15 @@ async fn invoker_resolves_through_accessor_dispatch() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/acc3/x1", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, a_direct) = get_as(&st, "/v1/acc3/x1:get", &alice).await;
+    let (_, b_direct) = get_as(&st, "/v1/acc3/x1:get", &bob).await;
     assert_eq!(
-        b, r#"{"subj":"alice","inv":"bob"}"#,
+        ident(&b),
+        (ident(&a_direct).0, ident(&b_direct).1),
         "accessor dispatch still resolves the frame originator"
     );
+    assert_ne!(ident(&b).0, ident(&b).1, "the originator is bob, the frame is alice's");
+    crate::tests::test_support::assert_pairwise_shape(ident(&b).1.as_deref().unwrap_or(""), "bob", "the originator");
 }
 
 #[tokio::test]
@@ -14502,7 +14622,7 @@ async fn py_caller_identity() {
 
     let (s, b) = post_as(&st, "/v1/pid:who", &alice, b"who").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b, "alice");
+    assert_eq!(b, crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "caller.subject() is the owner-keyed pairwise name (ADR-0173 D4)");
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"anon").await;
     assert_eq!(b, "False"); // Python str(False)
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"roles").await;
@@ -14510,7 +14630,7 @@ async fn py_caller_identity() {
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"groups").await;
     assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"dept").await;
-    assert_eq!(b, "eng");
+    assert_eq!(b, "<none>", "claim() withholds a token claim unless it is on RESTACT_IDENTITY_CLAIMS (ADR-0173 D5)");
 
     // Anonymous caller through the Python bridge.
     let (_, b) = post(&st, "/v1/pid:who", b"who").await;
@@ -16109,12 +16229,13 @@ async fn self_path_is_unchanged_by_runs_as_owner() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = get_as(&st, "/v1/rao/x1:where", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(
-        b, r#"{"p":"rao/x1","as":"alice"}"#,
-        "runs-as-owner rewrites the principal; the bound object is untouched"
-    );
-    let (_, b) = get_as(&st, "/v1/rao/x2:where", &alice).await;
-    assert_eq!(b, r#"{"p":"rao/x2","as":"alice"}"#);
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["p"], "rao/x1", "runs-as-owner rewrites the principal; the bound object is untouched");
+    let (_, b2) = get_as(&st, "/v1/rao/x2:where", &alice).await;
+    let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(v2["p"], "rao/x2");
+    assert_eq!(v["as"], v2["as"], "bob's call runs as the owner: the name alice reads for herself");
+    assert_eq!(v["as"].as_str().unwrap_or(""), crate::tests::test_support::pw(st.store.as_ref(), "alice", "alice"), "the frame's subject");
 }
 
 #[tokio::test]
@@ -17919,10 +18040,9 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
 #[tokio::test]
 async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     const PLANTED: &str = "sk_live_HTTP_FIXTURE_SENTINEL";
-    let dir = std::env::temp_dir().join(format!("restact-egress-t21-{}", std::process::id()));
-    crate::secrets::test_dirs::create_private_dir(&dir);
-    let file = dir.join("secrets.json");
-    let _ = std::fs::remove_file(&file);
+    // Removed on drop.
+    let tmp = crate::secrets::test_dirs::private_tempdir();
+    let file = tmp.path().join("secrets.json");
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
     crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
         .expect("plant the secret");
@@ -17996,7 +18116,6 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
         !body.contains(PLANTED),
         "D7: the value must not appear in anything the caller sees: {body}"
     );
-    let _ = std::fs::remove_file(&file);
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or
@@ -19461,6 +19580,12 @@ fn rg_event(topic: &str, name: &str, seq: u64) -> crate::events::Event {
     }
 }
 
+/// A hand-made event's seq `n`, counted from `topic`'s floor: a published event is dated after the changes that
+/// precede it, and the authorization floor withholds one at or below a mark.
+fn rg_dated(st: &Arc<AppState>, topic: &str, n: u64) -> u64 {
+    st.exec.replay_floor(topic).unwrap_or(0) + n
+}
+
 fn rg_live_len(st: &Arc<AppState>) -> usize {
     st.regs.live.read().unwrap().len()
 }
@@ -19803,7 +19928,7 @@ async fn delivery_tracks_revocation_and_regrant() {
     let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    let ev = |seq| rg_event("alice/shared", "onChange", rg_dated(&st, "alice/shared", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
     st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
@@ -19982,7 +20107,7 @@ async fn delivery_tracks_anchor_policy_changes() {
     let (s, b) = rg_subscribe(&st, &bob, "alicews/doc", "bobw:mark", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    let ev = |seq| rg_event("alicews/doc", "onChange", seq);
+    let ev = |seq| rg_event("alicews/doc", "onChange", rg_dated(&st, "alicews/doc", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
     st.regs.firings_idle().await;
     rg_put(&st, "alicews", &alice, "a2", Some(shut)).await;
@@ -20089,7 +20214,7 @@ async fn events_after_delete_and_on_recreation_follow_the_new_object() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(delete_as(&st, "/v1/alice/re", &alice).await, StatusCode::NO_CONTENT);
 
-    let ev = |seq| rg_event("alice/re", "onChange", seq);
+    let ev = |seq| rg_event("alice/re", "onChange", rg_dated(&st, "alice/re", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "absent path");
     st.regs.firings_idle().await;
     rg_put(&st, "alice/re", &alice, "2", Some(RG_OWNER_ONLY)).await;
@@ -20164,7 +20289,7 @@ async fn skip_does_not_consume_the_min_gap() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
 
-    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    let ev = |seq| rg_event("alice/shared", "onChange", rg_dated(&st, "alice/shared", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "revoked: skipped");
     st.regs.firings_idle().await;
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
@@ -20985,7 +21110,7 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
     st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "1", "member's schedule firing landed");
     let ev = |topic: &str, seq: u64| crate::events::Event {
-        seq,
+        seq: rg_dated(&st, topic, seq),
         topic: topic.into(),
         name: "say".into(),
         data: "hi".into(),
@@ -26511,8 +26636,8 @@ async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))
@@ -28266,7 +28391,7 @@ mod gap_669 {
         assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
         let _ = sse_drain(&mut alice_stream, 300).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        st.event_bus.signal_gap(7, 0);
+        st.event_bus.signal_gap(0);
         let a = read_until(&mut alice_stream, "event: gap").await;
         assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
         let b = sse_drain(&mut bob_stream, 1500).await;
@@ -28289,7 +28414,7 @@ mod gap_669 {
         assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut gone, 300).await;
         let _ = sse_drain(&mut ok, 300).await;
-        st.event_bus.signal_gap(4, 0);
+        st.event_bus.signal_gap(0);
         let c = read_until(&mut ok, "event: gap").await;
         assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
         let g = sse_drain(&mut gone, 1500).await;
@@ -28308,7 +28433,7 @@ mod gap_669 {
         tracing::callsite::rebuild_interest_cache();
         let st = fresh_state();
         crate::registrations::spawn_subscription_loop(st.clone());
-        st.event_bus.signal_gap(5, 0);
+        st.event_bus.signal_gap(0);
         let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
             layer.events().into_iter().any(|e| {
                 e.level == "WARN"
@@ -31482,8 +31607,9 @@ async fn accessor_advisory_under_process_isolation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = WasmtimeExecutor::new(store).expect("executor");
-    let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
         .expect("process executor");
+    pe.set_confinement(None);
     let st = mk_state(Arc::new(pe), Some(TEST_SECRET.to_vec()), Default::default());
     let (alice, _) = alice_bob();
     let a = Some(alice.as_str());
@@ -31506,7 +31632,9 @@ mod route_executor_quota {
     /// the parent, so only the delegation to the in-process executor is under test.
     fn route_for(exec: WasmtimeExecutor, requester: crate::auth::Principal, process: bool) -> crate::RouteExecutor {
         let exec: Arc<dyn crate::executors::Executor> = if process {
-            Arc::new(crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor"))
+            let mut pe = crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor");
+            pe.set_confinement(None);
+            Arc::new(pe)
         } else {
             Arc::new(exec)
         };

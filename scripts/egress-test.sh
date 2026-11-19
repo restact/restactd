@@ -26,6 +26,9 @@
 #       an ECHOING origin's laundering attempt is caught live by the D7.1 scrub
 #       (I2) — the positive-control pair, `$MARKER` absent + `[redacted:secret]`
 #       present, so the assertion dies with the mechanism;
+#   (4b) a verb's own writes meet the same rules inside a worker: a create under the connector prefix is
+#       refused born-governed and the secrets mount's `value` is refused, on both backends (the parent
+#       hands a worker the resolved prefix and mount pattern, never the settings);
 #   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
 #       the origin itself answers with (reachable, under `pathPrefixes`, M1), a
 #       path outside `pathPrefixes`, an unreadable connector.
@@ -75,6 +78,9 @@ ALICE=$(jwt alice); BOB=$(jwt bob)
 MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+# The isolation legs boot under RESTACT_ISOLATION=process; macOS has no Landlock, so the shared rule passes `off` there.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/confinement-default.sh"
+confinement_apply
 run_dir_init egress
 HOST_PID=""
 stop_host() { [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; HOST_PID=""; }
@@ -153,7 +159,7 @@ start_host() { # $1 = extra env assignments (as a string), $2 = isolation
   printf '{}' > "$SECRETS"; chmod 600 "$SECRETS"
   HOST_LOG="$HDIR/host.log"
   env RESTACT_BIND="127.0.0.1:$PORT" RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
-      RESTACT_DEMO_NATIVE=1 RESTACT_POLICY_INHERITANCE=1 \
+      RESTACT_DEMO_NATIVE=1 RESTACT_POLICY_INHERITANCE=1 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
       RESTACT_SECRETS_URL="file:$SECRETS" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       $1 ${2:+RESTACT_ISOLATION=process} \
       "$HOST_BIN" >"$HOST_LOG" 2>&1 &
@@ -165,6 +171,7 @@ start_host() { # $1 = extra env assignments (as a string), $2 = isolation
   return 1
 }
 
+JS_RUNNER="$ROOT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
 EGRESS_ENV="RESTACT_EGRESS_ALLOW=localhost:$ORIGIN_PORT RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX=ws/{ws}/connectors"
 
 # ---- (2) the D8 interlock: both halves are FATAL ----------------------------
@@ -266,6 +273,32 @@ JSON
   code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/api" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d "$conn")
   chk "$LABEL: a born-governed connector is created" "$code" "201"
+
+  # ---- (4b) a verb's writes under the same rules, in a worker too -----------
+  # The worker has neither RESTACT_EGRESS_* nor RESTACT_SECRETS_*: it is handed the resolved connector prefix
+  # and mount pattern, so a verb's create under the prefix is still refused and the mount's value stays
+  # unwritable. A hand-over that is dropped makes both writes succeed on the isolation leg only.
+  if [ -f "$JS_RUNNER" ]; then
+    curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
+    for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")'; do
+      curl -gs -o /dev/null -X POST "http://$B/v1/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
+        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
+    done
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:birth" -H "Authorization: Bearer $ALICE")
+    has "$LABEL: a verb's create under the connector prefix is refused born-governed" "$resp" "connector-birth-ungoverned"
+    has "$LABEL: ... with status 422" "$resp" "HTTP:422"
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/connectors/evil" -H "Authorization: Bearer $ALICE")
+    chk "$LABEL: ... and the object stays absent" "$code" "404"
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:mount" -H "Authorization: Bearer $ALICE")
+    has "$LABEL: a verb's write of the mount's value is refused" "$resp" "HTTP:403"
+    has "$LABEL: ... naming the secrets mount" "$resp" "reserved on the secrets mount"
+    resp=$(curl -s "http://$B/v1/ws/1/secrets/key" -H "Authorization: Bearer $ALICE")
+    hasnt "$LABEL: ... and the planted value is not stored" "$resp" "planted"
+  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
+    bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
+  else
+    echo "  (skip) $LABEL: the JavaScript runner is not built"
+  fi
 
   # ---- (4) the credentialed round trip -------------------------------------
   : > "$ORIGIN_LOG"

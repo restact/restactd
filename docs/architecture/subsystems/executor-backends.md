@@ -10,6 +10,8 @@ sources:
   - path: host/src/compile_cache/slots.rs
   - path: host/src/compile_cache/markers.rs
   - path: host/src/boot.rs
+  - path: host/src/confine.rs
+  - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -20,11 +22,13 @@ sources:
   - path: host/src/webhook_replay.rs
   - path: host/src/webhook_replay_fs.rs
   - path: spec/decisions/0019-process-isolation-backend.md
+  - path: spec/decisions/0177-worker-confinement-under-process-isolation.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
   - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
   - path: scripts/isolation-test.sh
   - path: scripts/conformance-test.sh
   - path: scripts/postgres-test.sh
+  - path: host/src/identity.rs
 ---
 
 # Executor and store backends
@@ -42,7 +46,10 @@ execution. Two implementations exist, and **every observable behavior must hold 
   requires another token until it has one), and the parent sends that set to the worker in
   `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
-  paragraph of [http-verbs](http-verbs.md). Embedder
+  paragraph of [http-verbs](http-verbs.md).
+  A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and
+  refuses to run if it cannot. The parent removes any inherited `RESTACT_WORKER_DUMPABLE` and sets it
+  on a worker only when its own `RESTACT_PARENT_DUMPABLE` is true. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
@@ -58,10 +65,42 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
   A stream opened when the log head cannot be read is refused `503`.
 
+  **A worker's environment** is built by `worker_command` with `env_clear`, then filled from three places: the
+  allowlist (`WORKER_INHERITED`, plus `WORKER_INHERITED_PG` for a PostgreSQL parent), the variables the command sets
+  itself (the data directory, delegation, the ancestry guard, the object and storage caps, the WASI caps) and the
+  parent's trace parent. Values a worker needs but whose settings it must not hold travel in `WireRequest`: the
+  resolved connector prefix and secrets mount pattern, which the worker installs on its engine before it runs the
+  verb, so the born-governed and mount rules decide the same way in both backends. The worker re-runs
+  `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
+  `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
+  over nor listed as parent-only with a reason.
+
+  **A worker's confinement** (ADR-0177, `confine.rs`, `confine/socket_filter.rs`) is decided once at boot and handed
+  to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
+  `Undecided`, which a worker refuses, so an embedder that never decides gets no unconfined worker. Boot builds the plan from
+  the configuration (`boot::plan_worker_confinement`): the store directory `<data-dir>/store` or, on PostgreSQL, the URL's port
+  plus the resolver, TLS and password files it names; the compile-cache root; the binary a worker re-execs as its compile
+  child; the system library paths; `/proc` read-only; `/dev/null` and `/dev/urandom`. A secret path (the secrets files,
+  the cache key file, `identity.key` and `identity.key-id` at the data-directory root) under any of those grants refuses
+  boot. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
+  refuses, `best-effort` drops the socket filter and then the whole plan with a warning, `off` skips all of it. The boot
+  line names the Landlock ABI, the rights that are on and what stays open.
+
+  A worker runs this sequence while it is still single-threaded: `PR_SET_PDEATHSIG`, `oom_score_adj` 1000 (written
+  first, since a non-dumpable process cannot write its own), non-dumpable, reading the request, a strict check that its
+  parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
+  `socket()` filter on every thread. The
+  data-directory lock is close-on-exec, like every descriptor the server opens, and startup marks every inherited
+  descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
+  filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
+  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
+  killed by the filter's architecture check, which no code in the worker reaches. The compile child a worker spawns gets
+  its own domain from the same decision (`worker_child_domain`; see [compile-cache](compile-cache.md)).
+
   **A worker's cache-miss compile** runs in the memory-capped compile child, never in the worker. The parent hands
   the worker its resolved compile limits, the pool size, its instance id and the request's deadline in `WireRequest`
-  (`compile`), and `worker_command` removes every `RESTACT_COMPILE_*` variable, so the worker's own environment
-  decides none of it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
+  (`compile`), and the worker's own environment decides none of it: `worker_command` starts from an empty
+  environment, so no `RESTACT_COMPILE_*` variable reaches it. The worker's compile child is its own binary (`/proc/self/exe`). The pool is one per
   isolation host: at boot the parent makes a random instance id and the directories `slots/<id>/` and `refused/<id>/`
   under the compile-cache root, and holds an exclusive lock on `slots/<id>/alive` for its life. The parent's
   scheduler and every worker take one of the `compile-<i>.lock` files in that directory before a compile (a
@@ -73,7 +112,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
   **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
   boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`
-  (512 MiB when the field is absent); `worker_command` removes the variable from the worker's environment. The worker
+  (512 MiB when the field is absent); the worker's environment allowlist does not name the variable, so a value the parent holds never reaches it. The worker
   builds its cache from the wired value without the floor check, with one key (the request's principal), so the same
   charge rule bounds what one request's tree keeps loaded. The parent itself retains only the pinned runners and the
   data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
@@ -120,6 +159,11 @@ class, because a killed worker cannot report what it wrote.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
 
+**Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
+order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index
+`object_attrs_parent_path` (migration 0021) over keys of at most 1,024 bytes. Store-parity tests pin that every store
+returns the same children in the same order.
+
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
@@ -144,3 +188,13 @@ own cap is tested before the host's, and an identity already present answers bef
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
+
+## Identity under isolation (ADR-0173)
+
+The worker computes pairwise subjects itself with the same `identity::Host` code as the in-process backend, because it
+meets frames of owners the parent cannot know in advance. `WireRequest` carries the identity key (`identity_key_b64`,
+on stdin like the compile-cache key, never in the environment), `identity_disclose_real` and `identity_claims`; the key
+is absent when the host discloses, and the worker never loads it from the store. A request without these fields fails
+closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `<data-dir>/identity.key`, beside
+`store/` because only the parent reads it, and `store/identity.key-id` on the filesystem, the `host_keys` rows on PostgreSQL). A store that
+holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set. The store also records the identity mode (`store/identity.mode`, a PostgreSQL `identity_mode` row); data written under a mode that differs from the configured one refuses until `restactd identity-key mode` runs.

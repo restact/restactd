@@ -129,11 +129,11 @@ impl Fx {
         let r = &self.root;
         let g = self.gate();
         // Each verb reads the gate mid-run: the store parks that read.
-        self.deploy(&self.alice, &format!("{r}/{{id}}:go"), &format!(r#"function invoke(i){{ obj.set("k","by-"+caller.subject()); obj.getAt("{g}","x"); return "ok"; }}"#), None).await;
+        self.deploy(&self.alice, &format!("{r}/{{id}}:go"), &format!(r#"function invoke(i){{ obj.set("k","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), None).await;
         self.deploy(
             &self.alice,
             &format!("{r}/{{id}}:once"),
-            &format!(r#"function invoke(i){{ obj.set("once","by-"+caller.subject()); obj.getAt("{g}","x"); return "ok"; }}"#),
+            &format!(r#"function invoke(i){{ obj.set("once","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#),
             Some(r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#),
         )
         .await;
@@ -160,7 +160,7 @@ impl Fx {
         self.deploy(
             &self.alice,
             &format!("{r}/{{id}}:assign"),
-            &format!(r#"function invoke(i){{ obj.set("slot","by-"+caller.subject()); obj.getAt("{g}","x"); return "ok"; }}"#),
+            &format!(r#"function invoke(i){{ obj.set("slot","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#),
             Some(r#"[{"name":"slot","acl":{"read":["public"],"write":["prop:assignee"]}}]"#),
         )
         .await;
@@ -432,12 +432,12 @@ enum Fault {
 impl Fx {
     async fn deploy_fault_verbs(&self) {
         let (r, g) = (&self.root, self.gate());
-        self.deploy(&self.alice, &format!("{r}/{{id}}:shr"), &format!(r#"function invoke(i){{ obj.set("cnt","by-"+caller.subject()); obj.getAt("{g}","x"); return "ok"; }}"#), Some(r#"[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]"#)).await;
+        self.deploy(&self.alice, &format!("{r}/{{id}}:shr"), &format!(r#"function invoke(i){{ obj.set("cnt","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), Some(r#"[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]"#)).await;
         // `fgn` buffers the foreign write and then parks (atomic consistency commits it on return).
         // `fgw` parks first: a conditional-consistency `set-at` writes through at the call, so the
         // fault must be armed during the hold, before the write runs.
-        self.deploy(&self.alice, &format!("{r}/{{id}}:fgn"), &format!(r#"function invoke(i){{ obj.setAt("{r}/foreign","k","by-"+caller.subject()); obj.getAt("{g}","x"); return "ok"; }}"#), None).await;
-        self.deploy(&self.alice, &format!("{r}/{{id}}:fgw"), &format!(r#"function invoke(i){{ obj.getAt("{g}","x"); obj.setAt("{r}/foreign","k","by-"+caller.subject()); return "ok"; }}"#), None).await;
+        self.deploy(&self.alice, &format!("{r}/{{id}}:fgn"), &format!(r#"function invoke(i){{ obj.setAt("{r}/foreign","k","by-bob"); obj.getAt("{g}","x"); return "ok"; }}"#), None).await;
+        self.deploy(&self.alice, &format!("{r}/{{id}}:fgw"), &format!(r#"function invoke(i){{ obj.getAt("{g}","x"); obj.setAt("{r}/foreign","k","by-bob"); return "ok"; }}"#), None).await;
     }
 
     /// Hold `verb` on `path` inside its invocation; `arm` injects the fault once it is held;

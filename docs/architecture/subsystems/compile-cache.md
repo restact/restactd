@@ -14,10 +14,12 @@ sources:
   - path: host/src/worker.rs
   - path: host/src/process_exec.rs
   - path: host/cwasm/src/lib.rs
+  - path: host/cwasm/src/inherited_fds.rs
   - path: host/src/wasm_exec/lifecycle.rs
   - path: host/src/wasm_exec/component_count.rs
   - path: host/src/boot.rs
   - path: spec/decisions/0119-verified-compile-cache.md
+  - path: spec/decisions/0177-worker-confinement-under-process-isolation.md
   - path: spec/decisions/0172-runtime-bound-on-the-disk-compile-cache.md
 ---
 
@@ -27,7 +29,7 @@ sources:
 (`Component::from_binary`, ADR-0119). Around it are two layers.
 
 **The sealed cache.** `restact-cwasm` (`host/cwasm`) seals a serialized artifact under an HMAC key and opens it
-only after the tag verifies; it holds the workspace's one `unsafe` call. An entry is `RACWCC2\n`, the tag, a
+only after the tag verifies; it holds the workspace's two reviewed `unsafe` sites: that open, and the startup step that marks inherited descriptors close-on-exec (`inherited_fds.rs`). An entry is `RACWCC2\n`, the tag, a
 two-byte census length, the census (at most 1,024 bytes) and the artifact. The tag covers the header, a versioned label, an engine
 fingerprint, the SHA-256 of the component bytes, the length, the census and the artifact. `seal` hands its own
 serialization to a census closure and refuses the entry when the closure refuses; `open` runs an admit closure on the
@@ -39,7 +41,14 @@ entry under a second key in place, and only after the first tag verified.
 **The compile child.** A compile in a serving host runs in a re-executed copy of the binary (the running binary, or the one an embedder
 names with `HostBuilder::compile_child_exe`; `compile_child.rs`, entered first in `run()` when `RESTACT_COMPILE_CHILD` is set). The child sets its own limits
 before it reads the module: parent-death signal, first place for the OOM killer, `RLIMIT_DATA` as the memory
-ceiling, `RLIMIT_CPU`, no core dump, not dumpable. It runs the function count, compiles, refuses an artifact over
+ceiling, `RLIMIT_CPU`, no core dump, not dumpable. Once it has read the request header and opened its own memory map, and before it reads the module, it
+applies a Landlock domain that grants no path: it can open nothing further, takes no TCP at ABI 4 and newer and gets the
+signal and abstract-socket scopes at ABI 6 and newer (`ChildDomain` in the request header, `restrict_to_open_files`).
+The domain mode is `required` under process isolation unless the operator sets `RESTACT_WORKER_CONFINEMENT` otherwise;
+in-process it is best-effort, and only an explicit `off` removes it. A failed `required` apply exits the child with 8,
+and a memory map that cannot be read exits it with 9. Not covered: MPTCP, UDP and SCTP, since the seccomp filter is the
+worker's and the server's own compile child has none. A worker's child follows the worker's decision (`Apply` is `required`,
+`Skip` is off, `Undecided` is `required`). It runs the function count, compiles, refuses an artifact over
 the 64 MiB artifact cap, takes the census of its artifact and refuses a component charged above the ceiling (reason
 byte 6, `charge`; ADR-0168), seals under a key made for that one compile and writes one frame. A sealed entry may be
 1,066 bytes longer than the artifact cap, and every length check of one adds that. The parent reads the

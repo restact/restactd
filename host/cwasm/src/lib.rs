@@ -6,7 +6,11 @@
 //! SHA-256 of the component bytes, `LEN`, the census and the artifact (ADR-0168). [`open`] checks the whole
 //! entry in memory, in constant time, lets the host admit the census, and only then hands those SAME artifact
 //! bytes to wasmtime's deserializer. The crate does no file
-//! I/O: the host reads and writes entries.
+//! I/O: the host reads and writes entries. The second reviewed `unsafe` site is the
+//! inherited-descriptor step in [`inherited_fds`] (ADR-0119 D7).
+
+#[cfg(unix)]
+pub mod inherited_fds;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -260,7 +264,7 @@ pub fn open<E: fmt::Display>(
     Ok((component, body.census.to_vec()))
 }
 
-/// The workspace's one `unsafe` call (ADR-0119 D7).
+/// One of the workspace's two reviewed `unsafe` sites (ADR-0119 D7): the compiled-component loader.
 #[allow(unsafe_code)]
 fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, Error> {
     // SAFETY: `Component::deserialize` requires bytes produced by a compatible

@@ -712,14 +712,27 @@ if [ -f "$RUNNER" ]; then
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
   check_code_any "js deep recursion bounded -> 507" "507" --max-time 10 "$B/v1/jr:rec?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
-  # A JS heap bomb is contained and the host survives it: an unbounded allocation is a catchable
-  # `out of memory` -> 422 script-error, not a host trap. The catching bomb below pins the engine's
-  # own 24 MiB cap: the host's wasm limiter alone would let it reach about 30 chunks at the default
-  # memory and all 64 at mem_mb=128.
-  check_code "deploy jm:heap (unbounded allocation)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "UNBOUNDED-"+a.length; }' "$M?verb=jm:heap&kind=function&lang=text/javascript&$WALL"
-  check_code "js heap bomb contained -> 422"         422 --max-time 30 "$B/v1/jm:heap?input=x"
-  check_body "js heap bomb is a catchable OOM"       "out of memory" --max-time 30 "$B/v1/jm:heap?input=x"
-  check_body "js heap bomb surfaces as script-error" "script-error"  --max-time 30 "$B/v1/jm:heap?input=x"
+  # A JS heap bomb is contained and the host survives it: exhausting the engine's own 24 MiB heap is the
+  # verb's memory limit, 507 `memory-limit` (ADR-0171), at the default memory, mem_mb=128 and mem_mb=16.
+  # The catching bomb below pins the engine's own cap: the host's wasm limiter alone would let it reach
+  # about 30 chunks at the default memory and all 64 at mem_mb=128.
+  BOMBJS='function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "UNBOUNDED-"+a.length; }'
+  check_code "deploy jm:heap (unbounded allocation)" 201 -X POST -H "$JS" --data-binary "$BOMBJS" "$M?verb=jm:heap&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jm:heap128 (unbounded allocation, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$BOMBJS" "$M?verb=jm:heap128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
+  check_code "deploy jm:heap16 (unbounded allocation, mem_mb=16)" 201 -X POST -H "$JS" --data-binary "$BOMBJS" "$M?verb=jm:heap16&kind=function&lang=text/javascript&$WALL&mem_mb=16"
+  for v in jm:heap jm:heap128 jm:heap16; do
+    check_code "js heap bomb is the memory limit at $v -> 507" 507 --max-time 30 "$B/v1/$v?input=x"
+    check_body "js heap bomb at $v is memory-limit"    "memory-limit" --max-time 30 "$B/v1/$v?input=x"
+  done
+  # The text says which bound refused: the runner's cap at the default and 128 MiB, the store limit at 16 MiB.
+  for v in jm:heap jm:heap128; do
+    check_body "js heap bomb at $v names the script heap limit" "script heap limit exceeded" --max-time 30 "$B/v1/$v?input=x"
+  done
+  check_body "js heap bomb at jm:heap16 names the memory limit" "memory limit exceeded" --max-time 30 "$B/v1/jm:heap16?input=x"
+  # A script that only writes the engine's out-of-memory text raised nothing: still its own script-error.
+  check_code "deploy jm:forged (throws the OOM text)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ throw new Error("out of memory"); }' "$M?verb=jm:forged&kind=function&lang=text/javascript&$WALL"
+  check_code "js forged OOM text stays script-error -> 422" 422 --max-time 30 "$B/v1/jm:forged?input=x"
+  check_body "js forged OOM text is script-error"    "script-error" --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   HEAPCAP='function invoke(i){ var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} return "HEAPCAP-"+a.length+"-"; }'
   check_code "deploy jm:cap (catching bomb)"         201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap&kind=function&lang=text/javascript&$WALL"
@@ -1137,6 +1150,11 @@ check_json "who:me world is plugin-identity (scoped)" \
   "any(v['route']=='who:me' and v['verb']['capabilities']['world']=='plugin-identity' for v in d['verbs'])" \
   "$B/.well-known/restact"
 check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-known/restact"
+# ADR-0173: identities are pairwise by default, so the kind token is advertised with caller-identity, the real
+# identity is not, and set-subject (for prop: matchers) is offered.
+check_body "discovery advertises identity-subject-kind" '"identity-subject-kind"' "$B/.well-known/restact"
+check_body "discovery advertises object-set-subject" '"object-set-subject"' "$B/.well-known/restact"
+check_nbody "discovery does not advertise identity-real by default" '"identity-real"' "$B/.well-known/restact"
 # identity.groups() (ADR-0027 addendum): advertised as its own token so a client
 # can probe before depending on it; anonymous has no groups -> empty list.
 check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
@@ -1307,6 +1325,21 @@ else
     done
     check_json "discovery advertises delegated-tokens when signing is possible" \
       "'delegated-tokens' in d['service']['features'] and d['service']['delegation']['revocationLatencySeconds'] == 0" \
+      "$DB/.well-known/restact"
+    # Pairwise caller identity (ADR-0173): an authenticated caller reads a 43-character base64url identifier that is
+    # not its name, a second caller reads another one, and the same caller reads the same one again.
+    curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H "Content-Type: application/json" --data-binary "{}" "$DB/v1/pwspike"   # the default binding mode deploys onto an existing object
+    check_code "deploy who:me for the authenticated identity probe" 201 -X POST -H "Authorization: Bearer $DA" \
+      --data-binary @"$IDP" "$DB/v1/modules?verb=pwspike:me&kind=action&exec=public&$WALL"
+    PW_A="$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/v1/pwspike:me")"
+    PW_B="$(curl -gs -X POST -H "Authorization: Bearer $DBOB" --data-binary whoami "$DB/v1/pwspike:me")"
+    printf '%s' "$PW_A" | grep -Eq '^[A-Za-z0-9_-]{43}$' && ok "authenticated subject is 43 characters of base64url" \
+      || bad "authenticated subject is not a 43-character pairwise identifier (got: $PW_A)"
+    [ "$PW_A" != alice ] && [ "$PW_A" != "$PW_B" ] && [ "$(curl -gs -X POST -H "Authorization: Bearer $DA" --data-binary whoami "$DB/v1/pwspike:me")" = "$PW_A" ] \
+      && ok "pairwise identifiers: stable per caller, different between callers, not the name" \
+      || bad "pairwise identifiers: alice read '$PW_A', bob '$PW_B'"
+    check_json "discovery advertises identity-subject-kind and object-set-subject, not identity-real" \
+      "{'identity-subject-kind','object-set-subject'} <= set(d['service']['features']) and 'identity-real' not in d['service']['features']" \
       "$DB/.well-known/restact"
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
       --data-binary '{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$DB/v1/dgspike/priv"

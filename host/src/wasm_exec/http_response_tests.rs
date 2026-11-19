@@ -385,6 +385,18 @@ fn a_header_value_is_checked_at_the_call_and_a_disposition_is_rebuilt() {
     assert!(cd.starts_with("attachment") && cd.contains("report.csv"), "{cd}");
 }
 
+/// An empty file name is no name: the field is the type alone, and the call leaves no refusal behind.
+#[test]
+fn an_empty_file_name_through_the_setter_sends_the_type_alone() {
+    let e = rig();
+    let r = http_action(&e, "pb/hv");
+    let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), body("x")]));
+    assert_eq!(o.status, 200);
+    assert_eq!(header(&o, "content-disposition"), Some("attachment"));
+    let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"\""), hdr("content-language", "en")]));
+    assert_eq!(header(&o, "content-language"), Some("en"), "a later setter call still works");
+}
+
 // ---- content type ----
 
 #[test]

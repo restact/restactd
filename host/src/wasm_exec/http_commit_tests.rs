@@ -981,8 +981,8 @@ impl crate::events::EventTransport for Recording {
         l.push((t.to_string(), n.to_string()));
         l.len() as u64 + 100
     }
-    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-        (Vec::new(), 0)
+    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+        (Vec::new(), false)
     }
     fn replay_mark(&self) -> Option<(String, u64)> {
         Some(("e".to_string(), 9))
