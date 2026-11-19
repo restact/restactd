@@ -444,6 +444,27 @@ fn a_confined_worker_cannot_read_the_compile_cache_key() {
     assert_eq!(req, format!("read {key}: denied"), "a confined worker must not read the compile-cache key");
 }
 
+/// A verb whose component a confined worker must ask the parent for, because the worker can read nothing under the
+/// cache root: the JS runner is that component. The verb still runs (twice, so the second sees the first's write),
+/// and the root, its key and its entries stay unreadable (ADR-0180).
+#[test]
+fn a_demo_verb_runs_under_isolation_over_the_artifact_query() {
+    let Some(runner) = prerequisites() else { return };
+    let cc_dir = private_tempdir::private_tempdir();
+    let cc = cc_dir.path().join("cc");
+    let cc_s = cc.display().to_string();
+    for path in [cc.join("key").display().to_string(), cc_s.clone()] {
+        let d = private_tempdir::private_tempdir();
+        let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, &path), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
+        assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
+        assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "1".into()), "{}", h.stderr());
+        assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "2".into()), "{}", h.stderr());
+        let want = format!("read {path}: ");
+        let line = h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&want)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()));
+        assert_eq!(line, format!("read {path}: denied"), "a worker that gets its components from the parent needs no right to the cache");
+    }
+}
+
 /// A worker spawns nothing, so it holds no right to read or run the host binary.
 #[test]
 fn a_confined_worker_cannot_read_the_host_binary() {

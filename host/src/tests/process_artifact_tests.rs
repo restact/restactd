@@ -28,6 +28,7 @@ use crate::compile_child::ChildConfig;
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{fs_store_root, FsStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::compile_deploy_tests::{read_lines, script, wat_unique};
 use crate::tests::compile_lazy_tests::stub_exe;
 use crate::wasm_exec::{VerbKind, WasmtimeExecutor};
@@ -81,6 +82,7 @@ struct Rig {
     pe: ProcessExecutor,
     fp: Fingerprint,
     engine: wasmtime::Engine,
+    fault: Option<Arc<FaultStore>>,
 }
 
 fn cache_cfg(dir: &Path) -> CompileCacheConfig {
@@ -94,12 +96,26 @@ impl Rig {
     }
 
     fn build(slots: usize, cache: bool, ceiling: Option<u64>) -> Rig {
+        Rig::build_over(slots, cache, ceiling, false)
+    }
+
+    /// The parent's executor reads blobs through a [`FaultStore`] over the real one.
+    fn faulty() -> Rig {
+        Rig::build_over(1, true, None, true)
+    }
+
+    fn build_over(slots: usize, cache: bool, ceiling: Option<u64>, faulty: bool) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let child_dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         let store = Arc::new(FsStore::open(fs_store_root(dir.path())).unwrap());
-        let mut inner = WasmtimeExecutor::new_with_compile_cache(store.clone(), cache.then(|| cache_cfg(dir.path()))).unwrap();
+        let fault = faulty.then(|| FaultStore::new(store.clone()));
+        let seen: Arc<dyn Store> = match &fault {
+            Some(f) => f.clone(),
+            None => store.clone(),
+        };
+        let mut inner = WasmtimeExecutor::new_with_compile_cache(seen, cache.then(|| cache_cfg(dir.path()))).unwrap();
         let child = ChildConfig::new(stub_exe(child_dir.path())).memory_mb(128).cpu_seconds(2).deadline(Duration::from_secs(120));
         inner.set_compile_mode(crate::compile_child::CompileMode::Child(child));
         inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(slots, 2));
@@ -115,7 +131,7 @@ impl Rig {
         // The child's own engine settings, so its fingerprint is the cache's.
         let engine = crate::compile_child::child_engine(false).expect("engine");
         let fp = Fingerprint::of(&engine);
-        Rig { root: dir.path().join("cc"), _dir: dir, child_dir, out, store, pe, fp, engine }
+        Rig { root: dir.path().join("cc"), _dir: dir, child_dir, out, store, pe, fp, engine, fault }
     }
 
     fn spawned(&self) -> usize {
@@ -635,4 +651,34 @@ fn a_blob_exactly_at_the_cap_is_still_compiled_and_served() {
     assert_eq!(a[0]["fields"]["outcome"], json!("entry"), "a blob of exactly {cap} bytes is served: {}", a[0]["fields"]);
     assert_eq!(r.opens(&r.boot_key(), &bytes, &r.tail(1)), Ok(()));
     assert_eq!(r.spawned(), 1);
+}
+
+/// A store whose blob read fails answers `missing` (the worker maps it like the in-process `Trap` for an unreadable
+/// blob), compiles nothing, and the operator sees one warn.
+#[test]
+fn a_blob_read_error_answers_missing_and_logs_one_warn() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let r = Rig::faulty();
+    let bytes = wat_unique(340);
+    let sha = r.blob(&bytes);
+    let fault = r.fault.as_ref().expect("the faulty rig");
+    fault.fail_get_blob(&sha);
+    r.sends(vec![r.query(1, &sha)]);
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    r.invoke("alice").expect("a read error is an answer, the exchange goes on");
+    assert!(fault.injected() > 0, "the armed read error fired, so this cell is not vacuous");
+    let a = r.answers();
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!((a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()), (json!(true), json!("missing")), "{a:?}");
+    assert_eq!(a[0]["tail_len"], json!(0));
+    assert_eq!(r.spawned(), 0, "nothing compiled");
+    assert!(!r.entry_path(&sha).exists(), "nothing stored");
+    let warns: Vec<_> = layer
+        .events()
+        .into_iter()
+        .filter(|e| e.level == "WARN" && e.fields.values().any(|v| v.contains("could not be read")))
+        .collect();
+    assert_eq!(warns.len(), 1, "one warn names the unreadable blob: {:?}", layer.events());
+    assert!(!warns[0].fields.values().any(|v| v.contains("alice")), "and names no principal: {warns:?}");
 }

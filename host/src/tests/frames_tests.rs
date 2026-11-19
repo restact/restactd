@@ -1012,3 +1012,203 @@ fn a_query_while_the_answer_caps_are_zero_is_refused_and_nothing_reaches_the_wor
         assert!(got.is_empty(), "{kind:?}: an answer reached the worker");
     }
 }
+
+// ---------------------------------------------------------------------------------------------- the worker's ask
+
+/// The worker's side of the exchange (ADR-0180 D2): `AskChannel::new(reader, writer, answer_cap)` over the
+/// worker's stdin and stdout, and `ask(&self, kind, body) -> Result<DecodedAnswer, FrameError>`: one query
+/// outstanding, a `Query` frame written, frames read until the `Answer` that carries its id. The free
+/// `frames::ask` is a thin wrapper over a stdio instance of it.
+use crate::frames::AskChannel;
+
+/// What the scripted parent does with each query it reads off the worker's writes.
+#[derive(Clone, Copy)]
+enum Parent {
+    /// An `ok:true` answer for the query's id, echoing its `sha` as a field and carrying `tail`.
+    Echo,
+    /// An answer for the wrong id.
+    WrongId,
+    /// A frame of this type instead of an answer.
+    Frame(FrameType),
+    /// An `ok:false` answer for the query's id.
+    Fault,
+    /// An answer header that claims this payload length, and nothing after it.
+    Oversize(u32),
+}
+
+/// The worker's writes, shared so a test can read them back.
+#[derive(Clone, Default)]
+struct Wire(Arc<Mutex<Vec<u8>>>);
+impl Write for Wire {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A reader that plays the parent: each time it runs dry it parses the next query the worker wrote, and
+/// yields the answer `how` says. With no unanswered query it is at EOF, as a parent that closed would be.
+struct Scripted {
+    wire: Wire,
+    seen: usize,
+    out: Cursor<Vec<u8>>,
+    how: Parent,
+    tail: Vec<u8>,
+}
+impl Read for Scripted {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.out.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let written = self.wire.0.lock().unwrap().clone();
+            let mut rest = Cursor::new(&written[self.seen..]);
+            let Ok(f) = read_frame(&mut rest, cap(1 << 20)) else { return Ok(0) };
+            self.seen += rest.position() as usize;
+            assert_eq!(f.ty, FrameType::Query, "the worker writes only queries");
+            let q = decode_query(&f.payload).unwrap();
+            let mut bytes = Vec::new();
+            match self.how {
+                Parent::Echo | Parent::WrongId => {
+                    let id = if matches!(self.how, Parent::WrongId) { q.id + 1 } else { q.id };
+                    let fields = json!({"outcome": "entry", "sha": q.body["sha"].clone()});
+                    let a = encode_answer(Answer::Ok { id, fields, tail: Arc::from(self.tail.clone()) }, 1 << 20).unwrap();
+                    write_frame(&mut bytes, FrameType::Answer, &a.to_vec()).unwrap();
+                }
+                Parent::Fault => {
+                    let a = encode_answer(Answer::Err { id: q.id, code: "internal".into() }, 1 << 20).unwrap();
+                    write_frame(&mut bytes, FrameType::Answer, &a.to_vec()).unwrap();
+                }
+                Parent::Frame(ty) => write_frame(&mut bytes, ty, b"{}").unwrap(),
+                Parent::Oversize(len) => bytes = header(len + 1, FrameType::Answer.byte()),
+            }
+            self.out = Cursor::new(bytes);
+        }
+    }
+}
+
+fn channel(how: Parent, tail: &[u8], answer_cap: usize) -> (AskChannel<Scripted, Wire>, Wire) {
+    let wire = Wire::default();
+    let reader = Scripted { wire: wire.clone(), seen: 0, out: Cursor::new(Vec::new()), how, tail: tail.to_vec() };
+    (AskChannel::new(reader, wire.clone(), answer_cap), wire)
+}
+
+fn sha_body(n: u8) -> serde_json::Value {
+    json!({"sha": format!("{n:02x}").repeat(32), "fp": "ab".repeat(32)})
+}
+
+#[test]
+fn an_ask_writes_one_query_and_returns_the_answer_with_its_id_and_tail() {
+    let (ch, wire) = channel(Parent::Echo, b"ENTRY-BYTES", 1 << 20);
+    let got = ch.ask(QueryKind::Artifact, &sha_body(1)).expect("the matching answer");
+    let DecodedAnswer::Ok { fields, tail, .. } = got else { panic!("expected ok:true: {got:?}") };
+    assert_eq!(fields["outcome"], "entry");
+    assert_eq!(fields["sha"], sha_body(1)["sha"], "the answer is the one to this query");
+    assert_eq!(tail, b"ENTRY-BYTES", "the tail comes back intact");
+    let written = wire.0.lock().unwrap().clone();
+    let mut r = Cursor::new(&written);
+    let f = read_frame(&mut r, cap(1 << 20)).unwrap();
+    assert_eq!(f.ty, FrameType::Query, "the worker wrote a query frame");
+    let q = decode_query(&f.payload).unwrap();
+    assert_eq!((q.kind, q.body["sha"].clone(), q.body["fp"].clone()), (QueryKind::Artifact, sha_body(1)["sha"].clone(), sha_body(1)["fp"].clone()));
+    assert_eq!(r.position() as usize, written.len(), "and nothing else");
+}
+
+#[test]
+fn successive_asks_carry_distinct_ids_and_each_gets_its_own_answer() {
+    let (ch, wire) = channel(Parent::Echo, b"", 1 << 20);
+    for n in 1..=3u8 {
+        let DecodedAnswer::Ok { fields, .. } = ch.ask(QueryKind::Artifact, &sha_body(n)).expect("answered") else { panic!("ok") };
+        assert_eq!(fields["sha"], sha_body(n)["sha"], "ask {n}");
+    }
+    let written = wire.0.lock().unwrap().clone();
+    let mut r = Cursor::new(&written);
+    let mut ids = Vec::new();
+    while (r.position() as usize) < written.len() {
+        ids.push(decode_query(&read_frame(&mut r, cap(1 << 20)).unwrap().payload).unwrap().id);
+    }
+    let mut uniq = ids.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    assert_eq!((ids.len(), uniq.len()), (3, 3), "three queries, three ids: {ids:?}");
+}
+
+#[test]
+fn concurrent_asks_never_interleave_and_each_thread_gets_its_own_answer() {
+    let (ch, wire) = channel(Parent::Echo, b"", 1 << 20);
+    let ch = Arc::new(ch);
+    let hs: Vec<_> = (0..8u8)
+        .map(|n| {
+            let ch = ch.clone();
+            std::thread::spawn(move || match ch.ask(QueryKind::Artifact, &sha_body(n)).expect("answered") {
+                DecodedAnswer::Ok { fields, .. } => assert_eq!(fields["sha"], sha_body(n)["sha"], "thread {n} got another thread's answer"),
+                other => panic!("{other:?}"),
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    let written = wire.0.lock().unwrap().clone();
+    let mut r = Cursor::new(&written);
+    let mut n = 0;
+    while (r.position() as usize) < written.len() {
+        read_frame(&mut r, cap(1 << 20)).expect("every write is a whole frame");
+        n += 1;
+    }
+    assert_eq!(n, 8);
+}
+
+#[test]
+fn an_ok_false_answer_is_returned_for_the_caller_to_trap_not_an_error_of_the_channel() {
+    let (ch, _) = channel(Parent::Fault, b"", 1 << 20);
+    match ch.ask(QueryKind::Artifact, &sha_body(1)) {
+        Ok(DecodedAnswer::Err { code, .. }) => assert_eq!(code, "internal"),
+        other => panic!("a protocol-fault answer is data: {other:?}"),
+    }
+}
+
+#[test]
+fn an_answer_for_another_id_is_an_error() {
+    let (ch, _) = channel(Parent::WrongId, b"", 1 << 20);
+    assert!(ch.ask(QueryKind::Artifact, &sha_body(1)).is_err(), "one query is outstanding, so another id is a fault");
+}
+
+#[test]
+fn a_frame_that_is_not_an_answer_is_an_error() {
+    for ty in [FrameType::Reply, FrameType::Request, FrameType::Query] {
+        let (ch, _) = channel(Parent::Frame(ty), b"", 1 << 20);
+        assert!(ch.ask(QueryKind::Artifact, &sha_body(1)).is_err(), "a {ty:?} frame where an answer belongs");
+    }
+}
+
+#[test]
+fn eof_before_the_answer_is_an_error() {
+    let wire = Wire::default();
+    let ch = AskChannel::new(Cursor::new(Vec::new()), wire, 1 << 20);
+    assert!(ch.ask(QueryKind::Artifact, &sha_body(1)).is_err());
+}
+
+#[test]
+fn an_answer_over_the_cap_is_refused_from_its_header_alone() {
+    let cap_bytes = 4096;
+    let (ch, _) = channel(Parent::Oversize(cap_bytes as u32 + 1), b"", cap_bytes);
+    match ch.ask(QueryKind::Artifact, &sha_body(1)) {
+        Err(FrameError::TooLarge { ty: FrameType::Answer, .. }) => {}
+        other => panic!("an oversize header is TooLarge, not an EOF or a read: {other:?}"),
+    }
+}
+
+#[test]
+fn an_answer_exactly_at_the_cap_is_taken() {
+    let probe = encode_answer(Answer::Ok { id: 1, fields: json!({"outcome": "entry", "sha": sha_body(1)["sha"].clone()}), tail: Arc::from(vec![7u8; 1000]) }, 1 << 20).unwrap();
+    let exact = probe.to_vec().len();
+    let (ch, _) = channel(Parent::Echo, &[7u8; 1000], exact);
+    assert!(ch.ask(QueryKind::Artifact, &sha_body(1)).is_ok(), "an answer of exactly {exact} bytes fits a cap of {exact}");
+    let (ch, _) = channel(Parent::Echo, &[7u8; 1000], exact - 1);
+    assert!(matches!(ch.ask(QueryKind::Artifact, &sha_body(1)), Err(FrameError::TooLarge { .. })), "one byte over is refused");
+}
