@@ -251,7 +251,7 @@ check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /t
 check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
 	./scripts/ci/test-suite-run-dirs.sh
 
-run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, TERM and timeout keep it
+run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, a signal (a second one during cleanup too) and timeout keep it
 	./scripts/ci/test-run-dir.sh
 
 .PHONY: check-confinement-default check-confinement-default-selftest
