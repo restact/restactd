@@ -166,14 +166,17 @@ code "upload an unpinned Wasm verb" 201 -X POST --data-binary @"$DEMO" "$B/v1/mo
 code "the Wasm verb runs in a worker (1st)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
 WASM_ENTRY="$(find "$CC/v1" -name "$(sha256sum "$DEMO" | cut -d' ' -f1).cwasm" 2>/dev/null | head -1)"
 [ -n "$WASM_ENTRY" ] && ok "the Wasm verb's entry is in the cache" || bad "no cache entry for the Wasm verb"
-OTHERS_BEFORE="$(cc_entries | grep -vxF "${WASM_ENTRY:-/none}" | xargs sha256sum 2>/dev/null)"
+cc_ids() { find "$CC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort | grep -vF "${WASM_ENTRY:-/none} "; }
+OTHERS_BEFORE="$(cc_ids)"
+[ -n "$OTHERS_BEFORE" ] && ok "fixture: the runners' entries exist to compare ($(echo "$OTHERS_BEFORE" | wc -l | tr -d ' '))" || bad "fixture: no entry besides the Wasm verb's, so the untouched check below would prove nothing"
 [ -n "$WASM_ENTRY" ] && rm -f "$WASM_ENTRY"
 [ -z "$WASM_ENTRY" ] || [ ! -e "$WASM_ENTRY" ] && ok "fixture: only that entry was deleted under the running host" || bad "fixture: the entry is still there"
 code "the Wasm verb answers after its entry vanished (a worker asked the parent)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
 [ -n "$WASM_ENTRY" ] && [ -f "$WASM_ENTRY" ] && ok "the parent stored the entry the worker asked for" || bad "the entry did not come back after a worker-driven miss"
 [ "$(file_mode "$WASM_ENTRY" 2>/dev/null)" = 600 ] && ok "the entry the parent stored is mode 0600" || bad "the stored entry's mode is '$(file_mode "$WASM_ENTRY" 2>/dev/null)' (want 600)"
-OTHERS_AFTER="$(cc_entries | grep -vxF "${WASM_ENTRY:-/none}" | xargs sha256sum 2>/dev/null)"
-[ "$OTHERS_BEFORE" = "$OTHERS_AFTER" ] && ok "the runners' entries are untouched" || bad "other entries changed during the miss"
+OTHERS_AFTER="$(cc_ids)"
+# Path and inode: a parent that rewrote an entry with the same bytes still replaces its inode.
+[ "$OTHERS_BEFORE" = "$OTHERS_AFTER" ] && ok "the runners' entries are untouched (same paths and inodes)" || bad "other entries changed during the miss"
 [ "$(sha256sum "$CC/key" | cut -d' ' -f1)" = "$CC_KEY_SUM" ] && ok "the key is unchanged by the miss" || bad "the cache key changed under a running host"
 
 say "ADR-0119 D5: corrupt every entry; the worker still answers and the entries heal"
@@ -181,9 +184,13 @@ kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
 BEFORE="$(cc_entries | xargs sha256sum 2>/dev/null)"
 for f in $(cc_entries); do printf 'garbage' | dd of="$f" bs=1 seek=40 conv=notrunc 2>/dev/null; done
 CORRUPT="$(cc_entries | xargs sha256sum 2>/dev/null)"
+WASM_CORRUPT="$(sha256sum "$WASM_ENTRY" 2>/dev/null | cut -d' ' -f1)"
 [ "$BEFORE" != "$CORRUPT" ] && ok "fixture: every entry was altered" || bad "fixture: the corruption changed nothing"
 cc_start
 body "JS verb still correct over corrupt entries" "cc:three" -X POST --data-binary 'three' "$B/v1/cc:js"
+code "the Wasm verb still answers over its corrupt entry (the parent recompiles for the worker)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
+[ -f "$WASM_ENTRY" ] && [ "$(sha256sum "$WASM_ENTRY" | cut -d' ' -f1)" != "$WASM_CORRUPT" ] && [ "$(file_mode "$WASM_ENTRY")" = 600 ] \
+  && ok "the Wasm verb's corrupt entry was rewritten, mode 0600" || bad "the Wasm verb's corrupt entry was not healed"
 grep -qiE 'compile cache.*(fail|reject|invalid|verif|mismatch)|(fail|reject|invalid|verif|mismatch).*compile cache' "$LOG" \
   && ok "the host logged a warning about a failed cache check" || bad "no 'compile cache' check-failure warning in $LOG"
 AFTER="$(cc_entries | xargs sha256sum 2>/dev/null)"
@@ -227,11 +234,14 @@ trap 'cleanup; rm -rf "$CCBASE" "$BBBASE"' EXIT
 bb_entries() { find "$BBCC/v1" -name '*.cwasm' 2>/dev/null | sort; }
 # The directory's size the way the bound counts it: every entry rounded up to a whole 4 KiB block.
 bb_sum() { find "$BBCC/v1" -name '*.cwasm' -printf '%s\n' 2>/dev/null | awk '{ s += int(($1 + 4095) / 4096) * 4096 } END { print s + 0 }'; }
-bb_start() { # MODE [CAP]
-  # A 5 s CPU limit leaves the parent's compile a slot wait inside the worker deadline, so a storm queues instead of answering 503.
-  local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_EXAMPLES=0 RESTACT_COMPILE_CPU_SECONDS=5)
+bb_start() { # MODE [CAP [CPU_SECONDS]]
+  # The cap boot sets a 5 s CPU limit: a lazy compile's priority slot wait is 2 x CPU + 1 s = 11 s, so the storm's
+  # serialised compiles queue inside that wait instead of answering 503. The measuring boot keeps the default
+  # limit, so a slow node cannot refuse a runner it compiles there.
+  local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_EXAMPLES=0)
   [ "$1" = process ] && e+=(RESTACT_ISOLATION=process)
   [ -n "${2:-}" ] && e+=(RESTACT_COMPILE_CACHE_MAX_BYTES="$2")
+  [ -n "${3:-}" ] && e+=(RESTACT_COMPILE_CPU_SECONDS="$3")
   env "${e[@]}" ./target/debug/restactd >"$BBLOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
@@ -263,7 +273,7 @@ for MODE in inproc process; do
 
   CAP=$(( RUNNER_BYTES + 4 * VARIANT_BYTES ))
   say "  $MODE: restart under a cap of $CAP bytes (the runners plus four variants) and deploy twelve more"
-  bb_start "$MODE" "$CAP"
+  bb_start "$MODE" "$CAP" 5
   OVER=; GONE=; BADCODE=
   for i in $(seq 1 12); do
     c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$(bb_variant "$i")" "$B/v1/modules?verb=bb:v$i&kind=action&$WALL")"
@@ -292,6 +302,7 @@ for MODE in inproc process; do
     say "  $MODE: a concurrent miss storm over the thirteen variants"
     STORM_BEFORE="$(find "$BBCC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort)"
     : >"$RUN_DIR/storm-$MODE.codes"
+    STORM_T0=$SECONDS
     SPIDS=()
     for _ in 1 2 3; do
       for i in $(seq 0 12); do
@@ -306,6 +317,7 @@ for MODE in inproc process; do
       sleep 0.05
     done
     wait "${SPIDS[@]}"
+    echo "  note: $MODE: the storm took $((SECONDS - STORM_T0)) s"
     BADCODE="$(grep -vcx 200 "$RUN_DIR/storm-$MODE.codes")"
     [ "$(wc -l <"$RUN_DIR/storm-$MODE.codes" | tr -d ' ')" = 39 ] && [ "$BADCODE" = 0 ] && ok "$MODE: all 39 concurrent calls answer 200" || bad "$MODE: storm answers: $(sort "$RUN_DIR/storm-$MODE.codes" | uniq -c | tr '\n' ' ')"
     [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap during the storm" || bad "$MODE: over the $CAP-byte cap during the storm:$OVER"

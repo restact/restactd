@@ -828,7 +828,7 @@ iso_compile_rows() {
     done
     [ -n "$inst" ] && ok "the host made its instance directory under the cache root's slots/ and holds its alive lock" || bad "no $CACHE/slots/<instance>/alive is locked by the live host"
     slot_locked && ok "a compile slot file is locked while the child compiles" || bad "no slot file under $CACHE/slots is locked while the parent's compile child runs"
-    # The scheduler locks with a close-on-exec descriptor and the compile child takes none, so /proc/locks names the parent.
+    # A flock's pid in /proc/locks names the process that took the lock, so this proves the parent took the slot and no worker did.
     [ "$(slot_holder_pids | sort -u)" = "$HOST" ] && ok "the slot is held by the parent itself" || bad "the slot is held by '$(slot_holder_pids | sort -u | tr '\n' ' ')', not the parent ($HOST)"
   else
     bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired under isolation: the parent did not compile the stored component in its compile child"
