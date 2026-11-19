@@ -213,15 +213,19 @@ impl NativeCtx {
     }
     /// Write the caller's real subject to a declared property of the bound object `this` (`object.set-subject`),
     /// through the same checks as [`Self::set`]. The way to name the caller for a `prop:` matcher without
-    /// reading it. An anonymous caller is refused `forbidden`.
+    /// reading it. An anonymous caller is refused `forbidden`, and on a pairwise host so is a caller who has not
+    /// consented (the `identity:disclose` scope), unless the frame is on its verb owner's own chain.
     pub fn set_subject(&mut self, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
+        // The same consent rule as the Wasm import (ADR-0181), decided before any store access.
+        self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
         self.inner.set_value(name.to_string(), v, check_only)
     }
     /// [`Self::set_subject`] on ANOTHER object by path (`object.set-subject-at`), ACL-gated.
     pub fn set_subject_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
+        self.inner.subject_consent()?;
         let (v, check_only) = self.inner.subject_write();
         self.inner.set_at_value(path.to_string(), name.to_string(), v, check_only)
     }

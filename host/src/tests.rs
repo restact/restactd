@@ -403,6 +403,9 @@ pub(crate) mod confine_tests;
 #[cfg(test)]
 pub(crate) mod identity_key_tests;
 
+/// ADR-0181: `set-subject` needs the caller's consent unless the frame is on an owner-rooted chain.
+#[cfg(test)]
+pub(crate) mod set_subject_consent_tests;
 /// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
 #[cfg(test)]
 pub(crate) mod set_subject_tests;

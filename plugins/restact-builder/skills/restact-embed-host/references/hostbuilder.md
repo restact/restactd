@@ -100,7 +100,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 | `subject() -> Result<Option<String>, _>` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | run-as-caller identity as an uploaded verb of the same owner reads it: pairwise over the native verb's own owner by default, real when the operator discloses; `claim` passes only operator-listed names, `actor` reads `delegated` under a delegation, `invoker` is none unless `invoker_grant`; a host with no identity key fails the invocation with `internal` and refuses the frame's later writes, publishes and composes, and `block_on` returns `None` (ADR-0173 D9) |
 | `is_anonymous()` / `roles()` / `scopes()` / `groups()` | the caller's credential |
 | `real_subject()` / `real_invoker()` / `real_claim(name)` / `real_actor()` / `real_principal()` | the REAL identity, server-side use only: never let it reach a verb an untrusted party wrote (its output, a property such a verb may read, an event, a composed input); `header()` is raw, so an identity-bearing header falls under the same rule |
-| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at` |
+| `set_subject(name)` / `set_subject_at(path, name)` | write the caller's real subject to a property for a `prop:` matcher, under the checks of `set`/`set_at`; on a pairwise host also the caller's consent (`identity:disclose` scope, never delegated) unless the frame is on its verb owner's own chain |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
 

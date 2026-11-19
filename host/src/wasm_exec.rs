@@ -1514,6 +1514,9 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
     }
 }
 
+/// The scope a caller's credential carries to let a verb store their subject (ADR-0181).
+const SUBJECT_CONSENT_SCOPE: &str = "identity:disclose";
+
 /// The payload a write's lifecycle event and hook share (ADR-0035/0039); `created` selects `onCreate` vs `onChange`.
 fn write_event_payload(object_path: &str, created: bool, subject: Option<&str>) -> (&'static str, serde_json::Value) {
     let kind = if created { "onCreate" } else { "onChange" };
@@ -1715,6 +1718,10 @@ struct HostState {
     /// The owner of the verb that runs in this frame: the other half of what a verb's pairwise
     /// identity is computed over (ADR-0173 D4).
     owner: String,
+    /// Whether this frame sits on an owner-rooted chain: its verb's owner started the work, or a
+    /// `runs_as=owner` verb switched to them, with every frame since owned by the same principal.
+    /// Computed by the host per frame from its parent's bit (ADR-0181), never from anything a verb controls.
+    owner_chain: bool,
     /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
     /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
     actor: Option<String>,
@@ -2857,6 +2864,37 @@ impl HostState {
         }
     }
 
+    /// The grant and purity refusals every object write makes first, so `set`, `set-at` and the consent check
+    /// answer alike.
+    fn write_refusal(&self) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie("forbidden", format!("verb '{}' is not granted the object-data capability", self.verb)));
+        }
+        // Function purity (C2): a `function` may not mutate, so a `GET` tree stays safe and cacheable.
+        if self.kind == VerbKind::Function {
+            return Err(ie("forbidden-side-effect", format!("function '{}' may not write object data", self.verb)));
+        }
+        Ok(())
+    }
+
+    /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
+    /// owner started the work, directly or through `runs_as=owner`); decided from per-frame state only, never from
+    /// anything a verb controls. Runs after the refusals above and before any store access.
+    fn subject_consent(&self) -> std::result::Result<(), InvocationError> {
+        self.write_refusal()?;
+        if self.ctx.identity.disclose_real || self.principal.subject.is_none() || self.owner_chain {
+            return Ok(());
+        }
+        // A delegation on the frame is never consent: a delegated snapshot's scopes cannot grant it.
+        if self.actor.is_none() && self.principal.scopes.iter().any(|s| s == SUBJECT_CONSENT_SCOPE) {
+            return Ok(());
+        }
+        Err(ie(
+            "forbidden",
+            "set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead".into(),
+        ))
+    }
+
     /// What a verb in this frame sees for `real` (ADR-0173 D1, D4). A host that neither holds a key nor
     /// discloses reports the fault, so it never turns into a real value or a misleading none.
     fn visible_subject(&self, real: &Option<String>) -> std::result::Result<Option<String>, KeylessFault> {
@@ -3122,6 +3160,7 @@ impl HostState {
                 kind: Some(self.kind),
                 edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
+                owner_chain: self.owner_chain,
             },
         );
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
@@ -3180,23 +3219,8 @@ impl HostState {
     }
 
     fn set_value(&mut self, name: String, value: serde_json::Value, check_only: bool) -> std::result::Result<(), InvocationError> {
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` verb may not mutate observable state,
-        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
+        // Refused before any buffering.
+        self.write_refusal()?;
         refuse_nul(None, &name, &[&value])?;
         // Decide first (immutable view of the buffer + the shared enforcement core),
         // then route the write into the buffer (mutable) — the borrows don't overlap.
@@ -3297,25 +3321,9 @@ impl HostState {
         value: serde_json::Value,
         check_only: bool,
     ) -> std::result::Result<(), InvocationError> {
-        // Attenuation + deny-by-default, same as get/set/get-at.
-        if !self.effective.data {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the object-data capability",
-                    self.verb
-                ),
-            ));
-        }
-        // Function purity (C2): a `function` may not write any object's data. (The
-        // bound branch below also routes through `set`, which refuses; checked here
-        // too so the FOREIGN write path is covered.)
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not write object data", self.verb),
-            ));
-        }
+        // Attenuation, deny-by-default and purity, as for get/set/get-at; the bound branch below routes through
+        // `set`, which repeats them, so this call is what covers the foreign write path.
+        self.write_refusal()?;
         refuse_nul(Some(&path), &name, &[&value])?;
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
@@ -4118,12 +4126,20 @@ impl rest_act::plugin::object::Host for HostState {
     // ADR-0173 D7: the real runs-as subject through the same write paths as `set`/`set-at`; the
     // anonymous principal has none, so it runs the checks of a write of "" and then refuses.
     fn set_subject(&mut self, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        // Consent is decided before the probe scope opens, so a refused call walks no ancestors.
+        if let Err(e) = self.subject_consent() {
+            return Ok(Err(e));
+        }
         let _probe = write_probe_scope(self.wall.deadline);
         let (v, check_only) = self.subject_write();
         trap_on_probe_timeout(self.set_value(name, v, check_only))
     }
 
     fn set_subject_at(&mut self, path: String, name: String) -> wasmtime::Result<std::result::Result<(), InvocationError>> {
+        // Consent is decided before the probe scope opens, so a refused call walks no ancestors.
+        if let Err(e) = self.subject_consent() {
+            return Ok(Err(e));
+        }
         let _probe = write_probe_scope(self.wall.deadline);
         let (v, check_only) = self.subject_write();
         trap_on_probe_timeout(self.set_at_value(path, name, v, check_only))
@@ -5357,6 +5373,8 @@ struct CallerCtx {
     edge: Option<CallEdge>,
     /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
     under_http: bool,
+    /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
+    owner_chain: bool,
 }
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
@@ -5620,6 +5638,10 @@ fn invoke_core_resolved(
     } else {
         principal
     };
+    // ADR-0181: a root frame is on the chain when its principal owns the verb, a `runs_as=owner` frame
+    // always, and a child only while its parent was and its principal still owns the verb.
+    let owns = principal.subject.as_deref() == Some(dv.policy.owner.as_str());
+    let owner_chain = dv.runs_as_owner || (owns && (is_root || caller.owner_chain));
 
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
@@ -5642,6 +5664,7 @@ fn invoke_core_resolved(
             principal,
             invoker,
             &frame_actor,
+            owner_chain,
             effective,
             native_fn,
             request,
@@ -5762,6 +5785,7 @@ fn invoke_core_resolved(
                 principal: principal.clone(),
                 invoker: invoker.clone(),
                 owner: dv.policy.owner.clone(),
+                owner_chain,
                 actor: frame_actor.clone(),
                 invoker_granted: dv.invoker_grant,
                 effective,
@@ -6110,6 +6134,7 @@ fn invoke_native(
     principal: &Principal,
     invoker: &Principal,
     actor: &Option<String>,
+    owner_chain: bool,
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
@@ -6174,6 +6199,7 @@ fn invoke_native(
         principal: principal.clone(),
         invoker: invoker.clone(),
         owner: dv.policy.owner.clone(),
+        owner_chain,
         actor: actor.clone(),
         invoker_granted: dv.invoker_grant,
         effective,
@@ -7022,6 +7048,7 @@ fn run_tree(
         kind: None,
         edge: None,
         under_http: false,
+        owner_chain: false,
     };
     let result = invoke_core_resolved(
         ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
@@ -7547,6 +7574,7 @@ mod llm_call_site_tests {
             principal: alice(),
             invoker: alice(),
             owner: "alice".to_string(),
+            owner_chain: true,
             actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
@@ -7758,6 +7786,7 @@ mod script_blob_read_tests {
             principal: principal(who),
             invoker: principal(who),
             owner: who.to_string(),
+            owner_chain: true,
             actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },

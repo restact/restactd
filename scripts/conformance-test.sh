@@ -60,7 +60,9 @@ mint_with() {
 }
 ALICE=""; BOB=""; GINA=""; CLIENT=""; OPERATOR=""; DELEG_REG=""; DELEG_DOOR=""; DELEG_AUD=""
 if command -v openssl >/dev/null 2>&1; then
-  ALICE="$(mint alice)"; BOB="$(mint bob)"
+  # Both carry identity:disclose: a server that requires the caller's consent before a verb stores their real subject
+  # (OBJ/SET-SUBJECT) gets it; one that does not require it ignores the scope. No check reads or matches scopes.
+  ALICE="$(mint_with alice '"scope":"identity:disclose"')"; BOB="$(mint_with bob '"scope":"identity:disclose"')"
   GINA="$(mint_with gina '"groups":["builders"]')"
   # An ordinary bearer whose subject begins `client:` (ADR-0109 D8's reservation: AUTHZ/DELEG-CLIENT-SUBJECT).
   CLIENT="$(mint client:conformance)"
