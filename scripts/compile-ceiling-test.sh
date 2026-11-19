@@ -251,8 +251,21 @@ ceiling_row() {
     bad "the over-ceiling shape answered $(st "$r"), not 400: $(body cl:over)"
   fi
   [ -z "$(entry_of "$over")" ] && ok "the refused shape left no cache entry" || bad "the refused shape has a cache entry"
+  # The host log names the refusal once: digest prefix, the reported charge and the ceiling, and never the verb name.
+  local pat n charge
+  pat="compile refused: class=refused reason=charge origin=deploy sha256=$(sha256sum "$over" | cut -c1-12) charge=[0-9]+ ceiling=134217728"
+  charge_lines() { grep -cE "$pat" "$LOG"; }
+  n=$(charge_lines)
+  [ "$n" -eq 1 ] && ok "the host log has exactly one deploy charge-refusal line" || bad "wanted one '$pat' line, found $n"
+  charge=$(grep -E "$pat" "$LOG" | head -1 | sed -n 's/.* charge=\([0-9][0-9]*\) .*/\1/p')
+  [ -n "$charge" ] && [ "$charge" -gt 134217728 ] && ok "the line's charge ($charge) is above the ceiling" || bad "the line's charge is missing or not above the ceiling: '$charge'"
+  grep -q 'cl:over' "$LOG" && bad "the host log names the caller's verb (cl:over)" || ok "the host log never names the caller's verb"
   r=$(dep "$under" cl:under)
   [ "$(st "$r")" = 201 ] && ok "the shape charged under the ceiling deploys 201" || bad "the under-ceiling shape answered $(st "$r"), not 201: $(body cl:under)"
+  [ "$(charge_lines)" -eq 1 ] && ok "the under-ceiling deploy added no charge-refusal line" || bad "the under-ceiling deploy changed the charge-refusal count to $(charge_lines)"
+  r=$(dep "$over" cl:over)
+  [ "$(st "$r")" = 400 ] && ok "a repeat of the over-ceiling shape answers 400 from the refusal cache" || bad "the repeat answered $(st "$r"), not 400"
+  [ "$(charge_lines)" -eq 1 ] && ok "the repeat logged no second line" || bad "the repeat changed the charge-refusal count to $(charge_lines)"
   [ -n "$(entry_of "$under")" ] && ok "and its entry is cached, so the refusal was the charge's" || bad "the accepted shape has no cache entry"
   no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
 }

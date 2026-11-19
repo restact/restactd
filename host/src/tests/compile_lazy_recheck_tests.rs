@@ -1,7 +1,7 @@
 //! A lazy compile that waited for a slot asks the disk again before it compiles, whichever process it runs in.
 //! Under isolation an entry a worker wrote while the parent queued is loaded, not compiled a second time.
 //!
-//! Test seam the fix must keep: `Scheduler::priority_waiting` (cfg(test)), which says a lazy compile is parked
+//! Test seams: `Scheduler::priority_waiting` (cfg(test)), which says a lazy compile is parked
 //! for its slot; the policy's `compiles` counter (cfg(test)), bumped before a child is spawned.
 
 use std::path::PathBuf;

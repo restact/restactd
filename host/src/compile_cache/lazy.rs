@@ -51,7 +51,7 @@ impl LazyFailure {
     }
 }
 
-pub(super) fn class_name(c: Class) -> &'static str {
+fn class_name(c: Class) -> &'static str {
     match c {
         Class::Ok => "ok",
         Class::Refused => "refused",

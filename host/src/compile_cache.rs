@@ -656,17 +656,19 @@ fn charge_failure(policy: &CensusPolicy, why: &str) -> CompileFailure {
 }
 
 /// One warn line for a deploy refused for its compiled form's charge, beside the lazy path's `compile refused:`
-/// line. Every value is host-measured: the content digest, the charge and the ceiling.
-pub(crate) fn log_charge_refusal(ceiling: u64, sha256_hex: &str, f: &CompileFailure) {
-    if f.reason != Some(crate::compile_child::Refusal::Charge) {
+/// line. The digest and the ceiling are the host's own. In process the charge is the host's measurement; on the
+/// child path it is the child's report (digits only), since the parent never holds the artifact it refused to
+/// receive. A child that was killed after reporting is a different outcome and logs nothing here.
+pub(crate) fn log_charge_refusal(ceiling: u64, sha256_hex: impl FnOnce() -> String, f: &CompileFailure) {
+    if f.class != Class::Refused || f.reason != Some(crate::compile_child::Refusal::Charge) {
         return;
     }
     let charge = f.charge.map_or_else(|| "unmeasured".to_string(), |c| c.to_string());
+    let sha = sha256_hex();
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_WASM,
-        "compile refused: class={} reason=charge origin=deploy sha256={} charge={charge} ceiling={ceiling}",
-        lazy::class_name(f.class),
-        sha256_hex.get(..12).unwrap_or(sha256_hex)
+        "compile refused: class=refused reason=charge origin=deploy sha256={} charge={charge} ceiling={ceiling}",
+        sha.get(..12).unwrap_or(&sha)
     );
 }
 
@@ -1230,7 +1232,7 @@ impl DeployCompiler {
                 if matches!(f.class, Class::Refused | Class::Memory) {
                     self.negative.lock_safe().record_with(tuple, f.class, f.detail.clone(), std::time::Instant::now());
                 }
-                log_charge_refusal(self.census.ceiling, &StoredDigest(digest).hex(), &f);
+                log_charge_refusal(self.census.ceiling, || StoredDigest(digest).hex(), &f);
                 (Resolved::Failed(f), Some(digest))
             }
         }
