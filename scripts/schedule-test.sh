@@ -613,7 +613,11 @@ outcome_check() {
   case "$V" in *SECRET-BOOM-TEXT*) bad "[$p] the guest's message text is in the schedule record: $V";; *) ok "[$p] the guest's message text is not in the record";; esac
   # Counting streak: keeps climbing while the target keeps failing.
   local N1 N2; N1="$(jfield "$V" "v['consecutiveFailures']")"
-  sleep 3; V="$(curl -gs "$B/v1/schedules/$ID")"; N2="$(jfield "$V" "v['consecutiveFailures']")"
+  # Poll rather than sleep: a 1 s schedule's next failed firing can take longer than its interval to record under load.
+  N2=""; for i in $(seq 1 60); do
+    sleep 0.25; V="$(curl -gs "$B/v1/schedules/$ID")"; N2="$(jfield "$V" "v['consecutiveFailures']")"
+    [ -n "$N1" ] && [ -n "$N2" ] && [ "$N2" -gt "$N1" ] && [ "$N2" -ge 2 ] && break
+  done
   [ -n "$N1" ] && [ -n "$N2" ] && [ "$N2" -gt "$N1" ] && [ "$N2" -ge 2 ] && ok "[$p] consecutiveFailures counts up ($N1 -> $N2)" \
     || bad "[$p] consecutiveFailures did not climb ($N1 -> $N2): $V"
   local LF NF; LF="$(jfield "$V" "v['lastFiredAt']")"; NF="$(jfield "$V" "v['nextFireAt']")"
