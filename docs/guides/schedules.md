@@ -97,7 +97,7 @@ curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://loc
 curl http://localhost:8080/v1/heartbeat
 ```
 
-The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`, or `429` to an anonymous caller when authentication is configured; nothing was registered, so retry it.
+The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it.
 
 ## What the action receives
 

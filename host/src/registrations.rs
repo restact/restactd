@@ -274,18 +274,8 @@ pub(crate) fn record_outcome(
     *cur = next;
 }
 
-/// Shared registration validation: the target must resolve to a deployed
-/// **action** (firings are side-effecting), and the SYNTHESIZED registrant
-/// principal must pass its execute policy — checked against the attenuated
-/// subject-only authority each firing will actually run with, so registration
-/// accurately predicts firing (a role-gated target is refused here rather than
-/// silently never firing).
-fn validate_target(
-    state: &AppState,
-    target: &str,
-    registrant: &Principal,
-    noun: &str,
-) -> Result<(), Box<Response>> {
+/// The target must resolve to a deployed **action** (firings are side-effecting). Reads no store.
+fn validate_target_shape(state: &AppState, target: &str, noun: &str) -> Result<(), Box<Response>> {
     let (target_obj, _) = crate::wasm_exec::split_route(target);
     if !target_obj.is_empty() && !is_addressable_object_path(target_obj) {
         return Err(Box::new(problem(
@@ -312,31 +302,37 @@ fn validate_target(
             format!("target '{target}' is a function; a {noun} target must be an action"),
             noun,
         ))),
-        Some(VerbKind::Action) => {
-            // `readers:` is evaluated for the registrant's subject-only
-            // attenuated principal (ADR-0110): a read only a role/group/scope/
-            // claim grants does not carry, and the registration is refused.
-            let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
-            let allowed = state
-                .exec
-                .verb_policy(target)
-                .map(|p| p.allows(crate::policy::Action::Execute, registrant, &readers_resolver))
-                .unwrap_or(false);
-            if allowed {
-                Ok(())
-            } else {
-                Err(Box::new(problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!(
-                        "the registrant's attenuated authority (subject only) may not execute \
-                         '{target}'; each firing runs with that authority, so this registration \
-                         would never fire"
-                    ),
-                    noun,
-                )))
-            }
-        }
+        Some(VerbKind::Action) => Ok(()),
+    }
+}
+
+/// The SYNTHESIZED registrant principal must pass the target's execute policy, checked against the
+/// attenuated subject-only authority each firing will actually run with, so registration accurately
+/// predicts firing (a role-gated target is refused here rather than silently never firing). A
+/// `readers:` matcher reads the store: call this on the blocking pool under a read permit.
+fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun: &str) -> Option<Response> {
+    // `readers:` is evaluated for the registrant's subject-only
+    // attenuated principal (ADR-0110): a read only a role/group/scope/
+    // claim grants does not carry, and the registration is refused.
+    let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
+    let allowed = state
+        .exec
+        .verb_policy(target)
+        .map(|p| p.allows(crate::policy::Action::Execute, registrant, &readers_resolver))
+        .unwrap_or(false);
+    if allowed {
+        None
+    } else {
+        Some(problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!(
+                "the registrant's attenuated authority (subject only) may not execute \
+                 '{target}'; each firing runs with that authority, so this registration \
+                 would never fire"
+            ),
+            noun,
+        ))
     }
 }
 
@@ -517,7 +513,7 @@ async fn create_registration(
     };
     let owner = principal.label().to_string();
     let registrant = registrant_principal(&owner);
-    if let Err(resp) = validate_target(&state, &target, &registrant, noun) {
+    if let Err(resp) = validate_target_shape(&state, &target, noun) {
         return *resp;
     }
 
@@ -572,64 +568,69 @@ async fn create_registration(
             }
         };
         let event = v.get("event").and_then(|e| e.as_str()).map(String::from);
-        // ADR-0110 D2: the topic must exist and be readable. Host topics
-        // (`@host/…`) have no backing object; the anonymous refusal above is
-        // their registration-side gate.
-        if !is_host_topic(&topic) {
-            // Both reads share one read permit and one blocking hop (ADR-0175), taken before either: a full
-            // limiter refuses here, so a flood of creates cannot park runtime workers on the store.
-            let permit = match state.acquire_read(&principal, noun).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
-            let (st, t, req, reg) = (state.clone(), topic.clone(), principal.clone(), registrant.clone());
-            let checks = crate::invoke::run_blocking_read(permit, move || {
-                // Stage 1, against the REQUESTER: the answer SSE subscribe and `GET`
-                // already give, identical for absent and unreadable (no new oracle). A store
-                // fault is a 503, never that answer.
-                let requester = st.exec.object_directly_readable_checked(&t, &req);
-                if !matches!(requester, Ok(true)) {
-                    return (requester, None);
-                }
-                // Stage 2, against the attenuated REGISTRANT (subject only): the
-                // authority every delivery will be checked with. Runs only for a
-                // requester who passed stage 1, so it discloses nothing.
-                (requester, Some(st.exec.object_directly_readable_checked(&t, &reg)))
-            })
-            .await;
-            let Ok((requester, registrant_ok)) = checks else {
-                return crate::data_plane::store_fault_problem(noun);
-            };
-            match requester {
-                Ok(true) => {}
-                Ok(false) => {
-                    return problem(
-                        StatusCode::NOT_FOUND,
-                        "not-found",
-                        format!("no readable topic at '{topic}'"),
-                        noun,
-                    )
-                }
-                Err(_) => return crate::data_plane::store_fault_problem(noun),
-            }
-            match registrant_ok {
-                Some(Ok(true)) => {}
-                Some(Ok(false)) => {
-                    return problem(
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        format!(
-                            "the registrant's subject-only authority cannot read '{topic}'; every delivery \
-                             is checked against that authority, so this subscription would never deliver"
-                        ),
-                        noun,
-                    )
-                }
-                _ => return crate::data_plane::store_fault_problem(noun),
-            }
-        }
         (None, Some(topic), event)
     };
+
+    // One read permit and one blocking hop cover every store read of the create, taken before the first
+    // (ADR-0175): the execute check's `readers:` matchers and a subscription's two topic checks. A full
+    // limiter refuses here, so a flood of creates cannot park runtime workers on the store.
+    let permit = match state.acquire_read(&principal, noun).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (st, tgt, reg, req, topic_to_check) = (
+        state.clone(),
+        target.clone(),
+        registrant.clone(),
+        principal.clone(),
+        // ADR-0110 D2: the topic must exist and be readable. Host topics (`@host/…`) have no backing
+        // object; the anonymous refusal above is their registration-side gate.
+        topic.clone().filter(|t| !is_host_topic(t)),
+    );
+    let noun_c = noun.to_string();
+    let refusal = crate::invoke::run_blocking_read(permit, move || -> Option<Response> {
+        if let Some(resp) = execute_refusal(&st, &tgt, &reg, &noun_c) {
+            return Some(resp);
+        }
+        let t = topic_to_check?;
+        // Stage 1, against the REQUESTER: the answer SSE subscribe and `GET`
+        // already give, identical for absent and unreadable (no new oracle). A store
+        // fault is a 503, never that answer.
+        match st.exec.object_directly_readable_checked(&t, &req) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Some(problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no readable topic at '{t}'"),
+                    &noun_c,
+                ))
+            }
+            Err(_) => return Some(crate::data_plane::store_fault_problem(&noun_c)),
+        }
+        // Stage 2, against the attenuated REGISTRANT (subject only): the
+        // authority every delivery will be checked with. Runs only for a
+        // requester who passed stage 1, so it discloses nothing.
+        match st.exec.object_directly_readable_checked(&t, &reg) {
+            Ok(true) => None,
+            Ok(false) => Some(problem(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                format!(
+                    "the registrant's subject-only authority cannot read '{t}'; every delivery \
+                     is checked against that authority, so this subscription would never deliver"
+                ),
+                &noun_c,
+            )),
+            Err(_) => Some(crate::data_plane::store_fault_problem(&noun_c)),
+        }
+    })
+    .await;
+    match refusal {
+        Ok(None) => {}
+        Ok(Some(resp)) => return resp,
+        Err(_) => return crate::data_plane::store_fault_problem(noun),
+    }
 
     // Per-tenant cap (the denial-of-wallet bound on standing registrations).
     let cap = if kind == "schedule" {
@@ -947,10 +948,10 @@ pub(crate) async fn subscription_item(
 /// (`fire_due_schedules`) AND subscription delivery (`deliver_event`), and D5's
 /// `restact.schedule.fired` row is schedule fires ONLY. `fire_due_schedules` records the metric,
 /// `deliver_event` discards it; both record the registration outcome. The metric is `None` when
-/// the target never ran: a dead or read-only grant, the quota gate, a schedule removed while this
+/// the target never ran: a dead or read-only grant, the quota gate, a pre-check hop that failed, a schedule removed while this
 /// firing waited for its permit, or an unreadable shared row -- none of those is a
 /// schedule/subscription metric point. The registration outcome (restact#1002) is a skip for the
-/// grant and quota refusals, an `internal` error for the unreadable row, and nothing at all for a
+/// grant and quota refusals, an `internal` error for the unreadable row or a failed pre-check hop, and nothing at all for a
 /// registration removed while the firing waited.
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -> Fired {
     // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
@@ -975,18 +976,18 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
             );
             actor = a;
             if matches!(gs, crate::delegation::GrantState::Dead | crate::delegation::GrantState::ReadOnly) {
-                return Err("delegation-bound");
+                return Err(PreRefusal::DelegationBound);
             }
         }
         if st.exec.quota_exceeded(&owner).is_some() {
-            return Err("quota");
+            return Err(PreRefusal::Quota);
         }
         Ok(actor)
     })
     .await;
     let actor = match pre {
         Ok(Ok(actor)) => actor,
-        Ok(Err("delegation-bound")) => {
+        Ok(Err(PreRefusal::DelegationBound)) => {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                 "[{} {}] not fired: its delegation no longer allows it",
@@ -994,7 +995,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
             );
             return Fired::skipped("delegation-bound");
         }
-        Ok(Err(_)) => {
+        Ok(Err(PreRefusal::Quota)) => {
             // ADR-0100 D10: `rec.owner` is a registrant-
             // chosen principal label (the c7a precedent: a space in it is
             // already a field boundary to a naive reader).
@@ -1045,6 +1046,12 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
     })
     .await;
     fired_from(rec, res)
+}
+
+/// Why a firing's pre-checks refused it before the target ran.
+enum PreRefusal {
+    DelegationBound,
+    Quota,
 }
 
 /// How a firing's blocking step ended.
@@ -1560,8 +1567,9 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
     let mut todo: Vec<RegistrationRecord> = Vec::new();
     // The gates read the store, so they run together in one blocking hop holding one read permit. A
     // delivery cannot answer 503, so it waits for the permit like an open stream's per-event gate
-    // (ADR-0175). A host topic has no object to read and is decided inline.
-    let gates: Vec<Option<&'static str>> = if matches.is_empty() || is_host_topic(&ev.topic) {
+    // (ADR-0175). A host topic has no object to read and an `onDelete` is decided from its carried read
+    // set, so neither takes a permit or a hop.
+    let gates: Vec<Option<&'static str>> = if matches.is_empty() || is_host_topic(&ev.topic) || ev.name == "onDelete" {
         matches.iter().map(|rec| delivery_gate_refusal(state, rec, ev)).collect()
     } else {
         let permit = state.read_limiter.acquire_waiting(false).await;
@@ -1573,7 +1581,13 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         {
             Ok(g) => g,
             // A gate that did not finish refuses, as a failed read does.
-            Err(_) => vec![Some("not-readable"); matches.len()],
+            Err(_) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                    "warning: a subscription delivery's read gate task failed; its subscriptions skip the event"
+                );
+                vec![Some("not-readable"); matches.len()]
+            }
         }
     };
     for (rec, gate) in matches.into_iter().zip(gates) {
