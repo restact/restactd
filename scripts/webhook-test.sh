@@ -222,8 +222,10 @@ main_cells() { # main_cells <label> <iso>
   # accepts once the worker has exited), so a resend in between is still the 409 of a running delivery.
   for i in $(seq 1 40); do ghdl dc:recv "$dcbody"; [ "$RS" = 409 ] || break; sleep 0.25; done
   if [ "$RS" = 409 ]; then bad "[$p] after the commit a resend kept answering 409 (40 tries over 10 s): the first run never recorded its outcome"
-  else expect_status "[$p] after the commit a resend (try $i)" 200; fi
-  replay_hdr && ok "[$p] ... is the replay" || bad "[$p] ... must carry the replay header: $RH"
+  else
+    expect_status "[$p] after the commit a resend (try $i)" 200
+    replay_hdr && ok "[$p] ... is the replay" || bad "[$p] ... must carry the replay header: $RH"
+  fi
   chk "[$p] exactly one write persists" "$(count dc)" 1
 
   say "[$p] each 403 reason"
