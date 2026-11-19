@@ -81,7 +81,7 @@ export function dirtyPairInputs({ repo }) {
 
 const WAYS_OUT = `Two ways out:
   1. re-run the calibration (examples/wasm-runner/calibration/README.md, "A full re-run");
-  2. if \`make release-runners\` builds the same sha256s as pair_sha256 (the change left the pair's bytes as they were), run the release anchors on that fresh build and fold them:
+  2. if \`make release-runners\` builds the same sha256s as pair_sha256 (the change left the pair's bytes as they were), run the release anchors on that fresh build (the command is in docs/project/releasing.md, "The wasm-runner calibration") and fold them:
      node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-runner/calibration/runs/anchors-release.json
      The anchors must come from a \`make release-runners\` of this head, not an earlier run; the release workflow's calibrated-pair check is the backstop.
 Both record the new fingerprint through assemble.mjs. Never edit pair_inputs by hand.`;

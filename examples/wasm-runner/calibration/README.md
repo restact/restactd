@@ -26,6 +26,9 @@ Commit every input to the pair first: `assemble.mjs` records the fingerprint of 
 
 ```sh
 make release-runners
+make build-wasm-runner
+scripts/build-js-runner.sh
+scripts/build-py-runner.sh
 export WASM_RUNNER_PAIR_DIR=dist/runners/wasm-runner
 cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_export_inputs
 cd examples/wasm-runner/calibration/node
@@ -37,10 +40,12 @@ for run in run1 run2 run3; do
   (cd examples/wasm-runner/calibration/node && mise exec node@22 -- node --expose-gc calibrate.mjs --run $run)
 done
 (cd examples/wasm-runner/calibration/workerd && mise exec node@22 -- npm ci && for run in w1 w2; do mise exec node@22 -- node calibrate.mjs --run $run; done)
+CALIBRATION_ANCHOR_LABEL=release cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture
+(unset WASM_RUNNER_PAIR_DIR; CALIBRATION_ANCHOR_LABEL=local cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture)
 node examples/wasm-runner/calibration/assemble.mjs --runs run1,run2 --rerun run3 --workerd w1,w2
 ```
 
-`run3` is the third run of the points the first two disagree on: run only those points: assemble once without `--rerun`, read the disagreeing points from `agreement.*.worst_timing_cases`, then set `CALIBRATION_POINTS=name|name` for the native tests and `--filter` for the Node driver. A workerd run that starts above a load of 4 does not count.
+`run3` is the third run of the points the first two disagree on: run only those points: assemble once without `--rerun`, read the disagreeing points from `agreement.*.worst_timing_cases`, then set `CALIBRATION_POINTS=name|name` for the native tests and `--filter` for the Node driver. A workerd run that starts above a load of 4 does not count. The input export reads the local JavaScript and Python runner builds as real-world components. `assemble.mjs` takes `pair_sha256` from the release anchors and `local_build_sha256` from the local ones, so skipping either leaves the old pair's sha256s in `results.json`.
 
 ## Memory cap
 
