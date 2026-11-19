@@ -46,7 +46,7 @@ fn rig() -> Rig {
         engine: engine.clone(),
         cache: Some(Arc::new(CompileCache::for_engine(cfg.clone(), &engine))),
         sched: sched.clone(),
-        negative: Negative::Memory(Arc::new(Mutex::new(LazyNegativeCache::new()))),
+        negative: Negative(Arc::new(Mutex::new(LazyNegativeCache::new()))),
         seams: None,
     };
     Rig { lazy, sched, policy, writer, cache_root: cfg.root().to_path_buf(), wasm, _dir: dir }
