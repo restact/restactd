@@ -105,11 +105,14 @@ fn a_charge_report_on_a_failure_that_is_not_a_refusal_logs_nothing() {
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
     let mut f = CompileFailure { class: Class::Deadline, reason: Some(Refusal::Charge), detail: String::new(), status: None, charge: Some(CEILING + 1) };
-    log_charge_refusal(CEILING, || "0".repeat(64), &f);
+    log_charge_refusal("deploy", CEILING, || "0".repeat(64), &f);
     f.class = Class::Refused;
-    log_charge_refusal(CEILING, || "0".repeat(64), &f);
+    log_charge_refusal("deploy", CEILING, || "0".repeat(64), &f);
+    log_charge_refusal("load", CEILING, || "0".repeat(64), &f);
     drop(guard);
-    assert_eq!(lines_of(&layer).len(), 1, "only the refusal logs: {:?}", lines_of(&layer));
+    let lines = lines_of(&layer);
+    assert_eq!(lines.len(), 2, "only the refusals log: {lines:?}");
+    assert!(lines[0].contains(" origin=deploy sha256=") && lines[1].contains(" origin=load sha256="), "{lines:?}");
 }
 
 #[test]
