@@ -770,7 +770,7 @@ impl ExecCtx {
         let Some(digest) = digest else { return fail(lead, "the stored component's hash is not a digest") };
         let answer = match (ch.ask)(sha, &ch.fp) {
             Ok(a) => a,
-            // The exchange is broken: the worker's ask closure remembers it and the worker ends without a reply.
+            // The production closure exits the worker on a broken exchange, so only a stand-in ask reaches this arm.
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "worker: the artifact channel failed: {e}");
                 return fail(lead, "the component could not be fetched");

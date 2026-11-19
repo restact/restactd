@@ -11,8 +11,8 @@
 //! ```
 //!
 //! `ask(sha, fp)` is what the worker sends as `{kind: "artifact", sha, fp}` (`fp` is its engine's fingerprint);
-//! the production closure is `frames::ask` over stdio. A channel error is the worker's exit, not a verb error,
-//! so no cell here returns one. With the channel set, `pre_for_sha_linked` takes neither the compile child path
+//! the production closure is `frames::ask` over stdio. A channel error is the worker's exit, not a verb error;
+//! the one cell whose stand-in returns one checks the executor still fails cleanly. With the channel set, `pre_for_sha_linked` takes neither the compile child path
 //! nor the in-process one, and `compile()` and deploys answer an error.
 //!
 //! Run with `cargo test -p restactd --lib worker_artifact`.
@@ -421,8 +421,7 @@ fn concurrent_first_uses_of_one_sha_ask_the_parent_once() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "eight concurrent first uses share one ask");
 }
 
-/// A failed ask leaves no thread waiting: each caller gets an error, none hangs. (The production closure's
-/// failed flag makes every later ask fail too, so the stand-in fails every ask.)
+/// A failed ask leaves no thread waiting: each caller gets an error, none hangs.
 #[test]
 fn a_failed_ask_fails_every_concurrent_caller_without_a_hang() {
     let s = Arc::new(Seed::new(31));
