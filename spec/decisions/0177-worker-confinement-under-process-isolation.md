@@ -210,6 +210,7 @@ both executors with the default confinement and is unchanged. In-process hosts c
   parent has them; where neither the URL nor those variables name a user or host, it falls back to the passwd user name and the
   default socket directories, which a confined worker may not reach. Name the host and the user in the URL or in `PGUSER` and `PGHOST`.
 - **The store and the database credentials.** A worker still opens the store, as ADR-0161 conceded; only a store broker closes it.
+  A planted blob's size is bounded on every read (restactd#1690): a read allocates at most the ceiling of its kind, the largest value a write could have stored, and refuses a larger file as damaged without reading it. Its content stays the store-rewrite residual: a planted blob within its ceiling whose hash matches is still served.
 - **Other processes' `/proc`.** `cmdline`, `status` and `/proc/net` stay readable under the `/proc` grant, so a secret on another
   process's command line is visible. Their `environ`, `maps`, `mem` and `fd` are refused.
   *Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the grant is `/proc/self`, so another process's `cmdline` and `status` are refused; `/proc/self/net` stays readable.
