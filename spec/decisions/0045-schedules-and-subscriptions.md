@@ -47,9 +47,6 @@ precedent). One persisted record type (`RegistrationRecord`, `registrations.json
   denial-of-wallet floor. A subscription topic must be an addressable object path (or an `@host/…`
   topic, [ADR-0048](0048-durable-checkpoints-and-host-events.md)).
 - Per-tenant caps: `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` (default 32) → `429`.
-- Per-principal write cap (2026-11-19): at most `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (default 4; `0`/`off`
-  disables; junk refuses boot) creates and deletes in flight per authenticated principal on a node; over it `429`
-  `quota` with `Retry-After: 1`, nothing done. Firings take no slot.
 - M3: registration is a mutation — anonymous is refused `401` once any auth is configured.
   (2026-11-04: on an auth-configured host an anonymous caller also owns no registrations: the
   list is empty and an item `GET` is `404`, neither reading the registry.)
