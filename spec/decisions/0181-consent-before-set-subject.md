@@ -50,7 +50,8 @@ stored-value channel only; the others D11 lists stay open.
   host and worker agree. There is no delegation-actor condition on this path: a delegated principal carries its
   grantor's subject, so when that equals the verb's owner the grantor owns the verb and learns nothing, and a
   `runs_as=owner` frame under a delegation stores the owner's subject. In `identity-real` mode `subject()` already
-  discloses, so nothing is added. A native verb is covered by the same host functions.
+  discloses, so nothing is added. A native verb's `NativeCtx::set_subject` and `set_subject_at` write through the
+  inner store calls, not the imports, so each calls the same consent check itself before any store access.
 - **D5. Anonymous callers are unchanged.** The call is a check-only write of the empty string and refuses as
   ADR-0173 D7 says.
 - **D6. The refusal.** Code `forbidden` (`403`), with one fixed message that names no principal:
@@ -91,7 +92,8 @@ stored-value channel only; the others D11 lists stay open.
   identity:disclose`. The tutorial, the authentication guide and the cheat-sheets say so.
 - Values stored before this change are values the caller was never asked about; no migration is attempted. Values
   stored after it are consented values.
-- The rule is enforced inside the two host functions, so every tier and any native that delegates to them is covered.
+- The rule is enforced in the two host functions, which every scripting tier reaches, and in the two `NativeCtx`
+  methods, which call the same check.
 
 ## Channel reach
 - HTTP: a new `403` cause under `forbidden`.

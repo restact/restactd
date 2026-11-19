@@ -93,7 +93,7 @@ fn mint_with(sub: &str, dept: &str) -> String {
     mint_claims(sub, dept, "")
 }
 
-/// A token carrying the consent scope (ADR-0173: only the caller's own credential may name them).
+/// A token carrying the consent scope (ADR-0181: only the caller's own credential may name them).
 fn mint_consenting(sub: &str) -> String {
     mint_claims(sub, "eng", "identity:disclose")
 }
@@ -239,6 +239,7 @@ fn set_subject_names_the_caller_for_a_prop_matcher() {
     // Anonymous has no subject to name: refused as `set` of that value would be (ADR-0173 D7).
     let (s, b) = call(port, "POST", "/v1/natset/x:name", None, "{}");
     assert_eq!(s, 403, "anonymous set_subject is forbidden: {b}");
+    assert!(b.contains("no subject to write"), "anonymous is refused for having no subject, not for consent: {b}");
 
     let _ = child.kill();
     let _ = child.wait();
