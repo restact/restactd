@@ -7,7 +7,7 @@
 //! pub enum ConfinementMode { Off, BestEffort, Required }
 //! impl ConfinementMode { pub fn parse(raw: Option<&str>, process_isolation: bool) -> Result<Self, String> }
 //! pub struct PlanInputs { pub abi: u32, pub store: StoreInputs, pub compile_cache_root: Option<PathBuf>,
-//!                         pub exe: PathBuf, pub withheld: Vec<PathBuf> }
+//!                         pub withheld: Vec<PathBuf> }
 //! pub enum StoreInputs { Fs { root: PathBuf }, Pg { port: u16, extra_read: Vec<PathBuf> }, Mem }
 //! pub struct FsGrant { pub path: PathBuf, pub read: bool, pub write: bool, pub exec: bool, pub optional: bool,
 //!                      pub unix_connect: bool, pub why: &'static str }
@@ -29,7 +29,7 @@ use crate::confine::{kernel_abi, ConfinePlan, ConfinementMode, PlanError, PlanIn
 use std::path::{Path, PathBuf};
 
 fn inputs(abi: u32, store: StoreInputs, withheld: Vec<PathBuf>) -> PlanInputs {
-    PlanInputs { abi, store, compile_cache_root: None, exe: PathBuf::from("/usr/bin/restactd"), withheld }
+    PlanInputs { abi, store, compile_cache_root: None, withheld }
 }
 
 fn covers(grant: &Path, p: &Path) -> bool {
@@ -133,14 +133,14 @@ fn d5_refuses_the_old_layout_with_the_identity_key_under_the_root() {
 
 #[test]
 fn the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres() {
-    let fs = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), None, None, "/usr/bin/restactd".into()).unwrap();
+    let fs = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), None, None).unwrap();
     assert!(matches!(&fs.store, StoreInputs::Fs { root } if root == Path::new("/srv/data/store")), "the worker's grant is the store subdirectory");
     for name in ["identity.key", "identity.key-id"] {
         assert!(fs.withheld.contains(&Path::new("/srv/data").join(name)), "{name} is always withheld on Fs, whether or not it exists yet: {:?}", fs.withheld);
     }
     #[cfg(feature = "postgres")]
     {
-        let pg = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), Some("postgres://u@127.0.0.1:5432/d"), None, "/usr/bin/restactd".into()).unwrap();
+        let pg = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), Some("postgres://u@127.0.0.1:5432/d"), None).unwrap();
         assert!(pg.withheld.iter().all(|p| !p.ends_with("identity.key") && !p.ends_with("identity.key-id")), "the PostgreSQL key is a row, not a file: {:?}", pg.withheld);
     }
 }
@@ -197,6 +197,24 @@ fn a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan() {
 }
 
 #[test]
+fn a_worker_grant_inside_the_compile_cache_root_refuses_the_plan() {
+    // The root is a tree of secrets: a PostgreSQL TLS path placed inside it would expose the entries beneath that grant.
+    let mut i = inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec!["/var/cache/restactd/tls/ca.pem".into()] }, vec![]);
+    i.compile_cache_root = Some("/var/cache/restactd".into());
+    let r = ConfinePlan::for_worker(&i);
+    assert!(matches!(&r, Err(PlanError::SecretUnderGrant { secret, grant }) if secret == Path::new("/var/cache/restactd") && grant == Path::new("/var/cache/restactd/tls/ca.pem")), "{r:?}");
+    let msg = r.unwrap_err().to_string();
+    assert!(msg.contains("RESTACT_COMPILE_CACHE_DIR"), "the refusal names the variable: {msg}");
+}
+
+#[test]
+fn a_secret_file_above_a_grant_is_not_refused() {
+    // Only the cache root is a tree: a secret file that merely sits above a grant's path stays valid.
+    let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec!["/srv/pg/ca.pem".into()] }, vec!["/srv".into()]));
+    assert!(r.is_ok(), "an ancestor of a grant is refused for the cache root only: {r:?}");
+}
+
+#[test]
 fn the_worker_plan_grants_no_execute_right() {
     // A worker spawns nothing (the parent compiles), so no grant carries execute and the binary is not granted.
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
@@ -219,8 +237,7 @@ fn pg_worker_connects_only_to_the_url_port_and_reads_etc() {
 fn pg_worker_has_no_write_grant_and_reads_the_tls_paths() {
     let tls = PathBuf::from("/run/secrets/pg-ca.pem");
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![tls.clone()] }, vec![])).unwrap();
-    // `/dev/null` is the compile child's stderr; it is not a data directory.
-    assert!(plan.fs.iter().filter(|g| g.path != Path::new("/dev/null")).all(|g| !g.write), "no data dir under PG: {:?}", plan.fs);
+    assert!(plan.fs.iter().all(|g| !g.write), "no data dir under PG: {:?}", plan.fs);
     let g = plan.fs.iter().find(|g| covers(&g.path, &tls)).expect("sslrootcert readable");
     assert!(g.read && !g.write);
 }
@@ -310,12 +327,12 @@ fn boot_hands_the_workers_a_plan_with_no_execute_right() {
         return;
     }
     let data = tempfile::tempdir().unwrap();
-    let exe = PathBuf::from("/usr/bin/restactd-compile-child");
-    let plan = crate::boot::plan_worker_confinement(ConfinementMode::Required, data.path().to_str(), None, None, exe.clone())
+    let exe = std::env::current_exe().unwrap();
+    let plan = crate::boot::plan_worker_confinement(ConfinementMode::Required, data.path().to_str(), None, None)
         .expect("plan")
         .expect("required with Landlock present returns the plan the workers apply");
     assert!(plan.fs.iter().all(|g| !g.exec), "no execute right in the boot's plan");
-    assert!(!any_grant_covers(&plan, &exe), "the binary the boot was given is not granted");
+    assert!(!any_grant_covers(&plan, &exe), "the running binary is not granted: {}", exe.display());
 }
 
 // ---- Mem ----
@@ -323,7 +340,7 @@ fn boot_hands_the_workers_a_plan_with_no_execute_right() {
 #[test]
 fn mem_worker_has_no_data_grant_and_no_tcp() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
-    assert!(plan.fs.iter().filter(|g| g.path != Path::new("/dev/null")).all(|g| !g.write), "{:?}", plan.fs);
+    assert!(plan.fs.iter().all(|g| !g.write), "{:?}", plan.fs);
     assert!(plan.handles_tcp && plan.tcp_connect_ports.is_empty());
 }
 
@@ -462,12 +479,25 @@ fn probe_child() {
         let mem = std::fs::File::open(format!("/proc/{ppid}/mem")).is_ok();
         let fd = (0..3).any(|n| std::fs::read_link(format!("/proc/{ppid}/fd/{n}")).is_ok());
         let can = std::fs::read(canary).is_ok();
+        let cmdline = std::fs::read(format!("/proc/{ppid}/cmdline")).is_ok();
+        let status = std::fs::read(format!("/proc/{ppid}/status")).is_ok();
+        let self_status = std::fs::read("/proc/self/status").is_ok();
+        // A path exec: the child `Command` forks stays in this domain, and a refused `execve` reports back as an error.
+        let exec = match ["/bin/true", "/usr/bin/true"].iter().find(|p| Path::new(p).exists()) {
+            None => "missing",
+            Some(p) => match std::process::Command::new(p).status() {
+                Ok(_) => "allowed",
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "denied",
+                Err(_) => "failed",
+            },
+        };
         let kill = rustix::process::test_kill_process(rustix::process::getppid().unwrap()).is_ok();
         let tcp = |p: u16| std::net::TcpStream::connect(("127.0.0.1", p)).is_ok();
         let (db, other) = (tcp(db_port), tcp(other_port));
         let w = std::fs::write(Path::new(data).join("w.tmp"), b"x").and_then(|_| std::fs::rename(Path::new(data).join("w.tmp"), Path::new(data).join("w"))).is_ok();
         let r = std::fs::read(Path::new(data).join("w")).is_ok();
-        for (n, v) in [("environ", environ), ("maps", maps), ("mem", mem), ("fd", fd), ("canary", can), ("kill", kill), ("tcp_db", db), ("tcp_other", other), ("data_write", w), ("data_read", r)] {
+        println!("{tag}:exec={exec}");
+        for (n, v) in [("environ", environ), ("maps", maps), ("mem", mem), ("fd", fd), ("cmdline", cmdline), ("status", status), ("self_status", self_status), ("canary", can), ("kill", kill), ("tcp_db", db), ("tcp_other", other), ("data_write", w), ("data_read", r)] {
             println!("{tag}:{n}={}", if v { "allowed" } else { "denied" });
         }
     };
@@ -476,7 +506,6 @@ fn probe_child() {
         abi,
         store: if store == "fs" { StoreInputs::Fs { root: PathBuf::from(data) } } else { StoreInputs::Pg { port: db_port, extra_read: vec![] } },
         compile_cache_root: None,
-        exe: std::env::current_exe().unwrap(),
         withheld: vec![],
     })
     .expect("plan");
@@ -549,7 +578,7 @@ fn confined_probe(store: &str) {
     let (db_port, other_port) = (db.local_addr().unwrap().port(), other.local_addr().unwrap().port());
     let r = run_probe(&format!("{}|{}|{db_port}|{other_port}|{store}", data.path().display(), canary.display()));
     // Every probe must be open beforehand, else a denial proves nothing.
-    for k in ["environ", "maps", "fd", "canary", "kill", "tcp_db", "tcp_other", "data_write", "data_read"] {
+    for k in ["environ", "maps", "fd", "cmdline", "status", "self_status", "canary", "kill", "tcp_db", "tcp_other", "data_write", "data_read"] {
         assert_eq!(r[&format!("before:{k}")], "allowed", "baseline {k} must be open before the domain");
     }
     // `mem` needs ptrace attach, which Yama refuses outside a descendant when ptrace_scope >= 1, before any domain:
@@ -559,8 +588,16 @@ fn confined_probe(store: &str) {
     } else {
         eprintln!("note: Yama ptrace_scope >= 1, so the `mem` cell is weak here (denied before the domain too)");
     }
-    for k in ["environ", "maps", "mem", "fd"] {
+    for k in ["environ", "maps", "mem", "fd", "cmdline", "status"] {
         assert_eq!(r[&format!("after:{k}")], "denied", "a confined child must not reach the parent's /proc/<ppid>/{k}");
+    }
+    assert_eq!(r["after:self_status"], "allowed", "the child's own /proc/self stays readable");
+    // The probe needs a `true` binary to prove the exec baseline; a host without one proves nothing about the denial.
+    if r["before:exec"] == "missing" {
+        eprintln!("note: no /bin/true on this host, so the exec cell is skipped");
+    } else {
+        assert_eq!(r["before:exec"], "allowed", "baseline: the child can run a program before the domain");
+        assert_eq!(r["after:exec"], "denied", "no rule carries execute, so executing a program file by path is refused");
     }
     assert_eq!(r["after:canary"], "denied", "a 0600 file outside the grants is unreadable");
     if abi >= 6 {
@@ -619,7 +656,7 @@ const PEER_ENV: &str = "RESTACT_CONFINE_PEER";
 
 fn confine_self_with_a_mem_plan() {
     let abi = kernel_abi().expect("the parent only spawns a child when Landlock is present");
-    ConfinePlan::for_worker(&PlanInputs { abi, store: StoreInputs::Mem, compile_cache_root: None, exe: std::env::current_exe().unwrap(), withheld: vec![] })
+    ConfinePlan::for_worker(&PlanInputs { abi, store: StoreInputs::Mem, compile_cache_root: None, withheld: vec![] })
         .expect("plan")
         .apply()
         .expect("apply the real domain");
@@ -792,7 +829,7 @@ mod socket_filter {
         };
         report("before");
         let store = if store == "fs" { StoreInputs::Fs { root: data.path().to_path_buf() } } else { StoreInputs::Pg { port: 5432, extra_read: vec![] } };
-        ConfinePlan::for_worker(&PlanInputs { abi, store, compile_cache_root: None, exe: std::env::current_exe().unwrap(), withheld: vec![] })
+        ConfinePlan::for_worker(&PlanInputs { abi, store, compile_cache_root: None, withheld: vec![] })
             .expect("plan")
             .apply()
             .expect("apply the real plan and its socket filter");

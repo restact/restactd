@@ -75,9 +75,6 @@ pub struct PlanInputs {
     /// The compile-cache root, when the cache is on. A worker never touches the cache, so the root is withheld:
     /// one at or beneath a grant refuses the plan, and nothing under it is ever granted (ADR-0180 D5).
     pub compile_cache_root: Option<PathBuf>,
-    /// The server binary. A worker spawns nothing, so it is never granted and the plan does not read it (ADR-0180 D7).
-    #[allow(dead_code)]
-    pub exe: PathBuf,
     /// Secret-bearing paths no grant may cover (D5): the secrets files, the identity key files, an explicit cache key file.
     pub withheld: Vec<PathBuf>,
 }
@@ -150,7 +147,7 @@ impl std::fmt::Display for PlanError {
         match self {
             Self::SecretUnderGrant { secret, grant } => write!(
                 f,
-                "{} lies beneath the worker grant {}, so a confined worker could still read it; keep secrets, and the compile cache (RESTACT_COMPILE_CACHE_DIR), outside the data directory and any TLS read path",
+                "{} and the worker grant {} overlap (one lies beneath the other), so a confined worker could still read it; keep secrets, and the compile cache (RESTACT_COMPILE_CACHE_DIR), outside the data directory and any TLS read path",
                 secret.display(),
                 grant.display()
             ),
@@ -190,17 +187,17 @@ impl ConfinePlan {
         let mut fs: Vec<FsGrant> = Vec::new();
 
         // Read only: `dlopen` (NSS, name resolution) needs `open` and `mmap`, and Landlock does not mediate `mmap`.
-        // No execute right exists anywhere in the plan, so a worker can exec nothing (ADR-0180 D7).
+        // No rule carries execute, so no program file can be executed by path. Anything a worker does run keeps
+        // the same domain, seccomp filter and no_new_privs (ADR-0180 D7).
         // `/lib` and `/lib64` are symlinks on merged-usr hosts.
         for lib in ["/usr/lib", "/lib", "/usr/lib64", "/lib64"] {
             fs.push(grant(lib, true, false, false, true, "libraries a lazy `dlopen` loads"));
         }
         fs.push(grant("/etc/ld.so.cache", true, false, false, true, "the loader's library cache for a lazy `dlopen`"));
-        fs.push(grant("/etc/ld.so.preload", true, false, false, true, "the loader reads it when the host has one"));
-        fs.push(grant("/dev/null", true, true, false, true, "the standard null device"));
         fs.push(grant("/dev/urandom", true, false, false, true, "the random source when getrandom is unavailable"));
         // `/proc/self` resolves to the applying worker's own entry, so the one shared plan never shows another
-        // process's `cmdline` or `status`. Only the debug probe reads it after the domain is applied.
+        // process's `cmdline` or `status`. Only the debug-build probe reads it after the domain is applied; release
+        // keeps the grant so the plan that ships is the plan the tests pin.
         fs.push(grant("/proc/self", true, false, false, true, "the worker's own procfs (the debug probe)"));
 
         let mut tcp_connect_ports = Vec::new();
@@ -235,8 +232,11 @@ impl ConfinePlan {
         // reads a key. Compared on resolved paths, by component, never by string prefix.
         for secret in withheld {
             let resolved = resolve(secret);
+            // The cache root is a whole tree of secrets, so a grant inside it is refused too (a TLS path under it).
+            let is_cache_root = i.compile_cache_root.as_ref() == Some(secret);
             for g in &fs {
-                if resolved.starts_with(resolve(&g.path)) {
+                let granted = resolve(&g.path);
+                if resolved.starts_with(&granted) || (is_cache_root && granted.starts_with(&resolved)) {
                     return Err(PlanError::SecretUnderGrant { secret: secret.clone(), grant: g.path.clone() });
                 }
             }

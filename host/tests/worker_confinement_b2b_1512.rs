@@ -357,11 +357,10 @@ fn a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run() {
     assert_eq!(ok.post("/v1/ctr/1:bump", "x").0, 200, "control: without the seam the same request serves");
 }
 
-/// A worker carries the compile child's preference (1000). It writes the value itself, first thing, before it
-/// turns non-dumpable and before its domain applies; afterwards it cannot write it (and its compile child inherits
-/// the value rather than lowering it).
+/// A worker carries the same preference as the compile child (1000). It writes the value itself, first thing,
+/// before it turns non-dumpable and before its domain applies; afterwards it cannot write it.
 #[test]
-fn a_confined_worker_carries_the_compile_childs_oom_score_adj() {
+fn a_confined_worker_carries_the_oom_score_adj_preference() {
     let Some(runner) = prerequisites() else { return };
     let d = private_tempdir::private_tempdir();
     let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")]);

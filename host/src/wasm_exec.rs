@@ -334,7 +334,7 @@ pub(crate) struct ExecCtx {
     census: component_charge::CensusPolicy,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
-    /// Unused: always `None`. Refusals are remembered in memory only; a later task removes the field.
+    /// Unused: always `None`. Refusals are remembered in memory only.
     lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,

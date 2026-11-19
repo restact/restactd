@@ -493,17 +493,11 @@ pub(crate) async fn serve(
         );
         telemetry::facade::set_isolation_posture("process");
         // Boot decides here; each worker applies the plan to itself before it runs anything (`worker.rs`).
-        let Some((.., compile_child_exe)) = wexec.compile_handoff() else {
-            let text = "worker confinement: the compile child is not installed, so the server cannot compile for its workers";
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {text}");
-            return Err(BootError::refused(text));
-        };
         let plan = boot::plan_worker_confinement(
             confinement_mode,
             data_dir.as_deref(),
             if pg_active { pg_url.as_deref() } else { None },
             wexec.compile_cache_root(),
-            compile_child_exe,
         )?;
         let worker_confinement = boot::confirm_worker_confinement(confinement_mode, plan)?;
         // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the

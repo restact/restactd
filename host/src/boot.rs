@@ -1039,7 +1039,6 @@ pub(crate) fn worker_plan_inputs(
     data_dir: Option<&str>,
     pg_url: Option<&str>,
     compile_cache_root: Option<std::path::PathBuf>,
-    exe: std::path::PathBuf,
 ) -> Result<confine::PlanInputs, String> {
     let mut withheld = operator_secret_paths().map_err(|e| format!("worker confinement: cannot resolve a secret path: {e}"))?;
     let store = match (pg_url, data_dir) {
@@ -1052,20 +1051,19 @@ pub(crate) fn worker_plan_inputs(
         }
         _ => confine::StoreInputs::Mem,
     };
-    Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, exe, withheld })
+    Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, withheld })
 }
 
 /// Under process isolation, decide whether the workers will be confined.
 /// Builds the plan from the real configuration, refuses when a secret lies beneath a grant, probes the kernel and
-/// applies the mode. `compile_child_exe` is the resolved compile-child binary, which no worker is granted. Returns the plan the workers will
-/// apply when the kernel offers Landlock; [`confirm_worker_confinement`] then proves it applies. The parent never
+/// applies the mode. Returns the plan the workers will apply
+/// when the kernel offers Landlock; [`confirm_worker_confinement`] then proves it applies. The parent never
 /// restricts itself; each worker does, in its own process.
 pub(crate) fn plan_worker_confinement(
     mode: confine::ConfinementMode,
     data_dir: Option<&str>,
     pg_url: Option<&str>,
     compile_cache_root: Option<std::path::PathBuf>,
-    compile_child_exe: std::path::PathBuf,
 ) -> Result<Option<confine::ConfinePlan>, BootError> {
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let refuse = |text: String| {
@@ -1082,7 +1080,7 @@ pub(crate) fn plan_worker_confinement(
     }
     let abi = probe_landlock();
     // D5 runs whether or not the kernel can enforce, so a secret placed under a grant is refused on every host.
-    let plan = worker_plan_inputs(abi, data_dir, pg_url, compile_cache_root, compile_child_exe).map_err(refuse)?;
+    let plan = worker_plan_inputs(abi, data_dir, pg_url, compile_cache_root).map_err(refuse)?;
     let plan = confine::ConfinePlan::for_worker(&plan).map_err(|e| refuse(format!("worker confinement: {e}")))?;
     match decide_confinement(mode, abi) {
         ConfinementDecision::Off => Ok(None),
