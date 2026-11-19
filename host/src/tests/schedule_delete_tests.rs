@@ -143,6 +143,12 @@ impl HoldCoord {
         }
         let Some(claimed) = self.last_claimed.lock().unwrap().clone() else { return };
         let Some(victim) = self.ids.lock().unwrap().iter().find(|i| **i != claimed).cloned() else { return };
+        // The sweep claims on the blocking pool and yields between claims, so the first firing can
+        // reach this point before the victim's claim: wait for it, or the DELETE lands before the claim.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !self.claims.lock().unwrap().contains(&victim) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let st = self.state.get().and_then(Weak::upgrade).expect("state wired");
         let status = self.delete_over_http(st, &victim);
         *self.deleted.lock().unwrap() = Some((victim, status));
@@ -235,6 +241,7 @@ impl Store for ParkStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }

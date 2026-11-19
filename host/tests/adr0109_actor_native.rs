@@ -1,6 +1,6 @@
-//! ADR-0109 D11 -- a NATIVE verb's `NativeCtx::actor()` answers the real actor, and a guest
-//! verb's `caller.actor()` answers the fixed string `delegated` on a host that does not disclose (ADR-0173 D4, D9):
-//! the native verb is host code and keeps the real name, the guest never reads the actor.
+//! ADR-0109 D11 -- a NATIVE verb's `NativeCtx::actor()` and a guest verb's `caller.actor()` both answer the
+//! fixed string `delegated` on a host that does not disclose (ADR-0173 D4, D9); the native verb's
+//! `real_actor()` answers the real actor, for server-side use only.
 //!
 //! A native verb needs an embedder `HostBuilder`, so this test re-executes ITSELF as the
 //! embedding host: the parent spawns `current_exe() --exact host_child` with
@@ -10,15 +10,13 @@
 //! the boot line.
 //!
 //! **Pinned API (the implementer follows it; escalate, do not weaken):**
-//! `NativeCtx::actor(&self) -> Option<String>` -- the same frame record the guest reads
-//! (`HostState.actor`), ambient (no `NativeVerbSpec` grant), `None` when no delegation
-//! bounds the frame. Today this file FAILS TO COMPILE: `no method named actor found for
-//! mutable reference &mut NativeCtx`.
+//! `NativeCtx::actor(&self) -> Option<String>` -- what a guest reads in the same frame (`delegated` under a
+//! delegation, none otherwise), ambient (no `NativeVerbSpec` grant); `NativeCtx::real_actor(&self) ->
+//! Option<String>` -- the real actor id from the frame record.
 //!
-//! Matrix, for both verbs, each answering the actor (or `none`) as its response body:
-//! the subject's own call -> none; the actor's own bearer -> none; the delegated token ->
-//! bob. The native verb answers the real name; the guest's actor on the delegated row equals the subject the
-//! same guest reads on the actor's own-bearer row.
+//! Matrix, for both verbs: the subject's own call -> none; the actor's own bearer -> none; the delegated token
+//! -> `delegated` (native: also `real_actor()` is bob). The guest's actor on the delegated row never equals the
+//! subject the same guest reads on the actor's own-bearer row.
 //!
 //! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_actor_native`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -50,7 +48,10 @@ fn builder() -> HostBuilder {
     HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_native_verb(
         NATIVE_ROUTE,
         spec,
-        Arc::new(|ctx: &mut NativeCtx| Ok(ctx.actor().unwrap_or_else(|| "none".to_string()).into_bytes())),
+        Arc::new(|ctx: &mut NativeCtx| {
+            let one = |a: Option<String>| a.unwrap_or_else(|| "none".to_string());
+            Ok(serde_json::to_vec(&serde_json::json!({ "a": one(ctx.actor()), "ra": one(ctx.real_actor()) })).unwrap_or_default())
+        }),
     )
 }
 
@@ -123,7 +124,7 @@ fn json_get(body: &str, key: &str) -> String {
 }
 
 #[test]
-fn a_native_verbs_actor_is_the_real_name_and_a_guests_is_delegated() {
+fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
     if std::env::var("ACTOR_NATIVE_CHILD").as_deref() == Ok("1") || !have_runner() {
         return;
     }
@@ -195,15 +196,20 @@ fn a_native_verbs_actor_is_the_real_name_and_a_guests_is_delegated() {
             failures.push(format!("{label}: statuses guest={gs} native={ns} ({gb:?} / {nb:?})"));
             continue;
         }
-        // A guest reads the fixed string `delegated`; a native verb is host code and keeps the real name (D9).
+        // A guest and a native verb both read the fixed string `delegated`; only `real_actor()` names the actor (D9).
         // NOAPI may equal "none" only on the none rows.
         let ga = json_get(&gb, "a");
         let guest_ok = if want == "none" { ga == "none" || ga == "NOAPI" } else { ga == "delegated" && ga != bob_as_read && ga != *want };
         if !guest_ok {
             failures.push(format!("{label}: guest caller.actor() = {ga:?}, want none or \"delegated\", never {bob_as_read:?} (what the guest reads of bob) or {want:?}"));
         }
-        if nb != *want {
-            failures.push(format!("{label}: native ctx.actor() = {nb:?}, want {want:?}"));
+        let want_default = if want == "none" { "none" } else { "delegated" };
+        let (na, nra) = (json_get(&nb, "a"), json_get(&nb, "ra"));
+        if na != want_default {
+            failures.push(format!("{label}: native ctx.actor() = {na:?}, want {want_default:?}"));
+        }
+        if nra != *want {
+            failures.push(format!("{label}: native ctx.real_actor() = {nra:?}, want {want:?}"));
         }
     }
     let _ = child.kill();

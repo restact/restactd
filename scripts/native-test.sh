@@ -152,6 +152,10 @@ run_auth_scoping() {
   # native verb scopes to the authenticated caller, end-to-end through the auth chain.
   body "[auth] alice's native query sees her object" '"items/alice"' \
        -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
+  # The native reads what a guest reads (ADR-0173 D9): the response names alice by an identifier, never as `alice`.
+  body "[auth] the native's subject field is present for alice" '"subject":"' \
+       -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
+  miss "[auth] sys:objects does not name alice" '"subject":"alice"' -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
   if curl -gs -H "Authorization: Bearer $BOB" "$B/v1/sys:objects" | grep -q '"items/alice"'; then
     bad "[auth] bob's native query must NOT see alice's restricted object"
   else

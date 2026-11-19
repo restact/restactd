@@ -90,7 +90,7 @@ did not commit (a trap, a refusal, a discarded `atomic-invocation` write set, a 
 frees them when it ends. A composed child that committed keeps its blob (ADR-0046).
 
 **The per-scope pin index.** A scope release must not scan every blob. Fs keeps `blob-pins/s<scope>/<sha>`
-(empty files) beside the meta: written under the flock before the meta pin, removed when the scope holds no
+(empty files) beside the meta: written under the flock before the meta pin, removed after the meta write or reclaim when the scope holds no
 pin on that blob, and a scope with no directory costs one failed `read_dir`. Mem keeps a map; PostgreSQL has
 the `blob_pins_scope (scope, tree)` index. A tree release on Fs uses a handle-local index and returns
 without taking the flock when it has nothing.
@@ -132,7 +132,10 @@ reclaim of the same bytes. `TRUNCATE` fires no row trigger, so `wipe_all` lists 
 3. the owner counts (`object_counts`, to be `owner_holdings` in #183);
 4. the `blob_refs` rows, in sha order. The trigger and the pre-lock take them in one
    `INSERT ... ON CONFLICT DO UPDATE ... ORDER BY sha` statement, because a lock-existing step followed by
-   an insert inverts the order against a concurrent insert of a lower sha.
+   an insert inverts the order against a concurrent insert of a lower sha;
+5. the `blob_pins` rows, after their `blob_refs` rows, for every writer of them: the pin write, a release
+   and the prune. A release or the prune therefore locks the `blob_refs` rows of the shas it read before it
+   deletes their pins, and holds no pin row while it waits for a `blob_refs` lock.
 
 The reason for the first step: a path with no row yet has nothing to lock. Without it a second creator of
 the same path could slip in between the full path's read of the old row and its upsert, and hand the
@@ -243,7 +246,19 @@ change. The `/mcp` facet is invoke-only and unaffected.
 - PostgreSQL has no boot orphan pass, so blobs leaked before the migration stay until something writes the
   same hash.
 - The PostgreSQL trigger path is invisible in the metrics.
-- `release_blob_pins` and the pin expiry in `prune_tick` commit the pin `DELETE` before the reclaim, in separate transactions. If the reclaim then fails (pool acquire, statement timeout, deadlock victim), nothing holds the bytes and nothing on PostgreSQL looks at them again: a leak, never a loss. Merging the transactions in `prune_tick` would hold expired pin rows while waiting on a `blob_refs` row that a concurrent `put_data_blob` holds, so they stay separate.
+- `release_blob_pins` and the pin expiry in `prune_tick` delete the pins and reclaim in one transaction
+  (restactd#1662), so a worker or leader killed between the two, or a reclaim that fails (statement
+  timeout, deadlock victim), rolls the pin delete back and leaves the pins for the next release or tick.
+  The pin shas are read before the transaction, and an empty read opens none. Residuals: a pin added
+  meanwhile for an unseen sha waits for the next release or tick, and a pin with no `blob_refs` row
+  (drift) is deleted with no lock and its bytes are never reclaimed. Fs removes the pin-index entry
+  after the meta write or the reclaim, so a kill leaves an entry the parent's scope release still visits.
+- A worker killed inside `write_atomic` leaves a temp file that no row, pin or reference names. The parent
+  removes the ones in `blobs/` and the store root (`objects.json`, `object-counts.json`) by the worker's pid
+  after a reap that follows a kill, a signal death or a failed exit. At boot, where no writer runs, the Fs
+  store removes every leftover in `blobs/`, in the root (the names `write_atomic` gives) and in `state/`; an
+  unremovable one is a warning. A leftover in `state/` therefore waits for the next restart (restactd#1665).
+  They are not counted as reclaimed blobs.
 - Two overlapping holds would share one file; the admin lock prevents it today.
 
 ## References

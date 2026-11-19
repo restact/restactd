@@ -207,6 +207,12 @@ impl Scheduler {
         self.state.lock_safe().running
     }
 
+    /// Callers parked in the priority class (lazy compiles and reloads), so a test knows one is waiting for a slot.
+    #[cfg(test)]
+    pub fn priority_waiting(&self) -> usize {
+        self.state.lock_safe().priority.len()
+    }
+
     #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.state.lock_safe().waiting

@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
-Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see the same frames in real form, not "what guest verbs see".
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see what guest verbs see (restored 2026-11-18; the real actor through `NativeCtx::real_actor()`).
 
 Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`.
 This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, which
