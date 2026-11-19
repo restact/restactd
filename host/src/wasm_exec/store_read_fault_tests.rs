@@ -702,6 +702,7 @@ fn worker_reports_store_fault_as_503() {
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
     FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
@@ -1030,6 +1031,7 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
     FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");

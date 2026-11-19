@@ -49,6 +49,8 @@ pub fn http() -> ureq::Agent {
 
 #[path = "bound_port.rs"]
 mod bound_port;
+#[path = "worker_parent.rs"]
+pub mod worker_parent;
 #[allow(unused_imports)]
 pub use bound_port::closed_port;
 

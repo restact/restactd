@@ -391,6 +391,7 @@ fn run_creating_in(what: &'static str, cell: Cell, script: Option<(&'static str,
             FsStore::open(&d).unwrap().page_token_key(&[7u8; 32]).unwrap();
             let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
+            pe.with_test_compile_child();
             pe.set_exe(bin);
             pe.set_worker_timeout_ms(10_000);
             if let Some((m, r)) = &runner {

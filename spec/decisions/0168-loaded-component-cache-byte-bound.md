@@ -255,6 +255,11 @@ from costing live entries a reload.
 
 **D6 — Ghosts tell a reload from a first use, and reloads that compile take a ring turn.**
 
+*Amended by ADR-0180 (2026-11-18):* under process isolation a worker never compiles and holds no cache key. It asks the
+server for each component, the server derives the ask's class (first use or reload) and ring key itself, and the server
+runs the compile this decision describes. The worker opens the answer with the same census admit as an in-process open,
+and charges its own loaded-component cache from the census inside the entry, under the bound the request carries.
+
 - **Ghosts.** An evicted, dropped or unpinned sha stays in the map as a ghost, with no charge and no key, until the next
   reset or restart. A ghost outlives undeploy, so deleting and redeploying the same bytes does not make a sha new again.
   Ghosts are capped at 65,536. Past the cap the cache records no more and marks itself saturated until the next reset,
@@ -328,7 +333,10 @@ loads, revives, reload opens and reload compiles. Logs carry one warning at satu
 naming the key's class (principal, anonymous or host), never the subject. A deploy charged
 above the ceiling answers `400 invalid-component` with D1's detail; a lazy compile refused for the charge logs as
 ADR-0164's lazy refusal does (`class=refused origin=lazy`). A reload that waits too long answers ADR-0164's existing busy `503`, and a refused reload its
-existing lazy `500` or `503`.
+existing lazy `500` or `503`. Amended 2026-11-19 (#1611): a component refused for the charge, at a deploy or at a first-use
+load (in process or in a child), logs one line, `compile refused: class=refused reason=charge origin=<deploy|load>
+sha256=<12 hex> charge=<bytes> ceiling=<bytes>`, in place of the lazy refusal's `origin=lazy` line; a repeat answered
+from the refusal cache logs nothing.
 
 **D9 — It builds on ADR-0164's scheduler.** The cache's wiring needs ADR-0164's in-process compile scheduler and its
 loads outside the `pre_cache` mutex. Before them, a load holds the process-wide mutex across the disk open, the compile

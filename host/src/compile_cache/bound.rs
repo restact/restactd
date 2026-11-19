@@ -1,6 +1,6 @@
 //! ADR-0172: the runtime size bound on the disk compile cache's fingerprint directory.
 //!
-//! Every entry write, by the server, an isolation worker or another host sharing the root, follows
+//! Every entry write, by this host or another host sharing the root, follows
 //! one protocol around the `bound` file: a 16-byte running total that is also the target of an
 //! exclusive `flock`. The lock covers the reservation and the settle (milliseconds each); the bulk
 //! write runs outside it, into `inflight/`. Recency is the entry's modification time.
@@ -32,8 +32,6 @@ const POLL: Duration = Duration::from_millis(10);
 const CALL_WAIT: Duration = Duration::from_millis(250);
 const DEPLOY_WAIT: Duration = Duration::from_secs(2);
 const BOOT_WAIT: Duration = Duration::from_secs(10);
-/// A pass needs at least this long before a worker's deadline.
-const PASS_TIME: Duration = Duration::from_secs(1);
 /// A use is recorded in the entry's time at most this often.
 const REFRESH_EVERY: Duration = Duration::from_secs(10);
 /// The per-process map of last refreshes is cleared when it reaches this size.
@@ -77,7 +75,7 @@ pub struct StoreCtx {
 }
 
 impl StoreCtx {
-    /// A store on a call path (a lazy load, or any write in a worker): 250 ms a lock.
+    /// A store on a call path (a lazy load): 250 ms a lock.
     pub fn call(seen: Seen) -> Self {
         Self { wait: Wait::Call, seen }
     }
@@ -101,7 +99,6 @@ pub(super) enum Skip {
     InFlight,
     AlreadyWritten,
     BeingWritten,
-    NoTime,
     Io(String),
 }
 
@@ -118,14 +115,13 @@ impl Skip {
             Skip::InFlight => "too many writes in flight".into(),
             Skip::AlreadyWritten => "already written".into(),
             Skip::BeingWritten => "being written by another process".into(),
-            Skip::NoTime => "no time for a pass".into(),
             Skip::Io(e) => format!("cannot write it ({e})"),
         }
     }
 
     /// Reasons an operator should see once; the rest are debug lines.
     fn loud(&self) -> bool {
-        !matches!(self, Skip::InFlight | Skip::AlreadyWritten | Skip::BeingWritten | Skip::NoTime | Skip::Io(_))
+        !matches!(self, Skip::InFlight | Skip::AlreadyWritten | Skip::BeingWritten | Skip::Io(_))
     }
 
     /// Reasons that are about the cache directory, not the entry: warned once per process.
@@ -168,8 +164,6 @@ pub(super) struct BoundState {
     pins: Mutex<HashSet<String>>,
     held: Arc<AtomicBool>,
     read_only: AtomicBool,
-    /// A worker's deadline on the monotonic clock, converted once from its wire form.
-    deadline: Mutex<Option<Instant>>,
     used: Mutex<HashMap<[u8; 32], Instant>>,
     pub(super) counters: Counters,
     window: Mutex<LogWindow>,
@@ -182,7 +176,6 @@ impl BoundState {
             pins: Mutex::new(HashSet::new()),
             held: Arc::new(AtomicBool::new(false)),
             read_only: AtomicBool::new(false),
-            deadline: Mutex::new(None),
             used: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             window: Mutex::new(LogWindow::default()),
@@ -223,8 +216,6 @@ macro_rules! phase {
 /// The `bound` file, held under its exclusive lock for the life of the value.
 struct BoundLock<'a> {
     fd: OwnedFd,
-    /// When the acquisition returned: a worker's pass budget runs from here.
-    started: Instant,
     #[cfg(test)]
     cache: &'a CompileCache,
     #[cfg(test)]
@@ -308,7 +299,7 @@ fn parse_inflight(name: &str) -> Option<(&str, u64)> {
     Some((hex, l.parse().ok()?))
 }
 
-fn is_hex64(s: &str) -> bool {
+pub(crate) fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -348,10 +339,6 @@ fn probe(dir: &OwnedFd, name: &str) -> Probe {
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 impl CompileCache {
     /// Mark `hex` (a runner's sha) as pinned: its entry is never evicted and is never refused room.
     pub fn pin(&self, hex: &str) {
@@ -361,44 +348,8 @@ impl CompileCache {
         }
     }
 
-    /// Every pinned sha, for a worker's wire.
-    pub(crate) fn pins(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.bound.pins.lock_safe().iter().cloned().collect();
-        v.sort();
-        v
-    }
-
-    fn is_pinned(&self, hex: &str) -> bool {
+    pub(super) fn is_pinned(&self, hex: &str) -> bool {
         self.bound.pins.lock_safe().contains(hex)
-    }
-
-    /// A worker's deadline (`deadline_unix_ms`): lock waits stop before it, and a pass needs time.
-    /// Converted once to the monotonic clock, so a wall-clock step cannot move a later check.
-    pub fn set_deadline(&self, unix_ms: u64) {
-        let at = (unix_ms != 0).then(|| Instant::now() + Duration::from_millis(unix_ms.saturating_sub(now_ms())));
-        *self.bound.deadline.lock_safe() = at;
-    }
-
-    fn deadline(&self) -> Option<Instant> {
-        *self.bound.deadline.lock_safe()
-    }
-
-    /// A worker's pass stops half a `PASS_TIME` after its lock was taken, or that long before the
-    /// deadline if that is sooner, so the cache costs a cold component at most about that much
-    /// (ADR-0172 D4). A writer with no deadline never stops.
-    fn out_of_time(&self, lock: &BoundLock<'_>) -> bool {
-        let Some(d) = self.deadline() else { return false };
-        match d.checked_sub(PASS_TIME / 2) {
-            Some(t) => Instant::now() >= t.min(lock.started + PASS_TIME / 2),
-            None => true,
-        }
-    }
-
-    #[cfg(test)]
-    fn slow(&self, step: super::SlowStep) {
-        if let Some(d) = self.bound_seams().slow(step) {
-            std::thread::sleep(d);
-        }
     }
 
     /// The size `len` enters the running total at.
@@ -464,14 +415,10 @@ impl CompileCache {
         if let Some(d) = self.bound_seams().budget() {
             return d;
         }
-        let base = match wait {
+        match wait {
             Wait::Call => CALL_WAIT,
             Wait::Deploy => DEPLOY_WAIT,
             Wait::Boot => BOOT_WAIT,
-        };
-        match self.deadline() {
-            None => base,
-            Some(d) => base.min(d.saturating_duration_since(Instant::now())),
         }
     }
 
@@ -515,7 +462,6 @@ impl CompileCache {
         PHASES.with(|p| p.borrow_mut().clear());
         Ok(BoundLock {
             fd,
-            started: Instant::now(),
             #[cfg(test)]
             cache: self,
             #[cfg(test)]
@@ -525,13 +471,6 @@ impl CompileCache {
             #[cfg(not(test))]
             _cache: std::marker::PhantomData,
         })
-    }
-
-    fn check_time(&self) -> Result<(), Skip> {
-        match self.deadline() {
-            Some(d) if d.saturating_duration_since(Instant::now()) < PASS_TIME => Err(Skip::NoTime),
-            _ => Ok(()),
-        }
     }
 
     /// Write `sealed` as the entry `hex` under the bound (ADR-0172 D2): reserve under the lock, write
@@ -623,7 +562,6 @@ impl CompileCache {
         let mut total = match lock.read_total() {
             Some(t) => t,
             None => {
-                self.check_time()?;
                 let s = self.scan(dirs, &lock, &pins)?;
                 lock.write_total(s.total).map_err(io)?;
                 let t = s.total;
@@ -670,11 +608,6 @@ impl CompileCache {
             if f_sum > 0 && f_sum.saturating_add(l) > limit {
                 let mut live = 0u64;
                 for (n, ln) in &others {
-                    if self.out_of_time(&lock) {
-                        return Err(Skip::NoTime);
-                    }
-                    #[cfg(test)]
-                    self.slow(super::SlowStep::Probe);
                     match phase!("probe", probe(&dirs.inflight, n)) {
                         Probe::Dead => {
                             if unlink(&dirs.inflight, n).is_ok() {
@@ -697,7 +630,6 @@ impl CompileCache {
         }
 
         if total.saturating_add(l) > cap {
-            self.check_time()?;
             self.bound.counters.passes.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
             {
@@ -718,13 +650,9 @@ impl CompileCache {
                         lock.write_total(s.total).map_err(io)?;
                         return Err(if l > cap { Skip::TooLarge } else { Skip::NoRoom });
                     }
-                    let (n, bytes, stopped) = self.evict(dirs, &lock, &mut s, l);
+                    let (n, bytes) = self.evict(dirs, &mut s, l);
                     if n > 0 {
                         self.note_evicted(n, bytes);
-                    }
-                    if stopped {
-                        lock.write_total(s.total).map_err(io)?;
-                        return Err(Skip::NoTime);
                     }
                 }
             }
@@ -790,11 +718,6 @@ impl CompileCache {
                         e => return Err(fail(e)),
                     }
                 }
-                if self.out_of_time(lock) {
-                    return Err(Skip::NoTime);
-                }
-                #[cfg(test)]
-                self.slow(super::SlowStep::Stat);
                 #[cfg(test)]
                 let t0 = Instant::now();
                 let st = match rustix::fs::statat(&dirs.dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
@@ -821,9 +744,6 @@ impl CompileCache {
                 }
             } else if name.ends_with(".tmp") {
                 // A temporary file an older binary left in the directory itself.
-                if self.out_of_time(lock) {
-                    return Err(Skip::NoTime);
-                }
                 let size = self.counted(size_of(&dirs.dir, &name).unwrap_or(0));
                 self.count_in_flight(&dirs.dir, &name, size, &mut s);
             }
@@ -833,9 +753,6 @@ impl CompileCache {
         // Only names are used: an untyped file is still probed and counted at its L.
         let inflight = list_names(&dirs.inflight).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
         for (name, _) in inflight {
-            if self.out_of_time(lock) {
-                return Err(Skip::NoTime);
-            }
             let size = size_of(&dirs.inflight, &name).unwrap_or(0);
             let counted = match parse_inflight(&name) {
                 Some((_, l)) => l.max(size),
@@ -848,8 +765,6 @@ impl CompileCache {
 
     /// Probe one in-flight file: a dead one is deleted, any other is counted at `counted`.
     fn count_in_flight(&self, dir: &OwnedFd, name: &str, counted: u64, s: &mut Scan) {
-        #[cfg(test)]
-        self.slow(super::SlowStep::Probe);
         let live = match probe(dir, name) {
             Probe::Gone => return,
             Probe::Dead => {
@@ -868,9 +783,8 @@ impl CompileCache {
     }
 
     /// Delete the least recently used unpinned entries until the total plus `l` is at most three quarters
-    /// of the cap, or none remain. Returns how many, their counted bytes, and whether the pass's budget
-    /// stopped it.
-    fn evict(&self, dirs: &Dirs, lock: &BoundLock<'_>, s: &mut Scan, l: u64) -> (u64, u64, bool) {
+    /// of the cap, or none remain. Returns how many and their counted bytes.
+    fn evict(&self, dirs: &Dirs, s: &mut Scan, l: u64) -> (u64, u64) {
         let low = self.cfg.max_bytes / 4 * 3;
         let mut cands = std::mem::take(&mut s.candidates);
         phase!("sort", cands.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2))));
@@ -878,19 +792,11 @@ impl CompileCache {
         let mut unlink_time = Duration::ZERO;
         let (mut n, mut bytes) = (0u64, 0u64);
         let mut kept = Vec::new();
-        let mut stopped = false;
         for c in cands {
-            if stopped || s.total.saturating_add(l) <= low {
+            if s.total.saturating_add(l) <= low {
                 kept.push(c);
                 continue;
             }
-            if self.out_of_time(lock) {
-                stopped = true;
-                kept.push(c);
-                continue;
-            }
-            #[cfg(test)]
-            self.slow(super::SlowStep::Unlink);
             #[cfg(test)]
             let t0 = Instant::now();
             let unlinked = unlink(&dirs.dir, &c.2);
@@ -915,7 +821,7 @@ impl CompileCache {
         s.candidates = kept;
         #[cfg(test)]
         PHASES.with(|p| p.borrow_mut().push(("unlinks", unlink_time)));
-        (n, bytes, stopped)
+        (n, bytes)
     }
 
     fn note_evicted(&self, n: u64, bytes: u64) {
@@ -968,7 +874,7 @@ impl CompileCache {
         if matches!(skip, Skip::InFlight) {
             self.emit_line(0, 0, 1);
         }
-        let quiet = self.cfg.worker || (matches!(skip, Skip::NoRoom) && self.bound.over_cap_warned.load(Ordering::Relaxed));
+        let quiet = matches!(skip, Skip::NoRoom) && self.bound.over_cap_warned.load(Ordering::Relaxed);
         if skip.loud() && !quiet {
             let key = if skip.per_process() { self.cfg.root.join(self.fp_name()).join("bound") } else { path.to_path_buf() };
             self.refuse_write_at(&key, path, &format!("not cached: {reason}"));
@@ -1097,7 +1003,7 @@ impl CompileCache {
         };
         if s.total > cap {
             self.bound.counters.passes.fetch_add(1, Ordering::Relaxed);
-            let (n, bytes, _) = self.evict(&dirs, &lock, &mut s, 0);
+            let (n, bytes) = self.evict(&dirs, &mut s, 0);
             if n > 0 {
                 self.note_evicted(n, bytes);
             }

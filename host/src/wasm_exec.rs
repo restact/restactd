@@ -223,6 +223,11 @@ pub(crate) fn load_key_of(p: &Principal) -> pre_cache::Key {
     }
 }
 
+/// The compile scheduler's FIFO a reload by `p` queues in (ADR-0168 D6).
+pub(crate) fn ring_key_of(p: &Principal) -> String {
+    pre_cache::ring_key(&load_key_of(p))
+}
+
 thread_local! {
     /// Whose account a load on this thread is charged to; none outside a request, a hook or a firing.
     static LOAD_KEY: std::cell::RefCell<Option<pre_cache::Key>> = const { std::cell::RefCell::new(None) };
@@ -296,6 +301,16 @@ struct ScriptRuntime {
     imports: Vec<String>,
 }
 
+/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180).
+pub(crate) type ArtifactAsk = dyn Fn(&str, &restact_cwasm::Fingerprint) -> Result<crate::frames::DecodedAnswer, crate::frames::FrameError> + Send + Sync;
+
+/// The parent's artifact channel, the key its entries are opened under and this engine's print.
+struct ArtifactChannel {
+    boot_key: restact_cwasm::CacheKey,
+    fp: restact_cwasm::Fingerprint,
+    ask: Arc<ArtifactAsk>,
+}
+
 /// Shared execution context: the engine, the linker (built once), the cache of
 /// per-component `InstancePre`s (keyed by content hash), and the registry. Cheap
 /// to clone (all fields are `Arc`/`Copy`); threaded into every `HostState` so
@@ -319,10 +334,14 @@ pub(crate) struct ExecCtx {
     census: component_charge::CensusPolicy,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
-    /// An isolation worker remembers refusals as files its siblings share (ADR-0164 D4).
-    lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
+    /// An isolation worker's way to get a component: ask the parent and open the answer under the per-boot key
+    /// (ADR-0180). It holds no cache key, reads no blob and compiles nothing.
+    artifact: Option<Arc<ArtifactChannel>>,
+    /// An isolation worker: every component load goes through `artifact`, and without one it answers `internal`
+    /// rather than compile in this process (ADR-0180 D5).
+    artifact_only: bool,
     /// Boot's compiles may use the child's compile threads; a request's never do.
     compile_parallel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -690,14 +709,126 @@ impl ExecCtx {
 
     /// [`pre_for_sha`](Self::pre_for_sha) that tells a link failure apart from a load failure.
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        if let Some(ch) = &self.artifact {
+            return self.pre_for_sha_artifact(ch, sha);
+        }
+        if self.artifact_only {
+            return Err(InvokeError::Internal("this worker has no way to load a component".to_string()).into());
+        }
         match self.lazy_compiler() {
             Some(lazy) => self.pre_for_sha_lazy(&lazy, sha),
             None => self.pre_for_sha_in_process(sha),
         }
     }
 
+    /// A first use in a worker that holds no cache key: the parent supplies the entry (ADR-0180 D2). One flight per
+    /// sha, as a compile child's first use has.
+    fn pre_for_sha_artifact(&self, ch: &ArtifactChannel, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
+        let deadline = lazy_deadline();
+        let key = current_load_key();
+        loop {
+            if let Ok(p) = self.cached_as(sha, &key) {
+                self.note_cache_use(sha);
+                return Ok(p);
+            }
+            match self.lazy_flights.join(sha, deadline) {
+                Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
+                Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
+                Role::Follower(_) => continue,
+                Role::Leader(lead) => return self.lead_artifact(ch, lead, sha, &key),
+            }
+        }
+    }
+
+    /// The leader's turn in [`Self::pre_for_sha_artifact`]: everything `lead_lazy` does before the blob read,
+    /// then the ask, then the open and the cache insert it shares with every other load.
+    fn lead_artifact(
+        &self,
+        ch: &ArtifactChannel,
+        lead: crate::compile_cache::lazy::Lead,
+        sha: &str,
+        key: &pre_cache::Key,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{class_of, LazyFailure, Shared};
+        use crate::frames::DecodedAnswer;
+        let miss = match self.cached_as(sha, key) {
+            Ok(p) => {
+                lead.finish(Some(Shared::Built));
+                return Ok(p);
+            }
+            Err(m) => m,
+        };
+        let digest = digest_of_hex(sha);
+        let charged = digest.map(|d| self.census_tuple(&d));
+        if let Some(detail) = charged.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
+            let f = LazyFailure::charged(detail);
+            lead.finish(Shared::of_failure(&f));
+            return Err(lazy_invoke_error(&f).into());
+        }
+        let fail = |lead: crate::compile_cache::lazy::Lead, detail: &str| {
+            lead.finish(None);
+            Err(PreError::Other(InvokeError::Internal(detail.to_string())))
+        };
+        let Some(digest) = digest else { return fail(lead, "the stored component's hash is not a digest") };
+        let answer = match (ch.ask)(sha, &ch.fp) {
+            Ok(a) => a,
+            // The production closure exits the worker on a broken exchange, so only a stand-in ask reaches this arm.
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "worker: the artifact channel failed: {e}");
+                return fail(lead, "the component could not be fetched");
+            }
+        };
+        let (fields, tail) = match answer {
+            DecodedAnswer::Ok { fields, tail, .. } => (fields, tail),
+            DecodedAnswer::Err { .. } => return fail(lead, "the component could not be fetched"),
+        };
+        match fields.get("outcome").and_then(|o| o.as_str()) {
+            Some("entry") => {
+                let admit = |c: &[u8], n: usize| self.census.admit(c, n).map(|_| ());
+                let opened = restact_cwasm::open(&self.engine, &ch.boot_key, &ch.fp, &digest, &tail, admit)
+                    .map_err(|e| e.to_string())
+                    .and_then(|(c, sealed)| component_charge::Census::decode(&sealed).map(|census| (c, census)));
+                let (component, census) = match opened {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "worker: the parent's component was refused ({e})");
+                        return fail(lead, "the component could not be opened");
+                    }
+                };
+                let (built, shared) = self.cache_built(sha, miss, key, &component, &census, true);
+                lead.finish(shared);
+                built
+            }
+            Some("failed") => {
+                let text = |name: &str| fields.get(name).and_then(|v| v.as_str()).map(str::to_string);
+                let charge = fields.get("charge").and_then(|v| v.as_bool()).unwrap_or(false);
+                let Some(class) = text("class").as_deref().and_then(class_of) else { return fail(lead, "the component could not be fetched") };
+                let f = LazyFailure {
+                    class,
+                    detail: text("detail").unwrap_or_default(),
+                    retry_after: fields.get("retry_after").and_then(|v| v.as_u64()).unwrap_or(0),
+                    charge,
+                };
+                if f.charge {
+                    if let Some(t) = charged {
+                        self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                    }
+                }
+                lead.finish(Shared::of_failure(&f));
+                Err(lazy_invoke_error(&f).into())
+            }
+            Some("missing") => {
+                lead.finish(None);
+                Err(InvokeError::Trap(format!("blob {sha} missing from store")).into())
+            }
+            _ => fail(lead, "the component could not be fetched"),
+        }
+    }
+
     /// The first-use compile in this process, under the cache lock. Only executors built without a compile
-    /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
+    /// child take it; a worker never reaches it, it gets components from its parent (ADR-0180 D5).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let key = current_load_key();
         let mut cache = self.pre_cache.lock_safe();
@@ -829,10 +960,7 @@ impl ExecCtx {
             engine: self.engine.clone(),
             cache: self.compile_cache.clone(),
             sched: self.compile_sched.clone()?,
-            negative: match &self.lazy_markers {
-                Some(m) => crate::compile_cache::lazy::Negative::Files(m.clone()),
-                None => crate::compile_cache::lazy::Negative::Memory(self.lazy_negative.clone()),
-            },
+            negative: crate::compile_cache::lazy::Negative(self.lazy_negative.clone()),
             #[cfg(test)]
             seams: Some(self.seams.clone()),
         })
@@ -930,10 +1058,9 @@ impl ExecCtx {
         // Written after the cache lock is free (ADR-0172 D9) and before the followers are told, so one whose
         // lookup misses (the entry evicted meanwhile) reopens it instead of compiling again.
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
-            crate::compile_cache::store_delay_pause();
             pending.store(disk);
         }
-        // Freed only now: the next worker to take the slot must find the entry on disk.
+        // Freed only now: the next caller to take the slot must find the entry on disk.
         drop(lease);
         lead.finish(shared);
         built
@@ -1012,7 +1139,7 @@ impl ExecCtx {
                 if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
                     pending.store(disk);
                 }
-                // Freed only now: the next worker to take the slot must find the entry on disk.
+                // Freed only now: the next caller to take the slot must find the entry on disk.
                 drop(lease);
                 end(shared);
                 Some(built)
@@ -1074,7 +1201,7 @@ pub(crate) fn request_deadline() -> Option<std::time::Instant> {
 fn lazy_deadline() -> Option<std::time::Instant> {
     let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
     let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
-    // A worker's own deadline ends the compile too, so it is cut as a deadline and not killed with the worker.
+    // The process's own deadline also bounds the work, so it is cut as a deadline and not killed with the process; in a worker it bounds the artifact ask.
     let tree = match (tree, WORKER_DEADLINE.get().copied()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -6349,9 +6476,16 @@ impl WasmtimeExecutor {
         self.ctx.compile_mode = mode;
     }
 
-    /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
-    pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
-        self.ctx.lazy_markers = Some(markers);
+    /// This worker gets components from its parent over `ask` and opens them under `boot_key` (ADR-0180 D2); from
+    /// here it neither reads a blob for a load nor compiles (D5: a compiling path answers `internal`).
+    pub(crate) fn set_artifact_channel(&mut self, boot_key: restact_cwasm::CacheKey, ask: Arc<ArtifactAsk>) {
+        let fp = restact_cwasm::Fingerprint::of(&self.ctx.engine);
+        self.ctx.artifact = Some(Arc::new(ArtifactChannel { boot_key, fp, ask }));
+    }
+
+    /// This is an isolation worker: its loads use the artifact channel or fail `internal`, never a compile here (ADR-0180 D5).
+    pub(crate) fn require_artifact_channel(&mut self) {
+        self.ctx.artifact_only = true;
     }
 
     /// An isolation parent stops warming its loaded-component cache with deploys.
@@ -6364,17 +6498,52 @@ impl WasmtimeExecutor {
         self.ctx.pre_cache.lock_safe().bound()
     }
 
+    /// Pin `sha` in the compile cache the way a registered script runner is.
+    #[cfg(test)]
+    pub(crate) fn pin_runner(&self, sha: &str) {
+        self.ctx.pin_runner(sha);
+    }
+
+    /// The scheduler this executor's compiles queue in.
+    #[cfg(test)]
+    pub(crate) fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
+        self.ctx.compile_sched.clone()
+    }
+
+    /// How the parent compiles a stored component for a worker's `artifact` query (ADR-0180): `None` unless
+    /// there is both a compile child and a disk cache, since the accessor re-tags cache entries.
+    pub(crate) fn artifact_compiler(&self) -> Option<crate::compile_cache::lazy::LazyCompiler> {
+        self.ctx.compile_cache.as_ref()?;
+        self.ctx.lazy_compiler()
+    }
+
+    /// A refusal for a component's compiled charge that this executor already holds, so an ask for it spawns
+    /// no compile child (ADR-0168).
+    pub(crate) fn remembered_charge(&self, sha: &str) -> Option<crate::compile_cache::lazy::LazyFailure> {
+        let t = self.ctx.census_tuple(&digest_of_hex(sha)?);
+        let detail = self.ctx.compile_negative.lock_safe().get(t, std::time::Instant::now())?;
+        Some(crate::compile_cache::lazy::LazyFailure::charged(detail))
+    }
+
+    /// Remember a charge refusal for `sha`, as an in-process load of it would.
+    pub(crate) fn remember_charge(&self, sha: &str, f: &crate::compile_cache::lazy::LazyFailure) {
+        if let Some(d) = digest_of_hex(sha) {
+            let t = self.ctx.census_tuple(&d);
+            self.ctx.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+        }
+    }
+
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
-    /// The limits, pool and compile-child binary an isolation parent hands its workers: memory MiB, CPU seconds,
-    /// artifact cap, slots and executable.
-    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize, std::path::PathBuf)> {
+    /// The CPU seconds and pool slots of this host's compile child. An isolating parent has one, and compiles
+    /// with it for the workers it serves (ADR-0180).
+    pub(crate) fn compile_limits(&self) -> Option<(u32, usize)> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
         let slots = self.ctx.compile_sched.as_ref()?.slots();
-        let (mem, cpu, cap) = cfg.limits();
-        Some((mem, cpu, cap, slots, cfg.exe().to_path_buf()))
+        let (_, cpu, _) = cfg.limits();
+        Some((cpu, slots))
     }
 
     /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.

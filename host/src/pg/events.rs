@@ -3209,7 +3209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reply = dir.path().join("reply.json");
         let script = dir.path().join("stub-worker.sh");
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", reply.display())).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
         let bus = inner.event_bus();
@@ -3229,7 +3229,7 @@ mod tests {
         let mut events = vec![serde_json::json!([topic, "note", format!(r#"{{"m":"{marker}"}}"#), true])];
         events.extend(extra.as_array().cloned().unwrap_or_default());
         let body = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": pending });
-        std::fs::write(&n.reply, body.to_string()).unwrap();
+        std::fs::write(&n.reply, crate::frames::reply_frame(body.to_string().as_bytes())).unwrap();
         let pe = n.pe.clone();
         tokio::task::spawn_blocking(move || {
             let _ = pe.invoke("any:thing", Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());

@@ -101,7 +101,7 @@ for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/n
 code "1st call under fuel cap=1 -> 200"             200 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 code "worker-reported fuel debited; 2nd call -> 429" 429 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 
-say "ADR-0119: the verified compile cache is shared by the parent and its workers"
+say "ADR-0119, ADR-0180: the parent alone writes the verified compile cache; workers fetch entries over the artifact channel"
 # A fresh cache root, and a HOME whose wasmtime config tries to redirect wasmtime's own cache:
 # the host must ignore it (D1) and use ONLY RESTACT_COMPILE_CACHE_DIR.
 kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
@@ -147,7 +147,7 @@ trap 'cleanup; rm -rf "$CCBASE"' EXIT
 cc_start
 JSV='function invoke(i){ return "cc:" + i; }'
 code "upload a JavaScript verb (interpreted by the shared runner component)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$JSV" "$B/v1/modules?verb=cc:js&kind=action&lang=text/javascript&$WALL"
-body "JS verb invoked in a worker (1st)" "cc:one" -X POST --data-binary 'one' "$B/v1/cc:js"
+body "JS verb invoked in a worker (1st, served from an entry the parent wrote)" "cc:one" -X POST --data-binary 'one' "$B/v1/cc:js"
 body "JS verb invoked in a worker (2nd)" "cc:two" -X POST --data-binary 'two' "$B/v1/cc:js"
 [ "$(file_mode "$CC")" = 700 ] && ok "cache root is mode 0700" || bad "cache root mode is $(file_mode "$CC" 2>/dev/null) (want 700)"
 [ "$(file_mode "$CC/key" 2>/dev/null) $(file_size "$CC/key" 2>/dev/null)" = "600 32" ] && ok "default key is 0600, 32 bytes" || bad "default key is '$(file_mode "$CC/key" 2>/dev/null) $(file_size "$CC/key" 2>/dev/null)' (want '600 32')"
@@ -155,17 +155,42 @@ N="$(cc_entries | wc -l | tr -d ' ')"
 [ "$N" -ge 1 ] && ok "compiled components were cached under RESTACT_COMPILE_CACHE_DIR ($N entries)" || bad "no *.cwasm under $CC/v1 (the cache is not host-owned yet)"
 BADMODE="$(cc_entries | while read -r f; do [ "$(file_mode "$f")" = 600 ] || echo "$f"; done)"
 [ -z "$BADMODE" ] && ok "every entry is mode 0600" || bad "entries with a loose mode: $BADMODE"
+CC_KEY_SUM="$(sha256sum "$CC/key" 2>/dev/null | cut -d' ' -f1)"
 [ -z "$(ls -A "$WT" 2>/dev/null)" ] && ok "wasmtime's config-file cache redirection has no effect" || bad "wasmtime wrote its own cache into $WT"
 [ ! -e "$FAKEHOME/.cache/wasmtime" ] && ok "nothing in ~/.cache/wasmtime" || bad "wasmtime's per-user cache was used"
+
+# A worker holds no cache root, so a miss it causes is the parent's to compile and store; the worker only receives the
+# sealed entry. The JS runner is pinned in the parent's memory, so the cell uses an unpinned Wasm verb.
+say "ADR-0180: a worker-driven cold miss is compiled and stored by the parent"
+code "upload an unpinned Wasm verb" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=cc:wasm&kind=action&$WALL"
+code "the Wasm verb runs in a worker (1st)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
+WASM_ENTRY="$(find "$CC/v1" -name "$(sha256sum "$DEMO" | cut -d' ' -f1).cwasm" 2>/dev/null | head -1)"
+[ -n "$WASM_ENTRY" ] && ok "the Wasm verb's entry is in the cache" || bad "no cache entry for the Wasm verb"
+cc_ids() { find "$CC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort | grep -vF "${WASM_ENTRY:-/none} "; }
+OTHERS_BEFORE="$(cc_ids)"
+[ -n "$OTHERS_BEFORE" ] && ok "fixture: the runners' entries exist to compare ($(echo "$OTHERS_BEFORE" | wc -l | tr -d ' '))" || bad "fixture: no entry besides the Wasm verb's, so the untouched check below would prove nothing"
+[ -n "$WASM_ENTRY" ] && rm -f "$WASM_ENTRY"
+[ -z "$WASM_ENTRY" ] || [ ! -e "$WASM_ENTRY" ] && ok "fixture: only that entry was deleted under the running host" || bad "fixture: the entry is still there"
+code "the Wasm verb answers after its entry vanished (a worker asked the parent)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
+[ -n "$WASM_ENTRY" ] && [ -f "$WASM_ENTRY" ] && ok "the parent stored the entry the worker asked for" || bad "the entry did not come back after a worker-driven miss"
+[ "$(file_mode "$WASM_ENTRY" 2>/dev/null)" = 600 ] && ok "the entry the parent stored is mode 0600" || bad "the stored entry's mode is '$(file_mode "$WASM_ENTRY" 2>/dev/null)' (want 600)"
+OTHERS_AFTER="$(cc_ids)"
+# Path and inode: a parent that rewrote an entry with the same bytes still replaces its inode.
+[ "$OTHERS_BEFORE" = "$OTHERS_AFTER" ] && ok "the runners' entries are untouched (same paths and inodes)" || bad "other entries changed during the miss"
+[ "$(sha256sum "$CC/key" | cut -d' ' -f1)" = "$CC_KEY_SUM" ] && ok "the key is unchanged by the miss" || bad "the cache key changed under a running host"
 
 say "ADR-0119 D5: corrupt every entry; the worker still answers and the entries heal"
 kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
 BEFORE="$(cc_entries | xargs sha256sum 2>/dev/null)"
 for f in $(cc_entries); do printf 'garbage' | dd of="$f" bs=1 seek=40 conv=notrunc 2>/dev/null; done
 CORRUPT="$(cc_entries | xargs sha256sum 2>/dev/null)"
+WASM_CORRUPT="$(sha256sum "$WASM_ENTRY" 2>/dev/null | cut -d' ' -f1)"
 [ "$BEFORE" != "$CORRUPT" ] && ok "fixture: every entry was altered" || bad "fixture: the corruption changed nothing"
 cc_start
 body "JS verb still correct over corrupt entries" "cc:three" -X POST --data-binary 'three' "$B/v1/cc:js"
+code "the Wasm verb still answers over its corrupt entry (the parent recompiles for the worker)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
+[ -f "$WASM_ENTRY" ] && [ "$(sha256sum "$WASM_ENTRY" | cut -d' ' -f1)" != "$WASM_CORRUPT" ] && [ "$(file_mode "$WASM_ENTRY")" = 600 ] \
+  && ok "the Wasm verb's corrupt entry was rewritten, mode 0600" || bad "the Wasm verb's corrupt entry was not healed"
 grep -qiE 'compile cache.*(fail|reject|invalid|verif|mismatch)|(fail|reject|invalid|verif|mismatch).*compile cache' "$LOG" \
   && ok "the host logged a warning about a failed cache check" || bad "no 'compile cache' check-failure warning in $LOG"
 AFTER="$(cc_entries | xargs sha256sum 2>/dev/null)"
@@ -189,7 +214,7 @@ call_ms() {
   echo $(( (t1 - t0) / 1000000 ))
 }
 min5() { local m="" v; for _ in 1 2 3 4 5; do v=$(call_ms); { [ -z "$m" ] || [ "$v" -lt "$m" ]; } && m=$v; done; echo "$m"; }
-call_ms >/dev/null  # warm the worker's compile cache
+call_ms >/dev/null  # one call before the baseline
 BASE="$(min5)"
 for i in $(seq 1 60); do
   curl -gs -o /dev/null -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return \"v$i\"; }" "$B/v1/modules?verb=many:v$i&kind=action&lang=text/javascript&$WALL"
@@ -201,18 +226,22 @@ rm -f "$BADF"
 [ "$MANY" -le $(( BASE * 2 + 100 )) ] && ok "call with 60 more verbs deployed ${MANY}ms vs ${BASE}ms before (within 2x)" \
   || bad "call with 60 more verbs deployed took ${MANY}ms vs ${BASE}ms before: cost grows with deployed verbs"
 
-# ADR-0172: the cache directory holds at most RESTACT_COMPILE_CACHE_MAX_BYTES while the host runs, whichever
-# process (the host, or a per-request worker) writes into it. Runs once in-process and once isolated.
+# ADR-0172, ADR-0180: the cache directory holds at most RESTACT_COMPILE_CACHE_MAX_BYTES while the host runs. The parent
+# alone writes and evicts, also when per-request workers cause the misses. Runs once in-process and once isolated.
 say "ADR-0172: the disk compile cache stays under its cap, in-process and under process isolation"
 BBBASE="$(mktemp -d "${TMPDIR:-/tmp}/restact-bound.XXXXXX")"
 trap 'cleanup; rm -rf "$CCBASE" "$BBBASE"' EXIT
 bb_entries() { find "$BBCC/v1" -name '*.cwasm' 2>/dev/null | sort; }
 # The directory's size the way the bound counts it: every entry rounded up to a whole 4 KiB block.
 bb_sum() { find "$BBCC/v1" -name '*.cwasm' -printf '%s\n' 2>/dev/null | awk '{ s += int(($1 + 4095) / 4096) * 4096 } END { print s + 0 }'; }
-bb_start() { # MODE [CAP]
+bb_start() { # MODE [CAP [CPU_SECONDS]]
+  # The cap boot sets a 5 s CPU limit: a lazy compile's priority slot wait is 2 x CPU + 1 s = 11 s, so the storm's
+  # serialised compiles queue inside that wait instead of answering 503. The measuring boot keeps the default
+  # limit, so a slow node cannot refuse a runner it compiles there.
   local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_EXAMPLES=0)
   [ "$1" = process ] && e+=(RESTACT_ISOLATION=process)
   [ -n "${2:-}" ] && e+=(RESTACT_COMPILE_CACHE_MAX_BYTES="$2")
+  [ -n "${3:-}" ] && e+=(RESTACT_COMPILE_CPU_SECONDS="$3")
   env "${e[@]}" ./target/debug/restactd >"$BBLOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
@@ -244,7 +273,7 @@ for MODE in inproc process; do
 
   CAP=$(( RUNNER_BYTES + 4 * VARIANT_BYTES ))
   say "  $MODE: restart under a cap of $CAP bytes (the runners plus four variants) and deploy twelve more"
-  bb_start "$MODE" "$CAP"
+  bb_start "$MODE" "$CAP" 5
   OVER=; GONE=; BADCODE=
   for i in $(seq 1 12); do
     c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$(bb_variant "$i")" "$B/v1/modules?verb=bb:v$i&kind=action&$WALL")"
@@ -265,6 +294,37 @@ for MODE in inproc process; do
   done
   [ -z "$BADCODE" ] && ok "$MODE: all thirteen variants answer 200" || bad "$MODE: variants that did not answer 200:$BADCODE"
   [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap while they ran" || bad "$MODE: over the $CAP-byte cap after:$OVER"
+
+  # A storm of concurrent first uses, process mode only (in-process every variant is already in memory, so it has no
+  # misses): each request is a worker asking the parent for an evicted entry, so the parent serialises the stores and
+  # evictions and the directory never passes the cap.
+  if [ "$MODE" = process ]; then
+    say "  $MODE: a concurrent miss storm over the thirteen variants"
+    STORM_BEFORE="$(find "$BBCC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort)"
+    : >"$RUN_DIR/storm-$MODE.codes"
+    STORM_T0=$SECONDS
+    SPIDS=()
+    for _ in 1 2 3; do
+      for i in $(seq 0 12); do
+        ( curl -gs -m 120 -o /dev/null -w '%{http_code}\n' -X POST --data-binary 'echo hi' "$B/v1/bb:v$i" >>"$RUN_DIR/storm-$MODE.codes" ) & SPIDS+=($!)
+      done
+    done
+    OVER=; GONE=
+    for _ in $(seq 1 3000); do
+      alive=0; for p in "${SPIDS[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+      [ "$alive" = 1 ] || break
+      [ "$(bb_sum)" -le "$CAP" ] || OVER="$OVER $(bb_sum)"
+      sleep 0.05
+    done
+    wait "${SPIDS[@]}"
+    echo "  note: $MODE: the storm took $((SECONDS - STORM_T0)) s"
+    BADCODE="$(grep -vcx 200 "$RUN_DIR/storm-$MODE.codes")"
+    [ "$(wc -l <"$RUN_DIR/storm-$MODE.codes" | tr -d ' ')" = 39 ] && [ "$BADCODE" = 0 ] && ok "$MODE: all 39 concurrent calls answer 200" || bad "$MODE: storm answers: $(sort "$RUN_DIR/storm-$MODE.codes" | uniq -c | tr '\n' ' ')"
+    [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap during the storm" || bad "$MODE: over the $CAP-byte cap during the storm:$OVER"
+    [ "$STORM_BEFORE" != "$(find "$BBCC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort)" ] && ok "$MODE: the storm caused misses (entries were rewritten)" || bad "$MODE: no entry changed during the storm, so it had no misses"
+    for r in $RUNNERS; do [ -f "$r" ] || GONE="$GONE ${r##*/}"; done
+    [ -z "$GONE" ] && ok "$MODE: the runners' entries survived the storm" || bad "$MODE: runner entries evicted by the storm:$GONE"
+  fi
   bb_stop
   grep -qE 'least recently used.*RESTACT_COMPILE_CACHE_MAX_BYTES' "$BBLOG" \
     && ok "$MODE: the log names the eviction and the variable" || bad "$MODE: no eviction line naming RESTACT_COMPILE_CACHE_MAX_BYTES in $BBLOG"

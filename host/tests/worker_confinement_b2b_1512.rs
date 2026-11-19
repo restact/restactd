@@ -3,9 +3,10 @@
 //! What these pin, from outside the host:
 //! - a verb still reads and writes its object under `required`;
 //! - the worker applies its plan to itself, single-threaded, and a confined worker cannot read what the
-//!   parent can (a 0600 canary, the parent's `environ`), while an `off` worker can (so the probe is real);
+//!   parent can (a 0600 canary, the parent's `environ`, the compile-cache key, the server binary), while an
+//!   `off` worker can (so the probe is real);
 //! - a worker that cannot confine refuses to serve and the verb does not run;
-//! - a worker carries the compile child's `oom_score_adj` preference (the confined child cannot write it).
+//! - a worker carries the same `oom_score_adj` preference as the compile child (a confined worker cannot write it).
 //!
 //! Two debug-build seams carry the observations a black box cannot make (a release build must ignore both):
 //!
@@ -358,11 +359,10 @@ fn a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run() {
     assert_eq!(ok.post("/v1/ctr/1:bump", "x").0, 200, "control: without the seam the same request serves");
 }
 
-/// A worker carries the compile child's preference (1000). It writes the value itself, first thing, before it
-/// turns non-dumpable and before its domain applies; afterwards it cannot write it (and its compile child inherits
-/// the value rather than lowering it).
+/// A worker carries the same preference as the compile child (1000). It writes the value itself, first thing,
+/// before it turns non-dumpable and before its domain applies; afterwards it cannot write it.
 #[test]
-fn a_confined_worker_carries_the_compile_childs_oom_score_adj() {
+fn a_confined_worker_carries_the_oom_score_adj_preference() {
     let Some(runner) = prerequisites() else { return };
     let d = private_tempdir::private_tempdir();
     let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")]);
@@ -413,6 +413,93 @@ fn a_confined_worker_holds_only_the_three_standard_descriptors() {
     assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(4);
     assert_eq!(fact(&lines, "fds="), "0,1,2", "a worker inherited a descriptor from the server: {lines:?}");
+}
+
+/// Runs the bump verb once with the probe reading `path` and returns the `read` line for it, under `mode`.
+/// `cache` puts the compile cache in a directory of its own, which the worker is not meant to reach.
+fn probe_read(runner: &Path, mode: &str, cache: Option<&Path>, path: &str) -> String {
+    let d = private_tempdir::private_tempdir();
+    let cc = cache.map(|c| c.display().to_string());
+    let mut env: Vec<(&str, &str)> = vec![(VAR, mode), (PROBE, path)];
+    if let Some(cc) = &cc {
+        env.push(("RESTACT_COMPILE_CACHE_DIR", cc));
+    }
+    let h = boot(d.path(), runner, &env);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let want = format!("read {path}: ");
+    h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&want)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()))
+}
+
+/// The parent alone holds the compile-cache key: a confined worker cannot read the file, while an unconfined one
+/// can (so the probe really reads it and the key file exists).
+#[test]
+fn a_confined_worker_cannot_read_the_compile_cache_key() {
+    let Some(runner) = prerequisites() else { return };
+    let cc_dir = private_tempdir::private_tempdir();
+    let cc = cc_dir.path().join("cc");
+    let key = cc.join("key").display().to_string();
+    let off = probe_read(&runner, "off", Some(&cc), &key);
+    assert!(cc.join("key").is_file(), "the host wrote its key under the cache root");
+    assert_eq!(off, format!("read {key}: allowed"), "baseline: an unconfined worker reads the key");
+    let req = probe_read(&runner, "required", Some(&cc), &key);
+    assert_eq!(req, format!("read {key}: denied"), "a confined worker must not read the compile-cache key");
+}
+
+/// A compiled entry the host wrote under `cc` (`<cc>/v1/<fingerprint prefix>/<sha>.cwasm`): a first host runs a verb
+/// so the runner's entry exists, and the path is then probed by a second one over the same cache root.
+fn an_entry_under(runner: &Path, cc: &Path) -> PathBuf {
+    let d = private_tempdir::private_tempdir();
+    let cc_s = cc.display().to_string();
+    let h = boot(d.path(), runner, &[(VAR, "off"), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    drop(h);
+    let v1 = cc.join("v1");
+    for fp in std::fs::read_dir(&v1).unwrap_or_else(|e| panic!("no {}: {e}", v1.display())).flatten() {
+        for f in std::fs::read_dir(fp.path()).into_iter().flatten().flatten() {
+            if f.path().extension().is_some_and(|e| e == "cwasm") && f.path().is_file() {
+                return f.path();
+            }
+        }
+    }
+    panic!("the host wrote no `.cwasm` entry under {}", v1.display());
+}
+
+/// A verb whose component a confined worker must ask the parent for, because the worker can read nothing under the
+/// cache root: the JS runner is that component. The verb still runs (twice, so the second sees the first's write),
+/// and the key and a real entry file stay unreadable (ADR-0180). The entry file, not the root directory, is probed:
+/// opening a directory for reading fails whatever the confinement says. An unconfined worker reads the same entry,
+/// so a denial is the confinement's.
+#[test]
+fn a_demo_verb_runs_under_isolation_over_the_artifact_query() {
+    let Some(runner) = prerequisites() else { return };
+    let cc_dir = private_tempdir::private_tempdir();
+    let cc = cc_dir.path().join("cc");
+    let cc_s = cc.display().to_string();
+    let entry = an_entry_under(&runner, &cc).display().to_string();
+    let key = cc.join("key").display().to_string();
+    for (mode, path, want) in [("off", &entry, "allowed"), ("required", &key, "denied"), ("required", &entry, "denied")] {
+        let d = private_tempdir::private_tempdir();
+        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, path), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
+        assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
+        assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "1".into()), "{}", h.stderr());
+        assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "2".into()), "{}", h.stderr());
+        let prefix = format!("read {path}: ");
+        let line = h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()));
+        assert_eq!(line, format!("{prefix}{want}"), "[{mode}] a worker that gets its components from the parent needs no right to the cache");
+    }
+}
+
+/// A worker spawns nothing, so it holds no right to read or run the host binary.
+#[test]
+fn a_confined_worker_cannot_read_the_host_binary() {
+    let Some(runner) = prerequisites() else { return };
+    let exe = env!("CARGO_BIN_EXE_restactd");
+    let off = probe_read(&runner, "off", None, exe);
+    assert_eq!(off, format!("read {exe}: allowed"), "baseline: an unconfined worker reads the binary");
+    let req = probe_read(&runner, "required", None, exe);
+    assert_eq!(req, format!("read {exe}: denied"), "a confined worker must not read the host binary");
 }
 
 // ---- descriptors the server was started holding (restactd#1638) ----

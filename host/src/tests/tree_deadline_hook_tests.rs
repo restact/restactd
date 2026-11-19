@@ -89,6 +89,7 @@ fn legs(runner: &str) -> Vec<Leg> {
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
+    pe.with_test_compile_child();
     pe.set_exe(bin);
     pe.set_worker_timeout_ms(30_000);
     let exec: Arc<dyn crate::executors::Executor> = Arc::new(pe);

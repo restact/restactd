@@ -62,6 +62,7 @@ fn a_damaged_object_index_does_not_break_a_worker_that_needs_no_objects() {
     pe.set_confinement(None);
     // The worker's FsStore needs the server's page-token key.
     FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
