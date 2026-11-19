@@ -990,11 +990,12 @@ jobs:
           cargo deny --manifest-path examples/py-runner/Cargo.toml --target wasm32-wasip2 --config deny.toml check
           cargo deny --manifest-path examples/py-runner/Cargo.toml --target x86_64-unknown-linux-gnu --config deny.toml check
       # The wasm-runner pair is the compiler and runner TCB that validates and runs uploaded
-      # components, and is workspace-excluded too. It ships on wasm32-wasip2 only, like the py-runner.
+      # components, and is workspace-excluded too. It ships on wasm32-wasip2 only;
+      # its native tree is covered by the harness leg below.
       - name: deny — wasm-runner TCB
         run: cargo deny --manifest-path examples/wasm-runner/Cargo.toml --target wasm32-wasip2 --config deny.toml check
-      # The harness ships nothing but CI compiles and runs it (native host, Wasmtime + Cranelift),
-      # so its tree is audited against the same config.
+      # The harness ships nothing, but CI compiles and runs it on the native host (Wasmtime + Cranelift). It
+      # takes no --target: with none, cargo-deny checks every platform, a superset of the host.
       - name: deny — wasm-runner harness
         run: cargo deny --manifest-path examples/wasm-runner/harness/Cargo.toml --config deny.toml check
       # The restact-sdk (ADR-0036) is workspace-excluded too; audit its wit-bindgen

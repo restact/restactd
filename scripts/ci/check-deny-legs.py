@@ -7,6 +7,8 @@ A leg is one `cargo deny` invocation, compared as its argument set (manifest pat
 feature flags, subcommand), so spacing, flag order, comments and a shared `$(VAR)` do not matter.
 The Makefile side is read from `make -n deny` (variables expanded); the CI side from the `run:`
 scripts of jobs.supply-chain.steps only, so a step name or comment cannot stand in for a leg.
+Limits: a command must start with `cargo deny` (no `VAR=x` prefix), and a step's `if:` or
+`continue-on-error:` is not read.
 """
 import re
 import shlex

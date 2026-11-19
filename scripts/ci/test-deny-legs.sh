@@ -54,12 +54,29 @@ expect "a CI leg the Makefile lacks" 1 "extra/Cargo.toml" "$t/Makefile" "$t/extr
 expect "a leg only in a name or comment" 1 "wasm32-wasip2" "$t/Makefile" "$t/comment.yml"
 
 # A leg in another job does not count.
-{ printf 'jobs:\n  elsewhere:\n    steps:\n      - run: %s\n' "$W"; cat "$t/missing.yml"; } > "$t/other-job.yml"
+{ printf 'jobs:\n  elsewhere:\n    steps:\n      - run: %s\n' "$W"; tail -n +2 "$t/missing.yml"; } > "$t/other-job.yml"
 expect "a leg in another job" 1 "wasm32-wasip2" "$t/Makefile" "$t/other-job.yml"
 
 # A line-continued invocation counts.
 ci "$t/cont.yml" "$L" "cargo deny --manifest-path examples/wasm-runner/Cargo.toml \\
             --target wasm32-wasip2 --config deny.toml check" "$O"
 expect "a backslash-continued leg" 0 "ok" "$t/Makefile" "$t/cont.yml"
+
+# The guard fails closed (rc 2) instead of passing on nothing to compare.
+sed 's/^  supply-chain:/  renamed:/' "$t/ok.yml" > "$t/renamed.yml"
+expect "a renamed supply-chain job" 2 "no jobs.supply-chain.steps" "$t/Makefile" "$t/renamed.yml"
+
+printf 'jobs:\n  other:\n    steps:\n      - run: echo hi\n' > "$t/nojob.yml"
+expect "no supply-chain job at all" 2 "no jobs.supply-chain.steps" "$t/Makefile" "$t/nojob.yml"
+
+printf '.PHONY: deny\ndeny:\n\techo nothing to audit\n' > "$t/Makefile.nodeny"
+expect "a deny recipe with no cargo deny line" 2 "has no cargo deny line" "$t/Makefile.nodeny" "$t/ok.yml"
+
+# Neither side runs anything: still refused, not "ok (0 legs)".
+printf 'jobs:\n  supply-chain:\n    steps: []\n' > "$t/empty.yml"
+expect "no legs on either side" 2 "has no cargo deny line" "$t/Makefile.nodeny" "$t/empty.yml"
+
+# An empty steps list reports every Makefile leg as missing.
+expect "an empty supply-chain steps list" 1 "wasm32-wasip2" "$t/Makefile" "$t/empty.yml"
 
 exit "$fail"
