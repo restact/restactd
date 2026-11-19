@@ -55,6 +55,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     confine = component "confine" "Landlock confinement of the isolation worker." "Rust module" "Component"
                     coordinator = component "coordinator" "The Coordinator seam: object-write coordination + server-initiated-work claims behind a trait." "Rust module" "Component"
                     executors = component "executors" "The Executor seam." "Rust module" "Component"
+                    frames = component "frames" "The framed query/answer channel between an isolation parent and its worker" "Rust module" "Component"
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
                     process_exec = component "process_exec" "Process-isolation Executor backend." "Rust module" "Component"
                     shared_state = component "shared_state" "The SharedState seam: idempotency single-flight + async operations behind a trait." "Rust module" "Component"
@@ -80,7 +81,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     demo = component "demo" "Example and demo content wired at startup." "Rust module" "Component"
-                    frames = component "frames" "The framed query/answer channel between an isolation parent and its worker" "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
                     http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
@@ -725,6 +725,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.confine
             include restactd.host.coordinator
             include restactd.host.executors
+            include restactd.host.frames
             include restactd.host.identity
             include restactd.host.management
             include restactd.host.pg
@@ -747,6 +748,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
+            exclude r_wasm_exec_frames
             exclude r_wasm_exec_management
             exclude r_wasm_exec_process_exec
             exclude r_webhook_replay_fs_store
@@ -789,7 +791,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
-            include restactd.host.frames
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.http_verb
@@ -798,6 +799,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
+            include restactd.host.mcp_facet
             include restactd.host.quota
             include restactd.host.secrets
             include restactd.host.store
@@ -805,15 +807,15 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_secrets
             exclude r_egress_store
             exclude r_llm_wasm_exec
+            exclude r_mcp_facet_invoke
+            exclude r_mcp_facet_wasm_exec
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_secrets_store
-            exclude r_wasm_exec_frames
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
             include restactd.host.http_verb
-            include restactd.host.mcp_facet
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
@@ -823,9 +825,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
+            include restactd.host.secrets
             include restactd.host.wasm_exec
             exclude r_http_verb_request
-            exclude r_mcp_facet_wasm_exec
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_reown_wasm_exec
@@ -836,10 +838,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostSupport4" {
             include restactd.host.boot_error
-            include restactd.host.http_verb
             include restactd.host.pg
             include restactd.host.process_exec
-            include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.server
             include restactd.host.strict_json
@@ -848,12 +848,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.telemetry
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
-            exclude r_http_verb_sync
-            exclude r_pg_http_verb
             exclude r_pg_sync
             exclude r_pg_wasm_exec
-            exclude r_process_exec_http_verb
-            exclude r_secrets_boot_error
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_sync

@@ -237,8 +237,8 @@ features and runs against any compliant server.
 - **Comments say why, briefly.** A line or two, an ADR link when one holds the reasoning; no history words, no
   stage/round/finding labels, one line per manifest dependency; a security rationale is shortened, never dropped.
   Full rules: `docs/project/contributing.md#comments`.
-- **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
-  stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
+- **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, stdout carries only frames (the worker's
+  artifact queries and its final reply, `frames.rs`); all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
 - **Optional features are discovery-gated** and advertised in `service.features`; a verb may require a
   feature and the host returns `501` if unsupported. Keep new features optional + advertised.
 - Tests are the source of truth: extend `scripts/spike-smoke.sh` (fast, local) and the conformance

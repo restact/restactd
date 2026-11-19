@@ -509,8 +509,7 @@ policy read, budget reserve or I/O. The worker never opens a secrets backend, ne
 allowlist, and never holds a spliced value; [ADR-0087] D3's fatal boot interlocks stay in
 `serve()`, server process only.
 
-Why refuse rather than marshal: the worker-to-parent channel is one-shot (a `WireRequest` on stdin,
-closed before the worker runs; a `WireResponse` on stdout at exit, in `process_exec.rs`), so a
+Why refuse rather than marshal: the worker-to-parent channel has no query kind for a call (a request frame on stdin, which stays open only for the artifact queries of [ADR-0180](0180-workers-hold-no-compile-cache-key.md), and a reply frame on stdout, in `process_exec.rs` and `frames.rs`), so a
 running worker cannot ask the parent to perform a call and wait. The **stronger** design, in which
 the parent performs the call and returns the bounded, scrubbed response over a bidirectional worker
 channel, is the same prerequisite [ADR-0094] D2.2 names for `NativeCtx` access, and one such channel

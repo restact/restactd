@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [119, 164, 172, 177]
+amends: [94, 95, 119, 164, 172, 177]
 summary: >-
   Under RESTACT_ISOLATION=process only the server holds the compile-cache key and touches the cache directory. A worker
   asks the server for each component by sha over its stdout and gets the entry re-tagged under a per-boot key that
@@ -10,7 +10,7 @@ summary: >-
 # ADR-0180 — Workers hold no compile-cache key
 
 **Status.** Accepted 2026-11-18: Christopher Byrd approved the design and its six rulings (R1 to R6 below). **Date:** 2026-11-18 ·
-**Amends:** ADR-0119 (D3, D4, D5, D7, D8 and the worker-plant residual), ADR-0164 (D4, D5), ADR-0172 (D5, D8), ADR-0177 (D4 to D9 and
+**Amends:** ADR-0094 (D2.2) and ADR-0095 (D7), whose one-shot worker channel becomes the framed exchange; ADR-0119 (D3, D4, D5, D7, D8 and the worker-plant residual), ADR-0164 (D4, D5), ADR-0172 (B2, B5, D4's worker pass budget, D5, D8, the `set_deadline` seam), ADR-0177 (D4 to D9 and
 two of its residual bullets) · **Feature token:** none · **Driven by:** restactd#1511 · **Relates to:** restactd#1512, restactd#1393,
 restactd#1532, restactd#1593, ADR-0052, ADR-0168, ADR-0178.
 

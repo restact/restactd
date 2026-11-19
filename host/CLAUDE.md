@@ -17,7 +17,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
   CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
-  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
   **`tests.rs`** and live under **`tests/`** (`host/tests/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
@@ -160,7 +160,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
-  (worker subprocess; carries the full principal; the parent re-checks the worker's events and bounds its reply, charging an over-limit reply the fuel limit). `events.rs` = the event bus: byte-bounded rings (per event, per topic, across topics), eviction by arrival with a bus-wide gap watermark. On PostgreSQL the shared `event_log` is trimmed on insert by `restact_event_append` (byte and row bounds, per-topic prune marks).
+  (worker subprocess; carries the full principal; serves the worker's `artifact` queries so workers hold no compile-cache key and never compile (ADR-0180); the parent re-checks the worker's events and bounds its reply, charging an over-limit reply the fuel limit). `events.rs` = the event bus: byte-bounded rings (per event, per topic, across topics), eviction by arrival with a bus-wide gap watermark. On PostgreSQL the shared `event_log` is trimmed on insert by `restact_event_append` (byte and row bounds, per-topic prune marks).
   `canonical_json.rs` = RFC 8785 (JCS) canonical JSON and `normalize_value`, the one number rule and the U+0000 string rule
   (ADR-0136 D2: integers within ±(2^53−1), integral doubles fold, `-0` → `0`, no top-level `null`)
   that every writer (data plane, verb tier, defaults) and the ETag, `filter=` and typed keyset order share.
@@ -173,4 +173,4 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in
   turn; 8 waiting per key and 64 host-wide), the deploy negative cache and the `RequestDeadline` extension the
   timeout layer sets; `compile_cache/charge.rs` is the one holder-counted charge a deploy debits once, however
-  its request ends (ADR-0164). The server probes the compile child at boot (`serve.rs`, `install_compile_ceiling`).
+  its request ends (ADR-0164); `compile_cache/artifact.rs` answers a worker's component ask with an entry re-sealed under the per-boot key K_b (ADR-0180). The server probes the compile child at boot (`serve.rs`, `install_compile_ceiling`).
