@@ -163,6 +163,7 @@ impl W {
         )
         .expect("process executor");
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let st =
             crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());

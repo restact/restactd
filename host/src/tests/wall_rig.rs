@@ -174,6 +174,7 @@ pub(crate) fn run_rig(rig: Rig) -> Option<Outcome> {
             pe.set_confinement(None);
             use crate::store::Store;
             FsStore::open(crate::store::fs_store_root(&d)).unwrap().page_token_key(&[7u8; 32]).unwrap();
+            pe.with_test_compile_child();
             pe.set_exe(bin);
             pe.set_worker_timeout_ms(10_000);
             if let Some(r) = &runner {

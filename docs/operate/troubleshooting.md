@@ -164,9 +164,9 @@ fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENF
 
 The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
 
-With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because workers load components from the cache.
+With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because the host serves every component a worker asks for from the cache, compiling it on a miss. A cache directory under the store, under any other path a worker may read, or holding one (the store, a TLS or password file), refuses boot too, unless `RESTACT_WORKER_CONFINEMENT=off`.
 
-Under `RESTACT_ISOLATION=process` the host also makes `slots/<id>/` and `refused/<id>/` directories under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.
+Under `RESTACT_ISOLATION=process` the host also makes a `slots/<id>/` directory under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.
 
 ### Refuses to start: the compile cache cannot hold this host's pool files
 
@@ -174,7 +174,7 @@ Under `RESTACT_ISOLATION=process` the host also makes `slots/<id>/` and `refused
 fatal: the compile cache <dir> cannot hold this host's pool files (<error>); under RESTACT_ISOLATION=process make it writable on a filesystem where flock works, or point RESTACT_COMPILE_CACHE_DIR at one
 ```
 
-Under `RESTACT_ISOLATION=process` the host keeps its compile slot and marker files under the cache directory. The directory is read-only, not writable by the server's user, or on a filesystem without working `flock`. Make it writable on a local filesystem, or point `RESTACT_COMPILE_CACHE_DIR` at one. Without process isolation the same condition only makes the cache read-only (next entry).
+Under `RESTACT_ISOLATION=process` the host keeps its compile slot files under the cache directory. The directory is read-only, not writable by the server's user, or on a filesystem without working `flock`. Make it writable on a local filesystem, or point `RESTACT_COMPILE_CACHE_DIR` at one. Without process isolation the same condition only makes the cache read-only (next entry).
 
 ### Compile cache is read-only
 
@@ -320,6 +320,10 @@ With the ancestor-creation guard on, nobody may create an object above something
 4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
 
 A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer. On the filesystem store the check reads each object below the path, so a create above very many existing objects can also answer `504` `timeout` when the check outlives the request or verb deadline; the remedy is the same as for the bound.
+
+### A worker panic backtrace has no symbols
+
+Under `RESTACT_ISOLATION=process` a confined worker cannot read the host binary, so a panic backtrace in its stderr shows addresses and no function names. To get symbols, reproduce the call with `RESTACT_WORKER_CONFINEMENT=off`.
 
 ### `500 verb-unlinkable` when invoking a verb
 

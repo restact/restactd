@@ -172,6 +172,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/compile_child.rs", r#"eprintln!("{e}")"#, "the compile child's refusal when its required Landlock domain cannot apply; it has no subscriber (ADR-0177)"),
     ("src/compile_child.rs", r#"eprintln!("compile child could not read its memory map: {e}")"#, "the compile child's refusal when its memory map is unreadable before the ceiling can be counted (ADR-0164 D2)"),
     ("src/confine.rs", r#"eprintln!("{e}")"#, "the confinement boot probe child is a re-exec entry with no subscriber; stderr is its only diagnostic channel (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("restactd worker: the artifact channel failed; exiting")"#, "a worker whose query exchange broke ends before the guest can see an error and write; stderr is its diagnostic channel and stdout stays frames (ADR-0180 D4)"),
     ("src/worker.rs", r#"eprintln!("{msg}")"#, "a worker refusing to run unconfined or orphaned must say so on stderr whatever RESTACT_LOG filters, and stdout stays the response's (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} threads="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
@@ -363,7 +364,8 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/compile_child.rs", "let mut out = std::io::stdout().lock();", "rule 6 for the compile child: the panic hook's memory refusal frame, the one reply it may write"),
     ("src/compile_child.rs", "let mut out = std::io::stdout();", "rule 6 for the compile child: the compile reply writer, stdout carries the frame and nothing else (ADR-0164 D1)"),
     ("src/compile_child.rs", "let mut reply = std::io::stdout().lock();", "rule 6 for the compile child: the probe reply writer (ADR-0164 D2)"),
-    ("src/worker.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
+    ("src/frames.rs", "STDIO_CHANNEL.get_or_init(|| AskChannel::new(io::stdin(), io::stdout(), answer_cap))", "rule 6: the worker's framed channel owns stdout, and every frame it writes (a query or the reply) goes through one lock (ADR-0180 D4)"),
+    ("src/frames.rs", "None => write_frame(&mut io::stdout(), FrameType::Reply, payload),", "rule 6: the worker's reply when no query channel is open -- the ONLY other stdout the RESTACT_WORKER path may ever write (ADR-0180 D4)"),
 ];
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -924,7 +926,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 54, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer + the three compile child reply writers + the confinement probe child's report line");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 55, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────
