@@ -1777,6 +1777,11 @@ pub trait Store: Send + Sync {
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed>;
     /// Fetch component bytes by content hash.
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
+    /// The byte length of a stored blob, without reading it. The default reads the blob, so a backend that holds
+    /// large ones overrides it; every shipped backend does.
+    fn blob_len(&self, sha256: &str) -> io::Result<Option<u64>> {
+        Ok(self.get_blob(sha256)?.map(|b| b.len() as u64))
+    }
     /// Record (or replace) a verb deployment, keyed by route.
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()>;
     /// All deployment records (to rebuild the in-memory index on startup).
@@ -2818,6 +2823,9 @@ impl Store for MemStore {
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         Ok(self.blobs.lock_safe().get(sha256).cloned())
+    }
+    fn blob_len(&self, sha256: &str) -> io::Result<Option<u64>> {
+        Ok(self.blobs.lock_safe().get(sha256).map(|b| b.len() as u64))
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         self.deployments.lock_safe().insert(rec.route.clone(), rec.clone());
@@ -4378,6 +4386,15 @@ impl Store for FsStore {
         }
         crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Boot, &freed);
         Ok(freed)
+    }
+    fn blob_len(&self, sha256: &str) -> io::Result<Option<u64>> {
+        // Not followed: a link or special file under `blobs/` is not a blob this store wrote.
+        match fs::symlink_metadata(self.blob_path(sha256)) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "blob path is not a regular file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.blob_path(sha256)) {

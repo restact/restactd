@@ -748,6 +748,22 @@ impl Store for PgStore {
         })
     }
 
+    fn blob_len(&self, sha256: &str) -> io::Result<Option<u64>> {
+        if has_nul(sha256) {
+            return Ok(None);
+        }
+        let pool = self.backend.pool();
+        let key = sha256.to_string();
+        self.backend.block(async move {
+            let len: Option<i32> = sqlx::query_scalar("SELECT octet_length(bytes) FROM blobs WHERE sha256 = $1")
+                .bind(&key)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(len.map(|n| u64::try_from(n).unwrap_or(0)))
+        })
+    }
+
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         let pool = self.backend.pool();
         let route = rec.route.clone();

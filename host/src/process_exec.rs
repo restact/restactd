@@ -706,6 +706,9 @@ impl Drop for ReapGuard<'_> {
     }
 }
 
+/// What a worker is told of a stored component over the upload cap; it names no principal or sha.
+const OVERSIZED_BLOB_DETAIL: &str = "the stored component is larger than this host accepts";
+
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
     /// The durable data dir handed to the worker as `RESTACT_DATA_DIR`. `None` when the
@@ -1055,8 +1058,34 @@ impl ProcessExecutor {
         let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
         let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
         let store = self.inner.store();
-        let load = |s: &str| store.get_blob(s).ok().flatten();
-        match server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load) {
+        // A component past the upload cap is never read: the size comes from the store's metadata. A store error
+        // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
+        // operator's only sight of it.
+        let too_big = std::cell::Cell::new(false);
+        let load = |s: &str| {
+            let read = store.blob_len(s).and_then(|len| match len {
+                Some(n) if n > crate::MAX_MODULE_BYTES as u64 => {
+                    too_big.set(true);
+                    Ok(None)
+                }
+                Some(_) => store.get_blob(s),
+                None => Ok(None),
+            });
+            read.unwrap_or_else(|e| {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
+                None
+            })
+        };
+        let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
+        if let (Got::Missing, true) = (&got, too_big.get()) {
+            return failed(&crate::compile_cache::lazy::LazyFailure {
+                class: crate::compile_child::Class::Refused,
+                detail: OVERSIZED_BLOB_DETAIL.to_string(),
+                retry_after: 0,
+                charge: false,
+            });
+        }
+        match got {
             Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: std::sync::Arc::from(bytes) },
             Got::Failed(f) => {
                 if f.charge {
