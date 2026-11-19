@@ -328,6 +328,8 @@ impl LazyCompiler {
             // remembers it under the ceiling-keyed tuple, so it stays out of the limit-keyed cache.
             Err(f) if f.reason == Some(Refusal::Charge) => {
                 self.log(f.class, &hex, bytes.len(), started, f.status.as_deref());
+                // Here the child's measured charge is still on `f`; the `LazyFailure` below drops it.
+                super::log_charge_refusal("load", self.policy.ceiling, || hex.clone(), &f);
                 Err(LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: true })
             }
             Err(f) => {
