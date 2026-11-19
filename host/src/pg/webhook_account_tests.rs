@@ -192,7 +192,10 @@ fn deliveries_on_postgres_bill_and_refuse_the_account_on_both_backends() {
         let o = owner("iv");
         let acct = CostAccount::webhook(&o);
         let n = format!("[{be:?}]");
-        rig.deliver(&Principal::default(), acct.clone()).unwrap_or_else(|e| panic!("{n} the delivery runs: {e:?}"));
+        // The executor, the elapsed time and the whole error go on the message's own line, worded so a log
+        // filter for `fail` keeps it: the libtest "panicked at" line above it carries none of them.
+        let t = std::time::Instant::now();
+        rig.deliver(&Principal::default(), acct.clone()).unwrap_or_else(|e| panic!("{n} the delivery failed after {:?}: {e:?}", t.elapsed()));
         assert_eq!(row_count(&backend, &acct.quota_key()), 1, "{n} the debit landed on the account's row");
         assert_eq!(row_count(&backend, &o), 0, "{n} the owner's own label has no row");
 
@@ -205,6 +208,7 @@ fn deliveries_on_postgres_bill_and_refuse_the_account_on_both_backends() {
         let erin = owner("er");
         put_row(&backend, &erin, 0, 65536, 0);
         let who = Principal { subject: Some(erin), ..Default::default() };
-        rig.call(&who).unwrap_or_else(|e| panic!("{n} a principal's 65537th call is admitted: {e:?}"));
+        let t = std::time::Instant::now();
+        rig.call(&who).unwrap_or_else(|e| panic!("{n} a principal's 65537th call failed after {:?}: {e:?}", t.elapsed()));
     }
 }
