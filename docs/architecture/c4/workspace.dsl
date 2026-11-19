@@ -264,6 +264,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_executors_registry = restactd.host.executors -> restactd.host.registry "uses" "" "Minor"
         r_executors_store = restactd.host.executors -> restactd.host.store "uses" "" "Minor"
         r_executors_wasm_exec = restactd.host.executors -> restactd.host.wasm_exec "uses"
+        r_frames_sync = restactd.host.frames -> restactd.host.sync "uses" "" "Minor"
         r_grants_app_state = restactd.host.grants -> restactd.host.app_state "uses" "" "Minor"
         r_grants_auth = restactd.host.grants -> restactd.host.auth "uses" "" "Minor"
         r_grants_http_util = restactd.host.grants -> restactd.host.http_util "uses" "" "Minor"
@@ -361,10 +362,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_principal_inflight_http_verb = restactd.host.principal_inflight -> restactd.host.http_verb "uses" "" "Minor"
         r_principal_inflight_sync = restactd.host.principal_inflight -> restactd.host.sync "uses" "" "Minor"
         r_process_exec_auth = restactd.host.process_exec -> restactd.host.auth "uses" "" "Minor"
+        r_process_exec_compile_cache = restactd.host.process_exec -> restactd.host.compile_cache "uses" "" "Minor"
         r_process_exec_executors = restactd.host.process_exec -> restactd.host.executors "uses" "" "Minor"
+        r_process_exec_frames = restactd.host.process_exec -> restactd.host.frames "uses" "" "Minor"
         r_process_exec_http_verb = restactd.host.process_exec -> restactd.host.http_verb "uses" "" "Minor"
         r_process_exec_policy = restactd.host.process_exec -> restactd.host.policy "uses" "" "Minor"
         r_process_exec_registry = restactd.host.process_exec -> restactd.host.registry "uses" "" "Minor"
+        r_process_exec_store = restactd.host.process_exec -> restactd.host.store "uses" "" "Minor"
         r_process_exec_telemetry = restactd.host.process_exec -> restactd.host.telemetry "uses"
         r_process_exec_wasm_exec = restactd.host.process_exec -> restactd.host.wasm_exec "uses"
         r_quota_http_verb = restactd.host.quota -> restactd.host.http_verb "uses" "" "Minor"
@@ -426,6 +430,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses"
+        r_wasm_exec_frames = restactd.host.wasm_exec -> restactd.host.frames "uses" "" "Minor"
         r_wasm_exec_http_verb = restactd.host.wasm_exec -> restactd.host.http_verb "uses"
         r_wasm_exec_management = restactd.host.wasm_exec -> restactd.host.management "uses" "" "Minor"
         r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses" "" "Minor"
@@ -675,10 +680,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_pg_wasm_exec
             exclude r_policy_auth
             exclude r_process_exec_auth
+            exclude r_process_exec_compile_cache
             exclude r_process_exec_executors
             exclude r_process_exec_http_verb
             exclude r_process_exec_policy
             exclude r_process_exec_registry
+            exclude r_process_exec_store
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_registrations_auth
@@ -736,6 +743,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_executors_store
             exclude r_identity_boot
             exclude r_pg_wasm_exec
+            exclude r_process_exec_store
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
@@ -800,6 +808,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_secrets_store
+            exclude r_wasm_exec_frames
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
