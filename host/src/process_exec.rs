@@ -1066,23 +1066,24 @@ impl ProcessExecutor {
         let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
         let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
         let store = self.inner.store();
-        // A component past the upload cap is never read: the size comes from the store's metadata. A store error
+        // A component past the upload cap is never held: the store bounds the read itself. A store error
         // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
         // operator's only sight of it.
         let too_big = std::cell::Cell::new(false);
         let load = |s: &str| {
-            let read = store.blob_len(s).and_then(|len| match len {
-                Some(n) if n > crate::MAX_MODULE_BYTES as u64 => {
+            use crate::store::BlobRead;
+            match store.get_blob_bounded(s, crate::MAX_MODULE_BYTES as u64) {
+                Ok(BlobRead::Found(b)) => Some(b),
+                Ok(BlobRead::Missing) => None,
+                Ok(BlobRead::TooLarge) => {
                     too_big.set(true);
-                    Ok(None)
+                    None
                 }
-                Some(_) => store.get_blob(s),
-                None => Ok(None),
-            });
-            read.unwrap_or_else(|e| {
-                tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
-                None
-            })
+                Err(e) => {
+                    tracing::warn!(target: crate::telemetry::facade::TARGET_WORKER, "artifact accessor: a stored blob could not be read: {e}");
+                    None
+                }
+            }
         };
         let got = server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load);
         if let (Got::Missing, true) = (&got, too_big.get()) {

@@ -1777,10 +1777,15 @@ pub trait Store: Send + Sync {
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed>;
     /// Fetch component bytes by content hash.
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
-    /// The byte length of a stored blob, without reading it. The default reads the blob, so a backend that holds
-    /// large ones overrides it; every shipped backend does.
-    fn blob_len(&self, sha256: &str) -> io::Result<Option<u64>> {
-        Ok(self.get_blob(sha256)?.map(|b| b.len() as u64))
+    /// A stored blob read under a size bound, in one step so the bound holds for the bytes returned: an
+    /// oversize blob is `TooLarge` and never held in memory. The default reads the blob first, so a backend that
+    /// holds large ones overrides it; every shipped backend does.
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
+        Ok(match self.get_blob(sha256)? {
+            None => BlobRead::Missing,
+            Some(b) if b.len() as u64 > max => BlobRead::TooLarge,
+            Some(b) => BlobRead::Found(b),
+        })
     }
     /// Record (or replace) a verb deployment, keyed by route.
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()>;
@@ -2824,8 +2829,12 @@ impl Store for MemStore {
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         Ok(self.blobs.lock_safe().get(sha256).cloned())
     }
-    fn blob_len(&self, sha256: &str) -> io::Result<Option<u64>> {
-        Ok(self.blobs.lock_safe().get(sha256).map(|b| b.len() as u64))
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
+        Ok(match self.blobs.lock_safe().get(sha256) {
+            None => BlobRead::Missing,
+            Some(b) if b.len() as u64 > max => BlobRead::TooLarge,
+            Some(b) => BlobRead::Found(b.clone()),
+        })
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         self.deployments.lock_safe().insert(rec.route.clone(), rec.clone());
@@ -3383,6 +3392,26 @@ impl std::fmt::Display for BlobIntegrityFault {
 }
 
 impl std::error::Error for BlobIntegrityFault {}
+
+/// Reads `r` to its end if that is at most `max` bytes, else `None`. `len` is the size the descriptor reported;
+/// the read is capped at `max + 1` regardless, so a file that grew since is still refused.
+fn read_within(r: impl io::Read, len: u64, max: u64) -> io::Result<Option<Vec<u8>>> {
+    use io::Read as _;
+    if len > max {
+        return Ok(None);
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    r.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok((buf.len() as u64 <= max).then_some(buf))
+}
+
+/// What [`Store::get_blob_bounded`] found.
+#[derive(Debug)]
+pub enum BlobRead {
+    Found(Vec<u8>),
+    Missing,
+    TooLarge,
+}
 
 /// The error `get_blob` returns for bytes that fail content-address verification.
 pub(crate) fn blob_integrity_error(message: String) -> io::Error {
@@ -4387,14 +4416,26 @@ impl Store for FsStore {
         crate::telemetry::facade::record_blob_reclaimed("fs", crate::telemetry::facade::BlobReclaimPath::Boot, &freed);
         Ok(freed)
     }
-    fn blob_len(&self, sha256: &str) -> io::Result<Option<u64>> {
-        // Not followed: a link or special file under `blobs/` is not a blob this store wrote.
-        match fs::symlink_metadata(self.blob_path(sha256)) {
-            Ok(m) if m.is_file() => Ok(Some(m.len())),
-            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "blob path is not a regular file")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opened without following a link or waiting on a special file, and sized from the open descriptor, so a
+        // file swapped after this check is the one measured; the read itself is capped too, for one that grows.
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        let file = match fs::OpenOptions::new().read(true).custom_flags(flags).open(self.blob_path(sha256)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BlobRead::Missing),
+            Err(e) => return Err(e),
+        };
+        let md = file.metadata()?;
+        if !md.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "blob path is not a regular file"));
         }
+        let Some(bytes) = read_within(file, md.len(), max)? else { return Ok(BlobRead::TooLarge) };
+        let actual = sha256_hex(&bytes);
+        if actual != sha256 {
+            return Err(blob_integrity_error(format!("blob {sha256} failed content-address verification (on-disk hash {actual})")));
+        }
+        Ok(BlobRead::Found(bytes))
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.blob_path(sha256)) {
@@ -5601,6 +5642,35 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_bounded_read_refuses_what_grew_past_the_bound() {
+        // The reported length is stale (it says 4), but max + 1 bytes arrive: the read cap catches it.
+        let max = 16u64;
+        let grown = vec![7u8; max as usize + 1];
+        assert!(read_within(&grown[..], 4, max).unwrap().is_none(), "a file that grew after fstat is too large");
+        assert!(read_within(&grown[..max as usize], max, max).unwrap().is_some(), "exactly max is served");
+        assert!(read_within(&grown[..], max + 1, max).unwrap().is_none(), "a reported size over max is refused unread");
+    }
+
+    #[test]
+    fn fs_get_blob_bounded_refuses_oversize_links_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsStore::open(dir.path()).unwrap();
+        let bytes = vec![1u8; 100];
+        let sha = sha256_hex(&bytes);
+        fs.put_blob(&sha, &bytes).unwrap();
+        assert!(matches!(fs.get_blob_bounded(&sha, 100).unwrap(), BlobRead::Found(b) if b == bytes));
+        assert!(matches!(fs.get_blob_bounded(&sha, 99).unwrap(), BlobRead::TooLarge));
+        assert!(matches!(fs.get_blob_bounded(&sha256_hex(b"none"), 100).unwrap(), BlobRead::Missing));
+        // A link under the blob name is never followed.
+        let other = sha256_hex(b"linked");
+        std::os::unix::fs::symlink(fs.blob_path(&sha), fs.blob_path(&other)).unwrap();
+        assert!(fs.get_blob_bounded(&other, 1000).is_err(), "a symlink is not a blob");
+        // Bytes that do not hash to their name are refused.
+        std::fs::write(fs.blob_path(&sha), b"tampered").unwrap();
+        assert!(fs.get_blob_bounded(&sha, 100).is_err());
+    }
 
     /// `sha256_hex` is the CONTENT ADDRESS — the durable on-disk key of every
     /// stored artifact and the `sha256` a `:verb/rollback` names. Every other
