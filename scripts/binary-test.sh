@@ -304,18 +304,22 @@ oversize_script_matrix() {  # oversize_script_matrix <label> [extra env...]
   mkblob 8388608
   code "$P PUT an 8 MiB value (between heap/4 and the ceiling)" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-8388608" "$B/v1/media/mid"
   code "$P O2: 8 MiB script get-bytes is memory-limit (507), as before" 507 "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
-  local sha f; sha="$(sha256sum "$TMP/blob-8388608" | cut -d' ' -f1)"
+  # A file planted over the ceiling under an honest, small `$blob-size`: the size pre-check passes, so the store's
+  # bound is what refuses it, as damage and not as the caller's memory-limit.
+  head -c 3000 /dev/urandom > "$TMP/small.bin"
+  code "$P PUT a 3000-byte value" 201 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/small.bin" "$B/v1/media/small"
+  local sha f; sha="$(sha256sum "$TMP/small.bin" | cut -d' ' -f1)"
   f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
   if [ -z "$f" ]; then bad "$P no blob file for $sha"; else
-    cp "$f" "$TMP/mid.blob"
+    cp "$f" "$TMP/small.blob"
     truncate -s $((CEIL + 1)) "$f"
     local before n; before="$(wc -l <"$LOG")"
-    code "$P O2: a blob planted over the ceiling is a 500, not memory-limit" 500 "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
-    nbody "$P O2: ... and the body does not say memory-limit" 'memory-limit' "${A[@]}" -X POST --data-binary 'media/mid' "$B/v1/tools/x:rd"
+    code "$P O2: a blob planted over the ceiling is a 500, not memory-limit" 500 "${A[@]}" -X POST --data-binary 'media/small' "$B/v1/tools/x:rd"
+    nbody "$P O2: ... and the body does not say memory-limit" 'memory-limit' "${A[@]}" -X POST --data-binary 'media/small' "$B/v1/tools/x:rd"
     sleep 0.3
     n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$sha.*$((CEIL + 1))\|$((CEIL + 1)).*$sha")"
     [ "$n" -ge 1 ] && ok "$P O2: the log names the sha and the stored size" || bad "$P O2: no log line names $sha and $((CEIL + 1))"
-    cp "$TMP/mid.blob" "$f"
+    cp "$TMP/small.blob" "$f"
   fi
 
   # O6: media/priv is readable by alice only; its blob is planted over the ceiling. Bob gets what an absent object gets.
@@ -569,8 +573,9 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   cp "$TMP/dave.blob" "$f"
 
   rm -f "$f"; mkdir "$f"
-  reads "blob path is a directory (read error)" 503 503
-  nbody "[$label] the 503 never names a host path" "$DATA" "$B/v1/$obj"
+  # A directory in place of the blob file is not a stored blob: damage, like a link.
+  reads "blob path is a directory (not a regular file)" 500 500
+  nbody "[$label] the 500 never names a host path" "$DATA" "$B/v1/$obj"
   rmdir "$f"; cp "$TMP/dave.blob" "$f"
   if [ "$(id -u)" != 0 ]; then
     chmod 000 "$f"
@@ -626,10 +631,10 @@ oversize_matrix() {  # oversize_matrix <label> [extra env...]
       cp "$cf" "$TMP/probe.blob"
       stop_host; big_planted $((10 * 1048576 + 1)) "$cf"
       KEEP_DATA=1 start_host "$@" || return
-      before="$(wc -l <"$LOG")"
+      # The index load at boot reads the component (and logs it); a restart starts a fresh log.
       code "[$label] O3: GET :verb/code of an oversize component -> 404" 404 "$B/v1/$obj:probe/code"
       sleep 0.3
-      n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$csha.*10485761\|10485761.*$csha")"
+      n="$(grep -c -- "$csha.*10485761\|10485761.*$csha" "$LOG")"
       [ "$n" -ge 1 ] && ok "[$label] O3: the log names the component sha and its stored size" || bad "[$label] O3: no log line names $csha and 10485761"
       stop_host; cp "$TMP/probe.blob" "$cf"
       KEEP_DATA=1 start_host "$@" || return
