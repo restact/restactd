@@ -5506,7 +5506,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let refused = c.send("PUT", "/v1/acgx", &bj, Some(br#"{"k":"v"}"#))?;
         status(&refused, 409)?;
         contains(&refused.body, "ancestor-claim")?;
-        if refused.body.contains("alice") || refused.body.contains("acgx/inner") {
+        // Only the prose fields: a request id or other token elsewhere in the body can hold "alice" by chance.
+        let prose = serde_json::from_str::<serde_json::Value>(&refused.body)
+            .map(|v| ["title", "detail"].iter().filter_map(|k| v[k].as_str()).collect::<Vec<_>>().join("\n"))
+            .map_err(|e| format!("the refusal is a JSON problem: {e}: {}", truncate(&refused.body)))?;
+        if prose.contains("alice") || prose.contains("acgx/inner") {
             return Err(format!("the refusal must not name the other principal or their object: {}", truncate(&refused.body)));
         }
         status(&c.send("GET", "/v1/acgx", &[("authorization", ah.as_str())], None)?, 404)
@@ -6939,7 +6943,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             if plain.body.trim() != resp.body.trim() {
                 return Err(format!("the verb's owner must still be bob: {} vs {}", truncate(&plain.body), truncate(&resp.body)));
             }
-            if resp.body.contains("alice") {
+            if resp.body.trim().trim_matches('"') == "alice" {
                 return Err(format!("the verb must never run as alice: {}", truncate(&resp.body)));
             }
             Ok(())

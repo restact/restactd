@@ -289,6 +289,16 @@ impl Fx {
         false
     }
 
+    /// An invoke of the `elev` probe did not act as bob: its `subj` is neither bob's real name nor what the
+    /// elevated frame saw while bob owned the verb. The pairwise subject is a random token, so a substring
+    /// check for "bob" can match it by chance.
+    fn assert_not_run_as_bob(&self, text: &str, ctx: &str) {
+        let v: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{ctx}: the probe answers JSON ({e}): {text}"));
+        let subj = v["subj"].as_str().unwrap_or_else(|| panic!("{ctx}: the probe names a subject: {text}"));
+        assert_ne!(subj, "bob", "{ctx}: an invoke does not run as bob: {text}");
+        assert_ne!(subj, self.pw("bob", "bob"), "{ctx}: an invoke does not run as bob: {text}");
+    }
+
     async fn invoke(&self, who: &str, route: &str) -> Resp {
         raw(&self.st, "POST", &format!("/v1/{}", enc(route)), Some(self.tok(who)), None, "").await
     }
@@ -1609,7 +1619,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         if rec.owner == "alice" {
             let inv = fx.invoke("carol", &elev).await;
             assert_eq!(inv.status, StatusCode::OK, "[{n}] {}", inv.text);
-            assert!(!inv.text.contains("bob"), "[{n}] an invoke must no longer run as bob: {}", inv.text);
+            fx.assert_not_run_as_bob(&inv.text, &format!("[{n}] it must no longer run as bob"));
             let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
             assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] the old owner is refused manage: {}", put.text);
         }
@@ -1623,7 +1633,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
         assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] bob is refused after the retry: {}", put.text);
         let inv = fx.invoke("carol", &elev).await;
-        assert!(!inv.text.contains("bob"), "[{n}] and an invoke does not run as bob: {}", inv.text);
+        fx.assert_not_run_as_bob(&inv.text, &format!("[{n}]"));
     }
 }
 
@@ -1889,7 +1899,7 @@ async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &R
     let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
     assert_eq!(put.status, StatusCode::FORBIDDEN, "[{label}] bob is refused manage: {}", put.text);
     let inv = fx.invoke("carol", &elev).await;
-    assert!(!inv.text.contains("bob"), "[{label}] an invoke does not run as bob: {}", inv.text);
+    fx.assert_not_run_as_bob(&inv.text, &format!("[{label}]"));
 }
 
 // 41 (I1-residual b, store commits then errors)
@@ -2006,7 +2016,7 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     let retry = fx.op_reown(&fx.acme, false, false).await;
     assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
     let inv = fx.invoke("carol", &elev).await;
-    assert!(!inv.text.contains("bob"), "an invoke does not run as bob: {}", inv.text);
+    fx.assert_not_run_as_bob(&inv.text, "after the retry");
 }
 
 // 45 (m-b)
