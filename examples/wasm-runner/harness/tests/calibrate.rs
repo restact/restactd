@@ -18,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use wasm_runner_harness::bindings::{rest_act::plugin, PluginObjectComposeEventLlmHttpHandlerPre};
+use wasm_runner_harness::bindings::{rest_act::plugin, runner, PluginObjectComposeEventLlmHttpHandlerPre};
 use wasm_runner_harness::calibration_shapes::{self as shapes, Burn, Pair as Adapt};
 use wasm_runner_harness::engine::{self, Env};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader};
@@ -84,7 +84,9 @@ fn linker(engine: &Engine) -> Linker<St> {
     plugin::event::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("event");
     plugin::identity::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("identity");
     plugin::llm::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("llm");
-    // The outer world is the HTTP handler world, so every component links against request and response too.
+    // The runtime build imports `fuel` where a verb imports `compose`, and the outer world is the HTTP
+    // handler world, so the linker offers fuel, request and response too (as engine::linker does).
+    runner::restactd::wasm_runner::fuel::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("fuel");
     plugin::request::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("request");
     plugin::response::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("response");
     l
