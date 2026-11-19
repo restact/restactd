@@ -13,8 +13,9 @@ run_dir_init() {
   chmod 700 "$RUN_DIR" || { echo "run_dir_init: chmod failed on $RUN_DIR" >&2; exit 2; }
   # After a signal, bash runs the EXIT trap with $? still set to the last command's status (usually 0), so the
   # suite's cleanup would delete the evidence of an interrupted or timed-out run; exiting makes $? the real status.
-  # A repeated TERM or HUP (timeout sends one to the child, then the group) is ignored during cleanup; INT stays live.
-  trap "trap '' TERM HUP; exit 130" INT; trap "trap '' TERM HUP; exit 143" TERM; trap "trap '' TERM HUP; exit 129" HUP
+  # A repeated signal (timeout sends one to the child, then the group; a second Ctrl-C) is ignored during cleanup,
+  # which would otherwise end before it names the kept directory; KILL still stops a hung one.
+  trap "trap '' INT TERM HUP; exit 130" INT; trap "trap '' INT TERM HUP; exit 143" TERM; trap "trap '' INT TERM HUP; exit 129" HUP
 }
 
 run_dir_finish() {
