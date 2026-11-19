@@ -368,7 +368,7 @@ impl CompileCache {
         v
     }
 
-    fn is_pinned(&self, hex: &str) -> bool {
+    pub(super) fn is_pinned(&self, hex: &str) -> bool {
         self.bound.pins.lock_safe().contains(hex)
     }
 

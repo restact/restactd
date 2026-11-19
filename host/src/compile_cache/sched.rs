@@ -183,6 +183,13 @@ impl Scheduler {
         Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: None })
     }
 
+    /// The ring keys whose FIFOs hold a waiter.
+    #[cfg(test)]
+    pub(crate) fn queued_keys(&self) -> Vec<String> {
+        let st = self.state.lock_safe();
+        st.ring.iter().filter(|k| st.queues.get(*k).is_some_and(|q| !q.is_empty())).cloned().collect()
+    }
+
     /// A scheduler whose every lease also holds one of `files`' slots (isolation).
     pub fn with_slot_files(slots: usize, cpu_seconds: u32, files: SlotFiles) -> Arc<Self> {
         Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: Some(files) })

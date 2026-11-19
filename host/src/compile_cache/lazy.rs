@@ -41,7 +41,7 @@ impl LazyFailure {
         LazyFailure { class: Class::Refused, detail, retry_after: 0, charge: true }
     }
 
-    fn busy() -> Self {
+    pub(super) fn busy() -> Self {
         LazyFailure { class: Class::Busy, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false }
     }
 
