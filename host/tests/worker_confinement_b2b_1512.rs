@@ -203,10 +203,12 @@ fn boot(dir: &Path, runner: &Path, env: &[(&str, &str)]) -> Host {
     boot_with(dir, runner, env, false)
 }
 
-/// `clean_fds` starts the host through `sh` with every descriptor from 3 up closed, so a descriptor the test
+/// `clean_fds` starts the host through bash with every descriptor from 3 up closed, so a descriptor the test
 /// harness's own parent leaked (a CI runner's or `flock`'s lock file) is not mistaken for one the host passed to
 /// its workers. The glob lists the shell's open descriptors; the `-e` test skips the one the glob itself held to
-/// read the directory, which is already closed by the time the loop runs.
+/// read the directory, which is already closed by the time the loop runs. Bash is named because `exec 149>&-`
+/// needs it: dash, the `sh` of Debian and Ubuntu, takes only one digit before a redirection and runs `149` as a
+/// command. Doing this without a shell needs `pre_exec`, which is `unsafe`.
 const CLOSE_FDS: &str = r#"for f in /proc/$$/fd/*; do n=${f##*/}; if [ "$n" -gt 2 ] && [ -e "/proc/$$/fd/$n" ]; then eval "exec $n>&-"; fi; done; exec "$0""#;
 
 fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -> Host {
@@ -217,11 +219,11 @@ fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -
 /// hands a socket or a lock file to the process it starts. It implies `clean_fds`.
 fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool, held: Option<&Path>) -> Host {
     let mut cmd = if let Some(file) = held {
-        let mut c = Command::new("sh");
+        let mut c = Command::new("bash");
         c.args(["-c", &CLOSE_FDS.replace(r#"exec "$0""#, r#"exec 3<>"$1"; exec "$0""#), env!("CARGO_BIN_EXE_restactd")]).arg(file);
         c
     } else if clean_fds {
-        let mut c = Command::new("sh");
+        let mut c = Command::new("bash");
         c.args(["-c", CLOSE_FDS, env!("CARGO_BIN_EXE_restactd")]);
         c
     } else {
