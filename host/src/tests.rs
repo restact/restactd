@@ -101,6 +101,9 @@ pub(crate) mod worker_artifact_tests;
 /// A real worker whose artifact channel breaks ends at once with no reply (ADR-0180 D4).
 #[cfg(test)]
 pub(crate) mod worker_channel_break_tests;
+/// A real worker holds no cache root, key or compile hand-over, and refuses a half-open artifact channel (ADR-0180 D5).
+#[cfg(test)]
+pub(crate) mod worker_no_cache_key_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
 #[cfg(test)]
 pub(crate) mod loaded_reload_tests;
