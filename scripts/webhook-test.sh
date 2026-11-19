@@ -351,7 +351,9 @@ PY
 
 limit_cells() { # limit_cells <label> <iso>
   local p="$1" iso="$2" i
-  start_host "$iso" RESTACT_WEBHOOK_MAX_BODY_BYTES=1024 RESTACT_REQUEST_TIMEOUT_MS=3000 RESTACT_MAX_INFLIGHT=4 RESTACT_MAX_INFLIGHT_ANONYMOUS=2 || return 1
+  # The deadline cuts the trickled bodies below, well inside the client's 20 s; it also bounds every setup write and
+  # delivery here, and a store write under IO pressure can take seconds.
+  start_host "$iso" RESTACT_WEBHOOK_MAX_BODY_BYTES=1024 RESTACT_REQUEST_TIMEOUT_MS=8000 RESTACT_MAX_INFLIGHT=4 RESTACT_MAX_INFLIGHT_ANONYMOUS=2 || return 1
 
   say "[$p] the body cap"
   route lm github "$RUN" || return 1
