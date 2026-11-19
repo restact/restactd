@@ -349,6 +349,12 @@ workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck o
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
+STATIC_GATES += check-deny-legs
+.PHONY: check-deny-legs
+check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
+	bash scripts/ci/test-deny-legs.sh
+	python3 -I scripts/ci/check-deny-legs.py
+
 check-static-gates: ## Self-test of the drift guard, then the guard: every STATIC_GATES entry has a step in ci.yml's static job, bar the two run as raw commands
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh

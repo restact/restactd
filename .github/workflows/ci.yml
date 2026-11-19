@@ -226,6 +226,8 @@ jobs:
         run: make check-runner-routing
       - name: every STATIC_GATES entry has a step in this job
         run: make check-static-gates
+      - name: the Makefile deny recipe and the supply-chain job run the same cargo-deny legs
+        run: make check-deny-legs
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
       - name: no workflow step installs from the distro mirrors
