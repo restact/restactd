@@ -42,7 +42,7 @@
 #               comes back; four workers asking for the same cold component cause one compile; a boot removes a dead
 #               host's slot and marker directories and leaves a live or a fresh one's
 #   isolation 500  a stored component that breaches a lowered ceiling answers 500 with the stored-component detail under
-#               isolation, the parent writes the marker, and a second use spawns no compile child
+#               isolation, the parent remembers the refusal, and a second use spawns no compile child
 #   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc/<pid>/environ is root's)
 # The probe rows use RESTACT_TEST_COMPILE_PROBE_FAIL, the hit row RESTACT_TEST_COMPILE_HIT_PAUSE_DIR and the refused-reset
 # row RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR, which only a debug binary has. Fixture shapes and the figures they come from: the header of the generator.
@@ -791,11 +791,6 @@ slot_holder_pids() { # the pids /proc/locks names as holding a slot file under $
     ino=$(stat -c %i "$f"); awk -v i=":$ino " 'index($0, i) { print $5 }' /proc/locks
   done
 }
-worker_grandchild() { # a process that is a child of one of the host's children (a worker's compile child, in the old design)
-  local w
-  for w in $(pgrep -P "$HOST" 2>/dev/null); do [ -n "$(pgrep -P "$w" 2>/dev/null)" ] && return 0; done
-  return 1
-}
 grandchildren() { # the children of the host's children: always none, since the parent compiles
   local w n=0
   for w in $(pgrep -P "$HOST" 2>/dev/null); do n=$((n + $(pgrep -P "$w" 2>/dev/null | wc -l))); done
@@ -822,8 +817,8 @@ iso_compile_rows() {
     ok "the hook fired: the parent's compile child is parked in its hand-off"
     # The worker waits on the parent's reply, so the host has two children (the worker and its compile child) and the
     # worker has none: had the worker compiled, the host would have one child and the worker one.
-    local n h holders; for n in $(seq 1 50); do [ "$(children)" -ge 2 ] && break; sleep 0.1; done
-    worker_grandchild && bad "a process has a parent that is itself a child of the host: a worker compiled in its own process" || ok "no worker has a child"
+    local n; for n in $(seq 1 50); do [ "$(children)" -ge 2 ] && break; sleep 0.1; done
+    [ "$(grandchildren)" -eq 0 ] && ok "no worker has a child" || bad "a worker has a child: it compiled in its own process"
     [ "$(children)" -ge 2 ] && ok "the host has a worker and, beside it, the compile child" || bad "the host has $(children) children while the hand-off is parked (want a worker and a compile child)"
     # The restart reuses the cache root, so the first boot's instance is still there: exited, but under the
     # sweep's 60 s age, so kept. Pick the instance whose alive lock the live host holds.
@@ -832,11 +827,9 @@ iso_compile_rows() {
       d=${d%/}; [ -f "$d/alive" ] && ! flock -n "$d/alive" true 2>/dev/null && { inst=${d##*/}; break; }
     done
     [ -n "$inst" ] && ok "the host made its instance directory under the cache root's slots/ and holds its alive lock" || bad "no $CACHE/slots/<instance>/alive is locked by the live host"
-    [ -n "$inst" ] && [ -d "$CACHE/refused/$inst" ] && ok "and its marker directory under refused/" || bad "no $CACHE/refused/<instance> for the live host"
     slot_locked && ok "a compile slot file is locked while the child compiles" || bad "no slot file under $CACHE/slots is locked while the parent's compile child runs"
-    holders=$(slot_holder_pids | sort -u | tr '\n' ' ')
-    # The lock is the parent's or its compile child's (the child inherits the descriptor); a worker's pid is neither.
-    echo "  note: slot holders $holders host=$HOST children=$(pgrep -P "$HOST" | tr '\n' ' ')"
+    # The scheduler locks with a close-on-exec descriptor and the compile child takes none, so /proc/locks names the parent.
+    [ "$(slot_holder_pids | sort -u)" = "$HOST" ] && ok "the slot is held by the parent itself" || bad "the slot is held by '$(slot_holder_pids | sort -u | tr '\n' ' ')', not the parent ($HOST)"
   else
     bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired under isolation: the parent did not compile the stored component in its compile child"
   fi
@@ -873,8 +866,9 @@ iso_once_row() {
     ok "the hook fired: the parent's one compile is parked"
     sleep 1
     [ "$(grandchildren)" -eq 0 ] && ok "no worker has a compile child while four ask" || bad "a compile child sits under a worker"
-    # The compile child plus at most the four workers: a second compile child would make six.
-    [ "$(children)" -le 5 ] && ok "at most one compile child beside the workers ($(children) children)" || bad "$(children) children of the host: more than one compile child"
+    local n; for n in $(seq 1 100); do [ "$(children)" -ge 5 ] && break; sleep 0.1; done
+    sleep 0.5
+    [ "$(children)" -eq 5 ] && ok "four workers and exactly one compile child" || bad "$(children) children of the host (want four workers and one compile child)"
     rm -f "$pause/reached"
   else
     bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired: the row proves nothing"
@@ -941,14 +935,14 @@ iso_500_row() {
   [ "$r" = 500 ] && ok "first use answers 500 at a 128 MiB ceiling" || bad "wanted 500, got $r: $(cat "$RUN_DIR/i5.body")"
   grep -q "the stored component could not be compiled within this host's compile limits" "$RUN_DIR/i5.body" && grep -q 'internal' "$RUN_DIR/i5.body" && ok "the body is internal with the stored-component detail" || bad "body lacks the stored-component detail: $(cat "$RUN_DIR/i5.body")"
   [ -z "$(entry_of "$f")" ] && ok "a refused compile left no cache entry" || bad "a cache entry exists for the refused component"
-  ls "$CACHE"/refused/*/ 2>/dev/null | grep -qE '^[0-9a-f]{64}$' && ok "the parent left a marker file named by hex under refused/<instance>/" || bad "no marker file under $CACHE/refused/<instance>/"
   local peak=0 n pid
   # The compile child is the parent's: beside the one worker a second child is a compile, and a worker's child never exists.
   ( for _ in $(seq 1 100); do n=$(children); [ "$(grandchildren)" -gt 0 ] && n=99; [ "$n" -gt "$peak" ] && peak=$n; echo "$peak" >"$RUN_DIR/i5.peak"; sleep 0.05; done ) & pid=$!
   r=$(curl -gs -o /dev/null -w '%{http_code}' --max-time 60 -X POST --data-binary 'echo hi' "$B/v1/i5:run")
   wait "$pid"
   [ "$r" = 500 ] && ok "the second use answers 500" || bad "second use answered $r"
-  [ "$(cat "$RUN_DIR/i5.peak" 2>/dev/null || echo 99)" -le 1 ] && ok "the second use spawned no compile child (the marker held)" || bad "the second use spawned a compile child"
+  [ "$(cat "$RUN_DIR/i5.peak" 2>/dev/null || echo 99)" -le 1 ] && ok "the second use spawned no compile child (the parent remembered the refusal)" || bad "the second use spawned a compile child"
+  [ "$(grep -c 'compile refused: class=memory origin=lazy' "$LOG")" = 1 ] && ok "the parent compiled and refused once: one refusal line after two uses" || bad "want one 'compile refused: class=memory origin=lazy' line, found $(grep -c 'compile refused: class=memory origin=lazy' "$LOG")"
   no_core "isolation 500"
   stop_host
 }

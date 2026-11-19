@@ -159,16 +159,21 @@ CC_KEY_SUM="$(sha256sum "$CC/key" 2>/dev/null | cut -d' ' -f1)"
 [ -z "$(ls -A "$WT" 2>/dev/null)" ] && ok "wasmtime's config-file cache redirection has no effect" || bad "wasmtime wrote its own cache into $WT"
 [ ! -e "$FAKEHOME/.cache/wasmtime" ] && ok "nothing in ~/.cache/wasmtime" || bad "wasmtime's per-user cache was used"
 
-# A worker holds no cache root, so with every entry deleted under a running host the next invocation's miss is the
-# parent's to compile and store; the worker only receives the sealed entry.
+# A worker holds no cache root, so a miss it causes is the parent's to compile and store; the worker only receives the
+# sealed entry. The JS runner is pinned in the parent's memory, so the cell uses an unpinned Wasm verb.
 say "ADR-0180: a worker-driven cold miss is compiled and stored by the parent"
-BEFORE_DEL="$(cc_entries | wc -l | tr -d ' ')"
-for f in $(cc_entries); do rm -f "$f"; done
-[ -z "$(cc_entries)" ] && ok "fixture: every entry was deleted under the running host" || bad "fixture: entries remain after the delete"
-body "JS verb answers after its entries vanished (a worker asked the parent)" "cc:cold" -X POST --data-binary 'cold' "$B/v1/cc:js"
-[ "$(cc_entries | wc -l | tr -d ' ')" -ge 1 ] && ok "the parent stored the entry the worker asked for (was $BEFORE_DEL, now $(cc_entries | wc -l | tr -d ' '))" || bad "no entry came back after a worker-driven miss"
-BADMODE="$(cc_entries | while read -r f; do [ "$(file_mode "$f")" = 600 ] || echo "$f"; done)"
-[ -z "$BADMODE" ] && ok "the entries the parent stored are mode 0600" || bad "entries with a loose mode after the miss: $BADMODE"
+code "upload an unpinned Wasm verb" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=cc:wasm&kind=action&$WALL"
+code "the Wasm verb runs in a worker (1st)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
+WASM_ENTRY="$(find "$CC/v1" -name "$(sha256sum "$DEMO" | cut -d' ' -f1).cwasm" 2>/dev/null | head -1)"
+[ -n "$WASM_ENTRY" ] && ok "the Wasm verb's entry is in the cache" || bad "no cache entry for the Wasm verb"
+OTHERS_BEFORE="$(cc_entries | grep -vxF "${WASM_ENTRY:-/none}" | xargs sha256sum 2>/dev/null)"
+[ -n "$WASM_ENTRY" ] && rm -f "$WASM_ENTRY"
+[ -z "$WASM_ENTRY" ] || [ ! -e "$WASM_ENTRY" ] && ok "fixture: only that entry was deleted under the running host" || bad "fixture: the entry is still there"
+code "the Wasm verb answers after its entry vanished (a worker asked the parent)" 200 -X POST --data-binary 'echo hi' "$B/v1/cc:wasm"
+[ -n "$WASM_ENTRY" ] && [ -f "$WASM_ENTRY" ] && ok "the parent stored the entry the worker asked for" || bad "the entry did not come back after a worker-driven miss"
+[ "$(file_mode "$WASM_ENTRY" 2>/dev/null)" = 600 ] && ok "the entry the parent stored is mode 0600" || bad "the stored entry's mode is '$(file_mode "$WASM_ENTRY" 2>/dev/null)' (want 600)"
+OTHERS_AFTER="$(cc_entries | grep -vxF "${WASM_ENTRY:-/none}" | xargs sha256sum 2>/dev/null)"
+[ "$OTHERS_BEFORE" = "$OTHERS_AFTER" ] && ok "the runners' entries are untouched" || bad "other entries changed during the miss"
 [ "$(sha256sum "$CC/key" | cut -d' ' -f1)" = "$CC_KEY_SUM" ] && ok "the key is unchanged by the miss" || bad "the cache key changed under a running host"
 
 say "ADR-0119 D5: corrupt every entry; the worker still answers and the entries heal"
@@ -202,7 +207,7 @@ call_ms() {
   echo $(( (t1 - t0) / 1000000 ))
 }
 min5() { local m="" v; for _ in 1 2 3 4 5; do v=$(call_ms); { [ -z "$m" ] || [ "$v" -lt "$m" ]; } && m=$v; done; echo "$m"; }
-call_ms >/dev/null  # warm the worker's compile cache
+call_ms >/dev/null  # one call before the baseline
 BASE="$(min5)"
 for i in $(seq 1 60); do
   curl -gs -o /dev/null -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return \"v$i\"; }" "$B/v1/modules?verb=many:v$i&kind=action&lang=text/javascript&$WALL"
@@ -223,7 +228,8 @@ bb_entries() { find "$BBCC/v1" -name '*.cwasm' 2>/dev/null | sort; }
 # The directory's size the way the bound counts it: every entry rounded up to a whole 4 KiB block.
 bb_sum() { find "$BBCC/v1" -name '*.cwasm' -printf '%s\n' 2>/dev/null | awk '{ s += int(($1 + 4095) / 4096) * 4096 } END { print s + 0 }'; }
 bb_start() { # MODE [CAP]
-  local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_EXAMPLES=0)
+  # A 5 s CPU limit leaves the parent's compile a slot wait inside the worker deadline, so a storm queues instead of answering 503.
+  local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_EXAMPLES=0 RESTACT_COMPILE_CPU_SECONDS=5)
   [ "$1" = process ] && e+=(RESTACT_ISOLATION=process)
   [ -n "${2:-}" ] && e+=(RESTACT_COMPILE_CACHE_MAX_BYTES="$2")
   env "${e[@]}" ./target/debug/restactd >"$BBLOG" 2>&1 &
@@ -279,23 +285,34 @@ for MODE in inproc process; do
   [ -z "$BADCODE" ] && ok "$MODE: all thirteen variants answer 200" || bad "$MODE: variants that did not answer 200:$BADCODE"
   [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap while they ran" || bad "$MODE: over the $CAP-byte cap after:$OVER"
 
-  # A storm of concurrent first uses: under isolation each request is a worker asking the parent for an evicted entry,
-  # so the parent serialises the stores and evictions and the directory never passes the cap.
-  say "  $MODE: a concurrent miss storm over the thirteen variants"
-  : >"$RUN_DIR/storm-$MODE.codes"
-  for _ in 1 2 3; do
-    for i in $(seq 0 12); do
-      ( curl -gs -o /dev/null -w '%{http_code}\n' -X POST --data-binary 'echo hi' "$B/v1/bb:v$i" >>"$RUN_DIR/storm-$MODE.codes" ) &
+  # A storm of concurrent first uses, process mode only (in-process every variant is already in memory, so it has no
+  # misses): each request is a worker asking the parent for an evicted entry, so the parent serialises the stores and
+  # evictions and the directory never passes the cap.
+  if [ "$MODE" = process ]; then
+    say "  $MODE: a concurrent miss storm over the thirteen variants"
+    STORM_BEFORE="$(find "$BBCC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort)"
+    : >"$RUN_DIR/storm-$MODE.codes"
+    SPIDS=()
+    for _ in 1 2 3; do
+      for i in $(seq 0 12); do
+        ( curl -gs -m 120 -o /dev/null -w '%{http_code}\n' -X POST --data-binary 'echo hi' "$B/v1/bb:v$i" >>"$RUN_DIR/storm-$MODE.codes" ) & SPIDS+=($!)
+      done
     done
-  done
-  OVER=; GONE=
-  while [ -n "$(jobs -rp)" ]; do [ "$(bb_sum)" -le "$CAP" ] || OVER="$OVER $(bb_sum)"; sleep 0.05; done
-  wait
-  BADCODE="$(grep -vcx 200 "$RUN_DIR/storm-$MODE.codes")"
-  [ "$(wc -l <"$RUN_DIR/storm-$MODE.codes" | tr -d ' ')" = 39 ] && [ "$BADCODE" = 0 ] && ok "$MODE: all 39 concurrent calls answer 200" || bad "$MODE: storm answers: $(sort "$RUN_DIR/storm-$MODE.codes" | uniq -c | tr '\n' ' ')"
-  [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap during the storm" || bad "$MODE: over the $CAP-byte cap during the storm:$OVER"
-  for r in $RUNNERS; do [ -f "$r" ] || GONE="$GONE ${r##*/}"; done
-  [ -z "$GONE" ] && ok "$MODE: the runners' entries survived the storm" || bad "$MODE: runner entries evicted by the storm:$GONE"
+    OVER=; GONE=
+    for _ in $(seq 1 3000); do
+      alive=0; for p in "${SPIDS[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+      [ "$alive" = 1 ] || break
+      [ "$(bb_sum)" -le "$CAP" ] || OVER="$OVER $(bb_sum)"
+      sleep 0.05
+    done
+    wait "${SPIDS[@]}"
+    BADCODE="$(grep -vcx 200 "$RUN_DIR/storm-$MODE.codes")"
+    [ "$(wc -l <"$RUN_DIR/storm-$MODE.codes" | tr -d ' ')" = 39 ] && [ "$BADCODE" = 0 ] && ok "$MODE: all 39 concurrent calls answer 200" || bad "$MODE: storm answers: $(sort "$RUN_DIR/storm-$MODE.codes" | uniq -c | tr '\n' ' ')"
+    [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap during the storm" || bad "$MODE: over the $CAP-byte cap during the storm:$OVER"
+    [ "$STORM_BEFORE" != "$(find "$BBCC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort)" ] && ok "$MODE: the storm caused misses (entries were rewritten)" || bad "$MODE: no entry changed during the storm, so it had no misses"
+    for r in $RUNNERS; do [ -f "$r" ] || GONE="$GONE ${r##*/}"; done
+    [ -z "$GONE" ] && ok "$MODE: the runners' entries survived the storm" || bad "$MODE: runner entries evicted by the storm:$GONE"
+  fi
   bb_stop
   grep -qE 'least recently used.*RESTACT_COMPILE_CACHE_MAX_BYTES' "$BBLOG" \
     && ok "$MODE: the log names the eviction and the variable" || bad "$MODE: no eviction line naming RESTACT_COMPILE_CACHE_MAX_BYTES in $BBLOG"
