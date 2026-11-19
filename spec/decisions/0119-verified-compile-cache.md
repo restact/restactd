@@ -13,6 +13,8 @@ summary: >-
 
 **Amended by [ADR-0172](0172-runtime-bound-on-the-disk-compile-cache.md) (2026-11-12):** D4's write goes through a locked protocol with its temporary file in `inflight/`, and a skipped write warns once per path in the server rather than logging at debug; D6's boot sweep becomes a boot pass that runs after the bootstrap and every writer keeps the bound while the host runs; D8's workers also delete entries and temporary files; and the residual bullet on growth between boots no longer holds.
 
+**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** under process isolation D3's key goes to the server only, workers receive a per-boot key K_b and never K or the root; D4's entries are written only by the server; D5's recompile runs in the server on a worker's ask; D7's trust note names K holders and K_b holders; D8's cache is read and written by the server alone; and the residual bullet on a worker planting entries closes except under `RESTACT_WORKER_CONFINEMENT=off` or without Landlock.
+
 **Amended 2026-11-18 (restactd#1638):** D7 allows a second reviewed `unsafe` site in `restact-cwasm`, the syscall wrapper that marks inherited descriptors close-on-exec at startup (see the D7 amendment below).
 
 Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change accepted on
@@ -94,6 +96,8 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   writes to the worker's stdin. It is never put in the environment, and the worker never reads the key
   file, so a worker cannot diverge from the checks the parent made.
 
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation the parent no longer gives a worker K or the cache root; the request carries the per-boot key K_b instead (D3 there).
+
 **D4 — Entry format and verification.**
 
 - An entry is a magic-and-version header, a 32-byte tag, then the artifact from `Component::serialize`.
@@ -114,11 +118,15 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   write, since a worker is the same binary holding the same key. A failed write is logged at debug
   level and otherwise ignored.
 
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation only the server writes entries; a worker never does.
+
 **D5 — A failed check recompiles.**
 
 - An entry that fails any check (header, size, tag, or a deserialize error after a good tag) is never
   loaded. The host compiles from the content-store bytes, which `get_blob` has already checked against
   their SHA-256, overwrites the entry, and logs one `warn` per entry path per process. Never fatal.
+
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation a failed check recompiles in the server, on the worker's `artifact` query, and the server sends the worker a K_b copy.
 
 **D6 — Bounds.**
 
@@ -142,6 +150,8 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   `unsafe` needs a visible allow and a review.
 - The crate's own tests: a tampered artifact, header or tag, a wrong key, a wrong fingerprint and a wrong
   component digest each fail without deserializing; a sealed entry opens.
+
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the holders of K are the server and the per-compile child; the holders of K_b are workers, whose bytes feed only the process that holds them. The `SAFETY:` comment of `deserialize_verified` carries the same wording.
 
 **D7 amendment (2026-11-18, restactd#1638): a second reviewed `unsafe` site.**
 
@@ -178,6 +188,8 @@ ruled on 2026-11-18 that the fix is option 1, in this crate:
   reads and writes the same cache.
 - Mem, Fs and PostgreSQL stores are unaffected. The cache is keyed by component content, lives on the
   node's local disk, and holds nothing but compiled code.
+
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation the server alone reads and writes the cache; a worker builds its engine from the same `Config`, so the fingerprint matches, and takes its entries from the server.
 
 ## Alternatives considered
 
@@ -234,8 +246,7 @@ response. The HTTP API, the restact-mcp bridge and the plugins see only boot and
 - `unsafe` code that arrives through a new dependency (`[dependencies]`, target dependencies,
   `[patch]` or `[replace]`) is outside this per-crate guard. Dependency review governs it; the
   supply-chain `cargo deny` job limits where a dependency may come from.
-- A sandbox escape in a worker holds the key and could plant entries the parent loads later. Such an
-  escape already has code execution as the restactd user.
+- A sandbox escape in a worker cannot plant entries the server loads, except under `RESTACT_WORKER_CONFINEMENT=off` or `best-effort` on a kernel without Landlock, where the worker can read `<root>/key` ([ADR-0180](0180-workers-hold-no-compile-cache-key.md)).
 - Between boots, growth is bounded only by the distinct components compiled, which tracks deployed
   blobs; there is no storage quota yet (restact#183).
 - The fingerprint relies on wasmtime's compatibility hash covering every setting that matters.

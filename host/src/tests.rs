@@ -90,6 +90,20 @@ pub(crate) mod compile_child_domain_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+/// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
+#[cfg(test)]
+pub(crate) mod process_artifact_tests;
+#[cfg(test)]
+pub(crate) mod artifact_accessor_tests;
+/// The worker side of the artifact query (ADR-0180 D2, D3).
+#[cfg(test)]
+pub(crate) mod worker_artifact_tests;
+/// A real worker whose artifact channel breaks ends at once with no reply (ADR-0180 D4).
+#[cfg(test)]
+pub(crate) mod worker_channel_break_tests;
+/// A real worker holds no cache root, key or compile hand-over, and refuses a half-open artifact channel (ADR-0180 D5).
+#[cfg(test)]
+pub(crate) mod worker_no_cache_key_tests;
 /// The operator's log line for a deploy refused for its charge.
 #[cfg(test)]
 pub(crate) mod compile_charge_log_tests;
@@ -125,6 +139,8 @@ pub(crate) mod schedule_delete_tests;
 #[cfg(test)]
 pub(crate) mod registration_blocking_tests;
 pub(crate) mod registration_churn_tests;
+#[cfg(test)]
+pub(crate) mod registration_read_blocking_tests;
 #[cfg(test)]
 pub(crate) mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.

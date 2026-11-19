@@ -7,13 +7,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 use wasmtime::Engine;
 
-use super::markers::Markers;
 use super::sched::{Joined, LazyNegativeCache, Lease, Remembered, Run, Scheduler};
 use super::{CompileCache, PendingEntry};
 use crate::compile_child::{ChildConfig, Class, CompileFailure, Refusal};
@@ -41,7 +40,7 @@ impl LazyFailure {
         LazyFailure { class: Class::Refused, detail, retry_after: 0, charge: true }
     }
 
-    fn busy() -> Self {
+    pub(super) fn busy() -> Self {
         LazyFailure { class: Class::Busy, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false }
     }
 
@@ -51,7 +50,7 @@ impl LazyFailure {
     }
 }
 
-fn class_name(c: Class) -> &'static str {
+pub(crate) fn class_name(c: Class) -> &'static str {
     match c {
         Class::Ok => "ok",
         Class::Refused => "refused",
@@ -64,13 +63,28 @@ fn class_name(c: Class) -> &'static str {
     }
 }
 
+/// The inverse of [`class_name`], for a parent's `failed` answer.
+pub(crate) fn class_of(name: &str) -> Option<Class> {
+    Some(match name {
+        "ok" => Class::Ok,
+        "refused" => Class::Refused,
+        "memory" => Class::Memory,
+        "cpu" => Class::Cpu,
+        "deadline" => Class::Deadline,
+        "busy" => Class::Busy,
+        "oom-killed" => Class::OomKilled,
+        "crash" => Class::Crash,
+        _ => return None,
+    })
+}
+
 fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
 }
 
 /// A compiled component, its census, the disk entry a child produced (unwritten), whether a disk entry was
 /// opened and nothing compiled, and the compile slot. The caller holds the slot until the entry is stored: freed
-/// earlier, a worker waiting on it misses the entry and compiles the sha again.
+/// earlier, a caller waiting on it misses the entry and compiles the sha again.
 pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool, Option<Lease>);
 
 /// What [`LazyCompiler::compile_reload`] came to.
@@ -93,48 +107,25 @@ enum Prepared {
     Compile(Probe),
 }
 
-/// Where a host remembers refusals of stored components: in memory, or as marker files its isolation workers share.
+/// Where a host remembers refusals of stored components: in its own memory.
 #[derive(Clone)]
-pub(crate) enum Negative {
-    Memory(Arc<Mutex<LazyNegativeCache>>),
-    Files(Markers),
-}
+pub(crate) struct Negative(pub(crate) Arc<Mutex<LazyNegativeCache>>);
 
 impl Negative {
     fn get(&self, tuple: [u8; 32]) -> Option<Remembered> {
-        match self {
-            Negative::Memory(m) => m.lock_safe().get(tuple, Instant::now()),
-            Negative::Files(f) => f.get(tuple, SystemTime::now()),
-        }
+        self.0.lock_safe().get(tuple, Instant::now())
     }
 
     fn record_ok(&self, tuple: [u8; 32]) {
-        match self {
-            Negative::Memory(m) => m.lock_safe().record_ok(tuple),
-            Negative::Files(f) => f.record_ok(tuple),
-        }
+        self.0.lock_safe().record_ok(tuple);
     }
 
     /// Note a refusal and return what is now remembered for the tuple.
     fn record(&self, tuple: [u8; 32], class: Class) -> Option<Remembered> {
-        match self {
-            Negative::Memory(m) => {
-                let mut neg = m.lock_safe();
-                let now = Instant::now();
-                neg.record(tuple, class, now);
-                neg.get(tuple, now)
-            }
-            Negative::Files(f) => {
-                let now = SystemTime::now();
-                f.record(tuple, class, now);
-                f.get(tuple, now)
-            }
-        }
-    }
-
-    /// Workers in other processes share what is remembered, so one that waited for a slot asks again afterwards.
-    fn shared(&self) -> bool {
-        matches!(self, Negative::Files(_))
+        let mut neg = self.0.lock_safe();
+        let now = Instant::now();
+        neg.record(tuple, class, now);
+        neg.get(tuple, now)
     }
 }
 
@@ -284,17 +275,11 @@ impl LazyCompiler {
         let Probe { digest, hex, entry_path, mut seen } = probe;
         let tuple = self.tuple(&digest);
         let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        // Another process may have stored an entry while this one waited for the slot, whatever kind of negative
-        // cache it keeps; only refusals other workers remember are shared through files.
+        // A deploy or another request may have stored the entry while this one waited for the slot.
         if let (Some(path), Some(cache)) = (&entry_path, &self.cache) {
             match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
                 Ok((c, census)) => return Ok((c, census, None, true, None)),
                 Err(s) => seen = s,
-            }
-        }
-        if self.negative.shared() {
-            if let Some(f) = self.remembered(&digest) {
-                return Err(f);
             }
         }
         let mut opts = self.cfg.drive_options();
@@ -321,7 +306,7 @@ impl LazyCompiler {
         match out {
             Ok((c, census)) => {
                 self.negative.record_ok(tuple);
-                // The caller holds the lease past the entry write, so the next worker's re-check finds the entry.
+                // The caller holds the lease past the entry write, so a follower's lookup finds the entry.
                 Ok((c, census, pending, false, Some(lease)))
             }
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor

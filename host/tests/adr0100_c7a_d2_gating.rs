@@ -33,8 +33,6 @@ mod otlp_stub;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use std::io::Write;
-use std::process::Stdio;
 use std::time::Duration;
 
 use c7a_host::{base_command, free_port, require_js_runner, HostProc};
@@ -197,10 +195,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .envs(c7a_host::WASI_CAP_ENV)
         .env("RESTACT_JS_RUNNER_WASM", &runner_s)
-        .env("OTEL_EXPORTER_OTLP_ENDPOINT", stub.base_url())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn restactd as a worker");
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", stub.base_url());
     let wire = serde_json::json!({
         "root": "c7aw/w1:touch",
         "input_b64": "",
@@ -209,17 +204,15 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
         "parent_pid": std::process::id(),
         "confinement": "skip",
     });
-    child
-        .stdin
-        .take()
-        .expect("worker stdin")
-        .write_all(wire.to_string().as_bytes())
-        .expect("write WireRequest");
-    let out = child.wait_with_output().expect("worker exits");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let resp: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-        panic!("worker stdout must be exactly one WireResponse ({e}); stdout={stdout:?} stderr:\n{stderr}")
+    // The worker holds no compile key (ADR-0180), so the test plays its parent and serves it the js-runner; the
+    // helper also fails on any stdout byte that is not a query frame or the one reply frame.
+    let run = c7a_host::worker_parent::drive(cmd, wire, &[runner.as_path()]);
+    let stdout = String::from_utf8_lossy(&run.reply_frame).into_owned();
+    let stderr = run.stderr;
+    assert!(run.queries > 0, "control: the worker must ask its parent for the runner, or it ran nothing; stderr:\n{stderr}");
+    assert!(run.reply_frame.len() > 5, "the worker sent no reply ({}); stderr:\n{stderr}", run.status);
+    let resp: serde_json::Value = serde_json::from_slice(&run.reply_frame[5..]).unwrap_or_else(|e| {
+        panic!("the reply frame must hold one WireResponse ({e}); stdout={stdout:?} stderr:\n{stderr}")
     });
     assert_eq!(
         resp.get("ok").and_then(serde_json::Value::as_bool),

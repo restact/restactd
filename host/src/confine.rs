@@ -72,11 +72,10 @@ pub struct PlanInputs {
     /// The kernel's Landlock ABI, from [`kernel_abi`].
     pub abi: u32,
     pub store: StoreInputs,
-    /// The compile-cache root, when the cache is on.
+    /// The compile-cache root, when the cache is on. A worker never touches the cache, so the root is withheld:
+    /// one at or beneath a grant refuses the plan, and nothing under it is ever granted (ADR-0180 D5).
     pub compile_cache_root: Option<PathBuf>,
-    /// The binary a worker re-execs as its compile child.
-    pub exe: PathBuf,
-    /// Secret-bearing paths no grant may cover (D5): the secrets files, the identity key files, the cache key file.
+    /// Secret-bearing paths no grant may cover (D5): the secrets files, the identity key files, an explicit cache key file.
     pub withheld: Vec<PathBuf>,
 }
 
@@ -148,7 +147,7 @@ impl std::fmt::Display for PlanError {
         match self {
             Self::SecretUnderGrant { secret, grant } => write!(
                 f,
-                "{} lies beneath the worker grant {}, so a confined worker could still read it; keep secrets outside the data directory, the compile cache and any TLS read path",
+                "{} and the worker grant {} overlap (one lies beneath the other), so a confined worker could still read it; keep secrets, and the compile cache (RESTACT_COMPILE_CACHE_DIR), outside the data directory and any TLS read path",
                 secret.display(),
                 grant.display()
             ),
@@ -187,22 +186,19 @@ impl ConfinePlan {
         }
         let mut fs: Vec<FsGrant> = Vec::new();
 
-        // The compile child re-execs this resolved path, and the worker opens the grant when it restricts itself,
-        // so one path names both the exec and the right to it.
-        fs.push(grant(&i.exe, true, false, true, false, "the compile child re-execs this binary"));
-        // ld.so, libc and any library the child or a lazy `dlopen` loads; Landlock checks Execute on the
-        // interpreter and on the binary at exec time. `/lib` and `/lib64` are symlinks on merged-usr hosts.
+        // Read only: `dlopen` (NSS, name resolution) needs `open` and `mmap`, and Landlock does not mediate `mmap`.
+        // No rule carries execute, so no program file can be executed by path. Anything a worker does run keeps
+        // the same domain, seccomp filter and no_new_privs (ADR-0180 D7).
+        // `/lib` and `/lib64` are symlinks on merged-usr hosts.
         for lib in ["/usr/lib", "/lib", "/usr/lib64", "/lib64"] {
-            fs.push(grant(lib, true, false, true, true, "the dynamic loader and libraries for the compile child and lazy loads"));
+            fs.push(grant(lib, true, false, false, true, "libraries a lazy `dlopen` loads"));
         }
-        fs.push(grant("/etc/ld.so.cache", true, false, false, true, "the loader's library cache at the compile child's exec"));
-        fs.push(grant("/etc/ld.so.preload", true, false, false, true, "the loader reads it at exec when the host has one"));
-        fs.push(grant("/dev/null", true, true, false, true, "the compile child's stdio is /dev/null"));
+        fs.push(grant("/etc/ld.so.cache", true, false, false, true, "the loader's library cache for a lazy `dlopen`"));
         fs.push(grant("/dev/urandom", true, false, false, true, "the random source when getrandom is unavailable"));
-        // Read-only: the compile child's own `/proc/<pid>` (its memory-map check, ADR-0164). Landlock still
-        // refuses every process outside the domain through its ptrace rule, so this does not reopen the
-        // parent's `environ`; the probe test pins that.
-        fs.push(grant("/proc", true, false, false, true, "the compile child reads its own /proc/<pid> (needed until workers stop compiling)"));
+        // `/proc/self` resolves to the applying worker's own entry, so the one shared plan never shows another
+        // process's `cmdline` or `status`. Only the debug-build probe reads it after the domain is applied; release
+        // keeps the grant so the plan that ships is the plan the tests pin.
+        fs.push(grant("/proc/self", true, false, false, true, "the worker's own procfs (the debug probe)"));
 
         let mut tcp_connect_ports = Vec::new();
         match &i.store {
@@ -226,21 +222,21 @@ impl ConfinePlan {
             }
             StoreInputs::Mem => {}
         }
-        if let Some(root) = &i.compile_cache_root {
-            fs.push(grant(root, true, true, false, false, "the compile cache: entries, the in-flight directory and the slot files"));
-        }
-
-        for p in fs.iter().map(|g| &g.path).chain(&i.withheld) {
+        let withheld: Vec<&PathBuf> = i.withheld.iter().chain(&i.compile_cache_root).collect();
+        for p in fs.iter().map(|g| &g.path).chain(withheld.iter().copied()) {
             if !p.is_absolute() {
                 return Err(PlanError::NotAbsolute(p.clone()));
             }
         }
         // D5: every secret must lie outside every grant, so a grant can never be the way an escaped worker
         // reads a key. Compared on resolved paths, by component, never by string prefix.
-        for secret in &i.withheld {
+        for secret in withheld {
             let resolved = resolve(secret);
+            // The cache root is a whole tree of secrets, so a grant inside it is refused too (a TLS path under it).
+            let is_cache_root = i.compile_cache_root.as_ref() == Some(secret);
             for g in &fs {
-                if resolved.starts_with(resolve(&g.path)) {
+                let granted = resolve(&g.path);
+                if resolved.starts_with(&granted) || (is_cache_root && granted.starts_with(&resolved)) {
                     return Err(PlanError::SecretUnderGrant { secret: secret.clone(), grant: g.path.clone() });
                 }
             }
@@ -416,7 +412,7 @@ mod imp {
         }
         if g.write {
             a |= make_bitflags!(AccessFs::{WriteFile | RemoveDir | RemoveFile | MakeDir | MakeReg});
-            // A cross-directory rename (the compile cache publishes from `inflight/`) needs Refer.
+            // A cross-directory rename needs Refer.
             if abi >= ABI::V2 {
                 a |= AccessFs::Refer;
             }

@@ -216,6 +216,7 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     pe.set_confinement(None);
     crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     let host_bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    pe.with_test_compile_child();
     pe.set_exe(host_bin);
     let opts = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
     Executor::deploy(&pe, "ih/plainp:run", &guest(false, PLAIN), opts).expect("deploys");
