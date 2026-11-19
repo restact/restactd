@@ -356,7 +356,10 @@ async fn a_subscription_create_with_the_read_limiter_full_is_refused_before_any_
         let (root, topic) = f.with_topic().await;
         f.gate.arm_attrs(&topic, false);
         let permit = f.st.read_limiter.acquire_waiting(false).await;
-        let (s, h, b) = f.post_subscription(&root, &topic).await;
+        // Bounded: a create that waits for the held permit instead of refusing fails here, not by hanging.
+        let (s, h, b) = tokio::time::timeout(Duration::from_secs(10), f.post_subscription(&root, &topic))
+            .await
+            .unwrap_or_else(|_| panic!("[{leg}] the create waited for a read permit instead of answering 503"));
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "[{leg}] a create with no read permit free is 503: {b}");
         assert!(b.contains("unavailable"), "[{leg}] the problem is `unavailable`: {b}");
         assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "[{leg}] Retry-After: 1");
@@ -525,4 +528,79 @@ async fn the_registration_list_behind_a_held_write_does_not_park_the_runtime() {
 #[tokio::test]
 async fn a_registration_item_behind_a_held_write_does_not_park_the_runtime() {
     read_behind_a_held_write(true).await;
+}
+
+/// The target's execute policy names `readers:<acl>`, so the create's execute check reads the store.
+/// Returns the acl path; the caller arms the gate on it afterwards.
+async fn target_with_readers_policy(f: &RFx, root: &str) -> String {
+    let acl = format!("aclrd{}", uniq());
+    let (s, b) = raw(&f.st, "PUT", &format!("/v1/{acl}"), &f.tok, Some("application/json"), r#"{"k":"v"}"#).await;
+    assert!(s.is_success(), "PUT {acl}: {b}");
+    let policy = format!(r#"{{"execute":["readers:{acl}","public"]}}"#);
+    let (s, b) = raw(&f.st, "PUT", &format!("/v1/{root}:tick/policy"), &f.tok, Some("application/json"), &policy).await;
+    assert!(s.is_success(), "execute policy on {root}:tick: {s} {b}");
+    acl
+}
+
+async fn post_schedule(st: &Arc<AppState>, tok: &str, root: &str) -> (StatusCode, HeaderMap, String) {
+    raw_h(st, "POST", "/v1/schedules", tok, Some("application/json"), &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#)).await
+}
+
+/// I1: the execute check of a create reads `readers:` matchers; that read must leave the runtime free.
+async fn create_execute_check_cell(schedule: bool) {
+    let Some(runner) = have_runner() else { return };
+    for leg in LEGS {
+        let f = rfx(leg, &runner, None, false);
+        let (root, topic) = f.with_topic().await;
+        let acl = target_with_readers_policy(&f, &root).await;
+        f.gate.arm_attrs(&acl, true);
+        let (st, tok) = (f.st.clone(), f.tok.clone());
+        let what = format!("[{leg}] {} create execute check", if schedule { "schedule" } else { "subscription" });
+        let (s, b) = held(&f.gate, &what, async move {
+            let (s, _, b) = if schedule {
+                post_schedule(&st, &tok, &root).await
+            } else {
+                raw_h(&st, "POST", "/v1/subscriptions", &tok, Some("application/json"),
+                    &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await
+            };
+            (s, b)
+        })
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{what}: {b}");
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_create_execute_check_does_not_park_the_runtime() {
+    create_execute_check_cell(false).await;
+}
+
+#[tokio::test]
+async fn a_schedule_create_execute_check_does_not_park_the_runtime() {
+    create_execute_check_cell(true).await;
+}
+
+/// I1: with every read permit taken, a schedule create is refused 503 before the execute check's read;
+/// with the permit back it is created.
+#[tokio::test]
+async fn a_schedule_create_with_the_read_limiter_full_is_refused_before_any_read() {
+    let Some(runner) = have_runner() else { return };
+    for leg in LEGS {
+        let f = rfx(leg, &runner, Some(one_permit_limiter()), false);
+        let (root, _topic) = f.with_topic().await;
+        let acl = target_with_readers_policy(&f, &root).await;
+        f.gate.arm_attrs(&acl, false);
+        let permit = f.st.read_limiter.acquire_waiting(false).await;
+        let (s, h, b) = tokio::time::timeout(Duration::from_secs(10), post_schedule(&f.st, &f.tok, &root))
+            .await
+            .unwrap_or_else(|_| panic!("[{leg}] the create waited for a read permit instead of answering 503"));
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "[{leg}] a schedule create with no read permit free is 503: {b}");
+        assert!(b.contains("unavailable"), "[{leg}] the problem is `unavailable`: {b}");
+        assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "[{leg}] Retry-After: 1");
+        assert_eq!(f.gate.entered(), 0, "[{leg}] the execute check read `readers:` although the create was refused");
+        drop(permit);
+        let (s, _, b) = post_schedule(&f.st, &f.tok, &root).await;
+        assert_eq!(s, StatusCode::CREATED, "[{leg}] with a permit free the create succeeds: {b}");
+        assert!(f.gate.entered() >= 1, "[{leg}] the create read the `readers:` object (the intercept fired)");
+    }
 }
