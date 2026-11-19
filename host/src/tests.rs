@@ -55,6 +55,15 @@ pub(crate) mod tree_deadline_tests;
 pub(crate) mod tree_deadline_hook_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
+/// The loaded-component charge holds against hostile component shapes.
+#[cfg(test)]
+pub(crate) mod component_charge_w1_tests;
+/// The charge ceiling at a deploy, the entry overhead and the old entry format.
+#[cfg(test)]
+pub(crate) mod compile_charge_ceiling_tests;
+/// The census sealed under the entry tag, `Refusal::Charge`, the open's admit and the real artifacts.
+#[cfg(test)]
+pub(crate) mod compile_charge_census_tests;
 #[cfg(test)]
 pub(crate) mod wasi_limits_tests;
 #[cfg(test)]
@@ -81,6 +90,9 @@ pub(crate) mod compile_child_domain_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+/// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
+#[cfg(test)]
+pub(crate) mod loaded_reload_tests;
 #[cfg(test)]
 pub(crate) mod compile_instance_tests;
 #[cfg(test)]

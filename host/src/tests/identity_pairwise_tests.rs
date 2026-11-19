@@ -56,6 +56,7 @@ fn executor(store: &Arc<dyn Store>, ic: IdentityConfig) -> WasmtimeExecutor {
         key,
         ic,
         crate::wasi_limits::WasiLimits::default(),
+        crate::wasm_exec::component_charge::default_bound(),
     )
     .expect("executor")
 }
