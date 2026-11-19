@@ -127,7 +127,7 @@ fn blob_of(bytes: &[u8]) -> (impl Fn(&str) -> Option<Vec<u8>> + Send + Sync, Arc
 
 fn entry(a: Answer) -> Vec<u8> {
     match a {
-        Answer::Entry(e) => e,
+        Answer::Entry(e) => e.to_vec(),
         other => panic!("expected an entry, got {other:?}"),
     }
 }
@@ -653,7 +653,7 @@ fn a_reload_herd_shares_one_compile_and_none_is_busy() {
     let entries: Vec<Vec<u8>> = answers
         .into_iter()
         .map(|a| match a {
-            Answer::Entry(e) => e,
+            Answer::Entry(e) => e.to_vec(),
             other => panic!("every asker of the herd shares the compile, got {other:?}"),
         })
         .collect();

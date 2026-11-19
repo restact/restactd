@@ -29,7 +29,7 @@ pub mod sched;
 pub mod slots;
 pub(crate) mod instance;
 pub mod markers;
-mod bound;
+pub(crate) mod bound;
 mod charge;
 pub(crate) mod lazy;
 // Served to workers by the exchange's answer closure (ADR-0180).

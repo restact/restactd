@@ -56,11 +56,11 @@ pub struct WireRequest {
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
-    /// ADR-0180 D1: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
+    /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_key_b64: Option<zeroize::Zeroizing<String>>,
-    /// ADR-0180 D9: the most an `artifact` answer can hold (the largest entry, its overhead and the JSON head);
+    /// ADR-0180 D4: the most an `artifact` answer can hold (the largest entry, its overhead and the JSON head);
     /// the worker refuses an answer over it. 0: no artifact server.
     #[serde(default)]
     pub artifact_answer_cap: usize,
@@ -732,6 +732,8 @@ pub struct ProcessExecutor {
     artifact: Option<crate::compile_cache::artifact::ArtifactServer>,
     /// The parent's engine fingerprint as 64 lowercase hex, which an `artifact` query must name.
     engine_fp_hex: String,
+    /// The fingerprint-mismatch warning is logged once per executor.
+    warned_fp_mismatch: std::sync::atomic::AtomicBool,
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -789,6 +791,7 @@ impl ProcessExecutor {
             confinement: crate::confine::WireConfinement::Undecided,
             artifact,
             engine_fp_hex,
+            warned_fp_mismatch: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1028,17 +1031,19 @@ impl ProcessExecutor {
         use crate::compile_cache::artifact::{Answer as Got, AskClass};
         use crate::frames::Answer;
         let fault = || Answer::Err { id, code: "internal".to_string() };
-        let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let Some(server) = &self.artifact else { return fault() };
-        let member = |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| hex64(s));
+        let member = |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| crate::compile_cache::bound::is_hex64(s));
         let (Some(sha), Some(fp)) = (member("sha"), member("fp")) else { return fault() };
         if fp != self.engine_fp_hex {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_WORKER,
-                "artifact query: the worker's engine fingerprint {} is not the parent's {}",
-                &fp[..16],
-                &self.engine_fp_hex[..16]
-            );
+            // Once per executor: a worker of another engine would otherwise log on every ask.
+            if !self.warned_fp_mismatch.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WORKER,
+                    "artifact query: the worker's engine fingerprint {} is not the parent's {}",
+                    &fp[..16],
+                    &self.engine_fp_hex[..16]
+                );
+            }
             return fault();
         }
         let failed = |f: &crate::compile_cache::lazy::LazyFailure| Answer::Ok {
@@ -1086,7 +1091,7 @@ impl ProcessExecutor {
             });
         }
         match got {
-            Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: std::sync::Arc::from(bytes) },
+            Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: bytes },
             Got::Failed(f) => {
                 if f.charge {
                     self.inner.remember_charge(sha, &f);
@@ -1231,8 +1236,8 @@ impl ProcessExecutor {
             }
         };
 
-        // Pairwise queries are not enabled (cap 0): one ends the exchange in a frame error. Artifact queries are
-        // served only when the parent holds an artifact server, and otherwise end it the same way.
+        // A pairwise query ends the exchange (BadAnswer: its answer is over the cap of 0). An artifact query is
+        // served only when the parent holds an artifact server, and otherwise ends it the same way.
         let limit = self.stdout_limit;
         let limits = crate::frames::ExchangeLimits {
             reply_cap: limit,

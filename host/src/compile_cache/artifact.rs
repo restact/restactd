@@ -30,8 +30,8 @@ pub(crate) enum AskClass {
 /// What an ask came to.
 #[derive(Debug)]
 pub(crate) enum Answer {
-    /// The entry, tagged under K_b.
-    Entry(Vec<u8>),
+    /// The entry, tagged under K_b. Shared, so a memo hit and the frame tail copy nothing.
+    Entry(Arc<[u8]>),
     /// The compile produced no component; nothing is stored.
     Failed(LazyFailure),
     /// The blob is not in the store, hashes to something else, or the sha is not a digest.
@@ -82,7 +82,7 @@ pub(crate) struct ArtifactServer {
     flights: Arc<Flights>,
     /// K_b entries of pinned runners, which every worker asks for, at most `MEMO_MAX_ENTRIES`. Shared, so a
     /// lookup clones a pointer under the lock and copies the bytes outside it.
-    memo: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    memo: Mutex<HashMap<String, Arc<[u8]>>>,
     counters: Counters,
     /// The no-cache warning is logged once per server, not per ask.
     warned_no_cache: AtomicBool,
@@ -137,7 +137,7 @@ impl ArtifactServer {
     }
 
     /// The most an answer can hold: the cache's largest entry and its overhead, plus the JSON head. A worker
-    /// applies the same number to what it reads (ADR-0180 D9).
+    /// applies the same number to what it reads (ADR-0180 D4).
     pub(crate) fn answer_cap(&self) -> usize {
         let entry = self.lazy.cache.as_deref().map_or(0, |c| c.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD));
         usize::try_from(entry).unwrap_or(usize::MAX).saturating_add(ANSWER_HEAD_MAX)
@@ -186,7 +186,7 @@ impl ArtifactServer {
                 return Answer::Entry(e);
             }
             if let Some(e) = self.cached(cache, sha, &digest) {
-                break Answer::Entry(e);
+                break Answer::Entry(e.into());
             }
             match self.flights.join(sha, deadline) {
                 Role::TimedOut => break Answer::Failed(deadline_failure()),
@@ -229,30 +229,18 @@ impl ArtifactServer {
         answer
     }
 
-    fn memo_get(&self, sha: &str) -> Option<Vec<u8>> {
+    fn memo_get(&self, sha: &str) -> Option<Arc<[u8]>> {
         let held = self.memo.lock_safe().get(sha).cloned()?;
         bump(&self.counters.memo_hits);
-        Some(held.as_ref().clone())
+        Some(held)
     }
 
-    /// Keep a pinned runner's entry, unless the memo is full. The copy is made and any refused one dropped
-    /// outside the lock.
-    fn memoize(&self, sha: &str, entry: &[u8]) {
-        let room = |m: &HashMap<String, Arc<Vec<u8>>>| m.len() < MEMO_MAX_ENTRIES && !m.contains_key(sha);
-        if !room(&self.memo.lock_safe()) {
-            return;
+    /// Keep a pinned runner's entry, unless the memo is full. It shares the answer's buffer.
+    fn memoize(&self, sha: &str, entry: &Arc<[u8]>) {
+        let mut memo = self.memo.lock_safe();
+        if memo.len() < MEMO_MAX_ENTRIES && !memo.contains_key(sha) {
+            memo.insert(sha.to_string(), entry.clone());
         }
-        let held = Arc::new(entry.to_vec());
-        let refused = {
-            let mut memo = self.memo.lock_safe();
-            if room(&memo) {
-                memo.insert(sha.to_string(), held);
-                None
-            } else {
-                Some(held)
-            }
-        };
-        drop(refused);
     }
 
     /// The entry file, read and verified under K, returned re-tagged under K_b.
@@ -303,7 +291,7 @@ impl ArtifactServer {
     ) -> Led {
         // A flight that ended between this caller's miss and its election has stored the entry.
         if let Some(e) = self.cached(cache, sha, digest) {
-            return Led::Done(Answer::Entry(e), Some(Shared::Built));
+            return Led::Done(Answer::Entry(e.into()), Some(Shared::Built));
         }
         if let Some(f) = self.lazy.remembered(digest) {
             return Led::Done(Answer::Failed(f.clone()), Shared::of_failure(&f));
@@ -328,7 +316,7 @@ impl ArtifactServer {
             Reloaded::Failed(f) => (Answer::Failed(f.clone()), Shared::of_failure(&f)),
             Reloaded::Shared(Shared::Failed(f)) => (Answer::Failed(f), None),
             Reloaded::Shared(_) => match self.cached(cache, sha, digest) {
-                Some(e) => (Answer::Entry(e), Some(Shared::Built)),
+                Some(e) => (Answer::Entry(e.into()), Some(Shared::Built)),
                 None => return Self::again(run),
             },
             Reloaded::Built(b) => {
@@ -344,7 +332,7 @@ impl ArtifactServer {
                     None if opened => {
                         drop(lease);
                         match self.cached(cache, sha, digest) {
-                            Some(e) => (Answer::Entry(e), Some(Shared::Built)),
+                            Some(e) => (Answer::Entry(e.into()), Some(Shared::Built)),
                             None => return Self::again(run),
                         }
                     }
@@ -372,7 +360,7 @@ impl ArtifactServer {
     /// K_b bytes from the sealed entry this server just stored.
     fn retag(&self, cache: &CompileCache, digest: &[u8; 32], mut sealed: Vec<u8>) -> (Answer, Option<Shared>) {
         match restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut sealed) {
-            Ok(()) => (Answer::Entry(sealed), Some(Shared::Built)),
+            Ok(()) => (Answer::Entry(sealed.into()), Some(Shared::Built)),
             Err(e) => {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "artifact accessor: could not re-tag a stored entry: {e}");
                 (Answer::Failed(crash_failure()), None)
