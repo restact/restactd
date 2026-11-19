@@ -98,6 +98,9 @@ pub(crate) mod artifact_accessor_tests;
 /// The worker side of the artifact query (ADR-0180 D2, D3).
 #[cfg(test)]
 pub(crate) mod worker_artifact_tests;
+/// A real worker whose artifact channel breaks ends at once with no reply (ADR-0180 D4).
+#[cfg(test)]
+pub(crate) mod worker_channel_break_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
 #[cfg(test)]
 pub(crate) mod loaded_reload_tests;

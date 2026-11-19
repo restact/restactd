@@ -444,24 +444,48 @@ fn a_confined_worker_cannot_read_the_compile_cache_key() {
     assert_eq!(req, format!("read {key}: denied"), "a confined worker must not read the compile-cache key");
 }
 
+/// A compiled entry the host wrote under `cc` (`<cc>/v1/<fingerprint prefix>/<sha>.cwasm`): a first host runs a verb
+/// so the runner's entry exists, and the path is then probed by a second one over the same cache root.
+fn an_entry_under(runner: &Path, cc: &Path) -> PathBuf {
+    let d = private_tempdir::private_tempdir();
+    let cc_s = cc.display().to_string();
+    let h = boot(d.path(), runner, &[(VAR, "off"), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    drop(h);
+    let v1 = cc.join("v1");
+    for fp in std::fs::read_dir(&v1).unwrap_or_else(|e| panic!("no {}: {e}", v1.display())).flatten() {
+        for f in std::fs::read_dir(fp.path()).into_iter().flatten().flatten() {
+            if f.path().extension().is_some_and(|e| e == "cwasm") && f.path().is_file() {
+                return f.path();
+            }
+        }
+    }
+    panic!("the host wrote no `.cwasm` entry under {}", v1.display());
+}
+
 /// A verb whose component a confined worker must ask the parent for, because the worker can read nothing under the
 /// cache root: the JS runner is that component. The verb still runs (twice, so the second sees the first's write),
-/// and the root, its key and its entries stay unreadable (ADR-0180).
+/// and the key and a real entry file stay unreadable (ADR-0180). The entry file, not the root directory, is probed:
+/// opening a directory for reading fails whatever the confinement says. An unconfined worker reads the same entry,
+/// so a denial is the confinement's.
 #[test]
 fn a_demo_verb_runs_under_isolation_over_the_artifact_query() {
     let Some(runner) = prerequisites() else { return };
     let cc_dir = private_tempdir::private_tempdir();
     let cc = cc_dir.path().join("cc");
     let cc_s = cc.display().to_string();
-    for path in [cc.join("key").display().to_string(), cc_s.clone()] {
+    let entry = an_entry_under(&runner, &cc).display().to_string();
+    let key = cc.join("key").display().to_string();
+    for (mode, path, want) in [("off", &entry, "allowed"), ("required", &key, "denied"), ("required", &entry, "denied")] {
         let d = private_tempdir::private_tempdir();
-        let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, &path), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
+        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, path), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
         assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "1".into()), "{}", h.stderr());
         assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "2".into()), "{}", h.stderr());
-        let want = format!("read {path}: ");
-        let line = h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&want)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()));
-        assert_eq!(line, format!("read {path}: denied"), "a worker that gets its components from the parent needs no right to the cache");
+        let prefix = format!("read {path}: ");
+        let line = h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()));
+        assert_eq!(line, format!("{prefix}{want}"), "[{mode}] a worker that gets its components from the parent needs no right to the cache");
     }
 }
 

@@ -384,3 +384,59 @@ fn a_refusal_names_no_principal() {
     let (detail, _) = detail_and_retry(&got);
     assert!(!detail.contains("alice"), "{detail}");
 }
+
+// ---------------------------------------------------------------------------------------------- one flight per sha
+
+/// Runs `n` threads calling the verb at once; each result comes back over a channel so a hang fails the test.
+fn stampede(s: &Arc<Seed>, w: &Arc<WasmtimeExecutor>, n: usize) -> Vec<Result<Vec<u8>, InvokeError>> {
+    let start = Arc::new(std::sync::Barrier::new(n));
+    let (tx, rx) = std::sync::mpsc::channel();
+    for _ in 0..n {
+        let (s, w, start, tx) = (s.clone(), w.clone(), start.clone(), tx.clone());
+        std::thread::spawn(move || {
+            start.wait();
+            let _ = tx.send(s.invoke(&w, Some("alice")));
+        });
+    }
+    (0..n).map(|_| rx.recv_timeout(Duration::from_secs(60)).expect("a caller hung")).collect()
+}
+
+#[test]
+fn concurrent_first_uses_of_one_sha_ask_the_parent_once() {
+    let s = Arc::new(Seed::new(30));
+    let entry = sealed(&s.bytes, &key(K_B));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    // The ask holds long enough that every other thread has joined the flight before it answers.
+    let ask: Arc<Ask> = Arc::new(move |_: &str, _: &Fingerprint| {
+        c.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(entry_answer(entry.clone()))
+    });
+    let w = Arc::new(s.worker(s.store.clone(), ask));
+    let results = stampede(&s, &w, 8);
+    for r in &results {
+        assert!(r.is_ok(), "every caller runs the verb: {r:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "eight concurrent first uses share one ask");
+}
+
+/// A failed ask leaves no thread waiting: each caller gets an error, none hangs. (The production closure's
+/// failed flag makes every later ask fail too, so the stand-in fails every ask.)
+#[test]
+fn a_failed_ask_fails_every_concurrent_caller_without_a_hang() {
+    let s = Arc::new(Seed::new(31));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let ask: Arc<Ask> = Arc::new(move |_: &str, _: &Fingerprint| {
+        c.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        Err(FrameError::Malformed("the artifact channel failed"))
+    });
+    let w = Arc::new(s.worker(s.store.clone(), ask));
+    let results = stampede(&s, &w, 8);
+    assert!(calls.load(Ordering::SeqCst) >= 1, "the ask was made (the stand-in fired)");
+    for r in &results {
+        assert!(matches!(r, Err(InvokeError::Internal(_))), "every caller gets internal: {r:?}");
+    }
+}
