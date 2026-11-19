@@ -92,7 +92,14 @@ early after too many ancestor reads) does not limit how many reads run at once.
      `quota`, both before either read. A flood of anonymous listings can therefore refuse a delivery, but
      deliveries already share ADR-0170's anonymous request slots with that flood, so the share adds no new
      starvation. The refusal is not a webhook verification refusal: it writes no `webhook-audit:` line and does not
-     count in `restact.webhook.deliveries`; the invocation access log and tracing show it when enabled.
+     count in `restact.webhook.deliveries`; the invocation access log and tracing show it when enabled;
+   - (2026-11-19) the registration surface's reads. A subscription create's two topic checks (the requester's, then
+     the registrant's) run in one hop under one permit taken before either, so a full limiter answers `503`
+     `unavailable` or a full share `429` `quota` before any read. `GET` and `HEAD` on the schedule and subscription
+     collections and items take a permit for their registry read. A subscription delivery's read gate (every matching
+     subscription's gate, in one hop per event) takes one permit and, like an open stream's per-event gate, waits for
+     it with no deadline, since a delivery cannot be refused. A firing's grant and quota reads take none, like the
+     other grant reads.
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
    listing, delegation and sub-tokens at the facet), immediately before the hop. The data-plane `GET` of one object
