@@ -1,11 +1,14 @@
 // Joins two measurement runs (runs/run1, runs/run2: the harness's native items and the Node items)
 // into results.json: per-item agreement, the fitted lines, the budget pairs and the 1024 MiB table.
 //   node assemble.mjs [--runs run1,run2] [--rerun run3] [--workerd w1,w2]
+// It also records `pair_inputs` (inputs.mjs) from the committed HEAD, and refuses to write while an input is uncommitted, so the
+// pair measured is the pair that tree builds. RESTACT_PAIR_INPUTS_REPO names another repo to fingerprint (the scratch repos of the tests).
 // --rerun is a third run of the points the first two disagreed on; --workerd are the workerd runs (the second is optional).
 import { execSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { dirtyPairInputs, pairInputs, repoRoot } from './inputs.mjs';
 import { LIMIT as LIM, atLeast, nativeText, aboveLimit, largestNeed, nestingCoefficient } from './trapped.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +31,14 @@ function refusePaths(o, at = '') {
     if (v && typeof v === 'object') refusePaths(v, `${at}/${k}`);
   }
 }
+// The fingerprint to record, taken before anything is computed or written.
+function currentPairInputs() {
+  const repo = process.env.RESTACT_PAIR_INPUTS_REPO || repoRoot(here);
+  const dirty = dirtyPairInputs({ repo });
+  if (dirty.length) throw new Error(`refusing to write results.json: the pair's inputs have uncommitted changes, so the measured pair is not the committed tree's: ${dirty.join(', ')}`);
+  return pairInputs({ repo, rev: 'HEAD' });
+}
+const recordedInputs = currentPairInputs();
 const writeResults = (results) => {
   const scrub = (o) => { for (const [k, v] of Object.entries(o ?? {})) { if (k === 'variant_dir') o[k] = 'a compiler build with the pool-parity step removed'; else if (v && typeof v === 'object') scrub(v); } };
   scrub(results);
@@ -70,6 +81,7 @@ if (foldArg) {
     throw new Error(`the release pair (${file.compiler_sha256.slice(0, 12)}, ${file.runner_sha256.slice(0, 12)}) is not the measured pair (${tracked.pair_sha256.compiler.slice(0, 12)}, ${tracked.pair_sha256.runner.slice(0, 12)}): a full re-run is needed`);
   }
   const { agreement: _a, ...held } = tracked.anchors ?? {};
+  tracked.pair_inputs = recordedInputs;
   tracked.anchors = foldAnchors(tracked.anchors_reference, { [file.label]: file }, held);
   Object.assign(tracked.anchors, anchorsAgreement(tracked.anchors));
   writeResults(tracked);
@@ -360,6 +372,7 @@ const results = {
   },
   // The release build's pair when its anchors are recorded, else the local build's; the measured pair is the one every figure above was taken on.
   pair_sha256: anchors.release ? { compiler: anchors.release.compiler_sha256, runner: anchors.release.runner_sha256 } : previous.pair_sha256,
+  pair_inputs: recordedInputs,
   local_build_sha256: anchors.local ? { compiler: anchors.local.compiler_sha256, runner: anchors.local.runner_sha256 } : previous.local_build_sha256,
   pair_check: pairCheck,
   measured_pair_sha256_ab: previous.measured_pair_sha256_ab ?? A['node-d13']?.meta.sha256,

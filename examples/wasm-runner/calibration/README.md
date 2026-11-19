@@ -18,9 +18,11 @@ The compiler build declares a 1024 MiB maximum, so a VALIDATE point whose unboun
 
 Every leg measures the pair in `WASM_RUNNER_PAIR_DIR` when it is set (a path relative to the repository root, or absolute), else the local build in `examples/wasm-runner/target/wasm-runner`. Each native item records the sha256s of the pair it loaded (`pair`); `node/transpile.mjs` records the pair it transpiled in `node/gen/PAIR.json`, which the Node and workerd drivers report as `meta.sha256`. `assemble.mjs` refuses runs that measured different pairs, naming the runs and sha256 prefixes. For the published figures, point every leg at the release pair, so that the measured pair is the published pair.
 
+`results.json` also records `pair_inputs`: a fingerprint of the committed files and Dockerfile stages that decide the release pair's bytes, so a change to any of them shows up without a build. They are `examples/wasm-runner/` (except `calibration/`, `harness/`, `README.md` and `clippy.toml`), `wit/`, `host/src/wasm_exec/component_count.rs`, `scripts/release/wasm-runner-inner.sh`, and the `rust-toolchain` and `wasm-runner` stages of `release/build.Dockerfile` (comments, blank lines and trailing spaces do not count). `make check-calibration-inputs` compares the recorded value with `HEAD` and fails when they differ, or while `pair_inputs` has never been recorded. There are two ways out: a full re-run (below), or, when `make release-runners` still builds the sha256s in `pair_sha256`, the anchors fold (`assemble.mjs --fold-anchors`, see "The wasm-runner calibration" in `docs/project/releasing.md`). Both record the new fingerprint through `assemble.mjs`, which reads it from committed files only and refuses to write while an input has uncommitted changes. Never edit `pair_inputs` by hand. `RESTACT_PAIR_INPUTS_REPO` points `assemble.mjs` at another repository, which the tests use for their scratch repositories.
+
 ## A full re-run
 
-From the repository root, with a quiet machine (1-minute load below 4) and each step on its own:
+Commit every input to the pair first: `assemble.mjs` records the fingerprint of `HEAD` and refuses a dirty input. From the repository root, with a quiet machine (1-minute load below 4) and each step on its own:
 
 ```sh
 make release-runners

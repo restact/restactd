@@ -23,7 +23,7 @@
 #                              of them, because the jobs and scripts/ci/lanes.sh test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection) and `make check-c4` (the C4 model against the source tree). Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection) and `make check-c4` (the C4 model against the source tree). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -313,6 +313,10 @@ jobs:
         run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
       - name: the release gate holds (no release profile sets debug-assertions)
         run: make check-release-gate
+      - name: wasm-runner calibration matches the pair's committed inputs
+        run: make check-calibration-inputs
+      - name: pair-inputs fingerprint self-test
+        run: make check-calibration-inputs-selftest
       - name: image scripts contract static check
         run: make image-check-test
       # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.
