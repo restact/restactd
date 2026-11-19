@@ -13,7 +13,7 @@ Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the firs
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the webhook replay guard joins the shared state.
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's `missed` counts only events after the topic's last deletion.
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's gap reflects only events after the topic's last deletion (no gap carries `missed` since ADR-0169).
 
 
 ## Context
@@ -294,7 +294,7 @@ prune-based bound above left the log unbounded between ticks. The rule now:
   folding the overflow raises a floor that gaps every resume below it, which can only be a false
   gap, never silence.
 - Replay signals a `gap` when the rows a cursor needs were trimmed, when a node catches up below the
-  trim point, and when a replay query fails (`missed` is then omitted, the count being unknown). The
+  trim point, and when a replay query fails (no gap carries `missed`, the replay gap included: see ADR-0169 "A lag gap carries no count", accepted 2026-11-18). The
   gap reaches a subscriber even when the topic's object was deleted or became unreadable.
 - `reset` / `wipe_all` locks the ledger row, truncates `event_log`, the marks and
   `subscription_cursors`, and zeroes the ledger; the seq still survives. On PostgreSQL a reset then

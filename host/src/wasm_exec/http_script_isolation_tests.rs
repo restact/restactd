@@ -142,6 +142,7 @@ fn rig(t: &Tier, be: Be, atomic: bool) -> Option<(Arc<dyn Executor>, tempfile::T
         Be::InProc => Arc::new(inner),
         Be::Proc => {
             let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+            pe.set_confinement(None);
             pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
             Arc::new(pe)
         }

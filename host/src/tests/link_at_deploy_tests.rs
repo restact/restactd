@@ -182,6 +182,7 @@ fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Opt
     let dir = tempfile::tempdir().expect("tempdir");
     let inner = WasmtimeExecutor::new(store).expect("executor");
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    pe.set_confinement(None);
     // The worker opens the data directory as its own store, which needs the server's key.
     FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     // An unknown route is answered by a worker, which must be the real host binary, not the libtest harness.

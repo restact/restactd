@@ -10,6 +10,8 @@ sources:
   - path: host/src/compile_cache/slots.rs
   - path: host/src/compile_cache/markers.rs
   - path: host/src/boot.rs
+  - path: host/src/confine.rs
+  - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -20,6 +22,7 @@ sources:
   - path: host/src/webhook_replay.rs
   - path: host/src/webhook_replay_fs.rs
   - path: spec/decisions/0019-process-isolation-backend.md
+  - path: spec/decisions/0177-worker-confinement-under-process-isolation.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
   - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
   - path: scripts/isolation-test.sh
@@ -71,6 +74,28 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `configure_host`, so a variable that function reads must be allowlisted (`RESTACT_DEMO_NATIVE` is). A test in
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
+
+  **A worker's confinement** (ADR-0177, `confine.rs`, `confine/socket_filter.rs`) is decided once at boot and handed
+  to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
+  `Undecided`, which a worker refuses, so an embedder that never decides gets no unconfined worker. Boot builds the plan from
+  the configuration (`boot::plan_worker_confinement`): the store directory `<data-dir>/store` or, on PostgreSQL, the URL's port
+  plus the resolver, TLS and password files it names; the compile-cache root; the binary a worker re-execs as its compile
+  child; the system library paths; `/proc` read-only; `/dev/null` and `/dev/urandom`. A secret path (the secrets files,
+  the cache key file, `identity.key` and `identity.key-id` at the data-directory root) under any of those grants refuses
+  boot. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
+  refuses, `best-effort` drops the socket filter and then the whole plan with a warning, `off` skips all of it. The boot
+  line names the Landlock ABI, the rights that are on and what stays open.
+
+  A worker runs this sequence while it is still single-threaded: `PR_SET_PDEATHSIG`, `oom_score_adj` 1000 (written
+  first, since a non-dumpable process cannot write its own), non-dumpable, reading the request, a strict check that its
+  parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
+  `socket()` filter on every thread. The
+  data-directory lock is close-on-exec, like every descriptor the server opens, and startup marks every inherited
+  descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
+  filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
+  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
+  killed by the filter's architecture check, which no code in the worker reaches. The compile child a worker spawns gets
+  its own domain from the same decision (`worker_child_domain`; see [compile-cache](compile-cache.md)).
 
   **A worker's cache-miss compile** runs in the memory-capped compile child, never in the worker. The parent hands
   the worker its resolved compile limits, the pool size, its instance id and the request's deadline in `WireRequest`
@@ -164,4 +189,4 @@ on stdin like the compile-cache key, never in the environment), `identity_disclo
 is absent when the host discloses, and the worker never loads it from the store. A request without these fields fails
 closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `<data-dir>/identity.key`, beside
 `store/` because only the parent reads it, and `store/identity.key-id` on the filesystem, the `host_keys` rows on PostgreSQL). A store that
-holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set.
+holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set. The store also records the identity mode (`store/identity.mode`, a PostgreSQL `identity_mode` row); data written under a mode that differs from the configured one refuses until `restactd identity-key mode` runs.

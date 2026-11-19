@@ -17,7 +17,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
   CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
-  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`),
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
   **`tests.rs`** and live under **`tests/`** (`host/tests/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
@@ -167,7 +167,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
   ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
-  compile cache's default key, the Fs page-token key (`store/page-token.key`) and the identity key beside `store/` (`<data-dir>/identity.key`, with `store/identity.key-id`). `identity.rs` = the pairwise derivation, the key id and the `RESTACT_IDENTITY_*` settings (ADR-0173).
+  compile cache's default key, the Fs page-token key (`store/page-token.key`) and the identity key beside `store/` (`<data-dir>/identity.key`, with `store/identity.key-id` and `store/identity.mode`). `identity.rs` = the pairwise derivation, the key id, the stored mode and the `RESTACT_IDENTITY_*` settings (ADR-0173).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
   compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
   deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in

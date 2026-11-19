@@ -349,6 +349,7 @@ fn a_worker_process_never_sweeps() {
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
+        "parent_pid": std::process::id(), "confinement": "skip",
         "compile_cache_root": root.to_str().unwrap(),
         "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
     });
@@ -402,6 +403,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
+        "parent_pid": std::process::id(), "confinement": "skip",
         "compile_cache_root": root.to_str().unwrap(),
         "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
     });
