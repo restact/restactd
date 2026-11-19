@@ -150,12 +150,12 @@ and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).
 `TooLarge { len }`, and refuses an oversize blob before reading it (`FsStore` measures the open descriptor and
 reads at most `max + 1` bytes; `PgStore` runs `BLOB_BOUNDED_SQL`, which sends no bytes for an over-max row;
 `MemStore` compares the length before it clones). `FsStore` opens a blob without following a link and treats a
-link or a non-regular file as an integrity fault. Callers do not pass a number: `read_blob(store, sha, class)`
+link or a non-regular file as an integrity fault. Callers pass a class, not a number: `read_blob(store, sha, class)`
 takes a `BlobClass`, whose ceiling is the largest write cap that can store that kind (`Component`
 `MAX_MODULE_BYTES`, `Source` `MAX_SOURCE_BYTES`, `Data` `RESTACT_MAX_BLOB_BYTES`), and maps `TooLarge` to an
 integrity fault carrying the stored length (`blob_oversize_len`), so each call site treats an oversize blob as
 it treats a corrupt one and the length reaches only the log. The data step bounds its read by the lower of the
-caller's cap and the `Data` ceiling. A process-isolation worker opens its own store through the same
+caller's cap and the `Data` ceiling, the only caller that passes a number. A process-isolation worker opens its own store through the same
 implementations, so it has the same bound.
 
 ## Blob reference counting and reclamation (ADR-0151)
