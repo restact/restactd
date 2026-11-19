@@ -64,6 +64,21 @@ pub(crate) fn class_name(c: Class) -> &'static str {
     }
 }
 
+/// The inverse of [`class_name`], for a parent's `failed` answer.
+pub(crate) fn class_of(name: &str) -> Option<Class> {
+    Some(match name {
+        "ok" => Class::Ok,
+        "refused" => Class::Refused,
+        "memory" => Class::Memory,
+        "cpu" => Class::Cpu,
+        "deadline" => Class::Deadline,
+        "busy" => Class::Busy,
+        "oom-killed" => Class::OomKilled,
+        "crash" => Class::Crash,
+        _ => return None,
+    })
+}
+
 fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
 }

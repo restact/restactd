@@ -8,12 +8,14 @@
 //! Worker to parent carries `query` and `reply`; parent to worker carries `request` and `answer`.
 
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
+
+use crate::sync::LockExt as _;
 
 /// A query's JSON may not exceed this, so a worker cannot make the parent parse or buffer more.
 pub(crate) const QUERY_JSON_CAP: usize = 4 * 1024;
@@ -557,5 +559,75 @@ where
         }
         let encoded = answer_query(&frame.payload, &mut budget, deadline, limits, &mut answer)?;
         writer.send(encoded, deadline)?;
+    }
+}
+
+// ---- the worker's ask ----
+
+struct AskIo<R, W> {
+    reader: R,
+    writer: W,
+    next_id: u64,
+}
+
+/// The worker's end of the exchange over its stdin and stdout. One handle pair behind one mutex, so a query and
+/// its answer (and the reply, which shares the writer) never interleave with another thread's frames.
+pub(crate) struct AskChannel<R: Read, W: Write> {
+    io: Mutex<AskIo<R, W>>,
+    /// The most answer payload bytes (JSON prefix plus tail) one answer may carry.
+    answer_cap: usize,
+}
+
+impl<R: Read, W: Write> AskChannel<R, W> {
+    pub(crate) fn new(reader: R, writer: W, answer_cap: usize) -> Self {
+        AskChannel { io: Mutex::new(AskIo { reader, writer, next_id: 0 }), answer_cap }
+    }
+
+    /// Writes one query and reads frames until its answer. A wrong id, any other frame type, EOF or an answer
+    /// over the cap (refused from its header) is an error: the exchange is broken and the worker must end.
+    /// An `ok:false` answer is data for the caller.
+    pub(crate) fn ask(&self, kind: QueryKind, body: &Value) -> Result<DecodedAnswer, FrameError> {
+        let mut io = self.io.lock_safe();
+        io.next_id += 1;
+        let id = io.next_id;
+        write_frame(&mut io.writer, FrameType::Query, &encode_query(id, kind, body)?)?;
+        let cap = self.answer_cap;
+        let frame = read_frame(&mut io.reader, |ty| if ty == FrameType::Answer { cap } else { 0 })?;
+        if frame.ty != FrameType::Answer {
+            return Err(FrameError::Malformed("a frame that is not an answer"));
+        }
+        let answer = decode_answer(frame.payload)?;
+        let (DecodedAnswer::Ok { id: got, .. } | DecodedAnswer::Err { id: got, .. }) = &answer;
+        if *got != id {
+            return Err(FrameError::Malformed("answer id differs from the query's"));
+        }
+        Ok(answer)
+    }
+
+    /// Writes the one reply through the same handle the queries use.
+    pub(crate) fn reply(&self, payload: &[u8]) -> Result<(), FrameError> {
+        write_frame(&mut self.io.lock_safe().writer, FrameType::Reply, payload)
+    }
+}
+
+type StdioChannel = AskChannel<io::Stdin, io::Stdout>;
+
+static STDIO_CHANNEL: OnceLock<StdioChannel> = OnceLock::new();
+
+/// Opens the worker's channel over its stdin and stdout, once; called after the request frame is read.
+pub(crate) fn open_stdio_channel(answer_cap: usize) -> &'static StdioChannel {
+    STDIO_CHANNEL.get_or_init(|| AskChannel::new(io::stdin(), io::stdout(), answer_cap))
+}
+
+/// [`AskChannel::ask`] over the worker's stdio channel; an error when none is open.
+pub(crate) fn ask(kind: QueryKind, body: &Value) -> Result<DecodedAnswer, FrameError> {
+    STDIO_CHANNEL.get().ok_or(FrameError::Malformed("no query channel is open"))?.ask(kind, body)
+}
+
+/// The worker's reply: through the channel when one is open, so no frame interleaves with a query.
+pub(crate) fn write_reply(payload: &[u8]) -> Result<(), FrameError> {
+    match STDIO_CHANNEL.get() {
+        Some(ch) => ch.reply(payload),
+        None => write_frame(&mut io::stdout(), FrameType::Reply, payload),
     }
 }

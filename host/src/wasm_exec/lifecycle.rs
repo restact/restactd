@@ -261,6 +261,7 @@ impl WasmtimeExecutor {
             lazy_negative: Arc::new(Mutex::new(crate::compile_cache::sched::LazyNegativeCache::new())),
             lazy_markers: None,
             lazy_flights: Arc::new(crate::compile_cache::lazy::Flights::default()),
+            artifact: None,
             compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             seams: Arc::new(crate::compile_cache::TestSeams::default()),
@@ -981,6 +982,10 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
+        // A worker holds no cache key and never compiles (ADR-0180 D2).
+        if self.ctx.artifact.is_some() {
+            return Err(DeployError::Internal("a worker does not compile".into()));
+        }
         let (component, census) = match &self.ctx.compile_mode {
             crate::compile_child::CompileMode::InProcess => {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).

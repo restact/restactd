@@ -306,6 +306,30 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
             install_worker_compile(&mut exec, root, c, worker_child_domain(&req.confinement)).map_err(|m| anyhow::anyhow!(m))?;
         }
+        // ADR-0180 D2: components come from the parent, opened under the per-boot key. The channel opens here,
+        // after the request is read and the confinement applied, and takes precedence over any compile hand-over.
+        let channel_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let (Some(k), true) = (&req.artifact_key_b64, req.artifact_answer_cap > 0) {
+            let raw = zeroize::Zeroizing::new(process_exec::unb64(k.as_str()));
+            if raw.len() != 32 {
+                anyhow::bail!("the request's artifact key is not 32 bytes of base64");
+            }
+            let boot_key = restact_cwasm::CacheKey::from_bytes(&raw).map_err(|e| anyhow::anyhow!("the request's artifact key: {e}"))?;
+            frames::open_stdio_channel(req.artifact_answer_cap);
+            let failed = channel_failed.clone();
+            exec.set_artifact_channel(
+                boot_key,
+                Arc::new(move |sha: &str, fp: &restact_cwasm::Fingerprint| {
+                    // A broken exchange has no usable position: every later ask fails and no reply is written.
+                    if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(frames::FrameError::Malformed("the artifact channel failed"));
+                    }
+                    let hex: String = fp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                    frames::ask(frames::QueryKind::Artifact, &serde_json::json!({"sha": sha, "fp": hex}))
+                        .inspect_err(|_| failed.store(true, std::sync::atomic::Ordering::SeqCst))
+                }),
+            );
+        }
         exec.set_ancestry_guard(ancestry_guard);
         // The worker holds neither the egress nor the secrets settings; the parent's resolved values are
         // the only source, so a verb's writes meet the same born-governed and mount rules as in process.
@@ -434,10 +458,12 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // The response goes out before the executor and the telemetry guard are dropped, which
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
+        // A broken artifact exchange ends the worker with no reply; the parent sees the frame error.
+        if channel_failed.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("the artifact channel failed");
+        }
         let json = serde_json::to_vec(&resp)?;
-        let mut out = std::io::stdout();
-        frames::write_frame(&mut out, frames::FrameType::Reply, &json)
-            .map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
+        frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
         Ok(())
     })
     .join()

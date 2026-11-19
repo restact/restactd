@@ -301,6 +301,16 @@ struct ScriptRuntime {
     imports: Vec<String>,
 }
 
+/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180).
+pub(crate) type ArtifactAsk = dyn Fn(&str, &restact_cwasm::Fingerprint) -> Result<crate::frames::DecodedAnswer, crate::frames::FrameError> + Send + Sync;
+
+/// The parent's artifact channel, the key its entries are opened under and this engine's print.
+struct ArtifactChannel {
+    boot_key: restact_cwasm::CacheKey,
+    fp: restact_cwasm::Fingerprint,
+    ask: Arc<ArtifactAsk>,
+}
+
 /// Shared execution context: the engine, the linker (built once), the cache of
 /// per-component `InstancePre`s (keyed by content hash), and the registry. Cheap
 /// to clone (all fields are `Arc`/`Copy`); threaded into every `HostState` so
@@ -328,6 +338,9 @@ pub(crate) struct ExecCtx {
     lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
+    /// An isolation worker's way to get a component: ask the parent and open the answer under the per-boot key
+    /// (ADR-0180). Set, it holds no cache key, reads no blob and compiles nothing.
+    artifact: Option<Arc<ArtifactChannel>>,
     /// Boot's compiles may use the child's compile threads; a request's never do.
     compile_parallel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -695,9 +708,118 @@ impl ExecCtx {
 
     /// [`pre_for_sha`](Self::pre_for_sha) that tells a link failure apart from a load failure.
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        if let Some(ch) = &self.artifact {
+            return self.pre_for_sha_artifact(ch, sha);
+        }
         match self.lazy_compiler() {
             Some(lazy) => self.pre_for_sha_lazy(&lazy, sha),
             None => self.pre_for_sha_in_process(sha),
+        }
+    }
+
+    /// A first use in a worker that holds no cache key: the parent supplies the entry (ADR-0180 D2). One flight per
+    /// sha, as a compile child's first use has.
+    fn pre_for_sha_artifact(&self, ch: &ArtifactChannel, sha: &str) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
+        let deadline = lazy_deadline();
+        let key = current_load_key();
+        loop {
+            if let Ok(p) = self.cached_as(sha, &key) {
+                self.note_cache_use(sha);
+                return Ok(p);
+            }
+            match self.lazy_flights.join(sha, deadline) {
+                Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
+                Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
+                Role::Follower(_) => continue,
+                Role::Leader(lead) => return self.lead_artifact(ch, lead, sha, &key),
+            }
+        }
+    }
+
+    /// The leader's turn in [`Self::pre_for_sha_artifact`]: everything `lead_lazy` does before the blob read,
+    /// then the ask, then the open and the cache insert it shares with every other load.
+    fn lead_artifact(
+        &self,
+        ch: &ArtifactChannel,
+        lead: crate::compile_cache::lazy::Lead,
+        sha: &str,
+        key: &pre_cache::Key,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{class_of, LazyFailure, Shared};
+        use crate::frames::DecodedAnswer;
+        let miss = match self.cached_as(sha, key) {
+            Ok(p) => {
+                lead.finish(Some(Shared::Built));
+                return Ok(p);
+            }
+            Err(m) => m,
+        };
+        let digest = digest_of_hex(sha);
+        let charged = digest.map(|d| self.census_tuple(&d));
+        if let Some(detail) = charged.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
+            let f = LazyFailure::charged(detail);
+            lead.finish(Shared::of_failure(&f));
+            return Err(lazy_invoke_error(&f).into());
+        }
+        let fail = |lead: crate::compile_cache::lazy::Lead, detail: &str| {
+            lead.finish(None);
+            Err(PreError::Other(InvokeError::Internal(detail.to_string())))
+        };
+        let Some(digest) = digest else { return fail(lead, "the stored component's hash is not a digest") };
+        let answer = match (ch.ask)(sha, &ch.fp) {
+            Ok(a) => a,
+            // The exchange is broken: the worker's ask closure remembers it and the worker ends without a reply.
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "worker: the artifact channel failed: {e}");
+                return fail(lead, "the component could not be fetched");
+            }
+        };
+        let (fields, tail) = match answer {
+            DecodedAnswer::Ok { fields, tail, .. } => (fields, tail),
+            DecodedAnswer::Err { .. } => return fail(lead, "the component could not be fetched"),
+        };
+        match fields.get("outcome").and_then(|o| o.as_str()) {
+            Some("entry") => {
+                let admit = |c: &[u8], n: usize| self.census.admit(c, n).map(|_| ());
+                let opened = restact_cwasm::open(&self.engine, &ch.boot_key, &ch.fp, &digest, &tail, admit)
+                    .map_err(|e| e.to_string())
+                    .and_then(|(c, sealed)| component_charge::Census::decode(&sealed).map(|census| (c, census)));
+                let (component, census) = match opened {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "worker: the parent's component was refused ({e})");
+                        return fail(lead, "the component could not be opened");
+                    }
+                };
+                let (built, shared) = self.cache_built(sha, miss, key, &component, &census, true);
+                lead.finish(shared);
+                built
+            }
+            Some("failed") => {
+                let text = |name: &str| fields.get(name).and_then(|v| v.as_str()).map(str::to_string);
+                let charge = fields.get("charge").and_then(|v| v.as_bool()).unwrap_or(false);
+                let Some(class) = text("class").as_deref().and_then(class_of) else { return fail(lead, "the component could not be fetched") };
+                let f = LazyFailure {
+                    class,
+                    detail: text("detail").unwrap_or_default(),
+                    retry_after: fields.get("retry_after").and_then(|v| v.as_u64()).unwrap_or(0),
+                    charge,
+                };
+                if f.charge {
+                    if let Some(t) = charged {
+                        self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                    }
+                }
+                lead.finish(Shared::of_failure(&f));
+                Err(lazy_invoke_error(&f).into())
+            }
+            Some("missing") => {
+                lead.finish(None);
+                Err(InvokeError::Trap(format!("blob {sha} missing from store")).into())
+            }
+            _ => fail(lead, "the component could not be fetched"),
         }
     }
 
@@ -6292,6 +6414,13 @@ impl WasmtimeExecutor {
     /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
     pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
         self.ctx.compile_mode = mode;
+    }
+
+    /// This worker gets components from its parent over `ask` and opens them under `boot_key` (ADR-0180 D2); from
+    /// here it neither reads a blob for a load nor compiles.
+    pub(crate) fn set_artifact_channel(&mut self, boot_key: restact_cwasm::CacheKey, ask: Arc<ArtifactAsk>) {
+        let fp = restact_cwasm::Fingerprint::of(&self.ctx.engine);
+        self.ctx.artifact = Some(Arc::new(ArtifactChannel { boot_key, fp, ask }));
     }
 
     /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).

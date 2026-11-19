@@ -237,7 +237,7 @@ fn parent_and_worker_engines_share_a_fingerprint() {
 #[test]
 fn a_worker_never_compiles_or_stores_a_component() {
     let s = Seed::new(5);
-    let (ask, calls, _) = answering(|| missing_answer());
+    let (ask, calls, _) = answering(missing_answer);
     let w = s.worker(s.store.clone(), ask);
     let other = wat_unique(903);
     assert!(w.deploy("wa-never:run", &other, opts()).is_err(), "a deploy compiles, which a worker does not");

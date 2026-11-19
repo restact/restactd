@@ -1778,8 +1778,8 @@ pub trait Store: Send + Sync {
     /// Fetch component bytes by content hash.
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
     /// A stored blob read under a size bound, in one step so the bound holds for the bytes returned: an
-    /// oversize blob is `TooLarge` and never held in memory. The default reads the blob first, so a backend that
-    /// holds large ones overrides it; every shipped backend does.
+    /// oversize blob is `TooLarge` and never held in memory. Every production backend overrides this, since the
+    /// default reads the whole blob before it checks the size.
     fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
         Ok(match self.get_blob(sha256)? {
             None => BlobRead::Missing,
