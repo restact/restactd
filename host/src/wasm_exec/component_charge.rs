@@ -732,6 +732,16 @@ pub(crate) fn ceiling_detail(ceiling: u64) -> String {
     format!("the compiled component needs more memory to keep loaded than this host allows ({ceiling} bytes)")
 }
 
+/// The refusal text for a charge over the ceiling; [`charged_bytes`] reads the number back.
+fn over_ceiling(charged: u64, ceiling: u64) -> String {
+    format!("charged {charged} bytes, over the ceiling of {ceiling}")
+}
+
+/// The charge a refusal text from [`over_ceiling`] reports, or none for any other text.
+pub(crate) fn charged_bytes(why: &str) -> Option<u64> {
+    why.strip_prefix("charged ")?.split_once(' ')?.0.parse().ok()
+}
+
 /// What a compile or an open of a cached entry holds a component to. One policy serves the in-process compile, the
 /// compile child and the cache open, so a census is decoded and charged by the same two functions everywhere.
 #[derive(Clone)]
@@ -778,7 +788,7 @@ impl CensusPolicy {
 
     fn within(&self, image_len: u64, census: Census) -> Result<Census, String> {
         if exceeds(self.ceiling, image_len, &census) {
-            return Err(format!("charged {} bytes, over the ceiling of {}", charge(image_len, &census), self.ceiling));
+            return Err(over_ceiling(charge(image_len, &census), self.ceiling));
         }
         Ok(census)
     }

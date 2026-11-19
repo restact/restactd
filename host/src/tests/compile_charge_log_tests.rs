@@ -1,0 +1,138 @@
+//! A deploy refused for its loaded-component charge leaves one operator-side line, beside the lazy path's
+//! `compile refused:` line and with the same discipline: host-computed values only, never what the caller sent.
+//!
+//! The line, exactly:
+//! `compile refused: class=refused reason=charge origin=deploy sha256=<first 12 hex> charge=<bytes> ceiling=<bytes>`
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::compile_cache::sched::Scheduler;
+use crate::compile_cache::log_charge_refusal;
+use crate::compile_child::{ChildConfig, Class, CompileFailure, CompileMode, Refusal};
+use crate::store::MemStore;
+use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::compile_charge_ceiling_tests::{cache_in, deploy_opts, padded_verb, real_exe, PAD_UNDER};
+use crate::wasm_exec::component_charge::{component_charge, CensusPolicy, CEILING};
+use crate::wasm_exec::{DeployError, WasmtimeExecutor};
+use tracing_subscriber::layer::SubscriberExt;
+
+/// The route a caller names; it must never reach the line.
+const CALLER_ROUTE: &str = "chargelog-caller-route:run";
+
+fn lines_of(layer: &CaptureLayer) -> Vec<String> {
+    layer.events().into_iter().filter_map(|e| e.fields.get("message").cloned()).filter(|m| m.starts_with("compile refused:")).collect()
+}
+
+fn refused_deploy_logs_one_line(child: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path()))).expect("executor");
+    if child {
+        let cfg = ChildConfig::new(real_exe()).memory_mb(1024).cpu_seconds(120).deadline(Duration::from_secs(120));
+        exec.set_compile_mode(CompileMode::Child(cfg));
+        exec.set_compile_scheduler(Scheduler::new(1, 120));
+    }
+    let wasm = padded_verb(PAD_UNDER + 1);
+    let sha12 = crate::store::sha256_hex(&wasm)[..12].to_string();
+
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let out = exec.deploy(CALLER_ROUTE, &wasm, deploy_opts());
+    drop(guard);
+
+    let Err(err) = out else { panic!("a shape charged over the ceiling is refused") };
+    assert!(matches!(err, DeployError::InvalidComponent(_)), "refused for its charge: {err:?}");
+
+    let lines = lines_of(&layer);
+    assert_eq!(lines.len(), 1, "child={child}: one line for the refused deploy: {lines:?}");
+    let line = &lines[0];
+    let charge: u64 = line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("charge="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("child={child}: the line carries `charge=<bytes>`: {line}"));
+    assert!(charge > CEILING, "child={child}: the reported charge is the one that exceeded the ceiling: {line}");
+    let want = format!("compile refused: class=refused reason=charge origin=deploy sha256={sha12} charge={charge} ceiling={CEILING}");
+    assert_eq!(line, &want, "child={child}: the whole line, in this order");
+    if !child {
+        // In process the number is the host's own measurement of the compiled form.
+        let policy = CensusPolicy { ceiling: u64::MAX, ..CensusPolicy::default() };
+        let engine = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor").compile(&wasm).expect("compiles").engine().clone();
+        let (component, census) = crate::compile_cache::load_component_under(&policy, &CompileMode::InProcess, None, &engine, &wasm).expect("loads with no ceiling");
+        assert_eq!(charge, component_charge(&component, &census), "the logged charge is the component's measured charge");
+    }
+    for caller in [CALLER_ROUTE, "chargelog", "alice", "invalid-component"] {
+        assert!(!line.contains(caller), "child={child}: no caller input in the line (`{caller}`): {line}");
+    }
+}
+
+/// A refusal that is not for the charge leaves no charge line, so the line is not every refusal's.
+fn other_refusal_logs_no_charge_line(child: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path()))).expect("executor");
+    if child {
+        let cfg = ChildConfig::new(real_exe()).memory_mb(1024).cpu_seconds(120).deadline(Duration::from_secs(120));
+        exec.set_compile_mode(CompileMode::Child(cfg));
+        exec.set_compile_scheduler(Scheduler::new(1, 120));
+    }
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let out = exec.deploy("chargelog-garbage:run", b"not a component", deploy_opts());
+    drop(guard);
+    assert!(matches!(out, Err(DeployError::InvalidComponent(_))), "child={child}: refused as a bad component");
+    assert!(lines_of(&layer).iter().all(|l| !l.contains("reason=charge")), "child={child}: {:?}", lines_of(&layer));
+}
+
+#[test]
+fn a_deploy_refused_for_another_reason_in_process_logs_no_charge_line() {
+    other_refusal_logs_no_charge_line(false);
+}
+
+#[test]
+fn a_deploy_refused_for_another_reason_in_a_child_logs_no_charge_line() {
+    other_refusal_logs_no_charge_line(true);
+}
+
+/// A child killed after it reported a charge ended some other way, so the deploy log names no charge refusal.
+#[test]
+fn a_charge_report_on_a_failure_that_is_not_a_refusal_logs_nothing() {
+    let layer = CaptureLayer::new();
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let mut f = CompileFailure { class: Class::Deadline, reason: Some(Refusal::Charge), detail: String::new(), status: None, charge: Some(CEILING + 1) };
+    log_charge_refusal(CEILING, || "0".repeat(64), &f);
+    f.class = Class::Refused;
+    log_charge_refusal(CEILING, || "0".repeat(64), &f);
+    drop(guard);
+    assert_eq!(lines_of(&layer).len(), 1, "only the refusal logs: {:?}", lines_of(&layer));
+}
+
+#[test]
+fn a_deploy_refused_for_its_charge_in_process_logs_one_line_naming_reason_sha_charge_and_ceiling() {
+    refused_deploy_logs_one_line(false);
+}
+
+#[test]
+fn a_deploy_refused_for_its_charge_in_a_child_logs_one_line_naming_reason_sha_charge_and_ceiling() {
+    refused_deploy_logs_one_line(true);
+}
+
+/// A deploy under the ceiling logs no refusal, so the line is the charge's and not every deploy's.
+#[test]
+fn a_deploy_under_the_ceiling_logs_no_refusal_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cache_in(dir.path()))).expect("executor");
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let out = exec.deploy("chargelog-under:run", &padded_verb(PAD_UNDER), deploy_opts());
+    drop(guard);
+    out.expect("a shape at or under the ceiling deploys");
+    assert!(lines_of(&layer).is_empty(), "{:?}", lines_of(&layer));
+}

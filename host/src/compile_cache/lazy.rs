@@ -284,16 +284,15 @@ impl LazyCompiler {
         let Probe { digest, hex, entry_path, mut seen } = probe;
         let tuple = self.tuple(&digest);
         let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        // Another worker may have compiled or refused the bytes while this one waited for the slot.
-        if self.negative.shared() {
-            if let Some(path) = &entry_path {
-                if let Some(cache) = &self.cache {
-                    match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
-                        Ok((c, census)) => return Ok((c, census, None, true, None)),
-                        Err(s) => seen = s,
-                    }
-                }
+        // Another process may have stored an entry while this one waited for the slot, whatever kind of negative
+        // cache it keeps; only refusals other workers remember are shared through files.
+        if let (Some(path), Some(cache)) = (&entry_path, &self.cache) {
+            match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
+                Ok((c, census)) => return Ok((c, census, None, true, None)),
+                Err(s) => seen = s,
             }
+        }
+        if self.negative.shared() {
             if let Some(f) = self.remembered(&digest) {
                 return Err(f);
             }
