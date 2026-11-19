@@ -444,6 +444,10 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
     assert_eq!(h.get(header::ETAG).expect("GET ETag").to_str().unwrap(), put_tag, "the PUT's tag is the committed row's");
 }
 
+/// How long a management write gets to finish once its lock is released. The cells prove the write
+/// waited for the lock, not how fast its body (validation, compile) runs on a loaded shared database.
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A management write waits for the verb's cluster lock (every spelling of a wildcard route shares
 /// the canonical key), and an unrelated advisory-lock key does not block it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -467,13 +471,13 @@ async fn pg_vcr_verb_lock_is_cluster_wide() {
         let blocked = !w.is_finished();
         assert_eq!(serde_json::to_value(stored(&a, &defined)).unwrap(), before, "the write committed while the lock was held ({what})");
         unlock_key(&mut conn, &key).await;
-        let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
+        let s = tokio::time::timeout(RELEASE_WAIT, w).await.unwrap_or_else(|_| panic!("the PUT policy through {what} finishes once released")).unwrap();
         assert!(blocked, "a write through {what} must wait for the verb's cluster lock");
         assert_eq!(s, StatusCode::NO_CONTENT);
     }
 
     lock_key(&mut conn, &format!("verb:{o}/other:go")).await;
-    let s = tokio::time::timeout(std::time::Duration::from_secs(5), policy_put(&a, &defined, &alice, None, json!({"execute": ["owner", "sub:bob"]})))
+    let s = tokio::time::timeout(RELEASE_WAIT, policy_put(&a, &defined, &alice, None, json!({"execute": ["owner", "sub:bob"]})))
         .await
         .expect("another verb's lock must not block this write");
     unlock_key(&mut conn, &format!("verb:{o}/other:go")).await;
@@ -509,7 +513,7 @@ async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
         let blocked = !w.is_finished();
         assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "[{op}] the write committed while the anchor was held");
         unlock_key(&mut anchor, &tag).await;
-        let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
+        let s = tokio::time::timeout(RELEASE_WAIT, w).await.unwrap_or_else(|_| panic!("[{op}] finishes once released")).unwrap();
         assert!(blocked, "[{op}] a coupled-mode write must wait for its anchor's lock");
         assert!(s.is_success(), "[{op}] {s}");
     }

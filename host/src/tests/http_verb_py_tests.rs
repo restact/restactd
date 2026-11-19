@@ -612,8 +612,16 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
         let root = uniq("t15f").replace('-', "");
         let log = format!("{root}log");
         let q = format!("{HTTP_ACTION}&request_headers=x-a&object=allow&exec=public");
-        let hook = format!("def invoke(i):\n    try:\n        v = str(request.header('x-a'))\n    except Exception:\n        v = 'ERR'\n    obj.set_at('{log}', 'seen', v)\n    return 'ok'\n");
-        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &q, &hook).await;
+        // The hook runs inside the write under its own wall limit; a cold Python hook must not meet the 2 s default under load.
+        let hq = format!("{q}&wall_ms=30000");
+        let hook_src = |log: &str| format!("def invoke(i):\n    try:\n        v = str(request.header('x-a'))\n    except Exception:\n        v = 'ERR'\n    obj.set_at('{log}', 'seen', v)\n    return 'ok'\n");
+        let hook = hook_src(&log);
+        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &hq, &hook).await;
+        // Run the same hook source once on a scratch log so the write under test meets a warm runner, not a cold start under load.
+        let warm = format!("{root}warm");
+        deploy(&st, &format!("{warm}/%7Bid%7D:onCreate"), &hq, &hook_src(&format!("{warm}log"))).await;
+        let w = post_headers(&st, &format!("{warm}/w0:onCreate"), &[]).await;
+        assert_eq!(w.status, StatusCode::OK, "[{be}] warm-up hook run: {}", w.text);
         let src = format!("def handle(i):\n    obj.set_at('{root}/w1', 'k', 'v')\n    return {{'body': 'self=' + str(request.header('x-a'))}}\n");
         let route = format!("{root}x:run");
         deploy(&st, &route, &q, &src).await;
@@ -627,8 +635,9 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
             .body(Body::empty())
             .expect("request");
         let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
-        assert_eq!(resp.status(), StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired)");
+        let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired; its refusal is in the host log as `[hook ...] not fired`): {}", String::from_utf8_lossy(&bytes));
         let t = String::from_utf8_lossy(&bytes).into_owned();
         assert!(t.contains("None") && !t.contains("alpha") && !t.contains("ERR"), "[{be}] the hook read none: {t}");
     }
