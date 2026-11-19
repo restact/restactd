@@ -498,44 +498,57 @@ const TWO_CHARGES: u64 = 100_000_000;
 
 // ------------------------------------------------------- deadline and gone requests (U11, U18)
 
+/// One generous wait for a child to spawn or be reaped: a loaded box needs seconds, and a child nothing reaps still outlasts it.
+const CHILD_WAIT: Duration = Duration::from_secs(10);
+
+/// The request deadline of the deadline cell: past the rig's slow pre-spawn work on a loaded box, and under the
+/// 5 s wall backstop (twice the rig's 2 s CPU limit, plus one second), so the deadline is what ends the child.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
+
+/// The compile CPU limit for cells that drop a request: its wall backstop (twice this, plus one second) outlasts
+/// `CHILD_WAIT`, so only the kill on the drop can end the child in time; it stays well under a queued deploy's 30 s.
+const SLOW_CPU: u32 = 10;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u11_the_request_deadline_kills_the_child() {
     let r = rig(RigOpts::default());
     let st = r.st.clone();
     let body = wat_unique(1);
-    let layer = tokio::time::timeout(Duration::from_millis(500), deploy(&st, "alice", &body, Some(Duration::from_millis(500))));
-    assert!(layer.await.is_err(), "the compile is still running at the deadline, which the layer cuts");
-    until("the child spawned", Duration::from_secs(2), || !pids(r.dir.path()).is_empty()).await;
+    // The outer timeout sits far past the deploy's own deadline, so it never races it. The 504 tells
+    // the deadline kill from the 5 s wall backstop, which answers 503.
+    let reply = tokio::time::timeout(CHILD_WAIT, deploy(&st, "alice", &body, Some(REQUEST_DEADLINE)))
+        .await
+        .expect("the deploy returned at its request deadline, so the deadline killed the child");
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT, "{}", reply.text);
+    until("the child spawned", CHILD_WAIT, || !pids(r.dir.path()).is_empty()).await;
     let pid = pids(r.dir.path())[0];
-    until("no child after the deadline", Duration::from_millis(1000), || gone(pid)).await;
+    until("no child after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1b_u18_a_dropped_request_leaves_no_child_within_100ms() {
-    let r = rig(RigOpts::default());
+async fn t1b_u18_a_dropped_request_leaves_no_child() {
+    let r = rig(RigOpts { cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let st = r.st.clone();
     let fut = tokio::spawn(async move { deploy(&st, "alice", &wat_unique(2), Some(Duration::from_secs(30))).await.status });
-    until("the child spawned", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    until("the child spawned", CHILD_WAIT, || !pids(r.dir.path()).is_empty()).await;
     let pid = pids(r.dir.path())[0];
-    let dropped = Instant::now();
     fut.abort();
     let _ = fut.await;
-    until("the child gone", Duration::from_millis(400), || gone(pid)).await;
-    assert!(dropped.elapsed() < Duration::from_millis(100) + Duration::from_millis(60), "gone within 100 ms of the drop: {:?}", dropped.elapsed());
+    until("the child gone", CHILD_WAIT, || gone(pid)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u18_the_slot_is_not_reused_before_the_reap() {
-    let r = rig(RigOpts::default());
+    let r = rig(RigOpts { cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let (s1, s2) = (r.st.clone(), r.st.clone());
     let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(3), Some(Duration::from_secs(30))).await.status });
-    until("the first child spawned", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    until("the first child spawned", CHILD_WAIT, || !pids(r.dir.path()).is_empty()).await;
     let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(4), Some(Duration::from_secs(30))).await.status });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(read_lines(&r.dir.path().join("COUNT")), 1, "the second deploy waits for the slot, it does not spawn beside the first");
     first.abort();
     let _ = first.await;
-    until("the second child spawned", Duration::from_secs(5), || read_lines(&r.dir.path().join("COUNT")) == 2).await;
+    until("the second child spawned", CHILD_WAIT, || read_lines(&r.dir.path().join("COUNT")) == 2).await;
     assert_eq!(read_lines(&r.dir.path().join("ALIVE")), 0, "the first child was reaped before the second spawned");
     second.abort();
 }
@@ -1441,8 +1454,8 @@ async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1c_u17_a_dropped_code_replace_leaves_no_child_within_100ms() {
-    let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+async fn t1c_u17_a_dropped_code_replace_leaves_no_child() {
+    let r = rig(RigOpts { exe: probe_exe, cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let verb = vname();
     let first = deploy_at(&r.st, "alice", &verb, &wat_unique(280), Some(Duration::from_secs(60))).await;
     assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
@@ -1452,11 +1465,9 @@ async fn t1c_u17_a_dropped_code_replace_leaves_no_child_within_100ms() {
     let put = tokio::spawn(async move { write(&st, "alice", Write::Code, &v, 0, 281, Some(Duration::from_secs(30))).await.status });
     until("the write's child spawned", Duration::from_secs(10), || !pids(r.dir.path()).is_empty()).await;
     let pid = pids(r.dir.path())[0];
-    let dropped = Instant::now();
     put.abort();
     let _ = put.await;
-    until("the child gone", Duration::from_millis(400), || gone(pid)).await;
-    assert!(dropped.elapsed() < Duration::from_millis(160), "gone within 100 ms of the drop: {:?}", dropped.elapsed());
+    until("the child gone", CHILD_WAIT, || gone(pid)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

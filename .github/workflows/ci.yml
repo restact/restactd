@@ -23,9 +23,9 @@
 #                              of them, because the jobs and scripts/ci/lanes.sh test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection) and `make check-c4` (the C4 model against the source tree). Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree) and `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
-#   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
+#   supply-chain   arc-light   always runs: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
 #                              (conformance, mcp), both runners' native tests and the wasm-runner pair's clippy (its tests run in the `wasm-runner` job).
@@ -226,6 +226,8 @@ jobs:
         run: make check-runner-routing
       - name: every STATIC_GATES entry has a step in this job
         run: make check-static-gates
+      - name: the Makefile deny recipe and the supply-chain job run the same cargo-deny legs
+        run: make check-deny-legs
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
       - name: the image-pin resolve check and its --list mode (offline self-test)
@@ -989,6 +991,15 @@ jobs:
         run: |
           cargo deny --manifest-path examples/py-runner/Cargo.toml --target wasm32-wasip2 --config deny.toml check
           cargo deny --manifest-path examples/py-runner/Cargo.toml --target x86_64-unknown-linux-gnu --config deny.toml check
+      # The wasm-runner pair is the compiler and runner TCB that validates and runs uploaded
+      # components, and is workspace-excluded too. It ships on wasm32-wasip2 only;
+      # its native tree is covered by the harness leg below.
+      - name: deny — wasm-runner TCB
+        run: cargo deny --manifest-path examples/wasm-runner/Cargo.toml --target wasm32-wasip2 --config deny.toml check
+      # The harness ships nothing, but CI compiles and runs it on the native host (Wasmtime + Cranelift). It
+      # takes no --target: with none, cargo-deny checks every platform, a superset of the host.
+      - name: deny — wasm-runner harness
+        run: cargo deny --manifest-path examples/wasm-runner/harness/Cargo.toml --config deny.toml check
       # The restact-sdk (ADR-0036) is workspace-excluded too; audit its wit-bindgen
       # build-time tree against the same config so a future advisory ships flagged.
       - name: deny — restact-sdk
