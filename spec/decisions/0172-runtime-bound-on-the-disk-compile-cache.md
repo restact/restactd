@@ -9,8 +9,6 @@ summary: >-
 ---
 # ADR-0172 — A runtime bound on the disk compile cache
 
-**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** under process isolation D5's cap, pins and `read_only` are no longer handed to workers, D8's workers no longer delete entries or temporary files, and B2, B5, D4's worker pass budget and the `set_deadline` seam no longer apply to a worker, which holds no bound and runs no pass; the server alone keeps the bound.
-
 **Status.** Accepted 2026-11-12 by Christopher Byrd. D9 was amended on 2026-11-13 by Christopher Byrd: a lazy miss compiles in the compile child (ADR-0164), outside the component-cache guard. **Amends:** ADR-0119, in four places: D4's write (and its "a
 failed write is logged at debug level"), D6's boot sweep, D8's account of what a worker does to the directory, and the
 residual-risk bullet on growth between boots. **Feature token:** none; this is a host resource limit, with no discovery
@@ -44,10 +42,10 @@ writes in flight (at most C/4, or one entry when only one is in flight).
 | Property | Statement |
 |---|---|
 | B1, the bound | Every write leaves the current fingerprint directory at or under max(C, P + Q + U), and the directory never passes that during the write. Sizes are the counted sizes of D3, and in-flight files count at their reservation. An unpinned write is admitted only when the total, its own length included, stays at or under C. The P + Q + U term applies only while a pinned entry is rewritten past the cap. |
-| B2, no call fails because of the cache | A write that cannot be made is skipped, logged and counted, and the compiled component serves that call. In a worker the cache adds at most about 0.5 s per cold component, a small share of that component's compile, and never runs a pass past the deadline minus 0.5 s. A call that loads several cold components pays this for each. A verb that needs all but its last second can still run out of time, as it can after slow compiles. An in-process lazy load's pass has no budget (see Residual risk). *Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation a worker runs no pass and writes nothing, so this worker clause does not apply; the server's passes have no deadline budget. |
+| B2, no call fails because of the cache | A write that cannot be made is skipped, logged and counted, and the compiled component serves that call. In a worker the cache adds at most about 0.5 s per cold component, a small share of that component's compile, and never runs a pass past the deadline minus 0.5 s. A call that loads several cold components pays this for each. A verb that needs all but its last second can still run out of time, as it can after slow compiles. An in-process lazy load's pass has no budget (see Residual risk). |
 | B3, pinned entries are safe | A pinned entry is never deleted by this process's passes and is never refused room. Pins are the runners this process registered and every runner sha a stored record names (D5). |
 | B4, least recently used goes first | A pass removes the least recently used unpinned entries first, down to three quarters of the cap less the floor of pinned and in-flight bytes. With the in-flight limit, at least about C/2 − P − Q of the newest unpinned entries survive every pass. The one exception is a single write larger than C/4 admitted with nothing else in flight, which needs a cap below four entries. |
-| B5, waits are bounded | A write's two lock acquisitions each wait at most 250 ms on a call path (the server's alone under process isolation; [ADR-0180](0180-workers-hold-no-compile-cache-key.md)), 2 s on a deploy and 10 s for the boot pass. A hold is milliseconds, apart from a pass. No lock wait, pass or entry write runs under the executor's in-process component-cache guard: a lazy load on an executor that compiles in-process compiles under the guard, drops it, then stores, and with a compile child nothing compiles under the guard at all. |
+| B5, waits are bounded | A write's two lock acquisitions each wait at most 250 ms on a call path (never past a worker's deadline), 2 s on a deploy and 10 s for the boot pass. A hold is milliseconds, apart from a pass. No lock wait, pass or entry write runs under the executor's in-process component-cache guard: a lazy load on an executor that compiles in-process compiles under the guard, drops it, then stores, and with a compile child nothing compiles under the guard at all. |
 
 ## Decisions
 
@@ -152,8 +150,6 @@ Three quarters is the low-water mark the boot sweep already used, and it makes a
 cap written. Past P + Q > C/2 that amortization fails and every write that needs room runs a pass; the pinned bytes are
 chosen by the host, and the boot line reports them.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md): a worker no longer runs a pass, so the budget in the next two paragraphs, and the deadline it reads, describe code that ADR-0180 removed and that no longer runs; the server's pass has no budget.*
-
 In a worker, a pass has a budget. A worker whose deadline is less than 1 s away skips the write without scanning ("no
 time for a pass"). Otherwise the budget starts when the reservation's lock acquisition returns, and the worker reads the
 clock before each `statat` of the scan, before each in-flight or old-format file of the scan, before each probe in the
@@ -196,8 +192,6 @@ and only then registers the Python runner, so a pass in between could evict a ne
 record names yet. While held, writes take the lock and keep the total exact but never evict, and an unpinned write writes
 only when it fits, since the seeding writes fire lifecycle hooks that users may have registered on the seeded paths.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation the server no longer hands a worker the cap, the pin set or `read_only`; pins act in the server, which serves the runners from its memo.
-
 **D6 — The boot sweep becomes the boot pass.** `CompileCacheConfig::sweep` keeps its stale-fingerprint part, in the server
 only: it removes foreign directories whose newest file is over 30 days old, and now also empties and removes a foreign
 directory's `inflight/`, descriptor-relative and without following a link (an `inflight` that is a symlink is unlinked,
@@ -234,8 +228,6 @@ line), already written, being written by another process, no time for a pass and
 There is no metric. No compile-cache metric exists, and adding an OpenTelemetry counter would add a documented surface.
 Counters for tests (`evicted`, `evicted_bytes`, `passes`, `reclaimed`, `skipped_by_reason`) are test-only.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* a worker deletes no entry or temporary file; the server alone keeps the bound, so the per-process log lines come from the server.
-
 **D9 — Code seams.** `CompileCache::store(path, hex, sealed, ctx)` is the only path to the entry write, and runs D2's
 three steps. `StoreCtx` carries the wait budget (a deploy's or a call's) and what the caller saw, a miss or a rejected
 entry; a rejected entry skips the "already written" check so that a bad entry is still replaced. `lookup_entry` gets D1's
@@ -245,7 +237,7 @@ under the component-cache guard, inserts, drops the guard, and only then stores,
 `pin`, `note_use`, `hold` (with the probe), `boot_pass`, `set_deadline` and `read_only`. The seams touch `wasm_exec.rs`
 (the deferred store, `note_use` after the guard), `deploy.rs` (`pin` first in `register_script_runtime`), `lifecycle.rs`
 (`pin` in `index_one`, the wire fields, the boot-pass entry), `process_exec.rs` and `worker.rs` (the wire and the
-deadline; *amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md): the wire carries no bound and the worker sets no deadline*) and `server/serve.rs` (the hold before the bootstrap, the boot pass after it). Any later change to how an
+deadline) and `server/serve.rs` (the hold before the bootstrap, the boot pass after it). Any later change to how an
 entry is stored must go through `store`, keep the reservation before the file, and keep nothing from `seal`, `open` or a
 census closure under the bound lock.
 
@@ -257,7 +249,7 @@ Amended 2026-11-13 (restactd#1386): with a compile child installed, a lazy miss 
 |---|---|
 | D4 | The write is D2's protocol, with its temporary file in `inflight/`. "A failed write is logged at debug level and otherwise ignored" is corrected: a skipped write warns once per entry path in the server and logs at debug in a worker, as the code already does. |
 | D6 | The current-fingerprint part of the boot sweep becomes the boot pass, run after the bootstrap, and the stale-directory removal also removes `inflight/`. |
-| D8 | Workers now delete entries and temporary files under the lock, as well as read and write ([ADR-0180](0180-workers-hold-no-compile-cache-key.md): under process isolation workers touch none of these). |
+| D8 | Workers now delete entries and temporary files under the lock, as well as read and write. |
 | Residual risk | "Between boots, growth is bounded only by the distinct components compiled" is replaced by this decision's bound. |
 
 ## Alternatives considered

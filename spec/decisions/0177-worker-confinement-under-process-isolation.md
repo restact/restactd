@@ -8,8 +8,6 @@ summary: >-
 ---
 # ADR-0177 — Workers confine themselves under process isolation
 
-**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** D4's grants drop the cache root, every execute right and the global `/proc` read; D5 adds the cache root to the withheld paths and drops the default key from stdin; D6's exec, fork and ptrace denial becomes possible; D7 reads one request frame at step 4 and sends queries only after step 8; D8's workers spawn no child; D9's `WireRequest` drops the compile limits and cache root and carries K_b and the artifact answer cap; and the #1511 residual is replaced.
-
 **Status.** Accepted 2026-11-17: a maintainer ruled on the design (Option B, defaults D1 to D9, and the socket filter of B2c). **Date:**
 2026-11-17 · **Amends:** ADR-0164 (the compile child gets a Landlock domain) · **Feature token:** none · **Driven by:** restactd#1512 ·
 **Relates to:** ADR-0019, ADR-0100 D9, ADR-0119, ADR-0125 D1, ADR-0161, ADR-0178, restactd#1511, restactd#1517.
@@ -74,15 +72,11 @@ Landlock rules attach to inodes and a grant on a directory covers everything ben
 a worker. The Fs store therefore keeps its files under `<data-dir>/store`, and the host's own files stay at the data-directory
 root outside every grant.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the plan grants the store, `/usr/lib*` and `/lib*` read only (no execute), `ld.so.cache`, `/proc/self` read, `/dev/urandom` and the PostgreSQL files. The server binary, every execute right, the cache root, `ld.so.preload`, `/dev/null` and the global `/proc` grant are gone.
-
 **D5. Secret files stay outside every grant.** `identity.key` and `identity.key-id` sit at the data-directory root and are
 always in the secret list for a filesystem store, with the `RESTACT_SECRETS_*` files and an explicit
 `RESTACT_COMPILE_CACHE_KEY_FILE`. Boot refuses, in `required` and `best-effort`, when any of them resolves at or beneath a granted
 path (compared on resolved paths, by component). The claim is that a worker cannot read `identity.key` from disk; the parent still
 sends the key to each worker on stdin (ADR-0173), so a worker holds it in memory.
-
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the compile-cache root joins the withheld paths, so a root at or beneath a grant refuses boot, and the parent hands a worker no cache key.
 
 **D6. The seccomp `socket()` filter.** Landlock's TCP rules do not cover MPTCP (`IPPROTO_MPTCP`), SCTP or UDP, and a review
 measured MPTCP connecting from a worker with "no TCP" on Linux 7.2. Each worker therefore installs a seccomp filter
@@ -102,8 +96,6 @@ One refusal is a kill. A syscall from a foreign architecture (a 32-bit `int 0x80
 seccompiler's architecture-validation prologue. That is stricter than the `EACCES` rule above and is not configurable; std, tokio
 and the runners never make such a call. On any other architecture, or where the filter cannot install, `required` refuses to
 start, `best-effort` warns and runs with Landlock only, and `off` skips it. Landlock still limits a PostgreSQL worker's TCP to the database port on ABI 4 and newer.
-
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* no rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so a worker can still run code through `memfd_create` and `execveat`, but it keeps the same domain, seccomp filter and `no_new_privs` and gains no reach. The denial of exec, fork and ptrace stays possible and is tracked in [#1720](https://github.com/stackumi/restactd/issues/1720).
 
 **D7. The worker's sequence.** A worker runs these steps while it is single-threaded, in this order:
 
@@ -127,8 +119,6 @@ The data-directory lock descriptor, like every descriptor the server opens, is c
 reuse the lock. Startup also marks every descriptor from 3 up close-on-exec, including ones the server inherited, so a
 worker holds only descriptors 0 to 2 (see Residual risk).
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* step 4 reads one `Request` frame instead of stdin to the end, and a worker sends no query until step 8 is done.
-
 **D8. The compile child has its own domain.** The child (ADR-0164) applies a Landlock domain in both executor modes, after it has
 read the request header and opened its memory map, before it reads the module:
 
@@ -142,8 +132,6 @@ read the request header and opened its memory map, before it reads the module:
 This closes the child's read of `/proc/<ppid>/environ` in in-process mode, which ADR-0178 does not reach. The boot line `compile ceiling:`
 names the child's domain.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* a worker spawns no compile child. The child belongs to the server alone, and its domain is unchanged.
-
 **D9. The worker's environment is an allowlist.** A worker starts from `env_clear()` plus `WORKER_INHERITED` (and
 `WORKER_INHERITED_PG` for a PostgreSQL parent), named one by one so a future `RESTACT_PG_*` or `*_TOKEN` name cannot pass by
 prefix. Everything else a worker needs travels resolved in `WireRequest`: the compile limits and cache root, the connector prefix, the
@@ -152,8 +140,6 @@ worker-path code reads as allowlisted, handed over, or parent-only with a reason
 cannot quietly split the two backends. A worker holds no `HOME`, so when the grant above names `~/.pgpass` the parent hands the worker that
 path as `PGPASSFILE`, resolved by the same function as the grant; a `PGPASSFILE` the parent already holds passes unchanged.
 ADR-0100 D9 covers only the OTEL variables; this is the general rule.
-
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* `WireRequest` no longer carries the compile limits or the cache root, and carries the per-boot key K_b and the artifact answer cap.
 
 **D10. The relation to ADR-0178.** The parent and every worker stay non-dumpable under isolation; ADR-0178 holds whether or not
 confinement is on, and `RESTACT_PARENT_DUMPABLE=1` still opts out of it. The two layers overlap on purpose: with confinement
@@ -212,7 +198,6 @@ both executors with the default confinement and is unchanged. In-process hosts c
 - **The store and the database credentials.** A worker still opens the store, as ADR-0161 conceded; only a store broker closes it.
 - **Other processes' `/proc`.** `cmdline`, `status` and `/proc/net` stay readable under the `/proc` grant, so a secret on another
   process's command line is visible. Their `environ`, `maps`, `mem` and `fd` are refused.
-  *Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the grant is `/proc/self`, so another process's `cmdline` and `status` are refused; `/proc/self/net` stays readable.
 - **A PostgreSQL worker's network:** UDP to any address, the database port on any address, and all TCP below ABI 4 (Linux 6.7), where
   the kernel cannot restrict it.
 - **Kernel ABI gaps:** pathname unix sockets below ABI 9 (7.1) stay open to a PostgreSQL worker (a filesystem worker can create no socket);
@@ -222,7 +207,9 @@ both executors with the default confinement and is unchanged. In-process hosts c
 - **Kernel bugs, and a process that outlives its request.** The syscall surface is not otherwise reduced.
 - **Non-Linux.** `required` refuses to start; with `off` nothing is confined and a worker does not die with the server.
 - **Stderr.** A worker writes to the parent's stderr, so it can forge a log line. Framing worker output is a separate issue.
-- **Workers and the compile-cache key.** [ADR-0180](0180-workers-hold-no-compile-cache-key.md) removes the key from workers. Under `RESTACT_WORKER_CONFINEMENT=off`, or `best-effort` on a kernel without Landlock, a worker can still read `<root>/key` and plant entries.
+- **Workers still hold the compile-cache key**, so a worker can plant a cache entry that the parent or a later worker loads
+  (restactd#1511). That closes with a separate amendment to ADR-0119, after the lazy-loading work lands, in which workers receive
+  verified bytes and hold no key. This ADR does not close #1511, which stays open.
 
 ## References
 

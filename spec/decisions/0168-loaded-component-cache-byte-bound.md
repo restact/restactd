@@ -255,11 +255,6 @@ from costing live entries a reload.
 
 **D6 — Ghosts tell a reload from a first use, and reloads that compile take a ring turn.**
 
-*Amended by ADR-0180 (2026-11-18):* under process isolation a worker never compiles and holds no cache key. It asks the
-server for each component, the server derives the ask's class (first use or reload) and ring key itself, and the server
-runs the compile this decision describes. The worker opens the answer with the same census admit as an in-process open,
-and charges its own loaded-component cache from the census inside the entry, under the bound the request carries.
-
 - **Ghosts.** An evicted, dropped or unpinned sha stays in the map as a ghost, with no charge and no key, until the next
   reset or restart. A ghost outlives undeploy, so deleting and redeploying the same bytes does not make a sha new again.
   Ghosts are capped at 65,536. Past the cap the cache records no more and marks itself saturated until the next reset,
