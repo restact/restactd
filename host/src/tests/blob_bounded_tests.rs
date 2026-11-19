@@ -91,17 +91,20 @@ fn s2_child() {
     let f = std::fs::File::create(std::path::Path::new(&dir).join("blobs").join(format!("{sha}.wasm"))).unwrap();
     f.set_len(GIB).unwrap();
     drop(f);
-    let lim = rustix::process::Rlimit { current: Some(limit), maximum: Some(limit) };
+    // Only the soft limit is lowered, so it can be lifted again and the harness exits normally (the library may not
+    // call `process::exit`, and a hard limit would also bind the harness's own teardown).
+    let orig = rustix::process::getrlimit(rustix::process::Resource::As);
+    let lim = rustix::process::Rlimit { current: Some(limit), maximum: orig.maximum };
     if rustix::process::setrlimit(rustix::process::Resource::As, lim).is_err() {
         println!("S2-NOLIMIT");
-        std::process::exit(0);
+        return;
     }
     let out = match fs.get_blob_bounded(&sha, 10 * 1024 * 1024) {
         Ok(r) => format!("{r:?}"),
         Err(e) => format!("Err({e})"),
     };
+    rustix::process::setrlimit(rustix::process::Resource::As, orig).expect("lift the address-space limit");
     println!("S2-RESULT {out}");
-    std::process::exit(0);
 }
 
 /// A read-then-check store cannot allocate the gibibyte under the child's address-space limit, so it answers an
