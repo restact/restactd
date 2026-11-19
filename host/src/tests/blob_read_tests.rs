@@ -101,6 +101,8 @@ impl Store for CountingStore {
     fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
     fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
     fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
     fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
 }
 

@@ -49,6 +49,16 @@ fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
     }
 }
 
+/// A database whose last migration predates `identity_mode` says to run a node once, not "relation does not exist".
+fn mode_table_err(e: sqlx::Error) -> io::Error {
+    match &e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("42P01") => io::Error::other(
+            "the database has no identity_mode table, so it has not been migrated by this build: start a restactd node on it once, then run this again",
+        ),
+        _ => to_io(e),
+    }
+}
+
 /// R2-m2 (2026-09-24): `get_attrs`/the `query`
 /// row mapper (object attrs) and `registrations()` (registration records)
 /// were routed through [`map_deployment_row_err`] too, so a corrupt object-
@@ -1888,7 +1898,7 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         self.backend.block(async move {
             // `host_keys` is deliberately absent: a reset wipes data, not the host's page-token
-            // key, which every node shares (ADR-0071 A4).
+            // key, which every node shares (ADR-0071 A4). `identity_mode` stays with the identity key.
             // TRUNCATE every table. NOT `RESTART IDENTITY`: the event_log bigserial
             // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
             // sequences keep advancing across a wipe.
@@ -1976,6 +1986,46 @@ impl Store for PgStore {
 
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
         self.put_host_key("identity-id", id, true)
+    }
+
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let got: Option<String> = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1")
+                .fetch_optional(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            got.map(|m| {
+                crate::identity::IdentityMode::parse(&m).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
+            })
+            .transpose()
+        })
+    }
+
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            sqlx::query("INSERT INTO identity_mode (id, mode) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET mode = EXCLUDED.mode")
+                .bind(mode.as_str())
+                .execute(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            Ok(())
+        })
+    }
+
+    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<crate::identity::IdentityMode> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // The read is its own statement: after a conflicting insert it sees the winner's committed row.
+            sqlx::query("INSERT INTO identity_mode (id, mode) VALUES (1, $1) ON CONFLICT (id) DO NOTHING")
+                .bind(mode.as_str())
+                .execute(&pool)
+                .await
+                .map_err(mode_table_err)?;
+            let recorded: String = sqlx::query_scalar("SELECT mode FROM identity_mode WHERE id = 1").fetch_one(&pool).await.map_err(mode_table_err)?;
+            crate::identity::IdentityMode::parse(&recorded).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "identity_mode holds an unknown mode"))
+        })
     }
 
     fn checkpoint(&self, _dest: &Path) -> io::Result<()> {

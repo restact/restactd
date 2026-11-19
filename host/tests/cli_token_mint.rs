@@ -529,19 +529,20 @@ fn the_secret_never_reaches_stdout_or_stderr_on_any_path() {
 
 // ---- live round trips -------------------------------------------------------------------
 
-fn host() -> (BoundHost, String) {
+/// The data dir comes first, so a `let (_data, _h, base)` binding drops it after the host stops.
+fn host() -> (tempfile::TempDir, BoundHost, String) {
     // BoundHost drops its own data dir on return, so a write would find none; give the host one
-    // that outlives it (the OS temp cleaner removes it).
-    let data = private_tempdir::private_tempdir().keep();
+    // that outlives it.
+    let data = private_tempdir::private_tempdir();
     let h = BoundHost::start(
         "127.0.0.1:0",
         &[
             ("RESTACT_JWT_SECRET", SECRET),
-            ("RESTACT_DATA_DIR", data.to_str().unwrap()),
+            ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
         ],
     );
     let base = format!("http://127.0.0.1:{}", h.port.unwrap());
-    (h, base)
+    (data, h, base)
 }
 
 fn call(method: &str, url: &str, bearer: Option<&str>, body: Option<&str>) -> (u16, String) {
@@ -562,7 +563,7 @@ fn call(method: &str, url: &str, bearer: Option<&str>, body: Option<&str>) -> (u
 
 #[test]
 fn a_minted_token_authenticates_as_its_subject_on_a_live_host() {
-    let (_h, base) = host();
+    let (_data, _h, base) = host();
     // The host really enforces auth: an anonymous write is 401 (M3), so a 2xx below is the token's doing.
     let (st, _) = call(
         "PUT",
@@ -599,7 +600,7 @@ fn a_minted_token_authenticates_as_its_subject_on_a_live_host() {
 
 #[test]
 fn a_token_minted_under_another_secret_is_rejected_by_the_host() {
-    let (_h, base) = host();
+    let (_data, _h, base) = host();
     let good = token_of(&mint(&["--sub", "alice"]));
     let (st, _) = call(
         "PUT",
@@ -623,7 +624,7 @@ fn a_token_minted_under_another_secret_is_rejected_by_the_host() {
 
 #[test]
 fn roles_groups_scopes_and_claims_arrive_as_policy_matchers_do() {
-    let (_h, base) = host();
+    let (_data, _h, base) = host();
     let alice = token_of(&mint(&["--sub", "alice"]));
     let bob = token_of(&mint(&[
         "--sub", "bob", "--role", "editor", "--group", "eng", "--scope", "docs", "--claim",
@@ -659,7 +660,7 @@ fn roles_groups_scopes_and_claims_arrive_as_policy_matchers_do() {
 fn the_host_refuses_the_reserved_subject_the_command_refuses_to_mint() {
     // The refusals above are the guard; this pins the host side of the premise so a change in the
     // server's reserved names breaks here loudly.
-    let (_h, base) = host();
+    let (_data, _h, base) = host();
     let sub = "anonymous";
     let hand = {
         let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
@@ -697,7 +698,7 @@ fn ttl_accepts_a_day_unit_up_to_thirty_days() {
 /// environment: the command and the server agree on the lifetime they allow.
 #[test]
 fn a_token_minted_at_the_default_ceiling_authenticates_on_a_live_host() {
-    let (_h, base) = host();
+    let (_data, _h, base) = host();
     let t = token_of(&mint(&["--sub", "alice", "--ttl", "7d"]));
     let (st, body) = call("PUT", &format!("{base}/v1/mint/ceiling"), Some(&t), Some(r#"{"v":"1"}"#));
     assert!(st == 200 || st == 201, "the 7d token is accepted: {st} {body}");

@@ -476,16 +476,17 @@ async fn a_pending_mark_withholds_every_retained_event() {
             assert!(s.gaps().is_empty(), "[{n}] ...and gets no gap: {}", s.text);
         }
 
-        // Live delivery still works: the floor withholds replay, not the stream.
-        let bus = fx.st.event_bus.clone();
-        let topic = o.clone();
-        let publisher = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            bus.publish(&topic, "note", r#"{"m":"LIVE"}"#);
-        });
-        let s = fx.sse(&fx.alice, &o, Cur::Fresh, "LIVE").await;
-        publisher.await.expect("publisher");
-        assert!(s.has("LIVE"), "[{n}] an event published after the subscribe is delivered: {}", s.text);
+        // ADR-0158: the mark withholds live delivery too. An event published under `pending` is held back with
+        // a gap; once a real change replaces the mark, later events arrive.
+        let live = crate::tests::live_floor_tests::Live::open_reading(&fx, &fx.alice, &format!("/v1/{o}")).await;
+        fx.publish(&o, "LIVE-under-pending");
+        live.quiet().await;
+        fx.must_put(&fx.alice, &o, &json!({"team": "bob", "note": "n0", "$policy": {"read": ["owner", "prop:team", "sub:zed"], "write": ["owner"], "delete": ["owner"]}}).to_string()).await;
+        fx.publish(&o, "LIVE-after-the-change");
+        assert!(live.until("LIVE-after-the-change", std::time::Duration::from_secs(10)).await, "[{n}] control: an event after a real change replaces the mark arrives: {}", live.text());
+        let text = live.text();
+        assert!(!text.contains("LIVE-under-pending"), "[{n}] a live event published under `pending` must be withheld: {text}");
+        assert_eq!(crate::tests::live_floor_tests::gap_frames(&text).len(), 1, "[{n}] one gap for the withheld live event: {text}");
     }
 }
 
@@ -542,6 +543,7 @@ async fn the_parent_replaces_pending_with_a_real_mark_after_the_run() {
         let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
         let bus = inner.event_bus();
         let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
+        pe.set_confinement(None);
         pe.set_exe(host.clone());
         let fx = Fx::over(store.clone(), Arc::new(pe), bus, false);
         crate::bootstrap::bootstrap_js_runner(&fx.st, &runner);

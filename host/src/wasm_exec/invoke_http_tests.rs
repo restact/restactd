@@ -213,6 +213,7 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     inner.set_quotas(None, Some(1));
     let quotas = inner.ctx.quotas.clone();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    pe.set_confinement(None);
     crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     let host_bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
     pe.set_exe(host_bin);

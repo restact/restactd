@@ -14,6 +14,8 @@ Amended by [ADR-0167](0167-js-runner-tick-cap-from-the-embedder.md): an embedder
 
 Amended by [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gains an options flag (bit `0x80` of the mode byte) that adds a per-call heap cap, which can only lower the 24 MiB heap.
 
+Amended by [ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md): a script that exhausts the heap answers `memory-limit` (`507`) instead of `script-error`.
+
 ## Context
 
 [ADR-0010](0010-language-agnostic-via-mime.md) reserved the language-agnostic story: the upload
