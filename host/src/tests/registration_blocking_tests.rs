@@ -31,7 +31,7 @@ const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_
 /// correct host, short enough that a red run ends quickly.
 const HOLD: Duration = Duration::from_secs(4);
 
-fn have_runner() -> Option<String> {
+pub(super) fn have_runner() -> Option<String> {
     let p = std::env::var("RESTACT_JS_RUNNER_WASM")
         .ok()
         .filter(|p| !p.is_empty())
@@ -49,7 +49,7 @@ fn have_runner() -> Option<String> {
 
 /// Holds registration writes while armed. The first `skip` writes pass, the next `blocks` wait for
 /// `release` (or `HOLD`); later writes pass.
-struct Gate {
+pub(super) struct Gate {
     armed: AtomicBool,
     skip: AtomicUsize,
     blocks: AtomicUsize,
@@ -60,7 +60,7 @@ struct Gate {
 }
 
 impl Gate {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Gate {
             armed: AtomicBool::new(false),
             skip: AtomicUsize::new(0),
@@ -72,7 +72,7 @@ impl Gate {
         })
     }
 
-    fn arm(&self, skip: usize, blocks: usize) {
+    pub(super) fn arm(&self, skip: usize, blocks: usize) {
         self.skip.store(skip, Ordering::SeqCst);
         self.blocks.store(blocks, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
@@ -96,18 +96,18 @@ impl Gate {
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         *self.released.lock().unwrap() = true;
         self.cv.notify_all();
     }
 
-    fn entered(&self) -> usize {
+    pub(super) fn entered(&self) -> usize {
         self.entered.load(Ordering::SeqCst)
     }
 }
 
 /// Releases a held write on drop, so a failing cell never leaves a thread waiting out `HOLD`.
-struct ReleaseOnDrop(Arc<Gate>);
+pub(super) struct ReleaseOnDrop(pub(super) Arc<Gate>);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         self.0.release();
@@ -192,17 +192,17 @@ impl Store for BlockStore {
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
-struct Fx {
-    st: Arc<AppState>,
-    inner: Arc<dyn Store>,
-    gate: Arc<Gate>,
-    tok: String,
+pub(super) struct Fx {
+    pub(super) st: Arc<AppState>,
+    pub(super) inner: Arc<dyn Store>,
+    pub(super) gate: Arc<Gate>,
+    pub(super) tok: String,
     _dir: Option<tempfile::TempDir>,
 }
 
 /// A host state whose registry AND coordinator write through the gated store, so a schedule claim
 /// (the coordinator's write) is held too.
-fn fx(leg: &str, runner: &str, max_schedules: usize) -> Fx {
+pub(super) fn fx(leg: &str, runner: &str, max_schedules: usize) -> Fx {
     let (inner, dir): (Arc<dyn Store>, Option<tempfile::TempDir>) = match leg {
         "mem" => (Arc::new(MemStore::new()), None),
         _ => {
@@ -229,7 +229,7 @@ fn fx(leg: &str, runner: &str, max_schedules: usize) -> Fx {
     Fx { st: Arc::new(st), inner, gate, tok: token("alice"), _dir: dir }
 }
 
-async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<&str>, body: &str) -> (StatusCode, String) {
+pub(super) async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<&str>, body: &str) -> (StatusCode, String) {
     let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {tok}"));
     if let Some(ct) = ct {
         b = b.header(header::CONTENT_TYPE, ct);
@@ -240,7 +240,7 @@ async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<
     (s, String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn uniq() -> u128 {
+pub(super) fn uniq() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
@@ -300,7 +300,7 @@ async fn held<T: Send + 'static>(gate: &Arc<Gate>, what: &str, op: impl Future<O
     out
 }
 
-const LEGS: [&str; 2] = ["mem", "fs"];
+pub(super) const LEGS: [&str; 2] = ["mem", "fs"];
 
 /// The schedule claim in `fire_due_schedules`: the coordinator's write, under the live lock.
 #[tokio::test]
