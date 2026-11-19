@@ -10,17 +10,19 @@ import { pathToFileURL } from 'node:url';
 
 const RESULTS = 'examples/wasm-runner/calibration/results.json';
 const DOCKERFILE = 'release/build.Dockerfile';
-const STAGES = ['rust-toolchain', 'wasm-runner'];
+export const STAGES = ['rust-toolchain', 'wasm-runner'];
 const RUNNER = 'examples/wasm-runner/';
-const RUNNER_SKIPPED = ['calibration/', 'harness/'];
+// tests/*.json are include_str!'d only under #[cfg(test)], so they never reach the release bytes.
+const RUNNER_SKIPPED = ['calibration/', 'harness/', 'tests/'];
 const RUNNER_SKIPPED_TOP = ['README.md', 'clippy.toml'];
 const SINGLE_FILES = ['host/src/wasm_exec/component_count.rs', 'scripts/release/wasm-runner-inner.sh'];
 // Directories and files git is asked about; `isFileInput` then picks the inputs among them.
-const PATHSPECS = [RUNNER, 'wit/', ...SINGLE_FILES, DOCKERFILE];
+export const PATHSPECS = [RUNNER, 'wit/', ...SINGLE_FILES, DOCKERFILE];
 
 class Fail extends Error {}
 
-const isFileInput = (p) => SINGLE_FILES.includes(p) || p.startsWith('wit/')
+// Only *.wit under wit/ is read by the bindings generator.
+const isFileInput = (p) => SINGLE_FILES.includes(p) || (p.startsWith('wit/') && p.endsWith('.wit'))
   || (p.startsWith(RUNNER) && !RUNNER_SKIPPED.some((d) => p.startsWith(RUNNER + d)) && !RUNNER_SKIPPED_TOP.some((f) => p === RUNNER + f));
 
 function git(repo, args, { allowFail = false } = {}) {
@@ -38,7 +40,7 @@ const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const sorted = (o) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 /** The text of a stage: its FROM line to the line before the next FROM, without blank lines, comment lines or trailing whitespace. */
-function stageText(dockerfile, name) {
+export function stageText(dockerfile, name) {
   const lines = dockerfile.split('\n');
   const starts = lines.flatMap((l, i) => (/^\s*FROM\s/i.test(l) ? [i] : []));
   for (const [n, i] of starts.entries()) {
@@ -51,12 +53,13 @@ function stageText(dockerfile, name) {
 
 export function pairInputs({ repo, rev = 'HEAD' }) {
   const files = {};
-  for (const rec of git(repo, ['ls-tree', '-r', '-z', '--full-tree', rev, '--', ...PATHSPECS]).split('\0').filter(Boolean)) {
+  for (const rec of git(repo, ['ls-tree', '-r', '-z', '--full-tree', '--end-of-options', rev, '--', ...PATHSPECS]).split('\0').filter(Boolean)) {
     const [meta, path] = [rec.slice(0, rec.indexOf('\t')), rec.slice(rec.indexOf('\t') + 1)];
-    const [mode, , oid] = meta.split(' ');
-    if (isFileInput(path)) files[path] = mode === '100644' ? oid : `${oid} ${mode}`;
+    const oid = meta.split(' ')[2];
+    if (isFileInput(path)) files[path] = oid;
   }
-  const docker = git(repo, ['show', `${rev}:${DOCKERFILE}`], { allowFail: true });
+  for (const f of SINGLE_FILES) if (!(f in files)) throw new Fail(`${f} is not in ${rev}`);
+  const docker = git(repo, ['show', '--end-of-options', `${rev}:${DOCKERFILE}`], { allowFail: true });
   if (docker === null) throw new Fail(`${DOCKERFILE} is not in ${rev}`);
   const stages = Object.fromEntries(STAGES.map((s) => [s, sha256(stageText(docker, s))]));
   const canonical = JSON.stringify({ files: Object.entries(sorted(files)), stages: Object.entries(sorted(stages)) });
@@ -78,8 +81,9 @@ export function dirtyPairInputs({ repo }) {
 
 const WAYS_OUT = `Two ways out:
   1. re-run the calibration (examples/wasm-runner/calibration/README.md, "A full re-run");
-  2. if \`make release-runners\` builds the same sha256s as pair_sha256 (the change left the pair's bytes as they were), fold the release anchors:
+  2. if \`make release-runners\` builds the same sha256s as pair_sha256 (the change left the pair's bytes as they were), run the release anchors on that fresh build and fold them:
      node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-runner/calibration/runs/anchors-release.json
+     The anchors must come from a \`make release-runners\` of this head, not an earlier run; the release workflow's calibrated-pair check is the backstop.
 Both record the new fingerprint through assemble.mjs. Never edit pair_inputs by hand.`;
 
 function differences(recorded, now) {
@@ -93,9 +97,12 @@ function differences(recorded, now) {
 }
 
 function check({ repo, rev, results }) {
-  const text = results ? readFileSync(results, 'utf8') : git(repo, ['show', `${rev}:${RESULTS}`], { allowFail: true });
+  let text;
+  try { text = results ? readFileSync(results, 'utf8') : null; } catch (e) { throw new Fail(`cannot read ${results}: ${e.code ?? e.message}`); }
+  if (text === null) text = git(repo, ['show', '--end-of-options', `${rev}:${RESULTS}`], { allowFail: true });
   if (text === null) throw new Fail(`${RESULTS} is not in ${rev}`);
-  const recorded = JSON.parse(text).pair_inputs;
+  let recorded;
+  try { recorded = JSON.parse(text).pair_inputs; } catch (e) { throw new Fail(`${results ?? RESULTS} is not valid JSON: ${e.message}`); }
   if (typeof recorded?.sha256 !== 'string') {
     console.error(`results.json has no pair_inputs: the fingerprint of the pair's inputs was never recorded.\n${WAYS_OUT}`);
     return 1;

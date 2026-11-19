@@ -14,8 +14,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const MIB = 1024 * 1024, MAX = 1024 * MIB;
 const VALIDATE = new Set(['validate_code_heavy', 'per_function', 'adversarial_shapes', 'pool_parity_shapes']);
 const MEMORY = 'compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)';
+// The outer repo's git variables must not leak into the scratch repo (this also runs from a git hook).
+const OUTER = ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'];
 const GIT_ENV = {
-  ...process.env,
+  ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !OUTER.includes(k))),
   GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
   GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
   GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
@@ -45,7 +47,9 @@ export function build({ project = false, crash = false, workerd = false } = {}) 
     mkdirSync(dirname(join(out, rel)), { recursive: true });
     writeFileSync(join(out, rel), text);
   }
-  const git = (...a) => execFileSync('git', ['-C', out, ...a], { env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
+  const git = (...a) => {
+    try { execFileSync('git', ['-C', out, ...a], { env: GIT_ENV, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { throw new Error(`git ${a.join(' ')} failed: ${e.stderr}`); }
+  };
   git('init', '-q', '-b', 'main');
   git('add', '-A');
   git('commit', '-q', '-m', 'inputs');
@@ -76,7 +80,7 @@ export function build({ project = false, crash = false, workerd = false } = {}) 
     const row = (name, mib, extra) => ({ name, linear_bytes: mib * MIB, linear_pages: mib * 16, linear_mib: mib, ...extra });
     writeFileSync(join(cal, 'runs', 'w1', 'workerd-validate.json'), JSON.stringify({ item: 'workerd-validate', load1_start: 0, meta: { sha256: pair }, data: [row('small', 50, { accepted: true }), row('stopped', 1023, { accepted: false, refused_at_maximum: true })] }));
   }
-  execFileSync('node', [join(cal, 'assemble.mjs'), ...(workerd ? ['--workerd', 'w1'] : [])], { cwd: cal, env: { ...GIT_ENV, RESTACT_PAIR_INPUTS_REPO: out }, stdio: ['ignore', 'ignore', 'ignore'] });
+  execFileSync('node', [join(cal, 'assemble.mjs'), ...(workerd ? ['--workerd', 'w1'] : [])], { cwd: cal, env: GIT_ENV, stdio: ['ignore', 'ignore', 'ignore'] });
   const results = JSON.parse(readFileSync(join(cal, 'results.json'), 'utf8'));
   const page = join(out, 'page.md');
   writeFileSync(page, REGIONS.map((n) => `<!-- calibration:begin ${n} -->\n<!-- calibration:end ${n} -->\n`).join('\n'));
