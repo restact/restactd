@@ -2014,8 +2014,12 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     assert_eq!(put.status, StatusCode::FORBIDDEN, "bob is refused manage: {}", put.text);
     let retry = fx.op_reown(&fx.acme, false, false).await;
     assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
+    // The reown wrote back the record it read as legacy, which has no script binding, so the verb is refused and
+    // runs as nobody.
+    assert!(store.deployment(&elev).unwrap().unwrap().source_sha256.is_none(), "precondition: the stored record is the legacy one");
     let inv = fx.invoke("carol", &elev).await;
-    fx.assert_not_run_as_bob(&inv.text, "after the retry");
+    assert_eq!(inv.status, StatusCode::UNPROCESSABLE_ENTITY, "after the retry the scriptless verb is refused: {}", inv.text);
+    assert!(inv.text.contains("script frame"), "after the retry: refused for its missing script: {}", inv.text);
 }
 
 // 45 (m-b)
