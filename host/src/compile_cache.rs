@@ -33,7 +33,6 @@ mod bound;
 mod charge;
 pub(crate) mod lazy;
 // Served to workers by the exchange's answer closure (ADR-0180).
-#[allow(dead_code)]
 pub(crate) mod artifact;
 
 pub use bound::{Seen, StoreCtx};

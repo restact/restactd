@@ -38,6 +38,7 @@ pub(crate) enum Answer {
     Missing,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ArtifactStats {
     pub hits: u64,
@@ -60,6 +61,9 @@ struct Counters {
 fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
+
+/// What an answer's length-prefixed JSON head may take: `outcome`, `class`, `retry_after` and a bounded detail.
+pub(crate) const ANSWER_HEAD_MAX: usize = 8 * 1024;
 
 /// The most runners the memo keeps. The script runners are two; a worker with store write access can get
 /// records pinned, so the memo does not grow with the pins.
@@ -130,6 +134,13 @@ impl ArtifactServer {
     /// The key a worker opens its entries under.
     pub(crate) fn boot_key(&self) -> &CacheKey {
         &self.boot
+    }
+
+    /// The most an answer can hold: the cache's largest entry and its overhead, plus the JSON head. A worker
+    /// applies the same number to what it reads (ADR-0180 D9).
+    pub(crate) fn answer_cap(&self) -> usize {
+        let entry = self.lazy.cache.as_deref().map_or(0, |c| c.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD));
+        usize::try_from(entry).unwrap_or(usize::MAX).saturating_add(ANSWER_HEAD_MAX)
     }
 
     #[cfg(test)]

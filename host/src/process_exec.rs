@@ -56,6 +56,14 @@ pub struct WireRequest {
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// ADR-0180 D1: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
+    /// cache, so the worker asks for nothing. Never the cache key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// ADR-0180 D9: the most an `artifact` answer can hold (the largest entry, its overhead and the JSON head);
+    /// the worker refuses an answer over it. 0: no artifact server.
+    #[serde(default)]
+    pub artifact_answer_cap: usize,
     /// ADR-0172 D5: the parent's cache cap, so the worker enforces the same bound. Absent: the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_max_bytes: Option<u64>,
@@ -717,6 +725,10 @@ pub struct ProcessExecutor {
     loaded_bound: u64,
     /// What every worker does with its confinement plan (ADR-0177); decided once at boot.
     confinement: crate::confine::WireConfinement,
+    /// Serves a worker's `artifact` queries (ADR-0180); `None` without a compile child and a disk cache.
+    artifact: Option<crate::compile_cache::artifact::ArtifactServer>,
+    /// The parent's engine fingerprint as 64 lowercase hex, which an `artifact` query must name.
+    engine_fp_hex: String,
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -744,6 +756,13 @@ impl ProcessExecutor {
             }
             _ => None,
         };
+        // Built after the scheduler above, so the accessor compiles in the pool the parent's own loads use.
+        let artifact = inner
+            .artifact_compiler()
+            .map(crate::compile_cache::artifact::ArtifactServer::try_new)
+            .transpose()
+            .map_err(|e| std::io::Error::other(format!("artifact accessor: {e}")))?;
+        let engine_fp_hex = inner.engine_fingerprint().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         inner.set_warm_on_deploy(false);
         let loaded_bound = inner.loaded_bound();
         let worker_timeout_ms = worker_timeout_ms_from_env();
@@ -765,6 +784,8 @@ impl ProcessExecutor {
             lifecycle_limit: crate::events::total_max_bytes(),
             loaded_bound,
             confinement: crate::confine::WireConfinement::Undecided,
+            artifact,
+            engine_fp_hex,
         })
     }
 
@@ -955,6 +976,11 @@ impl ProcessExecutor {
             actor: crate::delegation::invoke_actor(),
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
+            artifact_key_b64: self.artifact.as_ref().map(|a| {
+                use base64::Engine as _;
+                zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
+            }),
+            artifact_answer_cap: self.artifact.as_ref().map_or(0, |a| a.answer_cap()),
             compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
             compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
             compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
@@ -981,6 +1007,64 @@ impl ProcessExecutor {
             http_entry: http.map(|r| r.wire.clone()),
             parent_pid: std::process::id(),
             confinement: self.confinement.clone(),
+        }
+    }
+
+    /// The answer to a worker's `artifact` query (ADR-0180 D2, D3). A malformed query is a protocol fault
+    /// (`ok:false`), decided before anything is compiled. The class and ring key are the parent's own: a worker
+    /// cannot ask for a first load's priority twice, nor queue under another principal. Blocks on a compile, so
+    /// the exchange's calling thread (which may block) runs it.
+    fn answer_artifact(
+        &self,
+        id: u64,
+        body: &serde_json::Value,
+        principal: &Principal,
+        asked: &mut std::collections::HashSet<String>,
+        deadline_at: Instant,
+    ) -> crate::frames::Answer {
+        use crate::compile_cache::artifact::{Answer as Got, AskClass};
+        use crate::frames::Answer;
+        let fault = || Answer::Err { id, code: "internal".to_string() };
+        let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let Some(server) = &self.artifact else { return fault() };
+        let member = |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| hex64(s));
+        let (Some(sha), Some(fp)) = (member("sha"), member("fp")) else { return fault() };
+        if fp != self.engine_fp_hex {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WORKER,
+                "artifact query: the worker's engine fingerprint {} is not the parent's {}",
+                &fp[..16],
+                &self.engine_fp_hex[..16]
+            );
+            return fault();
+        }
+        let failed = |f: &crate::compile_cache::lazy::LazyFailure| Answer::Ok {
+            id,
+            fields: serde_json::json!({
+                "outcome": "failed",
+                "class": crate::compile_cache::lazy::class_name(f.class),
+                "detail": f.detail,
+                "retry_after": f.retry_after,
+            }),
+            tail: std::sync::Arc::from(Vec::new()),
+        };
+        // A charge refusal this executor remembers answers without a compile child, as an in-process load does.
+        if let Some(f) = self.inner.remembered_charge(sha) {
+            return failed(&f);
+        }
+        let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
+        let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
+        let store = self.inner.store();
+        let load = |s: &str| store.get_blob(s).ok().flatten();
+        match server.answer(sha, class, &crate::wasm_exec::ring_key_of(principal), Some(deadline), &load) {
+            Got::Entry(bytes) => Answer::Ok { id, fields: serde_json::json!({"outcome": "entry"}), tail: std::sync::Arc::from(bytes) },
+            Got::Failed(f) => {
+                if f.charge {
+                    self.inner.remember_charge(sha, &f);
+                }
+                failed(&f)
+            }
+            Got::Missing => Answer::Ok { id, fields: serde_json::json!({"outcome": "missing"}), tail: std::sync::Arc::from(Vec::new()) },
         }
     }
 
@@ -1118,13 +1202,19 @@ impl ProcessExecutor {
             }
         };
 
-        // No query kind is enabled: both answer caps are 0, so any query a worker sends is refused and
-        // the exchange ends in a frame error.
+        // Pairwise queries are not enabled (cap 0): one ends the exchange in a frame error. Artifact queries are
+        // served only when the parent holds an artifact server, and otherwise end it the same way.
         let limit = self.stdout_limit;
-        let limits = crate::frames::ExchangeLimits { reply_cap: limit, pairwise_answer_cap: 0, artifact_answer_cap: 0 };
-        let exchange = crate::frames::serve_exchange(stdout, stdin, deadline_at, &limits, |q| crate::frames::Answer::Err {
-            id: q.id,
-            code: "internal".to_string(),
+        let limits = crate::frames::ExchangeLimits {
+            reply_cap: limit,
+            pairwise_answer_cap: 0,
+            artifact_answer_cap: self.artifact.as_ref().map_or(0, |a| a.answer_cap()),
+        };
+        // The shas this exchange has asked for: a repeat is a reload, whatever the worker says.
+        let mut asked = std::collections::HashSet::new();
+        let exchange = crate::frames::serve_exchange(stdout, stdin, deadline_at, &limits, |q| match q.kind {
+            crate::frames::QueryKind::Artifact => self.answer_artifact(q.id, &q.body, principal, &mut asked, deadline_at),
+            crate::frames::QueryKind::Pairwise => crate::frames::Answer::Err { id: q.id, code: "internal".to_string() },
         });
 
         // How the worker left, for the exit class: a signal-killed child (`WorkerExit::Killed`) is told apart
@@ -2191,6 +2281,8 @@ mod tests {
             actor: None,
             compile_cache_root: None,
             compile_cache_key_b64: None,
+            artifact_key_b64: None,
+            artifact_answer_cap: 0,
             identity_key_b64: None,
             identity_disclose_real: false,
             identity_claims: Vec::new(),

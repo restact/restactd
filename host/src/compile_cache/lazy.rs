@@ -51,7 +51,7 @@ impl LazyFailure {
     }
 }
 
-fn class_name(c: Class) -> &'static str {
+pub(crate) fn class_name(c: Class) -> &'static str {
     match c {
         Class::Ok => "ok",
         Class::Refused => "refused",

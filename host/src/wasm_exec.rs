@@ -223,6 +223,11 @@ pub(crate) fn load_key_of(p: &Principal) -> pre_cache::Key {
     }
 }
 
+/// The compile scheduler's FIFO a reload by `p` queues in (ADR-0168 D6).
+pub(crate) fn ring_key_of(p: &Principal) -> String {
+    pre_cache::ring_key(&load_key_of(p))
+}
+
 thread_local! {
     /// Whose account a load on this thread is charged to; none outside a request, a hook or a firing.
     static LOAD_KEY: std::cell::RefCell<Option<pre_cache::Key>> = const { std::cell::RefCell::new(None) };
@@ -6314,6 +6319,29 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub(crate) fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
         self.ctx.compile_sched.clone()
+    }
+
+    /// How the parent compiles a stored component for a worker's `artifact` query (ADR-0180): `None` unless
+    /// there is both a compile child and a disk cache, since the accessor re-tags cache entries.
+    pub(crate) fn artifact_compiler(&self) -> Option<crate::compile_cache::lazy::LazyCompiler> {
+        self.ctx.compile_cache.as_ref()?;
+        self.ctx.lazy_compiler()
+    }
+
+    /// A refusal for a component's compiled charge that this executor already holds, so an ask for it spawns
+    /// no compile child (ADR-0168).
+    pub(crate) fn remembered_charge(&self, sha: &str) -> Option<crate::compile_cache::lazy::LazyFailure> {
+        let t = self.ctx.census_tuple(&digest_of_hex(sha)?);
+        let detail = self.ctx.compile_negative.lock_safe().get(t, std::time::Instant::now())?;
+        Some(crate::compile_cache::lazy::LazyFailure::charged(detail))
+    }
+
+    /// Remember a charge refusal for `sha`, as an in-process load of it would.
+    pub(crate) fn remember_charge(&self, sha: &str, f: &crate::compile_cache::lazy::LazyFailure) {
+        if let Some(d) = digest_of_hex(sha) {
+            let t = self.ctx.census_tuple(&d);
+            self.ctx.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+        }
     }
 
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
