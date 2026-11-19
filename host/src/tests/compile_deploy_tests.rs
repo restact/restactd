@@ -505,9 +505,8 @@ const CHILD_WAIT: Duration = Duration::from_secs(10);
 /// 5 s wall backstop (twice the rig's 2 s CPU limit, plus one second), so the deadline is what ends the child.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
 
-/// The compile CPU limit for cells that drop a request: its wall backstop (twice this, plus one second)
-/// must outlast `CHILD_WAIT`, or the backstop would reap the child and hide a missing kill on the drop, while a
-/// queued deploy (its 30 s deadline minus this) still waits for the slot.
+/// The compile CPU limit for cells that drop a request: its wall backstop (twice this, plus one second) outlasts
+/// `CHILD_WAIT`, so only the kill on the drop can end the child in time; it stays well under a queued deploy's 30 s.
 const SLOW_CPU: u32 = 10;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -515,8 +514,8 @@ async fn t1b_u11_the_request_deadline_kills_the_child() {
     let r = rig(RigOpts::default());
     let st = r.st.clone();
     let body = wat_unique(1);
-    // The outer timeout sits far past the deploy's own deadline, so the deploy answering for its
-    // deadline is the one outcome; a child nothing kills outlives the timeout and fails here.
+    // The outer timeout sits far past the deploy's own deadline, so it never races it. The 504 tells
+    // the deadline kill from the 5 s wall backstop, which answers 503.
     let reply = tokio::time::timeout(CHILD_WAIT, deploy(&st, "alice", &body, Some(REQUEST_DEADLINE)))
         .await
         .expect("the deploy returned at its request deadline, so the deadline killed the child");
