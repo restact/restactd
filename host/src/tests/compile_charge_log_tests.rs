@@ -183,3 +183,45 @@ fn a_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_log
     }
     assert_eq!(after_second, after_first, "the repeat of the same sha writes no second line");
 }
+
+/// The server's own first use compiles in a child: a refusal for its charge there logs one `origin=load` line
+/// with the child's reported charge, and the repeat is answered from the negative cache without one.
+#[test]
+fn a_child_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_logs_none() {
+    let wasm = padded_verb(PAD_UNDER + 1);
+    let sha12 = crate::store::sha256_hex(&wasm)[..12].to_string();
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let mut seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).expect("executor");
+    seeder.set_charge_ceiling(4 * CEILING);
+    seeder.deploy(CALLER_ROUTE, &wasm, deploy_opts()).expect("accepted under the higher ceiling");
+
+    let mut e = WasmtimeExecutor::new_with_compile_cache(store, None).expect("executor");
+    let cfg = ChildConfig::new(real_exe()).memory_mb(1024).cpu_seconds(120).deadline(Duration::from_secs(120));
+    e.set_compile_mode(CompileMode::Child(cfg));
+    e.set_compile_scheduler(Scheduler::new(1, 120));
+
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let call = || e.invoke(CALLER_ROUTE, Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    assert!(call().is_err(), "the first-use load is refused");
+    let after_first = lines_of(&layer);
+    assert!(call().is_err(), "the repeat is refused too");
+    let after_second = lines_of(&layer);
+    drop(guard);
+
+    let charged: Vec<&String> = after_first.iter().filter(|l| l.contains("reason=charge")).collect();
+    assert_eq!(charged.len(), 1, "one charge line for the refused child load: {after_first:?}");
+    let line = charged[0];
+    let charge: u64 = line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("charge="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("the line carries the child's `charge=<bytes>`: {line}"));
+    assert!(charge > CEILING, "the reported charge is the one that exceeded the ceiling: {line}");
+    let want = format!("compile refused: class=refused reason=charge origin=load sha256={sha12} charge={charge} ceiling={CEILING}");
+    assert_eq!(line, &want, "the whole line, in this order");
+    assert!(!line.contains(CALLER_ROUTE) && !line.contains("chargelog"), "no caller input in the line: {line}");
+    assert_eq!(after_second, after_first, "the repeat writes no second line");
+}
