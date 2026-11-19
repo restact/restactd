@@ -141,7 +141,7 @@ pub(crate) trait Executor: Send + Sync {
         route: &str,
         bytes: &[u8],
         opts: &DeployOptions,
-        _component: wasmtime::component::Component,
+        _component: crate::compile_cache::Loaded,
     ) -> Result<PreparedDeploy, DeployError> {
         self.prepare_deploy(route, bytes, true, opts)
     }

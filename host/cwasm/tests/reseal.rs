@@ -61,7 +61,7 @@ fn fixture() -> Fixture {
     let fp = Fingerprint::of(&engine);
     let per_compile = key(11);
     let cache = key(77);
-    let entry = seal(&per_compile, &fp, &DIGEST, &component(&engine, "alpha")).expect("seal");
+    let entry = seal(&per_compile, &fp, &DIGEST, &component(&engine, "alpha"), |_| Ok::<_, String>(Vec::new())).expect("seal");
     Fixture { engine, fp, per_compile, cache, entry }
 }
 
@@ -71,10 +71,10 @@ fn a_resealed_entry_opens_under_the_cache_key_and_no_longer_under_the_per_compil
     let mut buf = f.entry.clone();
     reseal(&f.per_compile, &f.cache, &f.fp, &DIGEST, &mut buf).expect("a valid per-compile tag reseals");
 
-    let c = open(&f.engine, &f.cache, &f.fp, &DIGEST, &buf).expect("opens under the cache key");
+    let (c, _) = open(&f.engine, &f.cache, &f.fp, &DIGEST, &buf, |_, _| Ok::<_, String>(())).expect("opens under the cache key");
     assert_eq!(exports(&c, &f.engine), vec!["alpha".to_string()]);
     assert_eq!(
-        open(&f.engine, &f.per_compile, &f.fp, &DIGEST, &buf).err(),
+        open(&f.engine, &f.per_compile, &f.fp, &DIGEST, &buf, |_, _| Ok::<_, String>(())).err(),
         Some(Error::Tag),
         "the per-compile tag is gone, so the child's key opens nothing the parent keeps"
     );
@@ -123,7 +123,7 @@ fn a_wrong_key_fingerprint_or_digest_is_a_tag_error_and_changes_nothing() {
     assert_eq!(buf, f.entry);
 
     // An entry already under the cache key is not a child's output: reseal is not an identity for it.
-    let mut under_cache = seal(&f.cache, &f.fp, &DIGEST, &component(&f.engine, "alpha")).expect("seal");
+    let mut under_cache = seal(&f.cache, &f.fp, &DIGEST, &component(&f.engine, "alpha"), |_| Ok::<_, String>(Vec::new())).expect("seal");
     let before = under_cache.clone();
     assert_eq!(reseal(&f.per_compile, &f.cache, &f.fp, &DIGEST, &mut under_cache), Err(Error::Tag));
     assert_eq!(under_cache, before);
