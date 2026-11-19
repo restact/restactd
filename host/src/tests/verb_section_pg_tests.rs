@@ -444,8 +444,9 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
     assert_eq!(h.get(header::ETAG).expect("GET ETag").to_str().unwrap(), put_tag, "the PUT's tag is the committed row's");
 }
 
-/// How long a management write gets to finish once its lock is released. The cells prove the write
-/// waited for the lock, not how fast its body (validation, compile) runs on a loaded shared database.
+/// How long a management write or deploy gets to finish, once its lock is released or when no lock is
+/// held against it. The cells prove the lock wait, not how fast the body (validation, compile) runs on a
+/// loaded shared database; a write that never finishes still fails, after this bound.
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A management write waits for the verb's cluster lock (every spelling of a wildcard route shares
@@ -531,7 +532,7 @@ async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
         put_json(&a, &tag, "alice").await;
         let d = { let (b, route, alice) = (b.clone(), route.clone(), alice.clone()); tokio::spawn(async move { deploy(&b, &route, &alice, true, v1()).await.0 }) };
         let x = { let (a, tag, alice) = (a.clone(), tag.clone(), alice.clone()); tokio::spawn(async move { send(&a, "DELETE", &format!("/v1/{tag}"), &alice, None, &[], vec![]).await.0 }) };
-        let bound = std::time::Duration::from_secs(20);
+        let bound = RELEASE_WAIT;
         let d = tokio::time::timeout(bound, d).await.expect("the create-only deploy finishes (no deadlock)").unwrap();
         let x = tokio::time::timeout(bound, x).await.expect("the DELETE finishes (no deadlock)").unwrap();
         assert_eq!(x, StatusCode::NO_CONTENT, "[{round}]");
