@@ -65,9 +65,10 @@ fn bump(c: &AtomicU64) {
 /// records pinned, so the memo does not grow with the pins.
 pub(crate) const MEMO_MAX_ENTRIES: usize = 4;
 
-/// The most times one ask goes round after a build whose entry is not there to serve. A store that skips the write
-/// (the bound, a read-only cache) or an entry that changes under us must not keep the parent compiling and
-/// verifying for an ask with no deadline: past it the worker is told to retry.
+/// The most re-asks one ask makes after a build whose entry is not there to serve (a leader's, or one it waited
+/// on). A store that skips the write (the bound, a read-only cache) or an entry that changes under us must not
+/// keep the parent compiling and verifying for an ask with no deadline: past it the worker is told to retry.
+/// Waiting on another flight, which does no work for the asker, is not counted.
 pub(crate) const AGAIN_MAX: usize = 3;
 
 pub(crate) struct ArtifactServer {
@@ -168,7 +169,7 @@ impl ArtifactServer {
         // A malformed sha names no component.
         let Some(digest) = parse_digest(sha) else { return Answer::Missing };
         let pinned = cache.is_pinned(sha);
-        let mut passes = 0;
+        let mut again = 0;
         let answer = loop {
             if let Some(e) = self.memo_get(sha) {
                 return Answer::Entry(e);
@@ -176,16 +177,19 @@ impl ArtifactServer {
             if let Some(e) = self.cached(cache, sha, &digest) {
                 break Answer::Entry(e);
             }
-            passes += 1;
-            if passes > AGAIN_MAX + 1 {
-                break Answer::Failed(LazyFailure::busy());
-            }
             match self.flights.join(sha, deadline) {
                 Role::TimedOut => break Answer::Failed(deadline_failure()),
                 Role::Follower(Some(Shared::Failed(f))) => break Answer::Failed(f),
-                // Built: the leader stored it, so the next pass usually hits (the store can be skipped). Nothing shared: this
-                // caller takes the lead.
-                Role::Follower(_) => continue,
+                // Built: the leader stored it, so the next pass usually hits (the store can be skipped), and one that
+                // does not is a re-ask.
+                Role::Follower(Some(Shared::Built)) => {
+                    again += 1;
+                    if again > AGAIN_MAX {
+                        break Answer::Failed(LazyFailure::busy());
+                    }
+                }
+                // Nothing shared: the follower waited on a flight and did no work, so it takes the lead next pass.
+                Role::Follower(_) => {}
                 Role::Leader(lead) => {
                     let mut lead = Some(lead);
                     let (answer, shared) = match self.lead(&mut lead, cache, sha, &digest, class, ring_key, deadline, load_blob) {
@@ -194,6 +198,10 @@ impl ArtifactServer {
                         Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => (Answer::Failed(deadline_failure()), None),
                         Led::Again => {
                             drop(lead);
+                            again += 1;
+                            if again > AGAIN_MAX {
+                                break Answer::Failed(LazyFailure::busy());
+                            }
                             continue;
                         }
                     };
