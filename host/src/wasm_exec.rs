@@ -78,7 +78,7 @@ mod pre_cache;
 #[allow(dead_code)]
 mod native;
 
-pub use native::NativeCtx;
+pub use native::{NativeCtx, SubjectForm};
 // `NativeVerbSpec` is part of the embedding API (Phase 3 `HostBuilder`); the bin does
 // not construct one yet, so its re-export is allowed-unused until then.
 #[allow(unused_imports)]
@@ -726,6 +726,8 @@ impl ExecCtx {
                 Ok(loaded) => loaded,
                 Err(f) => {
                     if f.reason == Some(crate::compile_child::Refusal::Charge) {
+                        // Logged here, past the negative-cache check above: once per refused component, not per call.
+                        crate::compile_cache::log_charge_refusal("load", self.census.ceiling, || sha.to_string(), &f);
                         if let Some(t) = refused {
                             self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
                         }
@@ -1033,9 +1035,8 @@ impl ExecCtx {
 
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
     /// The only way a component is compiled (D1).
-    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<crate::compile_cache::Loaded> {
+    fn load_component(&self, bytes: &[u8]) -> Result<crate::compile_cache::Loaded, crate::compile_child::CompileFailure> {
         crate::compile_cache::load_component_under(&self.census, &crate::compile_child::CompileMode::InProcess, self.compile_cache.as_deref(), &self.engine, bytes)
-            .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
     /// The registered runtime for a source media type (ADR-0024), if any.
@@ -2729,22 +2730,61 @@ impl HostState {
         }
     }
 
-    /// What a verb in this frame sees for `real` (ADR-0173 D1, D4). Traps when the host neither holds a key
-    /// nor discloses, so a fault never turns into a real value or a misleading none.
-    fn visible_subject(&self, real: &Option<String>) -> wasmtime::Result<Option<String>> {
+    /// What a verb in this frame sees for `real` (ADR-0173 D1, D4). A host that neither holds a key nor
+    /// discloses reports the fault, so it never turns into a real value or a misleading none.
+    fn visible_subject(&self, real: &Option<String>) -> std::result::Result<Option<String>, KeylessFault> {
         let Some(real) = real else { return Ok(None) };
-        match self.ctx.identity.visible_subject(&self.owner, real) {
-            Some(v) => Ok(Some(v)),
-            None => Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Internal("the host holds no identity key".into())))),
+        self.ctx.identity.visible_subject(&self.owner, real).map(Some).ok_or(KeylessFault)
+    }
+
+    /// The originator a verb in this frame sees (ADR-0084): none unless this frame holds the grant.
+    fn visible_invoker(&self) -> std::result::Result<Option<String>, KeylessFault> {
+        if !self.invoker_granted {
+            return Ok(None);
         }
+        self.visible_subject(&self.invoker.subject)
+    }
+
+    /// A claim a verb in this frame may read: only allow-listed names while pairwise (ADR-0173 D5), since a
+    /// claim can name its subject (`sub`, `email`).
+    fn visible_claim(&self, name: &str) -> Option<String> {
+        let ic = &self.ctx.identity;
+        if !ic.disclose_real && !ic.claims.iter().any(|c| c == name) {
+            return None;
+        }
+        self.principal.claims.get(name).cloned()
+    }
+
+    /// The actor a verb in this frame reads (ADR-0109 D11): the fixed string `delegated` unless the host
+    /// discloses, never a pairwise form, so it needs no key.
+    fn visible_actor(&self) -> Option<String> {
+        let real = self.actor.as_ref()?;
+        Some(if self.ctx.identity.disclose_real { real.clone() } else { "delegated".to_string() })
+    }
+
+    fn visible_subject_form(&self) -> rest_act::plugin::identity::SubjectForm {
+        use rest_act::plugin::identity::SubjectForm;
+        if self.ctx.identity.disclose_real { SubjectForm::Real } else { SubjectForm::Pairwise }
+    }
+}
+
+/// The host holds no identity key and does not disclose (ADR-0173 D3 refuses to boot this way, so it is a fault).
+pub(crate) struct KeylessFault;
+
+const KEYLESS_MESSAGE: &str = "the host holds no identity key";
+
+impl KeylessFault {
+    fn trap(self) -> wasmtime::Error {
+        wasmtime::Error::new(StoreFaultTrap(InvokeError::Internal(KEYLESS_MESSAGE.into())))
     }
 }
 
 // identity.*: the ambient view of the runs-as principal. subject/invoker are pairwise over the frame's
 // verb owner unless the host discloses, actor() reads `delegated`, and claims are allow-listed (ADR-0173 D4, D5).
+// `NativeCtx` answers through the same `visible_*` helpers, so a native verb and a guest cannot drift.
 impl rest_act::plugin::identity::Host for HostState {
     fn subject(&mut self) -> wasmtime::Result<Option<String>> {
-        self.visible_subject(&self.principal.subject)
+        self.visible_subject(&self.principal.subject).map_err(KeylessFault::trap)
     }
     fn is_anonymous(&mut self) -> bool {
         self.principal.is_anonymous()
@@ -2758,13 +2798,8 @@ impl rest_act::plugin::identity::Host for HostState {
     fn groups(&mut self) -> Vec<String> {
         self.principal.groups.clone()
     }
-    // A claim can name its subject (`sub`, `email`), so only allow-listed ones pass while pairwise (ADR-0173 D5).
     fn claim(&mut self, name: String) -> Option<String> {
-        let ic = &self.ctx.identity;
-        if !ic.disclose_real && !ic.claims.contains(&name) {
-            return None;
-        }
-        self.principal.claims.get(&name).cloned()
+        self.visible_claim(&name)
     }
     // invoker() — ADR-0084, the ONE method on this interface that is NOT
     // ambient: deny-by-default, gated on THIS frame's own deploy-time grant
@@ -2773,24 +2808,17 @@ impl rest_act::plugin::identity::Host for HostState {
     // originator, by design — the descriptor is where the honest signal lives)
     // and for an anonymous originator regardless of grant.
     fn invoker(&mut self) -> wasmtime::Result<Option<String>> {
-        if !self.invoker_granted {
-            return Ok(None);
-        }
-        self.visible_subject(&self.invoker.subject)
+        self.visible_invoker().map_err(KeylessFault::trap)
     }
     // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
     // refusal, and a forgotten flag would read `none`, the same answer as "not
     // delegated"). Reads this frame's record (`HostState.actor`, re-scoped per
-    // frame by `invoke_core`); never re-derives it. A host that does not disclose
-    // answers the fixed string `delegated`, never a pairwise form, so it needs no
-    // identity key and cannot trap for want of one (ADR-0173).
+    // frame by `invoke_core`); never re-derives it.
     fn actor(&mut self) -> Option<String> {
-        let real = self.actor.as_ref()?;
-        Some(if self.ctx.identity.disclose_real { real.clone() } else { "delegated".to_string() })
+        self.visible_actor()
     }
     fn subject_kind(&mut self) -> rest_act::plugin::identity::SubjectForm {
-        use rest_act::plugin::identity::SubjectForm;
-        if self.ctx.identity.disclose_real { SubjectForm::Real } else { SubjectForm::Pairwise }
+        self.visible_subject_form()
     }
 }
 
@@ -6034,6 +6062,12 @@ fn invoke_native(
     let mut store_fault: Option<InvokeError> = None;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
+        // A keyless identity read fails the frame even if the handler swallowed the error, and its
+        // buffered writes are dropped, as a guest's trap drops them (ADR-0173 D9).
+        if nctx.keyless_fault() {
+            store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
+            return Err(ie("internal", KEYLESS_MESSAGE.into()));
+        }
         // A native verb is host code: what it refuses with is the host's word.
         if let Err(g) = &result {
             delegation_refusal.lock_safe().record(&g.code, &g.message);

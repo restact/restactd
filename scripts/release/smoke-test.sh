@@ -16,7 +16,10 @@ ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fail=1; }
 
 if [ ! -f "$SMOKE" ]; then bad "scripts/release/smoke.sh exists"; echo "smoke-test: FAIL"; exit 1; fi
-export RESTACT_TEST_PORT=9351
+# A free port unless one is given: smoke.sh's fixed default is shared by every run on the machine, and two runs at
+# once answer each other's health checks.
+RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
+export RESTACT_TEST_PORT
 
 # mk NAME VERSION FEATURES [REPORTED_VERSION] [COMMIT] -> tarball path. VERSION names the tarball; the stub reports
 # REPORTED_VERSION (default VERSION) and COMMIT (default a valid 7 hex), the shipped runners and their matching

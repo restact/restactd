@@ -171,7 +171,7 @@ A verb that must record the real subject (to grant the caller later through a `p
 - hook input and event payloads, which carry real subjects;
 - values clients stored in properties the verb can read;
 - roles, scopes and groups, which are not withheld;
-- a native verb, which sees the real identity.
+- a native verb whose embedder passes on what `real_subject()` returns; a native verb's own `subject()` is pairwise like an uploaded verb's.
 
 A caller can check a verb's `interfaces` in discovery before using it. The `object` caveat is spelled out in [Object data](object-data.md).
 

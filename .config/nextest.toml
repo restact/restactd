@@ -24,7 +24,7 @@ four = { max-threads = 4 }
 fixed-port = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = "binary(=adr0109_delegation_nosign) | binary(=adr0100_guestlog_accesslog) | binary(=adr0109_delegation_frames_worker) | binary(=adr0109_actor_native)"
+filter = "binary(=adr0109_delegation_nosign) | binary(=adr0100_guestlog_accesslog) | binary(=adr0109_delegation_frames_worker) | binary(=adr0109_actor_native) | binary(=native_identity_real_accessors)"
 test-group = "serial"
 
 [[profile.default.overrides]]

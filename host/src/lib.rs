@@ -36,7 +36,7 @@ pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Precondition
 pub use store::QueryObject;
 // The struct itself: bindgen's world alias cannot carry a doc comment.
 pub use wasm_exec::rest_act::plugin::types::InvocationError;
-pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, SubjectForm, VerbKind};
 
 pub(crate) use executors::Executor;
 
@@ -453,7 +453,7 @@ pub fn run_default() -> Result<(), BootError> {
 ///         "feed:candidates",
 ///         NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
 ///         Arc::new(|ctx: &mut NativeCtx| {
-///             let _subject = ctx.subject();
+///             let _subject = ctx.subject()?;
 ///             Ok(b"[]".to_vec())
 ///         }),
 ///     )

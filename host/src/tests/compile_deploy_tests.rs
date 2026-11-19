@@ -1644,9 +1644,16 @@ impl Drop for EnvGuard {
     }
 }
 
+/// The runner variables and the lock that serialises them. Fields drop in declaration order, so the variables
+/// are restored before the lock frees; the other way, the next cell sets them and this cell's restore unsets them.
+struct RunnerEnv {
+    _vars: EnvGuard,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
 /// Both runner paths pointed at the built runners and the example verbs off, serialised against other cells
 /// that do the same. `None` (a SKIP) only when a runner is unbuilt and `RESTACT_REQUIRE_JS` is not `1`.
-async fn runner_env() -> Option<(tokio::sync::MutexGuard<'static, ()>, EnvGuard)> {
+async fn runner_env() -> Option<RunnerEnv> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let (js, py) = (root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"), root.join("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"));
     if !js.exists() || !py.exists() {
@@ -1657,8 +1664,8 @@ async fn runner_env() -> Option<(tokio::sync::MutexGuard<'static, ()>, EnvGuard)
         return None;
     }
     let lock = RUNNER_ENV.lock().await;
-    let guard = EnvGuard::set(&[("RESTACT_JS_RUNNER_WASM", Some(js.as_path())), ("RESTACT_PY_RUNNER_WASM", Some(py.as_path())), ("RESTACT_EXAMPLES", None)]);
-    Some((lock, guard))
+    let vars = EnvGuard::set(&[("RESTACT_JS_RUNNER_WASM", Some(js.as_path())), ("RESTACT_PY_RUNNER_WASM", Some(py.as_path())), ("RESTACT_EXAMPLES", None)]);
+    Some(RunnerEnv { _vars: vars, _lock: lock })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

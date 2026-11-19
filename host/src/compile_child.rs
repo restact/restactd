@@ -790,11 +790,13 @@ pub(crate) struct CompileFailure {
     pub detail: String,
     /// How the child ended, for the log: `sig:N`, `exit:N`, or none when it was never reaped.
     pub status: Option<String>,
+    /// The measured charge of a [`Refusal::Charge`], when the refusal text carried it.
+    pub charge: Option<u64>,
 }
 
 impl CompileFailure {
     pub(crate) fn in_process(e: &dyn std::fmt::Display) -> Self {
-        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None }
+        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None, charge: None }
     }
 }
 
@@ -874,6 +876,7 @@ pub(crate) fn compile_in_child(
 /// The caller-facing failure for `class`: the child's own message for a refusal, a fixed sentence that
 /// names the limit for a breach.
 pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64, status: Option<String>) -> CompileFailure {
+    let charge = (reason == Some(Refusal::Charge)).then(|| crate::wasm_exec::component_charge::charged_bytes(&msg)).flatten();
     let detail = match (class, reason) {
         (Class::Memory, _) => {
             format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mem_mb})")
@@ -889,7 +892,7 @@ pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb
         (Class::Deadline | Class::Busy | Class::OomKilled, _) => "the host is busy compiling; retry later".to_string(),
         _ => "the host could not compile the component".to_string(),
     };
-    CompileFailure { class, reason, detail, status }
+    CompileFailure { class, reason, detail, status, charge }
 }
 
 // --------------------------------------------------------------------- probe
