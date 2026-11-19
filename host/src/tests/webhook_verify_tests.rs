@@ -218,6 +218,7 @@ impl Rig {
             Be::Proc => {
                 let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
                 pe.set_confinement(None);
+                pe.with_test_compile_child();
                 match o.worker {
                     Some((make, kill_ms)) => {
                         pe.set_exe(make(dir.path()));
@@ -737,7 +738,10 @@ async fn a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted
     let Some(real) = crate::tests::delegation_stamp_tests::host_binary() else { return };
     let make = Box::new(move |dir: &Path| {
         let p = dir.join("commit-then-lost.sh");
-        let text = format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\" > /dev/null\n", dir.join("spawns.log").display(), real.display());
+        // The proxy still answers the worker's component queries; only the final reply never reaches the parent.
+        let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(dir, &real);
+        std::fs::write(out.join("mode"), "dropreply").unwrap();
+        let text = format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", dir.join("spawns.log").display(), proxy.display());
         std::fs::write(&p, text).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p

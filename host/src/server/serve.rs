@@ -509,6 +509,11 @@ pub(crate) async fn serve(
         // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the
         // worker then inherits `RESTACT_DATABASE_URL`; with a directory it is stripped.
         let mut pe = process_exec::ProcessExecutor::new(wexec, if pg_active { None } else { data_dir.clone() })?;
+        if !pe.serves_artifacts() {
+            let text = "RESTACT_ISOLATION=process needs a usable compile cache and compile child: a worker loads components only from the parent";
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {text}");
+            return Err(BootError::refused(text));
+        }
         pe.set_confinement(worker_confinement);
         Arc::new(pe)
     } else {

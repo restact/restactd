@@ -77,6 +77,7 @@ impl Marker {
 }
 
 impl Markers {
+    #[cfg(test)]
     pub fn open(dir: PathBuf) -> Self {
         Markers { dir }
     }

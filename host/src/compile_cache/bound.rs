@@ -348,6 +348,7 @@ fn probe(dir: &OwnedFd, name: &str) -> Probe {
     }
 }
 
+#[cfg(test)]
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
@@ -361,19 +362,13 @@ impl CompileCache {
         }
     }
 
-    /// Every pinned sha, for a worker's wire.
-    pub(crate) fn pins(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.bound.pins.lock_safe().iter().cloned().collect();
-        v.sort();
-        v
-    }
-
     pub(super) fn is_pinned(&self, hex: &str) -> bool {
         self.bound.pins.lock_safe().contains(hex)
     }
 
-    /// A worker's deadline (`deadline_unix_ms`): lock waits stop before it, and a pass needs time.
-    /// Converted once to the monotonic clock, so a wall-clock step cannot move a later check.
+    /// A deadline for lock waits and passes. Converted once to the monotonic clock, so a wall-clock step
+    /// cannot move a later check. Only the cells set one: no host component holds a deadline.
+    #[cfg(test)]
     pub fn set_deadline(&self, unix_ms: u64) {
         let at = (unix_ms != 0).then(|| Instant::now() + Duration::from_millis(unix_ms.saturating_sub(now_ms())));
         *self.bound.deadline.lock_safe() = at;
@@ -968,7 +963,7 @@ impl CompileCache {
         if matches!(skip, Skip::InFlight) {
             self.emit_line(0, 0, 1);
         }
-        let quiet = self.cfg.worker || (matches!(skip, Skip::NoRoom) && self.bound.over_cap_warned.load(Ordering::Relaxed));
+        let quiet = matches!(skip, Skip::NoRoom) && self.bound.over_cap_warned.load(Ordering::Relaxed);
         if skip.loud() && !quiet {
             let key = if skip.per_process() { self.cfg.root.join(self.fp_name()).join("bound") } else { path.to_path_buf() };
             self.refuse_write_at(&key, path, &format!("not cached: {reason}"));

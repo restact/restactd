@@ -68,6 +68,7 @@ impl Rig {
             Be::Proc => {
                 let mut pe = crate::process_exec::ProcessExecutor::new(inner, pg_url.is_none().then(|| dir.path().to_str().unwrap().to_string())).expect("process executor");
                 pe.set_confinement(None);
+                pe.with_test_compile_child();
                 pe.set_exe(super::http_isolation_tests::worker_script(dir.path(), "conditional", None, pg_url));
                 Arc::new(pe)
             }

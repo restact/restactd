@@ -28,7 +28,8 @@ use crate::tests::wasi_wall_tests::wait_opts;
 use crate::wasm_exec::{DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 
 /// `mode` (a file in OUT) picks the edit: `decoy` points the cache root at an empty directory the parent never
-/// uses, `strip` drops both artifact members, `keynocap` zeroes the answer cap, `capnokey` drops the key.
+/// uses, `dropreply` forwards queries but never the worker's reply, `strip` drops both artifact members,
+/// `keynocap` zeroes the answer cap, `capnokey` drops the key.
 const PROXY: &str = r#"#!/usr/bin/env python3
 import json, os, struct, subprocess, sys, threading
 OUT = "@OUT@"
@@ -63,6 +64,12 @@ def pump_in():
                     req.pop("artifact_key_b64", None)
                 if mode in ("strip", "keynocap"):
                     req["artifact_answer_cap"] = 0
+                if os.path.exists(OUT + "/patch.json"):
+                    for k, v in json.load(open(OUT + "/patch.json")).items():
+                        if v is None:
+                            req.pop(k, None)
+                        else:
+                            req[k] = v
                 open(OUT + "/request.json", "w").write(json.dumps(req))
                 body = b"\x00" + json.dumps(req).encode()
                 h = struct.pack(">I", len(body))
@@ -86,6 +93,10 @@ try:
         if body is None:
             break
         open(OUT + "/types.log", "a").write(str(body[0]) + "\n")
+        if body[0] == 3:
+            open(OUT + "/reply.json", "wb").write(body[1:])
+            if mode == "dropreply":
+                continue
         sys.stdout.buffer.write(h + body)
         sys.stdout.buffer.flush()
     rc = p.wait()
@@ -95,6 +106,17 @@ except BaseException as e:
 finally:
     os._exit(rc)
 "#;
+
+/// A worker executable for a test that must hand the real worker a request the parent would never build: the
+/// proxy merges `<out>/patch.json` into each request (a null member removes it) and keeps the worker's last reply
+/// frame in `<out>/reply.json`. The parent stays the real one, so the worker still gets its artifact channel.
+pub(crate) fn patching_worker(dir: &Path, host: &Path) -> (PathBuf, PathBuf) {
+    let out = dir.join("patching-out");
+    std::fs::create_dir_all(&out).unwrap();
+    let exe = dir.join("patching-proxy.py");
+    script(&exe, &PROXY.replace("@OUT@", &out.to_string_lossy()).replace("@REAL@", &host.to_string_lossy()));
+    (exe, out)
+}
 
 fn opts() -> DeployOptions {
     DeployOptions { limits: Limits { wall_clock_ms: 60_000, ..Limits::default() }, ..wait_opts() }

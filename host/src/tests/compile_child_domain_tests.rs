@@ -179,7 +179,7 @@ fn the_in_process_child_reaches_only_the_map_it_already_holds() {
     assert!(r.contains("status=denied"), "the domain grants no path under /proc: {r}");
 }
 
-/// Under isolation: a `ChildConfig` built the way `install_worker_compile` builds it, with `required`.
+/// Under isolation: a `ChildConfig` with the domain required, as the parent builds it.
 #[cfg(debug_assertions)]
 #[test]
 fn the_isolation_child_reaches_only_the_map_it_already_holds() {
@@ -293,25 +293,4 @@ fn the_boot_line_names_the_childs_domain_and_whether_the_kernel_can_apply_it() {
     assert_eq!(describe_domain(ChildDomain::Off, None), "off");
     assert_eq!(describe_domain(ChildDomain::Required, Some(6)), "required (landlock abi 6)");
     assert_eq!(describe_domain(ChildDomain::BestEffort, None), "best-effort (unavailable on this kernel)");
-}
-
-/// A worker's compile child follows the worker's own decision: a confined worker's child must confine, and a worker
-/// told to skip spawns a child that skips.
-#[test]
-fn a_workers_compile_child_follows_the_workers_confinement() {
-    use crate::compile_child::ChildDomain;
-    use crate::confine::{ConfinePlan, PlanInputs, StoreInputs, WireConfinement};
-    use crate::worker::worker_child_domain;
-    let dir = tempfile::tempdir().unwrap();
-    let plan = ConfinePlan::for_worker(&PlanInputs {
-        abi: 6,
-        store: StoreInputs::Fs { root: dir.path().to_path_buf() },
-        compile_cache_root: None,
-        exe: std::env::current_exe().unwrap(),
-        withheld: Vec::new(),
-    })
-    .unwrap();
-    assert_eq!(worker_child_domain(&WireConfinement::Apply(plan)), ChildDomain::Required);
-    assert_eq!(worker_child_domain(&WireConfinement::Skip), ChildDomain::Off);
-    assert_eq!(worker_child_domain(&WireConfinement::Undecided), ChildDomain::Required);
 }

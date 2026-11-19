@@ -1252,9 +1252,8 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
 
 // ==========================================================================================
 // ADR-0172: the runtime bound on the disk cache. Every cell here goes through `CompileCache`
-// and `load_component` directly, on a cache built per role: `Server` is the config as resolved,
-// `Worker` one built through `from_parent` (a worker's cache is the same bound under the
-// parent's cap). Caps are multiples of a measured entry, never constants.
+// and `load_component` directly, on a cache built for the config as resolved: only the server holds
+// a cache (ADR-0180). Caps are multiples of a measured entry, never constants.
 // ==========================================================================================
 
 mod bound {
@@ -1283,10 +1282,9 @@ mod bound {
     #[derive(Clone, Copy, Debug)]
     pub(super) enum Role {
         Server,
-        Worker,
     }
 
-    pub(super) const ROLES: [Role; 2] = [Role::Server, Role::Worker];
+    pub(super) const ROLES: [Role; 1] = [Role::Server];
 
     pub(super) fn engine() -> wasmtime::Engine {
         let data = tempfile::tempdir().unwrap();
@@ -1308,10 +1306,6 @@ mod bound {
     pub(super) fn cache_for(role: Role, cfg: &CompileCacheConfig, engine: &wasmtime::Engine) -> CompileCache {
         let cfg = match role {
             Role::Server => cfg.clone(),
-            Role::Worker => {
-                let (root, key) = cfg.for_worker();
-                CompileCacheConfig::from_parent(&root, &key).expect("the parent's root and key").with_max_bytes(cfg.max_bytes())
-            }
         };
         CompileCache::for_engine(cfg, engine)
     }
@@ -2488,7 +2482,7 @@ mod bound {
     fn budgeted(engine: &wasmtime::Engine, entries: u64) -> Budgeted {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = cfg_cap(tmp.path(), 1 << 30);
-        let cache = cache_for(Role::Worker, &cfg, engine);
+        let cache = cache_for(Role::Server, &cfg, engine);
         let dir = make_fp_dir(&cache);
         let base = SystemTime::now() - Duration::from_secs(100_000);
         for i in 0..entries {
@@ -2928,10 +2922,6 @@ mod wiring {
             let cap_cfg = cfg_cap(tmp.path(), 10 * e);
             let cfg = match role {
                 Role::Server => cap_cfg,
-                Role::Worker => {
-                    let (root, key) = cap_cfg.for_worker();
-                    CompileCacheConfig::from_parent(&root, &key).expect("root and key").with_max_bytes(10 * e)
-                }
             };
             let exec = executor(data.path(), &cfg);
             exec.register_script_runtime("text/javascript", &r2).expect("R2 registers");
@@ -3030,7 +3020,7 @@ mod wiring {
     fn a_worker_cache_gives_up_at_its_deadline() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
-        let cache = cache_for(Role::Worker, &cfg_cap(tmp.path(), 1 << 30), &engine);
+        let cache = cache_for(Role::Server, &cfg_cap(tmp.path(), 1 << 30), &engine);
         load(&cache, &engine, &comp(0));
         let dir = fpd(&cache);
         let lock = hold_flock(&dir.join("bound"));
@@ -3093,16 +3083,10 @@ mod wiring {
 
 // ==========================================================================================
 // Cells that need names the wiring adds (ADR-0172 D9):
-//   * `CompileCacheConfig::from_parent_with(root, key_b64, max_bytes: Option<u64>, pins: &[String],
-//     read_only: bool) -> Option<Self>`: the worker's side of the wire (a worker takes the parent's
-//     cap, its whole pin set and its read-only flag);
 //   * `WasmtimeExecutor::hold_compile_cache(&self) -> Option<_>` and
 //     `WasmtimeExecutor::boot_compile_cache_pass(&self, Option<_>)`: the server's hold and the boot
 //     pass that consumes it (replacing `sweep_compile_cache`);
-//   * `WasmtimeExecutor::compile_cache_handle(&self) -> Option<Arc<CompileCache>>` (test seam);
-//   * `WasmtimeExecutor::compile_cache_bound_for_worker(&self) -> Option<(u64, Vec<String>, bool)>`:
-//     the cap, the pinned shas and the read-only flag the parent puts on a worker's request.
-// The module does not compile until they exist.
+//   * `WasmtimeExecutor::compile_cache_handle(&self) -> Option<Arc<CompileCache>>` (test seam).
 // ==========================================================================================
 
 mod needs_wiring {
@@ -3111,13 +3095,6 @@ mod needs_wiring {
     use super::*;
 
     use crate::compile_cache::{CompileCache, FailPoint};
-
-    /// A worker's cache as the wire builds it from what the parent hands over.
-    fn worker_of(cfg: &CompileCacheConfig, engine: &wasmtime::Engine, wire: (u64, Vec<String>, bool)) -> CompileCache {
-        let (root, key) = cfg.for_worker();
-        let wcfg = CompileCacheConfig::from_parent_with(&root, &key, Some(wire.0), &wire.1, wire.2).expect("the parent's root and key");
-        CompileCache::for_engine(wcfg, engine)
-    }
 
     // ------------------------------------------------------------------------------ runners over the cap
 
@@ -3160,12 +3137,10 @@ mod needs_wiring {
             assert!(!present(&dir, &verb(1)), "nothing was written");
             assert!(entry.is_file() && stats(&exec).evicted == 0, "and nothing was deleted: {:?}", stats(&exec));
 
-            // The runner's entry is gone: a worker built from the parent's wire rewrites it over the cap.
+            // The runner's entry is gone: the server rewrites it over the cap.
             std::fs::remove_file(&entry).unwrap();
-            let wire = exec.compile_cache_bound_for_worker().expect("a cache");
-            assert_eq!(wire.1, vec![sha_hex(&r1)], "the parent hands over its pinned runner");
-            let worker = worker_of(&cfg, &engine, wire);
-            crate::compile_cache::load_component(Some(&worker), &engine, &r1).expect("a bound never fails the call");
+            let cache = exec.compile_cache_handle().expect("a cache");
+            crate::compile_cache::load_component(Some(&cache), &engine, &r1).expect("a bound never fails the call");
             assert!(entry.is_file(), "a runner's entry is rewritten when it is missing, whatever the cap");
         }
 
@@ -3204,40 +3179,6 @@ mod needs_wiring {
             assert!(present(&dir, &r1), "a runner is written under a zero cap");
             assert!(!present(&dir, &verb(1)), "and nothing else is");
         }
-    }
-
-    // ------------------------------------------------------------------------------ a worker uses its parent's cap and pins
-
-    #[test]
-    fn a_worker_cache_uses_its_parents_cap_and_pins() {
-        let engine = engine();
-        let runner = verb(950);
-        let e = unit(&engine, &runner);
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 8 * e);
-        let data = tempfile::tempdir().unwrap();
-        let parent = executor(data.path(), &cfg);
-        parent.register_script_runtime("text/javascript", &runner).expect("registers");
-        let wire = parent.compile_cache_bound_for_worker().expect("a cache");
-        assert_eq!(wire, (8 * e, vec![sha_hex(&runner)], false), "the parent hands over its cap, its pins and a writable cache");
-
-        let dir = fp_dir(cfg.root());
-        let entry = path_of(&dir, &runner);
-        crowd(&dir, e, &entry);
-        let worker = worker_of(&cfg, &engine, wire);
-        for i in 1..=3 {
-            load(&worker, &engine, &comp(i));
-        }
-        assert!(worker.stats().evicted > 0, "the worker's pass ran at the parent's cap: {:?}", worker.stats());
-        assert!(dir_sum(&dir) <= 8 * e, "the sum stopped at the parent's cap, not at 2 GiB: {}", dir_sum(&dir));
-        assert!(present(&dir, &runner), "the entry the parent pinned is kept by the worker's pass");
-
-        // Without a cap on the wire the default is the 2 GiB one; a malformed pin names nothing.
-        let (root, key) = cfg.for_worker();
-        let bare = CompileCacheConfig::from_parent_with(&root, &key, None, &["not-a-sha".into(), "../../etc/passwd".into(), sha_hex(&runner)], false)
-            .expect("the root and key");
-        assert_eq!(bare.max_bytes(), 1 << 31, "an absent cap is the default");
-        assert_eq!(CompileCache::for_engine(bare, &engine).pins(), vec![sha_hex(&runner)], "a malformed pin is ignored");
     }
 
     // ------------------------------------------------------------------------------ the hold and the boot pass
@@ -3326,48 +3267,33 @@ mod needs_wiring {
         exec.compile(&old).expect("Ok");
         assert_eq!(stats(&exec).hits, before.hits + 1, "existing entries still load");
         assert_eq!(mtime(&path_of(&dir, &old)), old_time, "without a refresh");
-        let wire = exec.compile_cache_bound_for_worker().expect("a cache");
-        assert!(wire.2, "a worker is told the cache is read-only");
         exec.boot_compile_cache_pass(hold);
 
-        // A worker built read-only over a directory past its cap writes, refreshes and deletes nothing.
+        // A read-only cache over a directory past its cap writes, refreshes and deletes nothing.
         let planted: Vec<PathBuf> = (1..=4u8).map(|n| plant(&dir, n, e, 100 * u64::from(n))).collect();
-        let worker = worker_of(&cfg, &engine, (2 * e, wire.1, true));
-        crate::compile_cache::load_component(Some(&worker), &engine, &verb(942)).expect("a bound never fails the call");
-        crate::compile_cache::load_component(Some(&worker), &engine, &old).expect("a bound never fails the call");
+        let small = CompileCache::for_engine(cfg_cap(tmp.path(), 2 * e), &engine);
+        small.set_read_only();
+        crate::compile_cache::load_component(Some(&small), &engine, &verb(942)).expect("a bound never fails the call");
+        crate::compile_cache::load_component(Some(&small), &engine, &old).expect("a bound never fails the call");
         assert!(!present(&dir, &verb(942)), "nothing is written");
         assert_eq!(mtime(&path_of(&dir, &old)), old_time, "nothing is refreshed");
         assert!(planted.iter().all(|p| p.exists()) && present(&dir, &old), "nothing is deleted");
     }
 
-    // ------------------------------------------------------------------------------ skip logs in workers and after the boot warning
+    // ------------------------------------------------------------------------------ skip logs after the boot warning
 
     #[test]
-    fn bound_skips_log_at_debug_in_workers_and_after_the_boot_warning() {
+    fn bound_skips_warn_once_then_log_at_debug_after_the_boot_warning() {
         let engine = engine();
         let e = unit(&engine, &comp(0));
 
-        // A worker's skipped write: debug only, so a request per process does not warn per request.
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), e / 2);
-        let worker = worker_of(&cfg, &engine, (e / 2, Vec::new(), false));
-        let (_, layer) = capturing(|| load(&worker, &engine, &comp(0)));
-        let loud: Vec<String> = ["WARN", "INFO"].iter().flat_map(|l| messages(&layer, l)).filter(|m| m.contains("compile cache")).collect();
-        assert!(loud.is_empty(), "a worker's skipped write is not a warning or an info line: {loud:?}");
-        assert!(
-            messages(&layer, "DEBUG").iter().any(|m| m.contains("larger than the cap")),
-            "it is a debug line: {:?}",
-            layer.events().into_iter().map(|ev| ev.fields.get("message").cloned().unwrap_or_default()).collect::<Vec<_>>()
-        );
-        assert!(!present(&fpd(&worker), &comp(0)), "nothing was written");
-
-        // The server warns about the same skip, so the cell would notice a worker that stopped being quiet.
+        // The first skip warns.
         let tmp = tempfile::tempdir().unwrap();
         let server_cache = server(&cfg_cap(tmp.path(), e / 2), &engine);
         let (_, layer) = capturing(|| load(&server_cache, &engine, &comp(0)));
-        assert!(messages(&layer, "WARN").iter().any(|m| m.contains("larger than the cap")), "the server's first skip warns");
+        assert!(messages(&layer, "WARN").iter().any(|m| m.contains("larger than the cap")), "the first skip warns");
 
-        // The server, once the boot pass has warned that the runners exceed the cap.
+        // Once the boot pass has warned that the runners exceed the cap.
         let tmp = tempfile::tempdir().unwrap();
         let cache = server(&cfg_cap(tmp.path(), e), &engine);
         cache.pin(&sha_hex(&comp(0)));

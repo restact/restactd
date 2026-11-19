@@ -72,6 +72,12 @@ fn world(store: Arc<dyn Store>, m: Mode) -> Option<W> {
 
 /// `RESTACT_ISOLATION=process`: the real host binary as the worker, over an `FsStore`.
 fn process_world(m: Mode) -> Option<W> {
+    process_world_over(m, false)
+}
+
+/// As [`process_world`]; `patching` runs the worker behind the request-patching proxy
+/// (`crate::tests::worker_no_cache_key_tests::patching_worker`).
+fn process_world_over(m: Mode, patching: bool) -> Option<W> {
     if !have_runner() {
         return None;
     }
@@ -85,7 +91,8 @@ fn process_world(m: Mode) -> Option<W> {
     let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = executor(&store, config(store.as_ref(), m));
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
-    pe.set_exe(host);
+    pe.with_test_compile_child();
+    pe.set_exe(if patching { crate::tests::worker_no_cache_key_tests::patching_worker(dir.path(), &host).0 } else { host });
     pe.set_confinement(None);
     let st = crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
     Some(W::from(finish(st, &store), store, Some(dir)))
@@ -828,49 +835,32 @@ async fn idpw_no_key_traps_under_process_isolation() {
 
 // ---- the worker wire fails closed ------------------------------------------------
 
-/// D8: a `WireRequest` without the identity fields makes the worker trap `subject()` even though the key file
-/// is in the store it opens (the worker takes the key from the wire, never from the store). Driven black-box
-/// against the real binary, so it needs no seam. The control (a request that says `identity_disclose_real`)
-/// proves the harness reaches the verb and that the answer would otherwise be the real name.
+/// D8: a `WireRequest` without the identity key makes the worker trap `subject()` even though the key file
+/// is in the store it opens (the worker takes the key from the wire, never from the store). The real parent
+/// drives the real binary behind a proxy that edits the request's identity members. The control (a request
+/// that says `identity_disclose_real`) proves the harness reaches the verb and that the answer would otherwise
+/// be the real name.
 #[tokio::test(flavor = "multi_thread")]
 async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
-    use std::io::Write as _;
     let Some(wasm) = wasm_probe() else { return };
-    let Some(w) = process_world(Mode::Pairwise) else { return };
-    let Some(host) = host_binary() else { return };
+    let Some(w) = process_world_over(Mode::Pairwise, true) else { return };
     let (alice, carol) = (uniq("alice"), uniq("carol"));
     let at = tok(&alice);
+    let ct = tok(&carol);
     let route = deploy_wasm(&w, &at, &wasm).await;
     // The stored key is what the process world's executor created: pw() finding it proves it is on disk.
     let _ = pw(w.store.as_ref(), &alice, &carol);
-    let dir = w._dir.as_ref().expect("process world data dir").path().to_str().expect("utf8").to_string();
+    let patch = w._dir.as_ref().expect("process world data dir").path().join("patching-out/patch.json");
+    let uri = format!("/v1/{route}");
+    let set = |patch_json: Value| std::fs::write(&patch, patch_json.to_string()).expect("write the request patch");
 
-    let run = |extra: Value| -> Value {
-        let mut req = json!({"root": route, "input_b64": crate::process_exec::b64(b"whoami"), "principal": carol, "required": "action", "parent_pid": std::process::id(), "confinement": "skip"});
-        for (k, v) in extra.as_object().into_iter().flatten() {
-            req[k] = v.clone();
-        }
-        let mut cmd = std::process::Command::new(&host);
-        cmd.env_clear()
-            .env("RESTACT_WORKER", "1")
-            .env("RESTACT_DATA_DIR", &dir)
-            .env("RESTACT_ANCESTRY_GUARD", "off")
-            .env("RESTACT_DELEGATION", "off")
-            .env("RESTACT_QUOTA_OBJECTS", "off")
-            .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
-            .envs(crate::wasi_limits::WasiLimits::default().as_env());
-        let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("spawn worker");
-        child.stdin.take().expect("stdin").write_all(req.to_string().as_bytes()).expect("write");
-        let out = child.wait_with_output().expect("worker");
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("worker reply is not JSON: stdout={:?} stderr={:?}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
-    };
-    let said = |r: &Value| r["output_b64"].as_str().map(|b| String::from_utf8_lossy(&crate::process_exec::unb64(b)).to_string());
+    set(json!({"identity_disclose_real": true}));
+    let control = w.raw("POST", &uri, &ct, "text/plain", b"whoami".to_vec()).await;
+    assert_eq!(control.status, StatusCode::OK, "control: the worker ran the verb: {}", control.text);
+    assert_eq!(control.text, carol, "control: a disclosing request answers the real subject: {}", control.text);
 
-    let control = run(json!({"identity_disclose_real": true}));
-    assert_eq!(control["ok"], true, "control: the worker ran the verb: {control}");
-    assert_eq!(said(&control).as_deref(), Some(carol.as_str()), "control: a disclosing request answers the real subject: {control}");
-
-    let r = run(json!({}));
-    assert_eq!((r["ok"].as_bool(), r["code"].as_str()), (Some(false), Some("internal")), "a request without the identity fields must trap subject(): {r}");
-    assert_ne!(said(&r).as_deref(), Some(carol.as_str()), "the real subject was disclosed: {r}");
+    set(json!({"identity_key_b64": null}));
+    let r = w.raw("POST", &uri, &ct, "text/plain", b"whoami".to_vec()).await;
+    assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "a request without the identity key must trap subject(): {}", r.text);
+    assert_ne!(r.text, carol, "the real subject was disclosed: {}", r.text);
 }

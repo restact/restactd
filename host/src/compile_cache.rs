@@ -68,11 +68,6 @@ pub struct CompileCacheConfig {
     /// The artifact cap behind the per-entry cap, read and write side (D4); [`MAX_ENTRY_BYTES`] outside tests. A sealed
     /// entry may be [`ENTRY_OVERHEAD`] longer.
     max_entry_bytes: u64,
-    /// A worker process: bound skips are debug lines there, one process per request (ADR-0172 D8).
-    worker: bool,
-    /// The parent's pinned runners and read-only flag, which a worker enforces as its own (ADR-0172 D5).
-    pins: Vec<String>,
-    read_only: bool,
 }
 
 impl std::fmt::Debug for CompileCacheConfig {
@@ -149,53 +144,13 @@ impl CompileCacheConfig {
             },
         };
         tracing::info!(target: TARGET_BOOT, "compile cache: {}", root.display());
-        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES, worker: false, pins: Vec::new(), read_only: false }))
-    }
-
-    /// The worker's side of the hand-off (D3): the root and key the parent already checked, and the
-    /// parent's cap, pinned runners and read-only flag (ADR-0172 D5). No disk work and no checks; `None`
-    /// when the parent had no cache or the key is unusable. An absent cap is the default.
-    pub fn from_parent_with(root: &str, key_b64: &str, max_bytes: Option<u64>, pins: &[String], read_only: bool) -> Option<Self> {
-        use base64::Engine as _;
-        let bytes = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?);
-        let key = CacheKey::from_bytes(&bytes).ok()?;
-        Some(Self {
-            root: PathBuf::from(root),
-            key: Arc::new(key),
-            max_bytes: max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
-            max_entry_bytes: MAX_ENTRY_BYTES,
-            worker: true,
-            pins: pins.to_vec(),
-            read_only,
-        })
-    }
-
-    /// [`Self::from_parent_with`] for a parent that handed over no bound.
-    #[cfg(test)]
-    pub fn from_parent(root: &str, key_b64: &str) -> Option<Self> {
-        Self::from_parent_with(root, key_b64, None, &[], false)
-    }
-
-    /// The cache root and key for a worker's stdin request.
-    pub fn for_worker(&self) -> (String, zeroize::Zeroizing<String>) {
-        use base64::Engine as _;
-        (
-            self.root.to_string_lossy().into_owned(),
-            zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(self.key.as_bytes())),
-        )
+        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES }))
     }
 
     /// Test seam: a small entry cap, so the write-side cap needs no gigabyte fixture.
     #[cfg(test)]
     pub fn with_max_entry_bytes(mut self, n: u64) -> Self {
         self.max_entry_bytes = n;
-        self
-    }
-
-    /// Test seam: a cap for a config built through `from_parent`, which takes none from a parent.
-    #[cfg(test)]
-    pub fn with_max_bytes(mut self, n: u64) -> Self {
-        self.max_bytes = n;
         self
     }
 
@@ -208,7 +163,8 @@ impl CompileCacheConfig {
         &self.key
     }
 
-    /// The size cap, which a worker's request carries.
+    /// The size cap.
+    #[cfg(test)]
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
@@ -490,7 +446,7 @@ impl CompileCache {
     }
 
     fn with_fp(cfg: CompileCacheConfig, fp: Fingerprint) -> Self {
-        let this = Self {
+        Self {
             fp,
             cfg,
             bound: bound::BoundState::new(),
@@ -501,14 +457,7 @@ impl CompileCache {
             warned: Mutex::new(HashSet::new()),
             #[cfg(test)]
             bound_seams: BoundSeams::default(),
-        };
-        for hex in &this.cfg.pins {
-            this.pin(hex);
         }
-        if this.cfg.read_only {
-            this.set_read_only();
-        }
-        this
     }
 
     pub fn config(&self) -> &CompileCacheConfig {

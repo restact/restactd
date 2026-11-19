@@ -129,6 +129,7 @@ fn process_over_fs(
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
+    pe.with_test_compile_child();
     pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     (store, Arc::new(pe), dir)
 }

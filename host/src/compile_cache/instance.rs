@@ -21,7 +21,6 @@ pub(crate) fn is_instance_id(s: &str) -> bool {
 
 /// The directories of one live isolation parent.
 pub(crate) struct Instance {
-    id: String,
     slots: PathBuf,
     /// Held for the host's whole life; the lock is what says the instance is alive.
     _alive: File,
@@ -64,11 +63,7 @@ impl Instance {
         mkdir(&refused)?;
         let alive = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(slots.join("alive"))?;
         flock(&alive, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
-        Ok(Instance { id, slots, _alive: alive })
-    }
-
-    pub(crate) fn id(&self) -> &str {
-        &self.id
+        Ok(Instance { slots, _alive: alive })
     }
 
     pub(crate) fn slots_dir(&self) -> &Path {

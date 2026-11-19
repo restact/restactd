@@ -339,8 +339,11 @@ pub(crate) struct ExecCtx {
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
     /// An isolation worker's way to get a component: ask the parent and open the answer under the per-boot key
-    /// (ADR-0180). Set, it holds no cache key, reads no blob and compiles nothing.
+    /// (ADR-0180). It holds no cache key, reads no blob and compiles nothing.
     artifact: Option<Arc<ArtifactChannel>>,
+    /// An isolation worker: every component load goes through `artifact`, and without one it answers `internal`
+    /// rather than compile in this process (ADR-0180 D5).
+    artifact_only: bool,
     /// Boot's compiles may use the child's compile threads; a request's never do.
     compile_parallel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -710,6 +713,9 @@ impl ExecCtx {
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         if let Some(ch) = &self.artifact {
             return self.pre_for_sha_artifact(ch, sha);
+        }
+        if self.artifact_only {
+            return Err(InvokeError::Internal("this worker has no way to load a component".to_string()).into());
         }
         match self.lazy_compiler() {
             Some(lazy) => self.pre_for_sha_lazy(&lazy, sha),
@@ -6423,9 +6429,9 @@ impl WasmtimeExecutor {
         self.ctx.artifact = Some(Arc::new(ArtifactChannel { boot_key, fp, ask }));
     }
 
-    /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
-    pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
-        self.ctx.lazy_markers = Some(markers);
+    /// This is an isolation worker: its loads use the artifact channel or fail `internal`, never a compile here (ADR-0180 D5).
+    pub(crate) fn require_artifact_channel(&mut self) {
+        self.ctx.artifact_only = true;
     }
 
     /// An isolation parent stops warming its loaded-component cache with deploys.

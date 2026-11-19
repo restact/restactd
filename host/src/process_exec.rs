@@ -48,14 +48,6 @@ pub struct WireRequest {
     /// without it is an undelegated request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
-    /// ADR-0119 D3: the compile-cache root the parent already checked, or absent for "no disk
-    /// cache". The worker reads and writes the same root.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_root: Option<String>,
-    /// ADR-0119 D3: the cache key, base64. It travels on the worker's stdin and never enters
-    /// its environment; the worker never reads the key file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,15 +56,6 @@ pub struct WireRequest {
     /// the worker refuses an answer over it. 0: no artifact server.
     #[serde(default)]
     pub artifact_answer_cap: usize,
-    /// ADR-0172 D5: the parent's cache cap, so the worker enforces the same bound. Absent: the default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_max_bytes: Option<u64>,
-    /// ADR-0172 D5: the parent's pinned runner shas (a malformed one names nothing).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub compile_cache_pins: Vec<String>,
-    /// ADR-0172 D2: the parent's lock probe failed, so the worker writes nothing either.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub compile_cache_read_only: bool,
     /// ADR-0168 D7: the parent's loaded-component bound; the worker builds its cache with it, unchecked.
     /// A payload without it means the default, never 0.
     #[serde(default = "default_loaded_bound")]
@@ -109,10 +92,6 @@ pub struct WireRequest {
     /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_epoch: Option<String>,
-    /// ADR-0164 D5: the parent's resolved compile limits and pool, so a worker's cache-miss compile runs under
-    /// them and never under its own environment. Absent when the parent compiles in process.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile: Option<WireCompile>,
     /// The parent's resolved connector prefix (ADR-0094): the worker's environment holds no egress setting, and
     /// without the prefix a verb's create under it would skip the born-governed check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,24 +117,6 @@ pub struct WireRequest {
 
 fn default_loaded_bound() -> u64 {
     crate::wasm_exec::component_charge::default_bound()
-}
-
-/// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct WireCompile {
-    /// The compile child the parent resolved (`HostBuilder::compile_child_exe` or its own binary); a worker spawns it.
-    pub exe: std::path::PathBuf,
-    pub memory_mb: u64,
-    pub cpu_seconds: u32,
-    pub artifact_cap: u64,
-    /// The pool's slot count.
-    pub slots: usize,
-    /// The parent's instance id (128 random bits, lowercase hex): the worker's slot and marker directories.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
-    /// Unix-epoch milliseconds at which the request that caused this run ends, so a lazy compile stops by it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_deadline_unix_ms: Option<u64>,
 }
 
 /// The only value of `WireHttpEntry.mark` the worker honours.
@@ -488,12 +449,6 @@ fn identity_key_wire(ic: &crate::identity::IdentityConfig) -> Option<zeroize::Ze
     ic.key.as_ref().filter(|_| !ic.disclose_real).map(|k| zeroize::Zeroizing::new(b64(&k[..])))
 }
 
-/// The unix-epoch milliseconds at which the monotonic `at` falls.
-fn unix_ms_of(at: std::time::Instant) -> u64 {
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    now_ms.saturating_add(at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64)
-}
-
 pub fn b64(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
@@ -543,14 +498,6 @@ const WORKER_INHERITED: &[&str] = &[
     "RESTACT_EVENT_MAX_DATA_BYTES",
     "RESTACT_EVENT_RING_MAX_BYTES",
     "RESTACT_EVENT_TOTAL_MAX_BYTES",
-    // Debug builds only: the compile suites park a worker's compile hand-off.
-    #[cfg(debug_assertions)]
-    "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR",
-    #[cfg(debug_assertions)]
-    "RESTACT_TEST_COMPILE_HIT_PAUSE_DIR",
-    // Debug builds only: the leading worker's delay before its cache entry is written.
-    #[cfg(debug_assertions)]
-    "RESTACT_TEST_COMPILE_STORE_DELAY_MS",
     // Debug builds only: the confinement suites make a worker's plan unavailable, and read its self-description.
     #[cfg(debug_assertions)]
     "RESTACT_TEST_CONFINEMENT_UNAVAILABLE",
@@ -612,8 +559,8 @@ const WORKER_NEVER: &[&str] = &[
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
     "OTEL_SDK_DISABLED",
     "TRACEPARENT",
-    // The compile cache root, key and limits, and the loaded-component bound, travel in the stdin request
-    // (ADR-0119 D3, ADR-0164 D5, ADR-0168 D7).
+    // The parent alone holds the compile cache root, key and limits (ADR-0180 D3, D5); the loaded-component
+    // bound travels in the stdin request (ADR-0168 D7).
     "RESTACT_COMPILE_CACHE_DIR",
     "RESTACT_COMPILE_CACHE_KEY_FILE",
     "RESTACT_COMPILE_CACHE_MAX_BYTES",
@@ -717,8 +664,9 @@ pub struct ProcessExecutor {
     /// needs no filesystem store.
     data_dir: Option<String>,
     exe: PathBuf,
-    /// This host's slice of the compile-cache root; `None` when it has no compile pool or no cache.
-    instance: Option<crate::compile_cache::instance::Instance>,
+    /// This host's slice of the compile-cache root, kept so its liveness lock lasts the host's life; `None` when
+    /// it has no compile pool or no cache.
+    _instance: Option<crate::compile_cache::instance::Instance>,
     worker_timeout_ms: u64,
     /// The most worker stdout the parent reads (see [`worker_stdout_limit`]).
     stdout_limit: usize,
@@ -750,8 +698,8 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -
 
 impl ProcessExecutor {
     pub fn new(mut inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
-        // ADR-0164 D4: with a compile pool and a cache root, this host's workers share the pool through lock files
-        // under its own instance directory, and the parent's own compiles take the same files.
+        // ADR-0164 D4: with a compile pool and a cache root, the parent's compiles take their slots through lock
+        // files under this host's own instance directory.
         let instance = match (inner.compile_cache_root(), inner.compile_handoff()) {
             (Some(root), Some((_, cpu_seconds, _, slots, _))) => {
                 let instance = crate::compile_cache::instance::Instance::create(&root)?;
@@ -783,7 +731,7 @@ impl ProcessExecutor {
             inner,
             data_dir,
             exe: std::env::current_exe()?,
-            instance,
+            _instance: instance,
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
@@ -814,12 +762,35 @@ impl ProcessExecutor {
         self.inner.compile_scheduler()
     }
 
+    /// Whether workers get an artifact channel. Without one every component load in a worker is `internal`
+    /// (ADR-0180 D5), so boot refuses rather than serve that.
+    pub(crate) fn serves_artifacts(&self) -> bool {
+        self.artifact.is_some()
+    }
+
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
     /// use `current_exe()` (that is the libtest harness, which would re-run the
     /// suite), so it redirects the spawn at the real built `restactd` binary.
     #[cfg(test)]
     pub(crate) fn set_exe(&mut self, exe: PathBuf) {
         self.exe = exe;
+    }
+
+    /// Test-only: give an executor built over a bare `WasmtimeExecutor` the compile child a booted host
+    /// always has, so a real worker has a parent to load components from (ADR-0180 D5).
+    #[cfg(test)]
+    pub(crate) fn with_test_compile_child(&mut self) {
+        if self.inner.compile_handoff().is_some() || self.inner.compile_cache_root().is_none() {
+            return;
+        }
+        let Some(real) = crate::tests::delegation_stamp_tests::host_binary() else { return };
+        let child = crate::compile_child::ChildConfig::new(real)
+            .memory_mb(512)
+            .cpu_seconds(60)
+            .deadline(std::time::Duration::from_secs(120));
+        self.inner.set_compile_mode(crate::compile_child::CompileMode::Child(child));
+        self.inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(2, 60));
+        self.artifact = self.inner.artifact_compiler().and_then(|c| crate::compile_cache::artifact::ArtifactServer::try_new(c).ok());
     }
 
     #[cfg(test)]
@@ -966,8 +937,6 @@ impl ProcessExecutor {
         http: Option<&HttpRun>,
         blob_scope: &str,
     ) -> WireRequest {
-        let cache_wire = self.inner.compile_cache_for_worker();
-        let bound_wire = self.inner.compile_cache_bound_for_worker();
         let hook_allowance = self.inner.hook_allowances();
         let (egress_connector_prefix, secrets_mount_pattern) = self.inner.worker_hand_over();
         WireRequest {
@@ -980,16 +949,11 @@ impl ProcessExecutor {
             groups: principal.groups.clone(),
             claims: principal.claims.clone(),
             actor: crate::delegation::invoke_actor(),
-            compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
-            compile_cache_key_b64: cache_wire.map(|(_, k)| k),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
             }),
             artifact_answer_cap: self.artifact.as_ref().map_or(0, |a| a.answer_cap()),
-            compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
-            compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
-            compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
             loaded_components_max_bytes: self.loaded_bound,
             identity_key_b64: identity_key_wire(self.inner.identity()),
             identity_disclose_real: self.inner.identity().disclose_real,
@@ -999,15 +963,6 @@ impl ProcessExecutor {
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.to_string(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
-            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
-                exe,
-                memory_mb,
-                cpu_seconds,
-                artifact_cap,
-                slots,
-                instance: self.instance.as_ref().map(|i| i.id().to_string()),
-                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
-            }),
             egress_connector_prefix,
             secrets_mount_pattern,
             http_entry: http.map(|r| r.wire.clone()),
@@ -2294,7 +2249,6 @@ impl ProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
     use crate::store::{FsStore, Store};
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
@@ -2317,23 +2271,17 @@ mod tests {
             groups: vec!["platform".to_string(), "oncall".to_string()],
             claims,
             actor: None,
-            compile_cache_root: None,
-            compile_cache_key_b64: None,
             artifact_key_b64: None,
             artifact_answer_cap: 0,
             identity_key_b64: None,
             identity_disclose_real: false,
             identity_claims: Vec::new(),
-            compile_cache_max_bytes: None,
-            compile_cache_pins: Vec::new(),
-            compile_cache_read_only: false,
             loaded_components_max_bytes: default_loaded_bound(),
             hook_allowance: None,
             deadline_unix_ms: None,
             advertised_features: None,
             blob_scope: String::new(),
             replay_epoch: None,
-            compile: None,
             egress_connector_prefix: Some("connectors/".to_string()),
             secrets_mount_pattern: Some("secrets/{id}".to_string()),
             http_entry: None,
@@ -2474,18 +2422,9 @@ mod tests {
         }
     }
 
-    // ---- ADR-0119 D3 + D8: the compile cache across the worker boundary ----------------
+    // ---- ADR-0119 D3 + D8, ADR-0180: the compile cache and the worker boundary ----------
     //
-    // Compile-red until HE-2 lands. API named here (fixed for HE-2):
-    //   * `WireRequest` gains `compile_cache_root: Option<String>` and
-    //     `compile_cache_key_b64: Option<Zeroizing<String>>` (both `#[serde(default)]`, so a payload without
-    //     them is "no cache"); the parent fills them from its resolved config, the worker builds
-    //     its engine from the same `Config` and reads/writes the same root with that key.
-    //   * `ProcessExecutor::worker_command(&self) -> std::process::Command` (`#[cfg(test)]` is
-    //     fine): the fully-built worker `Command` BEFORE spawn, so a test can read `get_envs()`;
-    //     `run_in_worker_inner` must spawn exactly this command.
-    //   * `WasmtimeExecutor::new_with_compile_cache` / `compile_cache_stats`, as in
-    //     `compile_cache_tests.rs`.
+    // The request carries no cache root, key or compile hand-over; a worker gets components from the parent.
 
     fn cc_tiny_cfg(dir: &std::path::Path) -> crate::compile_cache::CompileCacheConfig {
         let root = dir.join("cc");
@@ -2506,6 +2445,7 @@ mod tests {
         let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         Some(pe)
     }
@@ -2543,36 +2483,6 @@ mod tests {
         ] {
             assert!(again.get(member).is_none(), "the worker request must not carry `{member}`: {again}");
         }
-    }
-
-    #[test]
-    fn the_worker_request_carries_the_cache_bound() {
-        // ADR-0172 D5: a worker enforces the parent's cap and keeps the parent's runners, so the
-        // request carries both, and whether the parent's lock probe failed. Built from JSON so this
-        // pins the wire names.
-        let pin = "ab".repeat(32);
-        let json = format!(
-            r#"{{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{{}},
-            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz",
-            "compile_cache_max_bytes":123456,"compile_cache_pins":["{pin}","not-a-sha"],"compile_cache_read_only":true}}"#
-        );
-        let req: WireRequest = serde_json::from_str(&json).unwrap();
-        let again: serde_json::Value = serde_json::to_value(&req).unwrap();
-        assert_eq!(again["compile_cache_max_bytes"], 123456, "the cap survives a round trip: {again}");
-        assert_eq!(again["compile_cache_pins"], serde_json::json!([pin, "not-a-sha"]), "the pin set survives, undecided");
-        assert_eq!(again["compile_cache_read_only"], true, "the read-only flag survives");
-        let back: WireRequest = serde_json::from_value(again).unwrap();
-        let twice = serde_json::to_value(&back).unwrap();
-        assert_eq!(twice["compile_cache_max_bytes"], 123456);
-        assert_eq!(twice["compile_cache_read_only"], true);
-
-        // A payload without them is the default cap, no pins and a writable cache.
-        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
-            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
-        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
-        assert!(v.get("compile_cache_max_bytes").is_none_or(|x| x.is_null()), "no cap on the wire means the default: {v}");
-        assert!(v.get("compile_cache_pins").is_none_or(|x| x.is_null() || x == &serde_json::json!([])), "no pins: {v}");
-        assert!(v.get("compile_cache_read_only").is_none_or(|x| x == &serde_json::json!(false)), "writable: {v}");
     }
 
     const LOADED_BOUND_WIRE: &str = "loaded_components_max_bytes";
@@ -2679,22 +2589,18 @@ mod tests {
         }
     }
 
-    /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
-    /// the cache key, so it is held in `Zeroizing` and wiped when the request drops. Pinned on
-    /// the type: this stops compiling if the field goes back to a plain `String`.
+    /// restact#386: the base64 key the parent builds for each worker request is a secret, so it is held in
+    /// `Zeroizing` and wiped when the request drops. Pinned on the type: this stops compiling if the field goes
+    /// back to a plain `String`.
     #[test]
     fn the_worker_wire_key_is_held_in_a_zeroizing_string() {
         fn takes_zeroizing(_: &Option<zeroize::Zeroizing<String>>) {}
         let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
             "scopes":[],"roles":[],"claims":{},
-            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+            "artifact_key_b64":"a2V5LWJ5dGVz","artifact_answer_cap":1024}"#;
         let req: WireRequest = serde_json::from_str(json).unwrap();
-        takes_zeroizing(&req.compile_cache_key_b64);
-        assert_eq!(req.compile_cache_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
-        // The parent-side producer hands the same wiped type over, not a bare String.
-        fn producer_is_zeroizing(_: Option<(String, zeroize::Zeroizing<String>)>) {}
-        let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
-        producer_is_zeroizing(exec.compile_cache_for_worker());
+        takes_zeroizing(&req.artifact_key_b64);
+        assert_eq!(req.artifact_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
     }
 
     #[test]
@@ -3137,6 +3043,7 @@ mod tests {
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         Some((pe, dir))
     }
@@ -3180,6 +3087,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.with_test_compile_child();
         pe.set_exe(host);
         pe.deploy("pw:undecided", &demo, opts()).expect("deploy");
         let anon = Principal::anonymous();
@@ -3262,6 +3170,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let anon = Principal::anonymous();
 
@@ -3286,39 +3195,30 @@ mod tests {
     }
 
     /// A worker whose wasm deadline has already passed starts no frame: the response is a
-    /// timeout (504) that consumed no fuel. Drives the real worker binary with a raw request, so
-    /// it pins the call site in `invoke_core`, not only the deadline helper.
+    /// timeout (504) that consumed no fuel. Drives the real worker binary behind a proxy that overrides the
+    /// request's deadline, so it pins the call site in `invoke_core`, not only the deadline helper.
     #[test]
     fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
         let Some(demo) = demo_bytes() else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
-        let Some((pe, _dir)) = process_executor_with_host() else {
+        let Some((mut pe, dir)) = process_executor_with_host() else {
             require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
+        let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(dir.path(), &host_binary().expect("restactd binary"));
+        pe.set_exe(proxy);
         pe.deploy("pw:echo", &demo, opts()).expect("deploy");
-        let mut req = serde_json::json!({
-            "root": "pw:echo", "input_b64": b64(b"echo hi"), "principal": null, "required": null,
-            "parent_pid": std::process::id(), "confinement": "skip",
-        });
-        let run = |req: &serde_json::Value| -> WireResponse {
-            let mut child = pe.worker_command().spawn().expect("spawn worker");
-            let mut stdin = child.stdin.take().unwrap();
-            crate::frames::write_frame(&mut stdin, crate::frames::FrameType::Request, req.to_string().as_bytes()).unwrap();
-            drop(stdin);
-            let mut out = Vec::new();
-            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
-            let _ = child.wait();
-            let reply = crate::frames::read_frame(&mut &out[..], |_| usize::MAX).expect("one frame on stdout");
-            assert_eq!(reply.ty, crate::frames::FrameType::Reply);
-            serde_json::from_slice(&reply.payload).expect("a WireResponse in the reply frame")
+        let run = |patch: &serde_json::Value| -> (Result<Vec<u8>, InvokeError>, WireResponse) {
+            std::fs::write(out.join("patch.json"), patch.to_string()).unwrap();
+            let got = pe.invoke("pw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec());
+            let reply = std::fs::read(out.join("reply.json")).expect("the worker's reply frame");
+            (got, serde_json::from_slice(&reply).expect("a WireResponse in the reply frame"))
         };
-        let ok = run(&req);
+        let (_, ok) = run(&serde_json::json!({}));
         assert!(ok.ok, "control: with no deadline the verb runs: {:?}", ok.detail);
-        req["deadline_unix_ms"] = serde_json::json!(1);
-        let late = run(&req);
+        let (_, late) = run(&serde_json::json!({"deadline_unix_ms": 1}));
         assert!(!late.ok);
         assert_eq!(late.status, Some(504), "{:?}", late.detail);
         assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
@@ -3575,6 +3475,7 @@ mod tests {
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
         let src = r#"function invoke(i) {
@@ -3651,6 +3552,7 @@ mod tests {
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         pe.deploy("pw:reap", &demo, opts()).expect("deploy");
 
@@ -3730,6 +3632,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(host);
         let mut o = opts();
         o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
@@ -6063,11 +5966,11 @@ mod tests {
         );
     }
 
-    // ---- ADR-0164 D5: the worker's environment carries no compile limit ------------
+    // ---- ADR-0180 D5: the worker's environment carries no compile setting ------------
 
     #[test]
     fn the_worker_command_removes_every_compile_variable() {
-        // The hand-off carries the limits, so the environment must carry none (ADR-0164 D5). The worker starts from
+        // A worker compiles nothing and holds no cache (ADR-0180), so the environment carries none. It starts from
         // a cleared environment, so none of them is set on the command, whatever the test's own environment holds.
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(tmp.path())).unwrap());
@@ -6719,14 +6622,14 @@ mod tests {
         ("RESTACT_BIND", "only the serving parent binds; a worker serves no HTTP"),
         ("RESTACT_BUILTIN_SITE", "only the server's router mounts the site; a worker serves no HTTP"),
         ("RESTACT_CHECKPOINT_DIR", "only the serving parent checkpoints"),
-        ("RESTACT_COMPILE_ALLOW_UNENFORCED", "a worker compiles in a child under the limits the parent sends on stdin"),
-        ("RESTACT_COMPILE_CACHE_DIR", "the cache root travels in the request, never the environment"),
-        ("RESTACT_COMPILE_CACHE_KEY_FILE", "the cache key travels in the request; a worker never reads the key file"),
-        ("RESTACT_COMPILE_CACHE_MAX_BYTES", "the cap travels in the request"),
+        ("RESTACT_COMPILE_ALLOW_UNENFORCED", "only the parent compiles; a worker asks it for components (ADR-0180 D5)"),
+        ("RESTACT_COMPILE_CACHE_DIR", "only the parent holds a cache root; a worker holds none (ADR-0180 D3)"),
+        ("RESTACT_COMPILE_CACHE_KEY_FILE", "only the parent reads the cache key; a worker holds none (ADR-0180 D3)"),
+        ("RESTACT_COMPILE_CACHE_MAX_BYTES", "only the parent bounds the cache"),
         ("RESTACT_COMPILE_CHILD", "marks a compile child, which the parent starts with its own cleared environment; a worker must never carry it"),
-        ("RESTACT_COMPILE_CONCURRENCY", "the pool size travels in the request"),
-        ("RESTACT_COMPILE_CPU_SECONDS", "the compile limit travels in the request"),
-        ("RESTACT_COMPILE_MAX_MEMORY_MB", "the compile limit travels in the request"),
+        ("RESTACT_COMPILE_CONCURRENCY", "only the parent has a compile pool"),
+        ("RESTACT_COMPILE_CPU_SECONDS", "only the parent compiles"),
+        ("RESTACT_COMPILE_MAX_MEMORY_MB", "only the parent compiles"),
         ("RESTACT_CONFINE_PROBE_CHILD", "the parent sets it on its boot probe child alone, whose environment is otherwise empty; a worker never holds it"),
         ("RESTACT_DURABLE_EVENTS", "only the serving parent opens the durable event log"),
         ("RESTACT_EGRESS_ALLOW", "the worker's own read finds nothing; the parent hands over the resolved connector prefix"),
@@ -6770,7 +6673,10 @@ mod tests {
         ("RESTACT_SSE_MAX_SECS", "the serving parent bounds one SSE stream; a worker serves none"),
         ("RESTACT_TEST_CHECKPOINT_PAUSE_DIR", "a test hook in the checkpoint, which only the server runs"),
         ("RESTACT_TEST_COMPILE_CHILD", "a debug-only seam the parent sets on a compile child it builds; the child's environment is otherwise empty, so no worker holds it"),
+        ("RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR", "a debug-only pause in the parent's compile hand-off; a worker compiles nothing"),
+        ("RESTACT_TEST_COMPILE_HIT_PAUSE_DIR", "a debug-only pause in the parent's cache hit; a worker holds no cache"),
         ("RESTACT_TEST_COMPILE_PROBE_FAIL", "a debug-only hook in the parent's boot probe"),
+        ("RESTACT_TEST_COMPILE_STORE_DELAY_MS", "a debug-only delay before the parent writes a cache entry; a worker writes none"),
         ("RESTACT_TEST_READ_PAUSE_DIR", "a debug-only pause inside the parent's covered reads, which hold their permit in the request path"),
         ("RESTACT_TRUSTED_GROUPS_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),

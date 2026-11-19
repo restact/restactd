@@ -1,16 +1,13 @@
-//! Under process isolation a worker's compile of a stored component's cache miss runs in the memory-capped compile
-//! child, inside the host's one slot pool, which the parent and its workers share through the compile-cache root
-//! (ADR-0164 D4).
+//! Under process isolation a cache miss on a stored component, asked for by a worker, is compiled by the parent in
+//! the memory-capped compile child, inside the host's one slot pool (ADR-0164 D4, ADR-0180).
 //!
-//! A real `restactd` worker is spawned over a stub compile child. The stub records each spawn (`COUNT`), the request
-//! it was sent (`in.<n>`) and its own open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does
-//! not, and then runs the real child. The worker is started through a wrapper script that plays the part of an
-//! environment the parent did not scrub: it sets `RESTACT_COMPILE_*` limits the worker would obey if it read them. The
-//! parent's resolved limits (512 MiB, 9 s, pool of two) differ from every one of those, so the stub's recorded request
-//! shows which source the worker used. Only the parent is given the stub, so a spawn of it also shows the worker ran
-//! the binary the parent named.
+//! A real `restactd` worker is spawned over a stub compile child. The stub records each spawn (`COUNT`) and its own
+//! open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does not, and then runs the real child.
+//! The worker is started through a wrapper script that plays the part of an environment the parent did not scrub: it
+//! sets `RESTACT_COMPILE_*` limits a worker would obey if it read them. Only the parent is given the stub, so a spawn
+//! of it also shows the compile left the worker's process.
 //!
-//! A cell that never sees a child spawned means the worker compiled the bytes itself, which is the gap.
+//! A cell that never sees a child spawned means the bytes were compiled in a worker, which is the gap.
 //!
 //! Seams these cells name:
 //! - `ProcessExecutor::new` is the isolation parent's boot: with a compile cache and a compile scheduler on its inner
@@ -77,14 +74,13 @@ exec {r} < "$d/in.$n"
 }
 
 /// The worker executable: the real binary, started with a compile environment of its own. It is never told the
-/// stub: a worker spawns the binary the parent named in its hand-over, so every cell that counts a spawn also
-/// proves a worker does not compile through its own binary.
-fn wrapper_exe(dir: &Path, real: &Path, extra_env: &str) -> PathBuf {
+/// stub, so every cell that counts a spawn also proves a worker does not compile through its own binary.
+fn wrapper_exe(dir: &Path, real: &Path) -> PathBuf {
     let exe = dir.join("worker.sh");
     script(
         &exe,
         &format!(
-            "#!/bin/sh\nexport RESTACT_COMPILE_MAX_MEMORY_MB=256 RESTACT_COMPILE_CPU_SECONDS=7 RESTACT_COMPILE_CONCURRENCY=3 RESTACT_COMPILE_ALLOW_UNENFORCED=1 {extra_env}\nexec {r} \"$@\"\n",
+            "#!/bin/sh\nexport RESTACT_COMPILE_MAX_MEMORY_MB=256 RESTACT_COMPILE_CPU_SECONDS=7 RESTACT_COMPILE_CONCURRENCY=3 RESTACT_COMPILE_ALLOW_UNENFORCED=1\nexec {r} \"$@\"\n",
             r = real.display()
         ),
     );
@@ -157,11 +153,6 @@ struct Host {
 
 /// `pool` slots; `wrap` starts the workers through the wrapper script that sets their own compile environment.
 fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
-    boot_with_env(seed, pool, wrap, "")
-}
-
-/// `boot`, with `extra_env` (`NAME=value ...`) added to the wrapper's exports, so it reaches every worker.
-fn boot_with_env(seed: &Seed, pool: usize, wrap: bool, extra_env: &str) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let real = host_bin();
     let stub = stub_exe(dir.path(), &real);
@@ -173,7 +164,7 @@ fn boot_with_env(seed: &Seed, pool: usize, wrap: bool, extra_env: &str) -> Host 
     inner.set_compile_scheduler(Scheduler::new(pool, PARENT_CPU_SECONDS));
     let mut pe = ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
     pe.set_confinement(None);
-    pe.set_exe(if wrap { wrapper_exe(dir.path(), &real, extra_env) } else { real });
+    pe.set_exe(if wrap { wrapper_exe(dir.path(), &real) } else { real });
     Host { pe: Arc::new(pe), dir, cache: seed.cache() }
 }
 
@@ -184,10 +175,6 @@ impl Host {
 
     fn flag(&self, name: &str) {
         std::fs::write(self.dir.path().join(name), b"").unwrap();
-    }
-
-    fn request(&self, n: usize) -> Vec<u8> {
-        std::fs::read(self.dir.path().join(format!("in.{n}"))).unwrap_or_default()
     }
 
     fn invoke(&self, route: &str) -> Result<Vec<u8>, crate::wasm_exec::InvokeError> {
@@ -205,7 +192,7 @@ impl Host {
         while self.spawned() < n {
             assert!(
                 Instant::now() < end,
-                "{what}: compile child number {n} was never spawned (a worker compiled the stored bytes in its own process)"
+                "{what}: compile child number {n} was never spawned (the stored bytes were compiled in a worker's own process)"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -313,7 +300,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
         inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
         let mut pe = ProcessExecutor::new(inner, Some(data.to_string_lossy().into_owned())).unwrap();
         pe.set_confinement(None);
-        pe.set_exe(wrapper_exe(dir.path(), &real, ""));
+        pe.set_exe(wrapper_exe(dir.path(), &real));
         Host { pe: Arc::new(pe), dir, cache: cache.clone() }
     };
     let (a, b) = (mk(&data_a), mk(&data_b));
@@ -399,26 +386,6 @@ fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
 }
 
 #[test]
-fn a_slow_cache_write_by_the_leading_worker_still_leaves_one_compile_child() {
-    // The slot may free only once the entry is readable, or the second worker's re-check misses and it compiles again.
-    // The elapsed-time assertion proves the delay seam reached the leading worker.
-    let (r, b) = verb("a", 132);
-    let seed = Seed::new(&[(&r, b)]);
-    let h = boot_with_env(&seed, 1, true, "RESTACT_TEST_COMPILE_STORE_DELAY_MS=400");
-    h.flag("gate.1");
-    let first = h.start(&r);
-    h.child_spawned(1, "the first worker's compile");
-    let second = h.start(&r);
-    h.stays_at(1, 700, "the second worker waits for the slot instead of compiling beside the first");
-    let released = Instant::now();
-    h.flag("go.1");
-    assert!(first.join().unwrap().is_ok(), "the first worker's invocation succeeds");
-    assert!(second.join().unwrap().is_ok(), "the second worker's invocation succeeds");
-    assert!(released.elapsed() >= Duration::from_millis(400), "the delayed write ran: the store seam did not reach the worker");
-    assert_eq!(h.spawned(), 1, "a second child compiled the sha while the first worker's entry was not yet written");
-}
-
-#[test]
 fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
     // std opens files close-on-exec; a child that kept the pool's descriptors would hold a slot after its worker died.
     let (r, b) = verb("a", 141);
@@ -467,47 +434,6 @@ fn a_slot_file_held_by_the_parent_blocks_a_workers_compile_and_a_workers_compile
 }
 
 #[test]
-fn a_worker_compiles_under_the_limits_and_pool_it_was_handed_not_its_own_environment() {
-    // The worker's own RESTACT_COMPILE_* (256 MiB, 7 s, a pool of 3, the unenforced override) is what an attacker who
-    // controls the worker's environment would set; only the parent's resolved values count (ADR-0164 D5).
-    let vs: Vec<(String, Vec<u8>)> = (0..4).map(|i| verb("p", 160 + i)).collect();
-    let seed = Seed::new(&vs.iter().map(|(r, b)| (r.as_str(), b.clone())).collect::<Vec<_>>());
-    let h = boot(&seed, 2, true);
-
-    assert!(h.invoke(&vs[0].0).is_ok());
-    h.child_spawned(1, "the first worker's compile");
-    let req = h.request(1);
-    assert_eq!(&req[..6], b"RACC2\n", "the stub got a compile request");
-    // The harness's workers are told to skip confinement, so their child must carry Off, not the in-process default.
-    assert_eq!(req[72], crate::compile_child::ChildDomain::Off.byte(), "the worker's child takes the worker's confinement");
-    let mem = u64::from_le_bytes(req[7..15].try_into().unwrap());
-    let cpu = u32::from_le_bytes(req[15..19].try_into().unwrap());
-    assert_eq!(mem, PARENT_MEMORY_MB << 20, "the child's memory ceiling is the parent's 512 MiB, not the worker's environment's 256");
-    assert_eq!(cpu, PARENT_CPU_SECONDS, "the child's CPU limit is the parent's 9 s, not the worker's environment's 7");
-
-    // A pool of two: the third concurrent compile waits, though the worker's environment names three.
-    h.flag("gate.2");
-    h.flag("gate.3");
-    let running: Vec<_> = vs[1..].iter().map(|(r, _)| h.start(r)).collect();
-    h.child_spawned(3, "two concurrent compiles");
-    h.stays_at(3, 900, "a third compile started: the worker used its own pool size, not the one it was handed");
-    let id = only_instance(&h.cache);
-    let files: BTreeSet<String> = std::fs::read_dir(h.cache.join("slots").join(&id))
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("compile-"))
-        .collect();
-    assert_eq!(files, BTreeSet::from(["compile-0.lock".to_string(), "compile-1.lock".to_string()]), "a pool of two has two slot files");
-    h.flag("go.2");
-    h.flag("go.3");
-    for t in running {
-        assert!(t.join().unwrap().is_ok());
-    }
-    assert_eq!(h.spawned(), 4);
-}
-
-#[test]
 fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
     // The worker's compile child parks; without the carried deadline the worker waits for the child's own backstop
     // (2 x 9 s + 1 s here) instead of the request's 3 s, and answers as a deadline does (ADR-0164 D4, D6).
@@ -531,57 +457,3 @@ fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
     assert!(timed_out, "a lazy compile cut at the deadline answers as a deadline does (504): {out:?}");
 }
 
-/// A hand-over the worker cannot install (no valid instance) is refused: no response succeeds, and no compile child runs,
-/// because compiling in the worker's own process would skip the memory cap (ADR-0164 D4).
-#[test]
-fn a_worker_handed_a_compile_it_cannot_install_refuses_the_request() {
-    use std::io::Read;
-    let (r, b) = verb("a", 173);
-    let seed = Seed::new(&[(&r, b)]);
-    let h = boot(&seed, 1, false);
-    for instance in [serde_json::Value::Null, serde_json::json!("not-an-id")] {
-        let req = serde_json::json!({
-            "root": r, "input_b64": "", "principal": null, "required": null,
-            "compile_cache_root": seed.cache().to_string_lossy(),
-            "compile_cache_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            "compile": {"exe": "/nonexistent", "memory_mb": 512, "cpu_seconds": 9, "artifact_cap": 1048576, "slots": 1, "instance": instance},
-        });
-        let mut cmd = h.pe.worker_command();
-        cmd.env("RESTACT_DATA_DIR", seed.data()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-        let mut child = cmd.spawn().expect("spawn worker");
-        let mut stdin = child.stdin.take().unwrap();
-        crate::frames::write_frame(&mut stdin, crate::frames::FrameType::Request, req.to_string().as_bytes()).unwrap();
-        drop(stdin);
-        let mut out = Vec::new();
-        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
-        let _ = child.wait();
-        let ok = crate::frames::read_frame(&mut &out[..], |_| usize::MAX)
-            .ok()
-            .and_then(|f| serde_json::from_slice::<crate::process_exec::WireResponse>(&f.payload).ok())
-            .map(|w| w.ok)
-            .unwrap_or(false);
-        assert!(!ok, "a worker whose compile hand-over names instance {instance} must not run the request");
-        assert_eq!(h.spawned(), 0, "and it never compiles in a child it was not given");
-    }
-}
-
-#[test]
-fn a_workers_lazy_compile_ends_at_the_workers_own_deadline_with_no_request_deadline() {
-    // No request deadline reaches the worker, so only its own deadline (the parent's kill time less a margin) can cut
-    // the parked compile: a worker that outwaits it is killed by the parent and the outcome is unknown (ADR-0164 D4, D6).
-    let (r, b) = verb("a", 172);
-    let seed = Seed::new(&[(&r, b)]);
-    let mut h = boot(&seed, 1, true);
-    Arc::get_mut(&mut h.pe).unwrap().set_worker_timeout_ms(4000);
-    h.flag("gate.1");
-    let (out, unknown) = crate::worker::run_in_request_context(|| h.invoke(&r));
-    h.flag("go.1");
-    h.child_spawned(1, "the worker's compile");
-    assert!(!unknown, "the worker cut the compile as a deadline itself; a parent kill marks the outcome unknown: {out:?}");
-    let timed_out = match &out {
-        Err(crate::wasm_exec::InvokeError::Timeout) => true,
-        Err(crate::wasm_exec::InvokeError::Remote { status, .. }) => *status == 504,
-        _ => false,
-    };
-    assert!(timed_out, "a lazy compile cut at the worker's deadline answers as a deadline does (504): {out:?}");
-}

@@ -328,9 +328,9 @@ fn the_boot_sweep_removes_a_stale_foreign_fingerprint_directory() {
 
 #[test]
 fn a_worker_process_never_sweeps() {
-    // A RESTACT_WORKER child shares the cache and must not run the boot sweep (D6: "the server
-    // process, not a worker"). It is handed a REAL request carrying the cache root and a key, so it
-    // gets past parsing and builds its executor on that root: a wrongly placed sweep would run.
+    // A RESTACT_WORKER child must not run the boot sweep (D6: "the server process, not a worker"), and
+    // holds no cache root or key at all (ADR-0180). The root is in its environment anyway, and a REAL
+    // request gets it past parsing and builds its executor: a worker that read the variable would sweep.
     use std::io::Write;
     let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
@@ -358,8 +358,6 @@ fn a_worker_process_never_sweeps() {
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
         "parent_pid": std::process::id(), "confinement": "skip",
-        "compile_cache_root": root.to_str().unwrap(),
-        "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")
@@ -368,7 +366,7 @@ fn a_worker_process_never_sweeps() {
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())
-        .env_remove("RESTACT_COMPILE_CACHE_DIR")
+        .env("RESTACT_COMPILE_CACHE_DIR", &root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -415,8 +413,6 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
         "parent_pid": std::process::id(), "confinement": "skip",
-        "compile_cache_root": root.to_str().unwrap(),
-        "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")

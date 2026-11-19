@@ -262,6 +262,7 @@ impl WasmtimeExecutor {
             lazy_markers: None,
             lazy_flights: Arc::new(crate::compile_cache::lazy::Flights::default()),
             artifact: None,
+            artifact_only: false,
             compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             seams: Arc::new(crate::compile_cache::TestSeams::default()),
@@ -925,27 +926,9 @@ impl WasmtimeExecutor {
         self.ctx.compile_parallel.clone()
     }
 
-    /// The cache root and key to hand a process-isolation worker over its stdin (ADR-0119 D3).
-    pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, zeroize::Zeroizing<String>)> {
-        self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
-    }
-
     /// The compile-cache root, when the disk cache is on.
     pub(crate) fn compile_cache_root(&self) -> Option<std::path::PathBuf> {
         self.ctx.compile_cache.as_ref().map(|c| c.config().root().to_path_buf())
-    }
-
-    /// What a worker enforces with the parent: the cap, the pinned runners and whether the parent's
-    /// lock probe failed (ADR-0172 D5).
-    pub(crate) fn compile_cache_bound_for_worker(&self) -> Option<(u64, Vec<String>, bool)> {
-        self.ctx.compile_cache.as_ref().map(|c| (c.config().max_bytes(), c.pins(), c.read_only()))
-    }
-
-    /// A worker's wire deadline, so its bound waits stop before the parent's kill (ADR-0172 D2).
-    pub(crate) fn set_compile_cache_deadline(&self, unix_ms: u64) {
-        if let Some(c) = &self.ctx.compile_cache {
-            c.set_deadline(unix_ms);
-        }
     }
 
     /// Turn eviction off and probe the bound lock, until the boot pass (ADR-0172 D5). The server takes
