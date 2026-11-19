@@ -299,7 +299,7 @@ impl LazyCompiler {
         match out {
             Ok((c, census)) => {
                 self.negative.record_ok(tuple);
-                // The caller holds the lease past the entry write, so the next caller's re-check finds the entry.
+                // The caller holds the lease past the entry write, so a follower's lookup finds the entry.
                 Ok((c, census, pending, false, Some(lease)))
             }
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor

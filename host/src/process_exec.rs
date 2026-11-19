@@ -700,8 +700,8 @@ impl ProcessExecutor {
     pub fn new(mut inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
         // ADR-0164 D4: with a compile pool and a cache root, the parent's compiles take their slots through lock
         // files under this host's own instance directory.
-        let instance = match (inner.compile_cache_root(), inner.compile_handoff()) {
-            (Some(root), Some((_, cpu_seconds, _, slots, _))) => {
+        let instance = match (inner.compile_cache_root(), inner.compile_limits()) {
+            (Some(root), Some((cpu_seconds, slots))) => {
                 let instance = crate::compile_cache::instance::Instance::create(&root)?;
                 let files = crate::compile_cache::slots::SlotFiles::new(instance.slots_dir().to_path_buf(), slots);
                 inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::with_slot_files(slots, cpu_seconds, files));
@@ -788,7 +788,7 @@ impl ProcessExecutor {
     /// compile cache or the built binary is misbuilt, so it panics rather than run a worker that loads nothing.
     #[cfg(test)]
     pub(crate) fn with_test_compile_child(&mut self) {
-        if self.inner.compile_handoff().is_some() {
+        if self.inner.compile_limits().is_some() {
             return;
         }
         assert!(self.inner.compile_cache_root().is_some(), "a fixture that runs workers needs a compile cache");

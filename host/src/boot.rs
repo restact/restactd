@@ -1051,6 +1051,10 @@ pub(crate) fn worker_plan_inputs(
         }
         _ => confine::StoreInputs::Mem,
     };
+    // `CompileCacheConfig::resolve` keeps a relative RESTACT_COMPILE_CACHE_DIR as written, and the plan needs absolute paths.
+    let compile_cache_root = compile_cache_root
+        .map(|r| std::path::absolute(&r).map_err(|e| format!("worker confinement: cannot resolve RESTACT_COMPILE_CACHE_DIR: {e}")))
+        .transpose()?;
     Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, withheld })
 }
 

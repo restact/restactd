@@ -208,6 +208,29 @@ fn a_worker_grant_inside_the_compile_cache_root_refuses_the_plan() {
 }
 
 #[test]
+fn a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_the_plan() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("cache");
+    std::fs::create_dir_all(root.join("tls")).unwrap();
+    let real = root.join("tls").join("ca.pem");
+    std::fs::write(&real, b"x").unwrap();
+    let link = td.path().join("ca-link.pem");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut i = inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![link] }, vec![]);
+    i.compile_cache_root = Some(root);
+    let r = ConfinePlan::for_worker(&i);
+    assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "a grant that lands inside the root by its target is refused: {r:?}");
+}
+
+#[test]
+fn a_relative_compile_cache_dir_reaches_the_plan_absolute() {
+    let i = crate::boot::worker_plan_inputs(Some(6), None, None, Some("relative/cache".into())).unwrap();
+    let root = i.compile_cache_root.clone().expect("the root is carried");
+    assert!(root.is_absolute() && root.ends_with("relative/cache"), "{root:?}");
+    assert!(ConfinePlan::for_worker(&i).is_ok(), "a relative root no longer fails the plan as `not an absolute path`");
+}
+
+#[test]
 fn a_secret_file_above_a_grant_is_not_refused() {
     // Only the cache root is a tree: a secret file that merely sits above a grant's path stays valid.
     let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec!["/srv/pg/ca.pem".into()] }, vec!["/srv".into()]));

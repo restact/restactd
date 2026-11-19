@@ -668,10 +668,6 @@ impl ChildConfig {
         self.domain
     }
 
-    pub(crate) fn exe(&self) -> &std::path::Path {
-        &self.exe
-    }
-
     pub(crate) fn limits(&self) -> (u64, u32, u64) {
         (self.memory_mb, self.cpu_seconds, self.artifact_cap)
     }

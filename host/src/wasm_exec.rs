@@ -6477,13 +6477,13 @@ impl WasmtimeExecutor {
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
-    /// The limits, pool and binary of this host's compile child: memory MiB, CPU seconds, artifact cap, slots and
-    /// executable. An isolating parent has one, and compiles with it for the workers it serves (ADR-0180).
-    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize, std::path::PathBuf)> {
+    /// The CPU seconds and pool slots of this host's compile child. An isolating parent has one, and compiles
+    /// with it for the workers it serves (ADR-0180).
+    pub(crate) fn compile_limits(&self) -> Option<(u32, usize)> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
         let slots = self.ctx.compile_sched.as_ref()?.slots();
-        let (mem, cpu, cap) = cfg.limits();
-        Some((mem, cpu, cap, slots, cfg.exe().to_path_buf()))
+        let (_, cpu, _) = cfg.limits();
+        Some((cpu, slots))
     }
 
     /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
