@@ -58,6 +58,16 @@ impl std::fmt::Debug for IdentityConfig {
 }
 
 impl IdentityConfig {
+    /// What a verb owned by `owner` reads for `real` (ADR-0173 D1, D4): the real subject when the host
+    /// discloses, else the pairwise id. `None` when the host neither holds a key nor discloses, so the
+    /// caller fails closed instead of handing out a real value.
+    pub(crate) fn visible_subject(&self, owner: &str, real: &str) -> Option<String> {
+        if self.disclose_real {
+            return Some(real.to_string());
+        }
+        self.key.as_ref().map(|k| pairwise(k, owner, real))
+    }
+
     /// A test executor standing in for a worker: the key the server stored, loaded and never created. The real
     /// worker gets its config on the wire and never reads the store (ADR-0173 D8).
     #[cfg(test)]
@@ -118,6 +128,38 @@ pub(crate) fn claims_from(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<St
     Ok(out)
 }
 
+/// What a verb reads of its caller's identity: a per-owner identifier, or the real subject
+/// (`RESTACT_IDENTITY_DISCLOSE_REAL`). The store records the mode its data was written under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityMode {
+    Pairwise,
+    Real,
+}
+
+impl IdentityMode {
+    /// The mode a host configured to disclose (or not) runs under.
+    pub(crate) fn of(disclose_real: bool) -> Self {
+        if disclose_real { Self::Real } else { Self::Pairwise }
+    }
+
+    /// The name the record, the command and the refusals use.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pairwise => "pairwise",
+            Self::Real => "real",
+        }
+    }
+
+    /// A recorded or typed name; one trailing newline is tolerated, nothing else.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text.strip_suffix('\n').unwrap_or(text) {
+            "pairwise" => Some(Self::Pairwise),
+            "real" => Some(Self::Real),
+            _ => None,
+        }
+    }
+}
+
 /// The boot resolution of the identity key (ADR-0173 D3): the key a host runs with, and whether this boot
 /// created it.
 pub(crate) struct BootKey {
@@ -125,11 +167,65 @@ pub(crate) struct BootKey {
     pub(crate) created: bool,
 }
 
-/// Decide the key a boot runs with from the store's data, key and key id. `holds_data` is read first: a node of
-/// this build stores the key before it writes data, so data seen before the key read implies a key.
+/// Decide the key a boot runs with from the store's data, recorded mode, key and key id. A store holding data
+/// refuses a boot whose mode differs from the recorded one, before any key row is read; the configured mode is
+/// recorded once the boot is accepted.
 pub(crate) fn resolve_boot_key(store: &dyn crate::store::Store, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {
+    let want = IdentityMode::of(disclose_real);
+    // `holds_data` is read first: a node of this build stores the key before it writes data, so data seen
+    // before the key read implies a key.
+    let data = store.holds_data().map_err(|e| format!("identity key: {e}"))?;
+    let recorded = store.identity_mode().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            // The record is there but unreadable as a mode; only the operator knows which mode the data was written under.
+            format!("identity mode: {e}. Stop the server and run `restactd identity-key mode <pairwise|real>` to record the mode this store's data was written under")
+        } else {
+            format!("identity mode: {e}")
+        }
+    })?;
+    let io = |e: std::io::Error| format!("identity mode: {e}");
+    if let (true, Some(was)) = (data, recorded) {
+        if was != want {
+            return Err(mode_mismatch(was, want));
+        }
+    }
+    let boot = resolve_key_rows(store, data, disclose_real, fresh)?;
+    if recorded.is_none() {
+        // Insert-if-absent, so two nodes first-booting under different settings cannot both record: the loser
+        // refuses and the winner's record stands.
+        let won = store.claim_identity_mode(want).map_err(io)?;
+        if won != want {
+            return Err(mode_claim_lost(won, want));
+        }
+    } else if recorded != Some(want) {
+        store.put_identity_mode(want).map_err(io)?;
+    }
+    Ok(boot)
+}
+
+fn mode_mismatch(was: IdentityMode, want: IdentityMode) -> String {
+    format!(
+        "identity mode: this store's data was written under the {was} identity mode, but RESTACT_IDENTITY_DISCLOSE_REAL asks for {want}. \
+         Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the server and run \
+         `restactd identity-key mode {want}`, which changes every identifier verbs read.",
+        was = was.as_str(),
+        want = want.as_str(),
+    )
+}
+
+/// The store may hold no data, so this does not say anything was written under the winner's mode.
+fn mode_claim_lost(won: IdentityMode, want: IdentityMode) -> String {
+    format!(
+        "identity mode: another node recorded the {won} identity mode first, but RESTACT_IDENTITY_DISCLOSE_REAL asks for {want}. \
+         Set RESTACT_IDENTITY_DISCLOSE_REAL to match (on is real, off is pairwise), or stop the servers and run \
+         `restactd identity-key mode {want}`.",
+        won = won.as_str(),
+        want = want.as_str(),
+    )
+}
+
+fn resolve_key_rows(store: &dyn crate::store::Store, data: bool, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {
     let io = |e: std::io::Error| format!("identity key: {e}");
-    let data = store.holds_data().map_err(io)?;
     // A key file that fails its checks refuses in every row, disclosing or not.
     let loaded = store.load_identity_key().map_err(io)?;
     if !data {

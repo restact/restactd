@@ -279,7 +279,7 @@ function invoke(input) {
 Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB and declares a 160 MiB linear-memory maximum, so a `mem_mb` above 160 has no further effect for a JavaScript verb.
 
 - A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
-- A script that allocates past the heap cap fails with `script-error` and `Error: out of memory`.
+- A script that allocates past the heap cap fails with `507` and `restact_code: memory-limit`, whether or not the heap was lowered for the call. A script that catches the failure and returns normally still succeeds. Raising `mem_mb` does not raise the 24 MiB heap.
 - Wall-clock overruns are `504`; memory overruns at the sandbox level are `507`.
 
 Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)). The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.

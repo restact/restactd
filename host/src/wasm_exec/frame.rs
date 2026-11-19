@@ -301,9 +301,15 @@ mod tests {
         for (who, src) in [("js-runner", JS), ("py-runner", PY), ("gate_guest_codes", include_str!("../wasm_exec.rs"))] {
             assert!(src.contains(forged), "{who} must word a forged host code as the other two do");
         }
+        // The counting allocator owns the cap; QuickJS's own limit would refuse first, unrecorded.
+        let code_lines = || JS.lines().map(str::trim).filter(|l| !l.starts_with("//"));
         assert!(
-            JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(heap);")),
-            "js-runner must size the QuickJS heap from new_runtime's heap argument"
+            code_lines().any(|l| l.contains("Runtime::new_with_alloc(") && l.contains("heap")),
+            "js-runner must build the QuickJS runtime on an allocator sized from new_runtime's heap argument"
+        );
+        assert!(
+            !code_lines().any(|l| l.contains("set_memory_limit(")),
+            "js-runner must not set QuickJS's own memory limit: a refusal there leaves no record"
         );
         for call in [
             "run_with_limits(script, input, max_ticks, SCRIPT_HEAP_BYTES)",

@@ -10,6 +10,8 @@ sources:
   - path: host/src/compile_cache/slots.rs
   - path: host/src/compile_cache/markers.rs
   - path: host/src/boot.rs
+  - path: host/src/confine.rs
+  - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -20,6 +22,7 @@ sources:
   - path: host/src/webhook_replay.rs
   - path: host/src/webhook_replay_fs.rs
   - path: spec/decisions/0019-process-isolation-backend.md
+  - path: spec/decisions/0177-worker-confinement-under-process-isolation.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
   - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
   - path: scripts/isolation-test.sh
@@ -72,6 +75,28 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `process_exec.rs` fails on any environment name a worker-path module reads that is neither allowlisted, handed
   over nor listed as parent-only with a reason.
 
+  **A worker's confinement** (ADR-0177, `confine.rs`, `confine/socket_filter.rs`) is decided once at boot and handed
+  to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
+  `Undecided`, which a worker refuses, so an embedder that never decides gets no unconfined worker. Boot builds the plan from
+  the configuration (`boot::plan_worker_confinement`): the store directory `<data-dir>/store` or, on PostgreSQL, the URL's port
+  plus the resolver, TLS and password files it names; the compile-cache root; the binary a worker re-execs as its compile
+  child; the system library paths; `/proc` read-only; `/dev/null` and `/dev/urandom`. A secret path (the secrets files,
+  the cache key file, `identity.key` and `identity.key-id` at the data-directory root) under any of those grants refuses
+  boot. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
+  refuses, `best-effort` drops the socket filter and then the whole plan with a warning, `off` skips all of it. The boot
+  line names the Landlock ABI, the rights that are on and what stays open.
+
+  A worker runs this sequence while it is still single-threaded: `PR_SET_PDEATHSIG`, `oom_score_adj` 1000 (written
+  first, since a non-dumpable process cannot write its own), non-dumpable, reading the request, a strict check that its
+  parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
+  `socket()` filter on every thread. The
+  data-directory lock is close-on-exec, like every descriptor the server opens, and startup marks every inherited
+  descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
+  filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
+  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
+  killed by the filter's architecture check, which no code in the worker reaches. The compile child a worker spawns gets
+  its own domain from the same decision (`worker_child_domain`; see [compile-cache](compile-cache.md)).
+
   **A worker's cache-miss compile** runs in the memory-capped compile child, never in the worker. The parent hands
   the worker its resolved compile limits, the pool size, its instance id and the request's deadline in `WireRequest`
   (`compile`), and the worker's own environment decides none of it: `worker_command` starts from an empty
@@ -84,6 +109,14 @@ execution. Two implementations exist, and **every observable behavior must hold 
   tuple's hex, with the in-process cache's lifetimes. A boot removes another instance's directories only when its
   `alive` lock is free and the file is more than a minute old. Hosts that share a root therefore never share a pool
   (ADR-0164 D4; `compile_cache/{instance,slots,markers}.rs`).
+
+  **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
+  boot and builds the worker request in one place, which carries it as `WireRequest::loaded_components_max_bytes`
+  (512 MiB when the field is absent); the worker's environment allowlist does not name the variable, so a value the parent holds never reaches it. The worker
+  builds its cache from the wired value without the floor check, with one key (the request's principal), so the same
+  charge rule bounds what one request's tree keeps loaded. The parent itself retains only the pinned runners and the
+  data-plane hook trees (the writer's key), because `set_warm_on_deploy(false)` stops its deploy from loading an
+  upload it will not run; every invocation and capability-write hook runs in a worker (ADR-0168, `wasm_exec/pre_cache.rs`).
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
@@ -111,20 +144,31 @@ Binary object values are deleted when nothing references them. The `Store` trait
 `put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
 code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
-on Mem and PostgreSQL). A pin is `(scope, tree)`: the process scope, or in an isolation worker the
-`WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree pinned
-anything, and the parent releases the worker's whole scope after it reaps the worker on every exit
-class, because a killed worker cannot report what it wrote.
+on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
+files in `blobs/` and the store root). A pin is `(scope, tree)`: the process scope, or in an isolation
+worker the `WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree
+pinned anything. After it reaps the worker the parent releases the worker's whole scope on every exit class,
+because a killed worker cannot report what it wrote, and removes the worker's temp files after an exit
+that could have cut a write short (a kill, a signal death or a failed exit).
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
-  both derived, written under the index flock and rebuilt at boot. A live checkpoint creates
-  `store/locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
+  both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
+  before it removes the index entry, so a kill leaves an entry the parent's scope release still visits.
+  A worker killed inside a write leaves a `.tmp` file in `blobs/`, the store root (the object index and
+  the owner tallies) or `state/`. The parent removes a dead worker's temp files in `blobs/` and the root by
+  the pid in their name, and the boot pass removes the leftovers in all three. `state/` is cleaned at boot
+  only, so a leftover there waits for the next restart. A temp file that cannot be removed is a warning,
+  never a boot failure. A live checkpoint creates `store/locks/blob-reclaim.hold`, which every reclaim
+  path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
   advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
+  A release or the leader's pin prune deletes the pins and reclaims in one transaction, locking the
+  `blob_refs` rows first as a pin writer does, so a process killed part-way leaves its pins, never an
+  unpinned blob nothing visits again.
 - **Mem:** a `blob_meta` map under its mutex.
 
-Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+Every `Store` wrapper must forward the five methods; the trait has no defaults for them.
 
 **Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
 order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index
@@ -164,4 +208,4 @@ on stdin like the compile-cache key, never in the environment), `identity_disclo
 is absent when the host discloses, and the worker never loads it from the store. A request without these fields fails
 closed (`subject()` traps). The key is one 32-octet value per store (a `Mutex<Option<…>>` in Mem, `<data-dir>/identity.key`, beside
 `store/` because only the parent reads it, and `store/identity.key-id` on the filesystem, the `host_keys` rows on PostgreSQL). A store that
-holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set.
+holds data but has no key refuses to boot until `restactd identity-key create` runs or disclosure is set. The store also records the identity mode (`store/identity.mode`, a PostgreSQL `identity_mode` row); data written under a mode that differs from the configured one refuses until `restactd identity-key mode` runs.

@@ -29,8 +29,12 @@ writable, or without a working `flock`) refuses boot with a message naming the d
 host's slot and marker directories live there. This supersedes ADR-0172's "cache read-only ... compiles on each
 request" for isolation hosts; a host without isolation keeps that behavior.
 
+**Amended by [ADR-0177](0177-worker-confinement-under-process-isolation.md) (2026-11-17):** after it reads the request header and opens its own memory map, and before it reads the module, the compile child applies a Landlock domain that grants no path, in both executor modes (D8 there). It exits 8 when a required domain fails to apply and 9 when its memory map is unreadable.
+
 **No draft, `wit/`, x-restact schema, registry or discovery change.** Every response uses an
 existing code, and the ceiling is the host's resource policy, not something a client or a verb can ask for.
+
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** a reload that must compile, of a component the loaded-component cache let go, takes a deploy-class turn as one shared ring item, not the lazy priority class or single-flight leadership; a compile charged above twice the artifact cap is refused with the reason `charge`; and a worker takes its loaded-component bound from the request.
 
 ## Context
 

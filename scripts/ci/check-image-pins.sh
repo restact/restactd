@@ -14,27 +14,39 @@
 # ref Dependabot bumps: a literal FROM in a Dockerfile in a `docker` entry's directory, or a literal
 # `image:` in a compose file in a `docker-compose` entry's directory (not an ARG default, `COPY --from=`
 # or `# syntax=`, which Dependabot leaves alone). An image pinned only where Dependabot cannot look (a script, the
-# Makefile, a workflow) gets a FROM line in .github/image-pins/Dockerfile, the never-built tracker, so a
+# Makefile, a workflow) gets a FROM line in scripts/ci/image-pins/Dockerfile, the never-built tracker, so a
 # Dependabot bump of the tracker fails every copy left on the old tag or digest until it is updated.
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` after defaults are
 # resolved, a line carrying `# image-pin: local` (an image built earlier in the same job), and
 # scripts/ci/test-image-pins.sh (the self-test's own probes).
-# Usage: check-image-pins.sh [--fix] [ROOT] (either order). Exit 1 with `file:line: <ref>` per violation.
+# The tracker is not under .github/: GitHub refuses a Dependabot docker or docker-compose PR that writes there, so
+# an entry whose directory (literal or glob) lies under /.github is a violation too.
+# Usage: check-image-pins.sh [--fix | --list] [ROOT] (any order). Exit 1 with `file:line: <ref>` per violation; exit 2 on an
+# unknown option.
+# --list prints every unique pinned ref the scan sees as `name:tag@sha256:<digest> file:line` (the first place it occurs,
+# in path order) and runs no rule; check-image-pins-resolve.sh asks each ref's registry whether it is still served.
 # --fix (`make sync-image-pins`) first rewrites every copy that is not a tracked pin to the tracked ref of the same
 # image: the one with its tag if it has a tracked tag (a new digest), else the image's only tracked ref (a Dependabot
 # bump of tag and digest). A copy with no such ref (an untracked image, or a tag matching none of several tracked
 # tags) is left for a person. Then it checks as usual, so its exit status is the guard's.
 set -u
-fix=0 root=
+fix=0 list=0 root=
 for a in "$@"; do
-  if [ "$a" = --fix ]; then fix=1; else root="$a"; fi
+  case "$a" in
+    --fix) fix=1 ;;
+    --list) list=1 ;;
+    -*) echo "check-image-pins: unknown option '$a'" >&2; exit 2 ;;
+    *) root="$a" ;;
+  esac
 done
+[ "$fix$list" = 11 ] && { echo "check-image-pins: --fix and --list exclude each other" >&2; exit 2; }
 root="${root:-$(cd "$(dirname "$0")/../.." && pwd)}"
 py="$(cat <<'PY'
 import os, re, sys
 
 root = sys.argv[1]
 FIX = sys.argv[2] == "1"
+LIST = sys.argv[2] == "2"
 refs = []  # (rel, line, name:tag@digest) of every pinned ref
 sources = []  # (rel, text) of every Dockerfile and compose file, for the tracking rule
 SKIP_DIRS = {".git", "target", "node_modules", ".superpowers", ".claude", "fixtures", ".venv"}
@@ -199,6 +211,15 @@ for d, dirs, files in os.walk(root):
                 if MARK not in line:
                     pinned_tokens(rel, n, line, prose=True)
 
+if LIST:
+    first = {}
+    for rel, n, ref in refs:
+        if ref not in first or (rel, n) < first[ref]:
+            first[ref] = (rel, n)
+    for ref, (rel, n) in sorted(first.items()):
+        print(f"{ref} {rel}:{n}")
+    sys.exit(0)
+
 for nametag, ds in sorted(digests.items()):
     if len(ds) > 1:
         bad.append(f"{nametag}: {len(ds)} different digests (" + ", ".join(f"{w} {d[:19]}" for d, w in ds.items()) + ")")
@@ -217,7 +238,10 @@ def watched():
             eco = u.get("package-ecosystem")
             if eco in dirs:
                 for d in u.get("directories") or [u.get("directory", "/")]:
-                    dirs[eco].append(os.path.normpath(d.strip("/") or ".").split(os.sep))
+                    segs = os.path.normpath(d.strip("/") or ".").split(os.sep)
+                    if segs[0] == ".github":
+                        bad.append(f".github/dependabot.yml: {eco} directory {d} is under .github/ (GitHub refuses a Dependabot {eco} PR that writes under .github/)")
+                    dirs[eco].append(segs)
     except Exception as e:  # fail closed, but say why instead of a traceback
         bad.append(f".github/dependabot.yml: cannot read it for the tracking rule ({type(e).__name__}: {e})")
         return None
@@ -245,7 +269,7 @@ if is_watched is not None:
         name = ref.split("@", 1)[0].rsplit(":", 1)[0]
         others = sorted({t.split("@", 1)[0] for t in tracked if t.split("@", 1)[0].rsplit(":", 1)[0] == name})
         why = (f"Dependabot tracks {', '.join(others)}; `make sync-image-pins` updates the copies" if others
-               else "no file Dependabot watches carries it; add a FROM line to .github/image-pins/Dockerfile")
+               else "no file Dependabot watches carries it; add a FROM line to scripts/ci/image-pins/Dockerfile")
         bad.append(f"{rel}:{n}: {ref.split('@', 1)[0]} is not a tracked pin ({why})")
         same = sorted({t for t in tracked if t.split("@", 1)[0] == ref.split("@", 1)[0]})
         cands = sorted({t for t in tracked if t.split("@", 1)[0].rsplit(":", 1)[0] == name})
@@ -292,5 +316,6 @@ if bad:
 print("check-image-pins: ok")
 PY
 )"
+if [ "$list" = 1 ]; then exec python3 -I -c "$py" "$root" 2; fi
 if [ "$fix" = 1 ]; then python3 -I -c "$py" "$root" 1 || exit; fi
 exec python3 -I -c "$py" "$root" 0

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 
+use crate::identity::IdentityMode::{self, Pairwise, Real};
 use crate::identity::{claims_from, disclose_real_from, key_id, pairwise, resolve_boot_key};
 use crate::store::*;
 
@@ -270,6 +271,174 @@ fn a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data() {
     }
 }
 
+// ---- D3: the recorded identity mode ---------------------------------------------------------------
+
+fn mode_of(disclose: bool) -> IdentityMode {
+    if disclose { Real } else { Pairwise }
+}
+
+/// A store with the data, the matching key and id, and the recorded mode a cell names. Mem and Fs both run
+/// every cell; the tempdir is returned so the Fs root outlives the store.
+fn mode_stores(data: bool, recorded: Option<IdentityMode>) -> Vec<(&'static str, Box<dyn Store>, Option<tempfile::TempDir>)> {
+    let fs_dir = tempfile::tempdir().unwrap();
+    let stores: Vec<(&'static str, Box<dyn Store>, Option<tempfile::TempDir>)> = vec![
+        ("mem", Box::new(MemStore::new()), None),
+        ("fs", Box::new(FsStore::open(fs_dir.path()).unwrap()), Some(fs_dir)),
+    ];
+    for (_, s, _) in &stores {
+        if data {
+            s.put_attrs("things/1", &attrs()).unwrap();
+            s.put_identity_key(&K, false).unwrap();
+            s.put_identity_key_id(&key_id(&K)).unwrap();
+        }
+        if let Some(m) = recorded {
+            s.put_identity_mode(m).unwrap();
+        }
+    }
+    stores
+}
+
+#[test]
+fn boot_with_no_data_writes_the_configured_mode_whatever_was_recorded() {
+    for recorded in [None, Some(Pairwise), Some(Real)] {
+        for disclose in [false, true] {
+            for (what, store, _keep) in mode_stores(false, recorded) {
+                let cell = format!("{what}, recorded {recorded:?}, disclose={disclose}");
+                resolve_boot_key(store.as_ref(), disclose, &FRESH).unwrap_or_else(|e| panic!("{cell}: an empty store flips freely: {e}"));
+                assert_eq!(store.identity_mode().unwrap(), Some(mode_of(disclose)), "{cell}: the configured mode is recorded");
+            }
+        }
+    }
+}
+
+#[test]
+fn boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs() {
+    for disclose in [false, true] {
+        for (what, store, _keep) in mode_stores(true, None) {
+            let cell = format!("{what}, disclose={disclose}");
+            let got = resolve_boot_key(store.as_ref(), disclose, &FRESH).unwrap_or_else(|e| panic!("{cell}: a store from before the mode runs: {e}"));
+            assert_eq!(*got.key.expect("the key is held"), K, "{cell}");
+            assert_eq!(store.identity_mode().unwrap(), Some(mode_of(disclose)), "{cell}: the mode is learned");
+        }
+    }
+}
+
+#[test]
+fn boot_with_data_and_no_key_or_mode_while_disclosing_runs_keyless_and_writes_real() {
+    // A store from before pairwise identity: data, no key, no id, no mode.
+    let dir = tempfile::tempdir().unwrap();
+    let stores: Vec<(&str, Box<dyn Store>)> = vec![("mem", Box::new(MemStore::new())), ("fs", Box::new(FsStore::open(dir.path()).unwrap()))];
+    for (what, store) in stores {
+        store.put_attrs("things/1", &attrs()).unwrap();
+        let got = resolve_boot_key(store.as_ref(), true, &FRESH).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(got.key.is_none(), "{what}: disclosing runs keyless");
+        assert_eq!(store.identity_mode().unwrap(), Some(Real), "{what}: the disclosing mode is recorded");
+    }
+}
+
+#[test]
+fn boot_with_data_and_the_matching_recorded_mode_runs_and_changes_nothing() {
+    for disclose in [false, true] {
+        for (what, store, _keep) in mode_stores(true, Some(mode_of(disclose))) {
+            let cell = format!("{what}, disclose={disclose}");
+            let got = resolve_boot_key(store.as_ref(), disclose, &FRESH).unwrap_or_else(|e| panic!("{cell}: {e}"));
+            assert_eq!(*got.key.expect("the key is held"), K, "{cell}");
+            assert!(!got.created, "{cell}");
+            assert_eq!(store.identity_mode().unwrap(), Some(mode_of(disclose)), "{cell}");
+        }
+    }
+}
+
+#[test]
+fn boot_with_data_and_a_different_recorded_mode_refuses_naming_both_modes_the_variable_and_the_command() {
+    for disclose in [false, true] {
+        for (what, store, _keep) in mode_stores(true, Some(mode_of(!disclose))) {
+            let cell = format!("{what}, disclose={disclose}");
+            let e = resolve_boot_key(store.as_ref(), disclose, &FRESH).err().unwrap_or_else(|| panic!("{cell}: a mode flip over data must refuse"));
+            assert!(e.contains("pairwise") && e.contains("real"), "{cell}: names both modes: {e}");
+            assert!(e.contains("RESTACT_IDENTITY_DISCLOSE_REAL"), "{cell}: names the variable: {e}");
+            assert!(e.contains("identity-key mode"), "{cell}: names the command: {e}");
+            assert!(e.contains("every") || e.contains("changes"), "{cell}: says the switch changes what verbs read: {e}");
+            no_key_bytes(&e);
+            assert_eq!(store.identity_mode().unwrap(), Some(mode_of(!disclose)), "{cell}: a refusal leaves the recorded mode");
+        }
+    }
+}
+
+#[test]
+fn the_mode_check_comes_before_the_key_rows() {
+    // A disclosing boot over a pairwise store whose key is gone refuses on the mode, not by running keyless.
+    let mut dirs = Vec::new();
+    for (what, store, _keep) in mode_stores(true, Some(Pairwise)) {
+        let lost: Box<dyn Store> = if what == "mem" {
+            let m = MemStore::new();
+            m.put_attrs("things/1", &attrs()).unwrap();
+            m.put_identity_key_id(&key_id(&K)).unwrap();
+            m.put_identity_mode(Pairwise).unwrap();
+            Box::new(m)
+        } else {
+            let d = tempfile::tempdir().unwrap();
+            let f = FsStore::open(d.path()).unwrap();
+            f.put_attrs("things/1", &attrs()).unwrap();
+            f.put_identity_key_id(&key_id(&K)).unwrap();
+            f.put_identity_mode(Pairwise).unwrap();
+            dirs.push(d);
+            Box::new(f)
+        };
+        let e = resolve_boot_key(lost.as_ref(), true, &FRESH).err().unwrap_or_else(|| panic!("{what}: a disclosing boot over a pairwise store must refuse"));
+        assert!(e.contains("identity-key mode"), "{what}: refuses on the mode: {e}");
+        assert!(!e.contains("missing"), "{what}: not on \"key lost\": {e}");
+
+        // A different key's id on record would refuse on the key rows; the mode comes first.
+        store.put_identity_key(&OTHER, true).unwrap();
+        let e = resolve_boot_key(store.as_ref(), true, &FRESH).err().unwrap_or_else(|| panic!("{what}: must refuse"));
+        assert!(e.contains("identity-key mode"), "{what}: refuses on the mode: {e}");
+        assert!(!e.contains("different identity key"), "{what}: not on the key rows: {e}");
+    }
+}
+
+#[test]
+fn a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_winners_record() {
+    for disclose in [false, true] {
+        let store = RacedStore::new();
+        // Another node records the other mode after this boot read "no record" and before it records its own.
+        *store.racing_mode.lock().unwrap() = Some(mode_of(!disclose));
+        let e = resolve_boot_key(&store, disclose, &FRESH).err().unwrap_or_else(|| panic!("disclose={disclose}: the loser must refuse"));
+        assert!(e.contains("pairwise") && e.contains("real") && e.contains("identity-key mode"), "disclose={disclose}: {e}");
+        assert!(e.contains("another node recorded") && !e.contains("written under") && !e.contains("changes every identifier"), "disclose={disclose}: the store may be empty: {e}");
+        assert_eq!(store.inner.identity_mode().unwrap(), Some(mode_of(!disclose)), "disclose={disclose}: the winner's record stands");
+    }
+}
+
+#[test]
+fn a_boot_that_races_a_node_of_the_same_mode_runs() {
+    let store = RacedStore::new();
+    *store.racing_mode.lock().unwrap() = Some(Pairwise);
+    resolve_boot_key(&store, false, &FRESH).unwrap_or_else(|e| panic!("the same mode is no conflict: {e}"));
+    assert_eq!(store.inner.identity_mode().unwrap(), Some(Pairwise));
+}
+
+#[test]
+fn a_malformed_mode_file_refuses_boot_with_and_without_data() {
+    for data in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        if data {
+            store.put_attrs("things/1", &attrs()).unwrap();
+            store.put_identity_key(&K, false).unwrap();
+            store.put_identity_key_id(&key_id(&K)).unwrap();
+        }
+        std::fs::write(dir.path().join("identity.mode"), b"real").unwrap();
+        resolve_boot_key(&store, true, &FRESH).unwrap_or_else(|e| panic!("data={data}: control, a good mode file boots: {e}"));
+        std::fs::write(dir.path().join("identity.mode"), b"sideways").unwrap();
+        let e = resolve_boot_key(&store, true, &FRESH).err().unwrap_or_else(|| panic!("data={data}: a malformed mode file must refuse"));
+        assert!(e.contains("identity"), "data={data}: {e}");
+        assert!(e.contains("identity-key mode"), "data={data}: the refusal names the repair command: {e}");
+        assert!(e.contains("pairwise") && e.contains("real"), "data={data}: and the two modes it takes: {e}");
+        assert_eq!(std::fs::read(dir.path().join("identity.mode")).unwrap(), b"sideways", "the bad file is left as found");
+    }
+}
+
 // ---- D3: holds_data is read before the key --------------------------------------------------------
 
 /// A store that, after its first read of data, key or key id, lets another node finish its own boot:
@@ -278,11 +447,13 @@ struct RacedStore {
     inner: Arc<MemStore>,
     armed: AtomicBool,
     fired: AtomicBool,
+    /// A mode another node records right after this store's first read of the mode.
+    racing_mode: std::sync::Mutex<Option<IdentityMode>>,
 }
 
 impl RacedStore {
     fn new() -> Self {
-        Self { inner: Arc::new(MemStore::new()), armed: AtomicBool::new(true), fired: AtomicBool::new(false) }
+        Self { inner: Arc::new(MemStore::new()), armed: AtomicBool::new(true), fired: AtomicBool::new(false), racing_mode: std::sync::Mutex::new(None) }
     }
     fn tick(&self) {
         if self.armed.swap(false, Ordering::SeqCst) {
@@ -316,9 +487,19 @@ impl Store for RacedStore {
     }
     fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        let r = self.inner.identity_mode();
+        if let Some(m) = self.racing_mode.lock().unwrap().take() {
+            self.inner.put_identity_mode(m).unwrap();
+        }
+        r
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
+    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<crate::identity::IdentityMode> { self.inner.claim_identity_mode(mode) }
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> { self.inner.put_blob(sha256, bytes) }
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()> { self.inner.put_data_blob(sha256, bytes, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(sha256) }

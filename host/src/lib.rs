@@ -36,7 +36,7 @@ pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Precondition
 pub use store::QueryObject;
 // The struct itself: bindgen's world alias cannot carry a doc comment.
 pub use wasm_exec::rest_act::plugin::types::InvocationError;
-pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, SubjectForm, VerbKind};
 
 pub(crate) use executors::Executor;
 
@@ -71,6 +71,7 @@ mod compile_cache;
 // The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
 #[allow(dead_code)]
 mod compile_child;
+mod confine;
 mod coordinator;
 mod data_plane;
 mod datadir_lock;
@@ -452,7 +453,7 @@ pub fn run_default() -> Result<(), BootError> {
 ///         "feed:candidates",
 ///         NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
 ///         Arc::new(|ctx: &mut NativeCtx| {
-///             let _subject = ctx.subject();
+///             let _subject = ctx.subject()?;
 ///             Ok(b"[]".to_vec())
 ///         }),
 ///     )
@@ -471,11 +472,35 @@ pub fn run_default() -> Result<(), BootError> {
 ///     Err(e) => e.into(),
 /// };
 /// ```
+///
+/// # Inherited descriptors
+///
+/// `run` first marks every descriptor numbered 3 or higher close-on-exec, so a worker, the compile child and the
+/// boot probe child do not inherit one. A descriptor the embedder opened without `FD_CLOEXEC` on purpose, for a
+/// child of its own to inherit, is re-marked and no longer inherited. If neither `close_range` nor the descriptor
+/// directory walk works, `run` refuses to start in every executor mode, because the compile child runs untrusted
+/// modules in all of them.
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
+    // Idempotent after `main`'s own call (ADR-0177).
+    #[cfg(unix)]
+    if let Err(e) = restact_cwasm::inherited_fds::mark_inherited_fds_cloexec() {
+        return Err(BootError::refused(e.to_string()));
+    }
     // The compile child (ADR-0164) is this binary re-executed with the marker: it sets its limits
     // before it reads the module, so nothing else may run first.
     if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
         crate::compile_child::child_main();
+    }
+    // The confinement boot probe (ADR-0177) is this binary re-executed to apply a plan and report; like the
+    // compile child it runs before anything can start a thread.
+    if std::env::var_os(crate::confine::PROBE_MARKER).is_some() {
+        crate::confine::probe_child_main();
+    }
+    // A worker dies with the server that spawned it, so none outlives it and writes the store after a new
+    // server took the directory (ADR-0125 D1). First thing: the kernel's kill follows the parent from here on,
+    // and the worker checks it is still the same parent once its request names it (`worker.rs`).
+    if crate::telemetry::is_worker() {
+        crate::confine::die_with_parent();
     }
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.

@@ -84,6 +84,8 @@ throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
   if [ -r /sys/fs/cgroup/cpu.stat ]; then awk '/^nr_throttled/{a=$2} /^throttled_usec/{b=$2} END{print a+0, b+0}' /sys/fs/cgroup/cpu.stat; else echo "0 0"; fi
 }
 HAVE_CG=0; [ -r /sys/fs/cgroup/cpu.stat ] && HAVE_CG=1
+# shellcheck source=scripts/ci/memory-counters.sh
+. ./scripts/ci/memory-counters.sh
 
 # --wait is util-linux's; a setsid without it (or none) leaves the entry in the runner's group and only the port is reaped.
 SETSID=""; if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then SETSID="setsid --wait"; fi
@@ -111,8 +113,8 @@ reap_entry_group() {
   for pid in $left; do echo "lanes: reaping leaked restactd pid $pid (process group $g)"; kill -KILL "$pid" 2>/dev/null; done
 }
 
-run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}
-  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q tp
+run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem when it failed
+  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q tp mem=""
   p="$(eff_port "$lane")"; mkdir -p "$d/tmp"
   read -r a0 b0 <<<"$(throttle)"; t0=$SECONDS
   if [ "$STREAM" = 1 ]; then
@@ -134,11 +136,16 @@ run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}
     else echo "FAIL lanes.sh: $lab was killed after ${t1}s (rc=$rc; OOM or an outside signal, not the ${TMO}s timeout)" | tee -a "$d/$lab.log"; fi
   fi
   read -r a b <<<"$(throttle)"
+  # Taken as the entry ends, before its ports are cleaned: a host the kernel killed shows here as oom_kill.
+  if [ "$rc" != 0 ]; then
+    mem="(memory: $(memory_counters))"; echo "$mem" >"$d/$lab.mem"; echo "lanes.sh: $lab failed $mem" >>"$d/$lab.log"
+    mem=" $mem"
+  fi
   echo "$rc" >"$d/$lab.rc"; echo "$t1" >"$d/$lab.secs"; echo "$((a - a0)) $(((b - b0) / 1000))" >"$d/$lab.thr"
   for q in "$p" $((p+1)) $((p+2)) $((p+3)); do
     ( RESTACT_TEST_PORT="$q"; . ./scripts/lib/test-host.sh; test_host_kill_port "$q" ) >>"$d/$lab.log" 2>&1 || true
   done
-  printf '[%s] %s %s %s\n' "$lane" "$lab" "$([ "$rc" = 0 ] && echo PASS || echo "FAIL(rc=$rc)")" "$(mins "$t1")"
+  printf '[%s] %s %s %s%s\n' "$lane" "$lab" "$([ "$rc" = 0 ] && echo PASS || echo "FAIL(rc=$rc)")" "$(mins "$t1")" "$mem"
 }
 
 run_lane() { local i; for ((i=0; i<N; i++)); do if [ "${LANE[$i]}" = "$1" ] && [ -z "${STATUS[$i]}" ]; then run_entry "$i"; fi; done; return 0; }
@@ -172,6 +179,7 @@ for ((i=0; i<N; i++)); do
   else res="FAIL(rc=$r)"; nfail=$((nfail+1)); fi
   hdr="[$lane] $lab $res $(mins "$s")"
   thr="n/a"; if [ "$HAVE_CG" = 1 ]; then thr="$nt periods / ${tu} ms"; hdr="$hdr (cpu throttled: $thr)"; fi
+  [ -s "$d/$lab.mem" ] && hdr="$hdr $(cat "$d/$lab.mem")"
   sumrows="$sumrows| $lane | $lab | $res | $(mins "$s") | $thr |"$'\n'
   if [ "$res" = SKIP ]; then echo "$hdr (gated off)"; continue; fi
   if [ "$STREAM" = 0 ]; then

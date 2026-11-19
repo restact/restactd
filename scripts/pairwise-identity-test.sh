@@ -10,13 +10,18 @@
 #       two callers; discovery advertises identity-subject-kind and object-set-subject, not identity-real;
 #   (3) boot over data refuses by case, naming the remedy, and each remedy works: never had a key (run
 #       `identity-key create`), lost (put the key back), differs (put the matching key back);
+#   (3b) the store records its identity mode: a boot whose RESTACT_IDENTITY_DISCLOSE_REAL disagrees over data refuses
+#       naming the command, and `restactd identity-key mode <pairwise|real>` (exit codes 0/1/2/3/6) switches it;
 #   (4) `restactd identity-key create [--replace]` exit codes 0/1/2/3/6, and never printing the key;
 #   (5) a disclosing boot over data with no key runs keyless and advertises identity-real;
 #   (6) RESTACT_IDENTITY_CLAIMS: a listed claim reads, `sub` never does, and a value that names `sub` refuses boot;
 #   (7) a checkpoint carries the key id but not the key; restoring into a fresh directory then refuses (lost key)
 #       until the key is placed, after which the identifiers are the ones read before;
 #   (7b) an online reset keeps the key id: reset, checkpoint, restore beside a different key still refuses, the same key boots;
-#   (8) set-subject names the caller for a prop: matcher, which a pairwise subject written with set cannot do.
+#   (8) set-subject names the caller for a prop: matcher, which a pairwise subject written with set cannot do;
+#   (9) native verbs read what a guest reads (RESTACT_DEMO_NATIVE=1): the demo `sys:objects` answers the caller's
+#       pairwise identifier over owner `anonymous`, an uploaded verb that composes it never reads the real name,
+#       and a disclosing host answers the real name on both paths. Under ISO=1 the whole tree runs in the worker.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -174,6 +179,37 @@ matrix() {
     stop_host
   fi
 
+  say "($LABEL) native verbs read pairwise identifiers"
+  if [ "$HAVE_JS" = 1 ]; then
+    key_forms "$SEED/identity.key"
+    # D2's anonymous-owner message: five zero octets, then the subject.
+    want_anon() { printf '\0\0\0\0\0%s' "$1" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KF_HEX" -binary | b64url; }
+    WANT_A="$(want_anon alice)"
+    nat_subject() { sed -n 's/.*"subject":"\([^"]*\)".*/\1/p'; }
+    W="$(copy_dir "$SEED")"
+    runs "[$LABEL] host with the demo native verb" "$W" RESTACT_DEMO_NATIVE=1 || return 1
+    NAT_A="$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects" | nat_subject)"
+    [ -n "$NAT_A" ] && [ "$NAT_A" = "$WANT_A" ] && ok "[$LABEL] sys:objects answers alice's identifier over owner anonymous" || bad "[$LABEL] sys:objects subject is '$NAT_A', wanted '$WANT_A'"
+    [ "$NAT_A" != alice ] && ok "[$LABEL] sys:objects does not answer the real name" || bad "[$LABEL] sys:objects answered the real name"
+    case "$(curl -gs "$B/v1/sys:objects")" in *'"subject":null'*) ok "[$LABEL] control: an anonymous caller reads a null subject";; *) bad "[$LABEL] anonymous sys:objects subject is not null";; esac
+    COMP_SRC='function invoke(i){ return JSON.stringify({mine: caller.subject()||null, got: JSON.parse(compose("sys:objects",""))}); }'
+    [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer of sys:objects deployed by bob" || bad "[$LABEL] composer deploy failed"
+    got="$(read_as "$ALICE" pwnat:comp)"
+    case "$got" in *'"alice"'*|*alice*) bad "[$LABEL] a composer read the real name through sys:objects: $got";; *) ok "[$LABEL] a composer of sys:objects never reads the real name";; esac
+    cs="$(printf '%s' "$got" | sed -n 's/.*"got":{[^}]*"subject":"\([^"]*\)".*/\1/p')"
+    [ -n "$cs" ] && [ "$cs" = "$WANT_A" ] && ok "[$LABEL] the composed native answers alice's identifier over owner anonymous" || bad "[$LABEL] composed subject '$cs', wanted '$WANT_A': $got"
+    mine="$(printf '%s' "$got" | sed -n 's/.*"mine":"\([^"]*\)".*/\1/p')"
+    [ -n "$mine" ] && [ "$mine" != "$cs" ] && ok "[$LABEL] the composer's own identifier differs from the native's" || bad "[$LABEL] composer mine='$mine' native='$cs'"
+    stop_host
+    W="$(copy_dir "$SEED")"
+    ctl "$W" identity-key mode real; want_rc "[$LABEL] the native cell's copy switched to real" 0
+    runs "[$LABEL] a disclosing host with the demo native verb" "$W" RESTACT_DEMO_NATIVE=1 RESTACT_IDENTITY_DISCLOSE_REAL=1 || return 1
+    case "$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects")" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: sys:objects answers the real name";; *) bad "[$LABEL] disclosing: sys:objects did not answer alice";; esac
+    [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer deployed on the disclosing host" || bad "[$LABEL] disclosing composer deploy failed"
+    case "$(read_as "$ALICE" pwnat:comp)" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: the composed native answers the real name";; *) bad "[$LABEL] disclosing: the composed native did not answer alice";; esac
+    stop_host
+  fi
+
   say "($LABEL) boot over data refuses by case, and each remedy works"
   W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"
   refuses "[$LABEL] never had a key" 'has never had an identity key' "$W"
@@ -190,6 +226,7 @@ matrix() {
   ctl "$W2" identity-key create --replace; want_rc "[$LABEL] lost key: identity-key create --replace" 0
   runs "[$LABEL] boots after the lost-key --replace" "$W2"; stop_host
   W3="$(copy_dir "$W")"
+  ctl "$W3" identity-key mode real; want_rc "[$LABEL] lost key: switch the store to real, which needs no key" 0
   runs "[$LABEL] lost key + RESTACT_IDENTITY_DISCLOSE_REAL=1 runs keyless" "$W3" RESTACT_IDENTITY_DISCLOSE_REAL=1
   grep -qF 'the identity key is lost' "$LOG" && ok "[$LABEL] the lost-key disclosing boot warns" || bad "[$LABEL] no lost-key warning in the boot log"
   stop_host
@@ -209,7 +246,40 @@ matrix() {
   W="$(copy_dir "$SEED")"; chmod 644 "$W/identity.key"
   refuses "[$LABEL] a key file with group/other bits" 'identity key:' "$W"
   W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"; head -c 7 /dev/urandom > "$W/identity.key"; chmod 600 "$W/identity.key"
+  rm -f "$W/store/identity.mode"   # a store from before the mode, so the key file is what refuses
   refuses "[$LABEL] a key file of the wrong size refuses even when disclosing" 'identity key:' "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
+
+  say "($LABEL) the stored identity mode: a mismatched boot refuses, and the operator command switches it"
+  [ "$(tr -d '[:space:]' <"$SEED/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the first boot recorded identity.mode as pairwise" || bad "[$LABEL] identity.mode is missing or not pairwise"
+  W="$(copy_dir "$SEED")"
+  refuses "[$LABEL] a disclosing boot over a pairwise store refuses naming the command" 'identity-key mode' "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
+  grep -qF 'RESTACT_IDENTITY_DISCLOSE_REAL' "$LOG" && grep -qF pairwise "$LOG" && grep -qF real "$LOG" && ok "[$LABEL] the refusal names both modes and the variable" || bad "[$LABEL] the mode refusal lacks a mode or the variable: $(tail -3 "$LOG")"
+  runs "[$LABEL] control: the matching (pairwise) boot runs over it" "$W"; stop_host
+  ctl "$W" identity-key mode real; want_rc "[$LABEL] identity-key mode real over a pairwise store" 0
+  case "$CTL_OUT" in *identifier*) ok "[$LABEL] mode real says every identifier verbs read changes";; *) bad "[$LABEL] mode real does not warn: $CTL_OUT";; esac
+  key_forms "$W/identity.key"
+  case "$CTL_OUT" in *"$KF_HEX"*|*"$KF_B64"*|*"$KF_B64U"*) bad "[$LABEL] identity-key mode printed the key";; *) ok "[$LABEL] identity-key mode does not print the key";; esac
+  ctl "$W" identity-key mode real; want_rc "[$LABEL] mode real again changes nothing" 3
+  refuses "[$LABEL] a pairwise boot over a real store refuses naming the command" 'identity-key mode' "$W"
+  runs "[$LABEL] after the switch a disclosing boot runs" "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
+  case "$(discovery)" in *'"identity-real"'*) ok "[$LABEL] and discovery advertises identity-real";; *) bad "[$LABEL] discovery lacks identity-real after mode real";; esac
+  [ "$HAVE_JS" = 1 ] && { [ "$(read_as "$ALICE" pwid:who)" = alice ] && ok "[$LABEL] a verb reads the real subject after the switch" || bad "[$LABEL] a verb does not read the real subject after mode real"; }
+  ctl "$W" identity-key mode pairwise; want_rc "[$LABEL] mode pairwise while a server holds the directory" 6
+  stop_host
+  ctl "$W" identity-key mode pairwise; want_rc "[$LABEL] identity-key mode pairwise back" 0
+  runs "[$LABEL] after switching back a pairwise boot runs" "$W"
+  [ "$HAVE_JS" = 1 ] && { [ "$(read_as "$ALICE" pwid:who)" = "$ID_A" ] && ok "[$LABEL] the key was kept, so alice reads the identifier she read before" || bad "[$LABEL] alice's identifier changed across mode real and back"; }
+  stop_host
+  W="$(copy_dir "$SEED")"; rm -f "$W/store/identity.mode"
+  runs "[$LABEL] a store from before the mode boots and learns it" "$W"; stop_host
+  [ "$(tr -d '[:space:]' <"$W/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the boot wrote identity.mode" || bad "[$LABEL] the boot left no identity.mode"
+  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"
+  ctl "$W" identity-key mode real; want_rc "[$LABEL] mode real over a store with no key" 0
+  ctl "$W" identity-key mode pairwise; want_rc "[$LABEL] mode pairwise over a store with no key refuses" 1
+  case "$CTL_OUT" in *'identity-key create'*) ok "[$LABEL] and says to create a key first";; *) bad "[$LABEL] the refusal does not name identity-key create: $CTL_OUT";; esac
+  [ "$(tr -d '[:space:]' <"$W/store/identity.mode")" = real ] && [ ! -e "$W/identity.key" ] && ok "[$LABEL] the refusal changed nothing" || bad "[$LABEL] the refusal changed the mode or made a key"
+  ctl "$W" identity-key mode sideways; want_rc "[$LABEL] mode with an unknown mode is a usage error" 2
+  CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key mode real 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] mode on an in-memory host" 2
 
   say "($LABEL) identity-key create exit codes"
   W="$(copy_dir "$SEED")"; K0="$(od -An -tx1 "$W/identity.key" | tr -d ' \n')"
@@ -233,7 +303,7 @@ matrix() {
   CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key create 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] create on an in-memory host" 2
 
   say "($LABEL) a disclosing boot over data with no key"
-  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"
+  W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id" "$W/store/identity.mode"   # a store from before pairwise identity
   runs "[$LABEL] RESTACT_IDENTITY_DISCLOSE_REAL=1 runs keyless" "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
   case "$(discovery)" in *'"identity-real"'*) ok "[$LABEL] discovery advertises identity-real";; *) bad "[$LABEL] discovery lacks identity-real";; esac
   grep -q 'RESTACT_IDENTITY_DISCLOSE_REAL' "$LOG" && ok "[$LABEL] the boot log says identities are real" || bad "[$LABEL] no boot warning about disclosure"
@@ -263,10 +333,12 @@ matrix() {
   [ -n "$SNAP" ] && ok "[$LABEL] checkpoint taken ($SNAP)" || bad "[$LABEL] no snapshot in: $resp"
   stop_host
   [ -f "$W/snapshots/$SNAP/store/identity.key-id" ] && ok "[$LABEL] the snapshot carries identity.key-id" || bad "[$LABEL] snapshot lacks identity.key-id"
+  [ "$(tr -d '[:space:]' <"$W/snapshots/$SNAP/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the snapshot carries identity.mode" || bad "[$LABEL] snapshot lacks identity.mode"
   [ -n "$(find "$W/snapshots/$SNAP" -name identity.key 2>/dev/null)" ] && bad "[$LABEL] the snapshot carries the key" || ok "[$LABEL] the snapshot does not carry the key"
   R="$(fresh_dir)"
   ctl "$R" restore --from "$W/snapshots/$SNAP"; want_rc "[$LABEL] restore into a fresh directory" 0
   [ -f "$R/store/identity.key-id" ] && ok "[$LABEL] restore installed identity.key-id" || bad "[$LABEL] restore left no identity.key-id"
+  [ "$(tr -d '[:space:]' <"$R/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] restore installed identity.mode" || bad "[$LABEL] restore left no identity.mode"
   refuses "[$LABEL] the restored store with no key refuses (lost)" 'identity key that is missing' "$R"
   cp -p "$SEED/identity.key" "$R/identity.key"
   runs "[$LABEL] the restored store boots once the key is placed" "$R"
@@ -282,6 +354,7 @@ matrix() {
   code "[$LABEL] a write before the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"1"}' "$B/v1/rst/one"
   code "[$LABEL] POST /admin/reset" 200 -X POST -H "Authorization: Bearer $WIZ" "$B/admin/reset"
   [ -f "$W/store/identity.key-id" ] && ok "[$LABEL] the reset kept identity.key-id" || bad "[$LABEL] the reset removed identity.key-id"
+  [ "$(tr -d '[:space:]' <"$W/store/identity.mode" 2>/dev/null)" = pairwise ] && ok "[$LABEL] the reset kept identity.mode" || bad "[$LABEL] the reset removed identity.mode"
   code "[$LABEL] a write after the reset" 201 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"a":"2"}' "$B/v1/rst/two"
   resp="$(curl -gs -X POST -H "Authorization: Bearer $WIZ" "$B/admin/checkpoint")"
   SNAP="$(printf '%s' "$resp" | sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p')"

@@ -315,7 +315,7 @@ impl WasmtimeExecutor {
     /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
     /// once the object's lock is released.
     pub fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        fire_write_hook(&self.ctx, object_path, true, principal.subject.as_deref());
+        fire_write_hook(&self.ctx, object_path, true, principal);
     }
 
     /// The bus event of a creation made by [`Self::object_create_held`], recorded by the caller inside its
@@ -627,6 +627,7 @@ impl WasmtimeExecutor {
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
         // the lock; a non-reentrant std mutex). Then fire it under registrant authority
         // (ADR-0035/0039), best-effort.
+        let _key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
         on_object_delete(
             &self.ctx,
             object_path,
@@ -793,7 +794,8 @@ impl WasmtimeExecutor {
                                 .into(),
                         }
                     })?;
-                    self.ctx.registry.remove_exact(op, v);
+                    let (_, gone) = self.ctx.registry.remove_exact_gone(op, v);
+                    self.ctx.drop_unreferenced(gone);
                     // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
                     self.ctx.coordinator.notify_registry_change(&store_route);
                     let def_path = split_route(&store_route).0.to_string();
@@ -1119,7 +1121,7 @@ filled: delete and recreate the slot as the anchor owner"
         result?;
         // The lock is released BEFORE firing hooks — the same ordering
         // `write_object_props_pre` uses, for the same reentrancy reason.
-        fire_write_hook(&self.ctx, object_path, was_created, principal.subject.as_deref());
+        fire_write_hook(&self.ctx, object_path, was_created, principal);
         Ok(was_created)
     }
 
@@ -1163,6 +1165,7 @@ filled: delete and recreate the slot as the anchor owner"
         });
         match result {
             Ok(read_set) => {
+                let _key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
                 on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), read_set);
                 crate::secrets::audit("delete", object_path, principal.label(), "ok");
                 Ok(())
@@ -2259,7 +2262,7 @@ impl ExecCtx {
         // deployed (the common case, incl. host-initiated seeding). The triggering
         // subject rides in the payload for information only.
         if wrote {
-            fire_write_hook(self, object_path, was_created, principal.subject.as_deref());
+            fire_write_hook(self, object_path, was_created, principal);
         }
         Ok(was_created)
     }
@@ -2531,7 +2534,7 @@ impl ExecCtx {
         written?;
         // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
         // the object's lock.
-        fire_write_hook(self, path, created, principal.subject.as_deref());
+        fire_write_hook(self, path, created, principal);
         Ok(created)
     }
 
@@ -9035,7 +9038,7 @@ mod tests {
             name: "onDelete".into(),
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
-            late: None,
+            floor_gap: false,
             trimmed_to: 0,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
@@ -9127,8 +9130,8 @@ mod tests {
             }
             seen.len() as u64
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))
@@ -9401,8 +9404,8 @@ mod tests {
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))

@@ -328,8 +328,12 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 && !l.starts_with("compile cache: ")
                 // ADR-0144: the per-principal and anonymous in-flight caps, one boot line.
                 && !l.starts_with("wasm in-flight caps: ")
+                // The per-principal registration-write cap, one boot line.
+                && !l.starts_with("registration writes in flight per principal: ")
                 // ADR-0164: the compile ceiling's one boot line, printed by the parent at boot.
                 && !l.starts_with("compile ceiling: ")
+                // ADR-0168: the loaded-component bound's one boot line.
+                && !l.starts_with("loaded components: ")
                 // ADR-0165: the per-node request-body budget, one boot line.
                 && !l.starts_with("request-body budget: ")
                 // ADR-0169: the per-node response budget, one boot line.

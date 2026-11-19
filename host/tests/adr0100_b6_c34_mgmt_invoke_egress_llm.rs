@@ -746,10 +746,10 @@ const AUDIT_SITE_TABLE: &[site_pin::AuditSitePin] = &[
     },
     site_pin::AuditSitePin {
         file: "src/llm.rs",
-        anchor: "audit_line(connector, principal, requested_model, reservation, outcome)",
+        anchor: "audit_line(connector, principal, billed, requested_model, reservation, outcome)",
         level: "info",
         target: "restact.guest.audit.llm",
-        rest: "\"{}\", audit_line(connector, principal, requested_model, reservation, outcome)",
+        rest: "\"{}\", audit_line(connector, principal, billed, requested_model, reservation, outcome)",
     },
 ];
 

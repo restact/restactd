@@ -55,6 +55,15 @@ pub(crate) mod tree_deadline_tests;
 pub(crate) mod tree_deadline_hook_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
+/// The loaded-component charge holds against hostile component shapes.
+#[cfg(test)]
+pub(crate) mod component_charge_w1_tests;
+/// The charge ceiling at a deploy, the entry overhead and the old entry format.
+#[cfg(test)]
+pub(crate) mod compile_charge_ceiling_tests;
+/// The census sealed under the entry tag, `Refusal::Charge`, the open's admit and the real artifacts.
+#[cfg(test)]
+pub(crate) mod compile_charge_census_tests;
 #[cfg(test)]
 pub(crate) mod wasi_limits_tests;
 #[cfg(test)]
@@ -76,9 +85,20 @@ pub(crate) mod probe_deadline_tests;
 #[cfg(test)]
 pub(crate) mod compile_child_tests;
 #[cfg(test)]
+pub(crate) mod compile_child_domain_tests;
+#[cfg(test)]
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+/// The operator's log line for a deploy refused for its charge.
+#[cfg(test)]
+pub(crate) mod compile_charge_log_tests;
+/// An isolation parent's lazy compile re-checks the disk entry after its slot wait.
+#[cfg(test)]
+pub(crate) mod compile_lazy_recheck_tests;
+/// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
+#[cfg(test)]
+pub(crate) mod loaded_reload_tests;
 #[cfg(test)]
 pub(crate) mod compile_instance_tests;
 #[cfg(test)]
@@ -102,6 +122,9 @@ pub(crate) mod bootstrap_allowlist_tests;
 pub(crate) mod grants_tests;
 #[cfg(test)]
 pub(crate) mod schedule_delete_tests;
+#[cfg(test)]
+pub(crate) mod registration_blocking_tests;
+pub(crate) mod registration_churn_tests;
 #[cfg(test)]
 pub(crate) mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
@@ -128,6 +151,10 @@ pub(crate) mod replay_floor_prop_tests;
 pub(crate) mod replay_floor_bus_tests;
 #[cfg(test)]
 pub(crate) mod late_delivery_tests;
+#[cfg(test)]
+pub(crate) mod live_floor_tests;
+#[cfg(test)]
+pub(crate) mod live_lag_gap_tests;
 #[cfg(test)]
 pub(crate) mod late_verdict_tests;
 #[cfg(test)]
@@ -351,6 +378,10 @@ pub(crate) mod query_wall_tests;
 
 #[cfg(test)]
 pub(crate) mod store_query_deadline_tests;
+
+/// The worker confinement plan (ADR-0177): the pure ruleset plan, and a re-exec'd probe child under the real kernel domain.
+#[cfg(test)]
+pub(crate) mod confine_tests;
 
 /// ADR-0173: pairwise caller identity: derivation vectors, the key and its id, the boot matrix, the settings.
 #[cfg(test)]

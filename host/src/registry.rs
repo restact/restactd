@@ -223,6 +223,21 @@ thread_local! {
     static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// Remove the entries `pred` matches; whether any went, and their shas.
+fn take_where(w: &mut Vec<Entry>, pred: impl Fn(&Entry) -> bool) -> (bool, Vec<String>) {
+    let shas: Vec<String> = w.iter().filter(|e| pred(e)).map(|e| e.dv.sha256.clone()).collect();
+    w.retain(|e| !pred(e));
+    (!shas.is_empty(), shas)
+}
+
+/// Of `shas`, those no uploaded entry references (each once). A scan, not a counter: a removal already walks every entry.
+fn unreferenced(w: &[Entry], mut shas: Vec<String>) -> Vec<String> {
+    shas.sort();
+    shas.dedup();
+    shas.retain(|s| !w.iter().any(|e| !e.is_native && &e.dv.sha256 == s));
+    shas
+}
+
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
@@ -351,8 +366,9 @@ impl Registry {
 
     /// Deploy `verb` defined on object-path `object_path` (e.g. `docs/{id}`,
     /// `demo`, or `""` for an unbound verb at the service root). Replaces an
-    /// existing identical `(path, verb)` definition.
-    pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) {
+    /// existing identical `(path, verb)` definition. Returns the shas the replacement left
+    /// without a route.
+    pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) -> Vec<String> {
         let path = parse_pattern(object_path);
         let verb = verb.to_string();
         let is_native = dv.native.is_some();
@@ -362,19 +378,24 @@ impl Registry {
         // a native default COEXIST — resolution prefers the upload (ADR-0052).
         if let Some(floor) = RECONCILE_FLOOR.with(|c| c.get()) {
             if w.iter().any(|e| e.verb == verb && e.path == path && e.is_native == is_native && e.stamp > floor) {
-                return;
+                return Vec::new();
             }
             if !is_native
                 && self.tombs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.verb == verb && t.path == path && t.stamp > floor)
             {
-                return;
+                return Vec::new();
             }
         } else if !is_native {
             self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !(t.verb == verb && t.path == path));
         }
-        w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
+        let (_, mut replaced) = take_where(&mut w, |e| e.verb == verb && e.path == path && e.is_native == is_native);
+        // A native default holds no stored component.
+        if is_native {
+            replaced.clear();
+        }
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         w.push(Entry { path, verb, dv: Arc::new(dv), is_native, stamp });
+        unreferenced(&w, replaced)
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
@@ -702,23 +723,26 @@ impl Registry {
     /// literally (a concrete path becomes a literal pattern). Removes only the
     /// UPLOADED entry (management/data-plane DELETE never targets a native default,
     /// ADR-0052), so un-deploying an upload re-exposes the native default beneath it.
+    #[cfg(test)]
     pub fn remove_exact(&self, object_path: &str, verb: &str) -> bool {
-        let path = parse_pattern(object_path);
-        let mut w = self.inner.write_safe();
-        let before = w.len();
-        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native));
-        let removed = w.len() != before;
-        self.tombstone(path, verb.to_string());
-        removed
+        self.remove_exact_gone(object_path, verb).0
     }
 
-    /// [`remove_exact`](Self::remove_exact), except an uploaded entry written after `floor` stays.
-    pub fn remove_exact_unless_newer(&self, object_path: &str, verb: &str, floor: u64) -> bool {
+    /// [`remove_exact`](Self::remove_exact), also returning the shas no route references any more.
+    pub fn remove_exact_gone(&self, object_path: &str, verb: &str) -> (bool, Vec<String>) {
         let path = parse_pattern(object_path);
         let mut w = self.inner.write_safe();
-        let before = w.len();
-        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor));
-        w.len() != before
+        let (removed, shas) = take_where(&mut w, |e| e.verb == verb && e.path == path && !e.is_native);
+        self.tombstone(path, verb.to_string());
+        (removed, unreferenced(&w, shas))
+    }
+
+    /// [`remove_exact_gone`](Self::remove_exact_gone), except an uploaded entry written after `floor` stays.
+    pub fn remove_exact_unless_newer_gone(&self, object_path: &str, verb: &str, floor: u64) -> (bool, Vec<String>) {
+        let path = parse_pattern(object_path);
+        let mut w = self.inner.write_safe();
+        let (removed, shas) = take_where(&mut w, |e| e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor);
+        (removed, unreferenced(&w, shas))
     }
 
     /// Build a descriptor for a single resolved verb (for the `meta` property).

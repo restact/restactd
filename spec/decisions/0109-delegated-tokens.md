@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
-Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see the same frames in real form, not "what guest verbs see".
+Amended by [ADR-0173](0173-pairwise-caller-identity.md): D11's `actor()` returns the fixed string `delegated` unless the operator discloses (amended 2026-11-17), and native verbs see what guest verbs see (restored 2026-11-18; the real actor through `NativeCtx::real_actor()`).
 
 Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`.
 This is a change to the standard; the wire-level text lives in the Delegation draft (§Delegated tokens, which
@@ -564,6 +564,7 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
   ceiling and the root's, limit 14). No actor ceiling is added. `actor()` lets such a verb refuse an actor only
   where the agent cannot rewrite the verb (D11); under a write grant the agent can deploy its own elevated `llm`
   verb as the user, which is stamped (D6 c), so it stops with the grant but spends while the grant lives.
+  *Amended by ADR-0174: reserve and reconcile key on the subject the budget's owner reads (pairwise by default), not the real label.*
 - **Strict object binding** ([ADR-0030](0030-object-binding-modes.md)). The ancestor-ownership check is
   evaluated for the subject. The rollback exemption is unchanged, one reason `actor()` is structural only for
   verbs the subject cannot roll back (D11).

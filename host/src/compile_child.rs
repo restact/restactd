@@ -3,7 +3,7 @@
 //! compiled.
 //!
 //! The parent side is [`drive`] (spawn, feed, read, kill, reap, [`classify`]) and the
-//! [`CompileMode`] seam `compile_cache::load_component_with` takes. The child side is [`child_main`],
+//! [`CompileMode`] seam `compile_cache::load_component_under` takes. The child side is [`child_main`],
 //! entered first thing in `run()` when `RESTACT_COMPILE_CHILD` is set. The child sets its own limits
 //! before it reads a byte of the module, compiles through `compile_cache`'s one compile function, and
 //! writes one frame: the artifact sealed under a key made for this compile, a refusal, or a probe
@@ -31,9 +31,10 @@ use zeroize::Zeroizing;
 pub(crate) const CHILD_MARKER: &str = "RESTACT_COMPILE_CHILD";
 /// Rayon threads of a parallel compile. Fixed so the counted memory is the same on every node.
 pub(crate) const PARALLEL_THREADS: &str = "4";
-/// A sealed entry is `header (8) + tag (32) + artifact`.
-const ENTRY_OVERHEAD: u64 = 40;
-const REQUEST_MAGIC: &[u8; 6] = b"RACC1\n";
+/// A sealed entry is `header (8) + tag (32) + census length (2) + census (at most 1,024) + artifact`; every check of
+/// a sealed entry's length compares with the artifact cap plus this (ADR-0168).
+pub(crate) const ENTRY_OVERHEAD: u64 = 8 + 32 + 2 + 1024;
+const REQUEST_MAGIC: &[u8; 6] = b"RACC2\n";
 const RESPONSE_MAGIC: &[u8; 6] = b"RACR1\n";
 const MIB: u64 = 1 << 20;
 /// The child's main-thread stack, and the compile thread's.
@@ -51,7 +52,11 @@ const EXIT_WATCHDOG: i32 = 3;
 const EXIT_PARENT_GONE: i32 = 4;
 const EXIT_LIMIT: i32 = 5;
 const EXIT_PANIC: i32 = 6;
-const EXIT_MAPPING: i32 = 7;
+pub(crate) const EXIT_MAPPING: i32 = 7;
+/// The domain is `required` and the child could not apply it (ADR-0177).
+pub(crate) const EXIT_CONFINEMENT: i32 = 8;
+/// The child could not read its own memory map, so the uncounted-mapping check could not run.
+pub(crate) const EXIT_MAPS_UNREADABLE: i32 = 9;
 const EXIT_BAD_REQUEST: i32 = 1;
 
 const KIND_OK: u8 = 1;
@@ -105,6 +110,8 @@ pub(crate) enum Refusal {
     Engine,
     Artifact,
     Memory,
+    /// The component's census charge is over the ceiling, or its census could not be read (ADR-0168).
+    Charge,
 }
 
 impl Refusal {
@@ -115,6 +122,7 @@ impl Refusal {
             Refusal::Engine => 3,
             Refusal::Artifact => 4,
             Refusal::Memory => 5,
+            Refusal::Charge => 6,
         }
     }
 
@@ -125,6 +133,7 @@ impl Refusal {
             3 => Refusal::Engine,
             4 => Refusal::Artifact,
             5 => Refusal::Memory,
+            6 => Refusal::Charge,
             _ => return None,
         })
     }
@@ -387,7 +396,12 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
         driven.kill = Some(KillReason::Cancelled);
         return then(driven);
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // A test probe (debug builds only) reads the child's own stderr line, so the child writes to the server's.
+    #[cfg(debug_assertions)]
+    let child_stderr = if std::env::var_os(crate::worker::TEST_PROBE_VAR).is_some() { Stdio::inherit() } else { Stdio::null() };
+    #[cfg(not(debug_assertions))]
+    let child_stderr = Stdio::null();
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(child_stderr);
     #[cfg(test)]
     let injected = opts.seams.as_ref().and_then(|s| s.spawn_errno()).map(std::io::Error::from_raw_os_error);
     #[cfg(not(test))]
@@ -571,6 +585,9 @@ pub(crate) struct ChildConfig {
     parallel: bool,
     count_limit: Option<usize>,
     deadline: Duration,
+    #[cfg(debug_assertions)]
+    test_seam: Option<String>,
+    domain: ChildDomain,
 }
 
 impl ChildConfig {
@@ -583,7 +600,25 @@ impl ChildConfig {
             parallel: false,
             count_limit: None,
             deadline: Duration::from_secs(3600),
+            #[cfg(debug_assertions)]
+            test_seam: None,
+            domain: ChildDomain::BestEffort,
         }
+    }
+
+    /// How the child confines itself (ADR-0177).
+    pub(crate) fn domain(mut self, d: ChildDomain) -> Self {
+        self.domain = d;
+        self
+    }
+
+    /// Debug builds only: hands the child `RESTACT_TEST_COMPILE_CHILD=<v>`, so a test can reach a child failure a
+    /// healthy kernel never produces. A release build never reads the variable, since an environment variable must
+    /// not be able to switch a safety control off.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn test_seam(mut self, v: &str) -> Self {
+        self.test_seam = Some(v.to_string());
+        self
     }
 
     /// The running binary: on Linux the running inode, which still execs after an upgrade replaced the file.
@@ -629,6 +664,10 @@ impl ChildConfig {
         self.count_limit.map_or(0, |n| n as u64)
     }
 
+    pub(crate) fn domain_mode(&self) -> ChildDomain {
+        self.domain
+    }
+
     pub(crate) fn exe(&self) -> &std::path::Path {
         &self.exe
     }
@@ -644,13 +683,99 @@ impl ChildConfig {
     /// An empty environment plus the marker, so nothing of the host's reaches a process that parses
     /// attacker bytes.
     fn command(&self) -> Command {
-        child_command(&self.exe, self.parallel)
+        #[allow(unused_mut)]
+        let mut c = child_command(&self.exe, self.parallel);
+        #[cfg(debug_assertions)]
+        if let Some(v) = &self.test_seam {
+            c.env("RESTACT_TEST_COMPILE_CHILD", v);
+        }
+        c
     }
+}
+
+/// The compile child's own Landlock domain (ADR-0177): no path at all, only the descriptors it already holds, so even
+/// in-process, where no worker domain exists, an escaped compile cannot read the server's `/proc/<ppid>/environ`.
+/// Carried in the request header, never the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildDomain {
+    /// No domain.
+    Off,
+    /// Apply it when the kernel can; compile unconfined when it cannot.
+    BestEffort,
+    /// Apply it; a failure is fatal to the child.
+    Required,
+}
+
+impl ChildDomain {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            ChildDomain::Off => 0,
+            ChildDomain::BestEffort => 1,
+            ChildDomain::Required => 2,
+        }
+    }
+
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
+        Some(match b {
+            0 => ChildDomain::Off,
+            1 => ChildDomain::BestEffort,
+            2 => ChildDomain::Required,
+            _ => return None,
+        })
+    }
+}
+
+/// The child's domain for the boot line, so an operator sees when an in-process child runs unconfined: its mode and
+/// whether this kernel can apply it.
+pub(crate) fn describe_domain(d: ChildDomain, abi: Option<u32>) -> String {
+    let name = match d {
+        ChildDomain::Off => return "off".to_string(),
+        ChildDomain::BestEffort => "best-effort",
+        ChildDomain::Required => "required",
+    };
+    match abi {
+        Some(n) => format!("{name} (landlock abi {n})"),
+        None => format!("{name} (unavailable on this kernel)"),
+    }
+}
+
+/// `RESTACT_WORKER_CONFINEMENT` to the child's mode. Under isolation the child follows the variable, and an
+/// unset or unrecognised one is `required` (a junk value is refused at boot, a little after the host builds its own
+/// child config). In-process there is no worker to refuse on, so the child is best-effort and only an explicit
+/// `off` turns it off.
+pub(crate) fn child_domain(process_isolation: bool, variable: Option<&str>) -> ChildDomain {
+    match (process_isolation, variable) {
+        (_, Some("off")) => ChildDomain::Off,
+        (true, Some("best-effort")) => ChildDomain::BestEffort,
+        (true, _) => ChildDomain::Required,
+        (false, _) => ChildDomain::BestEffort,
+    }
+}
+
+/// The request `compile_in_child` sends for `module`.
+pub(crate) fn compile_request(cfg: &ChildConfig, key: &[u8; 32], module: &[u8]) -> Zeroizing<Vec<u8>> {
+    encode_request(&Request {
+        mode: Mode::Compile,
+        mem_bytes: cfg.memory_mb << 20,
+        cpu_seconds: cfg.cpu_seconds,
+        wall_ms: u32::try_from((u64::from(cfg.cpu_seconds) * 2 + 1) * 1000 + 5000).unwrap_or(u32::MAX),
+        count_limit: cfg.count_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+        parallel: cfg.parallel,
+        artifact_cap: cfg.artifact_cap,
+        key,
+        ppid: std::process::id(),
+        domain: cfg.domain,
+        module,
+    })
 }
 
 fn child_command(exe: &Path, parallel: bool) -> Command {
     let mut c = Command::new(exe);
     c.env_clear().env(CHILD_MARKER, "1");
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os(crate::worker::TEST_PROBE_VAR) {
+        c.env(crate::worker::TEST_PROBE_VAR, v);
+    }
     if parallel {
         c.env("RAYON_NUM_THREADS", PARALLEL_THREADS);
     }
@@ -665,11 +790,13 @@ pub(crate) struct CompileFailure {
     pub detail: String,
     /// How the child ended, for the log: `sig:N`, `exit:N`, or none when it was never reaped.
     pub status: Option<String>,
+    /// The measured charge of a [`Refusal::Charge`], when the refusal text carried it.
+    pub charge: Option<u64>,
 }
 
 impl CompileFailure {
     pub(crate) fn in_process(e: &dyn std::fmt::Display) -> Self {
-        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None }
+        CompileFailure { class: Class::Refused, reason: Some(Refusal::Engine), detail: format!("{e:#}"), status: None, charge: None }
     }
 }
 
@@ -690,6 +817,7 @@ struct Request<'a> {
     artifact_cap: u64,
     key: &'a [u8; 32],
     ppid: u32,
+    domain: ChildDomain,
     module: &'a [u8],
 }
 
@@ -709,6 +837,7 @@ fn encode_request(r: &Request<'_>) -> Zeroizing<Vec<u8>> {
     v.extend_from_slice(&r.artifact_cap.to_le_bytes());
     v.extend_from_slice(r.key);
     v.extend_from_slice(&r.ppid.to_le_bytes());
+    v.push(r.domain.byte());
     if matches!(r.mode, Mode::Compile) {
         v.extend_from_slice(&(r.module.len() as u32).to_le_bytes());
         v.extend_from_slice(r.module);
@@ -725,19 +854,7 @@ pub(crate) fn compile_in_child(
     opts: DriveOptions,
     handoff: impl FnOnce(Result<Vec<u8>, CompileFailure>) -> Result<wasmtime::component::Component, CompileFailure>,
 ) -> Result<wasmtime::component::Component, CompileFailure> {
-    let req = Request {
-        mode: Mode::Compile,
-        mem_bytes: cfg.memory_mb << 20,
-        cpu_seconds: cfg.cpu_seconds,
-        wall_ms: u32::try_from((u64::from(cfg.cpu_seconds) * 2 + 1) * 1000 + 5000).unwrap_or(u32::MAX),
-        count_limit: cfg.count_limit.map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
-        parallel: cfg.parallel,
-        artifact_cap: cfg.artifact_cap,
-        key,
-        ppid: std::process::id(),
-        module: bytes,
-    };
-    let input = encode_request(&req);
+    let input = compile_request(cfg, key, bytes);
     let (mem_mb, cpu_s, cap) = cfg.limits();
     drive_then(cfg.command(), &input, opts, |d| {
         let class = d.class();
@@ -759,6 +876,7 @@ pub(crate) fn compile_in_child(
 /// The caller-facing failure for `class`: the child's own message for a refusal, a fixed sentence that
 /// names the limit for a breach.
 pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64, status: Option<String>) -> CompileFailure {
+    let charge = (reason == Some(Refusal::Charge)).then(|| crate::wasm_exec::component_charge::charged_bytes(&msg)).flatten();
     let detail = match (class, reason) {
         (Class::Memory, _) => {
             format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mem_mb})")
@@ -769,11 +887,12 @@ pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb
         (Class::Refused, Some(Refusal::Artifact)) => {
             format!("the compiled component is larger than this host allows ({cap} bytes)")
         }
+        (Class::Refused, Some(Refusal::Charge)) => crate::wasm_exec::component_charge::ceiling_detail(crate::wasm_exec::component_charge::CEILING),
         (Class::Refused, _) => msg,
         (Class::Deadline | Class::Busy | Class::OomKilled, _) => "the host is busy compiling; retry later".to_string(),
         _ => "the host could not compile the component".to_string(),
     };
-    CompileFailure { class, reason, detail, status }
+    CompileFailure { class, reason, detail, status, charge }
 }
 
 // --------------------------------------------------------------------- probe
@@ -846,6 +965,7 @@ pub(crate) fn probe(exe: &Path, mode: ProbeMode) -> Result<ProbeReport, ProbeErr
         artifact_cap: 0,
         key: &key,
         ppid: std::process::id(),
+        domain: ChildDomain::Off,
         module: &[],
     };
     let input = encode_request(&req);
@@ -897,10 +1017,11 @@ struct Header {
     artifact_cap: u64,
     key: Zeroizing<[u8; 32]>,
     ppid: u32,
+    domain: ChildDomain,
 }
 
 fn read_header(stdin: &mut impl Read) -> Option<Header> {
-    let mut b = [0u8; 6 + 1 + 8 + 4 + 4 + 4 + 1 + 8 + 32 + 4];
+    let mut b = [0u8; 6 + 1 + 8 + 4 + 4 + 4 + 1 + 8 + 32 + 4 + 1];
     stdin.read_exact(&mut b).ok()?;
     if &b[..6] != REQUEST_MAGIC {
         return None;
@@ -917,6 +1038,7 @@ fn read_header(stdin: &mut impl Read) -> Option<Header> {
         2 => Mode::ProbeTight,
         _ => return None,
     };
+    let domain = ChildDomain::from_byte(b[72])?;
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&b[36..68]);
     Some(Header {
@@ -929,6 +1051,7 @@ fn read_header(stdin: &mut impl Read) -> Option<Header> {
         artifact_cap: u64_at(28),
         key,
         ppid: u32_at(68),
+        domain,
     })
 }
 
@@ -938,6 +1061,8 @@ pub(crate) const PANIC_OOM_MARKER: &str = "out of memory";
 /// The compile child's entry. It never returns: it exits with the frame written, or with a code the
 /// parent classifies (D1). stdout carries the frame and nothing else; every diagnostic is stderr.
 pub(crate) fn child_main() -> ! {
+    #[cfg(debug_assertions)]
+    crate::worker::print_fds_probe("compile child");
     std::panic::set_hook(Box::new(|info| {
         eprintln!("compile child panicked: {info}");
         // Cranelift's allocation failures surface as panics; they are the memory ceiling, not a crash.
@@ -1015,10 +1140,65 @@ fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
     Ok((baseline, oom))
 }
 
+/// The debug-only test seam `RESTACT_TEST_COMPILE_CHILD`. A release build is never steered by the environment.
+#[cfg(debug_assertions)]
+fn seam_value() -> Option<String> {
+    std::env::var("RESTACT_TEST_COMPILE_CHILD").ok()
+}
+
+#[cfg(not(debug_assertions))]
+fn seam_value() -> Option<String> {
+    None
+}
+
+fn seam(value: &str) -> bool {
+    seam_value().is_some_and(|v| v == value)
+}
+
+/// The child's own memory map, opened before the domain so the uncounted-mapping check can re-read it afterwards:
+/// Landlock mediates an `open`, not a `read`, and a descriptor names `/proc/self` as it is now (no pid to get wrong
+/// in a pid namespace, no inode to evict). A failure is kept and surfaces as a refusal when the check runs.
+#[cfg(target_os = "linux")]
+fn open_maps() -> std::io::Result<std::fs::File> {
+    std::fs::File::open("/proc/self/maps")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_maps() -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Restrict this process to the descriptors it already holds (ADR-0177): after the request is read the compile
+/// needs no path. stdio and the maps descriptor are open, `vm_data_kib` ran in `set_limits`, and threads, memory
+/// and `getrandom` need no file. Whatever else the compile probes for (`available_parallelism`'s cgroup files)
+/// degrades to a default. `Required` makes a failure fatal; `BestEffort` compiles unconfined, as a kernel without
+/// Landlock must still serve a development host.
+fn apply_domain(h: &Header) -> Result<(), i32> {
+    if h.domain == ChildDomain::Off {
+        return Ok(());
+    }
+    let applied = if seam("apply-fail") {
+        Err("compile child confinement: forced to fail by the test seam".to_string())
+    } else {
+        crate::confine::restrict_to_open_files()
+    };
+    match applied {
+        Err(e) if h.domain == ChildDomain::Required => {
+            eprintln!("{e}");
+            Err(EXIT_CONFINEMENT)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn run_child() -> Result<(), i32> {
     let mut stdin = std::io::stdin().lock();
     let h = read_header(&mut stdin).ok_or(EXIT_BAD_REQUEST)?;
     let (baseline, oom) = set_limits(&h)?;
+    // The map is opened first: once the domain is on, no path opens, and the maps check re-reads this descriptor.
+    let maps = open_maps();
+    // Still single-threaded: a domain covers only the calling thread and the threads it creates afterwards.
+    apply_domain(&h)?;
     let wall = u64::from(h.wall_ms);
     std::thread::Builder::new()
         .spawn(move || {
@@ -1043,15 +1223,21 @@ fn run_child() -> Result<(), i32> {
     // A spawned thread with an explicit stack: its stack is counted, the main thread's is not.
     let worker = std::thread::Builder::new()
         .stack_size(STACK_BYTES as usize)
-        .spawn(move || compile_and_reply(&h, &bytes))
+        .spawn(move || compile_and_reply(&h, &bytes, maps))
         .map_err(|_| EXIT_BAD_REQUEST)?;
     worker.join().unwrap_or(Err(EXIT_PANIC))
 }
 
-fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
+fn compile_and_reply(h: &Header, bytes: &[u8], maps: std::io::Result<std::fs::File>) -> Result<(), i32> {
     // Not locked across the compile: the panic hook writes to stdout from whichever thread panics.
     let mut out = std::io::stdout();
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
+    // `report-proc` or `report-proc:<port>` (which also tries a loopback TCP connect to that port).
+    if let Some(rest) = seam_value().as_deref().and_then(|v| v.strip_prefix("report-proc")) {
+        let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        write_refused(&mut out, Refusal::Engine, &proc_report(h.ppid, port, maps)).map_err(io)?;
+        return out.flush().map_err(io);
+    }
     if h.count_limit != 0 {
         if let Err((construct, msg)) = crate::wasm_exec::check_component_count(bytes, h.count_limit as usize) {
             let reason = if construct { Refusal::Construct } else { Refusal::Count };
@@ -1080,19 +1266,81 @@ fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
         return out.flush().map_err(io);
     }
     let key = CacheKey::from_bytes(&h.key[..]).map_err(|_| EXIT_BAD_REQUEST)?;
-    let sealed = restact_cwasm::seal(&key, &Fingerprint::of(&engine), &digest, &component).map_err(|_| EXIT_BAD_REQUEST)?;
+    // The same census-and-charge function the in-process compile runs.
+    let policy = crate::wasm_exec::component_charge::CensusPolicy::default();
+    let sealed = match restact_cwasm::seal(&key, &Fingerprint::of(&engine), &digest, &component, |artifact| {
+        policy.check_artifact(artifact).map(|c| c.encode())
+    }) {
+        Ok(s) => s,
+        Err(restact_cwasm::Error::Refused(msg)) => {
+            write_refused(&mut out, Refusal::Charge, &msg).map_err(io)?;
+            return out.flush().map_err(io);
+        }
+        Err(_) => return Err(EXIT_BAD_REQUEST),
+    };
     if sealed.len() as u64 > h.artifact_cap.saturating_add(ENTRY_OVERHEAD) {
         write_refused(&mut out, Refusal::Artifact, "").map_err(io)?;
         return out.flush().map_err(io);
     }
+    // A map the child cannot read is a refusal, never a pass: an artifact whose memory could not be checked must not
+    // ship, and a confined child that lost the file would otherwise skip the check silently.
     #[cfg(target_os = "linux")]
-    if let Some(line) = std::fs::read_to_string("/proc/self/maps").ok().and_then(|m| uncounted_mapping(&m)) {
-        eprintln!("compile used an uncounted mapping: {line}");
-        return Err(EXIT_MAPPING);
+    {
+        let read = if seam("maps-unreadable") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { read_maps(maps) };
+        let mut text = match read {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                eprintln!("compile child could not read its memory map: {e}");
+                return Err(EXIT_MAPS_UNREADABLE);
+            }
+        };
+        if seam("maps-uncounted") {
+            text.push_str("\n7f0000000000-7f0000001000 rw-s 00000000 00:00 0\n");
+        }
+        if let Some(line) = uncounted_mapping(&text) {
+            eprintln!("compile used an uncounted mapping: {line}");
+            return Err(EXIT_MAPPING);
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = maps;
     write_ok_header(&mut out, sealed.len() as u64).map_err(io)?;
     out.write_all(&sealed).map_err(io)?;
     out.flush().map_err(io)
+}
+
+/// The map's bytes, re-read from the start of the held descriptor. The kernel prints file paths raw, so the text is
+/// not necessarily UTF-8; the caller decodes lossily.
+fn read_maps(maps: std::io::Result<std::fs::File>) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = maps?;
+    f.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// What the child can still read and reach, for the debug-only `report-proc` seam. The map is read through the held
+/// descriptor, as the check does; the other two are path reads, which the domain closes.
+fn proc_report(ppid: u32, tcp_port: Option<u16>, maps: std::io::Result<std::fs::File>) -> String {
+    if !cfg!(debug_assertions) {
+        return String::new();
+    }
+    let state = |ok: bool| if ok { "allowed" } else { "denied" };
+    // `tcp=denied` only when the kernel refused with EACCES; a closed port is ECONNREFUSED, which still means the
+    // domain let the attempt through.
+    let tcp = tcp_port
+        .map(|port| match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => " tcp=denied",
+            _ => " tcp=allowed",
+        })
+        .unwrap_or("");
+    format!(
+        "environ={} maps={} status={}{tcp}",
+        state(std::fs::read(format!("/proc/{ppid}/environ")).is_ok()),
+        state(read_maps(maps).is_ok_and(|b| !b.is_empty())),
+        state(std::fs::read("/proc/self/status").is_ok()),
+    )
 }
 
 /// Try `PROBE_ALLOC` bytes in 64 KiB pieces, kept until the total is reached: brk on the main thread,

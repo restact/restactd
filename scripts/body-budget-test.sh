@@ -267,23 +267,23 @@ anon_host() {
 }
 AUTH() { printf 'hdr=Authorization: Bearer %s' "$1"; }
 
-# refuse_boot NAME VALUE... : the host must exit non-zero within 10 s with a line naming NAME.
+# refuse_boot NAME VALUE... : the host must exit non-zero (within 60 s, never serving) with a line naming NAME.
 refuse_boot() {
   local name="$1" val="$2" want_tail="${3:-}" pid rc=-1 d rl
   test_host_kill_port
   d="$(mktemp -d "${TMPDIR:-/tmp}/restact-body-budget-data.XXXXXX")"; rl="$WORK/refuse.log"
   env "$name=$val" RESTACT_DATA_DIR="$d" ./target/debug/restactd >"$rl" 2>&1 &
   pid=$!
-  for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || { wait "$pid"; rc=$?; break; }; sleep 0.1; done
+  test_host_wait_exit "$pid" 60 curl -sf -m 2 "$B/healthz" && rc=$TEST_HOST_EXIT
   if [ "$rc" = -1 ]; then
-    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; test_host_kill_port
-    bad "$name='$val' — the host booted instead of refusing"
+    test_host_kill_port
+    bad "$name='$val' — $(test_host_not_refused "$rl")"
   elif [ "$rc" = 0 ]; then
     bad "$name='$val' — exited 0"
-  elif ! grep -q "$name" "$rl"; then
+  elif ! grep -qF -- "$name=" "$rl"; then
     bad "$name='$val' — exit $rc but no line names the variable: $(tail -3 "$rl" | cut -c1-200)"
-  elif [ -n "$want_tail" ] && ! grep -q "$want_tail" "$rl"; then
-    bad "$name='$val' — the refusal does not say '$want_tail': $(grep "$name" "$rl" | head -1 | cut -c1-200)"
+  elif [ -n "$want_tail" ] && ! grep -F -- "$name=" "$rl" | grep -q "$want_tail"; then
+    bad "$name='$val' — the refusal does not say '$want_tail': $(grep -F -- "$name=" "$rl" | head -1 | cut -c1-200)"
   else
     ok "$name='$val' refuses boot (exit $rc)"
   fi

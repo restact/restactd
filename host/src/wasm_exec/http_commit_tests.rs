@@ -54,10 +54,10 @@ fn levels() -> [(&'static str, bool); 3] {
 pub(crate) fn rig_on(store: Arc<dyn crate::store::Store>, atomic: bool) -> Arc<WasmtimeExecutor> {
     let mut e = WasmtimeExecutor::new(store).expect("executor");
     e.set_atomic_invocation(atomic);
-    let component = crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
-    e.ctx.pre_cache.lock_safe().insert(SHA.to_string(), pre);
+    e.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     Arc::new(e)
 }
 
@@ -171,11 +171,11 @@ pub(crate) fn hook_guest(marker: &str) -> Vec<u8> {
 
 /// An `onChange` hook on `object` that records that it fired on `marker`.
 fn hook(e: &WasmtimeExecutor, object: &str, marker: &str) {
-    let component = crate::compile_cache::load_component(None, &e.ctx.engine, &hook_guest(marker)).expect("hook compiles");
+    let (component, _census) = crate::compile_cache::load_component(None, &e.ctx.engine, &hook_guest(marker)).expect("hook compiles");
     let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines the hook's import");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
     let sha = format!("http-commit-test:hook:{object}");
-    e.ctx.pre_cache.lock_safe().insert(sha.clone(), pre);
+    e.ctx.pre_cache.lock_safe().insert(&sha, pre, 0, &super::pre_cache::Key::Host);
     e.ctx.registry.insert(
         object,
         "onChange",
@@ -981,8 +981,8 @@ impl crate::events::EventTransport for Recording {
         l.push((t.to_string(), n.to_string()));
         l.len() as u64 + 100
     }
-    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-        (Vec::new(), 0)
+    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+        (Vec::new(), false)
     }
     fn replay_mark(&self) -> Option<(String, u64)> {
         Some(("e".to_string(), 9))

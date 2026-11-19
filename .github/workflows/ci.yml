@@ -228,6 +228,8 @@ jobs:
         run: make check-static-gates
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
+      - name: the image-pin resolve check and its --list mode (offline self-test)
+        run: make check-image-pins-resolve-test
       - name: no workflow step installs from the distro mirrors
         run: make check-no-apt-test
       - name: the docs build image matches the locked Playwright version
@@ -311,6 +313,8 @@ jobs:
         run: make check-loopback-publish check-loopback-publish-selftest
       - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
         run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+      - name: process-isolation scripts take the worker-confinement rule (+ self-test)
+        run: make check-confinement-default check-confinement-default-selftest
       - name: the release gate holds (no release profile sets debug-assertions)
         run: make check-release-gate
       - name: image scripts contract static check
@@ -581,6 +585,8 @@ jobs:
             ${{ runner.temp }}/lanes/*/*.log
             ${{ runner.temp }}/lanes/*/*.rc
             ${{ runner.temp }}/lanes/*/*.secs
+            ${{ runner.temp }}/lanes/*/*.mem
+            ${{ runner.temp }}/lanes/*/tmp/restact-*/*.log
           retention-days: 7
           if-no-files-found: ignore
       - name: cpu throttling probe (end)

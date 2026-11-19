@@ -289,6 +289,15 @@ impl Fx {
         false
     }
 
+    /// The `elev` probe's `subj` is neither bob's real name nor what the elevated frame sees as bob; a substring
+    /// check would not do, since a pairwise subject is a random token that can hold "bob".
+    fn assert_not_run_as_bob(&self, text: &str, ctx: &str) {
+        let v: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{ctx}: the probe answers JSON ({e}): {text}"));
+        let subj = v["subj"].as_str().unwrap_or_else(|| panic!("{ctx}: the probe names a subject: {text}"));
+        assert_ne!(subj, "bob", "{ctx}: an invoke does not run as bob: {text}");
+        assert_ne!(subj, self.pw("bob", "bob"), "{ctx}: an invoke does not run as bob: {text}");
+    }
+
     async fn invoke(&self, who: &str, route: &str) -> Resp {
         raw(&self.st, "POST", &format!("/v1/{}", enc(route)), Some(self.tok(who)), None, "").await
     }
@@ -1041,6 +1050,7 @@ impl Store for FailStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
@@ -1106,6 +1116,8 @@ impl Store for FailStore {
     fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
     fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
     fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -1305,6 +1317,7 @@ impl Store for ProbeStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> {
@@ -1411,6 +1424,8 @@ impl Store for ProbeStore {
     fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
     fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
     fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -1609,7 +1624,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         if rec.owner == "alice" {
             let inv = fx.invoke("carol", &elev).await;
             assert_eq!(inv.status, StatusCode::OK, "[{n}] {}", inv.text);
-            assert!(!inv.text.contains("bob"), "[{n}] an invoke must no longer run as bob: {}", inv.text);
+            fx.assert_not_run_as_bob(&inv.text, &format!("[{n}] after the reown"));
             let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
             assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] the old owner is refused manage: {}", put.text);
         }
@@ -1623,7 +1638,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
         assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] bob is refused after the retry: {}", put.text);
         let inv = fx.invoke("carol", &elev).await;
-        assert!(!inv.text.contains("bob"), "[{n}] and an invoke does not run as bob: {}", inv.text);
+        fx.assert_not_run_as_bob(&inv.text, &format!("[{n}]"));
     }
 }
 
@@ -1889,7 +1904,7 @@ async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &R
     let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
     assert_eq!(put.status, StatusCode::FORBIDDEN, "[{label}] bob is refused manage: {}", put.text);
     let inv = fx.invoke("carol", &elev).await;
-    assert!(!inv.text.contains("bob"), "[{label}] an invoke does not run as bob: {}", inv.text);
+    fx.assert_not_run_as_bob(&inv.text, &format!("[{label}]"));
 }
 
 // 41 (I1-residual b, store commits then errors)
@@ -2005,8 +2020,12 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     assert_eq!(put.status, StatusCode::FORBIDDEN, "bob is refused manage: {}", put.text);
     let retry = fx.op_reown(&fx.acme, false, false).await;
     assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
+    // The reown wrote back the record it read as legacy, which has no script binding, so the verb is refused and
+    // runs as nobody.
+    assert!(store.deployment(&elev).unwrap().unwrap().source_sha256.is_none(), "precondition: the stored record is the legacy one");
     let inv = fx.invoke("carol", &elev).await;
-    assert!(!inv.text.contains("bob"), "an invoke does not run as bob: {}", inv.text);
+    assert_eq!(inv.status, StatusCode::UNPROCESSABLE_ENTITY, "after the retry the scriptless verb is refused: {}", inv.text);
+    assert!(inv.text.contains("script frame"), "after the retry: refused for its missing script: {}", inv.text);
 }
 
 // 45 (m-b)

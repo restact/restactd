@@ -161,6 +161,17 @@ where
     hop_holding(permit, f).await
 }
 
+/// Run a registration store write on the blocking pool. A store call parks its thread (an fsync on the
+/// filesystem store, a database round trip on PostgreSQL), so it must never run on a runtime worker; the
+/// span and dispatcher cross into the closure like every other hop.
+pub(crate) async fn run_store_blocking<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    hop_holding((), f).await
+}
+
 /// The blocking hop, with `guard` held inside the closure until `f` ends.
 async fn hop_holding<G, F, R>(guard: G, f: F) -> Result<R, tokio::task::JoinError>
 where

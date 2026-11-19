@@ -42,7 +42,7 @@ fn http_surface() -> Vec<(&'static str, Vec<u8>)> {
 fn the_linker_defines_every_request_and_response_function() {
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new()) as Arc<dyn Store>).expect("executor");
     for (what, bytes) in http_surface() {
-        let component = crate::compile_cache::load_component(None, &exec.ctx.engine, &bytes).expect("fixture compiles");
+        let (component, _) = crate::compile_cache::load_component(None, &exec.ctx.engine, &bytes).expect("fixture compiles");
         if let Err(e) = exec.ctx.linker.instantiate_pre(&component) {
             panic!("the linker must define {what} with the signature wit/http.wit gives it: {e:#}");
         }
@@ -137,7 +137,7 @@ fn calls_set_status_then(after: &str) -> Vec<u8> {
 
 fn run(bytes: &[u8], fuel: u64) -> std::result::Result<Vec<u8>, InvokeError> {
     let (_store, exec) = super::store_read_fault_tests::setup_on(Arc::new(MemStore::new()));
-    let component = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
+    let (component, _) = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the linker defines response");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
     let state = super::store_read_fault_tests::frame(&exec, "alice");
