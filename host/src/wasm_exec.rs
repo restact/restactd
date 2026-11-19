@@ -6417,7 +6417,7 @@ impl WasmtimeExecutor {
     }
 
     /// This worker gets components from its parent over `ask` and opens them under `boot_key` (ADR-0180 D2); from
-    /// here it neither reads a blob for a load nor compiles.
+    /// here it neither reads a blob for a load nor compiles (D5: a compiling path answers `internal`).
     pub(crate) fn set_artifact_channel(&mut self, boot_key: restact_cwasm::CacheKey, ask: Arc<ArtifactAsk>) {
         let fp = restact_cwasm::Fingerprint::of(&self.ctx.engine);
         self.ctx.artifact = Some(Arc::new(ArtifactChannel { boot_key, fp, ask }));

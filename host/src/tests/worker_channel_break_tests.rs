@@ -86,20 +86,25 @@ def pump_in():
     except OSError:
         pass
 threading.Thread(target=pump_in, daemon=True).start()
-while True:
-    h = rd(p.stdout, 4)
-    if h is None:
-        break
-    body = rd(p.stdout, struct.unpack(">I", h)[0])
-    if body is None:
-        break
-    open(OUT + "/types.log", "a").write(str(body[0]) + "\n")
-    sys.stdout.buffer.write(h + body)
-    sys.stdout.buffer.flush()
-rc = p.wait()
-open(OUT + "/exit", "w").write(str(rc))
-sys.stdout.flush()
-os._exit(rc)
+# Every path ends in os._exit: interpreter shutdown with pump_in blocked on stdin aborts (a core dump).
+rc = 1
+try:
+    while True:
+        h = rd(p.stdout, 4)
+        if h is None:
+            break
+        body = rd(p.stdout, struct.unpack(">I", h)[0])
+        if body is None:
+            break
+        open(OUT + "/types.log", "a").write(str(body[0]) + "\n")
+        sys.stdout.buffer.write(h + body)
+        sys.stdout.buffer.flush()
+    rc = p.wait()
+    open(OUT + "/exit", "w").write(str(rc))
+except BaseException as e:
+    sys.stderr.write("proxy: %r\n" % (e,))
+finally:
+    os._exit(rc)
 "#;
 
 fn skip(reason: &str) {
