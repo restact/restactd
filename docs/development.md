@@ -8,7 +8,7 @@ How to build, run, test and extend restactd. If you are new to the code, read
 Rust is pinned to an exact version (currently 1.99.1). [`mise.toml`](../mise.toml) is the source
 of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
 target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
-in `Cargo.toml` is its major.minor; the Dockerfile builder stage's `rust:` tag and digest is the fourth site.
+in `Cargo.toml` is its major.minor; the `rust:` tag and digest of the Dockerfile's builder and runners stages (and `release/build.Dockerfile`'s) is the fourth site.
 `make check-toolchain-pin` fails if they disagree. To bump Rust, edit all four together and fix what the new clippy reports. CI installs the
 pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time setup:
 
@@ -176,7 +176,10 @@ black-box suite rather than reaching for a unit test that can't exist.
 ## Docker
 
 The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The builder compiles the
-host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
+host plus the example verbs. Both scripting-tier runners come from a stage that runs
+[`scripts/release/runners-inner.sh`](../scripts/release/runners-inner.sh), the same script and pins
+(`release/versions.env`, with a checksum-verified WASI SDK) as the release, so the image carries the
+release's runner bytes. The runtime image is a slim,
 non-root Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
 override it with the names clients use.
@@ -197,7 +200,8 @@ curl localhost:8080/healthz          # -> ok
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
 - Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them (on a kernel without Landlock, set `RESTACT_WORKER_CONFINEMENT=best-effort` so the process-isolation boot can start) and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The steps a maintainer follows to cut a release are in [Releasing](project/releasing.md).
-- The `Dockerfile` build above is for development, and it targets `linux/amd64`.
+- The `Dockerfile` build above is for development, and it targets `linux/amd64`. Its runners stage always builds as
+  amd64, so on an arm64 Linux host register amd64 emulation (binfmt with QEMU) first.
   [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs it on demand as a build and boot check; it publishes nothing.
   Released images are assembled from the release tarballs by [`release/image.Dockerfile`](../release/image.Dockerfile); see [Releasing](project/releasing.md).
 
