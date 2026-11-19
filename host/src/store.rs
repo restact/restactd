@@ -3509,9 +3509,6 @@ pub(crate) fn blob_oversize_error(sha256: &str, class: BlobClass, len: u64) -> i
 }
 
 /// The stored length of a blob refused as oversize, or `None` for any other error.
-// Production tells the cases apart by `is_blob_integrity_fault` alone; the marker is for tests and for a caller that
-// must treat oversize differently.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn blob_oversize_len(e: &io::Error) -> Option<u64> {
     e.get_ref().and_then(|inner| inner.downcast_ref::<BlobIntegrityFault>()).and_then(|f| f.oversize)
 }

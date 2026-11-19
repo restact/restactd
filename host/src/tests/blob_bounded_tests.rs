@@ -3,9 +3,6 @@
 //! Store cells (Mem, Fs; PostgreSQL is in `pg/blob_bounded_tests.rs`) pin `get_blob_bounded`: exactly `max` bytes is
 //! found, one more is `TooLarge` carrying the stored length, and the oversize file is refused unread. Caller cells
 //! record the `max` each read site passes, so a site that forgets its bound (or reads with `u64::MAX`) fails.
-//!
-//! The stored length is read through `Debug` (`too_large_len`), so this file compiles against a `TooLarge` with or
-//! without the length and a missing length fails the cell instead of the build.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashSet;
@@ -22,13 +19,6 @@ use crate::store::{
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
-
-/// The stored length a `TooLarge` carries, or `None` for any other answer (or a `TooLarge` without one).
-fn too_large_len(r: &BlobRead) -> Option<u64> {
-    let d = format!("{r:?}");
-    let rest = d.strip_prefix("TooLarge { len: ")?;
-    rest.strip_suffix(" }")?.parse().ok()
-}
 
 fn is_missing(r: &BlobRead) -> bool {
     matches!(r, BlobRead::Missing)
@@ -53,7 +43,7 @@ fn s1_edges(store: &dyn Store, root_fs_blob: Option<Plant<'_>>) {
     assert_eq!(found(store.get_blob_bounded(&sha, 10).unwrap()), Some(bytes.clone()), "exactly max bytes is found");
     assert_eq!(found(store.get_blob_bounded(&sha, 11).unwrap()), Some(bytes.clone()), "under max is found");
     let r = store.get_blob_bounded(&sha, 9).unwrap();
-    assert_eq!(too_large_len(&r), Some(10), "one byte over max is TooLarge carrying the stored length, got {r:?}");
+    assert!(matches!(r, BlobRead::TooLarge { len: 10 }), "one byte over max is TooLarge carrying the stored length, got {r:?}");
     assert!(is_missing(&store.get_blob_bounded(&sha256_hex(b"absent"), 10).unwrap()), "an absent hash is Missing");
     if let Some(plant) = root_fs_blob {
         // Bytes under a name they do not hash to, within max: damage, not Missing.
@@ -131,8 +121,7 @@ fn s2_an_oversize_fs_blob_is_refused_without_reading_it() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "the S2 child must exit 0: {:?}\n{text}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
     if text.contains("S2-NOLIMIT") {
-        eprintln!("SKIP S2: RLIMIT_AS could not be set");
-        return;
+        panic!("RLIMIT_AS could not be set, so the no-whole-read proof did not run");
     }
     let line = text.lines().find(|l| l.contains("S2-RESULT")).unwrap_or_else(|| panic!("no S2 result in: {text}"));
     assert!(
@@ -417,7 +406,6 @@ fn c1_an_oversize_data_value_is_damage_at_every_data_reader() {
     let who = alice();
     exec.object_put_blob("media/big", &who, "image/png", b"small".to_vec(), None).unwrap();
     let attrs = mem.get_attrs("media/big").unwrap();
-    let old = attrs.get("$blob").and_then(|v| v.as_str()).unwrap().to_string();
     let over = vec![1u8; data_ceiling() as usize + 1];
     let sha = sha256_hex(&over);
     mem.put_blob(&sha, &over).unwrap();
@@ -425,7 +413,6 @@ fn c1_an_oversize_data_value_is_damage_at_every_data_reader() {
     planted.insert("$blob".to_string(), serde_json::Value::from(sha));
     planted.insert("$blob-size".to_string(), serde_json::Value::from("5"));
     mem.put_attrs("media/big", &planted).unwrap();
-    let _ = old;
     assert!(
         matches!(exec.object_get_repr("media/big", &who), crate::executors::ObjectRepr::Integrity),
         "the data-plane GET of an oversize blob is the integrity answer (500 damaged), not the bytes"
@@ -461,6 +448,45 @@ fn c1_management_sites_read_with_the_component_ceiling() {
         assert_eq!(*max, crate::MAX_MODULE_BYTES as u64, "management read of {sha} must use the component ceiling");
     }
     assert_no_uncapped(&rec, "set_policy_hinted / set_properties / rollback");
+}
+
+/// The management paths that re-read a script verb's source (a policy change and a rollback) use the source ceiling.
+#[test]
+fn c1_source_management_sites_read_with_the_source_ceiling() {
+    let Some(runner) = runner_or_skip() else { return };
+    let mem = Arc::new(MemStore::new());
+    let (s1, s2);
+    {
+        let exec = WasmtimeExecutor::new(mem.clone()).unwrap();
+        exec.register_script_runtime("text/javascript", &runner).unwrap();
+        let a = b"function invoke(x){ return \"a\"; }";
+        let b = b"function invoke(x){ return \"b\"; }";
+        exec.deploy_source("blob:sm", a, opts("text/javascript")).unwrap();
+        exec.deploy_source("blob:sm", b, opts("text/javascript")).unwrap();
+        s1 = sha256_hex(a);
+        s2 = sha256_hex(b);
+    }
+    let rec = RecordingStore::new(mem.clone());
+    let exec = WasmtimeExecutor::new(rec.clone()).unwrap();
+    exec.register_script_runtime("text/javascript", &runner).unwrap();
+    let first = mem
+        .deployment("blob:sm")
+        .unwrap()
+        .expect("record")
+        .history
+        .into_iter()
+        .find(|e| e.source_sha256.as_deref() == Some(s1.as_str()))
+        .expect("history names the first source");
+    rec.reset();
+    let _ = exec.set_policy_hinted("blob:sm", Policy::default_for("anonymous"), None, None, None);
+    assert!(!rec.maxes_of(&s2).is_empty(), "a policy change on a script verb must read its source");
+    let _ = exec.rollback("blob:sm", &first.sha256, Some(&s1), Some("text/javascript"), None, None, None);
+    for sha in [&s1, &s2] {
+        for m in rec.maxes_of(sha) {
+            assert_eq!(m, MAX_SOURCE_BYTES, "management read of source {sha} must use the source ceiling");
+        }
+    }
+    assert_no_uncapped(&rec, "script verb set_policy_hinted / rollback");
 }
 
 /// Re-owning a verb record reads its code blob with the component ceiling, and the cell fails if the call never
