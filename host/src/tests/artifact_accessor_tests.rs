@@ -2,26 +2,7 @@
 //! cache entry re-tagged under a per-boot key K_b, never under the cache key K, compiling through its own
 //! scheduler and compile child on a miss. Real compile child, real disk cache, real scheduler.
 //!
-//! The API these tests name (compile-red until it exists), in `compile_cache/artifact.rs`:
-//! ```ignore
-//! pub(crate) enum AskClass { First, Reload }
-//! pub(crate) enum Answer { Entry(Vec<u8>), Failed(LazyFailure), Missing }      // Debug
-//! pub(crate) struct ArtifactStats { hits, compiles, file_reads, verifies, memo_hits: u64 }  // Debug, Clone
-//! pub(crate) struct ArtifactServer;                                            // Send + Sync
-//! impl ArtifactServer {
-//!     fn new(lazy: LazyCompiler) -> Self;          // K_b: 32 random bytes per call, held as a CacheKey
-//!     fn boot_key(&self) -> &CacheKey;
-//!     /// Blocking, run on a blocking thread. `ring_key` is the parent's own principal's `ring_key(load_key_of(p))`.
-//!     /// `load_blob` reads the component through the store and is called only on a miss.
-//!     fn answer(&self, sha: &str, class: AskClass, ring_key: &str, deadline: Option<Instant>,
-//!               load_blob: &dyn Fn(&str) -> Option<Vec<u8>>) -> Answer;
-//!     #[cfg(test)] fn stats(&self) -> ArtifactStats;
-//! }
-//! ```
-//! `hits` counts disk entries served, `compiles` the compiles this server led, `file_reads` the entry-file reads,
-//! `verifies` the K verifications (a `reseal` from K), `memo_hits` the pinned-runner memo's answers. A pinned sha is
-//! a hex in `cache.pins()` (`CompileCache::pin`), read at ask time.
-//! Also a `#[cfg(test)] Scheduler::queued_keys(&self) -> Vec<String>`: the ring keys whose FIFO is not empty.
+//! The API is in `compile_cache/artifact.rs`.
 //!
 //! Child spawns are counted by the stub child script itself (`COUNT`), so "no compile" does not rest on the
 //! server's own counter.
@@ -287,9 +268,11 @@ fn a_tampered_entry_never_reaches_the_worker_even_resealed() {
     let mid = bad.len() / 2;
     bad[mid] ^= 0xFF;
     std::fs::write(&path, &bad).unwrap();
+    let before = r.spawned();
     let s = r.server();
     let (blob, _) = blob_of(&bytes);
     let e = entry(s.answer(&hex_of(&bytes), AskClass::First, "alice", soon(), &blob));
+    assert_eq!(r.spawned(), before + 1, "the bad entry was not served or re-tagged: the parent compiled afresh");
     let mut forged = bad.clone();
     assert_eq!(
         reseal(r.k(), s.boot_key(), &r.fp(), &digest_of(&bytes), &mut forged),
@@ -416,3 +399,185 @@ fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
     assert_eq!(r.opens(a.boot_key(), &bytes, &eb), Err(Error::Tag), "one boot's memo is no other boot's entry");
 }
 
+
+// ------------------------------------------------------------------------------ reload, flights, memo bound
+
+#[test]
+fn a_tampered_entry_is_recompiled_on_a_reload_ask_too() {
+    let r = rig(2);
+    let bytes = wat_unique(20);
+    r.seed(&bytes);
+    let path = r.entry_path(&bytes);
+    let mut bad = std::fs::read(&path).unwrap();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    std::fs::write(&path, &bad).unwrap();
+    let before = r.spawned();
+    let s = r.server();
+    let (blob, _) = blob_of(&bytes);
+    let e = entry(s.answer(&hex_of(&bytes), AskClass::Reload, "alice", soon(), &blob));
+    assert_eq!(r.spawned(), before + 1, "a reload of an entry that fails its tag compiles too");
+    assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()));
+    let healed = std::fs::read(&path).unwrap();
+    assert_ne!(healed, bad);
+    assert_eq!(r.opens(r.k(), &bytes, &healed), Ok(()), "rewritten and verifying under K");
+}
+
+/// With the slot held, a reload of S waits in the ring. A first ask of S must take its own turn in the priority
+/// class, not queue behind that reload's flight: with a 2 s deadline (the compile CPU limit) it has no time to
+/// wait for a slot and answers busy at once. As a follower of the reload's flight it would wait out its whole
+/// deadline and answer deadline.
+#[test]
+fn a_first_ask_does_not_wait_behind_another_principals_reload_turn() {
+    let r = rig(1);
+    let bytes = wat_unique(21);
+    let sha = hex_of(&bytes);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let s = Arc::new(r.server());
+    let (blob, _) = blob_of(&bytes);
+    let blob = Arc::new(blob);
+    let reloader = {
+        let (s, sha, blob) = (s.clone(), sha.clone(), blob.clone());
+        std::thread::spawn(move || s.answer(&sha, AskClass::Reload, "p", soon(), &*blob))
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while r.sched.queued_keys().is_empty() {
+        assert!(Instant::now() < end, "the reload never queued in the ring (the intercept did not fire)");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(r.sched.queued_keys(), vec!["p".to_string()]);
+    let t = Instant::now();
+    let a = s.answer(&sha, AskClass::First, "q", Some(Instant::now() + Duration::from_secs(2)), &*blob);
+    let took = t.elapsed();
+    match a {
+        Answer::Failed(f) => assert_eq!(f.class, Class::Busy, "its own acquire found no slot, after {took:?}: {f:?}"),
+        other => panic!("expected busy from its own turn, got {other:?}"),
+    }
+    assert!(took < Duration::from_millis(1500), "waited {took:?} behind the other principal's reload");
+    assert_eq!(r.sched.queued_keys(), vec!["p".to_string()], "the reload still holds its ring turn");
+    drop(lease);
+    let e = entry(reloader.join().unwrap());
+    assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()));
+}
+
+#[test]
+fn the_memo_holds_a_bounded_number_of_runners() {
+    use crate::compile_cache::artifact::MEMO_MAX_ENTRIES;
+    let r = rig(2);
+    let n = MEMO_MAX_ENTRIES + 2;
+    let all: Vec<Vec<u8>> = (0..n).map(|i| wat_unique(200 + i)).collect();
+    for b in &all {
+        r.seed(b);
+        r.cache.pin(&hex_of(b));
+    }
+    let s = r.server();
+    let ask = |b: &Vec<u8>| {
+        let (blob, _) = blob_of(b);
+        entry(s.answer(&hex_of(b), AskClass::First, "alice", soon(), &blob))
+    };
+    for b in &all {
+        assert_eq!(r.opens(s.boot_key(), b, &ask(b)), Ok(()));
+    }
+    let mid = s.stats();
+    for b in &all {
+        assert_eq!(r.opens(s.boot_key(), b, &ask(b)), Ok(()), "past the cap is still served correctly");
+    }
+    let end = s.stats();
+    assert!(end.memo_hits >= 1 && end.memo_hits <= MEMO_MAX_ENTRIES as u64, "memo answers: {end:?}");
+    assert!(end.file_reads - mid.file_reads >= (n - MEMO_MAX_ENTRIES) as u64, "runners past the cap are read again: {mid:?} -> {end:?}");
+    assert!(end.verifies - mid.verifies >= (n - MEMO_MAX_ENTRIES) as u64, "and verified again: {mid:?} -> {end:?}");
+}
+
+#[test]
+fn a_malformed_sha_reads_nothing_and_compiles_nothing() {
+    let r = rig(1);
+    let good = hex_of(&wat_unique(30));
+    let bad: Vec<String> = vec![
+        good.to_uppercase(),
+        good[..63].to_string(),
+        format!("{good}0"),
+        "é".repeat(32),
+        format!("{}a", "é".repeat(31)),
+        "../".repeat(21) + "a",
+        format!("{}/../../key", &good[..50]),
+        String::new(),
+    ];
+    let s = r.server();
+    let reads = AtomicUsize::new(0);
+    let blob = |_: &str| {
+        reads.fetch_add(1, Ordering::SeqCst);
+        Some(wat_unique(30))
+    };
+    for m in &bad {
+        let a = s.answer(m, AskClass::First, "alice", soon(), &blob);
+        assert!(matches!(a, Answer::Missing), "{m:?}: {a:?}");
+        let a = s.answer(m, AskClass::Reload, "alice", soon(), &blob);
+        assert!(matches!(a, Answer::Missing), "{m:?} (reload): {a:?}");
+    }
+    assert_eq!(s.stats().file_reads, 0);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "no blob read");
+    assert_eq!(r.spawned(), 0);
+}
+
+#[test]
+fn a_sha_pinned_after_the_server_is_built_is_memoized() {
+    let r = rig(2);
+    let bytes = wat_unique(31);
+    let sha = hex_of(&bytes);
+    r.seed(&bytes);
+    let s = r.server();
+    r.cache.pin(&sha);
+    let (blob, _) = blob_of(&bytes);
+    let a = entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
+    let b = entry(s.answer(&sha, AskClass::Reload, "alice", soon(), &blob));
+    let st = s.stats();
+    assert_eq!((st.memo_hits, st.file_reads), (1, 1), "{st:?}");
+    assert_eq!(a, b);
+}
+
+#[test]
+fn a_blob_whose_hash_differs_from_the_asked_sha_is_missing() {
+    let r = rig(1);
+    let asked = wat_unique(32);
+    let other = wat_unique(33);
+    let s = r.server();
+    let (blob, reads) = blob_of(&other);
+    let a = s.answer(&hex_of(&asked), AskClass::First, "alice", soon(), &blob);
+    assert!(matches!(a, Answer::Missing), "{a:?}");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "the store was asked");
+    assert_eq!(r.spawned(), 0, "bytes that are not the asked component are never compiled");
+    assert!(!r.entry_path(&asked).exists() && !r.entry_path(&other).exists());
+}
+
+#[test]
+fn a_follower_gets_the_leaders_failure() {
+    let r = rig(2);
+    let bytes = wat_unique(34);
+    let sha = hex_of(&bytes);
+    r.flag("mode", "refused");
+    // The first child parks until released, so the second ask arrives while the first leads.
+    r.flag("gate.1", "");
+    let s = Arc::new(r.server());
+    let (blob, _) = blob_of(&bytes);
+    let blob = Arc::new(blob);
+    let spawn = |who: &'static str| {
+        let (s, sha, blob) = (s.clone(), sha.clone(), blob.clone());
+        std::thread::spawn(move || s.answer(&sha, AskClass::First, who, soon(), &*blob))
+    };
+    let a = spawn("a");
+    let end = Instant::now() + Duration::from_secs(10);
+    while r.spawned() < 1 {
+        assert!(Instant::now() < end, "the leader's compile child never spawned");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let b = spawn("b");
+    std::thread::sleep(Duration::from_millis(500));
+    r.flag("go.1", "");
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    match (a, b) {
+        (Answer::Failed(x), Answer::Failed(y)) => assert_eq!((x.class, y.class), (Class::Refused, Class::Refused)),
+        other => panic!("both asks should fail refused: {other:?}"),
+    }
+    assert_eq!(r.spawned(), 1, "the follower did not compile again");
+}

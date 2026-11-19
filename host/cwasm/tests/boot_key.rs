@@ -2,8 +2,6 @@
 //! entry K -> K_b with `reseal`; these pin that the primitives give a boot-key entry exactly the
 //! guarantees of a cache-key one, so the worker's `open` under K_b is as strict as the parent's under K.
 //!
-//! No new API: these pass on the existing `reseal`/`open` and stay green as pins.
-//!
 //! Run with `cargo test -p restact-cwasm --test boot_key`.
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly; the host's D1 pin is for production code
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
