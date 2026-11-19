@@ -48,7 +48,7 @@ fn disclosing_executor(store: &Arc<dyn Store>) -> WasmtimeExecutor {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/test-compile-cache").to_string();
     let cache = crate::compile_cache::CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())).ok().flatten();
     let ic = crate::identity::IdentityConfig { key: None, disclose_real: true, claims: Vec::new() };
-    WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker, cache, key, ic, crate::wasi_limits::WasiLimits::default()).expect("executor")
+    WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker, cache, key, ic, crate::wasi_limits::WasiLimits::default(), crate::wasm_exec::component_charge::default_bound()).expect("executor")
 }
 
 pub(crate) fn root_path(rel: &str) -> std::path::PathBuf {
