@@ -580,3 +580,59 @@ fn a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline() {
         Err(e) => panic!("a timeout or a deadline answer, got {e:?}"),
     }
 }
+
+/// A valid component padded with a trailing custom section to exactly `total` bytes.
+fn padded_to(base: &[u8], total: usize) -> Vec<u8> {
+    // id 0, a 4-byte (non-minimal) size, a one-byte name, then the padding.
+    let size = total - base.len() - 5;
+    let mut out = base.to_vec();
+    out.push(0);
+    out.extend([0x80 | (size & 0x7f) as u8, 0x80 | ((size >> 7) & 0x7f) as u8, 0x80 | ((size >> 14) & 0x7f) as u8, ((size >> 21) & 0x7f) as u8]);
+    out.extend([1, b'x']);
+    out.resize(total, 0);
+    assert_eq!(out.len(), total);
+    out
+}
+
+/// The parent's miss-path blob read is bounded by the cap a component upload is held to (`MAX_MODULE_BYTES`,
+/// lib.rs, enforced at deploy in management.rs): a larger blob is refused from its size, before it is read.
+#[test]
+fn an_oversized_blob_is_refused_before_it_is_read() {
+    let cap = crate::MAX_MODULE_BYTES;
+    let r = Rig::new(1);
+    // A sparse file one GiB long under a name no content hashes to: a read would be slow and then miss on the
+    // content address, so `failed`/`refused` can only come from the size check.
+    let sha = crate::store::sha256_hex(b"an oversized blob");
+    let path = crate::store::fs_store_root(r._dir.path()).join("blobs").join(format!("{sha}.wasm"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let f = std::fs::File::create(&path).unwrap();
+    f.set_len(1 << 30).unwrap();
+    drop(f);
+    assert!(std::fs::metadata(&path).unwrap().len() > cap as u64, "the planted blob is over the cap (the blob path is the store's)");
+    r.sends(vec![r.query(1, &sha)]);
+    let t = Instant::now();
+    r.invoke("alice").unwrap();
+    let a = r.answers();
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert!(is_failed(&a[0]), "ok:true with outcome failed: {a:?}");
+    assert_eq!(a[0]["fields"]["class"], json!("refused"), "{a:?}");
+    let detail = a[0]["fields"]["detail"].as_str().unwrap_or_default();
+    assert!(!detail.is_empty() && !detail.contains("alice") && !detail.contains(&sha), "a fixed detail naming no principal or path: {detail:?}");
+    assert_eq!(a[0]["tail_len"], json!(0));
+    assert_eq!(r.spawned(), 0, "no compile child");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+#[test]
+fn a_blob_exactly_at_the_cap_is_still_compiled_and_served() {
+    let cap = crate::MAX_MODULE_BYTES;
+    let r = Rig::new(1);
+    let bytes = padded_to(&wat_unique(370), cap);
+    let sha = r.blob(&bytes);
+    r.sends(vec![r.query(1, &sha)]);
+    r.invoke("alice").unwrap();
+    let a = r.answers();
+    assert_eq!(a[0]["fields"]["outcome"], json!("entry"), "a blob of exactly {cap} bytes is served: {}", a[0]["fields"]);
+    assert_eq!(r.opens(&r.boot_key(), &bytes, &r.tail(1)), Ok(()));
+    assert_eq!(r.spawned(), 1);
+}
