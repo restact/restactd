@@ -369,6 +369,9 @@ fn a_failed_compile_answers_with_the_in_process_status() {
         assert!(is_failed(&a[0]), "[{mode}] ok:true with outcome failed: {a:?}");
         let f = &a[0]["fields"];
         assert_eq!(f["class"], json!(class), "[{mode}] {f}");
+        if *mode == "refused" {
+            assert!(f.get("charge").is_none(), "[{mode}] a compile-limit refusal carries no charge member: {f}");
+        }
         let detail = f["detail"].as_str().unwrap_or_default();
         assert!(detail_ok(detail), "[{mode}] detail {detail:?}");
         assert!(!detail.contains("alice"), "[{mode}] the detail names no principal: {detail:?}");
@@ -410,6 +413,7 @@ fn a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child() {
     for (i, ans) in a.iter().enumerate() {
         assert!(is_failed(ans), "ask {i}: {ans}");
         assert_eq!(ans["fields"]["class"], json!("refused"), "ask {i}");
+        assert_eq!(ans["fields"]["charge"], json!(true), "ask {i}: the worker can tell a charge refusal from a compile limit");
         assert_eq!(
             ans["fields"]["detail"].as_str().unwrap_or_default(),
             crate::wasm_exec::component_charge::ceiling_detail(1),
