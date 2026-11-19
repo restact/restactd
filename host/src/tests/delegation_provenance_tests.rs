@@ -94,6 +94,7 @@ impl Pw {
         let bus = inner.event_bus();
         let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
             .expect("process executor");
+        pe.set_confinement(None);
         pe.set_exe(host);
         let st = crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
         Some(Pw { w: W::from(finish(st, &store), store, Some(dir)), bus })

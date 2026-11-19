@@ -13,9 +13,9 @@ include = ["src/**", "Cargo.toml", "/README.md"]
 publish = false
 
 # ADR-0119 D7: a copy of the workspace lint tables, except `unsafe_code`, which is
-# `deny` here (not `forbid`) so the ONE `allow` in src/lib.rs can exist. The host crate
+# `deny` here (not `forbid`) so the TWO `allow`s (src/lib.rs, src/inherited_fds.rs) can exist. The host crate
 # keeps `forbid`. `scripts/check-unsafe.sh` counts the allows and fails on any number
-# but one.
+# but two.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
@@ -39,6 +39,11 @@ hmac = "0.13"
 # keyed (ipad/opad) HMAC state lives; hmac itself holds nothing else key-derived.
 sha2 = { version = "0.11", features = ["zeroize"] }
 zeroize = "1"
+# close_range (absent from rustix) and fcntl for inherited_fds.rs; same major as host/Cargo.toml.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 wat = "1"
+# The close-on-exec tests open descriptors without CLOEXEC and read their flags back.
+rustix = { version = "1", features = ["fs", "stdio"] }

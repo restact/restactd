@@ -340,7 +340,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 ```
 
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream. Each
-  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events.
+  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events, and an
+  event published before a later change to who may read the object is withheld.
   The topic's own `onDelete` is checked against the read policy the object had when it was deleted, on every
   store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
@@ -348,12 +349,12 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   last deleted, and neither does a live stream: an event published before the deletion that the stream has
   not read when the delete reaches its node is dropped, whether or not the path was re-created, and the
   stream receives the deletion's `onDelete`. On PostgreSQL a live stream also drops events its own replay already covered. A subscriber that falls behind receives a `gap` event
-  whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
+  whose data is `{"$publisher":{"kind":"host"}}`, signalling it should reconnect. No `gap` carries `missed`: a
+  count could include events the stream would have withheld from it. The same holds when the PostgreSQL log was trimmed
+  past a node's cursor. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
-  `missed` counting the evicted events after the cursor and after the topic's last deletion (an upper bound when many have been evicted or when
-  the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
-  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`, and so does an event the server could not finish checking before delivery: the event is withheld and the `gap` carries no `missed`. A `gap` frame carries
+  and so does a PostgreSQL replay query that failed. A clean reset also gives a stale cursor a `gap`, and so does an event the server could not finish checking before delivery: the event is withheld and the `gap` says only that. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of
@@ -365,20 +366,20 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   matcher only in `write` or `delete`, and the same-named property of a descendant record nothing (a matcher
   reads the members of the object whose policy it is, so the change to an ancestor anchor's property is what
   cuts its descendants). The host cannot tell a narrowing from a
-  widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame
-  without `missed` (the count would include events the subscriber never had), then the events after the
-  change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
+  widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame,
+  then the events after the change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
   a reserved `$replay-floor` attribute, which never appears in a representation and cannot be written.
   Deleting an anchor whose policy governs its descendants (`inherit: true`) leaves a tombstone at its path
   that cuts replay the same way, so deleting and re-creating the anchor never re-admits the descendants'
   earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
   internal store key that no request can address, list or write (`400`), and a delete that cannot record it
   is refused `503`.
-  The floor also holds back an event that reaches a stream late, which is any event on PostgreSQL (it arrives
-  through the shared log) and the events of an isolated verb whose run overlapped the change. An isolated verb
-  that itself changes a property a `prop:` matcher reads loses its events on that object and on the objects
-  whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame without
-  `missed` for a run of events withheld that way,
+  The floor also holds back an event that a stream judges only after a change that followed its publish: a stream
+  judges each event when it gets to it, so a client that pauses reading, a server under load, or the shared log on
+  PostgreSQL can leave an event waiting past a change. An isolated verb's events are held back whenever its run
+  overlapped the change. An isolated verb that itself changes a property a `prop:` matcher reads loses its
+  events on that object and on the objects whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame
+  for a run of events withheld that way,
   and only when its subscriber can read the topic. A subtree stream gets nothing for them, and a verb
   subscription skips them as `not-readable`.
   Changes at the identity provider, and operator settings such as `RESTACT_POLICY_INHERITANCE`, are not

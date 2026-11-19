@@ -85,6 +85,7 @@ fn process_world(m: Mode) -> Option<W> {
     let inner = executor(&store, config(store.as_ref(), m));
     let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
     pe.set_exe(host);
+    pe.set_confinement(None);
     let st = crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
     Some(W::from(finish(st, &store), store, Some(dir)))
 }
@@ -844,7 +845,7 @@ async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
     let dir = w._dir.as_ref().expect("process world data dir").path().to_str().expect("utf8").to_string();
 
     let run = |extra: Value| -> Value {
-        let mut req = json!({"root": route, "input_b64": crate::process_exec::b64(b"whoami"), "principal": carol, "required": "action"});
+        let mut req = json!({"root": route, "input_b64": crate::process_exec::b64(b"whoami"), "principal": carol, "required": "action", "parent_pid": std::process::id(), "confinement": "skip"});
         for (k, v) in extra.as_object().into_iter().flatten() {
             req[k] = v.clone();
         }

@@ -1,0 +1,505 @@
+//! A real host under `RESTACT_ISOLATION=process` with the worker confinement wired in (ADR-0177).
+//!
+//! What these pin, from outside the host:
+//! - a verb still reads and writes its object under `required`;
+//! - the worker applies its plan to itself, single-threaded, and a confined worker cannot read what the
+//!   parent can (a 0600 canary, the parent's `environ`), while an `off` worker can (so the probe is real);
+//! - a worker that cannot confine refuses to serve and the verb does not run;
+//! - a worker carries the compile child's `oom_score_adj` preference (the confined child cannot write it).
+//!
+//! Two debug-build seams carry the observations a black box cannot make (a release build must ignore both):
+//!
+//! - `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=worker-apply` makes `ConfinePlan::apply` fail inside a real worker
+//!   while the boot probe still passes.
+//! - `RESTACT_TEST_WORKER_PROBE=<path>[:<path>...]` makes a worker, right after it applied (or skipped) its
+//!   plan and before it reads the request, print to stderr one line per fact:
+//!   - `worker confinement probe: threads=<n>`, the thread count of the process;
+//!   - `worker confinement probe: oom_score_adj=<n>`;
+//!   - `worker confinement probe: seccomp=<n>`, the `Seccomp:` mode of `/proc/self/status`;
+//!   - `worker confinement probe: fds=<n>,<n>...`, the open descriptor numbers;
+//!   - `worker confinement probe: read <path>: allowed|denied` for each path; the token `PARENT_ENVIRON` stands for
+//!     `/proc/<ppid>/environ` and is printed as written.
+//!
+//! Two more debug-only lines, under the same `RESTACT_TEST_WORKER_PROBE` gate (the server forwards the variable to
+//! the child, whose environment is otherwise empty, and makes the line reach the server's stderr), each printed as
+//! the child's first act, before it reads its request:
+//!   - `compile child confinement probe: fds=<n>,<n>...`, from the compile child (one per compile, and one per
+//!     boot probe of the compile child);
+//!   - `boot probe child confinement probe: fds=<n>,<n>...`, from the confinement boot probe child.
+//!
+//! Needs the JS runner and a Landlock kernel; each test skips with a printed reason without them
+//! (`RESTACT_REQUIRE_JS=1` turns a missing runner into a failure). The in-process compile cell needs no Landlock.
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+#[path = "../src/tests/require_artifact.rs"]
+mod require_artifact;
+
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const VAR: &str = "RESTACT_WORKER_CONFINEMENT";
+const SEAM: &str = "RESTACT_TEST_CONFINEMENT_UNAVAILABLE";
+const PROBE: &str = "RESTACT_TEST_WORKER_PROBE";
+const LINE: &str = "worker confinement probe: ";
+
+fn js_runner_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    let default = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    default.exists().then_some(default)
+}
+
+fn landlock_here() -> bool {
+    // Asks the kernel, as the host's own probe does, rather than reading securityfs, which a container rarely mounts.
+    use landlock::{Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, ABI};
+    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_all(ABI::V1)).is_ok()
+}
+
+/// The runner path, or `None` after printing why the test skips.
+fn prerequisites() -> Option<PathBuf> {
+    if !landlock_here() {
+        eprintln!("SKIP: the kernel does not support Landlock");
+        return None;
+    }
+    artifacts()
+}
+
+/// The runner path alone, for a cell that confines nothing (the in-process executor), or `None` after printing why.
+fn artifacts() -> Option<PathBuf> {
+    match js_runner_path() {
+        Some(p) => Some(p),
+        None => {
+            let msg = "JS runner is missing; run scripts/build-js-runner.sh or set RESTACT_JS_RUNNER_WASM";
+            if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+                panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+            }
+            eprintln!("SKIP: {msg}");
+            None
+        }
+    }
+}
+
+fn reader(mut s: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l2 = log.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
+            }
+        }
+    });
+    log
+}
+
+fn text(log: &Arc<Mutex<Vec<u8>>>) -> String {
+    String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
+fn status_body(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
+    match r {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            (status, resp.into_body().read_to_string().unwrap_or_default())
+        }
+        Err(e) => panic!("request failed to get a status: {e}"),
+    }
+}
+
+struct Host {
+    child: Child,
+    base: String,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Host {
+    fn stderr(&self) -> String {
+        text(&self.stderr)
+    }
+    fn get(&self, path: &str) -> (u16, String) {
+        status_body(http().get(&format!("{}{path}", self.base)).config().timeout_global(Some(Duration::from_secs(30))).build().call())
+    }
+    fn post(&self, path: &str, body: &str) -> (u16, String) {
+        status_body(http().post(&format!("{}{path}", self.base)).config().timeout_global(Some(Duration::from_secs(60))).build().send(body))
+    }
+    fn deploy_wasm(&self, verb: &str, kind: &str, wasm: &[u8]) -> u16 {
+        let url = format!("{}/v1/modules?verb={verb}&kind={kind}&wall_ms=30000", self.base);
+        status_body(http().post(&url).header("Content-Type", "application/wasm").config().timeout_global(Some(Duration::from_secs(120))).build().send(wasm)).0
+    }
+    /// How many `prefix` lines the server has logged once the log has been still for 500 ms (bounded at 10 s), so a
+    /// line a boot-time child printed is not mistaken for one the next request causes.
+    fn settled_lines(&self, prefix: &str) -> usize {
+        let count = || self.stderr().lines().filter(|l| l.contains(prefix)).count();
+        let end = Instant::now() + Duration::from_secs(10);
+        let (mut last, mut since) = (self.stderr().len(), Instant::now());
+        while since.elapsed() < Duration::from_millis(500) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = self.stderr().len();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
+        count()
+    }
+    /// The `fds=` values of every line a child printed under `prefix`, once at least `n` have arrived.
+    fn fds_lines(&self, prefix: &str, n: usize) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let l: Vec<String> = self.stderr().lines().filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim().to_string())).collect();
+            if l.len() >= n || Instant::now() > end {
+                return l;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn deploy_js(&self, verb: &str, src: &str) -> u16 {
+        let url = format!("{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000", self.base);
+        status_body(http().post(&url).header("Content-Type", "text/javascript").config().timeout_global(Some(Duration::from_secs(60))).build().send(src)).0
+    }
+    /// Probe lines the workers printed so far, without the prefix.
+    fn probe_lines(&self) -> Vec<String> {
+        self.stderr().lines().filter_map(|l| l.split_once(LINE).map(|(_, r)| r.trim().to_string())).collect()
+    }
+    /// The probe lines once at least `n` have arrived (the worker has exited by the time its reply is read,
+    /// but the stderr reader thread can lag it).
+    fn probe_lines_at_least(&self, n: usize) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let l = self.probe_lines();
+            if l.len() >= n || Instant::now() > end {
+                return l;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn boot(dir: &Path, runner: &Path, env: &[(&str, &str)]) -> Host {
+    boot_with(dir, runner, env, false)
+}
+
+/// `clean_fds` starts the host through `sh` with every descriptor from 3 up closed, so a descriptor the test
+/// harness's own parent leaked (a CI runner's or `flock`'s lock file) is not mistaken for one the host passed to
+/// its workers. The glob lists the shell's open descriptors; the `-e` test skips the one the glob itself held to
+/// read the directory, which is already closed by the time the loop runs.
+const CLOSE_FDS: &str = r#"for f in /proc/$$/fd/*; do n=${f##*/}; if [ "$n" -gt 2 ] && [ -e "/proc/$$/fd/$n" ]; then eval "exec $n>&-"; fi; done; exec "$0""#;
+
+fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -> Host {
+    boot_holding(dir, runner, env, clean_fds, None)
+}
+
+/// `held` is a file the host is started holding open as descriptor 3 without close-on-exec, the way a supervisor
+/// hands a socket or a lock file to the process it starts. It implies `clean_fds`.
+fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool, held: Option<&Path>) -> Host {
+    let mut cmd = if let Some(file) = held {
+        let mut c = Command::new("sh");
+        c.args(["-c", &CLOSE_FDS.replace(r#"exec "$0""#, r#"exec 3<>"$1"; exec "$0""#), env!("CARGO_BIN_EXE_restactd")]).arg(file);
+        c
+    } else if clean_fds {
+        let mut c = Command::new("sh");
+        c.args(["-c", CLOSE_FDS, env!("CARGO_BIN_EXE_restactd")]);
+        c
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_restactd"))
+    };
+    cmd.env("RESTACT_BIND", "127.0.0.1:0")
+        .env_remove("RESTACT_DATABASE_URL")
+        .env_remove(VAR)
+        .env_remove(SEAM)
+        .env_remove(PROBE)
+        .env("RESTACT_DATA_DIR", dir)
+        .env("RESTACT_ISOLATION", "process")
+        .env("RESTACT_JS_RUNNER_WASM", runner)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        // An empty value unsets, so a cell can ask for the in-process executor.
+        if v.is_empty() {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    let mut child = cmd.spawn().expect("spawn restactd");
+    let stdout = reader(child.stdout.take().unwrap());
+    let stderr = reader(child.stderr.take().unwrap());
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
+            let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
+            let base = format!("http://127.0.0.1:{port}");
+            let h = Instant::now() + Duration::from_secs(30);
+            while !http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
+                assert!(Instant::now() < h, "booted host never became healthy");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            return Host { child, base, stderr };
+        }
+        if let Some(st) = child.try_wait().unwrap() {
+            std::thread::sleep(Duration::from_millis(100));
+            panic!("host exited ({st}) instead of booting:\n{}", text(&stderr));
+        }
+        assert!(Instant::now() < end, "restactd neither booted nor exited in 60s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const BUMP: &str = r#"function invoke(i){ var n = parseInt(obj.get("n")||"0",10)+1; obj.set("n", String(n)); return String(n); }"#;
+
+fn canary_in_its_own_dir() -> (tempfile::TempDir, PathBuf) {
+    let d = private_tempdir::private_tempdir();
+    let c = d.path().join("canary");
+    std::fs::write(&c, b"secret").unwrap();
+    std::fs::set_permissions(&c, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (d, c)
+}
+
+fn fact(lines: &[String], key: &str) -> String {
+    lines.iter().find_map(|l| l.strip_prefix(key)).unwrap_or_else(|| panic!("no probe line starting {key:?}; got {lines:?}")).trim().to_string()
+}
+
+/// A verb reads and writes its object through a confined worker; the second bump reads what the first wrote.
+#[test]
+fn a_verb_reads_and_writes_its_object_through_a_confined_worker() {
+    let Some(runner) = prerequisites() else { return };
+    let d = private_tempdir::private_tempdir();
+    let h = boot(d.path(), &runner, &[(VAR, "required")]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "1".into()));
+    assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "2".into()), "the second worker read the first one's write");
+    let (code, body) = h.get("/v1/ctr/1");
+    assert_eq!(code, 200);
+    assert!(body.contains("\"n\""), "the parent reads what the workers wrote: {body}");
+}
+
+/// The confinement is real: the same worker probe reads the canary and the parent's environ when `off`, and
+/// neither when `required`. The `off` run proves the seam fires, so a renamed seam cannot pass vacuously.
+#[test]
+fn a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfined_one_can() {
+    let Some(runner) = prerequisites() else { return };
+    let (_cd, canary) = canary_in_its_own_dir();
+    let run = |mode: &str| -> Vec<String> {
+        let d = private_tempdir::private_tempdir();
+        let probe = format!("{}:PARENT_ENVIRON", canary.display());
+        // Dumpable, so the parent's environ is readable to an unconfined worker: the confinement alone is what denies it.
+        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, &probe), ("RESTACT_PARENT_DUMPABLE", "1")]);
+        assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+        assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+        h.probe_lines_at_least(6).into_iter().filter(|l| l.starts_with("read ")).collect()
+    };
+    let off = run("off");
+    assert_eq!(off.len(), 2, "an off worker still prints the probe (so the seam is live): {off:?}");
+    assert!(off.iter().all(|l| l.ends_with(": allowed")), "baseline: an unconfined worker reads the canary and the parent's environ: {off:?}");
+    let req = run("required");
+    assert_eq!(req.len(), 2, "{req:?}");
+    assert!(req.iter().all(|l| l.ends_with(": denied")), "a confined worker reads neither the canary nor the parent's environ: {req:?}");
+}
+
+/// The plan is applied before any thread exists: the worker's thread count at that point is 1.
+#[test]
+fn the_worker_applies_its_plan_while_single_threaded() {
+    let Some(runner) = prerequisites() else { return };
+    let d = private_tempdir::private_tempdir();
+    let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.probe_lines_at_least(3);
+    assert_eq!(fact(&lines, "threads="), "1", "a thread started before the domain would keep no restriction: {lines:?}");
+}
+
+/// A worker that cannot apply its plan under `required` refuses to serve. The caller gets an error, the verb
+/// never runs (its write is absent) and the worker says why on stderr; a control host with no seam serves.
+#[test]
+fn a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run() {
+    let Some(runner) = prerequisites() else { return };
+    let d = private_tempdir::private_tempdir();
+    let h = boot(d.path(), &runner, &[(VAR, "required"), (SEAM, "worker-apply")]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    let (code, body) = h.post("/v1/ctr/1:bump", "x");
+    assert!(!(200..300).contains(&code), "the request must not succeed unconfined, got {code}: {body}");
+    let (_, obj) = h.get("/v1/ctr/1");
+    assert!(!obj.contains("\"n\""), "the verb ran despite the refused confinement: {obj}");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !h.stderr().contains(VAR) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(h.stderr().contains(VAR), "the worker's refusal names {VAR}; stderr: {}", h.stderr());
+
+    let d2 = private_tempdir::private_tempdir();
+    let ok = boot(d2.path(), &runner, &[(VAR, "required")]);
+    assert_eq!(ok.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(ok.post("/v1/ctr/1:bump", "x").0, 200, "control: without the seam the same request serves");
+}
+
+/// A worker carries the compile child's preference (1000). It writes the value itself, first thing, before it
+/// turns non-dumpable and before its domain applies; afterwards it cannot write it (and its compile child inherits
+/// the value rather than lowering it).
+#[test]
+fn a_confined_worker_carries_the_compile_childs_oom_score_adj() {
+    let Some(runner) = prerequisites() else { return };
+    let d = private_tempdir::private_tempdir();
+    let h = boot(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.probe_lines_at_least(3);
+    assert_eq!(fact(&lines, "oom_score_adj="), "1000", "{lines:?}");
+}
+
+/// The socket filter is on in a real worker (seccomp mode 2) and off when confinement is `off`.
+#[test]
+fn a_confined_worker_runs_under_the_socket_filter() {
+    let Some(runner) = prerequisites() else { return };
+    let mode_of = |mode: &str| -> String {
+        let d = private_tempdir::private_tempdir();
+        let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, "/dev/null")]);
+        assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+        assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+        fact(&h.probe_lines_at_least(3), "seccomp=")
+    };
+    assert_eq!(mode_of("off"), "0", "control: an unconfined worker has no filter (and the seam is live)");
+    assert_eq!(mode_of("required"), "2", "a confined worker has the socket filter installed");
+}
+
+/// With the filter unavailable, `best-effort` still applies Landlock: the worker serves, reads no canary, and has no filter.
+#[test]
+fn best_effort_without_the_filter_still_confines_the_filesystem() {
+    let Some(runner) = prerequisites() else { return };
+    let (_cd, canary) = canary_in_its_own_dir();
+    let d = private_tempdir::private_tempdir();
+    let probe = canary.display().to_string();
+    let h = boot(d.path(), &runner, &[(VAR, "best-effort"), (SEAM, "seccomp"), (PROBE, &probe)]);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.probe_lines_at_least(5);
+    assert_eq!(fact(&lines, "seccomp="), "0", "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("read ") && l.ends_with(": denied")), "Landlock still applies: {lines:?}");
+}
+
+/// A confined worker holds only stdin, stdout and stderr. Close-on-exec on every other descriptor the server holds
+/// (the data-directory lock above all) is what keeps an escaped worker from releasing or reusing them.
+#[test]
+fn a_confined_worker_holds_only_the_three_standard_descriptors() {
+    let Some(runner) = prerequisites() else { return };
+    let d = private_tempdir::private_tempdir();
+    let h = boot_with(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true);
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.probe_lines_at_least(4);
+    assert_eq!(fact(&lines, "fds="), "0,1,2", "a worker inherited a descriptor from the server: {lines:?}");
+}
+
+// ---- descriptors the server was started holding (restactd#1638) ----
+
+const WORKER_FDS: &str = "worker confinement probe: fds=";
+const COMPILE_FDS: &str = "compile child confinement probe: fds=";
+const BOOT_PROBE_FDS: &str = "boot probe child confinement probe: fds=";
+
+fn word_count() -> Option<Vec<u8>> {
+    let rel = "examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // A linked worktree builds nothing under examples/, so fall back to the main checkout's.
+    [manifest.join("..").join(rel), manifest.join("../../../..").join(rel)].into_iter().find(|p| p.exists()).map(|p| std::fs::read(p).unwrap())
+}
+
+/// A FIFO the host will hold as descriptor 3 (opened read-write), in a directory of its own. A FIFO, because the
+/// server under isolation is not dumpable and its `/proc/<pid>/fd` cannot be read: whether it still holds the
+/// descriptor shows instead in whether a non-blocking write-open of the FIFO finds a reader.
+fn held_file() -> (tempfile::TempDir, PathBuf) {
+    let d = private_tempdir::private_tempdir();
+    let f = d.path().join("held-by-the-supervisor");
+    assert!(Command::new("mkfifo").arg(&f).status().unwrap().success(), "mkfifo failed");
+    (d, f)
+}
+
+/// The intercept fired and the server really holds the FIFO as descriptor 3: its read-write open is the only reader,
+/// so a non-blocking write-open fails with ENXIO once the server closed it. Marking close-on-exec must not close it.
+fn assert_server_holds_fd3(_h: &Host, held: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let w = std::fs::OpenOptions::new().write(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(held);
+    assert!(w.is_ok(), "the server does not hold descriptor 3 ({:?}); the cell tests nothing", w.err());
+}
+
+/// A worker started by a server that holds descriptor 3 still gets only stdio.
+#[test]
+fn a_worker_does_not_inherit_a_descriptor_the_server_was_started_with() {
+    let Some(runner) = prerequisites() else { return };
+    let (_hd, held) = held_file();
+    let d = private_tempdir::private_tempdir();
+    let h = boot_holding(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true, Some(&held));
+    assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
+    assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
+    let lines = h.fds_lines(WORKER_FDS, 1);
+    assert_eq!(lines, ["0,1,2"], "a worker inherited the server's descriptor 3: {lines:?}");
+    assert_server_holds_fd3(&h, &held);
+}
+
+/// The compile child of a deploy gets only stdio, in both executor modes.
+fn compile_child_gets_only_stdio(env: &[(&str, &str)], confined: bool) {
+    let Some(runner) = (if confined { prerequisites() } else { artifacts() }) else { return };
+    let Some(wasm) = word_count() else {
+        require_artifact::missing(require_artifact::Artifact::Demo, "word_count.wasm");
+        return;
+    };
+    let (_hd, held) = held_file();
+    let d = private_tempdir::private_tempdir();
+    // An empty cache of its own, so the deploy compiles in a child instead of finding a sealed entry.
+    let cache = private_tempdir::private_tempdir();
+    let mut full = vec![(PROBE, "/dev/null"), ("RESTACT_COMPILE_CACHE_DIR", cache.path().to_str().unwrap())];
+    full.extend_from_slice(env);
+    let h = boot_holding(d.path(), &runner, &full, true, Some(&held));
+    let before = h.settled_lines(COMPILE_FDS);
+    assert_eq!(h.deploy_wasm("tally:wordCount", "function", &wasm), 201, "{}", h.stderr());
+    let lines = h.fds_lines(COMPILE_FDS, before + 1);
+    assert!(lines.len() > before, "the deploy's compile child printed no `{COMPILE_FDS}` line (is the probe line wired?): {}", h.stderr());
+    assert!(lines.iter().all(|l| l == "0,1,2"), "a compile child inherited the server's descriptor 3: {lines:?}");
+    assert_server_holds_fd3(&h, &held);
+}
+
+#[test]
+fn a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_under_isolation() {
+    compile_child_gets_only_stdio(&[(VAR, "required"), ("RESTACT_ISOLATION", "process")], true);
+}
+
+/// The compile child also runs in-process (every compile is in a child, ADR-0164), so the refusal is not
+/// limited to isolation.
+#[test]
+fn a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_in_process() {
+    compile_child_gets_only_stdio(&[("RESTACT_ISOLATION", "")], false);
+}
+
+/// The confinement boot probe child runs at boot under isolation with a confinement mode other than `off`.
+#[test]
+fn the_boot_probe_child_does_not_inherit_a_descriptor_the_server_was_started_with() {
+    let Some(runner) = prerequisites() else { return };
+    let (_hd, held) = held_file();
+    let d = private_tempdir::private_tempdir();
+    let h = boot_holding(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true, Some(&held));
+    let lines = h.fds_lines(BOOT_PROBE_FDS, 1);
+    assert_eq!(lines, ["0,1,2"], "the boot probe child inherited the server's descriptor 3 (or printed no line): {}", h.stderr());
+    assert_server_holds_fd3(&h, &held);
+}

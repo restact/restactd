@@ -41,8 +41,13 @@
 //! guests an empty environment, so the built-in cap always applies there.
 #[allow(warnings)]
 mod bindings;
+mod heap;
+#[cfg(test)]
+mod heap_alloc_tests;
 #[cfg(test)]
 mod heap_cap_tests;
+#[cfg(test)]
+mod heap_code_tests;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
@@ -127,7 +132,7 @@ fn parse_frame(payload: &[u8]) -> Result<Frame<'_>, &'static str> {
 
 /// The heap a call runs under: the frame's cap can only lower the built-in heap, and a cap above it
 /// gives the built-in heap rather than an error (ADR-0171 D2). The floor clamp is belt and braces
-/// with `parse_frame`'s check: QuickJS reads a limit of 0 as unlimited.
+/// with `parse_frame`'s check.
 fn effective_heap(cap: Option<u32>) -> usize {
     cap.map_or(SCRIPT_HEAP_BYTES, |c| (c as usize).clamp(MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES))
 }
@@ -145,8 +150,8 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// The smallest per-call heap cap a frame may carry: the measured minimum that runs a trivial
-/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). It also keeps a zero
-/// cap out: QuickJS reads a heap limit of 0 as unlimited.
+/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). The floor keeps the
+/// cap at a size where a trivial script still runs.
 const MIN_SCRIPT_HEAP_BYTES: usize = 1024 * 1024;
 
 /// A tick is one call of the interrupt handler, about every 10,000 QuickJS poll points. The cap on
@@ -182,9 +187,13 @@ const BACKSTOP_EXIT: i32 = 97;
 /// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
 /// a host with no fuel still needs its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
-fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
-    let rt = Runtime::new().map_err(|e| err("internal", e.to_string()))?;
-    rt.set_memory_limit(heap); // < the host's 32 MiB memory limiter — this one bites.
+fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
+    // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
+    // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
+    let heap_alloc = heap::CountingAlloc::deferred();
+    let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
+    let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
+    cap.set(heap);
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
     // in the wasm build QuickJS's own overflow check does NOT reliably fire before
     // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
@@ -215,7 +224,7 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>),
         }
         flag.get()
     })));
-    Ok((rt, tripped))
+    Ok((rt, tripped, refused))
 }
 
 /// Stop the instance: a wasm trap in the component, a distinct process exit natively (the unit
@@ -1055,7 +1064,7 @@ fn run_with_limits(script: &[u8], input: &[u8], max_ticks: u32, heap: usize) -> 
 /// through the response setters; otherwise (and in mode 0x01, which never looks for `handle`) it
 /// calls `invoke(input)` (ADR-0161 D16).
 fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool) -> Result<Vec<u8>, InvocationError> {
-    let (rt, tripped) = new_runtime(max_ticks, heap)?;
+    let (rt, tripped, refused) = new_runtime(max_ticks, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
@@ -1100,7 +1109,18 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     if tripped.get() {
         return Err(cpu_budget());
     }
-    result
+    // A refused allocation makes the engine throw an error it words itself; once the heap refused
+    // anything, a `script-error` is exhaustion and carries a fixed text, never the script's.
+    match (refused.get(), result) {
+        (Some(cause), Err(e)) if e.code == "script-error" => Err(err(
+            "memory-limit",
+            match cause {
+                heap::Cause::Cap => "script heap limit exceeded",
+                heap::Cause::Backing => "memory limit exceeded",
+            },
+        )),
+        (_, result) => result,
+    }
 }
 
 #[cfg(test)]
@@ -1115,7 +1135,7 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
 /// the host maps to 422.
 fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
-    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
+    let (rt, _, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
@@ -1352,8 +1372,8 @@ mod tests {
         assert_eq!(e.code, "internal");
         let mem = b"function invoke(i){ var k = []; for (var n = 0; n < 8; n++) k.push('x'.repeat(1048576) + n); return String(k.length); }";
         let e = <Component as Guest>::invoke(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
-        assert_eq!(e.code, "script-error");
-        assert!(e.message.contains("out of memory"), "{}", e.message);
+        assert_eq!(e.code, "memory-limit");
+        assert_eq!(e.message, "script heap limit exceeded");
         assert_eq!(<Component as Guest>::invoke(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
     }
 

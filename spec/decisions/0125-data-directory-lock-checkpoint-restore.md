@@ -10,6 +10,8 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+Amended 2026-11-17 (worker confinement, restactd#1512 and #1579): D1's workers no longer inherit the lock descriptor; they die with the server.
+Ruling (Christopher Byrd, 2026-11-18): this D1 amendment is approved as written. The lock drops a moment before the parent-death signal lands on Linux, and off Linux a worker lives to its wall-clock budget; both are accepted residuals.
 Amended by [ADR-0173](0173-pairwise-caller-identity.md): D3 step 2's list of entries a data directory without a store may hold gains `identity.key`; a checkpoint carries `store/identity.key-id` and `store/identity.mode` but not the key, and a restore leaves the live key in place.
 Amended 2026-11-17 (#1512): the store's artifacts are under `<data-dir>/store/`, so a snapshot, the restore staging directory and `pre-restore-<ts>/` mirror the data directory (D3), and `verify_store_root` takes the store root.
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
@@ -64,10 +66,15 @@ stripe files.
   `AlreadyExists` or `NotADirectory`) exits through the coordinator's own fatal pair (ADR-0072), in
   its words. Any other failure to create `locks`, such as a permissions error, is the
   cannot-open-data-dir pair with its "fix the directory's permissions" advice, in both modes.
-- Workers keep the lock held. The parent clears close-on-exec on the lock's descriptor (a safe
-  `rustix` call), so every worker inherits it. A `flock` belongs to the open file description, so
-  it is released only when the parent and every worker have exited. The worker never touches the
-  descriptor.
+- Workers do not hold the lock. The descriptor stays close-on-exec, so a worker has no handle on
+  it: Landlock does not mediate an open descriptor, and an escaped worker holding one could
+  `flock(LOCK_UN)` it or rewrite the holder text. Each worker instead dies with the server: it sets
+  `PR_SET_PDEATHSIG` to `SIGKILL` first thing and exits if its parent is no longer the process that
+  spawned it, so no writer outlives the server that holds the directory (Linux; elsewhere a worker
+  ends at its wall deadline). A worker is spawned from the thread that serves the request and that
+  thread waits for it, so the signal never fires early. A killed server therefore frees the
+  directory within a moment, not after the longest verb budget: the lock drops when the server's descriptors close, a little before
+  the parent-death signal reaches its workers, so a worker can briefly outlive the lock.
 - The holder writes one JSON line into the file:
   `{"holder":H,"pid":N,"since":<unix>,"build":"<version line>"}`. A server writes `starting` when
   it locks, `server` only once it is listening, and `stopping` from the start of shutdown. An
@@ -100,7 +107,7 @@ code, or send a live checkpoint's request to the `RESTACT_BIND` address while no
 there. Forging it takes write access to the data directory, which already lets that user rewrite
 every owner, grant and deployment in the store.
 
-Only the parent takes the lock and every worker inherits it, so the in-process and
+Only the parent takes the lock and no worker holds it, so the in-process and
 `RESTACT_ISOLATION=process` executors hold it the same way. An embedder's binary takes it too,
 because it lives in `open_backends`.
 
@@ -394,8 +401,8 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   unlocked and the offline commands refuse. A network filesystem that accepts `flock` but does not
   enforce it across clients lets two machines share a directory; the storage guide says a
   filesystem store belongs to one machine.
-- A worker that outlives a crashed parent holds the directory until its invocation's wall-clock
-  budget ends, so `restore` and a restarted server wait up to the longest wall-clock limit.
+- A worker dies with a crashed parent on Linux, but the lock drops at the parent's exit before the death signal arrives, so for a
+  short window a worker can still write. Off Linux a worker lives to its wall-clock budget.
 - A forged `server` holder (D1) can send the live request, bearer included, to whatever listens on
   the `RESTACT_BIND` address while no server does. Forging needs write access to the data directory,
   but an OIDC bearer may be accepted by other services too.

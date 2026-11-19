@@ -4855,9 +4855,9 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
 /// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
 /// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
 /// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
-/// frame's `missed` is mallory's own evictions only, never alice's.
+/// frame carries no count and nothing of alice's reaches mallory (ADR-0169).
 #[tokio::test]
-async fn sse_gap_missed_excludes_the_earlier_incarnation() {
+async fn sse_gap_excludes_the_earlier_incarnation_and_names_no_count() {
     let st = auth_state_shared_bus();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
@@ -4891,14 +4891,11 @@ async fn sse_gap_missed_excludes_the_earlier_incarnation() {
     let (held, _rx) = st.event_bus.subscribe("rooms/gf", 0);
     let oldest = held[0].seq;
     assert!(oldest > del_seq, "setup: the ring evicted the onDelete");
-    let want = oldest - del_seq - 1;
 
     let text = sse_replay_as(&st, "/v1/rooms/gf", &mallory, Some(&cursor.to_string()), "event: n").await;
     assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
-    assert!(
-        text.contains(&format!("\"missed\":{want}")),
-        "missed must count only mallory's {want} evictions after the deletion: {text:?}"
-    );
+    assert!(!text.contains("\"missed\""), "the gap names no count: {text:?}");
+    assert!(!text.contains("alice"), "nothing of the earlier incarnation reaches mallory: {text:?}");
 }
 
 /// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the
@@ -18043,10 +18040,9 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
 #[tokio::test]
 async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     const PLANTED: &str = "sk_live_HTTP_FIXTURE_SENTINEL";
-    let dir = std::env::temp_dir().join(format!("restact-egress-t21-{}", std::process::id()));
-    crate::secrets::test_dirs::create_private_dir(&dir);
-    let file = dir.join("secrets.json");
-    let _ = std::fs::remove_file(&file);
+    // Removed on drop.
+    let tmp = crate::secrets::test_dirs::private_tempdir();
+    let file = tmp.path().join("secrets.json");
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
     crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
         .expect("plant the secret");
@@ -18120,7 +18116,6 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
         !body.contains(PLANTED),
         "D7: the value must not appear in anything the caller sees: {body}"
     );
-    let _ = std::fs::remove_file(&file);
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or
@@ -19585,6 +19580,12 @@ fn rg_event(topic: &str, name: &str, seq: u64) -> crate::events::Event {
     }
 }
 
+/// A hand-made event's seq `n`, counted from `topic`'s floor: a published event is dated after the changes that
+/// precede it, and the authorization floor withholds one at or below a mark.
+fn rg_dated(st: &Arc<AppState>, topic: &str, n: u64) -> u64 {
+    st.exec.replay_floor(topic).unwrap_or(0) + n
+}
+
 fn rg_live_len(st: &Arc<AppState>) -> usize {
     st.regs.live.read().unwrap().len()
 }
@@ -19927,7 +19928,7 @@ async fn delivery_tracks_revocation_and_regrant() {
     let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    let ev = |seq| rg_event("alice/shared", "onChange", rg_dated(&st, "alice/shared", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
     st.regs.firings_idle().await;
     assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
@@ -20106,7 +20107,7 @@ async fn delivery_tracks_anchor_policy_changes() {
     let (s, b) = rg_subscribe(&st, &bob, "alicews/doc", "bobw:mark", None).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    let ev = |seq| rg_event("alicews/doc", "onChange", seq);
+    let ev = |seq| rg_event("alicews/doc", "onChange", rg_dated(&st, "alicews/doc", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
     st.regs.firings_idle().await;
     rg_put(&st, "alicews", &alice, "a2", Some(shut)).await;
@@ -20213,7 +20214,7 @@ async fn events_after_delete_and_on_recreation_follow_the_new_object() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(delete_as(&st, "/v1/alice/re", &alice).await, StatusCode::NO_CONTENT);
 
-    let ev = |seq| rg_event("alice/re", "onChange", seq);
+    let ev = |seq| rg_event("alice/re", "onChange", rg_dated(&st, "alice/re", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "absent path");
     st.regs.firings_idle().await;
     rg_put(&st, "alice/re", &alice, "2", Some(RG_OWNER_ONLY)).await;
@@ -20288,7 +20289,7 @@ async fn skip_does_not_consume_the_min_gap() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
 
-    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    let ev = |seq| rg_event("alice/shared", "onChange", rg_dated(&st, "alice/shared", seq));
     assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "revoked: skipped");
     st.regs.firings_idle().await;
     rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
@@ -21109,7 +21110,7 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
     st.regs.firings_idle().await;
     assert_eq!(count(st.clone(), alice.clone()).await, "1", "member's schedule firing landed");
     let ev = |topic: &str, seq: u64| crate::events::Event {
-        seq,
+        seq: rg_dated(&st, topic, seq),
         topic: topic.into(),
         name: "say".into(),
         data: "hi".into(),
@@ -26635,8 +26636,8 @@ async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+            (Vec::new(), false)
         }
         fn replay_mark(&self) -> Option<(String, u64)> {
             Some(("test".to_string(), 0))
@@ -28390,7 +28391,7 @@ mod gap_669 {
         assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
         let _ = sse_drain(&mut alice_stream, 300).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        st.event_bus.signal_gap(7, 0);
+        st.event_bus.signal_gap(0);
         let a = read_until(&mut alice_stream, "event: gap").await;
         assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
         let b = sse_drain(&mut bob_stream, 1500).await;
@@ -28413,7 +28414,7 @@ mod gap_669 {
         assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut gone, 300).await;
         let _ = sse_drain(&mut ok, 300).await;
-        st.event_bus.signal_gap(4, 0);
+        st.event_bus.signal_gap(0);
         let c = read_until(&mut ok, "event: gap").await;
         assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
         let g = sse_drain(&mut gone, 1500).await;
@@ -28432,7 +28433,7 @@ mod gap_669 {
         tracing::callsite::rebuild_interest_cache();
         let st = fresh_state();
         crate::registrations::spawn_subscription_loop(st.clone());
-        st.event_bus.signal_gap(5, 0);
+        st.event_bus.signal_gap(0);
         let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
             layer.events().into_iter().any(|e| {
                 e.level == "WARN"
@@ -31606,8 +31607,9 @@ async fn accessor_advisory_under_process_isolation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
     let inner = WasmtimeExecutor::new(store).expect("executor");
-    let pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
         .expect("process executor");
+    pe.set_confinement(None);
     let st = mk_state(Arc::new(pe), Some(TEST_SECRET.to_vec()), Default::default());
     let (alice, _) = alice_bob();
     let a = Some(alice.as_str());
@@ -31630,7 +31632,9 @@ mod route_executor_quota {
     /// the parent, so only the delegation to the in-process executor is under test.
     fn route_for(exec: WasmtimeExecutor, requester: crate::auth::Principal, process: bool) -> crate::RouteExecutor {
         let exec: Arc<dyn crate::executors::Executor> = if process {
-            Arc::new(crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor"))
+            let mut pe = crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor");
+            pe.set_confinement(None);
+            Arc::new(pe)
         } else {
             Arc::new(exec)
         };
