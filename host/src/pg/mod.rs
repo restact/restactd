@@ -16,11 +16,12 @@
 //! than thread async through the whole executor, the backend owns a DEDICATED
 //! multi-threaded Tokio runtime and bridges via [`run_blocking`]: the calling
 //! thread blocks on a sync channel while the dedicated runtime's own worker threads
-//! drive the query. This is safe from EVERY context the host calls a store from —
-//! the async reactor (startup: `load_from_store` / bootstrap / `RegState`), a
-//! `spawn_blocking` hot-path thread, and (Phase 8) the isolation worker's plain OS
-//! thread — because it never calls `block_on` on the current thread, which would
-//! panic inside an async context.
+//! drive the query. It never calls `block_on` on the current thread, so it does not panic
+//! in any context the host calls a store from: startup (`load_from_store` / bootstrap /
+//! `RegState`), a `spawn_blocking` hot-path thread, and the isolation worker's plain OS
+//! thread. It does park the calling thread, so a runtime worker must not call it: the
+//! registration writes (create, delete, the schedule claim, outcomes, the subscription
+//! claim and the change notifies) run on the blocking pool.
 
 /// The SQL expression for the event log's head: the newest retained seq, or the ledger's `trimmed_to` when that
 /// is higher (an empty log after a reset or a full trim). Every place that starts at the head uses this one text.
