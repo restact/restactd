@@ -20,6 +20,12 @@
 #     410 are MISSING (the registry says the manifest is not there); every other status (401, 403, 408, 429,
 #     5xx, ...) and `error` say nothing about the digest and are SKIPPED with the status in the reason. A ref whose
 #     key is absent is SKIPPED. In this mode no curl, wget or network call may run.
+#   Two extensions of <status>, both for the retry and the token realm:
+#     `503,200`  a comma list: the n-th request for that key gets the n-th status, the last one repeats. The check
+#                retries a SKIPPED answer once, so `503,200` is OK and `503,503` stays SKIPPED.
+#     `bearer:<realm-url>`  the manifest answers 401 with a bearer challenge naming that realm. A realm that is not
+#                https must be SKIPPED (reason naming the realm) before any fetch; an https realm is not fetchable here.
+#   RESTACT_IMAGE_RESOLVE_RETRY_DELAY=<seconds> sets the pause before the retry (default 5); the test sets 0.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 resolve="$here/check-image-pins-resolve.sh"
@@ -44,7 +50,7 @@ n=0
 mk() { n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/scripts" "$D.fx"; : > "$D.fx/status.map"; }
 fxline() { printf '%s %s\n' "$1" "$2" >> "$D.fx/status.map"; }
 # An unreachable proxy makes any real urllib call fail loudly, since the curl/wget tripwires cannot see python.
-run() { OUT="$(PATH="$tmp/bin:$PATH" HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 RESTACT_IMAGE_RESOLVE_FIXTURES="$D.fx" "$resolve" "$@" 2>"$tmp/err")"; RC=$?; }
+run() { OUT="$(PATH="$tmp/bin:$PATH" HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 RESTACT_IMAGE_RESOLVE_RETRY_DELAY=0 RESTACT_IMAGE_RESOLVE_FIXTURES="$D.fx" "$resolve" "$@" 2>"$tmp/err")"; RC=$?; }
 has() { printf '%s\n' "$OUT" | grep -qxF -- "$1"; }
 
 # All OK.
@@ -82,6 +88,30 @@ for st in 401 403 408 429 500 503; do
   if [ "$RC" -eq 1 ] && has "SKIPPED quay.io/x/y:1@$DB HTTP $st" && ! printf '%s\n' "$OUT" | grep -q '^MISSING'; then
     ok "status $st: SKIPPED naming the status, never MISSING, exit 1"
   else bad "status $st: rc=$RC out: $OUT"; fi
+done
+
+# One retry for anything but 200, 404 and 410: a transient answer then 200 is OK, two in a row stay SKIPPED.
+mk
+printf 'FROM quay.io/x/y:1@%s AS c\n' "$DB" > "$D/Dockerfile"; fxline "quay.io/x/y@$DB" "503,200"
+run "$D"
+[ "$RC" -eq 0 ] && has "OK quay.io/x/y:1@$DB" && ok "retry: 503 then 200 is OK" || bad "retry: 503 then 200: rc=$RC out: $OUT"
+mk
+printf 'FROM quay.io/x/y:1@%s AS c\n' "$DB" > "$D/Dockerfile"; fxline "quay.io/x/y@$DB" "503,503"
+run "$D"
+[ "$RC" -eq 1 ] && has "SKIPPED quay.io/x/y:1@$DB HTTP 503" && ok "retry: 503 twice stays SKIPPED, exit 1" || bad "retry: 503 twice: rc=$RC out: $OUT"
+mk
+printf 'FROM quay.io/x/y:1@%s AS c\n' "$DB" > "$D/Dockerfile"; fxline "quay.io/x/y@$DB" "404,200"
+run "$D"
+[ "$RC" -eq 1 ] && has "MISSING quay.io/x/y:1@$DB Dockerfile:1 (404)" && ok "retry: a 404 is final, not retried" || bad "retry: 404 then 200: rc=$RC out: $OUT"
+
+# The token realm comes from the registry's own challenge: only https may be fetched, never http, file or the like.
+for realm in http://127.0.0.1:9/token file:///etc/hostname ftp://127.0.0.1/t; do
+  mk
+  printf 'FROM quay.io/x/y:1@%s AS c\n' "$DB" > "$D/Dockerfile"; fxline "quay.io/x/y@$DB" "bearer:$realm"
+  run "$D"
+  if [ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -qE "^SKIPPED quay.io/x/y:1@$DB .*realm" && [ ! -e "$tmp/netcall" ]; then
+    ok "realm $realm: SKIPPED naming the realm, not fetched"
+  else bad "realm $realm: rc=$RC out: $OUT"; fi
 done
 
 # SKIPPED: a network failure, and a ref no answer exists for. Both are red.
@@ -138,6 +168,14 @@ mk
 printf 'FROM rust:1-bookworm AS b\n' > "$D/Dockerfile"
 OUT="$("$pins" --list "$D" 2>/dev/null)"
 [ -z "$OUT" ] && ok "--list: an unpinned ref is not listed" || bad "--list: listed an unpinned ref: $OUT"
+
+# A tree with no pinned ref is red: a scan that finds nothing is not a pass.
+mk
+printf 'FROM scratch\n' > "$D/Dockerfile"
+run "$D"
+[ "$RC" -eq 1 ] && ok "no refs found: exit 1" || bad "no refs found: wanted exit 1, got $RC: $OUT"
+OUT="$("$pins" --fix --list "$D" 2>&1)"; RC=$?
+[ "$RC" -eq 2 ] && ok "--fix with --list: exit 2" || bad "--fix --list: wanted exit 2, got $RC: $OUT"
 
 # Usage: an unknown option is exit 2 and runs no check.
 mk
