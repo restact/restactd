@@ -164,7 +164,7 @@ fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENF
 
 The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
 
-With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because the host serves every component a worker asks for from the cache, compiling it on a miss. A cache directory under the store, or under any other path a worker may read, refuses boot too, unless `RESTACT_WORKER_CONFINEMENT=off`.
+With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because the host serves every component a worker asks for from the cache, compiling it on a miss. A cache directory under the store, under any other path a worker may read, or holding one (the store, a TLS or password file), refuses boot too, unless `RESTACT_WORKER_CONFINEMENT=off`.
 
 Under `RESTACT_ISOLATION=process` the host also makes a `slots/<id>/` directory under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.
 

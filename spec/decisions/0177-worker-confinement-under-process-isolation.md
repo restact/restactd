@@ -74,7 +74,7 @@ Landlock rules attach to inodes and a grant on a directory covers everything ben
 a worker. The Fs store therefore keeps its files under `<data-dir>/store`, and the host's own files stay at the data-directory
 root outside every grant.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the plan grants the store, `/usr/lib*` and `/lib*` read only (no execute), `ld.so.cache` and `ld.so.preload`, `/proc/self` read, `/dev/null`, `/dev/urandom` and the PostgreSQL files. The server binary, every execute right, the cache root and the global `/proc` grant are gone.
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the plan grants the store, `/usr/lib*` and `/lib*` read only (no execute), `ld.so.cache`, `/proc/self` read, `/dev/urandom` and the PostgreSQL files. The server binary, every execute right, the cache root, `ld.so.preload`, `/dev/null` and the global `/proc` grant are gone.
 
 **D5. Secret files stay outside every grant.** `identity.key` and `identity.key-id` sit at the data-directory root and are
 always in the secret list for a filesystem store, with the `RESTACT_SECRETS_*` files and an explicit
@@ -103,7 +103,7 @@ seccompiler's architecture-validation prologue. That is stricter than the `EACCE
 and the runners never make such a call. On any other architecture, or where the filter cannot install, `required` refuses to
 start, `best-effort` warns and runs with Landlock only, and `off` skips it. Landlock still limits a PostgreSQL worker's TCP to the database port on ABI 4 and newer.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* no rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so a worker can still run code through `memfd_create` and `execveat`, but it keeps the same domain, seccomp filter and `no_new_privs` and gains no reach. The denial of exec, fork and ptrace stays possible and is tracked as its own change.
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* no rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so a worker can still run code through `memfd_create` and `execveat`, but it keeps the same domain, seccomp filter and `no_new_privs` and gains no reach. The denial of exec, fork and ptrace stays possible and is tracked in [#1720](https://github.com/stackumi/restactd/issues/1720).
 
 **D7. The worker's sequence.** A worker runs these steps while it is single-threaded, in this order:
 
@@ -212,6 +212,7 @@ both executors with the default confinement and is unchanged. In-process hosts c
 - **The store and the database credentials.** A worker still opens the store, as ADR-0161 conceded; only a store broker closes it.
 - **Other processes' `/proc`.** `cmdline`, `status` and `/proc/net` stay readable under the `/proc` grant, so a secret on another
   process's command line is visible. Their `environ`, `maps`, `mem` and `fd` are refused.
+  *Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the grant is `/proc/self`, so another process's `cmdline` and `status` are refused; `/proc/self/net` stays readable.
 - **A PostgreSQL worker's network:** UDP to any address, the database port on any address, and all TCP below ABI 4 (Linux 6.7), where
   the kernel cannot restrict it.
 - **Kernel ABI gaps:** pathname unix sockets below ABI 9 (7.1) stay open to a PostgreSQL worker (a filesystem worker can create no socket);

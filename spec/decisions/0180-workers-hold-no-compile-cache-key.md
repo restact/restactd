@@ -64,12 +64,12 @@ opens an entry under it, so a forged K_b entry feeds only the process that forge
 **D4. Frames on stdin and stdout.** The server writes one `Request` frame and keeps stdin open. The worker reads one `Request` frame in
 place of reading stdin to the end, with a size bound both sides compute; a larger frame exits the worker non-zero before
 confinement. It sends queries only after the Landlock domain and the seccomp filter apply, one outstanding at a time, and ends with
-one `Reply` frame. Any other frame type, a wrong id, EOF or an oversize header exits the worker, and the request answers `internal`.
+one `Reply` frame. Any other frame type, a wrong id, EOF or an oversize header exits the worker, and the request answers `internal` (EOF waits for the worker to exit and answers a timeout at the deadline).
 The server serves the exchange on the request's thread with a deadline of the spawn time plus the worker timeout; a complete reply
 read before the deadline counts. Descriptors 0 and 1 stay the pipes, so a worker still holds only the three standard descriptors.
 Stdout carries only frames: a stray write fails the request at its first byte instead of corrupting a JSON reply.
 
-**D5. Workers do not compile.** A worker has no slot files, no refusal markers, no compile child, no disk writes and no eviction. A
+**D5. Workers do not compile.** A worker has no slot files, no refusal markers, no compile child, no disk writes and no eviction. The per-instance `refused/<id>` directory and the file markers are deleted; the lazy negative cache is in memory only. A
 code path in a worker that would compile answers `internal`.
 
 **D6. The pinned-runner memo (R4).** The server keeps the K_b bytes of the pinned script runners in its own memory, about 34 MB for the
@@ -82,14 +82,15 @@ two, with no setting, so a JavaScript or Python request makes the server do no p
 | the server binary, execute | removed; it served only the compile child's exec |
 | `/usr/lib*`, `/lib*` | read only, no execute; `dlopen` needs `open` and `mmap`, which Landlock does not mediate |
 | the loader's library cache | unchanged, read |
-| `/proc` | `/proc/self` only, which resolves to the applying worker's own entry; the grant no longer shows other workers' `cmdline` and `status` |
+| `/proc` | `/proc/self` only, which resolves to the applying worker's own entry; the grant does not show other workers' `cmdline` and `status` |
 | the cache root | removed, and the root becomes a withheld path |
-| `/dev/null`, `/dev/urandom`, the store, the PostgreSQL files and port | unchanged |
+| `/dev/null`, `/etc/ld.so.preload` | removed |
+| `/dev/urandom`, the store, the PostgreSQL files and port | unchanged |
 
-A cache root at or beneath any granted path is `SecretUnderGrant`, and boot refuses in `required` and `best-effort` (R5), naming the
-variable. The default root sits outside the data directory, so only a `RESTACT_COMPILE_CACHE_DIR` inside `<data-dir>/store` is
-affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, still runs code; whatever a worker runs keeps the same Landlock domain, seccomp filter and `no_new_privs`, so it gains no reach. The seccomp denial of exec, fork and
-ptrace that ADR-0177 D6 deferred stays possible and is tracked separately.
+The cache root and any granted path may not overlap (one lies beneath the other): a root beneath a grant, or a grant (the store, a TLS or password file) inside the root, is `SecretUnderGrant`, and boot refuses in `required` and `best-effort` (R5), naming the
+variable. The check is skipped under `RESTACT_WORKER_CONFINEMENT=off`. The default root sits outside the data directory, so only a `RESTACT_COMPILE_CACHE_DIR` that holds or lies inside a grant is
+affected. No rule carries execute, so no program file can be run by path. Landlock does not path-check a memfd, so `memfd_create` with `execveat(AT_EMPTY_PATH)`, or `execve` of `/proc/self/fd/N`, runs code; whatever a worker runs keeps the same Landlock domain, seccomp filter and `no_new_privs`, so it gains no reach. The seccomp denial of exec, fork and
+ptrace that ADR-0177 D6 deferred stays possible and is tracked in [#1720](https://github.com/stackumi/restactd/issues/1720).
 
 `/proc/self` stays granted in release builds so the shipped plan is the tested plan; only the debug-build probe reads it after the apply. The residual is `/proc/self/net`, documented in `docs/project/limits.md`.
 
@@ -129,7 +130,7 @@ so the server always holds K.
   the server per load, an estimate of roughly 20 ms of server CPU per script request, not a measurement. 256 large components in one
   request multiply that work and the deadline bounds it.
 - Concurrent workers asking for one sha share one compile, which ends the duplicate compile of restactd#1532.
-- A cache root inside the store grant refuses boot (D7). No deployments exist, so nothing migrates.
+- A cache root that overlaps a worker grant refuses boot (D7), unless confinement is `off`. No deployments exist, so nothing migrates.
 - The engine fingerprint must match between the server and its workers or every load fails, with no fallback. The query carries `fp`
   so the mismatch is diagnosable.
 - "Worker stdout is sacred" becomes "only frames: queries and the reply".

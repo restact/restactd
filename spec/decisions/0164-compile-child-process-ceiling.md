@@ -26,12 +26,12 @@ fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **
 
 **Amended 2026-11-15, approved by Nathan Byrd (D4).** Under `RESTACT_ISOLATION=process` an unusable cache root (not
 writable, or without a working `flock`) refuses boot with a message naming the directory and the fix, because the
-host's slot and marker directories live there. This supersedes ADR-0172's "cache read-only ... compiles on each
+host's slot directory lives there (*amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md): the marker directory is deleted*). This supersedes ADR-0172's "cache read-only ... compiles on each
 request" for isolation hosts; a host without isolation keeps that behavior.
 
 **Amended by [ADR-0177](0177-worker-confinement-under-process-isolation.md) (2026-11-17):** after it reads the request header and opens its own memory map, and before it reads the module, the compile child applies a Landlock domain that grants no path, in both executor modes (D8 there). It exits 8 when a required domain fails to apply and 9 when its memory map is unreadable.
 
-**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** under process isolation only the server compiles, so D4's per-instance `slots/<id>` and `refused/<id>` serve no worker and D5's `WireCompile` hand-off to a worker is removed.
+**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** under process isolation only the server compiles, so D4's per-instance `slots/<id>` serves no worker and D5's `WireCompile` hand-off to a worker is removed. The per-instance `refused/<id>` directory and the file markers are deleted; the lazy negative cache is in memory only.
 
 **No draft, `wit/`, x-restact schema, registry or discovery change.** Every response uses an
 existing code, and the ceiling is the host's resource policy, not something a client or a verb can ask for.
@@ -287,7 +287,7 @@ deploys and for first uses, so one kind cannot push out the other:
 - A CPU refusal at deploy is never kept, because load can cause it.
 - At first use, a CPU refusal is kept for 60 seconds, and only after two in a row.
 
-*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* a worker never compiles, so it takes no slot and writes no `slots/<id>` or `refused/<id>` entry; the server's own scheduler serves a worker's `artifact` query as one of the request's loads.
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* a worker never compiles, so it takes no slot and writes no `slots/<id>` entry; the `refused/<id>` directory and its markers are deleted and the lazy negative cache is in memory only; the server's own scheduler serves a worker's `artifact` query as one of the request's loads.
 
 **D5 — Configuration.** Four variables. Each is read once at boot, and a malformed or out-of-range value refuses the
 start. Isolation workers receive the three limits resolved in the hand-off; only the host reads the override, because

@@ -81,9 +81,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   to every worker in `WireRequest.confinement` as `Undecided`, `Skip` or `Apply(plan)`. `ProcessExecutor::new` starts at
   `Undecided`, which a worker refuses, so an embedder that never decides gets no unconfined worker. Boot builds the plan from
   the configuration (`boot::plan_worker_confinement`): the store directory `<data-dir>/store` or, on PostgreSQL, the URL's port
-  plus the resolver, TLS and password files it names; the system library paths, read-only; the loader's library cache; `/proc/self` read-only; `/dev/urandom`. No rule carries execute, so no program file can be run by path; a memfd can still run code (Landlock does not path-check it), but under the same domain, filter and `no_new_privs`, so with no added reach. The plan names neither the host binary nor the compile-cache root. A secret path (the secrets files,
-  the compile-cache root with its key file, `identity.key` and `identity.key-id` at the data-directory root) under any of those grants refuses
-  boot. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
+  plus the files the connection names (its unix socket, TLS files and password file); the system library paths, read-only; the loader's library cache; `/proc/self` read-only; `/dev/urandom`. No rule carries execute, so no program file can be run by path; a memfd can run code (Landlock does not path-check it), but under the same domain, filter and `no_new_privs`, so with no added reach. The plan names neither the host binary nor the compile-cache root. A secret path (the secrets files,
+  the compile-cache root with its key file, `identity.key` and `identity.key-id` at the data-directory root) overlapping any of those grants (one lies beneath the other) refuses
+  boot, unless confinement is `off`. The plan is resolved once, at boot, and travels in `WireRequest.confinement` beside `WireRequest.parent_pid`. A probe child then applies the real plan, and `RESTACT_WORKER_CONFINEMENT` decides from its result: `required`
   refuses, `best-effort` drops the socket filter and then the whole plan with a warning, `off` skips all of it. The boot
   line names the Landlock ABI, the rights that are on and what stays open.
 
@@ -95,7 +95,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
   filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
   `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
-  killed by the filter's architecture check, which no code in the worker reaches. A worker spawns no child: the server's compile child gets its own domain from the same decision (see [compile-cache](compile-cache.md)).
+  killed by the filter's architecture check, which no code in the worker reaches. The worker's code spawns no child: the server's compile child gets its own domain from the same decision (see [compile-cache](compile-cache.md)).
 
   **A worker's components** come from the parent, never from the cache or a compile (ADR-0180, `frames.rs`,
   `compile_cache/artifact.rs`). The parent writes one `Request` frame and keeps stdin open; the worker, once confined,
@@ -110,10 +110,10 @@ execution. Two implementations exist, and **every observable behavior must hold 
   `worker_command` starts from an empty environment, so no `RESTACT_COMPILE_*` variable reaches the worker. A broken exchange
   ends the worker, and the parent reaps it and answers by cause. The deadline answers a timeout. On EOF without a
   reply (a crash, or an answer lost after the write committed) the parent waits up to the deadline for the worker to
-  exit, so a worker still running is not cut early, and answers a timeout if it is still running then. Any other
-  fault (an unknown frame type, a wrong id, an oversize frame, a stray write on stdout, a query past its cap) kills
+  exit, so a worker still running is not cut early, and answers `internal` once it has exited, or a timeout if it is still running then. Any other
+  fault (an unknown frame type, a wrong id, an oversize query frame, a stray write on stdout, a query past its cap) kills
   the worker at once and answers `internal`; an oversize reply is refused from its header and answers the
-  over-limit error. The parent's own compiles still draw from its `slots/<id>/compile-<i>.lock` pool (ADR-0164 D4;
+  over-limit error. The parent's own compiles draw from its `slots/<id>/compile-<i>.lock` pool (ADR-0164 D4;
   `compile_cache/{instance,slots}.rs`), which no worker touches.
 
   **A worker's loaded-component bound** is the parent's. The parent reads `RESTACT_LOADED_COMPONENTS_MAX_BYTES` once at
