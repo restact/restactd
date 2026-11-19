@@ -14,7 +14,7 @@ use std::time::Instant;
 use restact_cwasm::CacheKey;
 use sha2::{Digest, Sha256};
 
-use super::lazy::{Flights, LazyCompiler, LazyFailure, Reloaded, Role, Shared};
+use super::lazy::{Flights, Lead, LazyCompiler, LazyFailure, Reloaded, Role, Shared};
 use super::{read_entry, CompileCache, ENTRY_OVERHEAD};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
@@ -61,34 +61,39 @@ fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The most runners the memo keeps. The script runners are two; a worker with store write access can get
+/// records pinned, so the memo does not grow with the pins.
+pub(crate) const MEMO_MAX_ENTRIES: usize = 4;
+
 pub(crate) struct ArtifactServer {
     lazy: LazyCompiler,
-    /// K_b: random per boot, never equal to K, wiped on drop.
+    /// K_b: random per boot, wiped on drop.
     boot: CacheKey,
     flights: Arc<Flights>,
-    /// K_b entries of pinned runners, which every worker asks for. Only pinned shas, so it holds as many
-    /// entries as the host has runners.
-    memo: Mutex<HashMap<String, Vec<u8>>>,
+    /// K_b entries of pinned runners, which every worker asks for, at most `MEMO_MAX_ENTRIES`. Shared, so a
+    /// lookup clones a pointer under the lock and copies the bytes outside it.
+    memo: Mutex<HashMap<String, Arc<Vec<u8>>>>,
     counters: Counters,
 }
 
 fn parse_digest(sha: &str) -> Option<[u8; 32]> {
-    if sha.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        let pair = sha.get(2 * i..2 * i + 2)?;
-        if !pair.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-            return None;
-        }
-        *b = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(out)
+    // The gate is strict lowercase hex; the parse alone would take a sign or capitals.
+    super::bound::is_hex64(sha).then(|| super::StoredDigest::parse(sha)).flatten().map(|d| d.0)
+}
+
+enum Led {
+    Done(Answer, Option<Shared>),
+    /// What another run built is gone: ask again.
+    Again,
+}
+
+fn deadline_failure() -> LazyFailure {
+    LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
 }
 
 fn crash_failure() -> LazyFailure {
-    LazyFailure { class: Class::Crash, detail: "the host could not compile the component".to_string(), retry_after: 0, charge: false }
+    let f = super::crash_failure();
+    LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: false }
 }
 
 impl ArtifactServer {
@@ -133,46 +138,87 @@ impl ArtifactServer {
         load_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Answer {
         // Without a cache there is no K to re-tag from.
-        let Some(cache) = self.lazy.cache.as_deref() else { return Answer::Failed(crash_failure()) };
+        let Some(cache) = self.lazy.cache.as_deref() else {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "artifact accessor: no compile cache, so no entry can be served");
+            return Answer::Failed(crash_failure());
+        };
         // A malformed sha names no component.
         let Some(digest) = parse_digest(sha) else { return Answer::Missing };
         let pinned = cache.is_pinned(sha);
         let answer = loop {
+            if let Some(e) = self.memo_get(sha) {
+                return Answer::Entry(e);
+            }
             if let Some(e) = self.cached(cache, sha, &digest) {
                 break Answer::Entry(e);
             }
             match self.flights.join(sha, deadline) {
-                Role::TimedOut => break Answer::Failed(LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }),
+                Role::TimedOut => break Answer::Failed(deadline_failure()),
                 Role::Follower(Some(Shared::Failed(f))) => break Answer::Failed(f),
                 // Built: the leader stored it, so the next pass hits. Nothing shared: this caller takes the lead.
                 Role::Follower(_) => continue,
                 Role::Leader(lead) => {
-                    let (answer, shared) = self.lead(cache, sha, &digest, class, ring_key, deadline, load_blob);
-                    lead.finish(shared);
+                    let mut lead = Some(lead);
+                    let (answer, shared) = match self.lead(&mut lead, cache, sha, &digest, class, ring_key, deadline, load_blob) {
+                        Led::Done(a, s) => (a, s),
+                        // The entry another run built is gone again: ask again while there is time.
+                        Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => (Answer::Failed(deadline_failure()), None),
+                        Led::Again => {
+                            drop(lead);
+                            continue;
+                        }
+                    };
+                    if let Some(l) = lead {
+                        l.finish(shared);
+                    }
                     break answer;
                 }
             }
         };
         if let (true, Answer::Entry(e)) = (pinned, &answer) {
-            self.memo.lock_safe().insert(sha.to_string(), e.clone());
+            self.memoize(sha, e);
         }
         answer
     }
 
-    /// The disk hit: the pinned runner's memo, else the entry file re-tagged. A tag failure is ADR-0119 D5, so it
-    /// is no hit and the miss path overwrites the entry.
-    fn cached(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> Option<Vec<u8>> {
-        if let Some(e) = self.memo.lock_safe().get(sha) {
-            bump(&self.counters.memo_hits);
-            return Some(e.clone());
-        }
+    fn memo_get(&self, sha: &str) -> Option<Vec<u8>> {
+        let held = self.memo.lock_safe().get(sha).cloned()?;
+        bump(&self.counters.memo_hits);
+        Some(held.as_ref().clone())
+    }
+
+    /// Keep a pinned runner's entry, unless the memo is full. The copy is made and any refused one dropped
+    /// outside the lock.
+    fn memoize(&self, sha: &str, entry: &[u8]) {
+        let held = Arc::new(entry.to_vec());
+        let refused = {
+            let mut memo = self.memo.lock_safe();
+            if memo.len() < MEMO_MAX_ENTRIES && !memo.contains_key(sha) {
+                memo.insert(sha.to_string(), held);
+                None
+            } else {
+                Some(held)
+            }
+        };
+        drop(refused);
+    }
+
+    /// The entry file, read and verified under K, returned re-tagged under K_b.
+    fn tagged(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> Option<(Vec<u8>, super::Found)> {
         let path = self.entry_path(cache, sha);
-        let found = read_entry(&path, cache.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD)).ok().flatten()?;
+        let mut found = read_entry(&path, cache.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD)).ok().flatten()?;
         bump(&self.counters.file_reads);
         bump(&self.counters.verifies);
-        let mut entry = found.bytes;
         // Verified under K before it carries a K_b tag: bytes an attacker wrote are never re-tagged.
-        restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut entry).ok()?;
+        let mut copy = std::mem::take(&mut found.bytes);
+        restact_cwasm::reseal(&cache.cfg.key, &self.boot, &cache.fp, digest, &mut copy).ok()?;
+        Some((copy, found))
+    }
+
+    /// The disk hit: the entry file re-tagged. A tag failure is ADR-0119 D5, so it is no hit and the miss path
+    /// overwrites the entry.
+    fn cached(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> Option<Vec<u8>> {
+        let (entry, found) = self.tagged(cache, sha, digest)?;
         bump(&self.counters.hits);
         cache.hits.fetch_add(1, Ordering::Relaxed);
         cache.refresh_loaded(&found.file, found.mtime, digest);
@@ -184,10 +230,13 @@ impl ArtifactServer {
     }
 
     /// The flight's leader: compile (or find what another run built) and answer. What is true of the bytes goes
-    /// to the followers.
+    /// to the followers. A reload ends the flight before it waits for its ring turn: the ring is where askers of
+    /// one sha de-duplicate, and a flight held across that wait would make another principal's ask wait on this
+    /// one's turn.
     #[allow(clippy::too_many_arguments)]
     fn lead(
         &self,
+        lead: &mut Option<Lead>,
         cache: &CompileCache,
         sha: &str,
         digest: &[u8; 32],
@@ -195,30 +244,37 @@ impl ArtifactServer {
         ring_key: &str,
         deadline: Option<Instant>,
         load_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
-    ) -> (Answer, Option<Shared>) {
+    ) -> Led {
         // A flight that ended between this caller's miss and its election has stored the entry.
         if let Some(e) = self.cached(cache, sha, digest) {
-            return (Answer::Entry(e), Some(Shared::Built));
+            return Led::Done(Answer::Entry(e), Some(Shared::Built));
         }
         if let Some(f) = self.lazy.remembered(digest) {
-            return (Answer::Failed(f.clone()), Shared::of_failure(&f));
+            return Led::Done(Answer::Failed(f.clone()), Shared::of_failure(&f));
         }
         let Some(bytes) = load_blob(sha).filter(|b| Sha256::digest(b).as_slice() == digest) else {
-            return (Answer::Missing, None);
+            return Led::Done(Answer::Missing, None);
         };
         bump(&self.counters.compiles);
-        let path = self.entry_path(cache, sha);
         let (built, run) = match class {
             AskClass::First => match self.lazy.compile(&bytes, deadline) {
                 Ok(b) => (Reloaded::Built(Box::new(b)), None),
                 Err(f) => (Reloaded::Failed(f), None),
             },
-            AskClass::Reload => self.lazy.compile_reload(&bytes, deadline, sha, ring_key, &|| path.is_file()),
+            AskClass::Reload => {
+                if let Some(l) = lead.take() {
+                    l.finish(None);
+                }
+                self.lazy.compile_reload(&bytes, deadline, sha, ring_key, &|| self.tagged(cache, sha, digest).is_some())
+            }
         };
         let (answer, shared) = match built {
             Reloaded::Failed(f) => (Answer::Failed(f.clone()), Shared::of_failure(&f)),
             Reloaded::Shared(Shared::Failed(f)) => (Answer::Failed(f), None),
-            Reloaded::Shared(_) => self.after_other_run(cache, sha, digest),
+            Reloaded::Shared(_) => match self.cached(cache, sha, digest) {
+                Some(e) => (Answer::Entry(e), Some(Shared::Built)),
+                None => return Self::again(run),
+            },
             Reloaded::Built(b) => {
                 let (_component, _census, pending, opened, lease) = *b;
                 match pending {
@@ -231,7 +287,10 @@ impl ArtifactServer {
                     }
                     None if opened => {
                         drop(lease);
-                        self.after_other_run(cache, sha, digest)
+                        match self.cached(cache, sha, digest) {
+                            Some(e) => (Answer::Entry(e), Some(Shared::Built)),
+                            None => return Self::again(run),
+                        }
                     }
                     None => {
                         drop(lease);
@@ -243,16 +302,15 @@ impl ArtifactServer {
         if let Some(run) = run {
             run.finish(shared.clone());
         }
-        (answer, shared)
+        Led::Done(answer, shared)
     }
 
-    /// Another run built the entry (or it opened): look on disk again. Gone meanwhile reads as busy, so the
-    /// worker retries.
-    fn after_other_run(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> (Answer, Option<Shared>) {
-        match self.cached(cache, sha, digest) {
-            Some(e) => (Answer::Entry(e), Some(Shared::Built)),
-            None => (Answer::Failed(LazyFailure::busy()), None),
+    /// Nothing was built for the waiters: the ring item goes back to them.
+    fn again(run: Option<super::sched::Run>) -> Led {
+        if let Some(run) = run {
+            run.finish(None);
         }
+        Led::Again
     }
 
     /// K_b bytes from the sealed entry this server just stored.
