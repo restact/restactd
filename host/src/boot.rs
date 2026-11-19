@@ -938,8 +938,8 @@ fn absolute(p: &str) -> std::io::Result<std::path::PathBuf> {
 }
 
 /// The secret files the operator pointed the host at: the secrets backend's file and token, and an explicit
-/// compile-cache key. The default cache key lives inside the cache root, which only the parent reads, so it
-/// is not listed.
+/// compile-cache key. The cache root itself is withheld through `PlanInputs::compile_cache_root`, which covers the
+/// default key inside it.
 fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     if let Some(p) = env_opt("RESTACT_SECRETS_TOKEN_FILE") {
@@ -1057,7 +1057,7 @@ pub(crate) fn worker_plan_inputs(
 
 /// Under process isolation, decide whether the workers will be confined.
 /// Builds the plan from the real configuration, refuses when a secret lies beneath a grant, probes the kernel and
-/// applies the mode. `compile_child_exe` is the resolved compile-child binary. Returns the plan the workers will
+/// applies the mode. `compile_child_exe` is the resolved compile-child binary, which no worker is granted. Returns the plan the workers will
 /// apply when the kernel offers Landlock; [`confirm_worker_confinement`] then proves it applies. The parent never
 /// restricts itself; each worker does, in its own process.
 pub(crate) fn plan_worker_confinement(
@@ -1082,8 +1082,6 @@ pub(crate) fn plan_worker_confinement(
     }
     let abi = probe_landlock();
     // D5 runs whether or not the kernel can enforce, so a secret placed under a grant is refused on every host.
-    // The binary the worker's compile handoff carries was already resolved by the compile-ceiling probe: the
-    // grant and the child's exec name the same file.
     let plan = worker_plan_inputs(abi, data_dir, pg_url, compile_cache_root, compile_child_exe).map_err(refuse)?;
     let plan = confine::ConfinePlan::for_worker(&plan).map_err(|e| refuse(format!("worker confinement: {e}")))?;
     match decide_confinement(mode, abi) {

@@ -3,9 +3,10 @@
 //! What these pin, from outside the host:
 //! - a verb still reads and writes its object under `required`;
 //! - the worker applies its plan to itself, single-threaded, and a confined worker cannot read what the
-//!   parent can (a 0600 canary, the parent's `environ`), while an `off` worker can (so the probe is real);
+//!   parent can (a 0600 canary, the parent's `environ`, the compile-cache key, the server binary), while an
+//!   `off` worker can (so the probe is real);
 //! - a worker that cannot confine refuses to serve and the verb does not run;
-//! - a worker carries the compile child's `oom_score_adj` preference (the confined child cannot write it).
+//! - a worker carries the same `oom_score_adj` preference as the compile child (a confined worker cannot write it).
 //!
 //! Two debug-build seams carry the observations a black box cannot make (a release build must ignore both):
 //!

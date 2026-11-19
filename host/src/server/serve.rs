@@ -494,7 +494,7 @@ pub(crate) async fn serve(
         telemetry::facade::set_isolation_posture("process");
         // Boot decides here; each worker applies the plan to itself before it runs anything (`worker.rs`).
         let Some((.., compile_child_exe)) = wexec.compile_handoff() else {
-            let text = "worker confinement: the compile child is not installed, so there is no binary to grant";
+            let text = "worker confinement: the compile child is not installed, so the server cannot compile for its workers";
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {text}");
             return Err(BootError::refused(text));
         };
