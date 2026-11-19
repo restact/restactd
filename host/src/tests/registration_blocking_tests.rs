@@ -50,6 +50,7 @@ pub(super) fn have_runner() -> Option<String> {
 /// Holds registration writes while armed. The first `skip` writes pass, the next `blocks` wait for
 /// `release` (or `HOLD`); later writes pass.
 pub(super) struct Gate {
+    delay_ms: AtomicUsize,
     armed: AtomicBool,
     skip: AtomicUsize,
     blocks: AtomicUsize,
@@ -62,6 +63,7 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Gate {
+            delay_ms: AtomicUsize::new(0),
             armed: AtomicBool::new(false),
             skip: AtomicUsize::new(0),
             blocks: AtomicUsize::new(0),
@@ -78,7 +80,16 @@ impl Gate {
         self.armed.store(true, Ordering::SeqCst);
     }
 
+    /// Every registration write sleeps this long (0 = none), armed or not.
+    pub(super) fn set_delay(&self, d: Duration) {
+        self.delay_ms.store(d.as_millis() as usize, Ordering::SeqCst);
+    }
+
     fn hit(&self) {
+        let d = self.delay_ms.load(Ordering::SeqCst);
+        if d > 0 {
+            std::thread::sleep(Duration::from_millis(d as u64));
+        }
         if !self.armed.load(Ordering::SeqCst) {
             return;
         }
@@ -203,6 +214,11 @@ pub(super) struct Fx {
 /// A host state whose registry AND coordinator write through the gated store, so a schedule claim
 /// (the coordinator's write) is held too.
 pub(super) fn fx(leg: &str, runner: &str, max_schedules: usize) -> Fx {
+    fx_with_cap(leg, runner, max_schedules, Some(4))
+}
+
+/// `fx` with the per-principal registration-write cap set (`None` = uncapped).
+pub(super) fn fx_with_cap(leg: &str, runner: &str, max_schedules: usize, write_cap: Option<u32>) -> Fx {
     let (inner, dir): (Arc<dyn Store>, Option<tempfile::TempDir>) = match leg {
         "mem" => (Arc::new(MemStore::new()), None),
         _ => {
@@ -224,7 +240,7 @@ pub(super) fn fx(leg: &str, runner: &str, max_schedules: usize) -> Fx {
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
     st.coordinator = coord;
-    st.regs = Arc::new(RegState::new(store, true, 10, max_schedules, 32, 1000));
+    st.regs = Arc::new(RegState::new(store, true, 10, max_schedules, 32, 1000).with_write_cap(write_cap));
     crate::bootstrap::bootstrap_js_runner(&st, runner);
     Fx { st: Arc::new(st), inner, gate, tok: token("alice"), _dir: dir }
 }
@@ -265,7 +281,7 @@ impl Fx {
         serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string()
     }
 
-    fn stored(&self, id: &str) -> Option<RegistrationRecord> {
+    pub(super) fn stored(&self, id: &str) -> Option<RegistrationRecord> {
         self.inner.registrations().unwrap().into_iter().find(|r| r.id == id)
     }
 }
@@ -465,7 +481,8 @@ async fn concurrent_creates_at_the_cap_cannot_exceed_it() {
 async fn creates_over_the_cap_never_take_the_live_write_lock() {
     let Some(runner) = have_runner() else { return };
     for leg in LEGS {
-        let f = fx(leg, &runner, 1);
+        // The write cap is off so the refusal tested is the per-owner count cap's.
+        let f = fx_with_cap(leg, &runner, 1, None);
         let root = format!("ovr{}", uniq());
         f.deploy_tick(&root).await;
         let (s, b) = f.post_schedule(&root).await;
