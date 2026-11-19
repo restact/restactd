@@ -1,8 +1,10 @@
-//! A deploy refused for its loaded-component charge leaves one operator-side line, beside the lazy path's
-//! `compile refused:` line and with the same discipline: host-computed values only, never what the caller sent.
+//! A component refused for its loaded-component charge leaves one operator-side line, from a deploy
+//! (`origin=deploy`) or from the first-use load of a stored component (`origin=load`, in process and in a child),
+//! with the same discipline as the lazy path's `compile refused:` line: host-computed values only, never what the
+//! caller sent. A repeat of a refused load is answered from the negative cache and writes no second line.
 //!
 //! The line, exactly:
-//! `compile refused: class=refused reason=charge origin=deploy sha256=<first 12 hex> charge=<bytes> ceiling=<bytes>`
+//! `compile refused: class=refused reason=charge origin=<deploy|load> sha256=<first 12 hex> charge=<bytes> ceiling=<bytes>`
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +14,7 @@ use crate::compile_cache::log_charge_refusal;
 use crate::compile_child::{ChildConfig, Class, CompileFailure, CompileMode, Refusal};
 use crate::store::MemStore;
 use crate::telemetry::test_capture::CaptureLayer;
-use crate::tests::compile_charge_ceiling_tests::{cache_in, deploy_opts, padded_verb, real_exe, PAD_UNDER};
+use crate::tests::compile_charge_ceiling_tests::{cache_in, d8_detail, deploy_opts, padded_verb, real_exe, PAD_UNDER};
 use crate::wasm_exec::component_charge::{component_charge, CensusPolicy, CEILING};
 use crate::wasm_exec::{DeployError, WasmtimeExecutor};
 use tracing_subscriber::layer::SubscriberExt;
@@ -162,9 +164,9 @@ fn a_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_log
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
     let call = || e.invoke(CALLER_ROUTE, Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
-    assert!(call().is_err(), "the first-use load is refused");
+    let first = call().expect_err("the first-use load is refused");
     let after_first = lines_of(&layer);
-    assert!(call().is_err(), "the repeat is refused too");
+    let again = call().expect_err("the repeat is refused too");
     let after_second = lines_of(&layer);
     drop(guard);
 
@@ -181,6 +183,8 @@ fn a_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_log
     for caller in [CALLER_ROUTE, "chargelog", "alice", "invalid-component"] {
         assert!(!line.contains(caller), "no caller input in the line (`{caller}`): {line}");
     }
+    assert!(format!("{first:?}").contains(&d8_detail()), "the first answer carries the ceiling detail: {first:?}");
+    assert_eq!(format!("{again:?}"), format!("{first:?}"), "the repeat gets the same answer, from the negative cache");
     assert_eq!(after_second, after_first, "the repeat of the same sha writes no second line");
 }
 
@@ -205,9 +209,9 @@ fn a_child_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repe
     let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
     let call = || e.invoke(CALLER_ROUTE, Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
-    assert!(call().is_err(), "the first-use load is refused");
+    let first = call().expect_err("the first-use load is refused");
     let after_first = lines_of(&layer);
-    assert!(call().is_err(), "the repeat is refused too");
+    let again = call().expect_err("the repeat is refused too");
     let after_second = lines_of(&layer);
     drop(guard);
 
@@ -223,5 +227,7 @@ fn a_child_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repe
     let want = format!("compile refused: class=refused reason=charge origin=load sha256={sha12} charge={charge} ceiling={CEILING}");
     assert_eq!(line, &want, "the whole line, in this order");
     assert!(!line.contains(CALLER_ROUTE) && !line.contains("chargelog"), "no caller input in the line: {line}");
+    assert!(format!("{first:?}").contains(&d8_detail()), "the first answer carries the ceiling detail: {first:?}");
+    assert_eq!(format!("{again:?}"), format!("{first:?}"), "the repeat gets the same answer, from the negative cache");
     assert_eq!(after_second, after_first, "the repeat writes no second line");
 }
