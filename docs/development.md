@@ -289,12 +289,25 @@ To try lanes on CI without changing the variable, run `ci.yml` by hand with its 
 
 Every container image is pinned by tag and digest, and Dependabot bumps the pins it can read: the
 `FROM` lines of the Dockerfiles, the compose files' `image:` lines, and
-[`.github/image-pins/Dockerfile`](../.github/image-pins/Dockerfile), a never-built list of the images
+[`scripts/ci/image-pins/Dockerfile`](../scripts/ci/image-pins/Dockerfile), a never-built list of the images
 pinned only in scripts, the Makefile and workflows. The same pins are copied into those places and
 into these docs, and `check-image-pins` (in the static job) requires every copy to match a tracked
 pin, tag and digest. A Dependabot image PR therefore goes red until you run `make sync-image-pins`
 on its branch and push. The target rewrites every stale copy to the tracked pin, then runs the check.
 A new image pinned outside a Dockerfile or compose file needs a `FROM` line in the tracker first.
+
+The tracker is not under `.github/`: GitHub refuses a Dependabot `docker` or `docker-compose` pull request
+that writes under that directory, and one such entry blocks the whole docker group. `check-image-pins`
+fails on a `dependabot.yml` entry for either ecosystem whose directory lies under `/.github`.
+
+A registry that rebuilds its version tags also drops the old digest, which breaks every pull of the pin.
+Pin such an image by an immutable tag where the registry offers one: the skopeo image is
+`quay.io/skopeo/stable:v<version>-immutable`, a tag quay.io never overwrites, and
+`scripts/release/image-contract-test.sh` holds the release scripts to that shape. The nightly workflow's
+`image pins still resolve` job runs `scripts/ci/check-image-pins-resolve.sh` (also `make check-image-pins-resolve`), which asks each registry whether every
+pinned digest is still served and goes red on a missing digest or on a registry it could not reach.
+`make check-image-pins-resolve-test` is its offline self-test, and `scripts/ci/check-image-pins.sh --list`
+prints the pinned refs it checks.
 
 The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` line) and the
 `playwright` version in `docs-site/pnpm-lock.yaml` move together, in one PR: after `make sync-image-pins`,
