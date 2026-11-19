@@ -43,7 +43,10 @@ fn found(r: BlobRead) -> Option<Vec<u8>> {
 
 // ---- S1: the edges of `max`, per store ---------------------------------------------------------
 
-fn s1_edges(store: &dyn Store, root_fs_blob: Option<&dyn Fn(&str, &[u8])>) {
+/// Plants raw bytes under a blob name, bypassing the store's own write.
+type Plant<'a> = &'a dyn Fn(&str, &[u8]);
+
+fn s1_edges(store: &dyn Store, root_fs_blob: Option<Plant<'_>>) {
     let bytes = b"0123456789".to_vec();
     let sha = sha256_hex(&bytes);
     store.put_blob(&sha, &bytes).unwrap();
@@ -200,7 +203,7 @@ fn read_blob_maps_oversize_to_an_integrity_fault_that_hides_the_length() {
 
 // ---- C1: every caller passes its class bound ----------------------------------------------------
 
-/// Wraps a store and records `(sha, max)` of every blob read; the uncapped `get_blob` records `u64::MAX`.
+/// Wraps a store and records `(sha, max)` of every blob read.
 struct RecordingStore {
     inner: Arc<dyn Store>,
     reads: Mutex<Vec<(String, u64)>>,
@@ -222,10 +225,6 @@ impl RecordingStore {
 }
 
 impl Store for RecordingStore {
-    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
-        self.reads.lock().unwrap().push((a.to_string(), u64::MAX));
-        self.inner.get_blob(a)
-    }
     fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<BlobRead> {
         self.reads.lock().unwrap().push((a.to_string(), max));
         self.inner.get_blob_bounded(a, max)
@@ -333,7 +332,7 @@ fn data_ceiling() -> u64 {
     std::env::var("RESTACT_MAX_BLOB_BYTES").ok().and_then(|s| s.parse::<u64>().ok()).filter(|n| *n > 0).unwrap_or(8 * 1024 * 1024)
 }
 
-/// No production read may be uncapped: the recorded `u64::MAX` is the store's own unbounded `get_blob`.
+/// No production read may be uncapped: a recorded `u64::MAX` is a read with no bound.
 fn assert_no_uncapped(rec: &RecordingStore, what: &str) {
     let uncapped: Vec<_> = rec.reads().into_iter().filter(|(_, m)| *m == u64::MAX).collect();
     assert!(uncapped.is_empty(), "{what}: an uncapped blob read was made: {uncapped:?}");
@@ -464,8 +463,8 @@ fn c1_management_sites_read_with_the_component_ceiling() {
     assert_no_uncapped(&rec, "set_policy_hinted / set_properties / rollback");
 }
 
-/// Re-owning a verb record reads its code blob with the component ceiling. (If the call stops before reading, there is
-/// nothing recorded and only the uncapped check can fail: the cell then bites only on the read path that exists.)
+/// Re-owning a verb record reads its code blob with the component ceiling, and the cell fails if the call never
+/// reaches the read.
 #[test]
 fn c1_reown_reads_with_the_component_ceiling() {
     let mem = Arc::new(MemStore::new());
@@ -475,13 +474,35 @@ fn c1_reown_reads_with_the_component_ceiling() {
         let exec = WasmtimeExecutor::new(mem.clone()).unwrap();
         sha = exec.deploy("blob:ro", &comp, opts("application/wasm")).unwrap().sha256;
     }
-    let owner = mem.deployment("blob:ro").unwrap().expect("record").deployed_by.unwrap_or_else(|| "anonymous".to_string());
+    let owner = mem.deployment("blob:ro").unwrap().expect("record").owner;
     let rec = RecordingStore::new(mem);
     let _ = crate::reown::reown_verb_record(rec.as_ref(), "blob:ro", &owner, "someone-else");
+    assert!(!rec.maxes_of(&sha).is_empty(), "reown must reach the code-blob read (it was refused or skipped before it)");
     for m in rec.maxes_of(&sha) {
         assert_eq!(m, crate::MAX_MODULE_BYTES as u64, "reown reads the code blob with the component ceiling");
     }
     assert_no_uncapped(&rec, "reown_verb_record");
+}
+
+/// The compile cache's stored read (a rollback or deploy planned by digest) reads with the component ceiling.
+#[test]
+fn c1_the_compile_cache_stored_read_uses_the_component_ceiling() {
+    let mem = Arc::new(MemStore::new());
+    let comp1 = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "s1")))"#);
+    let comp2 = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "s2")))"#);
+    let sha1;
+    {
+        let exec = WasmtimeExecutor::new(mem.clone()).unwrap();
+        sha1 = exec.deploy("blob:st", &comp1, opts("application/wasm")).unwrap().sha256;
+        exec.deploy("blob:st", &comp2, opts("application/wasm")).unwrap();
+    }
+    let entry = mem.deployment("blob:st").unwrap().expect("record").history.into_iter().find(|e| e.sha256 == sha1).expect("history names the first version");
+    let digest = crate::compile_cache::StoredDigest::of_entry(&entry).expect("a stored digest");
+    let rec = RecordingStore::new(mem);
+    let exec = WasmtimeExecutor::new(rec.clone()).unwrap();
+    rec.reset();
+    assert_eq!(exec.read_stored_blob(&digest), Some(comp1), "the stored read serves the component");
+    assert_eq!(rec.maxes_of(&sha1), vec![crate::MAX_MODULE_BYTES as u64], "the stored read uses the component ceiling");
 }
 
 /// A stored component over the ceiling is not served as code: `verb_code` answers `None`, the same as for a corrupt one.

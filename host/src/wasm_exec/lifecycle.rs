@@ -1048,10 +1048,10 @@ pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
 /// follows the number of distinct blobs rather than the number of verbs. Only the verdict
 /// is kept, not the bytes. It lives for one load only, so a replaced blob is never served
 /// stale.
-struct BlobMemo(std::collections::HashMap<String, BlobRead>);
+struct BlobMemo(std::collections::HashMap<String, BlobVerdict>);
 
 /// A blob read's outcome: whether it is a component, absent, or the read error text.
-type BlobRead = std::result::Result<Option<bool>, String>;
+type BlobVerdict = std::result::Result<Option<bool>, String>;
 
 impl BlobMemo {
     fn new() -> Self {
@@ -1059,11 +1059,11 @@ impl BlobMemo {
     }
 
     /// Whether the blob is a component; `Ok(None)` when absent.
-    fn get(&mut self, store: &dyn crate::store::Store, sha: &str) -> BlobRead {
+    fn get(&mut self, store: &dyn crate::store::Store, sha: &str) -> BlobVerdict {
         if let Some(hit) = self.0.get(sha) {
             return hit.clone();
         }
-        let fresh = match store.get_blob(sha) {
+        let fresh = match crate::store::read_blob(store, sha, crate::store::BlobClass::Component) {
             Ok(Some(b)) => Ok(Some(looks_like_component(&b))),
             Ok(None) => Ok(None),
             Err(e) => Err(e.to_string()),

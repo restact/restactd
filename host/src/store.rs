@@ -1808,18 +1808,10 @@ pub trait Store: Send + Sync {
     /// filesystem store has stray blobs to find; the others free nothing here.
     /// No trait default: every store and wrapper decides.
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed>;
-    /// Fetch component bytes by content hash.
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
     /// A stored blob read under a size bound, in one step so the bound holds for the bytes returned: an
-    /// oversize blob is `TooLarge` and never held in memory. Every production backend overrides this, since the
-    /// default reads the whole blob before it checks the size.
-    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
-        Ok(match self.get_blob(sha256)? {
-            None => BlobRead::Missing,
-            Some(b) if b.len() as u64 > max => BlobRead::TooLarge,
-            Some(b) => BlobRead::Found(b),
-        })
-    }
+    /// oversize blob is `TooLarge` (with its stored length) and never held in memory. The only blob read, with no
+    /// default, so a store or wrapper cannot read a blob whole before it checks the size.
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead>;
     /// Record (or replace) a verb deployment, keyed by route.
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()>;
     /// All deployment records (to rebuild the in-memory index on startup).
@@ -2862,13 +2854,10 @@ impl Store for MemStore {
         // Nothing survives a restart, and every write reclaims as it drops the last reference.
         Ok(Reclaimed::default())
     }
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.blobs.lock_safe().get(sha256).cloned())
-    }
     fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<BlobRead> {
         Ok(match self.blobs.lock_safe().get(sha256) {
             None => BlobRead::Missing,
-            Some(b) if b.len() as u64 > max => BlobRead::TooLarge,
+            Some(b) if b.len() as u64 > max => BlobRead::TooLarge { len: b.len() as u64 },
             Some(b) => BlobRead::Found(b.clone()),
         })
     }
@@ -3417,13 +3406,18 @@ pub fn is_object_index_fault(e: &io::Error) -> bool {
 /// corruption, or tampering), carried inside an `io::Error` so a reader can tell an integrity
 /// failure (a `500`) from an I/O fault (a `503`) by type, never by message text (restact#999).
 /// Every store that re-verifies on read (`FsStore`, the PostgreSQL store) returns it; the memory
-/// store never holds mismatched bytes.
+/// store never holds mismatched bytes. A blob stored over its class ceiling (see `read_blob`) and a blob
+/// name that is a link or not a regular file are faults of the same kind.
 #[derive(Debug)]
-pub struct BlobIntegrityFault(String);
+pub struct BlobIntegrityFault {
+    msg: String,
+    /// The stored length when the fault is a blob over its class ceiling.
+    oversize: Option<u64>,
+}
 
 impl std::fmt::Display for BlobIntegrityFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.msg)
     }
 }
 
@@ -3441,17 +3435,95 @@ fn read_within(r: impl io::Read, len: u64, max: u64) -> io::Result<Option<Vec<u8
     Ok((buf.len() as u64 <= max).then_some(buf))
 }
 
-/// What [`Store::get_blob_bounded`] found.
+/// What [`Store::get_blob_bounded`] found. `TooLarge` carries the stored length (at least `max + 1` for a file
+/// that grew mid-read); it is for the log and never for a client.
 #[derive(Debug)]
 pub enum BlobRead {
     Found(Vec<u8>),
     Missing,
-    TooLarge,
+    TooLarge { len: u64 },
 }
 
-/// The error `get_blob` returns for bytes that fail content-address verification.
+/// The error a blob read returns for bytes that fail content-address verification, or a stored object that is
+/// not a plain blob file.
 pub(crate) fn blob_integrity_error(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, BlobIntegrityFault(message))
+    io::Error::new(io::ErrorKind::InvalidData, BlobIntegrityFault { msg: message, oversize: None })
+}
+
+/// The largest stored blob a read of each kind may allocate: the largest write cap that can store that kind,
+/// so a read never holds more than a write could. A stored blob over it is damage, not a larger legitimate value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobClass {
+    /// A verb component or runner (the upload and compile cap).
+    Component,
+    /// A JS or Python script (the deploy cap), kept small because the source cache holds many.
+    Source,
+    /// A `$blob` object value (`RESTACT_MAX_BLOB_BYTES`).
+    Data,
+}
+
+impl BlobClass {
+    pub fn ceiling(self) -> u64 {
+        match self {
+            BlobClass::Component => crate::MAX_MODULE_BYTES as u64,
+            BlobClass::Source => crate::wasm_exec::MAX_SOURCE_BYTES as u64,
+            BlobClass::Data => max_blob_bytes() as u64,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            BlobClass::Component => "component",
+            BlobClass::Source => "source",
+            BlobClass::Data => "value",
+        }
+    }
+}
+
+/// The per-blob size ceiling for binary object values (ADR-0053): `RESTACT_MAX_BLOB_BYTES`, default 8 MiB.
+/// It bounds an upload and, equally, a read of the stored value. The bytes live in the content-addressed blob
+/// store, so it is independent of the per-object attribute cap (which only sees the tiny `$blob` reference).
+pub(crate) fn max_blob_bytes() -> usize {
+    std::env::var("RESTACT_MAX_BLOB_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8 * 1024 * 1024)
+}
+
+/// The fault for a blob stored over its class ceiling: an integrity fault (so every caller's existing damaged-blob
+/// arm answers it) marked oversize. The text names no length because it can reach a client; the log line carries it.
+pub(crate) fn blob_oversize_error(sha256: &str, class: BlobClass, len: u64) -> io::Error {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE,
+        "warning: blob {sha256} is {len} bytes, over the {} ceiling of {}; refused unread",
+        class.name(),
+        class.ceiling()
+    );
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        BlobIntegrityFault {
+            msg: format!("blob {sha256} is over the {} size ceiling of {} bytes", class.name(), class.ceiling()),
+            oversize: Some(len),
+        },
+    )
+}
+
+/// The stored length of a blob refused as oversize, or `None` for any other error.
+// Production tells the cases apart by `is_blob_integrity_fault` alone; the marker is for tests and for a caller that
+// must treat oversize differently.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn blob_oversize_len(e: &io::Error) -> Option<u64> {
+    e.get_ref().and_then(|inner| inner.downcast_ref::<BlobIntegrityFault>()).and_then(|f| f.oversize)
+}
+
+/// A stored blob read under its class ceiling. `None` is absent; an oversize blob is an integrity fault
+/// ([`blob_oversize_error`]), the same answer a corrupt one gets at every call site.
+pub(crate) fn read_blob(store: &dyn Store, sha256: &str, class: BlobClass) -> io::Result<Option<Vec<u8>>> {
+    match store.get_blob_bounded(sha256, class.ceiling())? {
+        BlobRead::Found(b) => Ok(Some(b)),
+        BlobRead::Missing => Ok(None),
+        BlobRead::TooLarge { len } => Err(blob_oversize_error(sha256, class, len)),
+    }
 }
 
 /// Whether `e` is a blob integrity failure.
@@ -4503,39 +4575,25 @@ impl Store for FsStore {
         let file = match fs::OpenOptions::new().read(true).custom_flags(flags).open(self.blob_path(sha256)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BlobRead::Missing),
+            // Nothing in the store links a blob name, so a link here was planted.
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+                return Err(blob_integrity_error(format!("blob {sha256} is a link, not a stored file")));
+            }
             Err(e) => return Err(e),
         };
         let md = file.metadata()?;
         if !md.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "blob path is not a regular file"));
+            return Err(blob_integrity_error(format!("blob {sha256} is not a regular file")));
         }
-        let Some(bytes) = read_within(file, md.len(), max)? else { return Ok(BlobRead::TooLarge) };
+        // A file that grew past its fstat size reports `max + 1`, "at least".
+        let Some(bytes) = read_within(file, md.len(), max)? else {
+            return Ok(BlobRead::TooLarge { len: md.len().max(max.saturating_add(1)) });
+        };
         let actual = sha256_hex(&bytes);
         if actual != sha256 {
             return Err(blob_integrity_error(format!("blob {sha256} failed content-address verification (on-disk hash {actual})")));
         }
         Ok(BlobRead::Found(bytes))
-    }
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.blob_path(sha256)) {
-            Ok(b) => {
-                // MIN-1: re-verify the content address on read. A content-addressed
-                // blob's bytes MUST hash to its key; a mismatch means on-disk
-                // corruption or tampering — and the blob IS the untrusted-code TCB
-                // (a verb component, or the JS/Python runner) — so refuse it rather
-                // than compiling and executing corrupt bytes. (Read is off the hot
-                // path: the compiled component is cached after the first read.)
-                let actual = sha256_hex(&b);
-                if actual != sha256 {
-                    return Err(blob_integrity_error(format!(
-                        "blob {sha256} failed content-address verification (on-disk hash {actual})"
-                    )));
-                }
-                Ok(Some(b))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         let mut map = self.manifest.lock_safe();
@@ -5791,6 +5849,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BlobUnbounded;
     use std::sync::Arc;
 
     /// A reader that panics when read: a reported length over max must refuse without touching the reader.
@@ -5843,7 +5902,7 @@ mod tests {
         let sha = sha256_hex(&bytes);
         fs.put_blob(&sha, &bytes).unwrap();
         assert!(matches!(fs.get_blob_bounded(&sha, 100).unwrap(), BlobRead::Found(b) if b == bytes));
-        assert!(matches!(fs.get_blob_bounded(&sha, 99).unwrap(), BlobRead::TooLarge));
+        assert!(matches!(fs.get_blob_bounded(&sha, 99).unwrap(), BlobRead::TooLarge { len: 100 }));
         assert!(matches!(fs.get_blob_bounded(&sha256_hex(b"none"), 100).unwrap(), BlobRead::Missing));
         // A link under the blob name is never followed.
         let other = sha256_hex(b"linked");
@@ -5928,12 +5987,12 @@ mod tests {
     #[test]
     fn memstore_blob_round_trip_and_write_once() {
         let s = MemStore::new();
-        assert!(s.get_blob("abc").unwrap().is_none());
+        assert!(s.blob_unbounded("abc").unwrap().is_none());
         s.put_blob("abc", b"first").unwrap();
-        assert_eq!(s.get_blob("abc").unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded("abc").unwrap().as_deref(), Some(&b"first"[..]));
         // content-addressed: write-once, a second put under the same key is a no-op
         s.put_blob("abc", b"second").unwrap();
-        assert_eq!(s.get_blob("abc").unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded("abc").unwrap().as_deref(), Some(&b"first"[..]));
     }
 
     #[test]
@@ -6648,14 +6707,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = FsStore::open(dir.path()).unwrap();
         assert_eq!(s.label(), "filesystem (durable)");
-        assert!(s.get_blob("nope").unwrap().is_none());
+        assert!(s.blob_unbounded("nope").unwrap().is_none());
         // Use the REAL content address (MIN-1 verifies it on read).
         let first = sha256_hex(b"first");
         s.put_blob(&first, b"first").unwrap();
-        assert_eq!(s.get_blob(&first).unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded(&first).unwrap().as_deref(), Some(&b"first"[..]));
         // content-addressed: a second put under the same key is a no-op.
         s.put_blob(&first, b"second").unwrap();
-        assert_eq!(s.get_blob(&first).unwrap().as_deref(), Some(&b"first"[..]));
+        assert_eq!(s.blob_unbounded(&first).unwrap().as_deref(), Some(&b"first"[..]));
         // The blob lives at blobs/<sha>.wasm.
         assert!(dir.path().join(format!("blobs/{first}.wasm")).exists());
     }
@@ -6670,7 +6729,7 @@ mod tests {
         s.put_blob(&key, b"good").unwrap();
         // Corrupt the stored bytes in place.
         fs::write(dir.path().join(format!("blobs/{key}.wasm")), b"tampered").unwrap();
-        let err = s.get_blob(&key).unwrap_err();
+        let err = s.blob_unbounded(&key).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(is_blob_integrity_fault(&err), "a hash mismatch is an integrity fault (500), not a store error (503)");
     }
@@ -7657,7 +7716,7 @@ mod tests {
 
         store.wipe_all().unwrap();
 
-        assert_eq!(store.get_blob(&sha256_hex(bytes)).unwrap(), None, "blobs wiped");
+        assert_eq!(store.blob_unbounded(&sha256_hex(bytes)).unwrap(), None, "blobs wiped");
         assert!(store.deployments().unwrap().is_empty(), "deployments wiped");
         assert!(store.get_attrs("things/1").unwrap().is_empty(), "object state wiped");
         assert!(store.list_objects().unwrap().is_empty(), "object index wiped");

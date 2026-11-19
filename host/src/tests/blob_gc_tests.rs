@@ -5,6 +5,7 @@
 //! clean, and every scenario deletes what it wrote. The ids (U1.., R1..) name the cells of the design's
 //! test plan.
 
+use crate::tests::BlobUnbounded;
 use crate::store::{sha256_hex, Attrs, BlobPin, FsStore, MemStore, Reclaimed, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -62,7 +63,7 @@ pub(crate) mod sc {
     }
 
     pub(crate) fn present(s: &dyn Store, b: &Blob) -> bool {
-        s.get_blob(&b.sha).unwrap().is_some()
+        s.blob_unbounded(&b.sha).unwrap().is_some()
     }
 
     #[track_caller]
@@ -94,7 +95,7 @@ pub(crate) mod sc {
             let attrs = s.get_attrs(path).unwrap();
             if let Some(h) = attrs.get("$blob").and_then(|v| v.as_str()) {
                 assert!(
-                    s.get_blob(h).unwrap().is_some(),
+                    s.blob_unbounded(h).unwrap().is_some(),
                     "{what}: I1 broken: {path} names {h} but its bytes are gone"
                 );
             }
@@ -531,7 +532,7 @@ pub(crate) mod sc {
                                 continue;
                             }
                             match s.put_attrs(path, &row(b)) {
-                                Ok(()) => match s.get_blob(&b.sha) {
+                                Ok(()) => match s.blob_unbounded(&b.sha) {
                                     Ok(Some(_)) => {}
                                     other => fail(format!(
                                         "{path}: committed {} but its bytes are gone ({other:?})",

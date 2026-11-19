@@ -104,9 +104,8 @@ pub type NativeHandler = std::sync::Arc<
     dyn Fn(&mut NativeCtx) -> std::result::Result<Vec<u8>, InvocationError> + Send + Sync,
 >;
 
-use frame::{
-    frame, looks_like_component, run_mode, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
-};
+use frame::{frame, looks_like_component, run_mode, FRAME_VALIDATE, VALIDATE_LIMITS};
+pub(crate) use frame::MAX_SOURCE_BYTES;
 pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
@@ -610,9 +609,9 @@ impl ExecCtx {
         self.egress.as_ref()
     }
 
-    /// Fetch a verb's wasm bytes from the content-addressed store by hash.
-    fn load_blob(&self, sha256: &str) -> std::result::Result<Vec<u8>, InvokeError> {
-        match self.store.get_blob(sha256) {
+    /// Fetch a verb's stored bytes from the content-addressed store by hash, under the ceiling of their kind.
+    fn load_blob(&self, sha256: &str, class: crate::store::BlobClass) -> std::result::Result<Vec<u8>, InvokeError> {
+        match crate::store::read_blob(&*self.store, sha256, class) {
             Ok(Some(b)) => Ok(b),
             Ok(None) => Err(InvokeError::Trap(format!(
                 "blob {sha256} missing from store"
@@ -629,7 +628,7 @@ impl ExecCtx {
         if let Some(b) = self.source_cache.lock_safe().get(sha256) {
             return Ok(b.clone());
         }
-        let bytes = Arc::new(self.load_blob(sha256)?);
+        let bytes = Arc::new(self.load_blob(sha256, crate::store::BlobClass::Source)?);
         let mut cache = self.source_cache.lock_safe();
         if cache.len() < 256 {
             cache.insert(sha256.to_string(), bytes.clone());
@@ -851,7 +850,7 @@ impl ExecCtx {
         if let Some(detail) = refused.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
             return Err(InvokeError::Trap(detail).into());
         }
-        let bytes = self.load_blob(sha)?;
+        let bytes = self.load_blob(sha, crate::store::BlobClass::Component)?;
         let (component, census, pending, opened) =
             match crate::compile_cache::load_component_deferred_under(&self.census, self.compile_cache.as_deref(), &self.engine, &bytes) {
                 Ok(loaded) => loaded,
@@ -1016,7 +1015,7 @@ impl ExecCtx {
             lead.finish(Shared::of_failure(&f));
             return Err(lazy_invoke_error(&f).into());
         }
-        let bytes = match self.load_blob(sha) {
+        let bytes = match self.load_blob(sha, crate::store::BlobClass::Component) {
             Ok(b) => b,
             Err(e) => {
                 lead.finish(None);

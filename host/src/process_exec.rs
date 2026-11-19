@@ -1074,7 +1074,12 @@ impl ProcessExecutor {
             match store.get_blob_bounded(s, crate::MAX_MODULE_BYTES as u64) {
                 Ok(BlobRead::Found(b)) => Some(b),
                 Ok(BlobRead::Missing) => None,
-                Ok(BlobRead::TooLarge) => {
+                Ok(BlobRead::TooLarge { len }) => {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "warning: blob {s} is {len} bytes, over the component ceiling of {}; refused unread",
+                        crate::MAX_MODULE_BYTES
+                    );
                     too_big.set(true);
                     None
                 }
@@ -2302,6 +2307,7 @@ impl ProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::BlobUnbounded;
     use crate::store::{FsStore, Store};
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
@@ -3741,7 +3747,7 @@ mod tests {
         assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "the worker never wrote its blob before the kill, so the case is vacuous");
         assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
         assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
-        assert!(store.get_blob(&sha).unwrap().is_none(), "and the store agrees");
+        assert!(store.blob_unbounded(&sha).unwrap().is_none(), "and the store agrees");
     }
 
     /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.

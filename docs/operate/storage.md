@@ -20,7 +20,7 @@ If both variables are set, PostgreSQL wins.
 RESTACT_DATA_DIR=/var/lib/restact cargo run -p restactd --release
 ```
 
-The store is content-addressed: verb components and binary values are kept by hash, and deployments, registrations and object data sit beside them. The directory must exist or be creatable and be writable by the server's user.
+The store is content-addressed: verb components and binary values are kept by hash, and deployments, registrations and object data sit beside them. A read is bounded by what a write could have stored: 10 MiB for a component, 256 KiB for a script and `RESTACT_MAX_BLOB_BYTES` for a binary value. A stored file over its bound, a link in place of a blob file and a file that is not a regular file are refused as damaged, and the host logs the size of an oversize one. The directory must exist or be creatable and be writable by the server's user.
 
 The store's files live in `<data-dir>/store/`. Files that only the server process uses sit beside it: `locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and `identity.key`. A data directory that holds the older layout (`format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/` at its top level) is refused at start, and nothing migrates it; see [Troubleshooting](troubleshooting.md#the-data-directory-has-the-old-layout).
 
@@ -141,7 +141,7 @@ Details of process isolation:
 
 | Variable | Default | What it bounds |
 |---|---|---|
-| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`. |
+| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`, and a stored value over it is not read: the `GET` answers `500` and the log names its size. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | unset | Bytes of binary values one owner holds. A `PUT` that would leave the owner over the cap gets `429` with no `Retry-After`; overwrites, deletes and reclaims give bytes back and a write that does not raise the total is never refused. On PostgreSQL the tally is the cluster's, in the `bytes` column of `object_counts`; see [recounting the tally](#recount-the-owner-tally). |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |

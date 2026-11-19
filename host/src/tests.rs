@@ -415,3 +415,21 @@ pub(crate) mod sse_event_gate_tests;
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]
 pub(crate) mod frames_tests;
+
+/// A stored blob read with no bound, for tests that inspect what a store holds. Production reads always pass a
+/// class ceiling, so this exists only here.
+#[cfg(test)]
+pub(crate) trait BlobUnbounded {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>>;
+}
+
+#[cfg(test)]
+impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(match self.get_blob_bounded(sha256, u64::MAX)? {
+            crate::store::BlobRead::Found(b) => Some(b),
+            crate::store::BlobRead::Missing => None,
+            crate::store::BlobRead::TooLarge { .. } => unreachable!("no blob exceeds u64::MAX"),
+        })
+    }
+}

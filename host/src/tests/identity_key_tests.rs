@@ -502,7 +502,7 @@ impl Store for RacedStore {
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(sha256) }
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(sha256, max) }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(rec) }
     fn delete_deployment(&self, route: &str) -> io::Result<()> { self.inner.delete_deployment(route) }
     fn label(&self) -> &'static str { self.inner.label() }
