@@ -1,12 +1,14 @@
 ---
 status: accepted
 summary: >-
-  Listings, ?meta, discovery, /openapi.json, :verb property reads, event subscribes (an open stream's per-event
-  gate reads too, which wait), a webhook's pre-signature reads and the /mcp list tools take a read permit before
-  their blocking store read. RESTACT_MAX_BLOCKING_READS, 64 per node; a 1 s wait, then 503. Anonymous callers
-  share half under authentication, 429 when full.
+  Listings, ?meta, discovery, /openapi.json, :verb property reads, event subscribes (an open stream's gate reads
+  wait), a webhook's pre-signature reads, registration reads (create, list, item, a delivery's gate, which waits)
+  and the /mcp list tools take a read permit first. RESTACT_MAX_BLOCKING_READS, 64 per node; 1 s wait, then 503.
+  Anonymous callers share half under authentication, 429 when full.
 ---
 # ADR-0175 — A bound on concurrent blocking store reads
+
+Amended by the registration reads change (restactd#1704, 2026-11-19): a schedule or subscription create, the registration list and item reads and a subscription delivery's read gate are covered reads, and a firing's grant and quota reads are a hop that holds no read permit.
 
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): an open stream's per-event gate also reads the authorization floor of an event its read check admits, under the same permit.
 
@@ -92,7 +94,18 @@ early after too many ancestor reads) does not limit how many reads run at once.
      `quota`, both before either read. A flood of anonymous listings can therefore refuse a delivery, but
      deliveries already share ADR-0170's anonymous request slots with that flood, so the share adds no new
      starvation. The refusal is not a webhook verification refusal: it writes no `webhook-audit:` line and does not
-     count in `restact.webhook.deliveries`; the invocation access log and tracing show it when enabled.
+     count in `restact.webhook.deliveries`; the invocation access log and tracing show it when enabled;
+   - the registration surface's reads. A schedule or subscription create takes its permit after the refusals that
+     need no store read (authentication, the anonymous `401`, a disabled surface, a sub-token, a delegation, the
+     body's shape, and a target that does not resolve to a deployed action, which the in-memory registry decides)
+     and before any read: the target's execute check, whose `readers:` matchers read the store, and a
+     subscription's two topic checks (the requester's, then the registrant's) run in one hop under that one permit.
+     A full limiter answers `503` `unavailable` before any read. An anonymous caller under authentication never
+     reaches the permit, since it is refused `401` first, or sees an empty list or an item `404`. `GET` and `HEAD` on
+     the schedule and subscription collections and items take a permit for their registry read. A subscription
+     delivery's read gate (every matching subscription's gate, in one hop per event) takes one permit and, like an
+     open stream's per-event gate, waits for it with no deadline, since a delivery cannot be refused; an event that
+     needs no store read (a host topic, or an `onDelete`, decided from its carried read set) takes no permit;
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
    listing, delegation and sub-tokens at the facet), immediately before the hop. The data-plane `GET` of one object
@@ -233,7 +246,8 @@ cheat-sheets for host configuration and error codes carry the variables and the 
   anonymous share bound them, so an anonymous flood of slow object reads holds at most the anonymous share of the wasm
   permits, and verbs keep the rest.
 - Other blocking hops hold no read permit: OIDC verification, grant reads (verified HS256 delegated tokens only),
-  sub-token checks, webhook claims and the verification steps after a delivery's signature check, the owner-gated
+  a schedule or subscription firing's grant and quota reads (bounded by the firing pool: one in flight per owner, four
+  host-wide), sub-token checks, webhook claims and the verification steps after a delivery's signature check, the owner-gated
   management writes, an embedder's custom routes and the admin
   operations. An anonymous caller reaches two of these. OIDC verification: a token whose key the host does not hold
   waits on the blocking pool for an in-flight key fetch, up to the fetch's 10 s ceiling, and keeps waiting after its

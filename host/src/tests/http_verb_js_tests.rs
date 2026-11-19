@@ -470,11 +470,13 @@ cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
     let hook = format!(
         "function invoke(i){{ var v; try {{ v = String(request.header('x-a')); }} catch (e) {{ v = 'ERR'; }} obj.setAt('{log}', 'seen', v); return 'ok'; }}"
     );
-    let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{q}&wall_ms=30000");
+    // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
+    let wq = format!("{q}&wall_ms=30000");
+    let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{wq}");
     let r = send(&st, "POST", &format!("/v1/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the hook: {}", r.text);
     let src = format!("function handle(i){{ obj.setAt('{root}/w1', 'k', 'v'); return {{body: 'self=' + request.header('x-a')}}; }}");
-    let route = http_action(&st, &tok, q, &src).await;
+    let route = http_action(&st, &tok, &wq, &src).await;
     let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
     assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
     assert!(o.text.contains("self=alpha"), "[{be}] control: the verb itself reads the value: {}", o.text);

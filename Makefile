@@ -165,7 +165,7 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 	node --test site/play.test.mjs
 
 .PHONY: deny
-deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
+deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny --locked check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
 	cargo deny --manifest-path $(JS_MANIFEST) --config deny.toml check
@@ -173,6 +173,7 @@ deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (adv
 	cargo deny --manifest-path $(PY_MANIFEST) --target x86_64-unknown-linux-gnu --config deny.toml check
 	cargo deny --manifest-path $(SDK_MANIFEST) --config deny.toml check
 	cargo deny --manifest-path $(WR_MANIFEST) --target wasm32-wasip2 --config deny.toml check
+	cargo deny --manifest-path $(WR_HARNESS_MANIFEST) --config deny.toml check
 
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
@@ -250,7 +251,7 @@ check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /t
 check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
 	./scripts/ci/test-suite-run-dirs.sh
 
-run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, TERM and timeout keep it
+run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, a signal (a second one during cleanup too) and timeout keep it
 	./scripts/ci/test-run-dir.sh
 
 .PHONY: check-confinement-default check-confinement-default-selftest
@@ -355,6 +356,12 @@ check-runner-routing: ## Self-test of the runner-routing guard, then the guard: 
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
+
+STATIC_GATES += check-deny-legs
+.PHONY: check-deny-legs
+check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
+	bash scripts/ci/test-deny-legs.sh
+	python3 -I scripts/ci/check-deny-legs.py
 
 check-static-gates: ## Self-test of the drift guard, then the guard: every STATIC_GATES entry has a step in ci.yml's static job, bar the two run as raw commands
 	bash scripts/ci/test-static-gates.sh

@@ -28,10 +28,11 @@ use wasmtime::Engine;
 pub mod sched;
 pub mod slots;
 pub(crate) mod instance;
-pub mod markers;
-mod bound;
+pub(crate) mod bound;
 mod charge;
 pub(crate) mod lazy;
+// Served to workers by the exchange's answer closure (ADR-0180).
+pub(crate) mod artifact;
 
 pub use bound::{Seen, StoreCtx};
 
@@ -66,11 +67,6 @@ pub struct CompileCacheConfig {
     /// The artifact cap behind the per-entry cap, read and write side (D4); [`MAX_ENTRY_BYTES`] outside tests. A sealed
     /// entry may be [`ENTRY_OVERHEAD`] longer.
     max_entry_bytes: u64,
-    /// A worker process: bound skips are debug lines there, one process per request (ADR-0172 D8).
-    worker: bool,
-    /// The parent's pinned runners and read-only flag, which a worker enforces as its own (ADR-0172 D5).
-    pins: Vec<String>,
-    read_only: bool,
 }
 
 impl std::fmt::Debug for CompileCacheConfig {
@@ -79,8 +75,8 @@ impl std::fmt::Debug for CompileCacheConfig {
     }
 }
 
-/// Under `RESTACT_ISOLATION=process` every worker would compile every component on every request, outside
-/// the compile ceiling's reach, so an off cache refuses boot there (ADR-0164).
+/// Under `RESTACT_ISOLATION=process` the parent serves every worker's component from this cache, so an off or
+/// unusable cache refuses boot there (ADR-0164, ADR-0180).
 fn off(reason: String, isolation: bool) -> Result<Option<CompileCacheConfig>, String> {
     if isolation {
         return Err(format!(
@@ -147,53 +143,13 @@ impl CompileCacheConfig {
             },
         };
         tracing::info!(target: TARGET_BOOT, "compile cache: {}", root.display());
-        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES, worker: false, pins: Vec::new(), read_only: false }))
-    }
-
-    /// The worker's side of the hand-off (D3): the root and key the parent already checked, and the
-    /// parent's cap, pinned runners and read-only flag (ADR-0172 D5). No disk work and no checks; `None`
-    /// when the parent had no cache or the key is unusable. An absent cap is the default.
-    pub fn from_parent_with(root: &str, key_b64: &str, max_bytes: Option<u64>, pins: &[String], read_only: bool) -> Option<Self> {
-        use base64::Engine as _;
-        let bytes = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?);
-        let key = CacheKey::from_bytes(&bytes).ok()?;
-        Some(Self {
-            root: PathBuf::from(root),
-            key: Arc::new(key),
-            max_bytes: max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
-            max_entry_bytes: MAX_ENTRY_BYTES,
-            worker: true,
-            pins: pins.to_vec(),
-            read_only,
-        })
-    }
-
-    /// [`Self::from_parent_with`] for a parent that handed over no bound.
-    #[cfg(test)]
-    pub fn from_parent(root: &str, key_b64: &str) -> Option<Self> {
-        Self::from_parent_with(root, key_b64, None, &[], false)
-    }
-
-    /// The cache root and key for a worker's stdin request.
-    pub fn for_worker(&self) -> (String, zeroize::Zeroizing<String>) {
-        use base64::Engine as _;
-        (
-            self.root.to_string_lossy().into_owned(),
-            zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(self.key.as_bytes())),
-        )
+        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES }))
     }
 
     /// Test seam: a small entry cap, so the write-side cap needs no gigabyte fixture.
     #[cfg(test)]
     pub fn with_max_entry_bytes(mut self, n: u64) -> Self {
         self.max_entry_bytes = n;
-        self
-    }
-
-    /// Test seam: a cap for a config built through `from_parent`, which takes none from a parent.
-    #[cfg(test)]
-    pub fn with_max_bytes(mut self, n: u64) -> Self {
-        self.max_bytes = n;
         self
     }
 
@@ -206,13 +162,14 @@ impl CompileCacheConfig {
         &self.key
     }
 
-    /// The size cap, which a worker's request carries.
+    /// The size cap.
+    #[cfg(test)]
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
 
     /// The boot sweep (D6) with no pins: stale foreign directories, then a pass over the current one.
-    /// Server process only, never a worker. Best effort.
+    /// Best effort.
     #[cfg(test)]
     pub fn sweep(&self, current: &Fingerprint) {
         self.sweep_foreign(current);
@@ -488,7 +445,7 @@ impl CompileCache {
     }
 
     fn with_fp(cfg: CompileCacheConfig, fp: Fingerprint) -> Self {
-        let this = Self {
+        Self {
             fp,
             cfg,
             bound: bound::BoundState::new(),
@@ -499,14 +456,7 @@ impl CompileCache {
             warned: Mutex::new(HashSet::new()),
             #[cfg(test)]
             bound_seams: BoundSeams::default(),
-        };
-        for hex in &this.cfg.pins {
-            this.pin(hex);
         }
-        if this.cfg.read_only {
-            this.set_read_only();
-        }
-        this
     }
 
     pub fn config(&self) -> &CompileCacheConfig {
@@ -1278,20 +1228,6 @@ pub(crate) fn deploy_handoff_pause() {
 #[cfg(not(debug_assertions))]
 pub(crate) fn deploy_handoff_pause() {}
 
-/// Debug builds only: a delay before a leader's cache entry is written, so a test can widen the store and prove a
-/// waiting worker still finds the entry. The worker reads it from its environment, capped at 60 s like the other
-/// pause seams; it is absent from a release build, so no deployment's environment can slow a cache write.
-#[cfg(debug_assertions)]
-pub(crate) fn store_delay_pause() {
-    let ms = std::env::var("RESTACT_TEST_COMPILE_STORE_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(60_000);
-    if ms > 0 {
-        std::thread::sleep(Duration::from_millis(ms));
-    }
-}
-
-#[cfg(not(debug_assertions))]
-pub(crate) fn store_delay_pause() {}
-
 // ------------------------------------------------------------------------------- test seams
 
 /// Where the bound's write path can be made to fail (ADR-0172 D9).
@@ -1308,18 +1244,6 @@ pub(crate) enum FailPoint {
     StatEntry(String),
     /// Any `flock` on `bound`.
     Flock,
-}
-
-/// A per-file step of a pass that a test slows, as a slow filesystem would.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum SlowStep {
-    /// Each scan `statat` of an entry.
-    Stat,
-    /// Each eviction `unlinkat`.
-    Unlink,
-    /// Each probe of an in-flight or old-format file, in the scan and in the in-flight limit's loop.
-    Probe,
 }
 
 /// What `on_locked` receives: the directory's sum and the stored total.
@@ -1339,7 +1263,6 @@ pub(crate) struct BoundSeams {
     forced: Mutex<std::collections::HashMap<FailPoint, i32>>,
     fired: Mutex<std::collections::HashMap<FailPoint, u64>>,
     holds: Mutex<Vec<Duration>>,
-    slow: Mutex<std::collections::HashMap<SlowStep, Duration>>,
     slowest: Mutex<(Duration, Vec<(&'static str, Duration)>)>,
     last_pass: Mutex<(Duration, Vec<(&'static str, Duration)>)>,
     pub(crate) skipped: Mutex<std::collections::BTreeMap<String, u64>>,
@@ -1435,15 +1358,6 @@ impl BoundSeams {
             *self.fired.lock_safe().entry(point.clone()).or_insert(0) += 1;
         }
         e
-    }
-
-    /// Sleep `d` before every `step` of a pass, under the bound lock and after the time check.
-    pub(crate) fn slow_step(&self, step: SlowStep, d: Duration) {
-        self.slow.lock_safe().insert(step, d);
-    }
-
-    pub(crate) fn slow(&self, step: SlowStep) -> Option<Duration> {
-        self.slow.lock_safe().get(&step).copied()
     }
 
     /// How many times a forced failure at `point` was hit; a cell asserts this so a renamed call site

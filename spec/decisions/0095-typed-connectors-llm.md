@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0095 — Typed connectors: `rest-act:plugin/egress` re-dispositioned as a framework, `rest-act:plugin/llm` as its first interface, and the budget spend plane (feature `llm-connector`)
 
+Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D7's worker channel is a framed exchange with no query kind for a call, not one request and one reply.
+
 - Builds on: [ADR-0094](0094-mediated-outbound-call.md) (the connector record, the SSRF/affinity/bounds rules, and the host-side credential splice are defined there and reused here unchanged)
 - Env flags: none new. The `llm` interface needs a mediated credential, so it is in service only on a host where `RESTACT_EGRESS_ALLOW` and the [ADR-0087] mount are both configured, but it is advertised on its own terms (D8), never as a consequence of another token.
 - Feature token: `llm-connector` (Specification Required registry addition)
@@ -509,8 +511,7 @@ policy read, budget reserve or I/O. The worker never opens a secrets backend, ne
 allowlist, and never holds a spliced value; [ADR-0087] D3's fatal boot interlocks stay in
 `serve()`, server process only.
 
-Why refuse rather than marshal: the worker-to-parent channel is one-shot (a `WireRequest` on stdin,
-closed before the worker runs; a `WireResponse` on stdout at exit, in `process_exec.rs`), so a
+Why refuse rather than marshal: the worker-to-parent channel has no query kind for a call (a request frame on stdin, which stays open only for the artifact queries of [ADR-0180](0180-workers-hold-no-compile-cache-key.md), and a reply frame on stdout, in `process_exec.rs` and `frames.rs`), so a
 running worker cannot ask the parent to perform a call and wait. The **stronger** design, in which
 the parent performs the call and returns the bounded, scrubbed response over a bidirectional worker
 channel, is the same prerequisite [ADR-0094] D2.2 names for `NativeCtx` access, and one such channel

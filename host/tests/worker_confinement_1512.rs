@@ -81,6 +81,11 @@ fn start(env: &[(&str, &str)]) -> (Host, String) {
 
 /// The host must exit 1 (not merely non-zero) and the log must name `needle`.
 fn refuses(env: &[(&str, &str)], needle: &str) {
+    refuses_all(env, &[needle]);
+}
+
+/// [`refuses`] with several needles, all of which the log must carry.
+fn refuses_all(env: &[(&str, &str)], needles: &[&str]) {
     let (mut child, _port, log, _dir) = spawn(env);
     let end = Instant::now() + Duration::from_secs(20);
     let st = loop {
@@ -96,7 +101,9 @@ fn refuses(env: &[(&str, &str)], needle: &str) {
     };
     assert_eq!(st.code(), Some(1), "{env:?} must exit 1");
     let text = std::fs::read_to_string(log).unwrap();
-    assert!(text.contains(needle), "the refusal names {needle:?} for {env:?}; log: {text}");
+    for needle in needles {
+        assert!(text.contains(needle), "the refusal names {needle:?} for {env:?}; log: {text}");
+    }
 }
 
 /// Landlock present on the machine running the test.
@@ -176,6 +183,34 @@ fn best_effort_and_off_boot_when_confinement_is_unavailable() {
 fn the_unavailable_seam_does_not_leak_into_in_process_hosts() {
     // No worker, nothing to confine: the in-process executor boots with the seam set and no variable.
     let (_h, _) = start(&[FORCE_UNAVAILABLE]);
+}
+
+// ---- the compile cache root is withheld from the workers ----
+
+/// A cache root inside the store grant would hand every worker the entries and the key, so boot refuses under
+/// `required` and `best-effort` with the overlap text naming the variable; `off` builds no plan and boots.
+#[test]
+fn a_compile_cache_dir_inside_the_store_grant_refuses_boot_unless_confinement_is_off() {
+    if !landlock_here() {
+        eprintln!("SKIP: the kernel does not support Landlock");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let cache = data.join("store").join("cc");
+    let (data, cache) = (data.to_str().unwrap().to_string(), cache.to_str().unwrap().to_string());
+    let env = |mode: &'static str| {
+        [("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data.as_str()), ("RESTACT_COMPILE_CACHE_DIR", cache.as_str()), (VAR, mode)].map(|(k, v)| (k.to_string(), v.to_string()))
+    };
+    for mode in ["required", "best-effort"] {
+        let e = env(mode);
+        let e: Vec<(&str, &str)> = e.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        refuses_all(&e, &["RESTACT_COMPILE_CACHE_DIR", "overlap (one lies beneath the other)"]);
+    }
+    let e = env("off");
+    let e: Vec<(&str, &str)> = e.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (_h, log) = start(&e);
+    assert!(!log.contains("overlap (one lies beneath the other)"), "off builds no plan, so no overlap is reported; log: {log}");
 }
 
 // ---- the boot probe applies the real plan ----
@@ -287,7 +322,12 @@ fn a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing()
         "parent_pid": std::process::id() + 1,
         "confinement": "skip",
     });
-    child.stdin.take().expect("worker stdin").write_all(wire.to_string().as_bytes()).expect("write WireRequest");
+    // One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
+    let payload = wire.to_string();
+    let mut frame = (payload.len() as u32 + 1).to_be_bytes().to_vec();
+    frame.push(0);
+    frame.extend_from_slice(payload.as_bytes());
+    child.stdin.take().expect("worker stdin").write_all(&frame).expect("write the request frame");
     let out = child.wait_with_output().expect("worker exits");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(1), "the worker must refuse with the boot-refusal status; stderr:\n{stderr}");

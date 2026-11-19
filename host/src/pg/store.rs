@@ -869,6 +869,40 @@ impl Store for PgStore {
         })
     }
 
+    fn get_blob_bounded(&self, sha256: &str, max: u64) -> io::Result<crate::store::BlobRead> {
+        use crate::store::BlobRead;
+        if has_nul(sha256) {
+            return Ok(BlobRead::Missing);
+        }
+        let pool = self.backend.pool();
+        let key = sha256.to_string();
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        self.backend.block(async move {
+            // One statement, so the size and the bytes are one snapshot; an oversize row is never sent.
+            let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+                "SELECT octet_length(bytes)::bigint, CASE WHEN octet_length(bytes) <= $2 THEN bytes END FROM blobs WHERE sha256 = $1",
+            )
+            .bind(&key)
+            .bind(max)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            match row {
+                None => Ok(BlobRead::Missing),
+                Some((_, None)) => Ok(BlobRead::TooLarge),
+                Some((_, Some(b))) => {
+                    let actual = sha256_hex(&b);
+                    if actual != key {
+                        return Err(crate::store::blob_integrity_error(format!(
+                            "blob {key} failed content-address verification (db hash {actual})"
+                        )));
+                    }
+                    Ok(BlobRead::Found(b))
+                }
+            }
+        })
+    }
+
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         let pool = self.backend.pool();
         let route = rec.route.clone();
