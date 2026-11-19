@@ -1092,8 +1092,8 @@ fn fs_the_boot_pass_deletes_leftover_blob_temp_files() {
     s2.reclaim_unreferenced_blobs().unwrap();
     assert!(!live_tmp.exists(), "a temp file beside a referenced blob survived the boot pass");
     assert!(!orphan_tmp.exists(), "a temp file beside an unreferenced blob survived the boot pass");
-    assert!(s2.get_blob(&kept.sha).unwrap().is_some(), "the referenced blob must stay");
-    assert!(s2.get_blob(&orphan.sha).unwrap().is_none(), "the unreferenced blob is reclaimed");
+    assert!(s2.blob_unbounded(&kept.sha).unwrap().is_some(), "the referenced blob must stay");
+    assert!(s2.blob_unbounded(&orphan.sha).unwrap().is_none(), "the unreferenced blob is reclaimed");
 }
 
 /// A writer killed inside `write_atomic` of a state file leaves a temp file under `state/`. The boot rebuild
@@ -1140,7 +1140,7 @@ fn fs_discard_writer_temp_removes_only_that_pids_blob_temp_files() {
     assert!(!p1.exists() && !p2.exists(), "the dead worker's temp files must be removed");
     assert!(other.exists(), "another pid's temp file must stay");
     assert!(longer.exists(), "pid 70011 is not pid 7001");
-    assert!(s.get_blob(&real.sha).unwrap().is_some(), "a real blob must stay");
+    assert!(s.blob_unbounded(&real.sha).unwrap().is_some(), "a real blob must stay");
     s.discard_writer_temp(7001).unwrap(); // nothing left: still Ok
 }
 
@@ -1231,7 +1231,7 @@ fn fs_an_unremovable_temp_file_does_not_stop_the_boot_passes() {
     let s2 = FsStore::open(root).unwrap();
     s2.rebuild_derived_state().expect("an unremovable temp file must not refuse boot");
     s2.reclaim_unreferenced_blobs().expect("nor fail the blob pass");
-    assert!(s2.get_blob(&orphan.sha).unwrap().is_none(), "the blob pass must still reclaim");
+    assert!(s2.blob_unbounded(&orphan.sha).unwrap().is_none(), "the blob pass must still reclaim");
 }
 
 /// The runtime recounts run while the host's own writers have temp files in `state/`: they must not delete
