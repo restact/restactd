@@ -283,6 +283,14 @@ pub(crate) async fn serve(
             return Err(BootError::refused(format!("compile cache: {e}")));
         }
     };
+    // ADR-0168: the loaded-component bound, resolved once; an unusable value refuses boot.
+    let loaded_bound = match wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     // ADR-0071 A4: the page-token key is created (insert-if-absent) HERE, once, at server boot,
     // before the executor is built; a bad key file is a fatal refusal, like a bad cache key.
     let page_token_key = match page_token::server_key(store.as_ref()) {
@@ -331,8 +339,10 @@ pub(crate) async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, identity, wasi_limits)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, identity, wasi_limits, loaded_bound)?;
     let compile_hold = wexec.hold_compile_cache();
+    wexec.set_loaded_auth(auth_configured);
+    let pinned_bytes = wexec.pinned_bytes_reader();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
@@ -799,6 +809,8 @@ pub(crate) async fn serve(
     let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // Junk in the registration-write cap refuses boot.
+    let registration_write_cap = registrations::write_cap_from_env().map_err(boot_fatal)?;
     // ADR-0175: junk in either blocking-read variable refuses boot, even when the share would be inactive.
     let (read_limit, read_share) = read_limiter::from_env().map_err(boot_fatal)?;
     // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
@@ -875,7 +887,7 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64)),
+        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64).with_write_cap(registration_write_cap)),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
@@ -920,6 +932,11 @@ pub(crate) async fn serve(
     if let Some(hold) = compile_hold {
         hold.boot_pass();
     }
+    tracing::info!(
+        target: telemetry::facade::TARGET_BOOT,
+        "loaded components: up to {loaded_bound} bytes per process; runners pinned: {} bytes",
+        pinned_bytes()
+    );
     // Boot's compiles are done: from here a child compiles on one thread.
     compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 

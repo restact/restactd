@@ -24,8 +24,8 @@
 //!   `Json` (#1447); an unknown profile or format value, a missing value or an unknown flag is an
 //!   `Err` that names the offending text.
 //!
-//! The headings below were generated once from the split drafts at stackumi/restact-specs commit
-//! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
+//! The headings below were generated once from the split drafts at stackumi/restact commit
+//! 255a0e9: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
 //! later is added here with the check that maps to it.
@@ -786,7 +786,7 @@ fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// stackumi/restact-specs commit 255a0e9. `code-management` and `verb-reference-deployment` await a
+/// stackumi/restact commit 255a0e9. `code-management` and `verb-reference-deployment` await a
 /// maintainer's ruling; `data-plane` and `composition` are unruled. Update with that table.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 

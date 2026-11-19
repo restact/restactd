@@ -26,7 +26,7 @@ content-type: application/problem+json
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
 
-Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408`, a compute-budget `429`, a `429` for a full anonymous share or a `503` for a full request-body or response budget carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry (a first use of a stored component still compiling at the request deadline is one). A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
+Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408`, a compute-budget `429`, a `429` for a full anonymous share, a `429` for a caller's own schedule or subscription writes in progress or a `503` for a full request-body or response budget carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry (a first use of a stored component still compiling at the request deadline is one). A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
 
 A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document. A body over a size limit is the exception: on the REST routes it is always a `413` problem document.
 
@@ -90,6 +90,8 @@ A component is also refused when compiling it would build more functions than `R
 ```json
 {"detail":"not a valid WebAssembly component: component compiles 61234 functions, types and trampolines; the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)","restact_code":"invalid-component","restact_verb":":v","status":400,"title":"Bad Request","type":"about:blank"}
 ```
+
+A component is refused, after it compiles, when the memory the host would need to keep it loaded is over 128 MiB (twice the compiled-artifact cap), however small the upload. The charge counts the compiled image plus what the engine builds from the component's functions, types, exports and instantiations, so a few kilobytes that declare very many exports or types can reach it; no real component is near it. The `detail` is `not a valid WebAssembly component: the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)`. Split the component, or remove exports and types it does not need.
 
 ## Resource limits
 

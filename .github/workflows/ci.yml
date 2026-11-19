@@ -228,6 +228,8 @@ jobs:
         run: make check-static-gates
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
+      - name: the image-pin resolve check and its --list mode (offline self-test)
+        run: make check-image-pins-resolve-test
       - name: no workflow step installs from the distro mirrors
         run: make check-no-apt-test
       - name: the docs build image matches the locked Playwright version

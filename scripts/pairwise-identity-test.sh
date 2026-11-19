@@ -18,7 +18,10 @@
 #   (7) a checkpoint carries the key id but not the key; restoring into a fresh directory then refuses (lost key)
 #       until the key is placed, after which the identifiers are the ones read before;
 #   (7b) an online reset keeps the key id: reset, checkpoint, restore beside a different key still refuses, the same key boots;
-#   (8) set-subject names the caller for a prop: matcher, which a pairwise subject written with set cannot do.
+#   (8) set-subject names the caller for a prop: matcher, which a pairwise subject written with set cannot do;
+#   (9) native verbs read what a guest reads (RESTACT_DEMO_NATIVE=1): the demo `sys:objects` answers the caller's
+#       pairwise identifier over owner `anonymous`, an uploaded verb that composes it never reads the real name,
+#       and a disclosing host answers the real name on both paths. Under ISO=1 the whole tree runs in the worker.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -173,6 +176,37 @@ matrix() {
     case "$(get_as "$BOB" 2)" in *'private note'*) bad "[$LABEL] a pairwise subject written with set admitted its caller";; *) ok "[$LABEL] a pairwise subject written with set admits nobody";; esac
     anon="$(curl -gs -w '\n%{http_code}' -X POST --data-binary sv "$B/v1/pwss/2:claim")"
     case "$anon" in *forbidden*'no subject to write'*403|*'no subject to write'*forbidden*403) ok "[$LABEL] the anonymous caller's set-subject is forbidden";; *) bad "[$LABEL] anonymous set-subject: $anon";; esac
+    stop_host
+  fi
+
+  say "($LABEL) native verbs read pairwise identifiers"
+  if [ "$HAVE_JS" = 1 ]; then
+    key_forms "$SEED/identity.key"
+    # D2's anonymous-owner message: five zero octets, then the subject.
+    want_anon() { printf '\0\0\0\0\0%s' "$1" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KF_HEX" -binary | b64url; }
+    WANT_A="$(want_anon alice)"
+    nat_subject() { sed -n 's/.*"subject":"\([^"]*\)".*/\1/p'; }
+    W="$(copy_dir "$SEED")"
+    runs "[$LABEL] host with the demo native verb" "$W" RESTACT_DEMO_NATIVE=1 || return 1
+    NAT_A="$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects" | nat_subject)"
+    [ -n "$NAT_A" ] && [ "$NAT_A" = "$WANT_A" ] && ok "[$LABEL] sys:objects answers alice's identifier over owner anonymous" || bad "[$LABEL] sys:objects subject is '$NAT_A', wanted '$WANT_A'"
+    [ "$NAT_A" != alice ] && ok "[$LABEL] sys:objects does not answer the real name" || bad "[$LABEL] sys:objects answered the real name"
+    case "$(curl -gs "$B/v1/sys:objects")" in *'"subject":null'*) ok "[$LABEL] control: an anonymous caller reads a null subject";; *) bad "[$LABEL] anonymous sys:objects subject is not null";; esac
+    COMP_SRC='function invoke(i){ return JSON.stringify({mine: caller.subject()||null, got: JSON.parse(compose("sys:objects",""))}); }'
+    [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer of sys:objects deployed by bob" || bad "[$LABEL] composer deploy failed"
+    got="$(read_as "$ALICE" pwnat:comp)"
+    case "$got" in *'"alice"'*|*alice*) bad "[$LABEL] a composer read the real name through sys:objects: $got";; *) ok "[$LABEL] a composer of sys:objects never reads the real name";; esac
+    cs="$(printf '%s' "$got" | sed -n 's/.*"got":{[^}]*"subject":"\([^"]*\)".*/\1/p')"
+    [ -n "$cs" ] && [ "$cs" = "$WANT_A" ] && ok "[$LABEL] the composed native answers alice's identifier over owner anonymous" || bad "[$LABEL] composed subject '$cs', wanted '$WANT_A': $got"
+    mine="$(printf '%s' "$got" | sed -n 's/.*"mine":"\([^"]*\)".*/\1/p')"
+    [ -n "$mine" ] && [ "$mine" != "$cs" ] && ok "[$LABEL] the composer's own identifier differs from the native's" || bad "[$LABEL] composer mine='$mine' native='$cs'"
+    stop_host
+    W="$(copy_dir "$SEED")"
+    ctl "$W" identity-key mode real; want_rc "[$LABEL] the native cell's copy switched to real" 0
+    runs "[$LABEL] a disclosing host with the demo native verb" "$W" RESTACT_DEMO_NATIVE=1 RESTACT_IDENTITY_DISCLOSE_REAL=1 || return 1
+    case "$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects")" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: sys:objects answers the real name";; *) bad "[$LABEL] disclosing: sys:objects did not answer alice";; esac
+    [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer deployed on the disclosing host" || bad "[$LABEL] disclosing composer deploy failed"
+    case "$(read_as "$ALICE" pwnat:comp)" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: the composed native answers the real name";; *) bad "[$LABEL] disclosing: the composed native did not answer alice";; esac
     stop_host
   fi
 

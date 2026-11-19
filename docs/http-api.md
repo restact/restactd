@@ -759,7 +759,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | Code | Meaning |
 |---|---|
 | `200` / `202` | success / accepted (async) |
-| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or uses GC types (nothing is stored) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or would need more than 128 MiB to keep loaded once compiled, or uses GC types (nothing is stored) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and `not-declared` for a call edge the verb did not declare) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
@@ -771,7 +771,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
@@ -979,7 +979,9 @@ A registration body is strict. `POST /v1/schedules` takes `target` and `interval
 `id`, `createdAt`, `lastFiredAt` and `lastOutcome` included) or one of the wrong type is `400 invalid-input`, and
 nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and
 `DELETE` and neither `PUT` nor `PATCH`. The per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`)
-answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
+answers `429` `quota` without a `Retry-After`, since the cap does not reset with time. An authenticated caller who already has
+`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (4) creates or deletes running is refused at once with `429` `quota` and
+`Retry-After: 1`; a refused `DELETE` removes nothing.
 
 `lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
 members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows

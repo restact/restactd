@@ -11,6 +11,13 @@
 #               201 or a 400 naming the limit, leaves no child and no cache entry when refused, and the host's own
 #               peak memory shows it held no compile's memory
 #   host B      the defaults: both runners register, the demo and a JS verb deploy, the boot line names the limits
+#   ceiling     a deploy charged over the loaded-component ceiling is 400 invalid-component with D8's detail and no
+#               cache entry and one host-log line naming the reason, digest prefix, charge and ceiling (never the
+#               verb), which neither the 201 nor a repeat refusal adds to; one charged 2 MiB under it deploys 201
+#               (padded demo, both backends)
+#   loaded      at the floor bound (RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728) three shapes each charged under the
+#               ceiling, called in rotation three times: every call 200, no busy 503, and in-process the debug log shows
+#               the eviction lines (ADR-0168 D8, B4); under isolation each worker loads one
 #   deadline    a 504 at the request deadline leaves no child
 #   queue       per-principal queues, the open host's shared queue, a refused deploy answered from memory, the charge,
 #               contention being free, abandoned requests, and cache hits that never stall the host
@@ -78,6 +85,7 @@ PASS=0; FAIL=0; HOST=; SEQ=0
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+charge_lines() { grep -cE "$1" "$LOG"; } # charge_lines PATTERN: how many host-log lines match
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }; test_host_kill_port; return 0; }
 # The run dir holds several hundred MB of caches, so it goes on every exit path; a failure prints the host log's tail first.
 cleanup() { local rc=$?; stop_host; [ "$rc" -ne 0 ] && [ -f "$LOG" ] && { echo "last host log lines:" >&2; tail -20 "$LOG" >&2; }; run_dir_finish 0; }
@@ -224,6 +232,77 @@ host_b() {
   [ "$(st "$(dep "$DEMO" hb:demo)")" = 201 ] && ok "the demo deploys 201 under the defaults" || bad "the demo did not deploy: $(body hb:demo)"
   [ "$(curl -gs -o /dev/null -w '%{http_code}' -H 'Content-Type: text/javascript' --data-binary 'export default () => 1' "$B/v1/modules?verb=hb:js&kind=action&lang=text/javascript")" = 201 ] && ok "a JS verb deploys 201" || bad "a JS verb did not deploy"
   no_core "host B"
+}
+
+# ------------------------------------------------------------------------------- the charge ceiling
+# A deploy whose loaded-component charge exceeds the ceiling is a 400 invalid-component with the fixed detail and
+# no cache entry; the same verb padded under it deploys 201. The pair is the demo component plus an unused
+# core module of 32,000 (charged 2 MiB under the ceiling) or 33,000 (2 MiB over) distinct 16-parameter types.
+ceiling_row() {
+  say "ceiling${ISO:+ (isolation)}: a component charged over the loaded-component ceiling is refused"
+  AUTH=0
+  start_host cl || { bad "ceiling host did not boot"; tail -5 "$LOG"; return; }
+  local under over r
+  under="$FX/ceil_under.wasm"; over="$FX/ceil_over.wasm"
+  CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$under" 32000 && CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$over" 33000 || { echo "fixture generator failed for padded" >&2; exit 2; }
+  r=$(dep "$over" cl:over)
+  if [ "$(st "$r")" = 400 ]; then
+    ok "the over-ceiling shape answers 400"
+    body cl:over | grep -q '"restact_code":"invalid-component"' && ok "its code is invalid-component" || bad "its code is not invalid-component: $(body cl:over)"
+    body cl:over | grep -qF 'the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)' && ok "it carries D8's detail naming the ceiling" || bad "no D8 detail: $(body cl:over)"
+  else
+    bad "the over-ceiling shape answered $(st "$r"), not 400: $(body cl:over)"
+  fi
+  [ -z "$(entry_of "$over")" ] && ok "the refused shape left no cache entry" || bad "the refused shape has a cache entry"
+  # The host log names the refusal once: digest prefix, the reported charge and the ceiling, and never the verb name.
+  local pat n charge
+  pat="compile refused: class=refused reason=charge origin=deploy sha256=$(sha256sum "$over" | cut -c1-12) charge=[0-9]+ ceiling=134217728"
+  n=$(charge_lines "$pat")
+  [ "$n" -eq 1 ] && ok "the host log has exactly one deploy charge-refusal line" || bad "wanted one '$pat' line, found $n"
+  charge=$(grep -E "$pat" "$LOG" | head -1 | sed -n 's/.* charge=\([0-9][0-9]*\) .*/\1/p')
+  [ -n "$charge" ] && [ "$charge" -gt 134217728 ] && ok "the line's charge ($charge) is above the ceiling" || bad "the line's charge is missing or not above the ceiling: '$charge'"
+  grep -E "$pat" "$LOG" | grep -q 'cl:over' && bad "the host log names the caller's verb (cl:over)" || ok "the host log never names the caller's verb"
+  r=$(dep "$under" cl:under)
+  [ "$(st "$r")" = 201 ] && ok "the shape charged under the ceiling deploys 201" || bad "the under-ceiling shape answered $(st "$r"), not 201: $(body cl:under)"
+  [ "$(charge_lines "$pat")" -eq 1 ] && ok "the under-ceiling deploy added no charge-refusal line" || bad "the under-ceiling deploy changed the charge-refusal count to $(charge_lines "$pat")"
+  r=$(dep "$over" cl:over)
+  [ "$(st "$r")" = 400 ] && ok "a repeat of the over-ceiling shape answers 400 from the refusal cache" || bad "the repeat answered $(st "$r"), not 400"
+  [ "$(charge_lines "$pat")" -eq 1 ] && ok "the repeat logged no second line" || bad "the repeat changed the charge-refusal count to $(charge_lines "$pat")"
+  [ -n "$(entry_of "$under")" ] && ok "and its entry is cached, so the refusal was the charge's" || bad "the accepted shape has no cache entry"
+  no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
+}
+
+# ------------------------------------------------------------------- the loaded-component bound
+# At the floor (128 MiB, the ceiling) three padded shapes, each charged under it, cannot be kept loaded together:
+# called in rotation every call is a reload. With the disk cache on a reload is an open, so every call answers 200 and
+# none answers the busy 503. In-process the debug log names each eviction (ADR-0168 D8); under isolation each worker
+# loads one component and the calls answer the same.
+loaded_row() {
+  say "loaded${ISO:+ (isolation)}: three components charged under the ceiling, called in rotation at the floor bound"
+  AUTH=0
+  start_host ld RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728 RESTACT_LOG='warn,restactd=debug,restact.=info' || { bad "loaded-bound host did not boot"; tail -5 "$LOG"; return; }
+  local n i round r busy=0 notok=0 f
+  for i in 0 1 2; do
+    n=$((32000 + i)); f="$FX/ld$i.wasm"
+    CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$f" "$n" || { echo "fixture generator failed for padded" >&2; exit 2; }
+    [ "$(st "$(dep "$f" "ld$i:run")")" = 201 ] && ok "shape $i (padded $n) deploys 201" || { bad "shape $i did not deploy: $(body "ld$i:run")"; return; }
+  done
+  for round in 1 2 3; do
+    for i in 0 1 2; do
+      r=$(curl -gs -o "$RUN_DIR/ld.body" -w '%{http_code}' --max-time 60 -X POST --data-binary 'echo hi' "$B/v1/ld$i:run")
+      [ "$r" = 503 ] && busy=$((busy+1))
+      [ "$r" = 200 ] || { notok=$((notok+1)); echo "    round $round shape $i answered $r: $(cat "$RUN_DIR/ld.body")"; }
+    done
+  done
+  [ "$notok" -eq 0 ] && ok "all nine calls answer 200" || bad "$notok of nine calls did not answer 200"
+  [ "$busy" -eq 0 ] && ok "no call answered the busy 503 with the disk cache on" || bad "$busy calls answered 503"
+  line_has 'loaded components: up to 134217728 bytes per process' && ok "the boot line names the floor bound that was in force" || bad "no boot line 'loaded components: up to 134217728 bytes per process'"
+  if [ -z "${ISO:-}" ]; then
+    # One of three is kept, so each call after the first evicts one; D8 logs each at debug, naming the loaded-component cache.
+    local ev; ev=$(grep -ciE 'loaded.*evict|evict.*loaded' "$LOG")
+    [ "$ev" -ge 6 ] && ok "the debug log shows the eviction lines ($ev)" || bad "wanted at least six eviction lines in the debug log, found $ev"
+  fi
+  no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
 }
 
 # ------------------------------------------------------------------------------------------ deadline
@@ -850,6 +929,8 @@ if [ -z "$PG_ONLY" ]; then
     backend "${ISO:-inproc}" || continue
     want host_a && { host_a; hit_row; }
     want host_b && host_b
+    want ceiling && ceiling_row
+    want loaded && loaded_row
     want deadline && deadline_row
     want queue && queue_rows
     want property && { property_rows; property_burst_rows; property_nocache_rows; }

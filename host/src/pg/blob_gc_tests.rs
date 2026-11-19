@@ -416,3 +416,148 @@ async fn pg_r6_an_expired_pin_lets_the_blob_go_and_the_late_commit_is_refused() 
     assert!(s.get_attrs(&path).unwrap().is_empty(), "the refused row was not written");
     sc::assert_closed(&*s, &[path], "I1 after the expiry");
 }
+
+// ---- a release or a prune ended mid-way, as a SIGKILL ends it --------------------------------
+
+/// A store a worker would hold: its own pool, concrete so a test can arm a kill point on it.
+fn worker_store(url: &str) -> Arc<super::store::PgStore> {
+    let backend = super::test_support::backend(url).expect("connect postgres");
+    Arc::new(super::store::PgStore::from_backend_with_object_cap(backend, None))
+}
+
+/// Terminate backend `pid` from `killer`, a connection that is not it, and record that it was.
+/// The closures that call this run inside the store's runtime, so the kill runs on a thread of its own.
+fn terminate(rt: tokio::runtime::Handle, mut killer: sqlx::PgConnection, pid: i32, killed: Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || {
+        let ok: bool = rt
+            .block_on(sqlx::query_scalar("SELECT pg_terminate_backend($1)").bind(pid).fetch_one(&mut killer))
+            .expect("pg_terminate_backend");
+        killed.store(ok, std::sync::atomic::Ordering::SeqCst);
+    })
+    .join()
+    .unwrap();
+}
+
+/// The rows the three blob tables hold for `sha`: (`blobs`, `blob_refs`, `blob_pins`).
+async fn rows_for(conn: &mut sqlx::PgConnection, sha: &str) -> (i64, i64, i64) {
+    let mut out = [0i64; 3];
+    for (i, t) in ["blobs", "blob_refs", "blob_pins"].iter().enumerate() {
+        out[i] = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {t} WHERE sha256 = $1")))
+            .bind(sha)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    }
+    (out[0], out[1], out[2])
+}
+
+/// A worker's pinned, unreferenced blob whose tree release is killed at `point`, then the parent's
+/// scope-wide release on its own handle. Returns the rows left for the blob.
+async fn pg_killed_release_leaves(point: super::store::ReleaseKillPoint, kind: &str) -> Option<(i64, i64, i64)> {
+    let url = url(kind)?;
+    let _scope = scope(2);
+    let t = tag(kind);
+    let b = sc::blob(&t, "b");
+    let (worker, parent) = (worker_store(&url), node(&url, None));
+    let (killer, mut check) = (raw(&url).await, raw(&url).await);
+
+    worker.put_data_blob(&b.sha, &b.bytes, &sc::pin(&t, "tree")).unwrap();
+    assert_eq!(rows_for(&mut check, &b.sha).await, (1, 1, 1), "setup: stored, counted, pinned");
+
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (rt, flag) = (tokio::runtime::Handle::current(), killed.clone());
+    worker.kill_next_release_at(point, Box::new(move |pid| terminate(rt, killer, pid, flag)));
+    let ended = worker.release_blob_pins(&sc::scope(&t), Some("tree"));
+    assert!(ended.is_err(), "the kill point {point:?} did not fire: the release ran to its end");
+    assert!(killed.load(std::sync::atomic::Ordering::SeqCst), "the release's connection was not terminated");
+
+    parent.release_blob_pins(&sc::scope(&t), None).unwrap();
+    Some(rows_for(&mut check, &b.sha).await)
+}
+
+/// A release killed after its pin delete and before its reclaim must not strand the blob: the pin delete
+/// rolls back with it, so the pin is still there for the parent's release to reclaim by.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_release_killed_after_its_pins_are_deleted_leaves_no_blob_after_the_parents_release() {
+    let Some(left) =
+        pg_killed_release_leaves(super::store::ReleaseKillPoint::AfterPinDelete, "k1pg").await
+    else {
+        return;
+    };
+    assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
+}
+
+/// A kill before the pin deletion changes nothing, and the pin it leaves is the parent's to release.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_release_killed_before_its_pins_are_deleted_is_cleaned_up_by_the_parents_release() {
+    let Some(left) =
+        pg_killed_release_leaves(super::store::ReleaseKillPoint::BeforePinDelete, "k2pg").await
+    else {
+        return;
+    };
+    assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
+}
+
+/// A kill after the reclaim and before the commit rolls both back and leaves the pin, so the parent's
+/// release does the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_release_killed_after_its_reclaim_leaves_no_blob() {
+    let Some(left) = pg_killed_release_leaves(super::store::ReleaseKillPoint::AfterReclaim, "k3pg").await
+    else {
+        return;
+    };
+    assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
+}
+
+/// A leader killed after its prune deleted the expired pins and before it committed leaves the pin and
+/// the blob both in place, and the next tick reclaims them with no scope release (a dead node's scope is
+/// never released).
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob() {
+    let Some(url) = url("pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob") else { return };
+    let _scope = scope_for_prune();
+    let t = tag("k4pg");
+    let b = sc::blob(&t, "b");
+    let worker = worker_store(&url);
+    let (killer, mut pruner, mut check, mut next) =
+        (raw(&url).await, raw(&url).await, raw(&url).await, raw(&url).await);
+
+    worker.put_data_blob(&b.sha, &b.bytes, &sc::pin(&t, "tree")).unwrap();
+    // Stamped 30 minutes old and pruned at 15: the R6 cell's cutoff (an hour) cannot reach it, and fresh
+    // pins of other cells are not expired. Another cell's expiry of this pin would fail the check below.
+    let (stamp, cutoff) = (crate::store::now_unix() as i64 - 1800, crate::store::now_unix() as i64 - 900);
+    sqlx::query("UPDATE blob_pins SET pinned_at = $2 WHERE sha256 = $1").bind(&b.sha).bind(stamp).execute(&mut check).await.unwrap();
+    assert_eq!(rows_for(&mut check, &b.sha).await, (1, 1, 1), "setup: stored, counted, pinned");
+
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut pruner).await.unwrap();
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (rt, flag) = (tokio::runtime::Handle::current(), killed.clone());
+    *super::PRUNE_KILL.lock().unwrap() = Some((pid, Box::new(move || terminate(rt, killer, pid, flag))));
+    super::prune_tick(&mut pruner, cutoff).await;
+    assert!(killed.load(std::sync::atomic::Ordering::SeqCst), "the prune's connection was not terminated");
+
+    assert_eq!(
+        rows_for(&mut check, &b.sha).await,
+        (1, 1, 1),
+        "the killed tick committed neither the pin delete nor the reclaim: (blobs, blob_refs, blob_pins)"
+    );
+
+    super::prune_tick(&mut next, cutoff).await;
+    assert_eq!(
+        rows_for(&mut check, &b.sha).await,
+        (0, 0, 0),
+        "rows left for the blob after the next tick, with no scope release: (blobs, blob_refs, blob_pins)"
+    );
+}
+
+/// One worker node plus the four raw connections the prune cell holds.
+fn scope_for_prune() -> super::test_support::Scope {
+    super::test_support::scope_for(1, super::test_support::MAX_EXTRA_LOCKERS)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_release_keeps_what_is_held_and_frees_what_is_not() {
+    let Some(url) = url("pg_release_keeps_what_is_held_and_frees_what_is_not") else { return };
+    let _scope = scope(1);
+    crate::tests::blob_gc_tests::release_guards(&|cap| node(&url, cap), &tag("gpg"));
+}

@@ -25,7 +25,9 @@ fn build_worker_executor(
     storage_cap: Option<u64>,
     wasi_limits: wasi_limits::WasiLimits,
     identity: crate::identity::IdentityConfig,
+    loaded_bound: u64,
 ) -> anyhow::Result<WasmtimeExecutor> {
+    tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()
@@ -35,7 +37,7 @@ fn build_worker_executor(
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits, loaded_bound);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -49,7 +51,7 @@ fn build_worker_executor(
     )?;
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, identity, wasi_limits, loaded_bound)
 }
 
 /// The monotonic instant of a unix-epoch millisecond time; a past one is now.
@@ -291,7 +293,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             claims: req.identity_claims.clone(),
         };
         let cache_root = compile_cache.as_ref().map(|c| c.root().to_path_buf());
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity)?;
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity, req.loaded_components_max_bytes)?;
         if let Some(c) = &req.compile {
             let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
             install_worker_compile(&mut exec, root, c, worker_child_domain(&req.confinement)).map_err(|m| anyhow::anyhow!(m))?;

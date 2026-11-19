@@ -60,7 +60,7 @@ fn cfg() -> ChildConfig {
 fn compile(cfg: ChildConfig) -> Result<Component, CompileFailure> {
     let exec = WasmtimeExecutor::new(std::sync::Arc::new(MemStore::new())).expect("executor");
     let engine = exec.compile(&tiny()).expect("the parent compiles in-process").engine().clone();
-    load_component_with(&CompileMode::Child(cfg), None, &engine, &tiny())
+    load_component_with(&CompileMode::Child(cfg), None, &engine, &tiny()).map(|(component, _)| component)
 }
 
 fn failure(r: Result<Component, CompileFailure>) -> CompileFailure {

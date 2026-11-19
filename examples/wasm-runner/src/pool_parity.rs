@@ -18,7 +18,7 @@ const MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 /// The pool's `core_instance_size` and `component_instance_size`, default 1 MiB each.
 const CORE_INSTANCE_BYTES: u64 = 1024 * 1024;
 const COMPONENT_INSTANCE_BYTES: u64 = 1024 * 1024;
-/// `size_of::<wasmtime::vm::Instance>()` on restactd's 64-bit build, Wasmtime 50.0.1 and its
+/// `size_of::<wasmtime::vm::Instance>()` on restactd's 64-bit build, Wasmtime 50.0.2 and its
 /// features, as the pool reports it ("instance state management").
 const INSTANCE_STATE_BYTES: u64 = 128;
 /// The pointer size of restactd's host; the runtime build's own is 4, which is never larger.
