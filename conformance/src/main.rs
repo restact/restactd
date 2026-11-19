@@ -290,12 +290,12 @@ fn invoker_probe_reading(real: bool, body: &str, subj: &str, inv: Option<&str>) 
     Ok((s, i))
 }
 
-/// Every string in a JSON value, at any depth.
-fn string_members(v: &serde_json::Value) -> Vec<&str> {
+/// Every string in a JSON value, member names included, at any depth.
+fn json_strings(v: &serde_json::Value) -> Vec<&str> {
     match v {
         serde_json::Value::String(s) => vec![s.as_str()],
-        serde_json::Value::Array(a) => a.iter().flat_map(string_members).collect(),
-        serde_json::Value::Object(o) => o.values().flat_map(string_members).collect(),
+        serde_json::Value::Array(a) => a.iter().flat_map(json_strings).collect(),
+        serde_json::Value::Object(o) => o.iter().flat_map(|(k, v)| std::iter::once(k.as_str()).chain(json_strings(v))).collect(),
         _ => Vec::new(),
     }
 }
@@ -304,6 +304,11 @@ fn string_members(v: &serde_json::Value) -> Vec<&str> {
 /// pairwise subject, in which a short name can appear by chance.
 fn token_shaped(s: &str) -> bool {
     s.len() >= 22 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether any string in `v` other than a whole token contains `needle`.
+fn json_names(v: &serde_json::Value, needle: &str) -> bool {
+    json_strings(v).iter().any(|s| !token_shaped(s) && s.contains(needle))
 }
 
 fn truncate(s: &str) -> String {
@@ -5522,12 +5527,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let refused = c.send("PUT", "/v1/acgx", &bj, Some(br#"{"k":"v"}"#))?;
         status(&refused, 409)?;
         contains(&refused.body, "ancestor-claim")?;
-        // Every string member is searched except one that is wholly a token (an id, a hash), which can hold "alice"
-        // by chance; the path has a `/`, which no such token holds, so it is searched in the whole body.
+        // Every decoded string is searched except one that is wholly a token (an id, a hash), which can hold
+        // "alice" by chance.
         let problem = serde_json::from_str::<serde_json::Value>(&refused.body)
             .map_err(|e| format!("the refusal is a JSON problem: {e}: {}", truncate(&refused.body)))?;
-        let names_alice = string_members(&problem).iter().any(|s| !token_shaped(s) && s.contains("alice"));
-        if names_alice || refused.body.contains("acgx/inner") {
+        if json_names(&problem, "alice") || json_names(&problem, "acgx/inner") {
             return Err(format!("the refusal must not name the other principal or their object: {}", truncate(&refused.body)));
         }
         status(&c.send("GET", "/v1/acgx", &[("authorization", ah.as_str())], None)?, 404)
@@ -10062,14 +10066,13 @@ mod tests {
 
     #[test]
     fn a_leak_scan_passes_over_whole_tokens_only() {
-        let v: serde_json::Value = serde_json::from_str(
-            r#"{"title":"Conflict","id":"V99aS38PaYalicetsAzkvtmuRiRG64RmEKq9dcmhNimI","x":[{"detail":"held by alice"}]}"#,
-        )
-        .unwrap();
-        let named: Vec<&str> = super::string_members(&v).into_iter().filter(|s| !super::token_shaped(s) && s.contains("alice")).collect();
-        assert_eq!(named, ["held by alice"]);
-        assert!(!super::token_shaped("alice"), "a short value is searched");
-        assert!(!super::token_shaped("ws/alice/V99aS38PaYbobrtsAzkvtmuRiRG64"), "a value with a / is searched");
+        let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
+        assert!(!super::json_names(&v(r#"{"id":"V99aS38PaYalicetsAzkvtmuRiRG64RmEKq9dcmhNimI"}"#), "alice"), "a whole token is passed over");
+        assert!(super::json_names(&v(r#"{"x":[{"detail":"held by alice"}]}"#), "alice"), "a nested value is searched");
+        assert!(super::json_names(&v(r#"{"owner":{"alice":true}}"#), "alice"), "a member name is searched");
+        assert!(super::json_names(&v(r#"{"instance":"acgx\/inner"}"#), "acgx/inner"), "an escaped path is searched decoded");
+        assert!(super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxalice"}"#), "alice"), "21 characters is not a token");
+        assert!(!super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxxalice"}"#), "alice"), "22 characters is");
     }
 
     #[test]
