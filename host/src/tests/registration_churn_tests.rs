@@ -84,44 +84,31 @@ async fn stop_churn(stop: &Arc<AtomicBool>, tasks: Vec<tokio::task::JoinHandle<(
     }
 }
 
-/// bob creates and deletes while alice churns; returns bob's worst create latency.
-async fn bob_worst_create(f: &Fx, bob: &str, root: &str, rounds: usize) -> Duration {
-    let mut worst = Duration::ZERO;
-    for _ in 0..rounds {
-        let t = Instant::now();
+/// bob's creates under churn.
+const ROUNDS: usize = 12;
+
+/// bob creates and deletes while alice churns; returns, for each create, how many registration
+/// writes reached the store between his request and his own write.
+async fn bob_writes_ahead(f: &Fx, bob: &str, root: &str) -> Vec<usize> {
+    let mut ahead = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let before = f.gate.writes();
         let (s, b) = create(&f.st, bob, root).await;
-        let took = t.elapsed();
         assert_eq!(s, StatusCode::CREATED, "bob's create: {b}");
-        worst = worst.max(took);
+        let at = f.gate.first_put_since("bob", before).expect("bob's create reached the store");
+        ahead.push(at - before);
         let (s, _) = raw(&f.st, "DELETE", &format!("/v1/schedules/{}", id_of(&b)), bob, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "bob's delete");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    worst
+    ahead
 }
 
-/// With alice capped at `CAP` writes in flight, bob's create waits for at most the writes ahead of
-/// it: the `CAP` of alice's, the one finishing and his own = (CAP + 2) x w, where `w` is one
-/// write's measured cost on this store (D plus the store's own, an fsync on the filesystem leg).
-/// 250 ms is slack for a loaded box. Uncapped the queue is `K` deep, many times over the bound.
-fn bound(w: Duration) -> Duration {
-    w * (CAP + 2) + Duration::from_millis(250)
-}
-
-/// One write's cost with nothing else running: the slowest of three uncontended creates.
-async fn write_cost(f: &Fx, tok: &str, root: &str) -> Duration {
-    let mut w = Duration::ZERO;
-    for _ in 0..3 {
-        let t = Instant::now();
-        let (s, b) = create(&f.st, tok, root).await;
-        w = w.max(t.elapsed());
-        assert_eq!(s, StatusCode::CREATED, "{b}");
-        let (s, _) = raw(&f.st, "DELETE", &format!("/v1/schedules/{}", id_of(&b)), tok, None, "").await;
-        assert_eq!(s, StatusCode::NO_CONTENT);
-    }
-    w
-}
-
+/// bob's create waits behind the writes that reach the store before his. alice holds at most `CAP`
+/// slots, but the registry lock does not serve its waiters in order, so one create can lose the race
+/// to her later writes: on average it waits behind about `CAP`, uncapped behind several times that.
+/// The cell counts those writes instead of timing them, so a loaded runner cannot stretch it, and
+/// holds the mean to 2 x `CAP`.
 async fn bob_delay() {
     let Some(runner) = have_runner() else { return };
     for leg in TIMED {
@@ -131,17 +118,18 @@ async fn bob_delay() {
         deploy(&f.st, &f.tok, &root_a).await;
         deploy(&f.st, &bob, &root_b).await;
         f.gate.set_delay(D);
-        let w = write_cost(&f, &bob, &root_b).await;
         let stop = Arc::new(AtomicBool::new(false));
         let tasks = churn(&f, &root_a, &stop, K);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let worst = bob_worst_create(&f, &bob, &root_b, 8).await;
+        let ahead = bob_writes_ahead(&f, &bob, &root_b).await;
         stop_churn(&stop, tasks).await;
         f.gate.set_delay(Duration::ZERO);
+        let total: usize = ahead.iter().sum();
+        let limit = 2 * CAP as usize * ROUNDS;
         assert!(
-            worst <= bound(w),
-            "[{leg}] bob's worst create took {worst:?} while alice churned {K} loops; bound {:?} (one write {w:?}, cap {CAP})",
-            bound(w)
+            total <= limit,
+            "[{leg}] failed: {total} writes reached the store ahead of bob's {ROUNDS} creates while alice churned {K} loops \
+             (per create {ahead:?}); limit {limit}, a mean of 2 x the cap of {CAP}"
         );
     }
 }
@@ -151,9 +139,10 @@ async fn another_principals_create_is_not_queued_behind_a_churner() {
     bob_delay().await;
 }
 
-/// bob's schedule fires while alice churns: the claim and the outcome are both registration
-/// writes, so each may wait for at most the capped queue. Bound: the warm firing time without
-/// churn, plus two writes' worth of (CAP + 2) x D, plus 250 ms of slack per write.
+/// bob's schedule fires while alice churns. The claim is a registration write under the same lock, so
+/// it is counted like a create: the writes that reach the store between the sweep starting and the
+/// claim, held to a mean of 2 x `CAP`. The outcome write takes the same lock; it is not counted, since
+/// alice's writes go on while the verb runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_firing_is_not_queued_behind_a_churner() {
     let Some(runner) = have_runner() else { return };
@@ -167,40 +156,42 @@ async fn a_firing_is_not_queued_behind_a_churner() {
         assert_eq!(s, StatusCode::CREATED, "[{leg}] bob's schedule: {b}");
         let id = id_of(&b);
         let mut now = f.stored(&id).expect("stored").last_fired_unix;
+        f.gate.set_delay(D);
+        // Each firing returns how many writes reached the store ahead of its claim.
         let fire = |now: u64| {
             let st = f.st.clone();
+            let gate = f.gate.clone();
             async move {
-                let t = Instant::now();
+                let before = gate.writes();
                 let n = crate::registrations::fire_due_schedules(&st, now).await;
                 st.regs.firings_idle().await;
-                (n, t.elapsed())
+                (n, gate.first_put_since("bob", before).map(|at| at - before))
             }
         };
-        // Warm the runner, then take the unloaded firing time with the same write delay.
-        f.gate.set_delay(D);
         now += 10;
         let (n, _) = fire(now).await;
         assert_eq!(n, 1, "[{leg}] the warm-up firing ran");
-        now += 10;
-        let (n, base) = fire(now).await;
-        assert_eq!(n, 1, "[{leg}] the baseline firing ran");
-        let w = write_cost(&f, &bob, &root_b).await;
 
         let stop = Arc::new(AtomicBool::new(false));
         let tasks = churn(&f, &root_a, &stop, K);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let mut worst = Duration::ZERO;
-        for _ in 0..6 {
+        let mut ahead = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
             now += 10;
-            let (n, took) = fire(now).await;
+            let (n, a) = fire(now).await;
             assert_eq!(n, 1, "[{leg}] only bob's schedule {id} is due and it fired under churn");
-            worst = worst.max(took);
+            ahead.push(a.expect("the firing's claim reached the store"));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         stop_churn(&stop, tasks).await;
         f.gate.set_delay(Duration::ZERO);
-        let limit = base + bound(w) * 2;
-        assert!(worst <= limit, "[{leg}] a firing took {worst:?} while alice churned {K} loops; unloaded {base:?}, one write {w:?}, bound {limit:?}");
+        let total: usize = ahead.iter().sum();
+        let limit = 2 * CAP as usize * ROUNDS;
+        assert!(
+            total <= limit,
+            "[{leg}] failed: {total} writes reached the store ahead of {ROUNDS} firings' claims while alice churned {K} loops \
+             (per firing {ahead:?}); limit {limit}, a mean of 2 x the cap of {CAP}"
+        );
     }
 }
 

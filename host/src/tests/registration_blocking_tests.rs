@@ -58,6 +58,10 @@ pub(super) struct Gate {
     timed_out: AtomicBool,
     released: Mutex<bool>,
     cv: Condvar,
+    /// Registration writes that have reached the store, in the order they held the registry lock.
+    writes: AtomicUsize,
+    /// Each record write's owner and how many writes reached the store before it.
+    puts: Mutex<Vec<(String, usize)>>,
 }
 
 impl Gate {
@@ -71,6 +75,8 @@ impl Gate {
             timed_out: AtomicBool::new(false),
             released: Mutex::new(false),
             cv: Condvar::new(),
+            writes: AtomicUsize::new(0),
+            puts: Mutex::new(Vec::new()),
         })
     }
 
@@ -115,6 +121,24 @@ impl Gate {
     pub(super) fn entered(&self) -> usize {
         self.entered.load(Ordering::SeqCst)
     }
+
+    /// Counts a write that reached the store; a record write (a create, a claim) also records its place.
+    fn note(&self, owner: Option<&str>) {
+        let n = self.writes.fetch_add(1, Ordering::SeqCst);
+        if let Some(o) = owner {
+            self.puts.lock().unwrap().push((o.to_string(), n));
+        }
+    }
+
+    /// Registration writes that have reached the store so far.
+    pub(super) fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// How many writes reached the store before `owner`'s first record write at or after write `since`.
+    pub(super) fn first_put_since(&self, owner: &str, since: usize) -> Option<usize> {
+        self.puts.lock().unwrap().iter().find(|(o, n)| o == owner && *n >= since).map(|(_, n)| *n)
+    }
 }
 
 /// Releases a held write on drop, so a failing cell never leaves a thread waiting out `HOLD`.
@@ -134,11 +158,13 @@ struct BlockStore {
 impl Store for BlockStore {
     fn put_registration(&self, r: &RegistrationRecord) -> std::io::Result<()> {
         self.gate.hit();
+        self.gate.note(Some(&r.owner));
         self.inner.put_registration(r)
     }
     fn registrations(&self) -> std::io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> {
         self.gate.hit();
+        self.gate.note(None);
         self.inner.delete_registration(id)
     }
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
