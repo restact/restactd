@@ -650,46 +650,44 @@ async fn create_registration(
         grant,
         outcome: Default::default(),
     };
-    // The cap count, the store write, the live insert and the peer notify are one step on the blocking
-    // pool: the live write lock makes the count and the insert atomic, so concurrent creates cannot both
-    // pass at cap minus one. The lock order is the delete's and the claim's (live, then the store's own).
-    let (st, r, owner_key) = (state.clone(), rec.clone(), (kind, rec.owner.clone()));
+    // The cap count, the store write, the live insert, the peer notify and the audit line are one step on
+    // the blocking pool, so a dropped request still completes and logs it once. The write lock makes the
+    // count and the insert atomic, so concurrent creates cannot both pass at cap minus one. A create already
+    // at its cap is refused under the read lock, so a flood of refusals never queues a writer ahead of
+    // other tenants' readers. The lock order is the delete's and the claim's (live, then the store's own).
+    let (st, r, noun_s) = (state.clone(), rec.clone(), noun.to_string());
     let done = crate::invoke::run_store_blocking(move || -> Result<bool, std::io::Error> {
+        let owned = |live: &HashMap<String, RegistrationRecord>| {
+            live.values().filter(|x| x.kind == r.kind && x.owner == r.owner).count()
+        };
+        if owned(&st.regs.live.read_safe()) >= cap {
+            return Ok(false);
+        }
         let mut live = st.regs.live.write_safe();
-        let owned = live.values().filter(|x| x.kind == owner_key.0 && x.owner == owner_key.1).count();
-        if owned >= cap {
+        if owned(&live) >= cap {
             return Ok(false);
         }
         st.regs.store.put_registration(&r)?;
-        live.insert(r.id.clone(), r);
+        live.insert(r.id.clone(), r.clone());
         drop(live);
         // Tell peer nodes to reload their live registry (ADR-0050); no-op single-node, so the
-        // schedule/subscription is known cluster-wide and can fail over (review 1B-H1).
+        // schedule/subscription is known cluster-wide and can fail over.
         st.coordinator.notify_registration_change();
+        crate::access_log("POST", &format!("/v1/{noun_s}"), &r.owner, StatusCode::CREATED);
         Ok(true)
     })
-    .await;
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(format!("the registration task failed: {e}"))));
     match done {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return cap_reached_problem(cap, noun),
-        // R3-I1: route through the same generic-body
-        // treatment `management.rs`'s deploy paths got (M-1) — the raw store
-        // error can carry an absolute data-dir path and an operator
-        // remediation ("restore … from a backup"), neither of which belongs
-        // in a caller-facing response body.
-        Ok(Err(e)) => {
-            return crate::management::store_error_problem("persist a schedule/subscription", &e.to_string(), noun)
-        }
+        Ok(true) => {}
+        Ok(false) => return cap_reached_problem(cap, noun),
+        // The raw store error can carry an absolute data-dir path and an operator remediation
+        // ("restore … from a backup"); neither belongs in a caller-facing response body, so it takes
+        // the generic-body treatment `management.rs`'s deploy paths have.
         Err(e) => {
             return crate::management::store_error_problem("persist a schedule/subscription", &e.to_string(), noun)
         }
     }
-    crate::access_log(
-        "POST",
-        &format!("/v1/{noun}"),
-        &rec.owner,
-        StatusCode::CREATED,
-    );
     (
         StatusCode::CREATED,
         [(header::LOCATION, format!("/v1/{noun}/{}", rec.id))],
@@ -795,8 +793,14 @@ async fn registration_item(
             // The store row and the live entry go under one live write lock, so a schedule
             // sweep's claim (which holds it too) cannot write the row back after this.
             // The whole block runs on the blocking pool: the delete writes, and the notify is a
-            // database call on PostgreSQL.
-            let (st, rid) = (state.clone(), rec.id.clone());
+            // database call on PostgreSQL. The audit line is inside it, so a dropped request still
+            // logs the delete once.
+            let (st, rid, label, path) = (
+                state.clone(),
+                rec.id.clone(),
+                principal.label().to_string(),
+                format!("/v1/{noun}/{id}"),
+            );
             let done = crate::invoke::run_store_blocking(move || -> std::io::Result<()> {
                 {
                     let mut live = st.regs.live.write_safe();
@@ -806,33 +810,19 @@ async fn registration_item(
                 st.regs.sub_last_fired.lock_safe().remove(&rid);
                 // Propagate the removal to peer nodes (ADR-0050); no-op single-node.
                 st.coordinator.notify_registration_change();
+                crate::access_log("DELETE", &path, &label, StatusCode::NO_CONTENT);
                 Ok(())
             })
-            .await;
-            match done {
-                Ok(Ok(())) => {}
-                // R3-I1: same generic-body treatment as the create path above.
-                Ok(Err(e)) => {
-                    return crate::management::store_error_problem(
-                        "remove a schedule/subscription",
-                        &e.to_string(),
-                        noun,
-                    )
-                }
-                Err(e) => {
-                    return crate::management::store_error_problem(
-                        "remove a schedule/subscription",
-                        &e.to_string(),
-                        noun,
-                    )
-                }
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(format!("the registration task failed: {e}"))));
+            // Same generic-body treatment as the create path above.
+            if let Err(e) = done {
+                return crate::management::store_error_problem(
+                    "remove a schedule/subscription",
+                    &e.to_string(),
+                    noun,
+                );
             }
-            crate::access_log(
-                "DELETE",
-                &format!("/v1/{noun}/{id}"),
-                principal.label(),
-                StatusCode::NO_CONTENT,
-            );
             StatusCode::NO_CONTENT.into_response()
         }
         _ => crate::http_util::not_allowed(ITEM_METHODS),
@@ -1112,7 +1102,7 @@ const TOTAL_QUEUE_CAP: usize = 1024;
 type FiringJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// The shared, bounded, per-owner-fair firing pool. The loops reserve room, claim a firing
-/// synchronously and submit it here; they never await it. Per owner (the registrant's principal
+/// and submit it here; they never await it. Per owner (the registrant's principal
 /// label, so all of one owner's schedules and subscriptions share a lane): at most one firing in
 /// flight, run in FIFO order, so one subscription's deliveries keep event order. Across owners:
 /// at most [`FIRING_SLOTS`] in flight, and when a slot frees the next owner with queued work is
@@ -1345,7 +1335,7 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
         // either lands before this block, and the schedule is skipped with no row written, or
         // after it, and removes the row and the entry this block wrote.
         // The block runs on the blocking pool: the claim writes (an fsync, or a database round trip).
-        let st = state.clone();
+        let (st, sched_id) = (state.clone(), rec.id.clone());
         let step = crate::invoke::run_store_blocking(move || {
             let mut live = st.regs.live.write_safe();
             // The sweep's snapshot predates this lock; the outcome is host-written and may have
@@ -1368,7 +1358,7 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                 // next sweep claims it again.
                 tracing::error!(
                     target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-                    "[schedule] claim/persist task failed: {e}"
+                    "[schedule {sched_id}] claim/persist task failed: {e}"
                 );
                 continue;
             }
@@ -1592,22 +1582,28 @@ async fn claim_and_submit(
     // In-process this always wins (no cross-node duplication). A loser records
     // nothing (no phantom min-gap memory on a node that did not fire) and drops its
     // reservation.
-    // On the blocking pool: the claim is a database commit on PostgreSQL. A panic in it counts every
+    // On a shared store the claim is a database commit, so it runs on the blocking pool. A panic in it counts every
     // pending pair as lost, which fails closed like a claim error: the reservations drop, no min-gap is recorded.
     let ids: Vec<String> = pending.iter().map(|(r, _)| r.id.clone()).collect();
-    let (st, seq, topic) = (state.clone(), ev.seq, ev.topic.clone());
-    let claims = crate::invoke::run_store_blocking(move || {
+    let claims = if state.regs.store.decides_outcomes() {
+        let (st, seq, topic) = (state.clone(), ev.seq, ev.topic.clone());
+        crate::invoke::run_store_blocking(move || {
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            st.coordinator.claim_subscription_fires_on(&refs, seq, &topic)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[subscription] claim task failed: {e}"
+            );
+            Vec::new()
+        })
+    } else {
+        // A store not shared by several nodes decides the claim in memory, with no I/O to hop for.
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        st.coordinator.claim_subscription_fires_on(&refs, seq, &topic)
-    })
-    .await
-    .unwrap_or_else(|e| {
-        tracing::error!(
-            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-            "[subscription] claim task failed: {e}"
-        );
-        Vec::new()
-    });
+        state.coordinator.claim_subscription_fires_on(&refs, ev.seq, &ev.topic)
+    };
     let mut fired = 0;
     for ((rec, decision), claim) in pending.into_iter().zip(claims) {
         let decision = match claim {
