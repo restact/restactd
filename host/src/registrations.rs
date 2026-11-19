@@ -39,6 +39,36 @@ use crate::wasm_exec::{is_addressable_object_path, is_host_topic, registrant_pri
 pub(crate) type SweepHook =
     Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
+const WRITE_CAP_VAR: &str = "RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL";
+const DEFAULT_WRITE_CAP: u32 = 4;
+
+/// Parse `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`: unset is 4, `0`/`off` disables, anything
+/// other than a whole number is an `Err` naming the variable (a boot refusal).
+pub(crate) fn parse_registration_writes_cap(raw: Option<&str>) -> Result<Option<u32>, String> {
+    crate::principal_inflight::parse_cap(raw, WRITE_CAP_VAR, "writes", DEFAULT_WRITE_CAP)
+}
+
+/// Read the cap from the environment once at boot and echo it.
+pub(crate) fn write_cap_from_env() -> Result<Option<u32>, String> {
+    let cap = parse_registration_writes_cap(std::env::var(WRITE_CAP_VAR).ok().as_deref())?;
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        "registration writes in flight per principal: {}",
+        cap.map_or_else(|| "off".to_string(), |n| n.to_string())
+    );
+    Ok(cap)
+}
+
+/// The refusal for a principal already at its registration-write cap.
+fn write_cap_problem(noun: &str) -> Response {
+    problem(
+        StatusCode::TOO_MANY_REQUESTS,
+        "quota",
+        "too many of this caller's schedule or subscription writes are running on this node; retry when one finishes".into(),
+        noun,
+    )
+}
+
 /// Live registration state: the in-memory registry the firing loops consult,
 /// the persistence handle, and the env-configured bounds. One per host.
 pub(crate) struct RegState {
@@ -67,6 +97,9 @@ pub(crate) struct RegState {
     pub(crate) sub_min_gap_ms: u64,
     /// The shared firing pool both loops hand their claimed firings to.
     pool: Arc<FiringPool>,
+    /// `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`: creates and deletes in flight per caller. Firings
+    /// take no slot (the pool bounds them).
+    write_slots: Arc<crate::principal_inflight::PrincipalInflight>,
     /// Test seam: awaited with a schedule's id just before the sweep reserves and claims it,
     /// outside every lock, so a test can change the registry between two claims of one sweep.
     #[cfg(test)]
@@ -115,6 +148,13 @@ impl RegState {
         self
     }
 
+    /// Replace the per-principal write cap (`None` = uncapped). Anonymous callers are never capped here:
+    /// under authentication they cannot mutate, and with none configured everyone is anonymous.
+    pub(crate) fn with_write_cap(mut self, cap: Option<u32>) -> Self {
+        self.write_slots = Arc::new(crate::principal_inflight::PrincipalInflight::new(cap, None));
+        self
+    }
+
     pub(crate) fn new(
         store: Arc<dyn Store>,
         schedules_enabled: bool,
@@ -140,6 +180,7 @@ impl RegState {
             max_subscriptions,
             sub_min_gap_ms,
             pool: FiringPool::new(FIRING_SLOTS),
+            write_slots: Arc::new(crate::principal_inflight::PrincipalInflight::new(Some(DEFAULT_WRITE_CAP), None)),
             #[cfg(test)]
             sweep_hook: Mutex::new(None),
         }
@@ -457,6 +498,11 @@ async fn create_registration(
     if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, noun) {
         return resp;
     }
+    // The slot is taken without waiting, before any store work, and moves into the blocking closure below
+    // so it is held for the write's real duration even if the client goes away.
+    let Ok(write_slot) = state.regs.write_slots.try_slot(&state, &principal) else {
+        return write_cap_problem(noun);
+    };
     let v: serde_json::Value = match crate::strict_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -675,6 +721,7 @@ async fn create_registration(
     // other tenants' readers. The lock order is the delete's and the claim's (live, then the store's own).
     let (st, r, noun_s) = (state.clone(), rec.clone(), noun.to_string());
     let done = crate::invoke::run_store_blocking(move || -> Result<bool, std::io::Error> {
+        let _slot = write_slot;
         let owned = |live: &HashMap<String, RegistrationRecord>| {
             live.values().filter(|x| x.kind == r.kind && x.owner == r.owner).count()
         };
@@ -797,6 +844,16 @@ async fn registration_item(
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &method) {
         return resp;
     }
+    // A delete takes its slot before the registry lookup: a held write holds the registry lock, and a
+    // refusal must not queue behind it. The slot moves into the blocking closure below.
+    let write_slot = if method == Method::DELETE {
+        match state.regs.write_slots.try_slot(&state, &principal) {
+            Ok(slot) => slot,
+            Err(()) => return write_cap_problem(noun),
+        }
+    } else {
+        None
+    };
     // #980: an anonymous caller owns no registration under auth (the same 404 as a
     // missing id), without consulting the registry. DELETE was refused 401 above.
     let owned = if state.is_anonymous_under_auth(&principal) {
@@ -842,6 +899,7 @@ async fn registration_item(
                 format!("/v1/{noun}/{id}"),
             );
             let done = crate::invoke::run_store_blocking(move || -> std::io::Result<()> {
+                let _slot = write_slot;
                 {
                     let mut live = st.regs.live.write_safe();
                     st.regs.store.delete_registration(&rid)?;

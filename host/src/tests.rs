@@ -118,6 +118,7 @@ pub(crate) mod grants_tests;
 pub(crate) mod schedule_delete_tests;
 #[cfg(test)]
 pub(crate) mod registration_blocking_tests;
+pub(crate) mod registration_churn_tests;
 #[cfg(test)]
 pub(crate) mod registration_read_blocking_tests;
 #[cfg(test)]
