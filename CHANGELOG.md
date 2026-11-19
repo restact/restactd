@@ -55,6 +55,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A schedule or subscription create or delete is capped per principal (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4 in flight): one caller's churn can no longer queue other callers or the firing path behind more than four of its writes, and a request over the cap is refused at once with `429` `quota` and `Retry-After: 1`.
 - A verb's `shape` and `shape-at` list an object's children by parent instead of listing the whole store, in all three stores, and end the invocation with `504` `timeout` once its wall-clock limit has passed, as any overrun does.
 - A verb's `query` ends the invocation with `504` `timeout` once its wall-clock limit has passed, instead of reading on to the end of its page, as any overrun does.
 - A verb that returns success after its wall-clock deadline now ends `504` `timeout`, even when the time went on host calls such as a clock wait or an object write; its buffered writes are discarded.

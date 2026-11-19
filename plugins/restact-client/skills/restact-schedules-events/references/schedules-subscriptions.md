@@ -19,7 +19,9 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   validated against the live registry and your execute rights
   (`400 invalid-input` if it doesn't resolve).
 - `intervalSeconds`: positive integer; servers enforce a floor (`400` below it) and per-tenant
-  caps on live registrations (`429 quota`).
+  caps on live registrations (`429 quota`, no `Retry-After`: delete one to free a slot). A `429 quota`
+  **with** `Retry-After: 1` on a create or delete is a different refusal: too many of your own
+  registration writes are running at once. Nothing was done; retry after a second.
 - The body is strict: an unknown or mistyped member is `400`. `PUT`/`PATCH` on an item is `405`.
 - A firing's input is `{event:"schedule", schedule, target, firedAt, dueAt}`; `lastFiredAt` is absent
   until the first firing.
