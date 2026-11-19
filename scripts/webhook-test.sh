@@ -218,7 +218,11 @@ main_cells() { # main_cells <label> <iso>
   ghdl dc:recv "$dcbody"; expect_status "[$p] a resend after the disconnect, the verb still running" 409
   release dc
   wait_count dc 1 && ok "[$p] the first run committed after the disconnect" || bad "[$p] the first run never committed"
-  ghdl dc:recv "$dcbody"; expect_status "[$p] after the commit a resend" 200
+  # The write is visible before the run records its outcome (under isolation the worker commits, then the server
+  # accepts once the worker has exited), so a resend in between is still the 409 of a running delivery.
+  for i in $(seq 1 40); do ghdl dc:recv "$dcbody"; [ "$RS" = 409 ] || break; sleep 0.25; done
+  if [ "$RS" = 409 ]; then bad "[$p] after the commit a resend kept answering 409 (40 tries over 10 s): the first run never recorded its outcome"
+  else expect_status "[$p] after the commit a resend (try $i)" 200; fi
   replay_hdr && ok "[$p] ... is the replay" || bad "[$p] ... must carry the replay header: $RH"
   chk "[$p] exactly one write persists" "$(count dc)" 1
 
