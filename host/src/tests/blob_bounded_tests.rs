@@ -84,12 +84,8 @@ const GIB: u64 = 1 << 30;
 fn s2_child() {
     let Ok(dir) = std::env::var(S2_ENV) else { return };
     // A refusal that fails must exit non-zero, never abort: no core dump, ever.
-    let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: plain syscalls with valid arguments.
-    unsafe {
-        libc::setrlimit(libc::RLIMIT_CORE, &zero);
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
+    let _ = rustix::process::setrlimit(rustix::process::Resource::Core, rustix::process::Rlimit { current: Some(0), maximum: Some(0) });
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
     let fs = FsStore::open(&dir).unwrap();
     let vm_kb: u64 = std::fs::read_to_string("/proc/self/status")
         .unwrap()
@@ -102,9 +98,8 @@ fn s2_child() {
     let f = std::fs::File::create(std::path::Path::new(&dir).join("blobs").join(format!("{sha}.wasm"))).unwrap();
     f.set_len(GIB).unwrap();
     drop(f);
-    let lim = libc::rlimit { rlim_cur: limit, rlim_max: limit };
-    // SAFETY: as above.
-    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &lim) } != 0 {
+    let lim = rustix::process::Rlimit { current: Some(limit), maximum: Some(limit) };
+    if rustix::process::setrlimit(rustix::process::Resource::As, lim).is_err() {
         println!("S2-NOLIMIT");
         std::process::exit(0);
     }
@@ -136,7 +131,7 @@ fn s2_an_oversize_fs_blob_is_refused_without_reading_it() {
         eprintln!("SKIP S2: RLIMIT_AS could not be set");
         return;
     }
-    let line = text.lines().find(|l| l.starts_with("S2-RESULT")).unwrap_or_else(|| panic!("no S2 result in: {text}"));
+    let line = text.lines().find(|l| l.contains("S2-RESULT")).unwrap_or_else(|| panic!("no S2 result in: {text}"));
     assert!(
         line.contains(&format!("TooLarge {{ len: {GIB} }}")),
         "a 1 GiB blob over a 10 MiB max must be TooLarge with its length, refused unread; got: {line}"
@@ -235,8 +230,6 @@ impl Store for RecordingStore {
         self.reads.lock().unwrap().push((a.to_string(), max));
         self.inner.get_blob_bounded(a, max)
     }
-
-impl Store for CountingStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
@@ -413,7 +406,7 @@ fn c1_data_sites_read_with_the_data_ceiling() {
     rec.reset();
     match exec.object_get_repr("media/c1", &who) {
         crate::executors::ObjectRepr::Binary { bytes, .. } => assert_eq!(bytes, body),
-        other => panic!("the data-plane GET must serve the value, got {other:?}"),
+        _ => panic!("the data-plane GET must serve the value"),
     }
     assert_eq!(rec.maxes_of(&sha), vec![data_ceiling()], "the data-plane GET reads with RESTACT_MAX_BLOB_BYTES");
     rec.reset();
@@ -431,7 +424,7 @@ fn c1_an_oversize_data_value_is_damage_at_every_data_reader() {
     let who = alice();
     exec.object_put_blob("media/big", &who, "image/png", b"small".to_vec(), None).unwrap();
     let attrs = mem.get_attrs("media/big").unwrap();
-    let old = attrs.str_of("$blob").unwrap().to_string();
+    let old = attrs.get("$blob").and_then(|v| v.as_str()).unwrap().to_string();
     let over = vec![1u8; data_ceiling() as usize + 1];
     let sha = sha256_hex(&over);
     mem.put_blob(&sha, &over).unwrap();
