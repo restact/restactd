@@ -2,9 +2,9 @@
 //!
 //! Every cell runs on a runtime with one thread (or two, for the cap race) and wraps the registry's
 //! store in one whose `put_registration` / `delete_registration` hold until a probe releases them.
-//! The probe is an unrelated task that sleeps 10 ms and then releases the write. A write that parks
-//! the runtime thread can never let the probe run, so it sits out its whole hold and the cell fails
-//! with the stall named; a write on the blocking pool lets the probe release it at once.
+//! The probe is an unrelated task that waits until a write is provably held and then releases it. A
+//! write that parks the runtime thread can never let the probe run, so it sits out its whole hold and
+//! the cell fails with the stall named; a write on the blocking pool lets the probe release it at once.
 //!
 //! Needs the JS runner (targets are JavaScript): skips with a note when absent, panics when
 //! `RESTACT_REQUIRE_JS=1`. The cells run on the in-memory and the filesystem store.
@@ -279,7 +279,12 @@ async fn held<T: Send + 'static>(gate: &Arc<Gate>, what: &str, op: impl Future<O
     let probe = tokio::spawn({
         let g = gate.clone();
         async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Released on entry, never on a timer: a timer could fire before the write is reached
+            // (the outcome cells run a verb first) and let a runtime-thread write through.
+            let deadline = Instant::now() + HOLD + Duration::from_secs(1);
+            while g.entered() == 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             g.release();
         }
     });
@@ -431,15 +436,62 @@ async fn concurrent_creates_at_the_cap_cannot_exceed_it() {
             assert!(Instant::now() < deadline, "[{leg}] the first create never reached its write (the intercept did not fire)");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let b = create(f.st.clone(), f.tok.clone(), root.clone());
-        // The second create gets its chance to count and write, then the held write goes.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut b = create(f.st.clone(), f.tok.clone(), root.clone());
+        // The second create either finishes (refused, or on a regressed host created) before the
+        // held write goes, or is still waiting behind it; either way the held write is then released.
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut b).await.ok();
         f.gate.release();
-        let (sa, sb) = (a.await.unwrap(), b.await.unwrap());
+        let bound = Duration::from_secs(30);
+        let sa = tokio::time::timeout(bound, a).await.unwrap_or_else(|_| panic!("[{leg}] the first create never finished")).unwrap();
+        let sb = match early {
+            Some(r) => r.unwrap(),
+            None => tokio::time::timeout(bound, b).await.unwrap_or_else(|_| panic!("[{leg}] the second create never finished")).unwrap(),
+        };
         let created = [sa, sb].iter().filter(|s| **s == StatusCode::CREATED).count();
         let live = f.st.regs.live.read().unwrap().values().filter(|r| r.kind == "schedule").count();
         let stored = f.inner.registrations().unwrap().len();
         assert!(created <= 1, "[{leg}] both concurrent creates succeeded at cap minus one: {sa} and {sb}");
         assert!(live <= CAP && stored <= CAP, "[{leg}] the cap of {CAP} was exceeded: live {live}, stored {stored}");
+    }
+}
+
+/// A create at its owner's cap is refused under the shared lock: with a reader holding `live`, a flood
+/// of refused creates must still be answered, and another tenant's read must still get through. A
+/// refusal that took the write lock would queue behind the held reader, and block every later reader
+/// behind itself, so it would never answer.
+// The held read guard is the cell: it stands for another tenant's reader on the same thread.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn creates_over_the_cap_never_take_the_live_write_lock() {
+    let Some(runner) = have_runner() else { return };
+    for leg in LEGS {
+        let f = fx(leg, &runner, 1);
+        let root = format!("ovr{}", uniq());
+        f.deploy_tick(&root).await;
+        let (s, b) = f.post_schedule(&root).await;
+        assert_eq!(s, StatusCode::CREATED, "[{leg}] the create that fills the cap: {b}");
+        let bound = Duration::from_secs(5);
+        let reader = f.st.regs.live.read().unwrap();
+        let flood: Vec<_> = (0..4)
+            .map(|_| {
+                let (st, tok, root) = (f.st.clone(), f.tok.clone(), root.clone());
+                tokio::spawn(async move {
+                    raw(&st, "POST", "/v1/schedules", &tok, Some("application/json"), &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#)).await.0
+                })
+            })
+            .collect();
+        for c in flood {
+            let s = tokio::time::timeout(bound, c)
+                .await
+                .unwrap_or_else(|_| panic!("[{leg}] a create over the cap waited for the live lock (it took the write lock)"))
+                .unwrap();
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "[{leg}] a create over the cap is refused");
+        }
+        let (s, b) = tokio::time::timeout(bound, raw(&f.st, "GET", "/v1/schedules", &token("bob"), None, ""))
+            .await
+            .unwrap_or_else(|_| panic!("[{leg}] another tenant's read did not answer"));
+        assert_eq!(s, StatusCode::OK, "[{leg}] {b}");
+        drop(reader);
+        assert_eq!(f.inner.registrations().unwrap().len(), 1, "[{leg}] the refusals stored nothing");
     }
 }
