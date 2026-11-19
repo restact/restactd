@@ -655,10 +655,8 @@ fn charge_failure(policy: &CensusPolicy, why: &str) -> CompileFailure {
     }
 }
 
-/// One warn line for a deploy refused for its compiled form's charge, beside the lazy path's `compile refused:`
-/// line. The digest and the ceiling are the host's own. In process the charge is the host's measurement; on the
-/// child path it is the child's report (digits only), since the parent never holds the artifact it refused to
-/// receive. A child that was killed after reporting is a different outcome and logs nothing here.
+/// One warn line for a deploy refused for its charge. A child's charge is its own digits-only report, since the
+/// parent never receives the artifact; a child killed after reporting is not a refusal and logs nothing.
 pub(crate) fn log_charge_refusal(ceiling: u64, sha256_hex: impl FnOnce() -> String, f: &CompileFailure) {
     if f.class != Class::Refused || f.reason != Some(crate::compile_child::Refusal::Charge) {
         return;

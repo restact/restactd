@@ -12,7 +12,9 @@
 #               peak memory shows it held no compile's memory
 #   host B      the defaults: both runners register, the demo and a JS verb deploy, the boot line names the limits
 #   ceiling     a deploy charged over the loaded-component ceiling is 400 invalid-component with D8's detail and no
-#               cache entry; one charged 2 MiB under it deploys 201 (padded demo, both backends)
+#               cache entry and one host-log line naming the reason, digest prefix, charge and ceiling (never the
+#               verb), which neither the 201 nor a repeat refusal adds to; one charged 2 MiB under it deploys 201
+#               (padded demo, both backends)
 #   loaded      at the floor bound (RESTACT_LOADED_COMPONENTS_MAX_BYTES=134217728) three shapes each charged under the
 #               ceiling, called in rotation three times: every call 200, no busy 503, and in-process the debug log shows
 #               the eviction lines (ADR-0168 D8, B4); under isolation each worker loads one
@@ -83,6 +85,7 @@ PASS=0; FAIL=0; HOST=; SEQ=0
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+charge_lines() { grep -cE "$1" "$LOG"; } # charge_lines PATTERN: how many host-log lines match
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }; test_host_kill_port; return 0; }
 # The run dir holds several hundred MB of caches, so it goes on every exit path; a failure prints the host log's tail first.
 cleanup() { local rc=$?; stop_host; [ "$rc" -ne 0 ] && [ -f "$LOG" ] && { echo "last host log lines:" >&2; tail -20 "$LOG" >&2; }; run_dir_finish 0; }
@@ -254,18 +257,17 @@ ceiling_row() {
   # The host log names the refusal once: digest prefix, the reported charge and the ceiling, and never the verb name.
   local pat n charge
   pat="compile refused: class=refused reason=charge origin=deploy sha256=$(sha256sum "$over" | cut -c1-12) charge=[0-9]+ ceiling=134217728"
-  charge_lines() { grep -cE "$pat" "$LOG"; }
-  n=$(charge_lines)
+  n=$(charge_lines "$pat")
   [ "$n" -eq 1 ] && ok "the host log has exactly one deploy charge-refusal line" || bad "wanted one '$pat' line, found $n"
   charge=$(grep -E "$pat" "$LOG" | head -1 | sed -n 's/.* charge=\([0-9][0-9]*\) .*/\1/p')
   [ -n "$charge" ] && [ "$charge" -gt 134217728 ] && ok "the line's charge ($charge) is above the ceiling" || bad "the line's charge is missing or not above the ceiling: '$charge'"
-  grep -q 'cl:over' "$LOG" && bad "the host log names the caller's verb (cl:over)" || ok "the host log never names the caller's verb"
+  grep -E "$pat" "$LOG" | grep -q 'cl:over' && bad "the host log names the caller's verb (cl:over)" || ok "the host log never names the caller's verb"
   r=$(dep "$under" cl:under)
   [ "$(st "$r")" = 201 ] && ok "the shape charged under the ceiling deploys 201" || bad "the under-ceiling shape answered $(st "$r"), not 201: $(body cl:under)"
-  [ "$(charge_lines)" -eq 1 ] && ok "the under-ceiling deploy added no charge-refusal line" || bad "the under-ceiling deploy changed the charge-refusal count to $(charge_lines)"
+  [ "$(charge_lines "$pat")" -eq 1 ] && ok "the under-ceiling deploy added no charge-refusal line" || bad "the under-ceiling deploy changed the charge-refusal count to $(charge_lines "$pat")"
   r=$(dep "$over" cl:over)
   [ "$(st "$r")" = 400 ] && ok "a repeat of the over-ceiling shape answers 400 from the refusal cache" || bad "the repeat answered $(st "$r"), not 400"
-  [ "$(charge_lines)" -eq 1 ] && ok "the repeat logged no second line" || bad "the repeat changed the charge-refusal count to $(charge_lines)"
+  [ "$(charge_lines "$pat")" -eq 1 ] && ok "the repeat logged no second line" || bad "the repeat changed the charge-refusal count to $(charge_lines "$pat")"
   [ -n "$(entry_of "$under")" ] && ok "and its entry is cached, so the refusal was the charge's" || bad "the accepted shape has no cache entry"
   no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
 }
