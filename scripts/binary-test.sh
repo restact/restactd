@@ -508,6 +508,87 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
 fault_matrix "in-process"
 fault_matrix "process-isolation" RESTACT_ISOLATION=process
 
+# restact#1690: a read is bounded by its class ceiling. A blob file planted one byte over the ceiling (a sparse
+# file, as a writer that bypassed the host would leave) is refused as damaged and logged ONCE with its stored size;
+# the body never names the size, and the original reads again once it is put back. Filesystem store, both backends.
+CAP=1048576
+big_planted() { truncate -s "$1" "$2"; }  # big_planted <bytes> <file>: a sparse file of that length
+oversize_matrix() {  # oversize_matrix <label> [extra env...]
+  local label="$1"; shift
+  say "Oversize blob reads (restact#1690) — $label"
+  start_host "$@" || return
+  local obj=users/erin/avatar over=$((CAP + 1)) sha f
+  printf 'PNGDATA-1690' > "$TMP/erin.png"
+  sha="$(sha256sum "$TMP/erin.png" | cut -d' ' -f1)"
+  code "[$label] PUT the binary value" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/erin.png" "$B/v1/$obj"
+  f="$(find "$DATA/store/blobs" -name "$sha.*" -type f | head -1)"
+  if [ -z "$f" ]; then bad "[$label] no blob file for $sha"; return; fi
+  cp "$f" "$TMP/erin.blob"
+  code "[$label] control: GET" 200 "$B/v1/$obj"
+  # O1: the planted file is the damaged-value 500; the log names the sha and the stored size, exactly once.
+  big_planted "$over" "$f"
+  local before n; before="$(wc -l <"$LOG")"
+  code "[$label] O1: GET of a blob one byte over RESTACT_MAX_BLOB_BYTES -> 500" 500 "$B/v1/$obj"
+  sleep 0.3
+  n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$sha.*$over\|$over.*$sha")"
+  [ "$n" -eq 1 ] && ok "[$label] O1: exactly one log line names the sha and the stored size ($over)" || bad "[$label] O1: $n log lines name $sha and $over, wanted 1"
+  body "[$label] O1: the body says the value is damaged" "damaged" "$B/v1/$obj"
+  nbody "[$label] O1: the body never names the stored size" "$over" "$B/v1/$obj"
+  nbody "[$label] O1: the body never names a host path" "$DATA" "$B/v1/$obj"
+  cp "$TMP/erin.blob" "$f"
+  code "[$label] O1: the original put back reads again -> 200" 200 "$B/v1/$obj"
+  # O2 (compiled get-bytes): the verb tier is refused the same way.
+  if [ -n "$OP" ]; then
+    code "[$label] O2: deploy $obj:probe" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=$obj:probe&kind=action&$WALL"
+    big_planted "$over" "$f"
+    code "[$label] O2: compiled get-bytes of an oversize blob -> 500" 500 -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
+    cp "$TMP/erin.blob" "$f"
+    code "[$label] O2: restored -> 200" 200 -X POST --data-binary 'bytes' "$B/v1/$obj:probe"
+    # O3: a planted component is refused as damaged, logged with its size, and reads again once restored.
+    local csha cf; csha="$(sha256sum "$OP" | cut -d' ' -f1)"
+    cf="$(find "$DATA/store/blobs" -name "$csha.*" -type f | head -1)"
+    if [ -z "$cf" ]; then bad "[$label] O3: no component blob file for $csha"; else
+      cp "$cf" "$TMP/probe.blob"
+      stop_host; big_planted $((10 * 1048576 + 1)) "$cf"
+      KEEP_DATA=1 start_host "$@" || return
+      before="$(wc -l <"$LOG")"
+      code "[$label] O3: GET :verb/code of an oversize component -> 404" 404 "$B/v1/$obj:probe/code"
+      sleep 0.3
+      n="$(tail -n +$((before + 1)) "$LOG" | grep -c -- "$csha.*10485761\|10485761.*$csha")"
+      [ "$n" -ge 1 ] && ok "[$label] O3: the log names the component sha and its stored size" || bad "[$label] O3: no log line names $csha and 10485761"
+      stop_host; cp "$TMP/probe.blob" "$cf"
+      KEEP_DATA=1 start_host "$@" || return
+      code "[$label] O3: restored component -> GET :verb/code 200" 200 "$B/v1/$obj:probe/code"
+    fi
+  fi
+  stop_host; rm -rf "$DATA"; DATA=
+}
+oversize_matrix "in-process"
+oversize_matrix "process-isolation" RESTACT_ISOLATION=process
+
+# O5 (restact#1690 D5): the write cap is the read ceiling. A 2 KiB value read under a 1 KiB cap is the damaged-value
+# 500 plus a log line naming its size; raising the cap reads the same bytes again, nothing deleted.
+lowered_cap_matrix() {  # lowered_cap_matrix <label> [extra env...]
+  local label="$1"; shift
+  say "Lowered RESTACT_MAX_BLOB_BYTES (restact#1690) — $label"
+  start_host "$@" || return
+  head -c 2048 /dev/zero | LC_ALL=C tr '\0' 'x' > "$TMP/two-k.bin"
+  local sha; sha="$(sha256sum "$TMP/two-k.bin" | cut -d' ' -f1)"
+  code "[$label] O5: PUT 2 KiB under the 1 MiB cap" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/two-k.bin" "$B/v1/lowcap/v"
+  stop_host
+  KEEP_DATA=1 start_host "$@" RESTACT_MAX_BLOB_BYTES=1024 || return
+  code "[$label] O5: GET with the cap lowered to 1024 -> 500" 500 "$B/v1/lowcap/v"
+  sleep 0.3
+  grep -q -- "$sha.*2048\|2048.*$sha" "$LOG" && ok "[$label] O5: the log names the sha and the stored size (2048)" || bad "[$label] O5: no log line names $sha and 2048"
+  stop_host
+  KEEP_DATA=1 start_host "$@" RESTACT_MAX_BLOB_BYTES=4096 || return
+  curl -gs "$B/v1/lowcap/v" -o "$TMP/two-k.back"
+  cmp -s "$TMP/two-k.bin" "$TMP/two-k.back" && ok "[$label] O5: cap raised, the same bytes read again" || bad "[$label] O5: bytes differ or the read failed after raising the cap"
+  stop_host; rm -rf "$DATA"; DATA=
+}
+lowered_cap_matrix "in-process"
+lowered_cap_matrix "process-isolation" RESTACT_ISOLATION=process
+
 # restact#722: a blob nothing references is deleted, and a blob something references never is. Observed on
 # the filesystem store: `$DATA/store/blobs/<sha>.wasm` exists or it does not. Three legs: in-process, in-process
 # under atomic-invocation, and process isolation (whose workers write through their own store handle).

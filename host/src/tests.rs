@@ -326,6 +326,9 @@ pub(crate) mod compile_cache_tests;
 // The secrets-mount DELETE is one critical section (restact#584).
 #[cfg(test)]
 pub(crate) mod secret_mount_lock_tests;
+/// restactd#1690: blob reads are bounded by their class ceiling.
+#[cfg(test)]
+pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
