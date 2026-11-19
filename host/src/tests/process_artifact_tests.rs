@@ -226,8 +226,11 @@ fn the_request_carries_the_artifact_answer_cap() {
     r.scenario(vec![]);
     r.invoke("alice").unwrap();
     let cap = r.request()["artifact_answer_cap"].as_u64().expect("the request carries `artifact_answer_cap`");
-    // An entry is at most the cache's per-entry bound, so the cap must admit one (ADR-0177 D9).
-    assert!(cap >= 4 * 1024 * 1024, "the cap admits a cache entry: {cap}");
+    // One entry at its largest, plus the answer's JSON head (ADR-0177 D9).
+    let want = crate::compile_cache::MAX_ENTRY_BYTES
+        + crate::compile_child::ENTRY_OVERHEAD
+        + crate::compile_cache::artifact::ANSWER_HEAD_MAX as u64;
+    assert_eq!(cap, want, "the cap is max entry + entry overhead + answer head");
 }
 
 #[test]
@@ -237,6 +240,7 @@ fn without_a_compile_cache_a_worker_is_handed_no_boot_key() {
     r.invoke("alice").unwrap();
     let req = r.request();
     assert!(req.get("artifact_key_b64").is_none_or(Value::is_null), "no cache, no artifact server, no K_b: {req}");
+    assert_eq!(req["artifact_answer_cap"].as_u64(), Some(0), "no server, no answers: {req}");
 }
 
 // ------------------------------------------------------------------------------------------ hit and miss
@@ -252,6 +256,7 @@ fn an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open() {
     assert_eq!(a.len(), 2, "both asks were answered: {a:?}");
     for (i, ans) in a.iter().enumerate() {
         assert_eq!(ans["fields"]["ok"], json!(true), "ask {i}: {ans}");
+        assert_eq!(ans["fields"]["outcome"], json!("entry"), "ask {i}: {ans}");
         assert!(ans["tail_len"].as_u64().unwrap() > 0, "ask {i} carries the entry as its tail: {ans}");
         let entry = r.tail(i + 1);
         assert_eq!(r.opens(&r.boot_key(), &bytes, &entry), Ok(()), "ask {i}: the entry opens under the K_b the request carried");
@@ -490,13 +495,13 @@ fn a_first_ask_cannot_claim_the_reload_class() {
         let rr = rr.clone();
         std::thread::spawn(move || rr.invoke("alice"))
     };
-    // Wait until the parent has the ask in hand: the worker has sent it once its request was captured.
+    // Positive evidence the ask is waiting for the slot in the priority class, not just slow to start.
     let end = Instant::now() + Duration::from_secs(20);
-    while !rr.out.join("request.json").exists() {
-        assert!(Instant::now() < end, "the worker never started");
+    while sched.priority_waiters() == 0 {
+        assert!(Instant::now() < end, "the first ask never waited in the priority class (the intercept did not fire)");
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(sched.priority_waiters(), 1);
     assert!(sched.queued_keys().is_empty(), "a first ask takes its own turn, not a ring turn: {:?}", sched.queued_keys());
     drop(lease);
     run.join().unwrap().expect("the first ask compiles once the slot frees");
@@ -544,6 +549,30 @@ fn a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone() {
     let a = r.answers();
     assert_eq!(a.len(), 3, "{a:?}");
     assert_eq!(a[2]["fields"]["ok"], json!(true), "{a:?}");
+    assert_eq!(a[2]["fields"]["outcome"], json!("entry"), "{a:?}");
     assert_eq!(a[1]["tail_sha"], a[2]["tail_sha"], "the same K_b bytes");
     assert_eq!(r.spawned(), 1, "only the first ask compiled: the memo served the last with the file gone");
+}
+
+#[test]
+fn a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline() {
+    let mut r = Rig::new(1);
+    r.pe.set_worker_timeout_ms(3_000);
+    // The child hangs until released; its own deadline is 120 s, so only the exchange's deadline can end this.
+    r.flag("gate.1", "");
+    let sha = r.blob(&wat_unique(360));
+    r.sends(vec![r.query(1, &sha)]);
+    let t = Instant::now();
+    let res = r.invoke("alice");
+    let took = t.elapsed();
+    std::fs::write(r.child_dir.path().join("go.1"), "").unwrap();
+    assert!(took < Duration::from_secs(20), "ended at the exchange deadline, not the compile child's own: {took:?}");
+    match res {
+        Err(crate::wasm_exec::InvokeError::Timeout) => {}
+        Ok(_) => {
+            let a = r.answers();
+            assert!(is_failed(&a[0]) && a[0]["fields"]["class"] == json!("deadline"), "{a:?}");
+        }
+        Err(e) => panic!("a timeout or a deadline answer, got {e:?}"),
+    }
 }

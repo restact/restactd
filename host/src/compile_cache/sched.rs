@@ -190,6 +190,12 @@ impl Scheduler {
         st.ring.iter().filter(|k| st.queues.get(*k).is_some_and(|q| !q.is_empty())).cloned().collect()
     }
 
+    /// Askers waiting in the priority class (a first load's turn), which `queued_keys` does not list.
+    #[cfg(test)]
+    pub(crate) fn priority_waiters(&self) -> usize {
+        self.state.lock_safe().priority.len()
+    }
+
     /// A scheduler whose every lease also holds one of `files`' slots (isolation).
     pub fn with_slot_files(slots: usize, cpu_seconds: u32, files: SlotFiles) -> Arc<Self> {
         Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: Some(files) })
