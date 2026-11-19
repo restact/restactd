@@ -3,7 +3,7 @@
 //! compiled.
 //!
 //! The parent side is [`drive`] (spawn, feed, read, kill, reap, [`classify`]) and the
-//! [`CompileMode`] seam `compile_cache::load_component_with` takes. The child side is [`child_main`],
+//! [`CompileMode`] seam `compile_cache::load_component_under` takes. The child side is [`child_main`],
 //! entered first thing in `run()` when `RESTACT_COMPILE_CHILD` is set. The child sets its own limits
 //! before it reads a byte of the module, compiles through `compile_cache`'s one compile function, and
 //! writes one frame: the artifact sealed under a key made for this compile, a refusal, or a probe
@@ -31,8 +31,9 @@ use zeroize::Zeroizing;
 pub(crate) const CHILD_MARKER: &str = "RESTACT_COMPILE_CHILD";
 /// Rayon threads of a parallel compile. Fixed so the counted memory is the same on every node.
 pub(crate) const PARALLEL_THREADS: &str = "4";
-/// A sealed entry is `header (8) + tag (32) + artifact`.
-const ENTRY_OVERHEAD: u64 = 40;
+/// A sealed entry is `header (8) + tag (32) + census length (2) + census (at most 1,024) + artifact`; every check of
+/// a sealed entry's length compares with the artifact cap plus this (ADR-0168).
+pub(crate) const ENTRY_OVERHEAD: u64 = 8 + 32 + 2 + 1024;
 const REQUEST_MAGIC: &[u8; 6] = b"RACC2\n";
 const RESPONSE_MAGIC: &[u8; 6] = b"RACR1\n";
 const MIB: u64 = 1 << 20;
@@ -109,6 +110,8 @@ pub(crate) enum Refusal {
     Engine,
     Artifact,
     Memory,
+    /// The component's census charge is over the ceiling, or its census could not be read (ADR-0168).
+    Charge,
 }
 
 impl Refusal {
@@ -119,6 +122,7 @@ impl Refusal {
             Refusal::Engine => 3,
             Refusal::Artifact => 4,
             Refusal::Memory => 5,
+            Refusal::Charge => 6,
         }
     }
 
@@ -129,6 +133,7 @@ impl Refusal {
             3 => Refusal::Engine,
             4 => Refusal::Artifact,
             5 => Refusal::Memory,
+            6 => Refusal::Charge,
             _ => return None,
         })
     }
@@ -879,6 +884,7 @@ pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb
         (Class::Refused, Some(Refusal::Artifact)) => {
             format!("the compiled component is larger than this host allows ({cap} bytes)")
         }
+        (Class::Refused, Some(Refusal::Charge)) => crate::wasm_exec::component_charge::ceiling_detail(crate::wasm_exec::component_charge::CEILING),
         (Class::Refused, _) => msg,
         (Class::Deadline | Class::Busy | Class::OomKilled, _) => "the host is busy compiling; retry later".to_string(),
         _ => "the host could not compile the component".to_string(),
@@ -1257,7 +1263,18 @@ fn compile_and_reply(h: &Header, bytes: &[u8], maps: std::io::Result<std::fs::Fi
         return out.flush().map_err(io);
     }
     let key = CacheKey::from_bytes(&h.key[..]).map_err(|_| EXIT_BAD_REQUEST)?;
-    let sealed = restact_cwasm::seal(&key, &Fingerprint::of(&engine), &digest, &component).map_err(|_| EXIT_BAD_REQUEST)?;
+    // The same census-and-charge function the in-process compile runs.
+    let policy = crate::wasm_exec::component_charge::CensusPolicy::default();
+    let sealed = match restact_cwasm::seal(&key, &Fingerprint::of(&engine), &digest, &component, |artifact| {
+        policy.check_artifact(artifact).map(|c| c.encode())
+    }) {
+        Ok(s) => s,
+        Err(restact_cwasm::Error::Refused(msg)) => {
+            write_refused(&mut out, Refusal::Charge, &msg).map_err(io)?;
+            return out.flush().map_err(io);
+        }
+        Err(_) => return Err(EXIT_BAD_REQUEST),
+    };
     if sealed.len() as u64 > h.artifact_cap.saturating_add(ENTRY_OVERHEAD) {
         write_refused(&mut out, Refusal::Artifact, "").map_err(io)?;
         return out.flush().map_err(io);

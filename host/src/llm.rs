@@ -1773,6 +1773,7 @@ mod tests {
             page_key,
             identity,
             crate::wasi_limits::WasiLimits::default(),
+            crate::wasm_exec::component_charge::default_bound(),
         )
         .expect("build executor");
         wire(exec)

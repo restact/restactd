@@ -67,7 +67,7 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default())
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
@@ -77,7 +77,7 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, limits)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, limits, component_charge::default_bound())
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -90,7 +90,22 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, identity, WasiLimits::default())
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, identity, WasiLimits::default(), component_charge::default_bound())
+    }
+
+    /// Tests only: [`new_with_compile_cache`](Self::new_with_compile_cache) with the loaded-component bound
+    /// set to `bound` bytes, below the boot floor.
+    #[cfg(test)]
+    pub fn new_with_loaded_bound(
+        store: Arc<dyn VerbStore>,
+        cache: Option<crate::compile_cache::CompileCacheConfig>,
+        bound: u64,
+    ) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, identity, WasiLimits::default(), bound)
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -107,7 +122,7 @@ impl WasmtimeExecutor {
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, identity, WasiLimits::default())
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
@@ -122,8 +137,9 @@ impl WasmtimeExecutor {
         page_token_key: PageTokenKey,
         identity: crate::identity::IdentityConfig,
         wasi_limits: WasiLimits,
+        loaded_bound: u64,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, loaded_bound, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -137,7 +153,7 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), true, false)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), true, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -148,7 +164,7 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -161,6 +177,7 @@ impl WasmtimeExecutor {
         page_token_key: PageTokenKey,
         identity: crate::identity::IdentityConfig,
         wasi_limits: WasiLimits,
+        loaded_bound: u64,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
@@ -240,6 +257,7 @@ impl WasmtimeExecutor {
             compile_cache,
             compile_sched: None,
             compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
+            census: Default::default(),
             lazy_negative: Arc::new(Mutex::new(crate::compile_cache::sched::LazyNegativeCache::new())),
             lazy_markers: None,
             lazy_flights: Arc::new(crate::compile_cache::lazy::Flights::default()),
@@ -249,7 +267,9 @@ impl WasmtimeExecutor {
             page_token_key: Arc::new(page_token_key),
             identity: Arc::new(identity),
             linker,
-            pre_cache: Arc::new(Mutex::new(HashMap::new())),
+            // The anonymous share follows whether authentication is configured, which the cache learns where the
+            // invoking key is carried to the load; the constructor has only the bound.
+            pre_cache: Arc::new(Mutex::new(super::pre_cache::PreCache::new(loaded_bound, false))),
             unlinkable: Arc::new(Mutex::new(HashMap::new())),
             unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
             unlinkable_reports: Arc::new(Mutex::new(Vec::new())),
@@ -300,6 +320,7 @@ impl WasmtimeExecutor {
             // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
             // is off/0/false/no. Mirrors the AppState flag the discovery document
             // advertises, but lives here because firing happens in the engine.
+            warm_on_deploy: true,
             hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
                 .ok()
                 .map(|v| {
@@ -490,7 +511,8 @@ impl WasmtimeExecutor {
             }
             None => {
                 let (object_path, verb) = split_route(route);
-                self.ctx.registry.remove_exact(object_path, verb);
+                let (_, gone) = self.ctx.registry.remove_exact_gone(object_path, verb);
+                self.ctx.drop_unreferenced(gone);
             }
         }
         Ok(())
@@ -585,7 +607,8 @@ impl WasmtimeExecutor {
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
                 let (object_path, verb) = split_route(route);
-                self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
+                let (_, gone) = self.ctx.registry.remove_exact_unless_newer_gone(object_path, verb, floor);
+                self.ctx.drop_unreferenced(gone);
             }
         }
         Ok(())
@@ -629,7 +652,8 @@ impl WasmtimeExecutor {
             }
             match self.store.deployment(&crate::registry::canonical_route(&d.route)) {
                 Ok(None) => {
-                    self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
+                    let (_, gone) = self.ctx.registry.remove_exact_unless_newer_gone(object_path, verb, floor);
+                    self.ctx.drop_unreferenced(gone);
                 }
                 Ok(Some(_)) => {}
                 Err(e) => {
@@ -822,7 +846,7 @@ impl WasmtimeExecutor {
             .map(|p| p.to_def())
             .collect();
         let (object_path, verb) = split_route(&rec.route);
-        self.ctx.registry.insert(
+        let gone = self.ctx.registry.insert(
             object_path,
             verb,
             DeployedVerb {
@@ -853,18 +877,41 @@ impl WasmtimeExecutor {
                 native: None,
             },
         );
+        self.ctx.drop_unreferenced(gone);
         Ok(())
     }
 
-    /// Compile (and validate) component bytes — the AOT step run once at upload.
+    /// Compile component bytes without the charge ceiling, for tests and probes that measure what the ceiling
+    /// would refuse. The upload path is [`Self::compile_code`], which holds the compile to it.
+    #[cfg(test)]
     pub fn compile(&self, bytes: &[u8]) -> Result<Component> {
-        self.ctx.load_component(bytes)
+        let unbounded = crate::wasm_exec::component_charge::CensusPolicy { ceiling: u64::MAX, ..self.ctx.census.clone() };
+        crate::compile_cache::load_component_under(&unbounded, &crate::compile_child::CompileMode::InProcess, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
+            .map(|(component, _census)| component)
+            .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
     /// This executor's compile-cache counters (ADR-0119); all zero with the disk cache off.
     #[cfg(test)]
     pub fn compile_cache_stats(&self) -> crate::compile_cache::CompileCacheStats {
         self.ctx.compile_cache.as_ref().map(|c| c.stats()).unwrap_or_default()
+    }
+
+    /// What the loaded-component cache holds and how its loads were served (ADR-0168 D8).
+    #[cfg(test)]
+    pub(crate) fn loaded_stats(&self) -> super::pre_cache::CacheStats {
+        self.ctx.pre_cache.lock_safe().stats()
+    }
+
+    /// A reader of the bytes the pinned runners hold, for the boot line printed once they are registered.
+    pub(crate) fn pinned_bytes_reader(&self) -> impl Fn() -> u64 + Send + Sync + 'static {
+        let cache = self.ctx.pre_cache.clone();
+        move || cache.lock_safe().stats().pinned_bytes
+    }
+
+    /// Whether any authentication is configured: the anonymous key's share of the loaded-component bound.
+    pub(crate) fn set_loaded_auth(&self, auth: bool) {
+        self.ctx.pre_cache.lock_safe().set_auth(auth);
     }
 
     /// The fingerprint of this executor's engine, which a compile child's artifact must carry to open here.
@@ -933,13 +980,13 @@ impl WasmtimeExecutor {
     pub(crate) fn compile_code(
         &self,
         bytes: &[u8],
-    ) -> std::result::Result<(Component, Vec<String>), DeployError> {
-        let component = match &self.ctx.compile_mode {
+    ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
+        let (component, census) = match &self.ctx.compile_mode {
             crate::compile_child::CompileMode::InProcess => {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).
                 check_component_count(bytes, self.ctx.max_component_functions).map_err(|(_, e)| e)
                     .map_err(|e| DeployError::invalid_component("", &e))?;
-                self.compile(bytes).map_err(|e| DeployError::invalid_component("", &e))?
+                self.ctx.load_component(bytes).map_err(|e| DeployError::invalid_component("", &e))?
             }
             // The child counts and compiles, so this process parses none of the upload.
             mode @ crate::compile_child::CompileMode::Child(_) => {
@@ -948,12 +995,13 @@ impl WasmtimeExecutor {
                     .with_parallel(
                         self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed) || crate::compile_child::reseed_threads_active(),
                     );
-                crate::compile_cache::load_component_with(&mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
+                crate::compile_cache::load_component_under(&self.ctx.census, &mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
                     .map_err(deploy_error_of)?
             }
         };
         let imports = self.import_names(&component);
-        Ok((component, imports))
+        let charge = component_charge::component_charge(&component, &census);
+        Ok((component, imports, charge))
     }
 
     /// The interface ids a component imports (e.g. `wasi:sockets/tcp@0.2.6`).

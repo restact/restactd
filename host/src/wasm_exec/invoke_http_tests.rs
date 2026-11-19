@@ -106,11 +106,11 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
 
 /// [`install`] with `owner` as the verb's owner (a lifecycle hook's registrant).
 pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, bytes: &[u8], owner: &str) {
-    let component = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
+    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the fixture uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
     let sha = format!("invoke-http-test:{object}:{verb}");
-    exec.ctx.pre_cache.lock_safe().insert(sha.clone(), pre);
+    exec.ctx.pre_cache.lock_safe().insert(&sha, pre, 0, &super::pre_cache::Key::Host);
     exec.ctx.registry.insert(
         object,
         verb,

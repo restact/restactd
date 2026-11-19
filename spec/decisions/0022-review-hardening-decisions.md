@@ -7,6 +7,8 @@ summary: >-
 ---
 # ADR-0022 — Structural hardening invariants
 
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** item 8's content-hash cache is byte-bounded: an entry can be evicted and is then reloaded, from the disk cache or, when it must compile, in a deploy-class turn.
+
 ## Context
 
 Several security, robustness and performance properties of the host are enforced by structure
