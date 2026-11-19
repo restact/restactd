@@ -581,3 +581,71 @@ fn a_follower_gets_the_leaders_failure() {
     }
     assert_eq!(r.spawned(), 1, "the follower did not compile again");
 }
+
+// ------------------------------------------------------------------------------------ bounded passes
+
+/// A valid entry on disk that this server cannot read back (the seam `ArtifactServer::hide_entry_files(&self, bool)`,
+/// `#[cfg(test)]`: while set, the server's own entry-file reads find nothing, as when an entry keeps vanishing after
+/// the compile child's open of it). Every pass then sees a build and no usable entry. With no deadline the ask must
+/// still end: busy, retry in a second.
+#[test]
+fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
+    let r = rig(2);
+    let bytes = wat_unique(40);
+    let sha = hex_of(&bytes);
+    r.seed(&bytes);
+    let s = Arc::new(r.server());
+    s.hide_entry_files(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asker = {
+        let s = s.clone();
+        std::thread::spawn(move || {
+            let blob = {
+                let b = bytes.clone();
+                move |_: &str| Some(b.clone())
+            };
+            let _ = tx.send(s.answer(&sha, AskClass::First, "alice", None, &blob));
+        })
+    };
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(Answer::Failed(f)) => assert_eq!((f.class, f.retry_after), (Class::Busy, 1), "{f:?}"),
+        Ok(other) => panic!("expected busy, got {other:?}"),
+        Err(_) => panic!("the ask is still looping after 20 s with no deadline (the passes are not bounded)"),
+    }
+    asker.join().unwrap();
+    let _ = crate::compile_cache::artifact::AGAIN_MAX;
+}
+
+#[test]
+fn two_reload_askers_share_one_compile_through_the_ring() {
+    let r = rig(1);
+    let bytes = wat_unique(41);
+    let sha = hex_of(&bytes);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let s = Arc::new(r.server());
+    let blob = {
+        let b = bytes.clone();
+        Arc::new(move |_: &str| Some(b.clone()))
+    };
+    let ask = |who: &'static str| {
+        let (s, sha, blob) = (s.clone(), sha.clone(), blob.clone());
+        std::thread::spawn(move || s.answer(&sha, AskClass::Reload, who, soon(), &*blob))
+    };
+    let (a, b) = (ask("p"), ask("q"));
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut keys = r.sched.queued_keys();
+        keys.sort();
+        if keys == ["p".to_string(), "q".to_string()] {
+            break;
+        }
+        assert!(Instant::now() < end, "both reloads never queued in their own FIFOs: {keys:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(lease);
+    let (ea, eb) = (entry(a.join().unwrap()), entry(b.join().unwrap()));
+    assert_eq!(r.spawned(), 1, "one compile for both principals' reloads");
+    assert_eq!(ea, eb);
+    assert_eq!(r.opens(s.boot_key(), &bytes, &ea), Ok(()));
+}
