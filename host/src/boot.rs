@@ -234,7 +234,7 @@ fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> BootError
 /// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
 /// standing in `locks` is refused through the coordinator's own fatal pair; any other failure to create
 /// it is the cannot-open pair. Parent-only: a worker
-/// never calls this and inherits the descriptor instead.
+/// never calls this and holds no descriptor for the lock.
 fn lock_data_dir(dir: &str, cross_process: bool) -> Result<Option<Arc<datadir_lock::DataDirLock>>, BootError> {
     let path = std::path::Path::new(dir);
     let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
@@ -281,9 +281,6 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Result<Option<Arc<datadir_lo
         )));
     }
     let Some(lock) = held else { return Ok(None) };
-    if cross_process {
-        lock.inherit_across_exec();
-    }
     Ok(Some(Arc::new(lock)))
 }
 
@@ -879,6 +876,288 @@ pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResul
 pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResult, ProbeResult) {
     (loose, tight)
 }
+
+/// What boot does with the confinement mode and the kernel's answer (ADR-0177).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfinementDecision {
+    /// `off`: workers run unconfined, by the operator's choice.
+    Off,
+    /// `best-effort` on a kernel without Landlock: boot with this warning.
+    Unconfined { warning: String },
+    /// Boot, confining each worker with this ABI.
+    Enforce { abi: u32 },
+    /// Refuse to start with this text.
+    Refuse { text: String },
+}
+
+/// Pure: the mode and the probed ABI decide. `required` on a kernel without Landlock fails closed.
+pub(crate) fn decide_confinement(mode: confine::ConfinementMode, abi: Option<u32>) -> ConfinementDecision {
+    use confine::{ConfinementMode, VARIABLE};
+    let why = if cfg!(target_os = "linux") {
+        "this kernel offers no Landlock (it is disabled, not built in, or blocked by a seccomp profile)"
+    } else {
+        "Landlock is available on Linux only"
+    };
+    match (mode, abi) {
+        (ConfinementMode::Off, _) => ConfinementDecision::Off,
+        (_, Some(abi)) => ConfinementDecision::Enforce { abi },
+        (ConfinementMode::BestEffort, None) => ConfinementDecision::Unconfined {
+            warning: format!("warning: worker confinement unavailable: {why}; {VARIABLE}=best-effort runs the workers unconfined"),
+        },
+        (ConfinementMode::Required, None) => ConfinementDecision::Refuse {
+            text: format!("worker confinement unavailable: {why}; {VARIABLE}=required refuses to start without it; set {VARIABLE}=best-effort or off to run the workers unconfined"),
+        },
+    }
+}
+
+/// The kernel's Landlock ABI. In a debug build `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=1` reports it absent (see
+/// [`confine::test_seam`]), so a black-box suite can reach the refusal on a kernel that has it.
+fn probe_landlock() -> Option<u32> {
+    if confine::test_seam() == Some(confine::TestSeam::KernelAbsent) {
+        return None;
+    }
+    confine::kernel_abi()
+}
+
+/// The directory a filesystem-store worker may read and write: the store's own subdirectory, so the host's files
+/// beside it (the identity key, the data-directory lock, snapshots) lie outside every grant.
+fn worker_fs_store_root(data_dir: &std::path::Path) -> std::path::PathBuf {
+    crate::store::fs_store_root(data_dir)
+}
+
+/// Secret-bearing paths under the data directory that no worker may read from disk: the host identity key and its
+/// id, whether or not they exist yet. The parent hands the key to a worker in memory; what must hold is that an
+/// escaped worker cannot read these files. They sit beside the store subdirectory, outside the grant; boot refuses
+/// if they ever lie beneath one.
+fn worker_withheld_store_paths(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![data_dir.join("identity.key"), data_dir.join("identity.key-id")]
+}
+
+fn absolute(p: &str) -> std::io::Result<std::path::PathBuf> {
+    std::path::absolute(p)
+}
+
+/// The secret files the operator pointed the host at: the secrets backend's file and token, and an explicit
+/// compile-cache key. The default cache key lives inside the cache root and is handed to workers on stdin, so it
+/// is not listed.
+fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    if let Some(p) = env_opt("RESTACT_SECRETS_TOKEN_FILE") {
+        out.push(absolute(&p)?);
+    }
+    if let Some(u) = env_opt("RESTACT_SECRETS_URL") {
+        if let Some(rest) = u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")) {
+            out.push(absolute(rest)?);
+        }
+    }
+    if let Some(p) = env_opt("RESTACT_COMPILE_CACHE_KEY_FILE") {
+        out.push(absolute(&p)?);
+    }
+    Ok(out)
+}
+
+/// The port and the read paths a PostgreSQL worker needs, from the URL and the libpq-style variables.
+#[cfg(feature = "postgres")]
+fn pg_confine_inputs(url: &str) -> Result<confine::StoreInputs, String> {
+    use std::str::FromStr;
+    let opts = sqlx::postgres::PgConnectOptions::from_str(url).map_err(|_| "RESTACT_DATABASE_URL is not a valid PostgreSQL URL".to_string())?;
+    let extra_read = pg_extra_read(url, opts.get_socket().map(|s| s.as_path()), pg_raw_env, passwd_home);
+    Ok(confine::StoreInputs::Pg { port: opts.get_port(), extra_read })
+}
+
+/// What sqlx reads at connect time: the socket the URL names, the URL's TLS file parameters and the libpq
+/// variables. TLS verifies against bundled roots, so there is no system trust store to list.
+///
+/// sqlx looks a password up in `~/.pgpass` (the home directory as `std::env::home_dir` finds it) only when neither
+/// the URL nor `PGPASSWORD` carries one, and in `$PGPASSFILE` when that is non-empty. The default file is granted
+/// only when neither is set. A non-empty `PGPASSFILE` is the only password file a worker reads: sqlx falling
+/// back to `~/.pgpass` when it holds no matching entry is denied, so the file `PGPASSFILE` names must hold the
+/// entry, and a worker is never granted every database's passwords.
+/// `env` and `home` are the variable and home directory lookups, injected for tests.
+#[cfg_attr(not(any(test, feature = "postgres")), allow(dead_code))]
+pub(crate) fn pg_extra_read(
+    url: &str,
+    socket: Option<&std::path::Path>,
+    env: impl Fn(&str) -> Option<String>,
+    home: impl Fn() -> Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut extra_read: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(sock) = socket {
+        extra_read.push(sock.to_path_buf());
+    }
+    if let Ok(u) = url::Url::parse(url) {
+        const KEYS: [&str; 7] = ["sslrootcert", "ssl-root-cert", "ssl-ca", "sslcert", "ssl-cert", "sslkey", "ssl-key"];
+        for (k, v) in u.query_pairs() {
+            if KEYS.contains(&k.as_ref()) && !v.is_empty() {
+                extra_read.push(v.as_ref().into());
+            }
+        }
+    }
+    for var in ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE"] {
+        if let Some(v) = env(var).filter(|v| !v.is_empty()) {
+            extra_read.push(v.into());
+        }
+    }
+    extra_read.extend(pg_default_passfile(url, &env, &home));
+    extra_read.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect()
+}
+
+/// A libpq variable as sqlx reads it (`var(..).ok()`): an empty value is `Some("")`, unlike `env_opt`.
+#[cfg(feature = "postgres")]
+fn pg_raw_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// The home directory sqlx resolves `~/.pgpass` against: the same call, so the two cannot differ. `HOME` when it
+/// is set and non-empty, else the passwd entry, so a service started without `HOME` still has one.
+pub(crate) fn passwd_home() -> Option<std::path::PathBuf> {
+    std::env::home_dir()
+}
+
+/// The default password file sqlx reads, `~/.pgpass`, when it applies: neither the URL, `PGPASSWORD` nor
+/// `PGPASSFILE` carries a password source. The one resolver for both the worker's grant and the `PGPASSFILE` a
+/// worker is handed, since a worker holds no `HOME` and so could not find the file itself. Presence is sqlx's:
+/// an empty `PGPASSWORD` or an empty `password` parameter counts as a password, while an empty `PGPASSFILE`
+/// names no file and sqlx moves on to the default one. `env` is the raw variable lookup (an empty value is
+/// `Some("")`), `home` the home directory lookup.
+pub(crate) fn pg_default_passfile(
+    url: &str,
+    env: &impl Fn(&str) -> Option<String>,
+    home: &impl Fn() -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let url_password = url::Url::parse(url).is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
+    if env("PGPASSFILE").is_some_and(|f| !f.is_empty()) || env("PGPASSWORD").is_some() || url_password {
+        return None;
+    }
+    let path = home()?.join(".pgpass");
+    Some(std::path::absolute(&path).unwrap_or(path))
+}
+
+/// The inputs the plan is built from: the store's reach and every path no grant may cover.
+pub(crate) fn worker_plan_inputs(
+    abi: Option<u32>,
+    data_dir: Option<&str>,
+    pg_url: Option<&str>,
+    compile_cache_root: Option<std::path::PathBuf>,
+    exe: std::path::PathBuf,
+) -> Result<confine::PlanInputs, String> {
+    let mut withheld = operator_secret_paths().map_err(|e| format!("worker confinement: cannot resolve a secret path: {e}"))?;
+    let store = match (pg_url, data_dir) {
+        #[cfg(feature = "postgres")]
+        (Some(url), _) => pg_confine_inputs(url)?,
+        (_, Some(dir)) => {
+            let dir = absolute(dir).map_err(|e| format!("worker confinement: cannot resolve RESTACT_DATA_DIR: {e}"))?;
+            withheld.extend(worker_withheld_store_paths(&dir));
+            confine::StoreInputs::Fs { root: worker_fs_store_root(&dir) }
+        }
+        _ => confine::StoreInputs::Mem,
+    };
+    Ok(confine::PlanInputs { abi: abi.unwrap_or(1), store, compile_cache_root, exe, withheld })
+}
+
+/// Under process isolation, decide whether the workers will be confined.
+/// Builds the plan from the real configuration, refuses when a secret lies beneath a grant, probes the kernel and
+/// applies the mode. `compile_child_exe` is the resolved compile-child binary. Returns the plan the workers will
+/// apply when the kernel offers Landlock; [`confirm_worker_confinement`] then proves it applies. The parent never
+/// restricts itself; each worker does, in its own process.
+pub(crate) fn plan_worker_confinement(
+    mode: confine::ConfinementMode,
+    data_dir: Option<&str>,
+    pg_url: Option<&str>,
+    compile_cache_root: Option<std::path::PathBuf>,
+    compile_child_exe: std::path::PathBuf,
+) -> Result<Option<confine::ConfinePlan>, BootError> {
+    const TARGET: &str = telemetry::facade::TARGET_BOOT;
+    let refuse = |text: String| {
+        tracing::error!(target: TARGET, "fatal: {text}");
+        BootError::refused(text)
+    };
+    if mode == confine::ConfinementMode::Off {
+        tracing::warn!(
+            target: TARGET,
+            "warning: worker confinement: off ({}=off); an escaped worker keeps this server's file and network reach",
+            confine::VARIABLE
+        );
+        return Ok(None);
+    }
+    let abi = probe_landlock();
+    // D5 runs whether or not the kernel can enforce, so a secret placed under a grant is refused on every host.
+    // The binary the worker's compile handoff carries was already resolved by the compile-ceiling probe: the
+    // grant and the child's exec name the same file.
+    let plan = worker_plan_inputs(abi, data_dir, pg_url, compile_cache_root, compile_child_exe).map_err(refuse)?;
+    let plan = confine::ConfinePlan::for_worker(&plan).map_err(|e| refuse(format!("worker confinement: {e}")))?;
+    match decide_confinement(mode, abi) {
+        ConfinementDecision::Off => Ok(None),
+        ConfinementDecision::Refuse { text } => Err(refuse(text)),
+        ConfinementDecision::Unconfined { warning } => {
+            tracing::warn!(target: TARGET, "{warning}");
+            Ok(None)
+        }
+        ConfinementDecision::Enforce { .. } => Ok(Some(plan)),
+    }
+}
+
+/// What boot does with the result of applying the real plan in a child (I5). Pure so the modes are pinned without a
+/// kernel: a plan that does not apply is the same fail-closed refusal as a kernel without Landlock under `required`,
+/// and the same warning with unconfined workers under `best-effort`.
+pub(crate) fn decide_after_probe(mode: confine::ConfinementMode, abi: u32, probed: Result<(), String>) -> ConfinementDecision {
+    use confine::{ConfinementMode, VARIABLE};
+    match (mode, probed) {
+        (ConfinementMode::Off, _) => ConfinementDecision::Off,
+        (_, Ok(())) => ConfinementDecision::Enforce { abi },
+        (ConfinementMode::BestEffort, Err(why)) => ConfinementDecision::Unconfined {
+            warning: format!("warning: worker confinement unavailable: {why}; {VARIABLE}=best-effort runs the workers unconfined"),
+        },
+        (ConfinementMode::Required, Err(why)) => ConfinementDecision::Refuse {
+            text: format!("worker confinement unavailable: {why}; {VARIABLE}=required refuses to start without it; set {VARIABLE}=best-effort or off to run the workers unconfined"),
+        },
+    }
+}
+
+/// Prove the plan applies on this kernel by applying it in a child of this binary, which must report it fully
+/// enforced with `no_new_privs` (a kernel can report Landlock and still refuse the ruleset). Returns the plan the
+/// workers apply, or `None` when `best-effort` found it does not apply. Says what is on in the boot line.
+pub(crate) fn confirm_worker_confinement(mode: confine::ConfinementMode, plan: Option<confine::ConfinePlan>) -> Result<Option<confine::ConfinePlan>, BootError> {
+    const TARGET: &str = telemetry::facade::TARGET_BOOT;
+    let Some(mut plan) = plan else { return Ok(None) };
+    let probe = |plan: &confine::ConfinePlan| {
+        std::env::current_exe().map_err(|e| format!("cannot find this binary to run the boot probe: {e}")).and_then(|exe| confine::probe_apply(&exe, plan))
+    };
+    let mut probed = probe(&plan);
+    // The socket filter is the one part of the plan `best-effort` may drop on its own: Landlock keeps confining the
+    // filesystem and TCP, and the warning says what stays open.
+    if let (Err(why), confine::ConfinementMode::BestEffort, Some(_)) = (&probed, mode, plan.socket_filter) {
+        let bare = plan.without_socket_filter();
+        if probe(&bare).is_ok() {
+            tracing::warn!(
+                target: TARGET,
+                "warning: worker confinement: the seccomp socket filter is unavailable ({why}); {}=best-effort runs the workers with Landlock and no socket filter, so a worker can still open UDP, MPTCP and SCTP sockets",
+                confine::VARIABLE
+            );
+            plan = bare;
+            probed = Ok(());
+        }
+    }
+    match decide_after_probe(mode, plan.abi, probed) {
+        ConfinementDecision::Off => Ok(None),
+        ConfinementDecision::Refuse { text } => {
+            tracing::error!(target: TARGET, "fatal: {text}");
+            Err(BootError::refused(text))
+        }
+        ConfinementDecision::Unconfined { warning } => {
+            tracing::warn!(target: TARGET, "{warning}");
+            Ok(None)
+        }
+        ConfinementDecision::Enforce { .. } => {
+            tracing::info!(target: TARGET, "worker confinement: {} ({}={})", plan.describe(), confine::VARIABLE, mode.name());
+            for line in plan.explain() {
+                tracing::debug!(target: TARGET, "worker confinement grant: {line}");
+            }
+            Ok(Some(plan))
+        }
+    }
+}
+
 
 #[cfg(test)]
 pub(crate) fn jwks_url_is_secure(url: &str) -> bool {

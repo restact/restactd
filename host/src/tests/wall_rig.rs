@@ -171,6 +171,7 @@ pub(crate) fn run_rig(rig: Rig) -> Option<Outcome> {
         let exec: Arc<dyn Executor> = if let Some(bin) = bin {
             let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap())).unwrap();
             let mut pe = ProcessExecutor::new(inner, Some(d.to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
             use crate::store::Store;
             FsStore::open(crate::store::fs_store_root(&d)).unwrap().page_token_key(&[7u8; 32]).unwrap();
             pe.set_exe(bin);

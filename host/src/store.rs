@@ -2213,6 +2213,23 @@ pub trait Store: Send + Sync {
     /// Record the key id.
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()>;
 
+    /// The identity mode the store's data was written under, if recorded (ADR-0173 D3).
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>>;
+
+    /// Record the identity mode: an upsert.
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()>;
+
+    /// Record `mode` only if none is recorded, and return the mode on record afterwards: `mode` for the node that
+    /// recorded it, the winner's for one that lost. Two nodes first-booting under different settings must not both
+    /// win. The default is read-then-write, which holds where one process owns the store (Mem, and Fs under the
+    /// data-directory lock); PostgreSQL overrides it with an atomic insert.
+    fn claim_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<crate::identity::IdentityMode> {
+        match self.identity_mode()? {
+            Some(recorded) => Ok(recorded),
+            None => self.put_identity_mode(mode).map(|()| mode),
+        }
+    }
+
     /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
     /// by pairwise subjects can live. Registrations, grants and blobs alone cannot.
     fn holds_data(&self) -> io::Result<bool> {
@@ -2625,9 +2642,10 @@ pub struct MemStore {
     index: Mutex<BTreeSet<String>>,
     /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
     page_token_key: std::sync::OnceLock<[u8; 32]>,
-    /// The identity key and its id (ADR-0173 D3); `wipe_all` leaves both.
+    /// The identity key, its id and the mode the data was written under (ADR-0173 D3); `wipe_all` leaves all three.
     identity_key: Mutex<Option<[u8; 32]>>,
     identity_key_id: Mutex<Option<[u8; 32]>>,
+    identity_mode: Mutex<Option<crate::identity::IdentityMode>>,
     /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
     /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
     /// by observing this counter's delta across two calls, rather than by timing
@@ -3104,6 +3122,13 @@ impl Store for MemStore {
     }
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
         *self.identity_key_id.lock_safe() = Some(*id);
+        Ok(())
+    }
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
+        Ok(*self.identity_mode.lock_safe())
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()> {
+        *self.identity_mode.lock_safe() = Some(mode);
         Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
@@ -4872,8 +4897,8 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                // The key id stays with the key: a reset keeps the key, so a later checkpoint must still name it (ADR-0173 D3).
-                } else if name != FORMAT_FILE && name != IDENTITY_KEY_ID_FILE {
+                // The key id and the mode stay with the key: a reset keeps the key, so a later checkpoint must still name them (ADR-0173 D3).
+                } else if name != FORMAT_FILE && name != IDENTITY_KEY_ID_FILE && name != IDENTITY_MODE_FILE {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4964,6 +4989,23 @@ impl Store for FsStore {
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
         write_atomic(&self.root_dir().join(IDENTITY_KEY_ID_FILE), id)
     }
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
+        // Same bounded, no-symlink read as the key id: a planted file can neither redirect nor flood it.
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{IDENTITY_MODE_FILE} {why}"));
+        match crate::datadir_lock::open_regular(&self.root_dir().join(IDENTITY_MODE_FILE)) {
+            Ok(f) => {
+                let mut b = Vec::new();
+                io::Read::read_to_end(&mut io::Read::take(f, 16), &mut b)?;
+                let text = std::str::from_utf8(&b).map_err(|_| bad("is not UTF-8"))?;
+                crate::identity::IdentityMode::parse(text).map(Some).ok_or_else(|| bad("is not `pairwise` or `real`"))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()> {
+        write_atomic(&self.root_dir().join(IDENTITY_MODE_FILE), format!("{}\n", mode.as_str()).as_bytes())
+    }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
         let _hold = self.begin_reclaim_hold()?;
@@ -5015,6 +5057,8 @@ pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 /// lives in the data directory beside `store/`; the id is a store artifact, and a store without it is still a store.
 pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
 pub(crate) const IDENTITY_KEY_ID_FILE: &str = "identity.key-id";
+/// The identity mode a store was written under: `pairwise` or `real` (ADR-0173 D3).
+pub(crate) const IDENTITY_MODE_FILE: &str = "identity.mode";
 
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
 pub(crate) const FORMAT_FILE: &str = "format.json";
@@ -5100,8 +5144,8 @@ fn one_line_path(p: &Path) -> String {
 /// carries it (ADR-0071 A4) and only a restore moves it aside. The derived `object-counts.json` is
 /// left out on purpose: the boot recount rebuilds it from the rows. The webhook replay log is a
 /// snapshot artifact too but lives in the data directory, not here ([`WEBHOOK_REPLAY_LOG`]). The identity
-/// key id is one (ADR-0173 D3); the key itself is not, so a snapshot never carries it.
-pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
+/// key id and the identity mode are artifacts (ADR-0173 D3); the key itself is not, so a snapshot never carries it.
+pub(crate) const STORE_ARTIFACTS: [&str; 9] = [
     "blobs",
     "state",
     "deployments.json",
@@ -5109,6 +5153,7 @@ pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
     "registrations.json",
     "grants.json",
     IDENTITY_KEY_ID_FILE,
+    IDENTITY_MODE_FILE,
     FORMAT_FILE,
 ];
 
@@ -8277,6 +8322,97 @@ mod tests {
         assert!(
             !snap.join(IDENTITY_KEY_FILE).exists() && !dest.join(IDENTITY_KEY_FILE).exists(),
             "a checkpoint must not carry the identity key"
+        );
+    }
+
+    // ---- ADR-0173 D3: the recorded identity mode --------------------------------------
+
+    use super::IDENTITY_MODE_FILE;
+    use crate::identity::IdentityMode::{Pairwise, Real};
+
+    #[test]
+    fn identity_mode_mem_round_trips_and_upserts() {
+        let store = MemStore::new();
+        assert!(store.identity_mode().unwrap().is_none(), "a fresh store records no mode");
+        store.put_identity_mode(Pairwise).unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Pairwise));
+        store.put_identity_mode(Real).unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Real), "a second put replaces the first");
+        store.wipe_all().unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Real), "wipe_all keeps the mode beside the key");
+    }
+
+    #[test]
+    fn identity_mode_fs_round_trips_upserts_and_survives_reopen_and_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert!(store.identity_mode().unwrap().is_none(), "a fresh store records no mode");
+        store.put_identity_mode(Pairwise).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(IDENTITY_MODE_FILE)).unwrap().trim(), "pairwise");
+        assert_eq!(FsStore::open(dir.path()).unwrap().identity_mode().unwrap(), Some(Pairwise), "survives a reopen");
+        store.put_identity_mode(Real).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(IDENTITY_MODE_FILE)).unwrap().trim(), "real");
+        assert_eq!(store.identity_mode().unwrap(), Some(Real));
+
+        store.put_attrs("things/1", &some_attrs()).unwrap();
+        store.wipe_all().unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Real), "wipe_all keeps the mode, as it keeps the key and its id");
+    }
+
+    #[test]
+    fn identity_mode_fs_refuses_a_malformed_file_and_does_not_read_it_as_absent() {
+        for (what, bytes) in [("an unknown word", &b"disclosed"[..]), ("empty", &b""[..]), ("binary", &[0xFFu8, 0xFE][..])] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            // Control: a well-formed file reads.
+            std::fs::write(dir.path().join(IDENTITY_MODE_FILE), b"real").unwrap();
+            assert_eq!(store.identity_mode().unwrap(), Some(Real), "control: a good file reads ({what})");
+            std::fs::write(dir.path().join(IDENTITY_MODE_FILE), bytes).unwrap();
+            assert!(store.identity_mode().is_err(), "{what} must be refused, not read as absent");
+        }
+    }
+
+    #[test]
+    fn claim_identity_mode_records_if_absent_and_returns_the_recorded_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<(&str, Box<dyn Store>)> = vec![("mem", Box::new(MemStore::new())), ("fs", Box::new(FsStore::open(dir.path()).unwrap()))];
+        for (what, store) in stores {
+            assert_eq!(store.claim_identity_mode(Pairwise).unwrap(), Pairwise, "{what}: the first claim records its mode");
+            assert_eq!(store.identity_mode().unwrap(), Some(Pairwise), "{what}");
+            assert_eq!(store.claim_identity_mode(Real).unwrap(), Pairwise, "{what}: a later claim gets the recorded mode back");
+            assert_eq!(store.identity_mode().unwrap(), Some(Pairwise), "{what}: and changes nothing");
+        }
+    }
+
+    #[test]
+    fn identity_mode_fs_names_a_malformed_file_as_invalid_data_and_an_unreadable_one_as_something_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join(IDENTITY_MODE_FILE), b"sideways").unwrap();
+        assert_eq!(store.identity_mode().unwrap_err().kind(), std::io::ErrorKind::InvalidData, "a parse failure is InvalidData");
+        std::fs::write(dir.path().join(IDENTITY_MODE_FILE), [0xFFu8, 0xFE]).unwrap();
+        assert_eq!(store.identity_mode().unwrap_err().kind(), std::io::ErrorKind::InvalidData, "so is non-UTF-8");
+        std::fs::remove_file(dir.path().join(IDENTITY_MODE_FILE)).unwrap();
+        std::fs::create_dir(dir.path().join(IDENTITY_MODE_FILE)).unwrap();
+        let e = store.identity_mode().unwrap_err();
+        assert_ne!(e.kind(), std::io::ErrorKind::InvalidData, "a read failure is not a malformed record: {e}");
+    }
+
+    #[test]
+    fn identity_mode_checkpoint_carries_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_mode(Real).unwrap();
+        store.put_attrs("things/1", &some_attrs()).unwrap();
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let dest = dest_root.path().join("snap");
+        store.checkpoint(&dest).unwrap();
+        let snap = dest.join(STORE_SUBDIR);
+        assert!(snap.join("objects.json").exists(), "precondition: the checkpoint was written");
+        assert_eq!(
+            std::fs::read_to_string(snap.join(IDENTITY_MODE_FILE)).expect("the checkpoint carries the mode").trim(),
+            "real"
         );
     }
 

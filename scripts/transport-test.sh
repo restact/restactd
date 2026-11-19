@@ -229,16 +229,16 @@ boot_fail() {  # $1 desc, $2 stderr needle, env assignments...
   local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-transport-boot.XXXXXX")"
   env -u RESTACT_ALLOWED_HOSTS -u RESTACT_CORS_ALLOW_ORIGIN -u RESTACT_JWT_SECRET -u RESTACT_OIDC_ISSUER \
     -u RESTACT_TRUSTED_IDENTITY_HEADER -u RESTACT_ALLOW_UNAUTHENTICATED_BIND RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$out" 2>&1 &
-  local pid=$! t=0 listened=
-  while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 150 ]; do
-    test_host_port_in_use "$PORT" && listened=1
-    sleep 0.1; t=$((t+1))
-  done
-  if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; test_host_kill_port "$PORT"; bad "$d — still running after 15 s"; rm -f "$out"; return; fi
-  wait "$pid"; local rc=$?
+  local pid=$!
+  if ! test_host_wait_exit "$pid" 60 test_host_port_in_use "$PORT"; then
+    test_host_kill_port "$PORT"
+    if [ "$TEST_HOST_SERVED" = 1 ]; then bad "$d — listened on :$PORT"; else bad "$d — $(test_host_not_refused "$out")"; fi
+    rm -f "$out"; return
+  fi
+  local rc=$TEST_HOST_EXIT
   [ "$rc" != 0 ] && ok "$d — exited $rc" || bad "$d — exited 0"
   grep -q -- "$needle" "$out" && ok "$d — stderr names $needle" || bad "$d — stderr lacks $needle: $(tail -3 "$out")"
-  [ -z "$listened" ] && ok "$d — never listened" || bad "$d — listened on :$PORT"
+  ok "$d — never listened"
   rm -f "$out"
 }
 

@@ -31,16 +31,21 @@ fn build_script() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let host = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let out = std::env::temp_dir().join(format!("restactd-build-script-t3-{}", std::process::id()));
+        // One copy under target/, renamed into place so a concurrent run never execs a half-written
+        // file. The per-process name has no dot: rustc names its intermediate objects after the stem.
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let tmp = dir.join(format!("build-script-t3-{}", std::process::id()));
+        let out = dir.join("build-script-t3");
         let o = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
             .current_dir(&host)
             .args(["--edition", "2021", "--crate-type", "bin", "--crate-name", "build_script"])
             .arg(host.join("build.rs"))
             .arg("-o")
-            .arg(&out)
+            .arg(&tmp)
             .output()
             .expect("run rustc on host/build.rs");
         assert!(o.status.success(), "host/build.rs must compile standalone: {}", String::from_utf8_lossy(&o.stderr));
+        std::fs::rename(&tmp, &out).expect("move the build script into place");
         out
     })
 }

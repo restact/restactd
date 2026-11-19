@@ -179,6 +179,9 @@ below are relative to `store/` unless they say otherwise.
 - **`identity.key-id`** — the id of the key this store's data was written under; checkpoints carry it,
   so a restore beside a different key refuses to start. On PostgreSQL it is the `host_keys` row
   `identity-id`.
+- **`identity.mode`** — whether this store's data was written under pairwise or real identifiers;
+  checkpoints carry it, and a boot whose disclosure setting disagrees refuses to start. On PostgreSQL it
+  is the `identity_mode` row.
 - **`locks/stripe.key`** — under `RESTACT_ISOLATION=process`, the 32-byte seed (mode 0600) that
   keys the hash mapping a storage key to its write-lock stripe. The server creates it at first
   boot and isolation workers load it, so every process on the directory maps a key to the same

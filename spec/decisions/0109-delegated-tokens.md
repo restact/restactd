@@ -564,6 +564,7 @@ is wiring a connector to it. Keys are always typed by the user; the agent may cr
   ceiling and the root's, limit 14). No actor ceiling is added. `actor()` lets such a verb refuse an actor only
   where the agent cannot rewrite the verb (D11); under a write grant the agent can deploy its own elevated `llm`
   verb as the user, which is stamped (D6 c), so it stops with the grant but spends while the grant lives.
+  *Amended by ADR-0174: reserve and reconcile key on the subject the budget's owner reads (pairwise by default), not the real label.*
 - **Strict object binding** ([ADR-0030](0030-object-binding-modes.md)). The ancestor-ownership check is
   evaluated for the subject. The rollback exemption is unchanged, one reason `actor()` is structural only for
   verbs the subject cannot roll back (D11).

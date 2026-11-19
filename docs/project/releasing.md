@@ -44,6 +44,8 @@ make release-images VERSION=0.1.0-dev   # build the slim and -full images from t
 
 `release-local` builds the Linux tarballs for the machine's own architecture (x86_64 or aarch64) in a manylinux_2_28 Docker container (macOS builds natively) with the same scripts the workflow calls. `release-images` needs Docker and the tarballs `release-local` left in `dist/`, and builds `linux/amd64` only.
 
+The smoke boots one host under process isolation, which refuses to start without Landlock. On a Linux kernel or container that lacks it, run `release-local` with `RESTACT_WORKER_CONFINEMENT=best-effort` set; macOS needs nothing, since the smoke passes `off` there.
+
 ## The release workflow
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies in the private repository; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:

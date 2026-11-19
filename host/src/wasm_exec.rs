@@ -426,6 +426,11 @@ impl ExecCtx {
     // these thin accessors — mirroring the `object_get`/`object_own_policy_raw`
     // delegation pattern already established by `WasmtimeExecutor` (data.rs).
 
+    /// The pairwise key and disclosure settings (ADR-0173 D4).
+    pub(crate) fn identity(&self) -> &crate::identity::IdentityConfig {
+        &self.identity
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`.
     /// Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_own_policy_raw`]
     /// exactly (that method now delegates here) — the same single
@@ -2439,12 +2444,8 @@ impl HostState {
     /// nor discloses, so a fault never turns into a real value or a misleading none.
     fn visible_subject(&self, real: &Option<String>) -> wasmtime::Result<Option<String>> {
         let Some(real) = real else { return Ok(None) };
-        let ic = &self.ctx.identity;
-        if ic.disclose_real {
-            return Ok(Some(real.clone()));
-        }
-        match &ic.key {
-            Some(k) => Ok(Some(crate::identity::pairwise(k, &self.owner, real))),
+        match self.ctx.identity.visible_subject(&self.owner, real) {
+            Some(v) => Ok(Some(v)),
             None => Err(wasmtime::Error::new(StoreFaultTrap(InvokeError::Internal("the host holds no identity key".into())))),
         }
     }

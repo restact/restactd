@@ -75,9 +75,12 @@ fn frames(text: &str) -> Vec<Frame> {
         .collect()
 }
 
-fn missed(f: &Frame) -> u64 {
+/// A lag gap says the reader fell behind and names no count: the count would include events the stream may
+/// not read.
+fn assert_uncounted(f: &Frame) {
     let v: serde_json::Value = serde_json::from_str(&f.data).expect("gap data is JSON");
-    v["missed"].as_u64().unwrap_or_else(|| panic!("a counted gap, not a numberless one: {}", f.data))
+    assert!(v.get("missed").is_none(), "a lag gap names no count: {}", f.data);
+    assert_eq!(v["$publisher"]["kind"], "host", "the gap keeps the host stamp: {}", f.data);
 }
 
 /// What both streams must show of `t`'s own events: the gap(s) first, then a contiguous run ending at the
@@ -92,9 +95,9 @@ fn check_tail(fs: &[Frame], gap_count: usize, last: u64) -> usize {
     ids.len()
 }
 
-/// R11. Both streams open before any publish, so every `missed` is a number. `t/x` is published first, so
-/// the window lets all of it go; then `t`, of which it keeps the last few.
-/// Kills: no window (every event is delivered, no gap); a receiver that awaits while it owes a count (the
+/// R11. Both streams open before any publish. `t/x` is published first, so the window lets all of it go; then
+/// `t`, of which it keeps the last few.
+/// Kills: no window (every event is delivered, no gap); a receiver that awaits while it owes a gap (the
 /// scoped stream, whose subtree channel holds only expired events, would send one gap instead of two).
 #[tokio::test]
 async fn r11_a_reader_the_window_left_behind_gets_gap_frames() {
@@ -114,20 +117,16 @@ async fn r11_a_reader_the_window_left_behind_gets_gap_frames() {
 
     let ex = frames(&read_through(&mut exact, last).await);
     let kept = check_tail(&ex, 1, last) as u64;
-    let own = PUBLISHED - kept;
+    assert!(kept < PUBLISHED, "control: the window let go of some of t's events");
     let g = ex.iter().find(|f| f.name == "gap").expect("a gap");
     assert_eq!(g.id, None, "a gap carries no id");
-    assert_eq!(missed(g), own, "the exact stream's gap counts what the window let go of t");
+    assert_uncounted(g);
     assert_eq!(ex.iter().position(|f| f.name == "gap"), Some(0), "the exact stream's gap comes before every event");
 
     let sc = frames(&read_through(&mut scoped, last).await);
     check_tail(&sc, 2, last);
-    let own_gap = sc.iter().position(|f| f.name == "gap" && missed(f) == own).expect("the exact channel's gap");
+    let first_gap = sc.iter().position(|f| f.name == "gap").expect("a gap");
     let first_say = sc.iter().position(|f| f.name == "say").expect("t's events");
-    assert!(own_gap < first_say, "the exact channel's gap comes before t's events on the scoped stream");
-    let mut counts: Vec<u64> = sc.iter().filter(|f| f.name == "gap").map(missed).collect();
-    counts.sort_unstable();
-    let mut want = vec![own, PUBLISHED];
-    want.sort_unstable();
-    assert_eq!(counts, want, "one gap for t's channel and one for the subtree channel's expired run");
+    assert!(first_gap < first_say, "a gap precedes t's events on the scoped stream");
+    sc.iter().filter(|f| f.name == "gap").for_each(assert_uncounted);
 }

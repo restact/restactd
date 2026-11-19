@@ -217,6 +217,7 @@ impl Rig {
             Be::InProc => Arc::new(inner),
             Be::Proc => {
                 let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+                pe.set_confinement(None);
                 match o.worker {
                     Some((make, kill_ms)) => {
                         pe.set_exe(make(dir.path()));
@@ -728,15 +729,15 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
     }
 }
 
-/// Plan: "a worker killed between its commit and its response leaves the identity accepted". A stand-in worker
-/// runs the real one (which commits), discards its answer and outlives the kill deadline. D21: an unknown
+/// A worker that commits and returns no reply leaves the identity accepted. A stand-in worker
+/// is the real one (which commits) with its answer discarded, so the parent gets no reply. D21: an unknown
 /// outcome is accepted, so the resend is the replay and the verb never runs a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_killed_after_its_commit_leaves_the_delivery_accepted() {
+async fn a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted() {
     let Some(real) = crate::tests::delegation_stamp_tests::host_binary() else { return };
     let make = Box::new(move |dir: &Path| {
         let p = dir.join("commit-then-lost.sh");
-        let text = format!("#!/bin/sh\necho x >> '{}'\n'{}' \"$@\" > /dev/null\nexec sleep 120\n", dir.join("spawns.log").display(), real.display());
+        let text = format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\" > /dev/null\n", dir.join("spawns.log").display(), real.display());
         std::fs::write(&p, text).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p

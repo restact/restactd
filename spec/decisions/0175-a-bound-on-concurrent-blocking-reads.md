@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0175 — A bound on concurrent blocking store reads
 
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): an open stream's per-event gate also reads the authorization floor of an event its read check admits, under the same permit.
+
 **Status.** Accepted 2026-11-17. **Feature token:** none; this is host capacity, like `RESTACT_MAX_WASM_INFLIGHT`.
 **Driven by:** a pre-release finding that a caller with no credential can start store reads faster than they finish,
 by sending read requests and closing the connection. **Depends on:** ADR-0170 (anonymous shares) and ADR-0144 (the
@@ -71,12 +73,13 @@ early after too many ancestor reads) does not limit how many reads run at once.
      once before the gate and released when the last of them returns, not when the stream ends. A host topic
      (`@host/...`) has no object to gate, but its head and floor reads hit the same shared log, so it takes a permit
      too, after its authentication check, so an unauthenticated caller learns nothing of how busy the node is. An open
-     stream's per-event gate reads (a `get_attrs` per delivered event, and the ancestor walk under inheritance, for
-     the object topic and for `?scope=subtree`) each run on the blocking pool under their own permit. A stream cannot
+     stream's per-event gate reads (a `get_attrs` per delivered event and the ancestor walk under inheritance, then, for
+     an event the read admits, the authorization floor: the object again, the same walk and a tombstone read per walked
+     ancestor; for the object topic and for `?scope=subtree`) each run on the blocking pool under their own permit. A stream cannot
      be refused mid-body, so it waits for its permit (and an anonymous stream for its share slot) with no deadline, one event at a time, and the wait holds no
      thread. An event that needs no store read (a host topic, a trim gap, an `onDelete`, which is decided from the read
-     set it carries, an event the live-delivery floor (ADR-0156) drops, and a lag signal) takes no permit, and neither
-     does the replay's `onDelete` re-gate. The live-delivery floor is tested again after the gate's read, since the
+     set it carries, an event the deletion floor (ADR-0156) drops, and a lag signal) takes no permit, and neither
+     does the replay's `onDelete` re-gate. The deletion floor is tested again after the gate's read, since the
      read judges the event against the object as it is by then, which a re-creator may own after a delete; the
      deletion boundary is recorded before a delete removes anything, so a read that saw the object gone or re-created
      finds the floor already raised. A gate read that fails withholds its event and the stream gets a `gap`;
@@ -214,7 +217,7 @@ cheat-sheets for host configuration and error codes carry the variables and the 
 - A subscribe holds its permit through the gate, the live subscription, the replay-floor read and a subtree head
   read only. Once the stream is open the permit is back, so the number of open streams is bounded by the subscription
   caps, not by this limiter; each event's gate read then takes a permit of its own for the length of that read.
-- A stream that waits for a permit falls behind the event bus, so under saturation its events arrive late, or the
+- A stream that waits for a permit falls behind the event bus, so under saturation its events arrive late, and an event whose object's authorization changed after its publish is withheld with a `gap` (ADR-0158 D7), or the
   bus's bounded queue overflows and the stream gets a `gap` that the client repairs by resuming with `Last-Event-ID`.
   Waiting gates hold no thread, but they queue for permits in arrival order beside request reads. One publish costs
   one gate read per open stream on that topic, up to two waiting gates per open stream (a `?scope=subtree` stream
