@@ -289,9 +289,8 @@ impl Fx {
         false
     }
 
-    /// An invoke of the `elev` probe did not act as bob: its `subj` is neither bob's real name nor what the
-    /// elevated frame saw while bob owned the verb. The pairwise subject is a random token, so a substring
-    /// check for "bob" can match it by chance.
+    /// The `elev` probe's `subj` is neither bob's real name nor what the elevated frame sees as bob; a substring
+    /// check would not do, since a pairwise subject is a random token that can hold "bob".
     fn assert_not_run_as_bob(&self, text: &str, ctx: &str) {
         let v: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{ctx}: the probe answers JSON ({e}): {text}"));
         let subj = v["subj"].as_str().unwrap_or_else(|| panic!("{ctx}: the probe names a subject: {text}"));
@@ -1619,7 +1618,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         if rec.owner == "alice" {
             let inv = fx.invoke("carol", &elev).await;
             assert_eq!(inv.status, StatusCode::OK, "[{n}] {}", inv.text);
-            fx.assert_not_run_as_bob(&inv.text, &format!("[{n}] it must no longer run as bob"));
+            fx.assert_not_run_as_bob(&inv.text, &format!("[{n}] after the reown"));
             let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
             assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] the old owner is refused manage: {}", put.text);
         }

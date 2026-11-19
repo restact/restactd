@@ -290,6 +290,22 @@ fn invoker_probe_reading(real: bool, body: &str, subj: &str, inv: Option<&str>) 
     Ok((s, i))
 }
 
+/// Every string in a JSON value, at any depth.
+fn string_members(v: &serde_json::Value) -> Vec<&str> {
+    match v {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(a) => a.iter().flat_map(string_members).collect(),
+        serde_json::Value::Object(o) => o.values().flat_map(string_members).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A string that is wholly a base64url-alphabet token of 22 characters or more: a random id, hash or
+/// pairwise subject, in which a short name can appear by chance.
+fn token_shaped(s: &str) -> bool {
+    s.len() >= 22 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn truncate(s: &str) -> String {
     if s.len() > 160 {
         // MIN-13: back off to the nearest char boundary ≤ 160 so slicing a multi-byte
@@ -5506,11 +5522,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let refused = c.send("PUT", "/v1/acgx", &bj, Some(br#"{"k":"v"}"#))?;
         status(&refused, 409)?;
         contains(&refused.body, "ancestor-claim")?;
-        // Only the prose fields: a request id or other token elsewhere in the body can hold "alice" by chance.
-        let prose = serde_json::from_str::<serde_json::Value>(&refused.body)
-            .map(|v| ["title", "detail"].iter().filter_map(|k| v[k].as_str()).collect::<Vec<_>>().join("\n"))
+        // Every string member is searched except one that is wholly a token (an id, a hash), which can hold "alice"
+        // by chance; the path has a `/`, which no such token holds, so it is searched in the whole body.
+        let problem = serde_json::from_str::<serde_json::Value>(&refused.body)
             .map_err(|e| format!("the refusal is a JSON problem: {e}: {}", truncate(&refused.body)))?;
-        if prose.contains("alice") || prose.contains("acgx/inner") {
+        let names_alice = string_members(&problem).iter().any(|s| !token_shaped(s) && s.contains("alice"));
+        if names_alice || refused.body.contains("acgx/inner") {
             return Err(format!("the refusal must not name the other principal or their object: {}", truncate(&refused.body)));
         }
         status(&c.send("GET", "/v1/acgx", &[("authorization", ah.as_str())], None)?, 404)
@@ -10042,6 +10059,18 @@ mod profile_tests;
 #[cfg(test)]
 mod tests {
     use super::{detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, Resp};
+
+    #[test]
+    fn a_leak_scan_passes_over_whole_tokens_only() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"title":"Conflict","id":"V99aS38PaYalicetsAzkvtmuRiRG64RmEKq9dcmhNimI","x":[{"detail":"held by alice"}]}"#,
+        )
+        .unwrap();
+        let named: Vec<&str> = super::string_members(&v).into_iter().filter(|s| !super::token_shaped(s) && s.contains("alice")).collect();
+        assert_eq!(named, ["held by alice"]);
+        assert!(!super::token_shaped("alice"), "a short value is searched");
+        assert!(!super::token_shaped("ws/alice/V99aS38PaYbobrtsAzkvtmuRiRG64"), "a value with a / is searched");
+    }
 
     #[test]
     fn a_server_without_the_subject_kind_token_reads_real_and_one_advertising_it_does_not() {
