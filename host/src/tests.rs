@@ -105,6 +105,8 @@ pub(crate) mod grants_tests;
 #[cfg(test)]
 pub(crate) mod schedule_delete_tests;
 #[cfg(test)]
+pub(crate) mod registration_blocking_tests;
+#[cfg(test)]
 pub(crate) mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
 #[cfg(test)]
