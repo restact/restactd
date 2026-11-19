@@ -3,11 +3,11 @@
 //!
 //! A hit reads the entry and `reseal`s a copy K -> K_b, which verifies the tag under K first, so bytes that
 //! did not carry a valid K tag are never re-tagged. A miss compiles through the parent's own scheduler and
-//! compile child, stores under K, then serves a K_b copy of what it stored. One flight per sha, so concurrent
-//! askers share a compile.
+//! compile child, stores under K, then serves a K_b copy of what it stored. One flight per sha for a first ask;
+//! reloads share the scheduler's ring item instead, so askers of one sha share a compile either way.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,7 +34,7 @@ pub(crate) enum Answer {
     Entry(Vec<u8>),
     /// The compile produced no component; nothing is stored.
     Failed(LazyFailure),
-    /// The blob is not in the store.
+    /// The blob is not in the store, hashes to something else, or the sha is not a digest.
     Missing,
 }
 
@@ -65,6 +65,11 @@ fn bump(c: &AtomicU64) {
 /// records pinned, so the memo does not grow with the pins.
 pub(crate) const MEMO_MAX_ENTRIES: usize = 4;
 
+/// The most times one ask goes round after a build whose entry is not there to serve. A store that skips the write
+/// (the bound, a read-only cache) or an entry that changes under us must not keep the parent compiling and
+/// verifying for an ask with no deadline: past it the worker is told to retry.
+pub(crate) const AGAIN_MAX: usize = 3;
+
 pub(crate) struct ArtifactServer {
     lazy: LazyCompiler,
     /// K_b: random per boot, wiped on drop.
@@ -74,6 +79,11 @@ pub(crate) struct ArtifactServer {
     /// lookup clones a pointer under the lock and copies the bytes outside it.
     memo: Mutex<HashMap<String, Arc<Vec<u8>>>>,
     counters: Counters,
+    /// The no-cache warning is logged once per server, not per ask.
+    warned_no_cache: AtomicBool,
+    /// While set, this server's own entry-file reads find nothing.
+    #[cfg(test)]
+    hide_entries: AtomicBool,
 }
 
 fn parse_digest(sha: &str) -> Option<[u8; 32]> {
@@ -102,7 +112,13 @@ impl ArtifactServer {
         let mut raw = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut raw[..]).map_err(|e| format!("random source: {e}"))?;
         let boot = CacheKey::from_bytes(&raw[..]).map_err(|e| e.to_string())?;
-        Ok(Self { lazy, boot, flights: Arc::default(), memo: Mutex::new(HashMap::new()), counters: Counters::default() })
+        Ok(Self { lazy, boot, flights: Arc::default(),
+            memo: Mutex::new(HashMap::new()),
+            counters: Counters::default(),
+            warned_no_cache: AtomicBool::new(false),
+            #[cfg(test)]
+            hide_entries: AtomicBool::new(false),
+        })
     }
 
     #[cfg(test)]
@@ -113,6 +129,11 @@ impl ArtifactServer {
     /// The key a worker opens its entries under.
     pub(crate) fn boot_key(&self) -> &CacheKey {
         &self.boot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hide_entry_files(&self, on: bool) {
+        self.hide_entries.store(on, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -139,12 +160,15 @@ impl ArtifactServer {
     ) -> Answer {
         // Without a cache there is no K to re-tag from.
         let Some(cache) = self.lazy.cache.as_deref() else {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "artifact accessor: no compile cache, so no entry can be served");
+            if !self.warned_no_cache.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "artifact accessor: no compile cache, so no entry can be served");
+            }
             return Answer::Failed(crash_failure());
         };
         // A malformed sha names no component.
         let Some(digest) = parse_digest(sha) else { return Answer::Missing };
         let pinned = cache.is_pinned(sha);
+        let mut passes = 0;
         let answer = loop {
             if let Some(e) = self.memo_get(sha) {
                 return Answer::Entry(e);
@@ -152,10 +176,15 @@ impl ArtifactServer {
             if let Some(e) = self.cached(cache, sha, &digest) {
                 break Answer::Entry(e);
             }
+            passes += 1;
+            if passes > AGAIN_MAX + 1 {
+                break Answer::Failed(LazyFailure::busy());
+            }
             match self.flights.join(sha, deadline) {
                 Role::TimedOut => break Answer::Failed(deadline_failure()),
                 Role::Follower(Some(Shared::Failed(f))) => break Answer::Failed(f),
-                // Built: the leader stored it, so the next pass hits. Nothing shared: this caller takes the lead.
+                // Built: the leader stored it, so the next pass usually hits (the store can be skipped). Nothing shared: this
+                // caller takes the lead.
                 Role::Follower(_) => continue,
                 Role::Leader(lead) => {
                     let mut lead = Some(lead);
@@ -190,10 +219,14 @@ impl ArtifactServer {
     /// Keep a pinned runner's entry, unless the memo is full. The copy is made and any refused one dropped
     /// outside the lock.
     fn memoize(&self, sha: &str, entry: &[u8]) {
+        let room = |m: &HashMap<String, Arc<Vec<u8>>>| m.len() < MEMO_MAX_ENTRIES && !m.contains_key(sha);
+        if !room(&self.memo.lock_safe()) {
+            return;
+        }
         let held = Arc::new(entry.to_vec());
         let refused = {
             let mut memo = self.memo.lock_safe();
-            if memo.len() < MEMO_MAX_ENTRIES && !memo.contains_key(sha) {
+            if room(&memo) {
                 memo.insert(sha.to_string(), held);
                 None
             } else {
@@ -205,6 +238,10 @@ impl ArtifactServer {
 
     /// The entry file, read and verified under K, returned re-tagged under K_b.
     fn tagged(&self, cache: &CompileCache, sha: &str, digest: &[u8; 32]) -> Option<(Vec<u8>, super::Found)> {
+        #[cfg(test)]
+        if self.hide_entries.load(Ordering::Relaxed) {
+            return None;
+        }
         let path = self.entry_path(cache, sha);
         let mut found = read_entry(&path, cache.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD)).ok().flatten()?;
         bump(&self.counters.file_reads);
