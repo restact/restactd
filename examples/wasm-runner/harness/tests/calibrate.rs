@@ -84,6 +84,9 @@ fn linker(engine: &Engine) -> Linker<St> {
     plugin::event::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("event");
     plugin::identity::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("identity");
     plugin::llm::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("llm");
+    // The outer world is the HTTP handler world, so every component links against request and response too.
+    plugin::request::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("request");
+    plugin::response::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("response");
     l
 }
 
