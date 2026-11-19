@@ -210,6 +210,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
     let stdout = String::from_utf8_lossy(&run.reply_frame).into_owned();
     let stderr = run.stderr;
     assert!(run.queries > 0, "control: the worker must ask its parent for the runner, or it ran nothing; stderr:\n{stderr}");
+    assert!(run.reply_frame.len() > 5, "the worker sent no reply ({}); stderr:\n{stderr}", run.status);
     let resp: serde_json::Value = serde_json::from_slice(&run.reply_frame[5..]).unwrap_or_else(|e| {
         panic!("the reply frame must hold one WireResponse ({e}); stdout={stdout:?} stderr:\n{stderr}")
     });

@@ -517,7 +517,9 @@ pub fn seed_js_verb(data: &std::path::Path, route: &str, kind: &str, src: &str) 
 /// One directly-driven worker run.
 pub struct WorkerRun {
     pub status: std::process::ExitStatus,
-    /// The raw stdout: one `reply` frame (u32 big-endian length, type byte 3, the `WireResponse` JSON).
+    /// The worker's one `reply` frame as `worker_parent::drive` rebuilt it (u32 big-endian length, type byte 3, the
+    /// `WireResponse` JSON); `drive` has already failed the run if stdout held anything else. Empty when the worker
+    /// sent no reply.
     pub stdout_raw: Vec<u8>,
     /// `stdout_raw` for a message, lossy.
     pub stdout: String,
@@ -525,7 +527,7 @@ pub struct WorkerRun {
 }
 
 impl WorkerRun {
-    /// The `WireResponse` in the worker's one `reply` frame, if stdout is exactly that frame.
+    /// The `WireResponse` in the reply frame, if there is one.
     pub fn response(&self) -> Option<serde_json::Value> {
         let b = &self.stdout_raw;
         let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
