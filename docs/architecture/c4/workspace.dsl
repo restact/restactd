@@ -368,7 +368,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_process_exec_http_verb = restactd.host.process_exec -> restactd.host.http_verb "uses" "" "Minor"
         r_process_exec_policy = restactd.host.process_exec -> restactd.host.policy "uses" "" "Minor"
         r_process_exec_registry = restactd.host.process_exec -> restactd.host.registry "uses" "" "Minor"
-        r_process_exec_store = restactd.host.process_exec -> restactd.host.store "uses" "" "Minor"
         r_process_exec_telemetry = restactd.host.process_exec -> restactd.host.telemetry "uses"
         r_process_exec_wasm_exec = restactd.host.process_exec -> restactd.host.wasm_exec "uses"
         r_quota_http_verb = restactd.host.quota -> restactd.host.http_verb "uses" "" "Minor"
@@ -685,7 +684,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_process_exec_http_verb
             exclude r_process_exec_policy
             exclude r_process_exec_registry
-            exclude r_process_exec_store
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_registrations_auth
@@ -744,7 +742,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_executors_store
             exclude r_identity_boot
             exclude r_pg_wasm_exec
-            exclude r_process_exec_store
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
