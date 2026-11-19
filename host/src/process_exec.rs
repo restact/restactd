@@ -651,11 +651,16 @@ const WORKER_POLL_MS: u64 = 5;
 /// invalidation. Dropping without having fired fires it then.
 ///
 /// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
-/// reclaimed on every exit, including a kill that left no report.
+/// reclaimed on every exit, including a kill that left no report. It also removes the worker's blob temp
+/// files, by its pid, once the worker is gone.
 struct ReapGuard<'a> {
     store: &'a dyn crate::store::Store,
     fired: bool,
     blob_scope: &'a str,
+    worker_pid: u32,
+    /// Set when the worker exited on its own with success: its writes all finished, so it left no
+    /// temp file and the scan for temp files is skipped.
+    clean_exit: bool,
 }
 
 impl ReapGuard<'_> {
@@ -668,6 +673,18 @@ impl ReapGuard<'_> {
                     target: crate::telemetry::facade::TARGET_STORE,
                     "worker blob pin release failed for {}: {e}",
                     self.blob_scope
+                );
+            }
+            // A worker killed inside a store write leaves its temp file, which no pin or reference names.
+            // Only an exit that could have cut a write short pays for the directory scan.
+            if self.clean_exit {
+                return;
+            }
+            if let Err(e) = self.store.discard_writer_temp(self.worker_pid) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "worker temp file removal failed for pid {}: {e}",
+                    self.worker_pid
                 );
             }
         }
@@ -697,6 +714,10 @@ pub struct ProcessExecutor {
     lifecycle_limit: usize,
     /// What every worker does with its confinement plan (ADR-0177); decided once at boot.
     confinement: crate::confine::WireConfinement,
+    /// Every worker pid this executor spawned, so a test can signal its own worker: a non-dumpable worker's
+    /// `/proc/<pid>/environ` is unreadable, so nothing else tells it apart from a concurrent test's.
+    #[cfg(test)]
+    spawned_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -742,6 +763,8 @@ impl ProcessExecutor {
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
             confinement: crate::confine::WireConfinement::Undecided,
+            #[cfg(test)]
+            spawned_pids: std::sync::Arc::default(),
         })
     }
 
@@ -774,6 +797,12 @@ impl ProcessExecutor {
     #[cfg(test)]
     pub(crate) fn set_worker_timeout_ms(&mut self, ms: u64) {
         self.worker_timeout_ms = ms;
+    }
+
+    /// The pids of the workers this executor spawned, in spawn order (test-only).
+    #[cfg(test)]
+    pub(crate) fn spawned_pids(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u32>>> {
+        self.spawned_pids.clone()
     }
 
     /// Spawn a worker, run the verb tree in it, and return `(result, fuel
@@ -1010,11 +1039,19 @@ impl ProcessExecutor {
                 )
             }
         };
+        #[cfg(test)]
+        self.spawned_pids.lock().unwrap().push(child.id());
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
         // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
         // timeout kill below; the happy path fires it explicitly, earlier.
-        let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false, blob_scope: &blob_scope };
+        let mut reap = ReapGuard {
+            store: self.inner.store().as_ref(),
+            fired: false,
+            blob_scope: &blob_scope,
+            worker_pid: child.id(),
+            clean_exit: false,
+        };
 
         // Send the request and close stdin so the worker's `read_to_end` returns.
         match child.stdin.take() {
@@ -1129,6 +1166,7 @@ impl ProcessExecutor {
         // The worker is gone: retire the parent's cached object-index parse BEFORE
         // anything a client could observe (the events republished below, the
         // response returned after) can depend on it.
+        reap.clean_exit = !timed_out && exit_status.is_some_and(|s| s.success());
         reap.fire();
 
         let out = match reader.join() {
@@ -3466,6 +3504,87 @@ mod tests {
         assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
         assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
         assert!(store.get_blob(&sha).unwrap().is_none(), "and the store agrees");
+    }
+
+    /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.
+    /// The watcher plants one named for this executor's worker (by the pid it recorded) once the worker
+    /// has written, then SIGKILLs it, and plants a second for a pid that is not a worker, which must stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_workers_blob_temp_file_is_removed_by_the_reap() {
+        let probe = {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+            match std::fs::read(p) {
+                Ok(b) => b,
+                Err(_) => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+                    return;
+                }
+            }
+        };
+        let host = match host_binary() {
+            Some(h) => h,
+            None => {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_confinement(None);
+        pe.set_exe(host);
+        let mut o = opts();
+        o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
+        pe.deploy("pw/tmp:spin", &probe, o).expect("deploy");
+        let mut attrs = crate::store::Attrs::new();
+        attrs.insert("$policy".into(), serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
+        store.put_attrs("pw/tmp", &attrs).expect("seed the bound object");
+
+        let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
+        let sha = crate::store::sha256_hex(text.as_bytes());
+        let blobs = crate::store::fs_store_root(dir.path()).join("blobs");
+        let worker_tmp = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+        let stranger_tmp = blobs.join(crate::store::temp_file_name(&format!("{sha}.wasm"), u32::MAX, 0));
+        std::fs::write(&stranger_tmp, b"not a worker's").unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (blobs, worker_tmp, stop, pids) = (blobs.clone(), worker_tmp.clone(), stop.clone(), pe.spawned_pids());
+            let sha = sha.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let pid = pids.lock().unwrap().last().copied();
+                    if let (Some(pid), true) = (pid, blobs.join(format!("{sha}.wasm")).exists()) {
+                        let tmp = blobs.join(crate::store::temp_file_name(&format!("{sha}.wasm"), pid, 0));
+                        std::fs::write(&tmp, b"half-written").unwrap();
+                        *worker_tmp.lock().unwrap() = Some(tmp);
+                        // Killed as if mid-write: a worker that exits on its own has finished its writes.
+                        let killed = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+                        assert!(killed.is_ok_and(|s| s.success()), "could not kill the worker {pid}");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        pe.set_worker_timeout_ms(6_000);
+        let err = pe
+            .invoke("pw/tmp:spin", Some(VerbKind::Action), &Principal::anonymous(), format!("setbytes-spin text/plain {text}").into_bytes())
+            .expect_err("the killed worker answers no result");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        watcher.join().unwrap();
+        // A SIGKILLed worker writes nothing, so its reply cannot be decoded: not the deadline's `Timeout`.
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("decode worker response")),
+            "the worker must die by the kill, not its own deadline: got {err:?}"
+        );
+        let planted = worker_tmp.lock().unwrap().clone().expect("the watcher never found the live worker, so the case is vacuous");
+        assert!(!planted.exists(), "the reap left the dead worker's temp file {planted:?}");
+        assert!(stranger_tmp.exists(), "a temp file named for another pid must stay");
     }
 
     #[test]

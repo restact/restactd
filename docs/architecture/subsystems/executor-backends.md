@@ -136,20 +136,31 @@ Binary object values are deleted when nothing references them. The `Store` trait
 `put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
 code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
 and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
-on Mem and PostgreSQL). A pin is `(scope, tree)`: the process scope, or in an isolation worker the
-`WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree pinned
-anything, and the parent releases the worker's whole scope after it reaps the worker on every exit
-class, because a killed worker cannot report what it wrote.
+on Mem and PostgreSQL) and `discard_writer_temp(pid)` (the Fs removal of a dead worker's half-written
+files in `blobs/` and the store root). A pin is `(scope, tree)`: the process scope, or in an isolation
+worker the `WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree
+pinned anything. After it reaps the worker the parent releases the worker's whole scope on every exit class,
+because a killed worker cannot report what it wrote, and removes the worker's temp files after an exit
+that could have cut a write short (a kill, a signal death or a failed exit).
 
 - **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
-  both derived, written under the index flock and rebuilt at boot. A live checkpoint creates
-  `store/locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
+  both derived, written under the index flock and rebuilt at boot. A release writes the meta or reclaims
+  before it removes the index entry, so a kill leaves an entry the parent's scope release still visits.
+  A worker killed inside a write leaves a `.tmp` file in `blobs/`, the store root (the object index and
+  the owner tallies) or `state/`. The parent removes a dead worker's temp files in `blobs/` and the root by
+  the pid in their name, and the boot pass removes the leftovers in all three. `state/` is cleaned at boot
+  only, so a leftover there waits for the next restart. A temp file that cannot be removed is a warning,
+  never a boot failure. A live checkpoint creates `store/locks/blob-reclaim.hold`, which every reclaim
+  path obeys until the copy ends.
 - **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
   `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
   advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
+  A release or the leader's pin prune deletes the pins and reclaims in one transaction, locking the
+  `blob_refs` rows first as a pin writer does, so a process killed part-way leaves its pins, never an
+  unpinned blob nothing visits again.
 - **Mem:** a `blob_meta` map under its mutex.
 
-Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+Every `Store` wrapper must forward the five methods; the trait has no defaults for them.
 
 **Children listing.** `Store::object_children(parent, after, limit)` lists one object's direct children in byte
 order, for a verb's `shape`. Mem and Fs skip-scan their sorted path index; PostgreSQL uses the partial index

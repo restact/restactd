@@ -154,6 +154,7 @@ impl Store for CountingStore {
         self.releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.release_blob_pins(scope, tree)
     }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
