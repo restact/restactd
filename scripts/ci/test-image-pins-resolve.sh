@@ -16,9 +16,10 @@
 #     `<registry-host>/<repo>@sha256:<digest> <status>` line per manifest the script would ask for
 #     (blank lines and `#` comments allowed). The key is the registry the ref maps to and its repository
 #     path, no tag: docker.io is registry-1.docker.io and a bare repository gains `library/`; quay.io, ghcr.io,
-#     mcr.microsoft.com and gcr.io map to themselves. <status> is an HTTP status (200 serves, any other
-#     status is MISSING with it) or `error` (SKIPPED). A ref whose key is absent is SKIPPED. In this mode
-#     no curl or wget may run.
+#     mcr.microsoft.com and gcr.io map to themselves. <status> is an HTTP status or `error`. 200 serves; 404 and
+#     410 are MISSING (the registry says the manifest is not there); every other status (401, 403, 408, 429,
+#     5xx, ...) and `error` say nothing about the digest and are SKIPPED with the status in the reason. A ref whose
+#     key is absent is SKIPPED. In this mode no curl, wget or network call may run.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 resolve="$here/check-image-pins-resolve.sh"
@@ -42,7 +43,8 @@ DA="$(d a)"; DB="$(d b)"; DC="$(d c)"; DD="$(d d)"
 n=0
 mk() { n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/scripts" "$D.fx"; : > "$D.fx/status.map"; }
 fxline() { printf '%s %s\n' "$1" "$2" >> "$D.fx/status.map"; }
-run() { OUT="$(PATH="$tmp/bin:$PATH" RESTACT_IMAGE_RESOLVE_FIXTURES="$D.fx" "$resolve" "$@" 2>"$tmp/err")"; RC=$?; }
+# An unreachable proxy makes any real urllib call fail loudly, since the curl/wget tripwires cannot see python.
+run() { OUT="$(PATH="$tmp/bin:$PATH" HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 RESTACT_IMAGE_RESOLVE_FIXTURES="$D.fx" "$resolve" "$@" 2>"$tmp/err")"; RC=$?; }
 has() { printf '%s\n' "$OUT" | grep -qxF -- "$1"; }
 
 # All OK.
@@ -64,6 +66,23 @@ run "$D"
 [ "$RC" -eq 1 ] && ok "one digest gone: exit 1" || bad "one digest gone: wanted exit 1, got $RC: $OUT"
 has "MISSING quay.io/skopeo/stable:v1.22.3@$DB Dockerfile:2 (404)" && ok "one digest gone: MISSING names ref, file:line and status" || bad "one digest gone: MISSING line wrong: $OUT"
 has "OK rust:1.99.1-bookworm@$DA" && ok "one digest gone: the served ref is still reported OK" || bad "one digest gone: OK line lost: $OUT"
+
+# Only 404 and 410 are MISSING. A refusal, a rate limit or a server error says nothing about the digest: SKIPPED
+# with the status, so the nightly never tells a person to repin an image whose registry merely refused the runner.
+for st in 404 410; do
+  mk
+  printf 'FROM quay.io/x/y:1@%s AS c\n' "$DB" > "$D/Dockerfile"; fxline "quay.io/x/y@$DB" "$st"
+  run "$D"
+  [ "$RC" -eq 1 ] && has "MISSING quay.io/x/y:1@$DB Dockerfile:1 ($st)" && ok "status $st: MISSING with file:line, exit 1" || bad "status $st: rc=$RC out: $OUT"
+done
+for st in 401 403 408 429 500 503; do
+  mk
+  printf 'FROM quay.io/x/y:1@%s AS c\n' "$DB" > "$D/Dockerfile"; fxline "quay.io/x/y@$DB" "$st"
+  run "$D"
+  if [ "$RC" -eq 1 ] && has "SKIPPED quay.io/x/y:1@$DB HTTP $st" && ! printf '%s\n' "$OUT" | grep -q '^MISSING'; then
+    ok "status $st: SKIPPED naming the status, never MISSING, exit 1"
+  else bad "status $st: rc=$RC out: $OUT"; fi
+done
 
 # SKIPPED: a network failure, and a ref no answer exists for. Both are red.
 mk

@@ -10,8 +10,8 @@
 #
 # Per ref, one line on stdout:
 #   OK <ref>
-#   MISSING <ref> <file:line> (<http status>)    the registry answers that it has no such manifest
-#   SKIPPED <ref> <reason>                       a network or auth failure, or an answer that says nothing about the digest
+#   MISSING <ref> <file:line> (<http status>)    the registry says the manifest is not there: 404 or 410, nothing else
+#   SKIPPED <ref> <reason>                       any other answer (401, 403, 429, 5xx, a redirect, ...), a timeout or a transport error
 # The request is HEAD, else GET, of /v2/<repo>/manifests/<digest> with the index and manifest media types in Accept,
 # after the anonymous bearer-token exchange a registry's WWW-Authenticate challenge asks for. docker.io is asked at
 # registry-1.docker.io and a bare name gains `library/`; quay.io, ghcr.io, mcr.microsoft.com and gcr.io are used as is.
@@ -27,7 +27,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root=
 for a in "$@"; do
   case "$a" in
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -u/{/^set -u/!p}' "$0"; exit 0 ;;
     -*) echo "check-image-pins-resolve: unknown option '$a'" >&2; exit 2 ;;
     *) [ -z "$root" ] || { echo "check-image-pins-resolve: one ROOT only" >&2; exit 2; }; root="$a" ;;
   esac
@@ -37,7 +37,7 @@ root="${root:-$(cd "$here/../.." && pwd)}"
 list="$(bash "$here/check-image-pins.sh" --list "$root")" || { echo "check-image-pins-resolve: the scan failed" >&2; exit 1; }
 
 py="$(cat <<'PY'
-import os, re, sys, json, urllib.request, urllib.error, urllib.parse
+import os, re, sys, json, time, urllib.request, urllib.error, urllib.parse
 
 fixtures = os.environ.get("RESTACT_IMAGE_RESOLVE_FIXTURES")
 ACCEPT = ", ".join([
@@ -47,6 +47,7 @@ ACCEPT = ", ".join([
     "application/vnd.docker.distribution.manifest.v2+json",
 ])
 TIMEOUT = 20
+DEADLINE = time.monotonic() + 300  # a slow registry cannot outlast the job
 
 def split(ref):
     """(registry host, repository, digest) of name:tag@digest."""
@@ -81,7 +82,13 @@ def table():
                 out[parts[0]] = parts[1]
     return out
 
-opener = urllib.request.build_opener()
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A manifest is never redirected; following one would carry the bearer header to another host, so a 3xx
+    # surfaces as its own status and the ref is SKIPPED.
+    def redirect_request(self, *a, **k):
+        return None
+
+opener = urllib.request.build_opener(NoRedirect)
 
 def fetch(url, method, headers):
     """(status, headers) of one request; a network failure raises URLError or OSError."""
@@ -135,9 +142,7 @@ def live(host, repo, digest):
 def verdict(status):
     if status == 200:
         return "ok"
-    if status in (429,) or status >= 500:
-        return "skip"
-    return "missing"
+    return "missing" if status in (404, 410) else "skip"
 
 fx = table() if fixtures else None
 rc = 0
@@ -149,6 +154,9 @@ for line in sys.stdin.read().splitlines():
     seen += 1
     host, repo, digest = split(ref)
     reason = None
+    if fx is None and time.monotonic() > DEADLINE:
+        print(f"SKIPPED {ref} run deadline passed"); rc = 1
+        continue
     if fx is not None:
         got = fx.get(f"{host}/{repo}@{digest}")
         if got is None:
@@ -160,7 +168,7 @@ for line in sys.stdin.read().splitlines():
     else:
         try:
             status, reason = live(host, repo, digest)
-        except (OSError, ValueError) as e:
+        except Exception as e:  # a transport error, whatever its class, skips this ref and the rest still report
             status, reason = None, f"{type(e).__name__}: {e}"
     if status is None:
         print(f"SKIPPED {ref} {reason}"); rc = 1

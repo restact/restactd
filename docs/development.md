@@ -301,13 +301,13 @@ that writes under that directory, and one such entry blocks the whole docker gro
 fails on a `dependabot.yml` entry for either ecosystem whose directory lies under `/.github`.
 
 A registry that rebuilds its version tags also drops the old digest, which breaks every pull of the pin.
-Pin such an image by an immutable tag where the registry offers one: the skopeo image is
-`quay.io/skopeo/stable:v<version>-immutable`, a tag quay.io never overwrites, and
+Pin such an image by an immutable tag where the project offers one: the skopeo image is
+`quay.io/skopeo/stable:v<version>-immutable`, a tag the skopeo project does not overwrite, and
 `scripts/release/image-contract-test.sh` holds the release scripts to that shape. The nightly workflow's
-`image pins still resolve` job runs `scripts/ci/check-image-pins-resolve.sh` (also `make check-image-pins-resolve`), which asks each registry whether every
-pinned digest is still served and goes red on a missing digest or on a registry it could not reach.
-`make check-image-pins-resolve-test` is its offline self-test, and `scripts/ci/check-image-pins.sh --list`
-prints the pinned refs it checks.
+`image pins still resolve` job runs `scripts/ci/check-image-pins-resolve.sh` (also `make check-image-pins-resolve`),
+which asks each registry whether every pinned digest is still served. It goes red on a digest the registry
+says is gone and on a registry it could not check. `make check-image-pins-resolve-test` is its offline
+self-test, and `scripts/ci/check-image-pins.sh --list` prints the pinned refs it checks.
 
 The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` line) and the
 `playwright` version in `docs-site/pnpm-lock.yaml` move together, in one PR: after `make sync-image-pins`,
