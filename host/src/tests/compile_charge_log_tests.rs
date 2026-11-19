@@ -136,3 +136,47 @@ fn a_deploy_under_the_ceiling_logs_no_refusal_line() {
     out.expect("a shape at or under the ceiling deploys");
     assert!(lines_of(&layer).is_empty(), "{:?}", lines_of(&layer));
 }
+
+/// The first-use load of a stored component that is over this host's ceiling (it was accepted under a higher
+/// one) logs one `origin=load` line; the repeat call is answered from the negative cache and logs nothing.
+#[test]
+fn a_lazy_load_refused_for_its_charge_logs_one_origin_load_line_and_a_repeat_logs_none() {
+    let wasm = padded_verb(PAD_UNDER + 1);
+    let sha12 = crate::store::sha256_hex(&wasm)[..12].to_string();
+    let data = tempfile::tempdir().unwrap();
+    let mk = |higher: bool| {
+        let mut e = WasmtimeExecutor::new_with_compile_cache(Arc::new(crate::store::FsStore::open(data.path()).unwrap()), None).unwrap();
+        if higher {
+            e.set_charge_ceiling(4 * CEILING);
+        }
+        e
+    };
+    mk(true).deploy(CALLER_ROUTE, &wasm, deploy_opts()).expect("accepted under the higher ceiling");
+    let e = mk(false);
+
+    crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let call = || e.invoke(CALLER_ROUTE, Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+    assert!(call().is_err(), "the first-use load is refused");
+    let after_first = lines_of(&layer);
+    assert!(call().is_err(), "the repeat is refused too");
+    let after_second = lines_of(&layer);
+    drop(guard);
+
+    assert_eq!(after_first.len(), 1, "one line for the refused first-use load: {after_first:?}");
+    let line = &after_first[0];
+    let charge: u64 = line
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("charge="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("the line carries `charge=<bytes>`: {line}"));
+    assert!(charge > CEILING, "the reported charge is the one that exceeded the ceiling: {line}");
+    let want = format!("compile refused: class=refused reason=charge origin=load sha256={sha12} charge={charge} ceiling={CEILING}");
+    assert_eq!(line, &want, "the whole line, in this order");
+    for caller in [CALLER_ROUTE, "chargelog", "alice", "invalid-component"] {
+        assert!(!line.contains(caller), "no caller input in the line (`{caller}`): {line}");
+    }
+    assert_eq!(after_second, after_first, "the repeat of the same sha writes no second line");
+}
