@@ -8,6 +8,10 @@
 //! A slot is taken without waiting, BEFORE the global permit, and moves into the blocking
 //! closure so it lives for the wasm's real duration. Compose children and isolation workers
 //! never take one; schedule and subscription firings are exempt (their loops bound how many run at once).
+//!
+//! A second instance, owned by the registration state, caps one principal's schedule and subscription
+//! creates and deletes (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`); its slot moves into the
+//! blocking store write the same way.
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::sync::LockExt;

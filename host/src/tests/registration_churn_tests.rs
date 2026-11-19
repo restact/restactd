@@ -345,7 +345,8 @@ async fn a_dropped_create_keeps_its_slot_until_the_write_ends() {
         assert_quota_refusal(leg, "create after the client dropped its first", s, &h, &b);
 
         f.gate.release();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // The released write is an fsync on the filesystem leg, which can stall for seconds under load.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (s, b) = create(&f.st, &f.tok, &root).await;
             if s == StatusCode::CREATED {
@@ -387,7 +388,8 @@ async fn a_dropped_delete_keeps_its_slot_until_the_write_ends() {
         assert!(f.stored(&d2).is_some(), "[{leg}] the refused delete left the schedule in place");
 
         f.gate.release();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // The released write is an fsync on the filesystem leg, which can stall for seconds under load.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{d2}"), &f.tok, None, "").await;
             if s == StatusCode::NO_CONTENT {
