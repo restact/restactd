@@ -11,8 +11,8 @@ summary: >-
 **Status.** Accepted 2026-11-18. A maintainer ruled the scope name, the on-by-default rule and shipping before
 release, with sealed subjects to follow · **Date:** 2026-11-18 ·
 **Amends:** ADR-0173 (narrows D7; D11 is restated in the Context below, and ADR-0173 itself is not edited) · **Feature token:** none · **Driven by:** restactd#1654 · **Relates to:** ADR-0027,
-ADR-0109, ADR-0116, restactd#1495. No `wit/`, x-restact schema or registry change. **Depends on** stackumi/restact#175
-(open, a draft) and contradicts the merged Objects draft as it stands; see D9.
+ADR-0109, ADR-0116, restactd#1495. No `wit/`, x-restact schema or registry change. The Objects draft's consent clause
+(stackumi/restact#177) permits the rule and states it; see D9.
 
 ## Context
 ADR-0173 made `caller.subject()` pairwise so a verb's author cannot tell who a caller is. D7 added `set-subject` and
@@ -32,8 +32,7 @@ stored-value channel only; the others D11 lists stay open.
 - **D2. Consent is a scope.** The caller's credential carries `identity:disclose` in its scopes, and the frame has no
   delegation actor. The scope name is decided.
 - **D3. A delegated credential never consents.** Its scopes are a snapshot of what the grantor held when granting, not
-  a choice to disclose to that client. This conservative reading is decided; #175 as drafted does not share it
-  (D9).
+  a choice to disclose to that client. The draft says the same (D9).
 - **D4. Exemptions.** A frame stores a subject its owner already has when it is on an owner-rooted chain, one host-computed
   bit per frame:
   - a root frame (a request, a hook firing, a schedule or subscription firing, an async continuation, the
@@ -61,22 +60,18 @@ stored-value channel only; the others D11 lists stay open.
   (`forbidden-side-effect`) refusals and before any store read, ACL, size or path check, so it tells a caller nothing
   about the target. Nothing is stored or buffered, atomic invocation included.
 - **D7. No opt-out.** There is no variable that turns the rule off, and the rule is on by default.
-  It ships before release; sealed subjects (stackumi/restact#175) follow.
+  It ships before release; sealed subjects (the draft's optional `sealed-subjects` feature) follow.
 - **D8. No signal and no `wit/` change.** There is no discovery token and no change to `wit/` (ADR-0116). The
   conformance suite's tokens carry the scope, and a server that does not require consent ignores it. The refusal
   cells live in restactd's own tests.
-- **D9. The draft.** The merged Objects draft (`draft-byrd-restact-objects-00.md`, the `object-set-subject` text, about
-  lines 554-567) says each call is "authorized, refused and committed exactly as a `set` or a `set-at` of the same
-  property with a string would be, whoever the principal is", and that only a call that would otherwise succeed
-  depends on the subject. The consent refusal is an extra refusal, and it comes first (D6), so a call that `set-at`
-  would answer `400 invalid-input` (an over-long path) answers `403` here. The merged text forbids both. The only
-  text that permits the refusal is the "MAY also require the caller's consent" clause of stackumi/restact#175, which
-  is open. Until its consent clause merges, the merged draft forbids the extra refusal and this rule is a conformance divergence. As drafted in #175 the clause differs from D1-D4 in
-  three ways: it admits a delegated snapshot that carries the scope (D3 never does); it exempts a frame that "runs as
-  the verb's owner or as a registrant", where D4 exempts a frame on an owner-rooted chain, so a caller's own verb
-  composed below a third party's verb is gated here and not exempt; and it is silent on the order of the refusals (D6
-  puts consent first). The owner path has no delegation-actor condition, which matches #175; only the scope path
-  keeps the actor condition (D3). The ADR does not edit the draft.
+- **D9. The draft.** The Objects draft (`draft-byrd-restact-objects-00.md`, the `object-set-subject` text) lets a
+  server require the principal's consent before `set-subject` or `set-subject-at` stores a subject, and states this
+  rule: no consent is needed when every frame from the outermost one down to the calling frame runs as the owner of
+  its own verb (D4); otherwise the frame must carry no delegation actor and the principal's scopes must include
+  `identity:disclose` (D2); a delegated credential never consents, whatever its grant holds (D3); a principal with no
+  subject needs none (D5); and consent is decided after the refusals that depend on no stored state (the grant and
+  `forbidden-side-effect`) and before any check against stored state (D6). A server that requires consent documents
+  it, which the authentication guide and the authoring guide do. The ADR does not edit the draft.
 
 ## Alternatives considered
 - **A per-verb deploy flag.** The verb's owner is the party being checked; letting them declare consent is no consent.
@@ -105,12 +100,12 @@ stored-value channel only; the others D11 lists stay open.
 - The gate keeps the subject out of stored values only. A write's real subject still reaches an owner's lifecycle
   hook as input, a subscription's delivery and SSE event payloads, because the merged Events draft requires event
   payloads to name the writer by real subject. A verb owner who registers a hook on an object a caller writes learns
-  the caller's subject without any `set-subject` call. stackumi/restact#175's `sealed-subjects` closes the part
-  delivered to verbs; SSE payloads to clients stay open.
+  the caller's subject without any `set-subject` call. The draft's `sealed-subjects` feature, with stackumi/restact#175's
+  pairwise writer for verbs, would close the part delivered to verbs; restactd does not implement it yet. SSE
+  payloads to clients stay open.
 - A caller who holds the scope can still be revealed to any verb that can read what it stored (D11 of ADR-0173).
 - A verb that never needed `set-subject` is unaffected, but its owner cannot tell from discovery whether a caller will
   consent.
-- Until #175 merges, a host that enforces this is not conformant with the merged Objects draft (D9).
 - A credential minted with the scope for one verb consents for every verb the holder calls until it expires.
 
 ## References
