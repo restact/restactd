@@ -1,6 +1,7 @@
 //! Calibration of the wasm-runner pair (ADR-0162 D13): compile time and peak memory against size,
 //! the per-function and adversarial shapes, the runner's peak for the 32 MiB case, the in-runner hash
-//! cost and inner fuel per second. These are measurements, not checks, so every test is `#[ignore]`:
+//! cost and inner fuel per second. These are measurements, not checks, so every measurement is `#[ignore]`d
+//! (the two guards at the end, which check the drivers still link the pair, are not):
 //!
 //! ```sh
 //! CALIBRATION_RUN=run1 cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml \
@@ -941,8 +942,12 @@ fn calibration_js_drivers_bind_every_runner_import() {
                 None => Some(read(&format!("node/imports/{m}.js"))),
             },
         };
-        // workerd: the entry runs from its key to the next interface key.
-        let worker_text = worker.split_once(&key).map(|(_, rest)| rest.split("\n  '").next().unwrap_or("").to_string());
+        // workerd: the entry runs from its key to the next line that opens another interface key.
+        let worker_text = worker.split_once(&key).map(|(_, rest)| {
+            let mut lines = rest.lines();
+            let first = lines.next().unwrap_or("").to_string();
+            lines.take_while(|l| !(l.trim_start().starts_with('\'') && l.contains("':"))).fold(first, |acc, l| acc + "\n" + l)
+        });
         for (driver, text) in [("node", node_text), ("workerd", worker_text)] {
             match text {
                 None => missing.push(format!("{driver}: no entry for {iface}")),
