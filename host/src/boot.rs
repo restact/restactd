@@ -938,7 +938,7 @@ fn absolute(p: &str) -> std::io::Result<std::path::PathBuf> {
 }
 
 /// The secret files the operator pointed the host at: the secrets backend's file and token, and an explicit
-/// compile-cache key. The default cache key lives inside the cache root and is handed to workers on stdin, so it
+/// compile-cache key. The default cache key lives inside the cache root, which only the parent reads, so it
 /// is not listed.
 fn operator_secret_paths() -> std::io::Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();

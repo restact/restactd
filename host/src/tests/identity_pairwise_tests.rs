@@ -863,4 +863,7 @@ async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
     let r = w.raw("POST", &uri, &ct, "text/plain", b"whoami".to_vec()).await;
     assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "a request without the identity key must trap subject(): {}", r.text);
     assert_ne!(r.text, carol, "the real subject was disclosed: {}", r.text);
+    let sent: Value = serde_json::from_slice(&std::fs::read(patch.with_file_name("request.json")).expect("the proxy recorded the request")).expect("a JSON request");
+    let named: Vec<&String> = sent.as_object().expect("an object").keys().filter(|k| k.starts_with("identity_")).collect();
+    assert!(named.is_empty(), "the worker's request carried identity members, so the cell tested nothing: {named:?}");
 }

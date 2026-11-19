@@ -965,8 +965,8 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
-        // A worker holds no cache key and never compiles (ADR-0180 D5).
-        if self.ctx.artifact.is_some() {
+        // A worker, with or without its artifact channel, never compiles (ADR-0180 D5).
+        if self.ctx.artifact.is_some() || self.ctx.artifact_only {
             return Err(DeployError::Internal("a worker does not compile".into()));
         }
         let (component, census) = match &self.ctx.compile_mode {

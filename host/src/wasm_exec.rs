@@ -830,7 +830,7 @@ impl ExecCtx {
     }
 
     /// The first-use compile in this process, under the cache lock. Only executors built without a compile
-    /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
+    /// child take it; a worker never reaches it, it gets components from its parent (ADR-0180 D5).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let key = current_load_key();
         let mut cache = self.pre_cache.lock_safe();
@@ -1061,10 +1061,9 @@ impl ExecCtx {
         // Written after the cache lock is free (ADR-0172 D9) and before the followers are told, so one whose
         // lookup misses (the entry evicted meanwhile) reopens it instead of compiling again.
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
-            crate::compile_cache::store_delay_pause();
             pending.store(disk);
         }
-        // Freed only now: the next worker to take the slot must find the entry on disk.
+        // Freed only now: the next caller to take the slot must find the entry on disk.
         drop(lease);
         lead.finish(shared);
         built
@@ -1143,7 +1142,7 @@ impl ExecCtx {
                 if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
                     pending.store(disk);
                 }
-                // Freed only now: the next worker to take the slot must find the entry on disk.
+                // Freed only now: the next caller to take the slot must find the entry on disk.
                 drop(lease);
                 end(shared);
                 Some(built)
@@ -1206,7 +1205,7 @@ pub(crate) fn request_deadline() -> Option<std::time::Instant> {
 fn lazy_deadline() -> Option<std::time::Instant> {
     let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
     let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
-    // A worker's own deadline ends the compile too, so it is cut as a deadline and not killed with the worker.
+    // The process's own deadline ends the compile too, so it is cut as a deadline and not killed with the process.
     let tree = match (tree, WORKER_DEADLINE.get().copied()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -6483,8 +6482,8 @@ impl WasmtimeExecutor {
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
-    /// The limits, pool and compile-child binary an isolation parent hands its workers: memory MiB, CPU seconds,
-    /// artifact cap, slots and executable.
+    /// The limits, pool and binary of this host's compile child: memory MiB, CPU seconds, artifact cap, slots and
+    /// executable. An isolating parent has one, and compiles with it for the workers it serves (ADR-0180).
     pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize, std::path::PathBuf)> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
         let slots = self.ctx.compile_sched.as_ref()?.slots();

@@ -85,7 +85,7 @@ fn cpu_detail(cpu_s: u32) -> String {
 
 /// A compiled component, its census, the disk entry a child produced (unwritten), whether a disk entry was
 /// opened and nothing compiled, and the compile slot. The caller holds the slot until the entry is stored: freed
-/// earlier, a worker waiting on it misses the entry and compiles the sha again.
+/// earlier, a caller waiting on it misses the entry and compiles the sha again.
 pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool, Option<Lease>);
 
 /// What [`LazyCompiler::compile_reload`] came to.
@@ -108,7 +108,7 @@ enum Prepared {
     Compile(Probe),
 }
 
-/// Where a host remembers refusals of stored components: in memory, or as marker files its isolation workers share.
+/// Where a host remembers refusals of stored components: in memory, or as marker files processes sharing an instance directory read.
 #[derive(Clone)]
 pub(crate) enum Negative {
     Memory(Arc<Mutex<LazyNegativeCache>>),
@@ -299,7 +299,7 @@ impl LazyCompiler {
         let Probe { digest, hex, entry_path, mut seen } = probe;
         let tuple = self.tuple(&digest);
         let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        // Another worker may have compiled or refused the bytes while this one waited for the slot.
+        // A caller sharing the refusal markers may have compiled or refused the bytes while this one waited for the slot.
         if self.negative.shared() {
             if let Some(path) = &entry_path {
                 if let Some(cache) = &self.cache {
@@ -337,7 +337,7 @@ impl LazyCompiler {
         match out {
             Ok((c, census)) => {
                 self.negative.record_ok(tuple);
-                // The caller holds the lease past the entry write, so the next worker's re-check finds the entry.
+                // The caller holds the lease past the entry write, so the next caller's re-check finds the entry.
                 Ok((c, census, pending, false, Some(lease)))
             }
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor

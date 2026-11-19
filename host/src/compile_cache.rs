@@ -76,8 +76,8 @@ impl std::fmt::Debug for CompileCacheConfig {
     }
 }
 
-/// Under `RESTACT_ISOLATION=process` every worker would compile every component on every request, outside
-/// the compile ceiling's reach, so an off cache refuses boot there (ADR-0164).
+/// Under `RESTACT_ISOLATION=process` the parent serves every worker's component from this cache, so an off or
+/// unusable cache refuses boot there (ADR-0164, ADR-0180).
 fn off(reason: String, isolation: bool) -> Result<Option<CompileCacheConfig>, String> {
     if isolation {
         return Err(format!(
@@ -170,7 +170,7 @@ impl CompileCacheConfig {
     }
 
     /// The boot sweep (D6) with no pins: stale foreign directories, then a pass over the current one.
-    /// Server process only, never a worker. Best effort.
+    /// Best effort.
     #[cfg(test)]
     pub fn sweep(&self, current: &Fingerprint) {
         self.sweep_foreign(current);
@@ -1204,20 +1204,6 @@ pub(crate) fn deploy_handoff_pause() {
 #[cfg(not(debug_assertions))]
 pub(crate) fn deploy_handoff_pause() {}
 
-/// Debug builds only: a delay before a leader's cache entry is written, so a test can widen the store and prove a
-/// waiting worker still finds the entry. The worker reads it from its environment, capped at 60 s like the other
-/// pause seams; it is absent from a release build, so no deployment's environment can slow a cache write.
-#[cfg(debug_assertions)]
-pub(crate) fn store_delay_pause() {
-    let ms = std::env::var("RESTACT_TEST_COMPILE_STORE_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(60_000);
-    if ms > 0 {
-        std::thread::sleep(Duration::from_millis(ms));
-    }
-}
-
-#[cfg(not(debug_assertions))]
-pub(crate) fn store_delay_pause() {}
-
 // ------------------------------------------------------------------------------- test seams
 
 /// Where the bound's write path can be made to fail (ADR-0172 D9).
@@ -1234,18 +1220,6 @@ pub(crate) enum FailPoint {
     StatEntry(String),
     /// Any `flock` on `bound`.
     Flock,
-}
-
-/// A per-file step of a pass that a test slows, as a slow filesystem would.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum SlowStep {
-    /// Each scan `statat` of an entry.
-    Stat,
-    /// Each eviction `unlinkat`.
-    Unlink,
-    /// Each probe of an in-flight or old-format file, in the scan and in the in-flight limit's loop.
-    Probe,
 }
 
 /// What `on_locked` receives: the directory's sum and the stored total.
@@ -1265,7 +1239,6 @@ pub(crate) struct BoundSeams {
     forced: Mutex<std::collections::HashMap<FailPoint, i32>>,
     fired: Mutex<std::collections::HashMap<FailPoint, u64>>,
     holds: Mutex<Vec<Duration>>,
-    slow: Mutex<std::collections::HashMap<SlowStep, Duration>>,
     slowest: Mutex<(Duration, Vec<(&'static str, Duration)>)>,
     last_pass: Mutex<(Duration, Vec<(&'static str, Duration)>)>,
     pub(crate) skipped: Mutex<std::collections::BTreeMap<String, u64>>,
@@ -1361,15 +1334,6 @@ impl BoundSeams {
             *self.fired.lock_safe().entry(point.clone()).or_insert(0) += 1;
         }
         e
-    }
-
-    /// Sleep `d` before every `step` of a pass, under the bound lock and after the time check.
-    pub(crate) fn slow_step(&self, step: SlowStep, d: Duration) {
-        self.slow.lock_safe().insert(step, d);
-    }
-
-    pub(crate) fn slow(&self, step: SlowStep) -> Option<Duration> {
-        self.slow.lock_safe().get(&step).copied()
     }
 
     /// How many times a forced failure at `point` was hit; a cell asserts this so a renamed call site

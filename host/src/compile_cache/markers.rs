@@ -1,5 +1,4 @@
-//! ADR-0164 D4: the lazy negative cache an isolation host's workers share, as one small file per tuple under the
-//! instance's `refused/` directory. The file name is the tuple's hex, so no caller text reaches the path. A marker
+//! ADR-0164 D4: the lazy negative cache as one small file per tuple under the instance's `refused/` directory. The file name is the tuple's hex, so no caller text reaches the path. A marker
 //! can only cause a refusal: anything unreadable, oversized or out of range is ignored.
 
 use std::fs::OpenOptions;

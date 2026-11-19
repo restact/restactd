@@ -3,9 +3,9 @@
 //!
 //! A real `restactd` worker is spawned over a stub compile child. The stub records each spawn (`COUNT`) and its own
 //! open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does not, and then runs the real child.
-//! The worker is started through a wrapper script that plays the part of an environment the parent did not scrub: it
-//! sets `RESTACT_COMPILE_*` limits a worker would obey if it read them. Only the parent is given the stub, so a spawn
-//! of it also shows the compile left the worker's process.
+//! Only the parent is given the stub, so a spawn of it shows the compile ran in the parent's child and not in the
+//! worker's process. The worker is started through a wrapper script that sets `RESTACT_COMPILE_*` limits, which must
+//! change nothing: a worker reads no compile setting.
 //!
 //! A cell that never sees a child spawned means the bytes were compiled in a worker, which is the gap.
 //!
@@ -73,8 +73,8 @@ exec {r} < "$d/in.$n"
     exe
 }
 
-/// The worker executable: the real binary, started with a compile environment of its own. It is never told the
-/// stub, so every cell that counts a spawn also proves a worker does not compile through its own binary.
+/// The worker executable: the real binary, started with compile limits in its environment that it must ignore.
+/// It is never told the stub, so every cell that counts a spawn also proves a worker does not compile itself.
 fn wrapper_exe(dir: &Path, real: &Path) -> PathBuf {
     let exe = dir.join("worker.sh");
     script(
@@ -143,7 +143,7 @@ impl Seed {
     }
 }
 
-/// An isolation parent over a seed, whose workers compile through `stub`.
+/// An isolation parent over a seed, whose compile child is `stub`.
 struct Host {
     pe: Arc<ProcessExecutor>,
     /// Where the stub records.
@@ -151,7 +151,7 @@ struct Host {
     cache: PathBuf,
 }
 
-/// `pool` slots; `wrap` starts the workers through the wrapper script that sets their own compile environment.
+/// `pool` slots; `wrap` starts the workers through the wrapper script that sets compile limits they must ignore.
 fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let real = host_bin();
@@ -186,13 +186,13 @@ impl Host {
         std::thread::spawn(move || pe.invoke(&route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new()))
     }
 
-    /// The compile child number `n` was spawned: the cell's proof that the compile left the worker.
+    /// The compile child number `n` was spawned: the cell's proof that the parent, not the worker, compiled.
     fn child_spawned(&self, n: usize, what: &str) {
         let end = Instant::now() + Duration::from_secs(20);
         while self.spawned() < n {
             assert!(
                 Instant::now() < end,
-                "{what}: compile child number {n} was never spawned (the stored bytes were compiled in a worker's own process)"
+                "{what}: compile child number {n} was never spawned (the parent did not compile the stored bytes)"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -362,19 +362,19 @@ fn a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones() {
     assert!(whole(&root, &fresh), "a host whose alive file is under 60 s old is left alone, locked or not");
 }
 
-// --------------------------------------------------------------------------- the workers' compile
+// ------------------------------------------------------------------ the parent's compile for its workers
 
 #[test]
 fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
-    // The second worker takes the slot after the first finished and re-checks the cache: a hit, no second child.
+    // The second worker's ask joins the first's compile, or finds its entry once the slot is free: no second child.
     let (r, b) = verb("a", 131);
     let seed = Seed::new(&[(&r, b.clone())]);
     let h = boot(&seed, 1, true);
     h.flag("gate.1");
     let first = h.start(&r);
-    h.child_spawned(1, "the first worker's compile");
+    h.child_spawned(1, "the parent's compile for the first worker");
     let second = h.start(&r);
-    h.stays_at(1, 700, "the second worker waits for the slot instead of compiling beside the first");
+    h.stays_at(1, 700, "the second worker's ask waits on the first's compile instead of starting another");
     h.flag("go.1");
     assert!(first.join().unwrap().is_ok(), "the first worker's invocation succeeds");
     assert!(second.join().unwrap().is_ok(), "the second worker's invocation succeeds");
@@ -387,21 +387,21 @@ fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
 
 #[test]
 fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
-    // std opens files close-on-exec; a child that kept the pool's descriptors would hold a slot after its worker died.
+    // std opens files close-on-exec; a child that kept the pool's descriptors would hold a slot after the parent's compile ended.
     let (r, b) = verb("a", 141);
     let seed = Seed::new(&[(&r, b)]);
     let h = boot(&seed, 1, true);
     assert!(h.invoke(&r).is_ok());
-    assert_eq!(h.spawned(), 1, "the worker compiled in a child");
+    assert_eq!(h.spawned(), 1, "the parent compiled in a child");
     let fds = std::fs::read_to_string(h.dir.path().join("fds.1")).unwrap();
     assert!(fds.lines().count() >= 3, "the stub listed its descriptors: {fds}");
     assert!(!fds.contains("/slots/") && !fds.contains("alive") && !fds.contains("compile-"), "the child holds no pool descriptor:\n{fds}");
 }
 
 #[test]
-fn a_slot_file_held_by_the_parent_blocks_a_workers_compile_and_a_workers_compile_holds_it() {
-    // The workers poll the same lock files the parent's scheduler takes (ADR-0164 D4). The test stands in for the
-    // parent's holder with a lock of its own on the file a worker needs.
+fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_it() {
+    // The parent's scheduler polls the lock files under its instance (ADR-0164 D4). The test stands in for another
+    // holder with a lock of its own on the file the parent needs.
     let (ra, ba) = verb("a", 151);
     let (rb, bb) = verb("b", 152);
     let seed = Seed::new(&[(&ra, ba), (&rb, bb)]);
@@ -409,12 +409,12 @@ fn a_slot_file_held_by_the_parent_blocks_a_workers_compile_and_a_workers_compile
     let id = only_instance(&h.cache);
     let slot = h.cache.join("slots").join(&id).join("compile-0.lock");
 
-    // A worker's compile holds the slot file for as long as its child runs.
+    // The parent's compile for a worker holds the slot file for as long as its child runs.
     h.flag("gate.1");
     let first = h.start(&ra);
-    h.child_spawned(1, "the worker's compile");
+    h.child_spawned(1, "the parent's compile");
     assert!(slot.is_file(), "the pool's one slot is {}", slot.display());
-    assert!(locked(&slot), "the worker holds the slot file while its child compiles");
+    assert!(locked(&slot), "the parent holds the slot file while its child compiles");
     h.flag("go.1");
     assert!(first.join().unwrap().is_ok());
     let end = Instant::now() + Duration::from_secs(5);
@@ -423,22 +423,22 @@ fn a_slot_file_held_by_the_parent_blocks_a_workers_compile_and_a_workers_compile
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // A slot held from outside blocks the next worker until it is freed.
+    // A slot held from outside blocks the next compile until it is freed.
     let holder = File::open(&slot).unwrap();
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::NonBlockingLockExclusive).expect("the slot is free");
     let second = h.start(&rb);
-    h.stays_at(1, 800, "a worker compiled while the parent's holder had the only slot");
+    h.stays_at(1, 800, "a compile started while an outside holder had the only slot");
     drop(holder);
-    assert!(second.join().unwrap().is_ok(), "the worker proceeds once the slot is freed");
+    assert!(second.join().unwrap().is_ok(), "the invocation proceeds once the slot is freed");
     assert_eq!(h.spawned(), 2);
 }
 
 #[test]
-fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
-    // The worker's compile child parks; without the carried deadline the worker waits for the child's own backstop
-    // (2 x 9 s + 1 s here) instead of the request's 3 s, and answers as a deadline does (ADR-0164 D4, D6).
+fn a_parents_compile_for_a_worker_ends_at_the_request_deadline() {
+    // The compile child parks; the parent ends its wait at the request's 3 s, not at the child's own backstop
+    // (2 x 9 s + 1 s here), and the invocation answers as a deadline does (ADR-0164 D4, D6, ADR-0180).
     // 3 s, not less: a cold worker can take most of 1.5 s to start, and a deadline that ends before the worker
-    // reaches its compile spawns no child to observe.
+    // asks for its component spawns no child to observe.
     let (r, b) = verb("a", 171);
     let seed = Seed::new(&[(&r, b)]);
     let h = boot(&seed, 1, true);
@@ -447,7 +447,7 @@ fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
     let out = crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(3000)), || h.invoke(&r));
     let took = t.elapsed();
     h.flag("go.1");
-    h.child_spawned(1, "the worker's compile");
+    h.child_spawned(1, "the parent's compile");
     assert!(took < Duration::from_secs(6), "the compile ran past the request deadline: {took:?}");
     let timed_out = match &out {
         Err(crate::wasm_exec::InvokeError::Timeout) => true,
@@ -457,3 +457,33 @@ fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
     assert!(timed_out, "a lazy compile cut at the deadline answers as a deadline does (504): {out:?}");
 }
 
+
+#[test]
+fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_waits() {
+    // The worker's own RESTACT_COMPILE_CONCURRENCY=3 is ignored: only the parent's pool of two bounds the compiles.
+    let vs: Vec<(String, Vec<u8>)> = (0..3).map(|i| verb("p", 160 + i)).collect();
+    let seed = Seed::new(&vs.iter().map(|(r, b)| (r.as_str(), b.clone())).collect::<Vec<_>>());
+    let h = boot(&seed, 2, true);
+
+    h.flag("gate.1");
+    h.flag("gate.2");
+    h.flag("gate.3");
+    let running: Vec<_> = vs.iter().map(|(r, _)| h.start(r)).collect();
+    h.child_spawned(2, "two concurrent compiles");
+    h.stays_at(2, 900, "a third compile started: the pool is larger than the parent's two slots");
+    let id = only_instance(&h.cache);
+    let files: BTreeSet<String> = std::fs::read_dir(h.cache.join("slots").join(&id))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("compile-"))
+        .collect();
+    assert_eq!(files, BTreeSet::from(["compile-0.lock".to_string(), "compile-1.lock".to_string()]), "a pool of two has two slot files");
+    h.flag("go.1");
+    h.flag("go.2");
+    h.flag("go.3");
+    for t in running {
+        assert!(t.join().unwrap().is_ok());
+    }
+    assert_eq!(h.spawned(), 3, "each cold sha was compiled once");
+}

@@ -157,7 +157,7 @@ pub struct Scheduler {
     slots: usize,
     cpu_seconds: u32,
     state: Mutex<State>,
-    /// Under isolation the instance's slot files: a lease also holds one, so the parent and its workers share a pool.
+    /// Under isolation the instance's slot files: a lease also holds one.
     files: Option<SlotFiles>,
 }
 

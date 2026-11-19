@@ -60,7 +60,7 @@ pub struct WireRequest {
     /// A payload without it means the default, never 0.
     #[serde(default = "default_loaded_bound")]
     pub loaded_components_max_bytes: u64,
-    /// ADR-0173 D8: the identity key, base64. Like the cache key it travels on stdin only, and the worker never
+    /// ADR-0173 D8: the identity key, base64. It travels on stdin only, and the worker never
     /// reads it from the store or its environment. Absent when the host discloses real identities (the worker has no use for it) or holds none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_key_b64: Option<zeroize::Zeroizing<String>>,
@@ -762,10 +762,17 @@ impl ProcessExecutor {
         self.inner.compile_scheduler()
     }
 
-    /// Whether workers get an artifact channel. Without one every component load in a worker is `internal`
-    /// (ADR-0180 D5), so boot refuses rather than serve that.
-    pub(crate) fn serves_artifacts(&self) -> bool {
-        self.artifact.is_some()
+    /// The executor a booted isolating host serves with. Without an artifact server a worker could load no
+    /// component (ADR-0180 D5), so a host that cannot build one refuses rather than answer `internal` to every
+    /// verb. [`Self::new`] stays lenient for harnesses whose workers never load a component.
+    pub(crate) fn for_boot(inner: WasmtimeExecutor, data_dir: Option<String>) -> Result<Self, crate::BootError> {
+        let pe = Self::new(inner, data_dir)?;
+        if pe.artifact.is_none() {
+            let text = "RESTACT_ISOLATION=process needs a usable compile cache and compile child: a worker loads components only from the parent";
+            tracing::error!(target: crate::telemetry::facade::TARGET_BOOT, "fatal: {text}");
+            return Err(crate::BootError::refused(text));
+        }
+        Ok(pe)
     }
 
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
@@ -777,20 +784,22 @@ impl ProcessExecutor {
     }
 
     /// Test-only: give an executor built over a bare `WasmtimeExecutor` the compile child a booted host
-    /// always has, so a real worker has a parent to load components from (ADR-0180 D5).
+    /// always has, so a real worker has a parent to load components from (ADR-0180 D5). A fixture without a
+    /// compile cache or the built binary is misbuilt, so it panics rather than run a worker that loads nothing.
     #[cfg(test)]
     pub(crate) fn with_test_compile_child(&mut self) {
-        if self.inner.compile_handoff().is_some() || self.inner.compile_cache_root().is_none() {
+        if self.inner.compile_handoff().is_some() {
             return;
         }
-        let Some(real) = crate::tests::delegation_stamp_tests::host_binary() else { return };
+        assert!(self.inner.compile_cache_root().is_some(), "a fixture that runs workers needs a compile cache");
+        let real = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
         let child = crate::compile_child::ChildConfig::new(real)
             .memory_mb(512)
             .cpu_seconds(60)
             .deadline(std::time::Duration::from_secs(120));
         self.inner.set_compile_mode(crate::compile_child::CompileMode::Child(child));
         self.inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(2, 60));
-        self.artifact = self.inner.artifact_compiler().and_then(|c| crate::compile_cache::artifact::ArtifactServer::try_new(c).ok());
+        self.artifact = self.inner.artifact_compiler().map(|c| crate::compile_cache::artifact::ArtifactServer::try_new(c).expect("artifact server"));
     }
 
     #[cfg(test)]
@@ -2485,6 +2494,22 @@ mod tests {
         }
     }
 
+    /// ADR-0180 D5: a booted isolating host whose executor cannot serve artifacts refuses, and one that can does not.
+    #[test]
+    fn a_booted_host_without_an_artifact_server_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let bare = WasmtimeExecutor::new(store).unwrap();
+        let err = ProcessExecutor::for_boot(bare, Some(dir.path().to_str().unwrap().to_string())).err().expect("a bare executor has no artifact server");
+        assert!(err.to_string().contains("compile cache and compile child"), "{err}");
+        let Some(host) = host_binary() else { return };
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cc_tiny_cfg(dir.path()))).unwrap();
+        inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host).memory_mb(512).cpu_seconds(60)));
+        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
+        ProcessExecutor::for_boot(inner, Some(dir.path().to_str().unwrap().to_string())).expect("control: a compile cache and child serve artifacts");
+    }
+
     const LOADED_BOUND_WIRE: &str = "loaded_components_max_bytes";
     const LOADED_BOUND_DEFAULT: u64 = 512 * 1024 * 1024;
 
@@ -2686,7 +2711,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_reuses_the_parents_entry_and_recompiles_a_tampered_one() {
+    fn a_workers_invoke_leaves_a_good_entry_alone_and_the_parent_replaces_a_tampered_one() {
         let Some(demo) = demo_bytes() else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
@@ -2705,13 +2730,13 @@ mod tests {
         let warm_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
 
-        // A worker invocation is correct and leaves the verified entry untouched (a hit).
+        // A worker invocation is correct and leaves the verified entry untouched (the parent's hit).
         let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
         assert!(String::from_utf8_lossy(&out).contains("hi"));
-        assert_eq!(std::fs::read(&path).unwrap(), warm, "the worker did not rewrite a good entry");
+        assert_eq!(std::fs::read(&path).unwrap(), warm, "a good entry was not rewritten");
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), warm_mtime);
 
-        // Tamper. The worker must still answer correctly (D5) and rewrite the entry.
+        // Tamper. The invocation must still answer correctly (D5) and the parent rewrites the entry.
         let mut bad = warm.clone();
         let i = bad.len() - 1;
         bad[i] ^= 0xFF;
@@ -2719,7 +2744,7 @@ mod tests {
         let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke after tamper");
         assert!(String::from_utf8_lossy(&out).contains("hi"), "still correct after tamper");
         let healed = std::fs::read(&path).unwrap();
-        assert_ne!(healed, bad, "the worker overwrote the tampered entry (it shares the parent's root and key)");
+        assert_ne!(healed, bad, "the parent overwrote the tampered entry");
 
         // The rewritten entry verifies for a fresh process-side load.
         let probe_dir = tempfile::tempdir().unwrap();
@@ -2730,13 +2755,13 @@ mod tests {
         .unwrap();
         probe.compile(&demo).unwrap();
         let s = probe.compile_cache_stats();
-        assert_eq!((s.hits, s.rejected), (1, 0), "the worker's rewrite is sealed under the parent's key");
+        assert_eq!((s.hits, s.rejected), (1, 0), "the rewrite is sealed under the cache key");
     }
 
     #[test]
-    fn a_worker_cannot_use_an_entry_planted_without_the_key() {
+    fn an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker() {
         // A filesystem attacker plants a valid-looking entry for the right component, sealed under
-        // a key of their own. The worker (key from the parent) must not load it.
+        // a key of their own. The parent must not load it, so the worker gets a fresh one.
         let Some(demo) = demo_bytes() else {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
@@ -6676,7 +6701,6 @@ mod tests {
         ("RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR", "a debug-only pause in the parent's compile hand-off; a worker compiles nothing"),
         ("RESTACT_TEST_COMPILE_HIT_PAUSE_DIR", "a debug-only pause in the parent's cache hit; a worker holds no cache"),
         ("RESTACT_TEST_COMPILE_PROBE_FAIL", "a debug-only hook in the parent's boot probe"),
-        ("RESTACT_TEST_COMPILE_STORE_DELAY_MS", "a debug-only delay before the parent writes a cache entry; a worker writes none"),
         ("RESTACT_TEST_READ_PAUSE_DIR", "a debug-only pause inside the parent's covered reads, which hold their permit in the request path"),
         ("RESTACT_TRUSTED_GROUPS_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", "only the parent reads request headers; a worker is handed the caller's identity"),

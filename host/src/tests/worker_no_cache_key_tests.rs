@@ -27,13 +27,18 @@ use crate::tests::compile_deploy_tests::{script, wat_unique};
 use crate::tests::wasi_wall_tests::wait_opts;
 use crate::wasm_exec::{DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 
-/// `mode` (a file in OUT) picks the edit: `decoy` points the cache root at an empty directory the parent never
-/// uses, `dropreply` forwards queries but never the worker's reply, `strip` drops both artifact members,
+/// `mode` (a file in OUT) picks the edit: `decoy` points any string of the request equal to the parent's cache
+/// root at an empty directory the parent never uses, `dropreply` forwards queries but never the worker's reply, `strip` drops both artifact members,
 /// `keynocap` zeroes the answer cap, `capnokey` drops the key.
 const PROXY: &str = r#"#!/usr/bin/env python3
 import json, os, struct, subprocess, sys, threading
 OUT = "@OUT@"
 REAL = "@REAL@"
+ROOT = "@ROOT@"
+try:
+    os.unlink(OUT + "/reply.json")
+except OSError:
+    pass
 mode = open(OUT + "/mode").read().strip() if os.path.exists(OUT + "/mode") else "none"
 def rd(f, n):
     b = b""
@@ -57,9 +62,19 @@ def pump_in():
                 req = json.loads(body[1:])
                 # The worker only serves the process that spawned it, which is now this proxy.
                 req["parent_pid"] = os.getpid()
-                if mode == "decoy" and req.get("compile_cache_root"):
-                    req["compile_cache_root"] = OUT + "/decoy"
-                    open(OUT + "/redirected", "w").write("1")
+                if mode == "decoy" and ROOT:
+                    def redirect(v):
+                        if isinstance(v, str):
+                            if v == ROOT:
+                                open(OUT + "/redirected", "w").write("1")
+                                return OUT + "/decoy"
+                            return v
+                        if isinstance(v, list):
+                            return [redirect(x) for x in v]
+                        if isinstance(v, dict):
+                            return {k: redirect(x) for k, x in v.items()}
+                        return v
+                    req = redirect(req)
                 if mode in ("strip", "capnokey"):
                     req.pop("artifact_key_b64", None)
                 if mode in ("strip", "keynocap"):
@@ -114,7 +129,7 @@ pub(crate) fn patching_worker(dir: &Path, host: &Path) -> (PathBuf, PathBuf) {
     let out = dir.join("patching-out");
     std::fs::create_dir_all(&out).unwrap();
     let exe = dir.join("patching-proxy.py");
-    script(&exe, &PROXY.replace("@OUT@", &out.to_string_lossy()).replace("@REAL@", &host.to_string_lossy()));
+    script(&exe, &PROXY.replace("@OUT@", &out.to_string_lossy()).replace("@REAL@", &host.to_string_lossy()).replace("@ROOT@", ""));
     (exe, out)
 }
 
@@ -127,6 +142,7 @@ struct Rig {
     out: PathBuf,
     root: PathBuf,
     pe: ProcessExecutor,
+    cache: Arc<crate::compile_cache::CompileCache>,
     route: String,
 }
 
@@ -145,22 +161,23 @@ impl Rig {
         // 0700 like the real root, so a worker that still honoured a cache root would use it.
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(out.join("decoy")).unwrap();
         let store = Arc::new(FsStore::open(fs_store_root(dir.path())).unwrap());
-        let root = dir.path().join("cc");
-        let rootstr = root.to_string_lossy().into_owned();
+        let rootstr = dir.path().join("cc").to_string_lossy().into_owned();
         let cfg = CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| rootstr.clone())).expect("not fatal").expect("enabled");
+        let root = cfg.root().to_path_buf();
         let mut inner = WasmtimeExecutor::new_with_compile_cache(store as Arc<dyn Store>, Some(cfg)).unwrap();
+        let cache = inner.compile_cache_handle().expect("the cache is on");
         let child = ChildConfig::new(host.clone()).memory_mb(512).cpu_seconds(60).deadline(Duration::from_secs(120));
         inner.set_compile_mode(CompileMode::Child(child));
         inner.set_compile_scheduler(Scheduler::new(1, 60));
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         let proxy = dir.path().join("proxy.py");
-        script(&proxy, &PROXY.replace("@OUT@", &out.to_string_lossy()).replace("@REAL@", &host.to_string_lossy()));
+        script(&proxy, &PROXY.replace("@OUT@", &out.to_string_lossy()).replace("@REAL@", &host.to_string_lossy()).replace("@ROOT@", &root.to_string_lossy()));
         pe.set_exe(proxy);
         pe.set_worker_timeout_ms(60_000);
         let route = format!("{}:run", crate::tests::grants_tests::uniq("nk").replace('-', ""));
         pe.deploy(&route, &wat_unique(7100), opts()).expect("deploy the verb");
-        Some(Rig { _dir: dir, out, root, pe, route })
+        Some(Rig { _dir: dir, out, root, pe, cache, route })
     }
 
     fn invoke(&self) -> Result<Vec<u8>, InvokeError> {
@@ -214,8 +231,10 @@ fn control_an_unedited_request_runs_the_verb_and_replies() {
     assert_eq!(r.exit_status(), Some(0), "control: the worker exits cleanly");
 }
 
-/// B19. The proxy points any cache root the request carries at a directory the parent never uses. The worker must
-/// create nothing there, and the entry the verb needed must be in the parent's root (the parent compiled and wrote it).
+/// B19. The proxy points every string of the request that equals the parent's cache root at a directory the parent
+/// never uses. The request must name no root, the worker must create nothing in that directory, and the entry the
+/// verb needed must be in the parent's root: the parent counted the miss, compiled, wrote it and answered the
+/// worker's query.
 #[test]
 fn a_worker_never_writes_the_compile_cache_directory() {
     let Some(r) = Rig::new("decoy") else { return };
@@ -223,13 +242,26 @@ fn a_worker_never_writes_the_compile_cache_directory() {
     for e in files_under(&r.root).into_iter().filter(|p| p.extension().is_some_and(|x| x == "cwasm")) {
         std::fs::remove_file(r.root.join(e)).unwrap();
     }
+    let before = r.cache.stats();
     r.invoke().unwrap_or_else(|e| panic!("{e:?}"));
+    let after = r.cache.stats();
+    assert!(r.out.join("request.json").exists(), "the proxy saw the request (the intercept fired)");
+    assert!(!r.out.join("redirected").exists(), "no string of the request names the cache root");
     let entries: Vec<PathBuf> = files_under(&r.root).into_iter().filter(|p| p.extension().is_some_and(|x| x == "cwasm")).collect();
     assert!(!entries.is_empty(), "the verb's component has an entry in the parent's root (the miss happened there): {:?}", files_under(&r.root));
+    assert!(after.misses > before.misses, "the parent counted the miss: {before:?} -> {after:?}");
+    assert_eq!(after.refused_writes, before.refused_writes, "the parent's write of the entry was not refused: {after:?}");
+    assert!(r.types().contains(&1), "the worker asked the parent for its component: {:?}", r.types());
+    assert!(r.types().contains(&3), "and replied after it was answered: {:?}", r.types());
     let decoy = files_under(&r.out.join("decoy"));
     assert!(decoy.is_empty(), "the worker wrote under a cache root: {decoy:?}");
     let refused: Vec<PathBuf> = files_under(&r.root.join("refused"));
     assert!(refused.is_empty(), "no refusal marker anywhere: {refused:?}");
+    // Nothing holds a compile slot once the invocation ended, so a worker did not take one and leak it.
+    for p in files_under(&r.root).into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("compile-"))) {
+        let f = std::fs::OpenOptions::new().write(true).open(r.root.join(&p)).unwrap();
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap_or_else(|e| panic!("{} is held after the invocation: {e}", p.display()));
+    }
 }
 
 /// ADR-0180 D5: a request with half an artifact channel is a broken request, not a keyless one. The worker exits
@@ -253,4 +285,15 @@ fn a_worker_without_an_artifact_channel_never_compiles() {
     let err = r.invoke().expect_err("the verb must not run");
     assert!(r.out.join("request.json").exists(), "the proxy saw the request (the intercept fired)");
     assert!(is_internal(&err), "internal, not a verb result: {err:?}");
+}
+
+/// ADR-0180 D5: an executor marked as a worker refuses to compile even before its channel is open.
+#[test]
+fn a_channel_less_worker_executor_refuses_to_compile() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(fs_store_root(dir.path())).unwrap());
+    let mut e = WasmtimeExecutor::new(store as Arc<dyn Store>).unwrap();
+    e.compile_code(&wat_unique(7101)).unwrap_or_else(|e| panic!("control: a host executor compiles: {e:?}"));
+    e.require_artifact_channel();
+    assert!(matches!(e.compile_code(&wat_unique(7101)), Err(crate::wasm_exec::DeployError::Internal(_))), "a worker never compiles");
 }
