@@ -192,18 +192,22 @@ fn deliveries_on_postgres_bill_and_refuse_the_account_on_both_backends() {
         let o = owner("iv");
         let acct = CostAccount::webhook(&o);
         let n = format!("[{be:?}]");
-        // The executor, the elapsed time and the whole error go on the message's own line, worded so a log
-        // filter for `fail` keeps it: the libtest "panicked at" line above it carries none of them.
+        // Each message carries the executor and the observed value on its own line, worded so a log filter for
+        // `fail` keeps it: the libtest "panicked at" line above it, and assert_eq's left/right lines, may not survive.
         let t = std::time::Instant::now();
         rig.deliver(&Principal::default(), acct.clone()).unwrap_or_else(|e| panic!("{n} the delivery failed after {:?}: {e:?}", t.elapsed()));
-        assert_eq!(row_count(&backend, &acct.quota_key()), 1, "{n} the debit landed on the account's row");
-        assert_eq!(row_count(&backend, &o), 0, "{n} the owner's own label has no row");
+        let rows = row_count(&backend, &acct.quota_key());
+        assert_eq!(rows, 1, "{n} the debit landed on the account's row: {rows} rows");
+        let rows = row_count(&backend, &o);
+        assert_eq!(rows, 0, "{n} the owner's own label has no row: {rows} rows");
 
         put_row(&backend, &acct.quota_key(), 0, 65536, 0);
-        let (status, detail, retry) = served(rig.deliver(&Principal::default(), acct.clone()).expect_err("at the default cap"));
-        assert_eq!(status, 429, "{n}");
-        assert!(detail.contains("the owner's webhook account"), "{n} {detail}");
-        assert!(retry.expect("Retry-After").parse::<u64>().expect("seconds") <= 86400, "{n}");
+        let refused = rig.deliver(&Principal::default(), acct.clone()).err();
+        let (status, detail, retry) = served(refused.unwrap_or_else(|| panic!("{n} failed: the delivery at the default cap was admitted")));
+        assert_eq!(status, 429, "{n} status {status}: {detail}");
+        assert!(detail.contains("the owner's webhook account"), "{n} failed: detail {detail}");
+        let retry = retry.unwrap_or_else(|| panic!("{n} failed: the 429 has no Retry-After"));
+        assert!(retry.parse::<u64>().expect("seconds") <= 86400, "{n} failed: Retry-After {retry}");
 
         let erin = owner("er");
         put_row(&backend, &erin, 0, 65536, 0);
