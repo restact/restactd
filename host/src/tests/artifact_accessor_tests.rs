@@ -55,7 +55,7 @@ fn rig(slots: usize) -> Rig {
         engine,
         cache: Some(cache.clone()),
         sched: sched.clone(),
-        negative: Negative::Memory(Arc::new(Mutex::new(LazyNegativeCache::new()))),
+        negative: Negative(Arc::new(Mutex::new(LazyNegativeCache::new()))),
         seams: None,
     };
     Rig { child_dir, home, lazy, cache, sched }

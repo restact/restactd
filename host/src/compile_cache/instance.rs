@@ -1,7 +1,7 @@
 //! ADR-0164 D4: one isolation host's slice of the compile-cache root. Hosts on one machine often share a root, so
-//! each boot makes a random instance id and its own `slots/<id>/` and `refused/<id>/` directories; its pool and
-//! its remembered refusals are then its own. The directory is kept alive by an exclusive lock on `alive`, which
-//! the kernel drops when the owner exits, and a later boot sweeps only what is dead.
+//! each boot makes a random instance id and its own `slots/<id>/` directory; its pool is then its own. The
+//! directory is kept alive by an exclusive lock on `alive`, which the kernel drops when the owner exits, and a
+//! later boot sweeps only what is dead.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -49,18 +49,14 @@ impl Instance {
     }
 
     fn make(root: &Path) -> io::Result<Instance> {
-        let (slots_root, refused_root) = (root.join("slots"), root.join("refused"));
+        let slots_root = root.join("slots");
         mkdir(&slots_root)?;
-        mkdir(&refused_root)?;
-        sweep(&slots_root, &refused_root);
+        sweep(&slots_root);
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).map_err(|e| io::Error::other(format!("random source: {e}")))?;
         let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let (slots, refused) = (slots_root.join(&id), refused_root.join(&id));
-        // Slots first: the sweep walks `slots/` only, so a host that dies between the two still leaves a
-        // directory it can find and clear along with its markers.
+        let slots = slots_root.join(&id);
         mkdir(&slots)?;
-        mkdir(&refused)?;
         let alive = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(slots.join("alive"))?;
         flock(&alive, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
         Ok(Instance { slots, _alive: alive })
@@ -71,10 +67,10 @@ impl Instance {
     }
 }
 
-/// Remove the directories of instances whose owner has exited. Only an id-shaped name is considered, its `alive`
-/// file must be over a minute old, and its lock must be free; the lock is held while the directories go, so a
-/// live host's are never touched. Best effort: an error leaves the directory for the next boot.
-fn sweep(slots_root: &Path, refused_root: &Path) {
+/// Remove the directory of each instance whose owner has exited. Only an id-shaped name is considered, its `alive`
+/// file must be over a minute old, and its lock must be free; the lock is held while the directory goes, so a
+/// live host's is never touched. Best effort: an error leaves the directory for the next boot.
+fn sweep(slots_root: &Path) {
     let Ok(entries) = std::fs::read_dir(slots_root) else { return };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -99,7 +95,6 @@ fn sweep(slots_root: &Path, refused_root: &Path) {
             // Unreadable is not dead: leave it for its owner or the operator.
             Err(_) => continue,
         };
-        let _ = std::fs::remove_dir_all(refused_root.join(&name));
         let _ = std::fs::remove_dir_all(&dir);
         drop(guard);
     }

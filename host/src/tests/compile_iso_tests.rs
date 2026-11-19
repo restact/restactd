@@ -264,7 +264,6 @@ fn an_isolation_parents_boot_makes_its_instance_and_holds_it_alive() {
     let _h = boot(&seed, 2, false);
     let id = only_instance(&seed.cache());
     assert!(is_instance_id(&id), "the instance id is 128 random bits in lowercase hex, so no caller text reaches a path: {id}");
-    assert_eq!(instances(&seed.cache(), "refused"), BTreeSet::from([id.clone()]), "the marker directory carries the same id");
     let alive = seed.cache().join("slots").join(&id).join("alive");
     assert!(alive.is_file(), "the instance's liveness file: {}", alive.display());
     assert!(locked(&alive), "the parent holds an exclusive lock on its alive file for its whole life");
@@ -272,7 +271,7 @@ fn an_isolation_parents_boot_makes_its_instance_and_holds_it_alive() {
 
 #[test]
 fn an_in_process_executor_makes_no_instance_and_an_isolation_parent_does() {
-    // The slot files and markers are an isolation mechanism; the in-process scheduler needs none (ADR-0164 D4).
+    // The slot files are an isolation mechanism; the in-process scheduler needs none (ADR-0164 D4).
     let (r, b) = verb("a", 102);
     let seed = Seed::new(&[(&r, b)]);
     let store = Arc::new(FsStore::open(crate::store::fs_store_root(&seed.data())).unwrap());
@@ -316,7 +315,6 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
     let (a, b) = (mk(&data_a), mk(&data_b));
     let ids = instances(&cache, "slots");
     assert_eq!(ids.len(), 2, "each parent has its own instance directory: {ids:?}");
-    assert_eq!(ids, instances(&cache, "refused"), "and its own marker directory");
     assert!(ids.iter().all(|i| is_instance_id(i) && locked(&cache.join("slots").join(i).join("alive"))), "both are alive: {ids:?}");
 
     a.flag("gate.1");
@@ -330,23 +328,18 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
 
 // --------------------------------------------------------------------------------------- the sweep
 
-/// A hosts's leftovers: `slots/<id>/{alive,compile-0.lock}` and `refused/<id>/<marker>`, with `alive` last touched `age` ago.
+/// A host's leftovers: `slots/<id>/{alive,compile-0.lock}`, with `alive` last touched `age` ago.
 fn leftovers(root: &Path, id: &str, age: Duration) -> File {
     let slots = root.join("slots").join(id);
-    let refused = root.join("refused").join(id);
     std::fs::create_dir_all(&slots).unwrap();
-    std::fs::create_dir_all(&refused).unwrap();
     std::fs::write(slots.join("compile-0.lock"), b"").unwrap();
-    std::fs::write(refused.join("00".repeat(32)), b"x").unwrap();
     let alive = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(slots.join("alive")).unwrap();
     alive.set_modified(SystemTime::now() - age).unwrap();
     alive
 }
 
 fn whole(root: &Path, id: &str) -> bool {
-    root.join("slots").join(id).join("alive").is_file()
-        && root.join("slots").join(id).join("compile-0.lock").is_file()
-        && root.join("refused").join(id).join("00".repeat(32)).is_file()
+    root.join("slots").join(id).join("alive").is_file() && root.join("slots").join(id).join("compile-0.lock").is_file()
 }
 
 #[test]
@@ -367,7 +360,6 @@ fn a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones() {
     let all = instances(&root, "slots");
     assert!(all.iter().any(|i| is_instance_id(i) && ![&dead, &live, &fresh].contains(&i)), "the booting parent made its own instance: {all:?}");
     assert!(!root.join("slots").join(&dead).exists(), "a dead host's slots directory is removed");
-    assert!(!root.join("refused").join(&dead).exists(), "a dead host's marker directory is removed");
     assert!(whole(&root, &live), "a live host's directories are never touched (its alive lock is held)");
     assert!(whole(&root, &fresh), "a host whose alive file is under 60 s old is left alone, locked or not");
 }

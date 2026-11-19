@@ -334,8 +334,6 @@ pub(crate) struct ExecCtx {
     census: component_charge::CensusPolicy,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
-    /// Unused: always `None`. Refusals are remembered in memory only.
-    lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
     /// An isolation worker's way to get a component: ask the parent and open the answer under the per-boot key
@@ -960,10 +958,7 @@ impl ExecCtx {
             engine: self.engine.clone(),
             cache: self.compile_cache.clone(),
             sched: self.compile_sched.clone()?,
-            negative: match &self.lazy_markers {
-                Some(m) => crate::compile_cache::lazy::Negative::Files(m.clone()),
-                None => crate::compile_cache::lazy::Negative::Memory(self.lazy_negative.clone()),
-            },
+            negative: crate::compile_cache::lazy::Negative(self.lazy_negative.clone()),
             #[cfg(test)]
             seams: Some(self.seams.clone()),
         })

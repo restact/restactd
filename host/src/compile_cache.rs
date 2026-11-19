@@ -28,7 +28,6 @@ use wasmtime::Engine;
 pub mod sched;
 pub mod slots;
 pub(crate) mod instance;
-pub mod markers;
 pub(crate) mod bound;
 mod charge;
 pub(crate) mod lazy;

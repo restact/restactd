@@ -259,7 +259,6 @@ impl WasmtimeExecutor {
             compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
             census: Default::default(),
             lazy_negative: Arc::new(Mutex::new(crate::compile_cache::sched::LazyNegativeCache::new())),
-            lazy_markers: None,
             lazy_flights: Arc::new(crate::compile_cache::lazy::Flights::default()),
             artifact: None,
             artifact_only: false,
