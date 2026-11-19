@@ -726,6 +726,8 @@ impl ExecCtx {
                 Ok(loaded) => loaded,
                 Err(f) => {
                     if f.reason == Some(crate::compile_child::Refusal::Charge) {
+                        // Logged here, past the negative-cache check above: once per refused component, not per call.
+                        crate::compile_cache::log_charge_refusal("load", self.census.ceiling, || sha.to_string(), &f);
                         if let Some(t) = refused {
                             self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
                         }

@@ -655,9 +655,10 @@ fn charge_failure(policy: &CensusPolicy, why: &str) -> CompileFailure {
     }
 }
 
-/// One warn line for a deploy refused for its charge. A child's charge is its own digits-only report, since the
-/// parent never receives the artifact; a child killed after reporting is not a refusal and logs nothing.
-pub(crate) fn log_charge_refusal(ceiling: u64, sha256_hex: impl FnOnce() -> String, f: &CompileFailure) {
+/// One warn line for a component refused for its charge, from a `deploy` or from the first-use `load`. A child's
+/// charge is its own digits-only report, since the parent never receives the artifact; a child killed after
+/// reporting is not a refusal and logs nothing.
+pub(crate) fn log_charge_refusal(origin: &'static str, ceiling: u64, sha256_hex: impl FnOnce() -> String, f: &CompileFailure) {
     if f.class != Class::Refused || f.reason != Some(crate::compile_child::Refusal::Charge) {
         return;
     }
@@ -665,7 +666,7 @@ pub(crate) fn log_charge_refusal(ceiling: u64, sha256_hex: impl FnOnce() -> Stri
     let sha = sha256_hex();
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_WASM,
-        "compile refused: class=refused reason=charge origin=deploy sha256={} charge={charge} ceiling={ceiling}",
+        "compile refused: class=refused reason=charge origin={origin} sha256={} charge={charge} ceiling={ceiling}",
         sha.get(..12).unwrap_or(&sha)
     );
 }
@@ -1230,7 +1231,7 @@ impl DeployCompiler {
                 if matches!(f.class, Class::Refused | Class::Memory) {
                     self.negative.lock_safe().record_with(tuple, f.class, f.detail.clone(), std::time::Instant::now());
                 }
-                log_charge_refusal(self.census.ceiling, || StoredDigest(digest).hex(), &f);
+                log_charge_refusal("deploy", self.census.ceiling, || StoredDigest(digest).hex(), &f);
                 (Resolved::Failed(f), Some(digest))
             }
         }
