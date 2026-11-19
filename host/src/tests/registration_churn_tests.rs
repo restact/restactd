@@ -93,7 +93,6 @@ async fn bob_worst_create(f: &Fx, bob: &str, root: &str, rounds: usize) -> Durat
         let took = t.elapsed();
         assert_eq!(s, StatusCode::CREATED, "bob's create: {b}");
         worst = worst.max(took);
-        eprintln!("  bob create {took:?}");
         let (s, _) = raw(&f.st, "DELETE", &format!("/v1/schedules/{}", id_of(&b)), bob, None, "").await;
         assert_eq!(s, StatusCode::NO_CONTENT, "bob's delete");
         tokio::time::sleep(Duration::from_millis(100)).await;
