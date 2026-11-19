@@ -339,7 +339,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -353,7 +353,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -362,6 +362,12 @@ sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest D
 
 check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh
+
+check-image-pins-resolve-test: ## Offline self-test of the image-pin resolve check and `check-image-pins.sh --list` (recorded registry answers, no network)
+	bash scripts/ci/test-image-pins-resolve.sh
+
+check-image-pins-resolve: ## Ask each registry whether every digest-pinned image is still served (network; the nightly workflow runs it, it is not a static gate)
+	bash scripts/ci/check-image-pins-resolve.sh
 
 check-no-apt-test: ## Self-test of the no-apt guard, then the guard on this tree: no workflow step installs from the distro mirrors at run time
 	bash scripts/ci/test-no-apt.sh
