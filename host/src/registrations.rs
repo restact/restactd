@@ -576,10 +576,31 @@ async fn create_registration(
         // (`@host/…`) have no backing object; the anonymous refusal above is
         // their registration-side gate.
         if !is_host_topic(&topic) {
-            // Stage 1, against the REQUESTER: the answer SSE subscribe and `GET`
-            // already give, identical for absent and unreadable (no new oracle). A store
-            // fault is a 503, never that answer.
-            match state.exec.object_directly_readable_checked(&topic, &principal) {
+            // Both reads share one read permit and one blocking hop (ADR-0175), taken before either: a full
+            // limiter refuses here, so a flood of creates cannot park runtime workers on the store.
+            let permit = match state.acquire_read(&principal, noun).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let (st, t, req, reg) = (state.clone(), topic.clone(), principal.clone(), registrant.clone());
+            let checks = crate::invoke::run_blocking_read(permit, move || {
+                // Stage 1, against the REQUESTER: the answer SSE subscribe and `GET`
+                // already give, identical for absent and unreadable (no new oracle). A store
+                // fault is a 503, never that answer.
+                let requester = st.exec.object_directly_readable_checked(&t, &req);
+                if !matches!(requester, Ok(true)) {
+                    return (requester, None);
+                }
+                // Stage 2, against the attenuated REGISTRANT (subject only): the
+                // authority every delivery will be checked with. Runs only for a
+                // requester who passed stage 1, so it discloses nothing.
+                (requester, Some(st.exec.object_directly_readable_checked(&t, &reg)))
+            })
+            .await;
+            let Ok((requester, registrant_ok)) = checks else {
+                return crate::data_plane::store_fault_problem(noun);
+            };
+            match requester {
                 Ok(true) => {}
                 Ok(false) => {
                     return problem(
@@ -591,12 +612,9 @@ async fn create_registration(
                 }
                 Err(_) => return crate::data_plane::store_fault_problem(noun),
             }
-            // Stage 2, against the attenuated REGISTRANT (subject only): the
-            // authority every delivery will be checked with. Runs only for a
-            // requester who passed stage 1, so it discloses nothing.
-            match state.exec.object_directly_readable_checked(&topic, &registrant) {
-                Ok(true) => {}
-                Ok(false) => {
+            match registrant_ok {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
                     return problem(
                         StatusCode::FORBIDDEN,
                         "forbidden",
@@ -607,7 +625,7 @@ async fn create_registration(
                         noun,
                     )
                 }
-                Err(_) => return crate::data_plane::store_fault_problem(noun),
+                _ => return crate::data_plane::store_fault_problem(noun),
             }
         }
         (None, Some(topic), event)
@@ -723,16 +741,29 @@ async fn list_registrations(
         return axum::Json(serde_json::json!({ noun: Vec::<serde_json::Value>::new() }))
             .into_response();
     }
-    let owner = principal.label();
-    let mut items: Vec<serde_json::Value> = state
-        .regs
-        .live
-        .read_safe()
-        .values()
-        .filter(|r| r.kind == kind && r.owner == owner)
-        .map(record_json)
-        .collect();
-    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    // `live` is held across a registration write's store call, so waiting on it parks the thread: the read
+    // runs on the blocking pool under a read permit like the other listings (ADR-0175).
+    let permit = match state.acquire_read(&principal, noun).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (st, owner) = (state.clone(), principal.label().to_string());
+    let items = crate::invoke::run_blocking_read(permit, move || {
+        let mut items: Vec<serde_json::Value> = st
+            .regs
+            .live
+            .read_safe()
+            .values()
+            .filter(|r| r.kind == kind && r.owner == owner)
+            .map(record_json)
+            .collect();
+        items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        items
+    })
+    .await;
+    let Ok(items) = items else {
+        return crate::data_plane::store_fault_problem(noun);
+    };
     axum::Json(serde_json::json!({ noun: items })).into_response()
 }
 
@@ -771,13 +802,22 @@ async fn registration_item(
     let owned = if state.is_anonymous_under_auth(&principal) {
         None
     } else {
-        state
-            .regs
-            .live
-            .read_safe()
-            .get(&id)
-            .filter(|r| r.kind == kind && r.owner == principal.label())
-            .cloned()
+        // The lookup waits on `live`, which a registration write holds across its store call, so it runs on
+        // the blocking pool: a GET or HEAD under a read permit (ADR-0175), a DELETE without one.
+        let (st, rid, label) = (state.clone(), id.clone(), principal.label().to_string());
+        let lookup = move || st.regs.live.read_safe().get(&rid).filter(|r| r.kind == kind && r.owner == label).cloned();
+        let found = if method == Method::DELETE {
+            crate::invoke::run_store_blocking(lookup).await
+        } else {
+            match state.acquire_read(&principal, noun).await {
+                Ok(permit) => crate::invoke::run_blocking_read(permit, lookup).await,
+                Err(resp) => return resp,
+            }
+        };
+        match found {
+            Ok(r) => r,
+            Err(_) => return crate::data_plane::store_fault_problem(noun),
+        }
     };
     let Some(rec) = owned else {
         return problem(
@@ -922,15 +962,31 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
     // registration the agent set up for itself.
     // One read judges liveness AND yields the actor the firing carries (D6 b); a failed
     // read is a dead grant (fail closed), so a firing never runs without its actor.
-    let mut actor: Option<String> = None;
-    if let Some(grant) = &rec.grant {
-        let (gs, a) = crate::delegation::grant_state_and_actor(
-            crate::grants::delegation_live(state),
-            &*state.store,
-            grant,
-        );
-        actor = a;
-        if matches!(gs, crate::delegation::GrantState::Dead | crate::delegation::GrantState::ReadOnly) {
+    // The grant read and the quota read are store calls, so they share one blocking hop; the firing pool
+    // already bounds how many run at once, so they hold no read permit (ADR-0175).
+    let (st, grant, owner) = (state.clone(), rec.grant.clone(), rec.owner.clone());
+    let pre = crate::invoke::run_store_blocking(move || {
+        let mut actor: Option<String> = None;
+        if let Some(grant) = &grant {
+            let (gs, a) = crate::delegation::grant_state_and_actor(
+                crate::grants::delegation_live(&st),
+                &*st.store,
+                grant,
+            );
+            actor = a;
+            if matches!(gs, crate::delegation::GrantState::Dead | crate::delegation::GrantState::ReadOnly) {
+                return Err("delegation-bound");
+            }
+        }
+        if st.exec.quota_exceeded(&owner).is_some() {
+            return Err("quota");
+        }
+        Ok(actor)
+    })
+    .await;
+    let actor = match pre {
+        Ok(Ok(actor)) => actor,
+        Ok(Err("delegation-bound")) => {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                 "[{} {}] not fired: its delegation no longer allows it",
@@ -938,19 +994,28 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
             );
             return Fired::skipped("delegation-bound");
         }
-    }
+        Ok(Err(_)) => {
+            // ADR-0100 D10: `rec.owner` is a registrant-
+            // chosen principal label (the c7a precedent: a space in it is
+            // already a field boundary to a naive reader).
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[{} {}] not fired: registrant '{}' over quota",
+                rec.kind, rec.id, crate::egress::escape_field(&rec.owner)
+            );
+            return Fired::skipped("quota");
+        }
+        // The pre-checks fail closed: a firing whose reads did not finish never runs.
+        Err(e) => {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[{} {}] not fired: its pre-checks failed: {e}",
+                rec.kind, rec.id
+            );
+            return Fired { metric: None, record: Some(("error", Some("internal"))) };
+        }
+    };
     let registrant = registrant_principal(&rec.owner);
-    if state.exec.quota_exceeded(&rec.owner).is_some() {
-        // ADR-0100 D10: `rec.owner` is a registrant-
-        // chosen principal label (the c7a precedent: a space in it is
-        // already a field boundary to a naive reader).
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-            "[{} {}] not fired: registrant '{}' over quota",
-            rec.kind, rec.id, crate::egress::escape_field(&rec.owner)
-        );
-        return Fired::skipped("quota");
-    }
     let exec = state.exec.clone();
     let route = rec.target.clone();
     // A schedule or subscription removed while this firing waited for its permit must not start: re-check
@@ -1493,12 +1558,30 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
     let mut pending: Vec<(RegistrationRecord, Result<Reservation, &'static str>)> = Vec::new();
     // Past the read gate and the min gap, waiting for firing-pool room.
     let mut todo: Vec<RegistrationRecord> = Vec::new();
-    for rec in matches {
+    // The gates read the store, so they run together in one blocking hop holding one read permit. A
+    // delivery cannot answer 503, so it waits for the permit like an open stream's per-event gate
+    // (ADR-0175). A host topic has no object to read and is decided inline.
+    let gates: Vec<Option<&'static str>> = if matches.is_empty() || is_host_topic(&ev.topic) {
+        matches.iter().map(|rec| delivery_gate_refusal(state, rec, ev)).collect()
+    } else {
+        let permit = state.read_limiter.acquire_waiting(false).await;
+        let (st, ms, e) = (state.clone(), matches.clone(), ev.clone());
+        match crate::invoke::run_blocking_read(permit, move || {
+            ms.iter().map(|rec| delivery_gate_refusal(&st, rec, &e)).collect()
+        })
+        .await
+        {
+            Ok(g) => g,
+            // A gate that did not finish refuses, as a failed read does.
+            Err(_) => vec![Some("not-readable"); matches.len()],
+        }
+    };
+    for (rec, gate) in matches.into_iter().zip(gates) {
         // ADR-0110 D3: the read gate runs FIRST of all — before the min gap, the
         // cross-node claim, the quota and the payload — against the registrant
         // (attenuated, subject-only) and current store state. A refusal is a
         // final skip: no invocation, no quota, no min-gap trace, no retry.
-        if let Some(reason) = delivery_gate_refusal(state, &rec, ev) {
+        if let Some(reason) = gate {
             // The skip takes the same claim a delivery takes, so a pair already
             // decided is never delivered later by a peer.
             pending.push((rec, Err(reason)));
