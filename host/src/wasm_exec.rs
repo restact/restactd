@@ -6304,6 +6304,18 @@ impl WasmtimeExecutor {
         self.ctx.pre_cache.lock_safe().bound()
     }
 
+    /// Pin `sha` in the compile cache the way a registered script runner is.
+    #[cfg(test)]
+    pub(crate) fn pin_runner(&self, sha: &str) {
+        self.ctx.pin_runner(sha);
+    }
+
+    /// The scheduler this executor's compiles queue in.
+    #[cfg(test)]
+    pub(crate) fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
+        self.ctx.compile_sched.clone()
+    }
+
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);

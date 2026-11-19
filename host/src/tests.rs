@@ -90,6 +90,9 @@ pub(crate) mod compile_child_domain_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+/// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
+#[cfg(test)]
+pub(crate) mod process_artifact_tests;
 #[cfg(test)]
 pub(crate) mod artifact_accessor_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).

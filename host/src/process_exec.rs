@@ -775,6 +775,18 @@ impl ProcessExecutor {
         self.confinement = plan.map_or(crate::confine::WireConfinement::Skip, crate::confine::WireConfinement::Apply);
     }
 
+    /// Pin `sha` in the parent's compile cache the way a registered script runner is.
+    #[cfg(test)]
+    pub(crate) fn pin_runner(&self, sha: &str) {
+        self.inner.pin_runner(sha);
+    }
+
+    /// The scheduler the parent's own compiles queue in, to hold a slot or read the ring.
+    #[cfg(test)]
+    pub(crate) fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        self.inner.compile_scheduler()
+    }
+
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
     /// use `current_exe()` (that is the libtest harness, which would re-run the
     /// suite), so it redirects the spawn at the real built `restactd` binary.
