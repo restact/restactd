@@ -21,7 +21,8 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 - `intervalSeconds`: positive integer; servers enforce a floor (`400` below it) and per-tenant
   caps on live registrations (`429 quota`, no `Retry-After`: delete one to free a slot). A `429 quota`
   **with** `Retry-After: 1` on a create or delete is a different refusal: too many of your own
-  registration writes are running at once. Nothing was done; retry after a second.
+  registration writes are running at once. Nothing was done; retry after a second. A busy host can
+  answer a create `503` + `Retry-After: 1`; nothing was registered, so retry.
 - The body is strict: an unknown or mistyped member is `400`. `PUT`/`PATCH` on an item is `405`.
 - A firing's input is `{event:"schedule", schedule, target, firedAt, dueAt}`; `lastFiredAt` is absent
   until the first firing.
@@ -53,6 +54,8 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   registrant cannot (readable only via a role/group/scope/claim matcher) is `403`. Every delivery
   re-checks read access; a refused delivery is skipped, never retried, and not visible to you.
   An `onDelete` is checked against the read policy the object had when it was deleted.
+  A busy host can answer the create `503` + `Retry-After: 1`; nothing was
+  registered, so retry.
 - Servers enforce a minimum gap between two firings of one subscription — a
   publish→fire→publish loop won't spin.
 
