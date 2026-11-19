@@ -140,6 +140,7 @@ impl Store for ReadStore {
     fn put_registration(&self, r: &RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }

@@ -168,12 +168,13 @@ updates:
 
   # --- Docker: the host image (/Dockerfile), the release build container (/release/build.Dockerfile)
   # and the tracker of images pinned only in scripts, the Makefile and workflows
-  # (/.github/image-pins/Dockerfile, never built; check-image-pins.sh holds every copy to it) -----
+  # (/scripts/ci/image-pins/Dockerfile, never built; check-image-pins.sh holds every copy to it). The tracker
+  # is outside .github/ because GitHub refuses a docker-ecosystem PR that writes under it -----
   - package-ecosystem: "docker"
     directories:
       - "/"
       - "/release"
-      - "/.github/image-pins"
+      - "/scripts/ci/image-pins"
     multi-ecosystem-group: "weekly-tooling"
     patterns: ["*"]
     # Docker tags are not semver, so the docker ecosystem accepts only

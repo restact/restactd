@@ -5,6 +5,10 @@
 #   package-check.sh                     build the real .crate files on a scratch copy (release.md 6.4), then check them:
 #                                        git archive of the checkout -> strip `publish = false` ->
 #                                        cargo package --workspace --no-verify --offline --locked
+#   package-check.sh --verify            the same, but cargo also builds each .crate from its unpacked contents and
+#                                        resolves against the live crates.io index (no --no-verify, no --offline): the
+#                                        weekly workflow's check that a publish would succeed (restact#529). Needs the
+#                                        network and a full build of every crate.
 # Run from a git checkout (`make package-check`). Uncommitted tracked changes are included (git stash create).
 # Rules: each package lists Cargo.toml and README.md; restactd also carries wit/world.wit and the sqlx
 # migrations; no tests/ path (restact alone keeps tests/fixtures/, which its src includes), no CLAUDE.md,
@@ -14,10 +18,12 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CRATES="restact-cwasm restactd restact-conformance restact"
 CAP=5242880
 dir=""
+pkgflags=(--no-verify --offline)
 case "${1:-}" in
   --listing-dir) dir="${2:?--listing-dir needs a directory}" ;;
+  --verify) pkgflags=() ;;
   "") ;;
-  *) echo "usage: package-check.sh [--listing-dir DIR]" >&2; exit 2 ;;
+  *) echo "usage: package-check.sh [--listing-dir DIR | --verify]" >&2; exit 2 ;;
 esac
 if [ -z "$dir" ]; then
   work="$(mktemp -d "${TMPDIR:-/tmp}/package-check.XXXXXX")"; trap 'rm -rf "$work"' EXIT
@@ -29,7 +35,7 @@ if [ -z "$dir" ]; then
   # The manifests say publish = false until the flip-day change; the scratch copy drops it so cargo packages them.
   rm -f "$work/src/mise.toml"   # an untrusted mise config would stop the cargo shim
   find "$work/src" -name Cargo.toml -not -path '*/examples/*' -not -path '*/sdk/*' -exec sed -i '/^publish = false[[:space:]]*$/d' {} +
-  ( cd "$work/src" && CARGO_TARGET_DIR="$work/target" cargo package --workspace --no-verify --offline --locked --allow-dirty >&2 ) \
+  ( cd "$work/src" && CARGO_TARGET_DIR="$work/target" cargo package --workspace ${pkgflags[@]+"${pkgflags[@]}"} --locked --allow-dirty >&2 ) \
     || { echo "package-check: cargo package --workspace failed" >&2; exit 1; }
   for c in $CRATES; do
     f="$(ls "$work/target/package/$c"-[0-9]*.crate 2>/dev/null | head -1)"
