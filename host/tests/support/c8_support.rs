@@ -540,9 +540,9 @@ impl WorkerRun {
 /// `WireRequest` for `root` with `input` on stdin, `extra_env` in its OWN
 /// environment (every OTEL_*/RESTACT_* knob `c7a_host::STRIPPED_ENV` lists is
 /// removed first, so the child sees only what the pin sets) — and wait for it
-/// (bounded, 120 s: it compiles the js-runner itself).
+/// (bounded, 120 s). The test is the worker's parent: it serves the js-runner
+/// the worker asks for (`worker_parent`).
 pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str, input: &str) -> WorkerRun {
-    use std::io::Write as _;
     let runner = super::c7a_host::require_js_runner().expect("run_worker needs the js-runner");
     super::c7a_host::seed_stripe_key(data);
     let mut cmd = super::c7a_host::base_command(data, super::c7a_host::free_port());
@@ -552,14 +552,10 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .envs(super::c7a_host::WASI_CAP_ENV)
-        .env("RESTACT_JS_RUNNER_WASM", &runner)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .env("RESTACT_JS_RUNNER_WASM", &runner);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restactd as a worker");
     let wire = serde_json::json!({
         "root": root,
         "input_b64": base64::engine::general_purpose::STANDARD.encode(input.as_bytes()),
@@ -568,36 +564,7 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         "parent_pid": std::process::id(),
         "confinement": "skip",
     });
-    // One `request` frame: u32 big-endian length (type byte plus payload), type byte 0, the JSON.
-    let payload = wire.to_string();
-    let mut frame = (payload.len() as u32 + 1).to_be_bytes().to_vec();
-    frame.push(0);
-    frame.extend_from_slice(payload.as_bytes());
-    child.stdin.take().expect("worker stdin").write_all(&frame).expect("write the request frame");
-    // Drain both pipes on threads so a chatty child never blocks on a full pipe.
-    let mut out_pipe = child.stdout.take().expect("stdout");
-    let mut err_pipe = child.stderr.take().expect("stderr");
-    let out_t = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut out_pipe, &mut b);
-        b
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut err_pipe, &mut s);
-        s
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(st) = child.try_wait().expect("try_wait") {
-            break st;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            break child.wait().expect("wait after kill");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let stdout_raw = out_t.join().unwrap_or_default();
-    WorkerRun { status, stdout: String::from_utf8_lossy(&stdout_raw).into_owned(), stdout_raw, stderr: err_t.join().unwrap_or_default() }
+    // The worker holds no compile key: this stands in for the parent that serves it the runner (ADR-0180).
+    let run = super::c7a_host::worker_parent::drive(cmd, wire, &[runner.as_path()]);
+    WorkerRun { status: run.status, stdout: String::from_utf8_lossy(&run.reply_frame).into_owned(), stdout_raw: run.reply_frame, stderr: run.stderr }
 }
