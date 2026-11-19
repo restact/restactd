@@ -104,6 +104,12 @@ pub(crate) mod worker_channel_break_tests;
 /// A real worker holds no cache root, key or compile hand-over, and refuses a half-open artifact channel (ADR-0180 D5).
 #[cfg(test)]
 pub(crate) mod worker_no_cache_key_tests;
+/// The operator's log line for a deploy refused for its charge.
+#[cfg(test)]
+pub(crate) mod compile_charge_log_tests;
+/// An isolation parent's lazy compile re-checks the disk entry after its slot wait.
+#[cfg(test)]
+pub(crate) mod compile_lazy_recheck_tests;
 /// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
 #[cfg(test)]
 pub(crate) mod loaded_reload_tests;
@@ -130,6 +136,9 @@ pub(crate) mod bootstrap_allowlist_tests;
 pub(crate) mod grants_tests;
 #[cfg(test)]
 pub(crate) mod schedule_delete_tests;
+#[cfg(test)]
+pub(crate) mod registration_blocking_tests;
+pub(crate) mod registration_churn_tests;
 #[cfg(test)]
 pub(crate) mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.

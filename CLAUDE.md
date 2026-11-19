@@ -3,10 +3,10 @@
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
 [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) for the conceptual model.
 The specification (the core draft, four extension drafts (Objects, Events, Delegation, Connectors), the
-Presentation draft, concepts, registries) is the separate repo stackumi/restact (named restact-specs until
-2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
-`$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
-agent files write it as `restact-specs/<file>`.
+Presentation draft, concepts, registries) is the separate repo stackumi/restact. Its checkout sits beside the
+main checkout, so from any worktree it is
+`$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact`; the
+agent files write it as `restact/<file>`.
 
 ## What this is
 
@@ -41,7 +41,7 @@ one.
   truth; `rust-toolchain.toml`'s `channel` mirrors it for rustup-only callers and CI, and the
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
   version and newer). `make check-toolchain-pin` (CI's `static` job) fails on any disagreement.
-  **Bumping Rust = edit all four together** (the fourth is the Dockerfile builder stage's tag and digest), fix whatever the new clippy reports, and re-run
+  **Bumping Rust = edit all four together** (the fourth is the `rust:` tag and digest of the Dockerfile's builder and runners stages), fix whatever the new clippy reports, and re-run
   `make clippy clippy-otel clippy-guests` plus the postgres and openbao clippy legs. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
@@ -186,7 +186,7 @@ below are the ones a session can break by not knowing them:
 - **Blocking-read limit is on by default (ADR-0175).** `RESTACT_MAX_BLOCKING_READS` (64 per node): a listing, `?meta`, `:verb` property read, discovery, `/openapi.json`, an SSE subscribe (object or host topic; an open stream's per-event gate reads take a permit each and wait for it), an `/mcp` list tool or a webhook delivery's reads before its signature check waits up to 1 s for a permit, then gets `503` + `Retry-After: 1`. Under authentication anonymous callers (a webhook sender included) hold at most half (`RESTACT_MAX_BLOCKING_READS_ANONYMOUS`) and get `429` `quota` past it, so a test that fires many concurrent listings, discovery calls, subscribes or webhook deliveries needs the limit raised or `off`.
 - **Response budget and send buffer are on by default (ADR-0169).** `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` (256 MiB per node, floor 12 MiB) charges response bodies over 64 KiB until written: a `GET` that does not fit gets `503` + `Retry-After: 1`, a write waits (`504` past the deadline). `RESTACT_SEND_BUFFER_BYTES` (64 KiB) sets `SO_SNDBUF` per socket, so a test that reads many large bodies slowly may need either raised or `off`.
 - **Connection cap is on by default (ADR-0166).** `RESTACT_MAX_CONNECTIONS` (1024): a connection over it is reset at accept, main-port health probes included, so a test that opens many connections needs it raised or `off`. `RESTACT_HEADER_READ_TIMEOUT_MS` (75 s) is also the keep-alive idle close, so a test that idles a connection past it sees it closed. `RESTACT_SEND_TIMEOUT_MS` (60 s) resets a client that stopped reading. The image sets `RESTACT_PROBE_BIND=127.0.0.1:8081`, a loopback listener for `/healthz` and `/readyz` outside the cap; the binary leaves it off.
-- **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. It covers data-plane object reads (`GET`/`HEAD`) and the facet's `get_object` too, so a test that sends many concurrent object `GET`s as one principal may need the cap raised. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it.
+- **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. It covers data-plane object reads (`GET`/`HEAD`) and the facet's `get_object` too, so a test that sends many concurrent object `GET`s as one principal may need the cap raised. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it. Schedule and subscription creates and deletes have their own per-principal cap (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4): the same immediate `429` `quota` with `Retry-After: 1`, firings exempt.
 - **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
   configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when
   restactd is reachable solely through a proxy that removes the client's copy of every one of those

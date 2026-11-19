@@ -3,6 +3,9 @@
 # pins: reports exact tool pins Dependabot cannot see (mise.toml, `tool:` lists in the
 # workflows) that are behind the newest release past its cooldown, and keeps ONE tracking
 # issue, "Pins behind the cooldown rule", up to date. It opens no PRs.
+#
+# image-pins: asks each registry whether every digest-pinned container image is still served, so a rebuilt
+# tag that drops its old digest turns the nightly red before a release or a docs build trips over it.
 name: nightly
 
 on:
@@ -53,3 +56,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHECK_RC: ${{ steps.check.outputs.rc }}
+
+  image-pins:
+    name: image pins still resolve
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Same guard as the pins job above: a self-hosted runner serves only the private repository.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check every pinned image digest is still served
+        run: bash scripts/ci/check-image-pins-resolve.sh

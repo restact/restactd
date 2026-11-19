@@ -867,3 +867,396 @@ async fn idpw_a_worker_request_without_identity_fields_fails_closed() {
     let named: Vec<&String> = sent.as_object().expect("an object").keys().filter(|k| k.starts_with("identity_")).collect();
     assert!(named.is_empty(), "the worker's request carried identity members, so the cell tested nothing: {named:?}");
 }
+
+// =========================================================================
+// native verbs (ADR-0173 D9): the same values a guest in the frame reads
+// =========================================================================
+//
+// In process only: a native verb is registered on the executor in this process, and the lib harness's worker
+// is a scrubbed process that cannot see it. The isolation leg is `scripts/pairwise-identity-test.sh` section 9
+// (the demo native inside a real worker). The `real_*`, `subject_kind` and `set_subject` accessors are
+// covered in `host/tests/native_identity_real_accessors.rs`.
+
+use crate::wasm_exec::{InvocationError, NativeCtx, NativeVerbSpec, VerbKind};
+
+/// Every default accessor a native verb has, as JSON.
+fn native_who(ctx: &mut NativeCtx) -> Result<Vec<u8>, InvocationError> {
+    let v = json!({
+        "s": ctx.subject()?, "i": ctx.invoker()?, "a": ctx.actor(), "an": ctx.is_anonymous(),
+        "sub": ctx.claim("sub"), "email": ctx.claim("email"), "dept": ctx.claim("dept"),
+    });
+    Ok(serde_json::to_vec(&v).unwrap_or_default())
+}
+
+fn reg(exec: &WasmtimeExecutor, route: &str, owner: &str, kind: VerbKind, tweak: impl FnOnce(&mut NativeVerbSpec), h: crate::wasm_exec::NativeHandler) {
+    let mut spec = NativeVerbSpec::new(kind, crate::policy::Policy::default_for(owner));
+    spec.granted_data = kind == VerbKind::Action;
+    tweak(&mut spec);
+    exec.register_native_verb(route, spec, h);
+}
+
+/// `natanon:who` (owner `anonymous`), `natcarol:who` (owner `carol`, invoker granted), `natcarolng:who` (invoker
+/// not granted), `natcarolro:who` (`runs_as_owner`), the latch probe `natswallow:who`, `natplain:who` (reads
+/// nothing that needs a key), `natbuf/{id}:run` (writes, then reads `subject()`, as its owner `carol`),
+/// `natswbuf/{id}:run` (the same, but swallows the `subject()` error) and `natfx/{id}:run` (reads `subject()`,
+/// swallows the error, then attempts every side effect and logs each outcome).
+fn native_world(store: Arc<dyn Store>, m: Mode) -> Option<W> {
+    native_world_log(store, m).map(|(w, _, _)| w)
+}
+
+type FxLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// [`native_world`] plus the log `natfx/{id}:run` writes its per-call outcomes to and the executor's event bus
+/// (the state's own bus is a separate one, which a verb's `publish` never reaches).
+fn native_world_log(store: Arc<dyn Store>, m: Mode) -> Option<(W, FxLog, Arc<crate::events::EventBus>)> {
+    if !have_runner() {
+        return None;
+    }
+    let log = FxLog::default();
+    let exec = executor(&store, config(store.as_ref(), m));
+    let who: crate::wasm_exec::NativeHandler = Arc::new(native_who);
+    reg(&exec, "natanon:who", "anonymous", VerbKind::Function, |s| s.invoker_grant = true, who.clone());
+    reg(&exec, "natcarol:who", "carol", VerbKind::Function, |s| s.invoker_grant = true, who.clone());
+    reg(&exec, "natcarolng:who", "carol", VerbKind::Function, |_| {}, who.clone());
+    reg(&exec, "natcarolro:who", "carol", VerbKind::Function, |s| {
+        s.invoker_grant = true;
+        s.runs_as_owner = true;
+    }, who);
+    reg(&exec, "natswallow:who", "anonymous", VerbKind::Function, |_| {}, Arc::new(|ctx: &mut NativeCtx| {
+        let s = ctx.subject().ok().flatten();
+        Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
+    }));
+    reg(&exec, "natplain:who", "anonymous", VerbKind::Function, |_| {}, Arc::new(|ctx: &mut NativeCtx| {
+        let v = json!({ "an": ctx.is_anonymous(), "a": ctx.actor(), "dept": ctx.claim("dept") });
+        Ok(serde_json::to_vec(&v).unwrap_or_default())
+    }));
+    reg(&exec, "natbuf/{id}:run", "carol", VerbKind::Action, |s| s.runs_as_owner = true, Arc::new(|ctx: &mut NativeCtx| {
+        ctx.set("buffered", "yes")?;
+        let s = ctx.subject()?;
+        Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
+    }));
+    reg(&exec, "natswbuf/{id}:run", "carol", VerbKind::Action, |s| s.runs_as_owner = true, Arc::new(|ctx: &mut NativeCtx| {
+        ctx.set("buffered", "yes")?;
+        let s = ctx.subject().ok().flatten();
+        Ok(serde_json::to_vec(&json!({ "s": s })).unwrap_or_default())
+    }));
+    let fx_log = log.clone();
+    reg(&exec, "natfx/{id}:run", "carol", VerbKind::Action, |s| {
+        s.runs_as_owner = true;
+        s.granted_event = true;
+        s.granted_compose = true;
+        s.allowed_calls.insert("natplain:who".to_string());
+    }, Arc::new(move |ctx: &mut NativeCtx| {
+        let _ = ctx.subject();
+        let input: Value = serde_json::from_slice(ctx.input()).unwrap_or(Value::Null);
+        let foreign = input["foreign"].as_str().unwrap_or("").to_string();
+        let topic = input["topic"].as_str().unwrap_or("").to_string();
+        let code = |r: Result<(), InvocationError>| r.err().map_or("ok".to_string(), |e| e.code);
+        let out = vec![
+            code(ctx.set("bound", "x")),
+            code(ctx.set_value("boundv", &json!("x"))),
+            code(ctx.remove("seed")),
+            code(ctx.set_at(&foreign, "leak", "yes")),
+            code(ctx.set_value_at(&foreign, "leakv", &json!("yes"))),
+            code(ctx.remove_at(&foreign, "seed")),
+            code(ctx.set_subject("who")),
+            code(ctx.set_subject_at(&foreign, "who")),
+            code(ctx.publish(&topic, "leaked", "{}")),
+            code(ctx.compose("natplain:who", Vec::new()).map(|_| ())),
+        ];
+        *fx_log.lock().unwrap_or_else(|e| e.into_inner()) = out;
+        Ok(Vec::new())
+    }));
+    let bus = exec.event_bus();
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    Some((W::from(finish(st, &store), store, None), log, bus))
+}
+
+async fn nget(w: &W, tok: Option<&str>, route: &str) -> crate::tests::grants_tests::Resp {
+    w.req("GET", &format!("/v1/{route}"), tok, None).await
+}
+
+async fn nprobe(w: &W, tok: &str, route: &str) -> Value {
+    let r = nget(w, Some(tok), route).await;
+    is_ok(&r, route);
+    j(&r.text)
+}
+
+const MARKER: &str = "marker-1495.native@example.test";
+
+/// N1: a native verb's root frame reads pw(its owner, caller); the real name does not appear in `s`.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_root_reads_pairwise_over_its_owner() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let alice = uniq("alice");
+        let at = tok(&alice);
+        let st = w.store.as_ref();
+        let anon = nprobe(&w, &at, "natanon:who").await;
+        let want = pw(st, "anonymous", &alice);
+        assert_eq!(anon["s"].as_str(), Some(want.as_str()), "[{}] alice on the anonymous-owned native is pw(anonymous, alice): {anon}", b.name);
+        assert_pairwise_shape(anon["s"].as_str().unwrap_or(""), &alice, "alice on natanon:who");
+        let carol = nprobe(&w, &at, "natcarol:who").await;
+        let want_c = pw(st, "carol", &alice);
+        assert_eq!(carol["s"].as_str(), Some(want_c.as_str()), "[{}] alice on carol's native is pw(carol, alice): {carol}", b.name);
+        // Controls: two owners derive two names; the answer is not a constant.
+        assert_ne!(want, want_c, "[{}] harness: two owners derive two names", b.name);
+        assert_ne!(anon["s"], carol["s"], "[{}] two native owners, two names", b.name);
+    }
+}
+
+/// N2: a native verb and an uploaded verb of one owner read one name for a caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_matches_an_upload_of_the_same_owner() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let alice = uniq("alice");
+        let (at, ct) = (tok(&alice), tok("carol"));
+        // The upload is owned by `carol`, the native's owner.
+        let route = deploy_probe(&w, &ct, "", PROBE).await;
+        let up = probe(&w, &at, &route).await;
+        let nat = nprobe(&w, &at, "natcarol:who").await;
+        assert_eq!(up["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: the upload reads pw(carol, alice): {up}", b.name);
+        assert_eq!(nat["s"], up["s"], "[{}] a native and an upload of one owner read one name: {nat} vs {up}", b.name);
+    }
+}
+
+/// N3, the ruling's case: what a native verb returns reaches the verb that composes it, so it must not carry
+/// the real subject. The composer reads the native's name, which is not its own and not the real one.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_output_does_not_launder_into_a_composer() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let (bob, marker) = (uniq("bob"), tok(MARKER));
+        let bt = tok(&bob);
+        for (native, owner) in [("natanon:who", "anonymous"), ("natcarol:who", "carol")] {
+            let src = format!(r#"function invoke(i){{ return JSON.stringify({{mine: caller.subject()||null, got: compose("{native}","")}}); }}"#);
+            let route = deploy_probe(&w, &bt, &format!("calls={native}"), &src).await;
+            let r = w.hit(&marker, &route).await;
+            is_ok(&r, &route);
+            assert!(!r.text.contains(MARKER), "[{}] the real subject reached a composer through {native}: {}", b.name, r.text);
+            let v = j(&r.text);
+            let got = j(v["got"].as_str().unwrap_or_else(|| panic!("[{}] compose result: {v}", b.name)));
+            let want = pw(w.store.as_ref(), owner, MARKER);
+            assert_eq!(got["s"].as_str(), Some(want.as_str()), "[{}] {native} read through compose is pw({owner}, caller): {got}", b.name);
+            assert_ne!(got["s"], v["mine"], "[{}] the composer's own name differs from the native's: {v}", b.name);
+        }
+    }
+}
+
+/// N3 (Python composer): the same boundary through the Python tier.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_output_does_not_launder_into_a_python_composer() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        if !with_py(&w) {
+            return;
+        }
+        let (bob, marker) = (uniq("bob"), tok(MARKER));
+        let bt = tok(&bob);
+        let o = uniq("idpwpy");
+        w.obj(&bt, &o).await;
+        let route = format!("{o}:run");
+        let src = "def invoke(i):\n    return compose('natanon:who', '')\n";
+        let r = w.src("POST", &format!("/v1/modules?verb={route}&lang=text/x-python&wall_ms=30000&kind=action&exec=public&calls=natanon:who"), &bt, src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] deploy python composer: {}", b.name, r.text);
+        let r = w.hit(&marker, &route).await;
+        is_ok(&r, &route);
+        assert!(!r.text.contains(MARKER), "[{}] the real subject reached a Python composer: {}", b.name, r.text);
+        assert_eq!(j(&r.text)["s"].as_str(), Some(pw(w.store.as_ref(), "anonymous", MARKER).as_str()), "[{}] {}", b.name, r.text);
+    }
+}
+
+/// N4: a `runs_as_owner` native reads pw(O, O), and a granted invoker is the originator over that owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_runs_as_owner_and_invoker() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let alice = uniq("alice");
+        let at = tok(&alice);
+        let st = w.store.as_ref();
+        let v = nprobe(&w, &at, "natcarolro:who").await;
+        assert_eq!(v["s"].as_str(), Some(pw(st, "carol", "carol").as_str()), "[{}] the switched frame is pw(carol, carol): {v}", b.name);
+        assert_eq!(v["i"].as_str(), Some(pw(st, "carol", &alice).as_str()), "[{}] the granted invoker is pw(carol, alice): {v}", b.name);
+        assert_ne!(v["s"], v["i"], "[{}] invoker != subject still detects a switched frame", b.name);
+        assert!(!v.to_string().contains(&alice), "[{}] the real caller reached the answer: {v}", b.name);
+    }
+}
+
+/// N5: without `invoker_grant` the invoker is none, and the subject is still the pairwise name.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_ungranted_invoker_is_none() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let alice = uniq("alice");
+        let at = tok(&alice);
+        let v = nprobe(&w, &at, "natcarolng:who").await;
+        assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: the subject is pairwise: {v}", b.name);
+        assert!(v["i"].is_null(), "[{}] no invoker grant, no invoker: {v}", b.name);
+    }
+}
+
+/// N6: `claim` follows the operator's allow-list; `sub` is never allowed through.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_claims_follow_the_allow_list() {
+    for b in bk() {
+        for (m, allow_dept) in [(Mode::Pairwise, false), (Mode::Claims, true)] {
+            let Some(w) = native_world(b.store.clone(), m) else { return };
+            let carol = uniq("carol");
+            let ct = token_with(&carol, json!({"email": "carol@example.com", "dept": "eng"}));
+            let v = nprobe(&w, &ct, "natanon:who").await;
+            assert!(v["sub"].is_null(), "[{}] claim(\"sub\") is none: {v}", b.name);
+            assert!(v["email"].is_null(), "[{}] claim(\"email\") is none: {v}", b.name);
+            if allow_dept {
+                assert_eq!(v["dept"], "eng", "[{}] an allow-listed claim returns its value: {v}", b.name);
+            } else {
+                assert!(v["dept"].is_null(), "[{}] a claim off the allow-list is none: {v}", b.name);
+            }
+            assert_eq!(v["an"], false, "[{}] control: authenticated", b.name);
+        }
+    }
+}
+
+/// N7: under a delegation the native reads `delegated`, never the actor; without one, none.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_actor_is_delegated() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let (alice, at, bob, bt) = pair();
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let v = nprobe(&w, &dt, "natcarol:who").await;
+        assert_eq!(v["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: the delegating subject, pairwise: {v}", b.name);
+        assert_eq!(v["a"].as_str(), Some("delegated"), "[{}] a native's actor() is the fixed string: {v}", b.name);
+        assert!(!v.to_string().contains(&bob), "[{}] the actor's real subject reached the answer: {v}", b.name);
+        let own = nprobe(&w, &bt, "natcarol:who").await;
+        assert_eq!(own["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &bob).as_str()), "[{}] control: bob's own call: {own}", b.name);
+        assert!(own["a"].is_null(), "[{}] no delegation, no actor: {own}", b.name);
+    }
+}
+
+/// N8: a disclosing host answers real values to a native verb, as to a guest (a control that holds before the change).
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_disclosing_reads_real() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Disclose) else { return };
+        let (alice, at, bob, _bt) = pair();
+        let ct = token_with(&alice, json!({"dept": "eng"}));
+        let v = nprobe(&w, &ct, "natcarol:who").await;
+        assert_eq!(v["s"].as_str(), Some(alice.as_str()), "[{}] disclosing: the real subject: {v}", b.name);
+        assert_eq!(v["i"].as_str(), Some(alice.as_str()), "[{}] disclosing: the real invoker: {v}", b.name);
+        assert_eq!(v["dept"], "eng", "[{}] disclosing: every claim: {v}", b.name);
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let d = nprobe(&w, &dt, "natcarol:who").await;
+        assert_eq!(d["a"].as_str(), Some(bob.as_str()), "[{}] disclosing: the actor id: {d}", b.name);
+    }
+}
+
+/// N9: no key and no disclosure fails the frame with `internal`, even when the handler swallows the error, and
+/// nothing the handler buffered is committed. Keyless reads that need no key still answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_keyless_fails_closed() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Keyless) else { return };
+        let alice = uniq("alice");
+        let at = tok(&alice);
+        let ct = tok("carol");
+        // Control: a native that needs no key answers, and an anonymous caller (no key needed) reads none.
+        let r = nget(&w, Some(&at), "natplain:who").await;
+        is_ok(&r, "natplain:who keyless");
+        let r = nget(&w, None, "natanon:who").await;
+        is_ok(&r, "natanon:who anonymous keyless");
+        assert!(j(&r.text)["s"].is_null(), "[{}] anonymous reads none: {}", b.name, r.text);
+        for route in ["natanon:who", "natswallow:who"] {
+            let r = nget(&w, Some(&at), route).await;
+            assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] {route} keyless must fail: {}", b.name, r.text);
+            assert!(r.text.contains("identity key"), "[{}] {route} names the missing key: {}", b.name, r.text);
+            assert!(!r.text.contains(&alice), "[{}] {route} leaked the caller: {}", b.name, r.text);
+        }
+        // A write buffered before the fault is not committed, whether the handler propagates the error or swallows it.
+        for (route_stem, how) in [("natbuf", "propagates"), ("natswbuf", "swallows")] {
+            let o = uniq("idpwbuf");
+            let bound = format!("natbuf-{o}");
+            w.obj(&ct, &format!("{route_stem}/{bound}")).await;
+            let r = w.hit(&ct, &format!("{route_stem}/{bound}:run")).await;
+            assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] {route_stem} keyless must fail: {}", b.name, r.text);
+            assert_eq!(w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await, "", "[{}] a write buffered before the fault was committed by a handler that {how}", b.name);
+        }
+        // A composer that catches the failure reads the host code `internal`.
+        let bob = tok(&uniq("bob"));
+        let src = r#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; }
+function invoke(i){ try { return "ok:" + compose("natanon:who",""); } catch(e) { return "caught:" + hostCode(e); } }"#;
+        let comp = deploy_probe(&w, &bob, "calls=natanon:who", src).await;
+        let r = w.hit(&at, &comp).await;
+        is_ok(&r, &comp);
+        assert_eq!(r.text, "caught:internal", "[{}] the composer reads internal: {}", b.name, r.text);
+    }
+}
+
+/// N9 control: with a key the same two writers commit what they buffered, so N9's empty read is the latch's doing.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_keyed_writers_commit() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let ct = tok("carol");
+        for route_stem in ["natbuf", "natswbuf"] {
+            let bound = uniq("idpwbuf");
+            w.obj(&ct, &format!("{route_stem}/{bound}")).await;
+            let r = w.hit(&ct, &format!("{route_stem}/{bound}:run")).await;
+            assert_eq!(r.status.as_u16(), 200, "[{}] {route_stem} keyed: {}", b.name, r.text);
+            assert_eq!(w.text(&ct, &format!("{route_stem}/{bound}"), "buffered").await, "yes", "[{}] {route_stem} keyed must commit", b.name);
+        }
+    }
+}
+
+/// N9 effects: after the keyless fault every later side effect is refused with `internal` and reaches nothing,
+/// not a foreign object, not the event bus, not a composed verb; the keyed control reaches both.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_keyless_refuses_later_effects() {
+    for b in bk() {
+        for (mode, keyed) in [(Mode::Keyless, false), (Mode::Pairwise, true)] {
+            let Some((w, log, bus)) = native_world_log(b.store.clone(), mode) else { return };
+            let ct = tok("carol");
+            let (bound, foreign, topic) = (uniq("idpwfx"), uniq("idpwfxforeign"), uniq("idpwfxtopic"));
+            w.obj(&ct, &format!("natfx/{bound}")).await;
+            w.obj(&ct, &foreign).await;
+            let r = w.req("POST", &format!("/v1/natfx/{bound}:run"), Some(&ct), Some(json!({"foreign": foreign, "topic": topic}))).await;
+            let out = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (replay, _rx) = bus.subscribe(&topic, 0);
+            if keyed {
+                assert_eq!(r.status.as_u16(), 200, "[{}] control: {}", b.name, r.text);
+                assert_eq!(w.text(&ct, &foreign, "leak").await, "yes", "[{}] control: the foreign write lands", b.name);
+                assert!(!replay.is_empty(), "[{}] control: the event reaches the bus: {out:?}", b.name);
+                assert_eq!((out[3].as_str(), out[8].as_str(), out[9].as_str()), ("ok", "ok", "ok"), "[{}] control outcomes: {out:?}", b.name);
+            } else {
+                assert_eq!((r.status.as_u16(), r.json["restact_code"].as_str()), (500, Some("internal")), "[{}] the frame fails: {}", b.name, r.text);
+                assert_eq!(out.len(), 10, "[{}] the handler ran to the end: {out:?}", b.name);
+                let names = ["set", "set_value", "remove", "set_at", "set_value_at", "remove_at", "set_subject", "set_subject_at", "publish", "compose"];
+                for (n, c) in names.iter().zip(&out) {
+                    assert_eq!(c, "internal", "[{}] {n} after the fault must be refused: {out:?}", b.name);
+                }
+                assert_eq!(w.text(&ct, &foreign, "leak").await, "", "[{}] a foreign write after the fault landed", b.name);
+                assert_eq!(w.text(&ct, &foreign, "leakv").await, "", "[{}] a foreign typed write after the fault landed", b.name);
+                assert_eq!(w.text(&ct, &foreign, "seed").await, "1", "[{}] a foreign remove after the fault landed", b.name);
+                assert!(replay.is_empty(), "[{}] an event published after the fault reached the bus: {} events", b.name, replay.len());
+            }
+        }
+    }
+}
+
+/// N10: an anonymous caller reads no subject and no invoker, and is anonymous.
+#[tokio::test(flavor = "multi_thread")]
+async fn idpw_native_anonymous_caller() {
+    for b in bk() {
+        let Some(w) = native_world(b.store.clone(), Mode::Pairwise) else { return };
+        let alice = uniq("alice");
+        let at = tok(&alice);
+        // Control: the same route answers a named caller a pairwise name, so a null below is not a dead route.
+        let named = nprobe(&w, &at, "natcarol:who").await;
+        assert_eq!(named["s"].as_str(), Some(pw(w.store.as_ref(), "carol", &alice).as_str()), "[{}] control: {named}", b.name);
+        let r = nget(&w, None, "natcarol:who").await;
+        is_ok(&r, "anonymous");
+        let v = j(&r.text);
+        assert!(v["s"].is_null() && v["i"].is_null(), "[{}] anonymous has no subject or invoker: {v}", b.name);
+        assert_eq!(v["an"], true, "[{}] {v}", b.name);
+    }
+}

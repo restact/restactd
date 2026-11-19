@@ -1,0 +1,32 @@
+# Weekly, informational: would `cargo publish` succeed for every crate we publish (restact#529)? The heavy CI
+# jobs package offline with --no-verify; this builds each .crate against the live crates.io index. Nothing is
+# uploaded. Skipped in the private archive (matched by repository id, as in ci.yml's runner routing).
+name: weekly-package
+
+on:
+  schedule:
+    - cron: '17 5 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: cargo package (verify, online) — every published crate
+    if: ${{ github.repository_id != '1255628624' }}
+    runs-on: ubuntu-latest
+    # A cold build of every workspace crate from its package, plus restact-sdk.
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only   # as ci.yml: keeps the hosted runner's disk in budget
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - name: workspace crates (restact-cwasm, restactd, restact-conformance, restact)
+        run: make package-check-verify
+      - name: restact-sdk (publish --dry-run, then the SDK examples against the unpacked crate)
+        if: ${{ !cancelled() }}   # one red step must not hide a second break
+        run: make sdk-package-check

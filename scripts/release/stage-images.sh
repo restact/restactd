@@ -31,7 +31,8 @@ esac
 # BuildKit itself is pinned: a `docker-container` builder otherwise pulls moby/buildkit:buildx-stable-1, which floats.
 # v0.34.1 (2026-10-20); the digest is the multi-platform index's. The setup-buildx step in release.yml carries the same ref.
 BUILDKIT_IMAGE=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
-SKOPEO=quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd0dfcf4690eed09b6378b4deba122
+# The -immutable tag is never overwritten upstream; a plain version tag is rebuilt daily and its old digest stops resolving.
+SKOPEO=quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
 
 exec 3>&1 1>&2   # fd 3 is the real stdout; every command below writes to stderr
 

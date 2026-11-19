@@ -272,9 +272,16 @@ impl LazyCompiler {
 
     /// The compile itself, under the slot `lease`.
     fn compile_under(&self, probe: Probe, bytes: &[u8], deadline: Option<Instant>, lease: Lease, started: Instant) -> Result<Built, LazyFailure> {
-        let Probe { digest, hex, entry_path, seen } = probe;
+        let Probe { digest, hex, entry_path, mut seen } = probe;
         let tuple = self.tuple(&digest);
         let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        // A deploy or another request may have stored the entry while this one waited for the slot.
+        if let (Some(path), Some(cache)) = (&entry_path, &self.cache) {
+            match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
+                Ok((c, census)) => return Ok((c, census, None, true, None)),
+                Err(s) => seen = s,
+            }
+        }
         let mut opts = self.cfg.drive_options();
         if let Some(d) = deadline {
             opts.deadline = opts.deadline.min(left(d));
@@ -305,7 +312,9 @@ impl LazyCompiler {
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor
             // remembers it under the ceiling-keyed tuple, so it stays out of the limit-keyed cache.
             Err(f) if f.reason == Some(Refusal::Charge) => {
-                self.log(f.class, &hex, bytes.len(), started, f.status.as_deref());
+                // The charge line is this refusal's one line, as a deploy's is; the child's measured charge is
+                // still on `f` here and the `LazyFailure` below drops it.
+                super::log_charge_refusal("load", self.policy.ceiling, || hex.clone(), &f);
                 Err(LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: true })
             }
             Err(f) => {

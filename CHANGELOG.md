@@ -42,7 +42,8 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Changed
 
-- A verb sees a pairwise subject by default: a keyed name that is the same for every verb of one owner and differs across owners, for `subject()` and `invoker()`; under a delegation `actor()` returns the fixed string `delegated` unless the host discloses real identities. `claim()` returns nothing except operator-listed names, and refusal texts no longer name a principal (ADR-0173).
+- A verb sees a pairwise subject by default: a keyed name that is the same for every verb of one owner and differs across owners, for `subject()` and `invoker()`; under a delegation `actor()` returns the fixed string `delegated` unless the host discloses real identities. `claim()` returns nothing except operator-listed names, and refusal texts no longer name a principal (ADR-0173). Native verbs read the same values, over the native verb's own owner, so what a native verb returns no longer carries the real subject to a verb that composes it, the demo `sys:objects` included.
+- Breaking for embedders: `NativeCtx::subject()` and `invoker()` return `Result<Option<String>, InvocationError>` (a host with no identity key fails the invocation with `internal`), and `principal()` is now `real_principal()`. `claim()` returns only operator-listed names and `actor()` returns `delegated` under a delegation, with no compile error. The real values are `real_subject()`, `real_invoker()`, `real_claim()`, `real_actor()` and `real_principal()`, for server-side use only; `set_subject()`, `set_subject_at()`, `subject_kind()` and `restactd::SubjectForm` are new. A native verb that audits or keys records by the real subject switches to `real_subject()`.
 - The store records the identity mode its data was written under, and a boot whose `RESTACT_IDENTITY_DISCLOSE_REAL` disagrees refuses; `restactd identity-key mode <pairwise|real>` switches the record offline.
 - Migration: an existing store that holds data refuses to boot until `restactd identity-key create` is run or `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set. A verb that compared a stored real subject with `subject()` no longer matches.
 - `RESTACT_MAX_INFLIGHT`, `RESTACT_REQUEST_TIMEOUT_MS` and `RESTACT_MAX_WASM_INFLIGHT` refuse to start on a value that is not a whole number, naming the variable, where they used to fall back to their default. The two that size a permit pool also refuse a value above 2305843009213693951.
@@ -54,6 +55,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A schedule or subscription create or delete is capped per principal (`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL`, 4 in flight): one caller's churn can no longer queue other callers or the firing path behind more than four of its writes, and a request over the cap is refused at once with `429` `quota` and `Retry-After: 1`.
 - A verb's `shape` and `shape-at` list an object's children by parent instead of listing the whole store, in all three stores, and end the invocation with `504` `timeout` once its wall-clock limit has passed, as any overrun does.
 - A verb's `query` ends the invocation with `504` `timeout` once its wall-clock limit has passed, instead of reading on to the end of its page, as any overrun does.
 - A verb that returns success after its wall-clock deadline now ends `504` `timeout`, even when the time went on host calls such as a clock wait or an object write; its buffered writes are discarded.

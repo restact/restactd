@@ -803,6 +803,8 @@ pub(crate) async fn serve(
     let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // Junk in the registration-write cap refuses boot.
+    let registration_write_cap = registrations::write_cap_from_env().map_err(boot_fatal)?;
     // ADR-0175: junk in either blocking-read variable refuses boot, even when the share would be inactive.
     let (read_limit, read_share) = read_limiter::from_env().map_err(boot_fatal)?;
     // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
@@ -879,7 +881,7 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64)),
+        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64).with_write_cap(registration_write_cap)),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,

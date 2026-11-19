@@ -1724,6 +1724,20 @@ fn warn_blob_ref_drift(sha256: &str) {
 pub(crate) struct BlobGcHooks {
     after_pin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_reclaim_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    release_kill: Mutex<Option<ReleaseKillPoint>>,
+}
+
+/// Where a test ends an `FsStore::release_blob_pins` as a SIGKILL would (cfg(test)): the release returns an
+/// error there and leaves every file as it is.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReleaseKillPoint {
+    /// The blob's meta is read; nothing is changed yet.
+    BeforeUnpin,
+    /// The meta is rewritten or the blob reclaimed; the pin-index entry is still there.
+    AfterMetaStep,
+    /// A reclaim has removed the bytes and not the meta.
+    AfterBytesRemoved,
 }
 
 #[cfg(test)]
@@ -1735,6 +1749,18 @@ impl BlobGcHooks {
     /// Run `f` the next time a reclaim has decided to delete a blob and not yet deleted it.
     pub(crate) fn after_next_reclaim_decision(&self, f: Box<dyn FnOnce() + Send>) {
         *self.after_reclaim_decision.lock_safe() = Some(f);
+    }
+    /// End the next release at `point`.
+    pub(crate) fn kill_next_release_at(&self, point: ReleaseKillPoint) {
+        *self.release_kill.lock_safe() = Some(point);
+    }
+    fn kill_at(&self, point: ReleaseKillPoint) -> io::Result<()> {
+        let mut g = self.release_kill.lock_safe();
+        if *g == Some(point) {
+            *g = None;
+            return Err(io::Error::other("test kill point reached"));
+        }
+        Ok(())
     }
     pub(crate) fn fire_after_pin(&self) {
         let f = self.after_pin.lock_safe().take();
@@ -1763,8 +1789,15 @@ pub trait Store: Send + Sync {
     /// No trait default: every store and wrapper decides.
     fn put_data_blob(&self, sha256: &str, bytes: &[u8], pin: &BlobPin) -> io::Result<()>;
     /// Drop every pin of `tree` (or, with `tree = None`, of the whole `scope`) and reclaim each blob left
-    /// unreferenced. Idempotent. Returns what was freed.
+    /// unreferenced. Idempotent. Returns what was freed. A release that is killed part-way never leaves
+    /// a blob unpinned and unreferenced: its pin is still there for the next release or the prune to
+    /// find, or the blob is gone.
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed>;
+    /// Remove the temp files a dead worker process `pid` left half-written, in the blob directory and the
+    /// store root, which no release or reclaim visits. Called once the worker is gone. Only the filesystem
+    /// store writes through temp files.
+    /// No trait default: every store and wrapper decides.
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()>;
     /// Rebuild the blob reference counts and code flags from the rows and the deployments: the repair
     /// path (Mem has nothing to repair). It never deletes bytes.
     // A repair and test method: boot rebuilds the counts through its own walk and nothing in production calls this.
@@ -2799,6 +2832,9 @@ impl Store for MemStore {
         self.blobs.lock_safe().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
         Ok(())
     }
+    fn discard_writer_temp(&self, _pid: u32) -> io::Result<()> {
+        Ok(())
+    }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
         let mut meta = self.blob_meta.lock_safe();
         let mut held: BTreeSet<String> = BTreeSet::new();
@@ -3819,12 +3855,17 @@ impl FsStore {
 
     /// Visit every readable row under `state/`, once. An unreadable file is warned about and skipped;
     /// the return value says whether any was. One pass feeds every derived tally, so a new tally adds a
-    /// visitor rather than another walk.
-    fn walk_state_rows(&self, mut visit: impl FnMut(&Attrs)) -> io::Result<bool> {
+    /// visitor rather than another walk. `sweep_temp` also deletes leftover temp files (boot only).
+    fn walk_state_rows(&self, sweep_temp: bool, mut visit: impl FnMut(&Attrs)) -> io::Result<bool> {
         let mut skipped = false;
         for entry in fs::read_dir(&self.state_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                // A writer killed inside `write_atomic` leaves its temp file. Only the boot walk may delete
+                // it: a running host's own writers have temp files here too.
+                if sweep_temp && path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                    remove_leftover_temp(&path);
+                }
                 continue;
             }
             let attrs = fs::read(&path)
@@ -3849,7 +3890,7 @@ impl FsStore {
     /// crash can leave short of a row). Caller holds the index lock.
     fn recount_locked(&self) -> io::Result<BTreeMap<String, (u64, u64)>> {
         let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        self.walk_state_rows(|a| count_owner(&mut counts, a))?;
+        self.walk_state_rows(false, |a| count_owner(&mut counts, a))?;
         self.write_counts(&counts)?;
         Ok(counts)
     }
@@ -3858,10 +3899,11 @@ impl FsStore {
     /// blob metadata. Caller holds the index lock, and no other process may hold a pin (the data-directory
     /// lock guarantees it at boot). The blob metadata is rebuilt from nothing: the reference counts from the
     /// rows, the code flags from the deployments and their history; pins and a stale reclaim hold are dropped.
-    fn rebuild_derived_locked(&self, owners: bool, blobs: bool) -> io::Result<()> {
+    /// `boot` also deletes the temp files a killed writer left in `state/`; [`Self::rebuild_derived_state`] sweeps the root.
+    fn rebuild_derived_locked(&self, owners: bool, blobs: bool, boot: bool) -> io::Result<()> {
         let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let mut refs: BTreeMap<String, u64> = BTreeMap::new();
-        let skipped = self.walk_state_rows(|a| {
+        let skipped = self.walk_state_rows(boot, |a| {
             if owners {
                 count_owner(&mut counts, a);
             }
@@ -3919,7 +3961,8 @@ impl FsStore {
     /// open, under the data-directory lock, before anything is served or bootstrapped.
     pub(crate) fn rebuild_derived_state(&self) -> io::Result<()> {
         let _guard = self.index_lock()?;
-        self.rebuild_derived_locked(true, true)
+        remove_root_temp_files(self.root_dir());
+        self.rebuild_derived_locked(true, true, true)
     }
 
     fn meta_path(&self, sha256: &str) -> PathBuf {
@@ -4014,6 +4057,8 @@ impl FsStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        #[cfg(test)]
+        self.blob_gc_hooks.kill_at(ReleaseKillPoint::AfterBytesRemoved)?;
         self.restore_meta(sha256, None)
     }
 
@@ -4260,6 +4305,26 @@ impl FsStore {
         moves
     }
 
+    /// Delete every temp file in `blobs/`: a writer killed inside `write_atomic` leaves one that no row,
+    /// pin or reclaim names. Boot only, where the data-dir lock means no writer is running. They are not
+    /// blobs, so they are not counted in what a pass reclaims.
+    fn remove_blob_temp_files(&self) -> io::Result<()> {
+        let mut removed = 0u64;
+        for entry in fs::read_dir(&self.blobs_dir)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")) && remove_leftover_temp(&entry.path()) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: removed {removed} half-written blob file(s) left by an interrupted writer"
+            );
+        }
+        Ok(())
+    }
+
     fn blob_path(&self, sha256: &str) -> PathBuf {
         self.blobs_dir.join(format!("{sha256}.wasm"))
     }
@@ -4332,6 +4397,13 @@ impl Store for FsStore {
         }
         write_atomic(&path, bytes)
     }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
+        // Only this host's workers write into `blobs/` and the root. If the pid was reused by one that is
+        // writing, it loses its rename and reports an error: no file is corrupted.
+        let in_blobs = remove_writer_temp(&self.blobs_dir, pid, |stem| stem.ends_with(".wasm"));
+        let in_root = remove_writer_temp(self.root_dir(), pid, |_| true);
+        in_blobs.and(in_root)
+    }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<Reclaimed> {
         let held: BTreeSet<String> = match tree {
             Some(t) => {
@@ -4369,18 +4441,24 @@ impl Store for FsStore {
                     self.unindex_pin(scope, &sha);
                     return Ok(());
                 };
+                #[cfg(test)]
+                self.blob_gc_hooks.kill_at(ReleaseKillPoint::BeforeUnpin)?;
                 let changed = m.unpin(scope, tree);
+                // The meta (or the reclaim) goes before the index entry, so a death between them leaves an
+                // entry the parent's release visits and clears, never a pinned meta nothing points at.
+                if changed {
+                    if m.reclaimable() {
+                        self.reclaim_locked(&sha, &m, &mut freed)?;
+                    } else {
+                        self.write_meta(&sha, &m)?;
+                    }
+                }
+                #[cfg(test)]
+                self.blob_gc_hooks.kill_at(ReleaseKillPoint::AfterMetaStep)?;
                 if !m.pins.iter().any(|(s, _)| s == scope) {
                     self.unindex_pin(scope, &sha);
                 }
-                if !changed {
-                    return Ok(());
-                }
-                if m.reclaimable() {
-                    self.reclaim_locked(&sha, &m, &mut freed)
-                } else {
-                    self.write_meta(&sha, &m)
-                }
+                Ok(())
             };
             if let Err(e) = step() {
                 first_err.get_or_insert(e);
@@ -4394,10 +4472,11 @@ impl Store for FsStore {
     }
     fn recount_blob_refs(&self) -> io::Result<()> {
         let _guard = self.index_lock()?;
-        self.rebuild_derived_locked(false, true)
+        self.rebuild_derived_locked(false, true, false)
     }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<Reclaimed> {
         let mut freed = Reclaimed::default();
+        self.remove_blob_temp_files()?;
         if self.rebuild_incomplete.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE,
@@ -5579,6 +5658,81 @@ impl FsStore {
 /// (isolation workers, a second host) — the property the rename needs.
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The name `write_atomic` stages a write to `stem` under. The cleanups below recognise a killed writer's
+/// leftover by this shape, so the one format lives here.
+pub(crate) fn temp_file_name(stem: &str, pid: u32, seq: u64) -> String {
+    format!("{stem}.{pid}.{seq}.tmp")
+}
+
+/// The target name and writer pid of a name [`temp_file_name`] produced; `None` for any other name.
+pub(crate) fn parse_temp_file_name(name: &str) -> Option<(&str, u32)> {
+    let mut fields = name.strip_suffix(".tmp")?.rsplitn(3, '.');
+    let (seq, pid, stem) = (fields.next()?, fields.next()?, fields.next()?);
+    let digits = |f: &str| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit());
+    if stem.is_empty() || !digits(seq) || !digits(pid) {
+        return None;
+    }
+    Some((stem, pid.parse().ok()?))
+}
+
+/// Delete a leftover temp file. A failure is a warning: no leftover may stop a boot pass.
+fn remove_leftover_temp(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: cannot remove the leftover temp file {}: {e}",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Remove the regular files in `dir` that a writer of process `pid` staged: the pid field must match whole
+/// and `stem_ok` accepts the target's name. Returns the first error after trying every file.
+fn remove_writer_temp(dir: &Path, pid: u32, stem_ok: impl Fn(&str) -> bool) -> io::Result<()> {
+    let mut first_err = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((stem, writer)) = name.to_str().and_then(parse_temp_file_name) else { continue };
+        if writer != pid || !stem_ok(stem) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+/// Delete every temp file `write_atomic` left directly in the store root (the index, the tallies, the
+/// manifests): a writer killed inside one leaves a copy of the whole file. Boot only, under the data-dir
+/// lock. A warning, never an error.
+fn remove_root_temp_files(root: &Path) {
+    let entries = match fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "warning: cannot scan the store root for leftover temp files: {e}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let is_temp = entry.file_name().to_str().and_then(parse_temp_file_name).is_some();
+        if is_temp && entry.file_type().is_ok_and(|t| t.is_file()) {
+            remove_leftover_temp(&entry.path());
+        }
+    }
+}
+
 /// Write `bytes` to `path` atomically (temp file + rename).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
@@ -5598,11 +5752,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // name removes the whole class independently of any locking, so it also covers the
     // two-hosts case no in-host lock can reach.
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
-    let tmp_name = format!(
-        "{stem}.{}.{}.tmp",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
+    let tmp_name = temp_file_name(stem, std::process::id(), TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     // The temp file stays a sibling of its target: Landlock below ABI 2 refuses a cross-directory rename (#1512).
     let tmp = match path.parent() {
         Some(dir) => dir.join(tmp_name),
