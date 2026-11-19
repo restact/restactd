@@ -1046,15 +1046,18 @@ impl ProcessExecutor {
             }
             return fault();
         }
-        let failed = |f: &crate::compile_cache::lazy::LazyFailure| Answer::Ok {
-            id,
-            fields: serde_json::json!({
+        let failed = |f: &crate::compile_cache::lazy::LazyFailure| {
+            let mut fields = serde_json::json!({
                 "outcome": "failed",
                 "class": crate::compile_cache::lazy::class_name(f.class),
                 "detail": f.detail,
                 "retry_after": f.retry_after,
-            }),
-            tail: std::sync::Arc::from(Vec::new()),
+            });
+            // A refusal for the compiled form's charge says so: the worker answers it as an in-process load does.
+            if f.charge {
+                fields["charge"] = true.into();
+            }
+            Answer::Ok { id, fields, tail: std::sync::Arc::from(Vec::new()) }
         };
         // A charge refusal this executor remembers answers without a compile child, as an in-process load does.
         if let Some(f) = self.inner.remembered_charge(sha) {

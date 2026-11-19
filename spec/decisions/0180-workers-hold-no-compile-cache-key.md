@@ -47,7 +47,8 @@ the cache root, nor the compile-child hand-off (`WireCompile`). The server alone
   under K and sends a K_b copy, within the request deadline. One flight per sha across all exchanges means concurrent workers asking
   for one sha share one compile.
 - **Outcomes (R3).** A compile that produces no component answers `ok:true` with `{outcome: "failed", class, detail, retry_after}` and
-  no entry; a blob the store no longer has answers `{outcome: "missing"}`. The worker maps each to the `InvokeError` the in-process
+  no entry, plus `charge: true` when the refusal is for the compiled form's charge (ADR-0168) and not a compile limit: the worker maps
+  a charge refusal to the in-process `trap` and a limit refusal to `internal`, and the class alone cannot tell them apart; a blob the store no longer has answers `{outcome: "missing"}`. The worker maps each to the `InvokeError` the in-process
   path gives, so the status, code and `Retry-After` match across backends. `detail` is written by the server and names no principal.
 - **No deployment-reference check (R2).** The server does not check that some deployment references the sha (see Alternatives).
 
