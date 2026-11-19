@@ -1033,9 +1033,8 @@ impl ExecCtx {
 
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
     /// The only way a component is compiled (D1).
-    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<crate::compile_cache::Loaded> {
+    fn load_component(&self, bytes: &[u8]) -> Result<crate::compile_cache::Loaded, crate::compile_child::CompileFailure> {
         crate::compile_cache::load_component_under(&self.census, &crate::compile_child::CompileMode::InProcess, self.compile_cache.as_deref(), &self.engine, bytes)
-            .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
     /// The registered runtime for a source media type (ADR-0024), if any.

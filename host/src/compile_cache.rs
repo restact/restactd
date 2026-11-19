@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::wasm_exec::component_charge::{ceiling_detail, Census, CensusPolicy};
+use crate::wasm_exec::component_charge::{ceiling_detail, charged_bytes, Census, CensusPolicy};
 use restact_cwasm::{CacheKey, Fingerprint};
 use rustix::fs::{Mode, OFlags};
 use sha2::{Digest, Sha256};
@@ -643,8 +643,31 @@ pub fn load_component_with(
 }
 
 /// The refusal for a component whose census cannot be read or whose charge is over the ceiling.
-fn charge_failure(policy: &CensusPolicy) -> CompileFailure {
-    CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Charge), detail: ceiling_detail(policy.ceiling), status: None }
+///
+/// `why` is the policy's own refusal text; the measured charge is read back from it for the deploy log line.
+fn charge_failure(policy: &CensusPolicy, why: &str) -> CompileFailure {
+    CompileFailure {
+        class: Class::Refused,
+        reason: Some(crate::compile_child::Refusal::Charge),
+        detail: ceiling_detail(policy.ceiling),
+        status: None,
+        charge: charged_bytes(why),
+    }
+}
+
+/// One warn line for a deploy refused for its compiled form's charge, beside the lazy path's `compile refused:`
+/// line. Every value is host-measured: the content digest, the charge and the ceiling.
+pub(crate) fn log_charge_refusal(ceiling: u64, sha256_hex: &str, f: &CompileFailure) {
+    if f.reason != Some(crate::compile_child::Refusal::Charge) {
+        return;
+    }
+    let charge = f.charge.map_or_else(|| "unmeasured".to_string(), |c| c.to_string());
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_WASM,
+        "compile refused: class={} reason=charge origin=deploy sha256={} charge={charge} ceiling={ceiling}",
+        lazy::class_name(f.class),
+        sha256_hex.get(..12).unwrap_or(sha256_hex)
+    );
 }
 
 /// A failure the host owns: no detail of it reaches the caller.
@@ -669,7 +692,7 @@ fn compile_censused(
     match cache {
         None => {
             let artifact = component.serialize().map_err(|e| host_failure(&format!("could not serialize a component: {e}")))?;
-            let census = policy.check_artifact(&artifact).map_err(|_| charge_failure(policy))?;
+            let census = policy.check_artifact(&artifact).map_err(|e| charge_failure(policy, &e))?;
             Ok((component, census, None))
         }
         Some((cache, digest)) => {
@@ -682,7 +705,7 @@ fn compile_censused(
             });
             match (sealed, census) {
                 (Ok(sealed), Some(census)) => Ok((component, census, Some(sealed))),
-                (Err(restact_cwasm::Error::Refused(_)), _) => Err(charge_failure(policy)),
+                (Err(restact_cwasm::Error::Refused(why)), _) => Err(charge_failure(policy, &why)),
                 (Err(e), _) => Err(host_failure(&format!("could not seal a component: {e}"))),
                 (Ok(_), None) => Err(host_failure("a sealed component carried no census")),
             }
@@ -833,16 +856,16 @@ pub(crate) fn child_compile(
 ) -> Result<Loaded, CompileFailure> {
     let crash = |what: &str| {
         tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
-        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None }
+        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None, charge: None }
     };
     // The tag verified, so an artifact this engine refuses is the upload's shape (the child's engine does not
     // run the pooling allocator's checks), not a host fault (ADR-0164 D6).
     let opened = |e: restact_cwasm::Error| match e {
         restact_cwasm::Error::Artifact(detail) => {
-            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail, status: None }
+            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail, status: None, charge: None }
         }
         // The open's admit refused the sealed census: the parent's own ceiling decides, never the child's.
-        restact_cwasm::Error::Refused(_) => charge_failure(policy),
+        restact_cwasm::Error::Refused(why) => charge_failure(policy, &why),
         other => crash(&other.to_string()),
     };
     let admit = |c: &[u8], n: usize| policy.admit(c, n).map(|_| ());
@@ -1128,7 +1151,7 @@ impl DeployCompiler {
         let remembered = self.negative.lock_safe().get(tuple, std::time::Instant::now());
         if let Some(detail) = remembered {
             charge.arm();
-            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail, status: None }), Some(digest));
+            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail, status: None, charge: None }), Some(digest));
         }
         // Measured here and again after the wait, so the hash and lookup hop and the queue both count against it.
         let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
@@ -1207,6 +1230,7 @@ impl DeployCompiler {
                 if matches!(f.class, Class::Refused | Class::Memory) {
                     self.negative.lock_safe().record_with(tuple, f.class, f.detail.clone(), std::time::Instant::now());
                 }
+                log_charge_refusal(self.census.ceiling, &StoredDigest(digest).hex(), &f);
                 (Resolved::Failed(f), Some(digest))
             }
         }
@@ -1214,7 +1238,7 @@ impl DeployCompiler {
 }
 
 fn crash_failure() -> CompileFailure {
-    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None }
+    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None, charge: None }
 }
 
 /// Debug builds only: a script-driven pause in the deploy's cache-hit hop, so a black-box suite can hold

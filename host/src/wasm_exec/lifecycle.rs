@@ -986,7 +986,10 @@ impl WasmtimeExecutor {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).
                 check_component_count(bytes, self.ctx.max_component_functions).map_err(|(_, e)| e)
                     .map_err(|e| DeployError::invalid_component("", &e))?;
-                self.ctx.load_component(bytes).map_err(|e| DeployError::invalid_component("", &e))?
+                self.ctx.load_component(bytes).map_err(|f| {
+                    crate::compile_cache::log_charge_refusal(self.ctx.census.ceiling, &crate::store::sha256_hex(bytes), &f);
+                    DeployError::invalid_component("", &f.detail)
+                })?
             }
             // The child counts and compiles, so this process parses none of the upload.
             mode @ crate::compile_child::CompileMode::Child(_) => {
@@ -996,7 +999,10 @@ impl WasmtimeExecutor {
                         self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed) || crate::compile_child::reseed_threads_active(),
                     );
                 crate::compile_cache::load_component_under(&self.ctx.census, &mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
-                    .map_err(deploy_error_of)?
+                    .map_err(|f| {
+                        crate::compile_cache::log_charge_refusal(self.ctx.census.ceiling, &crate::store::sha256_hex(bytes), &f);
+                        deploy_error_of(f)
+                    })?
             }
         };
         let imports = self.import_names(&component);
