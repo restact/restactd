@@ -112,7 +112,7 @@ suite() {
 
   say "[$m] Property value inheritance (REST and via a verb)"
   code "[$m] deploy cfg:init (action)"          201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action&$WALL"
-  code "[$m] declare inherit props on cfg"      204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"}]' "$B/v1/cfg:init/props"
+  code "[$m] declare inherit props on cfg"      204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"}]}' "$B/v1/cfg:init/props"
   body "[$m] verb sets theme on cfg -> ok"      "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
   # A never-created instance is ABSENT even though `theme`/`lang` would inherit:
   # existence == own stored data; inheritance only ENRICHES an existing object
@@ -126,7 +126,7 @@ suite() {
   # Via a verb's object capability: an existing object's inherited value is seeded in the
   # snapshot — under process isolation this happens in the worker, proving backend parity.
   code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg/{id}:probe&kind=action&$WALL"
-  code "[$m] declare theme inherit on probe"    204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/cfg/{id}:probe/props"
+  code "[$m] declare theme inherit on probe"    204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}' "$B/v1/cfg/{id}:probe/props"
   # Never-created cfg/5 (its child cfg/5/sub is seeded further down; cfg/5 itself stays empty):
   # no inherited value and no declared default on any surface (restact#539).
   body "[$m] VERB: bound get on absent cfg/5 inherits nothing" '<none>' -X POST --data-binary 'get theme' "$B/v1/cfg/5:probe"
@@ -142,7 +142,7 @@ suite() {
   body "[$m] REST: committed cfg/7 shows the inherited theme" 'blue' -X GET "$B/v1/cfg/7"
   body "[$m] REST: committed cfg/7 holds its own member"      '"note":"x"' -X GET "$B/v1/cfg/7"
   body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/v1/cfg/2:probe"
-  code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/cfg:init/props"
+  code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"g","scope":"shared","inherit":true}]}' "$B/v1/cfg:init/props"
 
   # ADR-0033: object capability shape (properties+children+verbs) + cross-object
   # set-at on BOTH backends — under process isolation these run in the worker,
@@ -160,10 +160,10 @@ suite() {
   body "[$m] GET acc/1 dispatches to :get"      '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
   # An accessor `:get` dispatched for an absent object sees the same absence (restact#539).
   code "[$m] deploy ag:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ag:init&kind=action&$WALL"
-  code "[$m] declare theme inherit on ag:init"  204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/ag:init/props"
+  code "[$m] declare theme inherit on ag:init"  204 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}' "$B/v1/ag:init/props"
   body "[$m] verb sets theme on the ag holder"  "ok" -X POST --data-binary 'set theme green' "$B/v1/ag:init"
   code "[$m] deploy ag/{id}:get (function)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ag/{id}:get&kind=function&$WALL"
-  code "[$m] declare theme inherit on ag :get"  204 -X PUT -H "$JA" -H 'Content-Type: application/json' -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/ag/{id}:get/props"
+  code "[$m] declare theme inherit on ag :get"  204 -X PUT -H "$JA" -H 'Content-Type: application/json' -d '{"dataProperties":[{"name":"theme","inherit":true,"default":"D"}]}' "$B/v1/ag/{id}:get/props"
   code "[$m] PUT ag/10 local data -> 201"       201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/ag/10"
   body "[$m] :get accessor on existing ag/10 inherits theme" 'green' -X GET "$B/v1/ag/10?input=get%20theme"
   body "[$m] :get accessor on absent ag/9 sees nothing inherited" '<none>' -X GET "$B/v1/ag/9?input=get%20theme"
@@ -318,7 +318,7 @@ suite_inherit_auth() {
   local m="$1"
   local A=(-H "Authorization: Bearer $(mint alice)")
   local BOB=(-H "Authorization: Bearer $(mint bob)")
-  local PROPS='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"pv","inherit":true,"acl":{"read":["prop:reader"],"write":["owner"]}}]'
+  local PROPS='{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"pv","inherit":true,"acl":{"read":["prop:reader"],"write":["owner"]}}]}'
 
   say "[$m] Inherited values are gated at the holder (restact#407)"
   code "[$m] alice PUT ih (the holder)"            201 "${A[@]}" -X PUT -H "$JA" -d '{"note":"root"}' "$B/v1/ih"
@@ -346,7 +346,7 @@ suite_inherit_auth() {
 
   # An attacker-chosen declaration on bob's own child.
   code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
-  code  "[$m] bob declares sec read:[public] on ih/8"   204 "${BOB[@]}" -X PUT -H "$JA" -d '[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ih/8:steal/props"
+  code  "[$m] bob declares sec read:[public] on ih/8"   204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/v1/ih/8:steal/props"
   code  "[$m] bob: steal verb call succeeds (vacuity)"  200 "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/8:steal"
   nbody "[$m] bob: steal verb's bound get sec"           'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/8:steal"
   nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/v1/ih/8"

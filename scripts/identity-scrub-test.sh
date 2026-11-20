@@ -195,11 +195,11 @@ matrix() {
   code "[$p] pw/1 (writable)" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pw/1"
   code "[$p] gv anchor" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/gv"
   deploy "$OT" "dd:decl" action text/javascript "$JS_NOP" '&exec=public'
-  code "[$p] declare dd props" 204 "${O[@]}" -X PUT "${J[@]}" --data '[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]' "$B/v1/dd:decl/props"
+  code "[$p] declare dd props" 204 "${O[@]}" -X PUT "${J[@]}" --data '{"dataProperties":[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]}' "$B/v1/dd:decl/props"
   code "[$p] dd/1" 201 "${O[@]}" -X PUT "${J[@]}" --data "{\"editor\":\"$OWN\",\"\$policy\":{\"read\":[\"public\"],\"write\":[\"public\"]}}" "$B/v1/dd/1"
   code "[$p] fp/1 (owner-write, one declared property)" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"pk":"orig","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/fp/1"
   deploy "$OT" "fp:decl" action text/javascript "$JS_NOP" '&exec=public'
-  code "[$p] declare fp props" 204 "${O[@]}" -X PUT "${J[@]}" --data '[{"name":"pk","acl":{"read":["public"],"write":["public"]}}]' "$B/v1/fp:decl/props"
+  code "[$p] declare fp props" 204 "${O[@]}" -X PUT "${J[@]}" --data '{"dataProperties":[{"name":"pk","acl":{"read":["public"],"write":["public"]}}]}' "$B/v1/fp:decl/props"
   deploy "$OT" "dd/{id}:bound" action text/javascript "$JS_BDD" '&exec=public'
   deploy "$OT" "fp/{id}:bound" action text/javascript "$JS_BFP" '&exec=public'
   deploy "$OT" "ex/{id}:locked" function text/javascript "$JS_NOP"          # execute defaults to owner-only
