@@ -253,8 +253,8 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   merge), not a blob.
 - A store error while reading a binary value is never a `404`. An error reading the object's
   attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
-  read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
-  check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
+  read"). A `$blob` reference whose bytes the store does not have, whose bytes fail the content-hash
+  check, or whose stored size is over `RESTACT_MAX_BLOB_BYTES`, is `500` (`internal`, "the stored value is damaged"); the hash or the size and the store error are logged
   with the escaped path, never sent. A read that loses the race with an overwrite of the same object
   (the old bytes were reclaimed between reading the attributes and the bytes) reads the object again;
   after three lost races it answers `503` (`unavailable`, with the fixed read message above; a

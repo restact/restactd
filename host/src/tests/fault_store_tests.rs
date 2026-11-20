@@ -305,7 +305,7 @@ impl Store for FaultStore {
     fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
     fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
     fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
         self.blob_reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_blob.lock().unwrap().contains(a) {
             self.injected.fetch_add(1, Ordering::SeqCst);
@@ -317,9 +317,9 @@ impl Store for FaultStore {
         }
         if self.hide_blob.lock().unwrap().contains(a) {
             self.injected.fetch_add(1, Ordering::SeqCst);
-            return Ok(None);
+            return Ok(crate::store::BlobRead::Missing);
         }
-        let r = self.inner.get_blob(a);
+        let r = self.inner.get_blob_bounded(a, max);
         let hook = self.after_blob.lock().unwrap().take();
         if let Some(f) = hook { f(); }
         r

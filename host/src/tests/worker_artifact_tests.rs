@@ -19,6 +19,7 @@
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::tests::BlobUnbounded;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -241,7 +242,7 @@ fn a_worker_never_compiles_or_stores_a_component() {
     let w = s.worker(s.store.clone(), ask);
     let other = wat_unique(903);
     assert!(w.deploy("wa-never:run", &other, opts()).is_err(), "a deploy compiles, which a worker does not");
-    assert_eq!(s.store.get_blob(&crate::store::sha256_hex(&other)).unwrap(), None, "and stores nothing");
+    assert_eq!(s.store.blob_unbounded(&crate::store::sha256_hex(&other)).unwrap(), None, "and stores nothing");
     assert_eq!(calls.load(Ordering::SeqCst), 0, "a deploy asks the parent for nothing");
 }
 

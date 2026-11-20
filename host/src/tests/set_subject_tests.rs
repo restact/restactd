@@ -27,18 +27,35 @@ use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::test_support::pw;
 use crate::wasm_exec::WasmtimeExecutor;
 
-const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
+pub(crate) const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
-const PY_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
+pub(crate) const PY_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
 
-const ANON_RW: &str = r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#;
-const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+pub(crate) const ANON_RW: &str = r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#;
+pub(crate) const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
-fn root_path(rel: &str) -> std::path::PathBuf {
+/// The scope a caller carries to let a verb store their real subject.
+pub(crate) const CONSENT_SCOPE: &str = "identity:disclose";
+
+fn consenting(sub: &str) -> String {
+    crate::tests::grants_tests::token_with(sub, json!({"scope": CONSENT_SCOPE}))
+}
+
+/// An executor whose host discloses real subjects (no identity key, no pairwise values).
+fn disclosing_executor(store: &Arc<dyn Store>) -> WasmtimeExecutor {
+    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let key = crate::page_token::server_key(store.as_ref()).expect("page-token key");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/test-compile-cache").to_string();
+    let cache = crate::compile_cache::CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())).ok().flatten();
+    let ic = crate::identity::IdentityConfig { key: None, disclose_real: true, claims: Vec::new() };
+    WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker, cache, key, ic, crate::wasi_limits::WasiLimits::default(), crate::wasm_exec::component_charge::default_bound()).expect("executor")
+}
+
+pub(crate) fn root_path(rel: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
-fn have_probe() -> Option<Vec<u8>> {
+pub(crate) fn have_probe() -> Option<Vec<u8>> {
     let b = std::fs::read(root_path(PROBE_REL)).ok();
     if b.is_none() {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
@@ -46,7 +63,7 @@ fn have_probe() -> Option<Vec<u8>> {
     b
 }
 
-fn have_runner() -> Option<String> {
+pub(crate) fn have_runner() -> Option<String> {
     let p = root_path(RUNNER_REL);
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
@@ -61,13 +78,15 @@ fn have_runner() -> Option<String> {
 // ---- the fixture ---------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]
-struct Cfg {
-    atomic: bool,
-    governed: bool,
+pub(crate) struct Cfg {
+    pub(crate) atomic: bool,
+    pub(crate) governed: bool,
     /// ADR-0094 connector prefix `ws/{ws}/connectors`.
-    connector: bool,
+    pub(crate) connector: bool,
     /// ADR-0087 secrets mount pattern `ws/{ws}/secrets/{name}`.
-    mount: bool,
+    pub(crate) mount: bool,
+    /// `RESTACT_IDENTITY_DISCLOSE_REAL=1`: verbs read and write real subjects.
+    pub(crate) disclose: bool,
 }
 
 impl Cfg {
@@ -76,36 +95,41 @@ impl Cfg {
     }
 }
 
-enum Where {
+pub(crate) enum Where {
     Store(Arc<dyn Store>),
     /// `RESTACT_ISOLATION=process`: the real host binary as the worker, over an `FsStore`.
     /// The object-count cap of the worker's store, if any.
     Process(Option<u64>),
 }
 
-struct Resp {
-    status: StatusCode,
-    text: String,
+pub(crate) struct Resp {
+    pub(crate) status: StatusCode,
+    pub(crate) text: String,
 }
 
-struct Fx {
-    st: Arc<AppState>,
-    store: Arc<dyn Store>,
-    bus: Arc<EventBus>,
-    root: String,
-    alice_s: String,
-    bob_s: String,
-    carol_s: String,
-    alice: String,
-    bob: String,
-    carol: String,
+pub(crate) struct Fx {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) bus: Arc<EventBus>,
+    pub(crate) root: String,
+    /// alice, bob and carol hold the consent scope; eve and fay do not.
+    pub(crate) alice_s: String,
+    pub(crate) bob_s: String,
+    pub(crate) carol_s: String,
+    pub(crate) eve_s: String,
+    pub(crate) fay_s: String,
+    pub(crate) alice: String,
+    pub(crate) bob: String,
+    pub(crate) carol: String,
+    pub(crate) eve: String,
+    pub(crate) fay: String,
     _dir: Option<tempfile::TempDir>,
     /// Keeps a backend's data directory alive for the fixture's life.
-    _guard: Option<Box<dyn std::any::Any>>,
+    pub(crate) _guard: Option<Box<dyn std::any::Any>>,
 }
 
 /// `(code, message)` of an `ERR:<code>:<message>` line; `(line, "")` for any other line.
-fn split(line: &str) -> (String, String) {
+pub(crate) fn split(line: &str) -> (String, String) {
     match line.strip_prefix("ERR:") {
         Some(r) => {
             let (c, m) = r.split_once(':').unwrap_or((r, ""));
@@ -115,12 +139,12 @@ fn split(line: &str) -> (String, String) {
     }
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 impl Fx {
-    async fn build(probe: &[u8], runner: &str, w: Where, cfg: Cfg) -> Option<Fx> {
+    pub(crate) async fn build(probe: &[u8], runner: &str, w: Where, cfg: Cfg) -> Option<Fx> {
         let (store, dir, process_exe): (Arc<dyn Store>, Option<tempfile::TempDir>, Option<std::path::PathBuf>) = match w {
             Where::Store(s) => (s, None, None),
             Where::Process(cap) => {
@@ -135,7 +159,7 @@ impl Fx {
                 (s, Some(d), Some(host))
             }
         };
-        let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let mut inner = if cfg.disclose { disclosing_executor(&store) } else { WasmtimeExecutor::new(store.clone()).expect("executor") };
         inner.set_atomic_invocation(cfg.atomic);
         inner.set_governed_creation(cfg.governed);
         if cfg.connector {
@@ -160,13 +184,18 @@ impl Fx {
         let st = Arc::new(st);
         crate::bootstrap::bootstrap_js_runner(&st, runner);
         let tag: String = uniq("ss").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        let (alice_s, bob_s, carol_s) = (uniq("alice"), uniq("bob"), uniq("carol"));
-        let fx = Fx { st, store, bus, root: format!("ss{tag}"), alice: token(&alice_s), bob: token(&bob_s), carol: token(&carol_s), alice_s, bob_s, carol_s, _dir: dir, _guard: None };
+        let (alice_s, bob_s, carol_s, eve_s, fay_s) = (uniq("alice"), uniq("bob"), uniq("carol"), uniq("eve"), uniq("fay"));
+        let fx = Fx {
+            st, store, bus, root: format!("ss{tag}"),
+            alice: consenting(&alice_s), bob: consenting(&bob_s), carol: consenting(&carol_s), eve: token(&eve_s), fay: token(&fay_s),
+            alice_s, bob_s, carol_s, eve_s, fay_s, _dir: dir, _guard: None,
+        };
         for (verb, kind, extra) in [
             ("run", "action", "&object=allow"),
             ("frun", "function", "&object=allow"),
             ("nogrant", "action", "&object=deny"),
             ("owner", "action", "&object=allow&runs_as=owner"),
+            ("ownerc", "action", "&object=allow&runs_as=owner&calls=*:run"),
         ] {
             let q = format!("verb={}/{{id}}:{verb}&kind={kind}&exec=public&wall_ms=30000{extra}", fx.root);
             let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("application/wasm"), probe.to_vec()).await;
@@ -183,16 +212,16 @@ impl Fx {
         Some(fx)
     }
 
-    fn p(&self, rest: &str) -> String {
+    pub(crate) fn p(&self, rest: &str) -> String {
         format!("{}/{rest}", self.root)
     }
 
     /// Outside the hooked `{root}/{id}` pattern, so a hook's own write fires no hook.
-    fn log(&self) -> String {
+    pub(crate) fn log(&self) -> String {
         format!("{}log/runs", self.root)
     }
 
-    async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: Vec<u8>) -> Resp {
+    pub(crate) async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: Vec<u8>) -> Resp {
         let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -206,19 +235,19 @@ impl Fx {
         Resp { status, text: String::from_utf8_lossy(&bytes).to_string() }
     }
 
-    async fn put_json(&self, path: &str, body: &str) {
+    pub(crate) async fn put_json(&self, path: &str, body: &str) {
         let r = self.call("PUT", path, Some(&self.alice), Some("application/json"), body.as_bytes().to_vec()).await;
         assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.text);
     }
 
     /// An object alice owns, with this policy and members.
-    async fn seed(&self, path: &str, policy: &str, members: Value) {
+    pub(crate) async fn seed(&self, path: &str, policy: &str, members: Value) {
         let mut m = members;
         m["$policy"] = serde_json::from_str(policy).expect("policy json");
         self.put_json(path, &m.to_string()).await;
     }
 
-    async fn hooks(&self) {
+    pub(crate) async fn hooks(&self) {
         let log = self.log();
         self.put_json(&log, r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
         for (hook, prefix) in [("onCreate", "c_"), ("onChange", "h_")] {
@@ -232,7 +261,7 @@ impl Fx {
     }
 
     /// The raw answer of one invocation: a function is a GET with the input in the query, an action a POST.
-    async fn run_raw(&self, who: Option<&str>, verb: &str, path: &str, ops: &str) -> Resp {
+    pub(crate) async fn run_raw(&self, who: Option<&str>, verb: &str, path: &str, ops: &str) -> Resp {
         let input = format!("multi\n{ops}");
         if verb == "frun" {
             self.call("GET", &format!("{path}:{verb}?input={}", enc(&input)), who, None, Vec::new()).await
@@ -242,26 +271,26 @@ impl Fx {
     }
 
     /// One answer line per command; the invocation itself must succeed.
-    async fn run(&self, who: Option<&str>, verb: &str, path: &str, ops: &str) -> Vec<String> {
+    pub(crate) async fn run(&self, who: Option<&str>, verb: &str, path: &str, ops: &str) -> Vec<String> {
         let r = self.run_raw(who, verb, path, ops).await;
         assert_eq!(r.status, StatusCode::OK, "invoke {path}:{verb}: {}\nops:\n{ops}", r.text);
         r.text.lines().map(String::from).collect()
     }
 
-    async fn get(&self, who: &str, path: &str) -> Resp {
+    pub(crate) async fn get(&self, who: &str, path: &str) -> Resp {
         self.call("GET", path, Some(who), None, Vec::new()).await
     }
 
-    fn attrs(&self, path: &str) -> Attrs {
+    pub(crate) fn attrs(&self, path: &str) -> Attrs {
         self.store.get_attrs(path).unwrap_or_default()
     }
 
-    fn event_names(&self, path: &str) -> Vec<String> {
+    pub(crate) fn event_names(&self, path: &str) -> Vec<String> {
         self.bus.subscribe(path, 0).0.iter().map(|e| e.name.clone()).collect()
     }
 
     /// `(onCreate, onChange)` hook runs for `path`.
-    async fn runs(&self, path: &str) -> (u64, u64) {
+    pub(crate) async fn runs(&self, path: &str) -> (u64, u64) {
         let r = self.get(&self.alice, &self.log()).await;
         let log: Value = serde_json::from_str(&r.text).unwrap_or(Value::Null);
         let key = path.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -270,25 +299,25 @@ impl Fx {
     }
 
     /// Events on the topic and hook runs so far; compare two of these to see what happened between.
-    async fn mark(&self, path: &str) -> (usize, (u64, u64)) {
+    pub(crate) async fn mark(&self, path: &str) -> (usize, (u64, u64)) {
         (self.event_names(path).len(), self.runs(path).await)
     }
 
     /// The value of `for` as the owner reads it over the data plane.
-    async fn for_of(&self, path: &str) -> Option<String> {
+    pub(crate) async fn for_of(&self, path: &str) -> Option<String> {
         let r = self.get(&self.alice, path).await;
         let v: Value = serde_json::from_str(&r.text).unwrap_or(Value::Null);
         v["for"].as_str().map(String::from)
     }
 
     /// A policy that lets `prop:for` read and `bob` write.
-    fn prop_for_policy(&self) -> String {
+    pub(crate) fn prop_for_policy(&self) -> String {
         format!(r#"{{"read":["owner","prop:for"],"write":["owner","sub:{}"],"delete":["owner"]}}"#, self.bob_s)
     }
 }
 
 /// Every lane the Wasm cells run in: each store backend in process, or the process-isolated worker.
-async fn lanes(probe: &[u8], runner: &str, process: bool, cfg: Cfg) -> Vec<(String, Fx)> {
+pub(crate) async fn lanes(probe: &[u8], runner: &str, process: bool, cfg: Cfg) -> Vec<(String, Fx)> {
     let mut out = Vec::new();
     if process {
         if let Some(fx) = Fx::build(probe, runner, Where::Process(None), cfg).await {
@@ -305,7 +334,7 @@ async fn lanes(probe: &[u8], runner: &str, process: bool, cfg: Cfg) -> Vec<(Stri
     out
 }
 
-fn refused(r: &Resp) -> bool {
+pub(crate) fn refused(r: &Resp) -> bool {
     !r.status.is_success()
 }
 
@@ -475,8 +504,8 @@ async fn set_subject_behaviour_under_process_isolation() {
 
 // ---- JavaScript and Python -----------------------------------------------------------------------
 
-const JS_SRC: &str = "function invoke(i){ try { obj.setSubject('for'); return 'ok'; } catch(e){ return 'ERR:'+String(e); } }";
-const PY_SRC: &str = "def invoke(i):\n    try:\n        obj.set_subject('for')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
+pub(crate) const JS_SRC: &str = "function invoke(i){ try { obj.setSubject('for'); return 'ok'; } catch(e){ return 'ERR:'+String(e); } }";
+pub(crate) const PY_SRC: &str = "def invoke(i):\n    try:\n        obj.set_subject('for')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn set_subject_javascript_and_python_write_the_real_subject() {

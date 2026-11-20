@@ -8,6 +8,7 @@ summary: >-
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): binary values are now reference counted and deleted when nothing references them, so the blob store is no longer write-once.
 Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): a binary write fires onCreate or onChange and publishes the lifecycle event.
 Amended by [ADR-0160](0160-verb-tier-binary-write.md): a compiled verb writes a binary value with set-bytes and set-bytes-at (feature object-binary-write), the verb-tier write this ADR left out of scope.
+Amended 2026-11-19 (restactd#1690): `RESTACT_MAX_BLOB_BYTES` bounds a read of the stored value as well as a write. A stored value over it is not read: it answers the damaged-value `500` and the log names its size. Lowering the cap makes values stored above it unreadable until the cap is raised; nothing is deleted. Every blob read is bounded by its class, a verb component or runner at 10 MiB, a script source at 256 KiB, and a binary value at this cap, and a stored blob over its bound is treated as a corrupt one. The store read the Decision names as `get_blob` is now `get_blob_bounded`.
 
 
 ## Context

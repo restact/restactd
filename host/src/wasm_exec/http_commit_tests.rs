@@ -729,7 +729,7 @@ fn the_http_compose_refusal_is_decided_on_the_resolved_record() {
             &p,
             &p,
             &None,
-            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), edge: None, under_http },
+            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), edge: None, under_http, owner_chain: false },
             resolved,
             None,
         )

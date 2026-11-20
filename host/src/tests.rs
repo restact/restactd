@@ -328,6 +328,9 @@ pub(crate) mod compile_cache_tests;
 // The secrets-mount DELETE is one critical section (restact#584).
 #[cfg(test)]
 pub(crate) mod secret_mount_lock_tests;
+/// restactd#1690: blob reads are bounded by their class ceiling.
+#[cfg(test)]
+pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
@@ -403,6 +406,9 @@ pub(crate) mod confine_tests;
 #[cfg(test)]
 pub(crate) mod identity_key_tests;
 
+/// ADR-0181: `set-subject` needs the caller's consent unless the frame is on an owner-rooted chain.
+#[cfg(test)]
+pub(crate) mod set_subject_consent_tests;
 /// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
 #[cfg(test)]
 pub(crate) mod set_subject_tests;
@@ -414,3 +420,21 @@ pub(crate) mod sse_event_gate_tests;
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]
 pub(crate) mod frames_tests;
+
+/// A stored blob read with no bound, for tests that inspect what a store holds. Production reads always pass a
+/// class ceiling, so this exists only here.
+#[cfg(test)]
+pub(crate) trait BlobUnbounded {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>>;
+}
+
+#[cfg(test)]
+impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(match self.get_blob_bounded(sha256, u64::MAX)? {
+            crate::store::BlobRead::Found(b) => Some(b),
+            crate::store::BlobRead::Missing => None,
+            crate::store::BlobRead::TooLarge { .. } => unreachable!("no blob exceeds u64::MAX"),
+        })
+    }
+}

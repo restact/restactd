@@ -294,11 +294,11 @@ H6 and H12 depend on measured figures. They are in `examples/wasm-runner/calibra
 The release build of the pair (`pair_sha256`), the one a host pins:
 
 ```text
-4a08d35c78ab911e4758f540b20ea556d4838a938ce6f385c59acb9ed1e42b51  wasm_compiler.wasm
-0d783b62fce866d69a65dc2ae34bb14f099cdf95f23e8df1d58fc7c4b832d39a  wasm_runner.wasm
+373196c8a0f5bae230ed51ea947dc78321bf43b2004104066681fd7cb02f8419  wasm_compiler.wasm
+b18f26bbebb5a0cb82ba202068fb03efdd64409613ca73bfe549822f2ba8b730  wasm_runner.wasm
 ```
 
-The runs measured more than one build (`pair_check`): run1,run2 on aa2e7355/23c72244; run3,w1,w2 on ec07f886/23c72244. The local build is compiler `ec07f8865d2342a87f8f597595cf47a6c13b4cb48a50352e14e64e9c46ccfe06`, runner `23c7224467e45dcc3d89d707260a8a239ad91907c41fa77eeeab86c03d79bf99`; the native and Node runs (`measured_pair_sha256_ab`) are compiler `aa2e7355bc49ebc30b8722f0e9b1ebf7d87706213abaf579ec10b8342bbe69c2`, runner `23c7224467e45dcc3d89d707260a8a239ad91907c41fa77eeeab86c03d79bf99`. Each embeds its checkout path, so builds of the same source differ in bytes.
+Every figure was measured on that pair.
 <!-- calibration:end builds -->
 
 Seven anchor points re-measured on the local and the release pair (`anchors`) agree with the full run: every peak to the 64 KiB page, every time within the rule below. They bridge builds at those seven points, not elsewhere.
@@ -306,7 +306,7 @@ Seven anchor points re-measured on the local and the release pair (`anchors`) ag
 <!-- calibration:begin versions -->
 |  | Version |
 |---|---|
-| Wasmtime (native) | 50.0.1 |
+| Wasmtime (native) | 50.0.2 |
 | Node | v22.23.4 (V8 12.4) |
 | jco, preview2-shim | 1.41.0, 0.31.0 |
 | workerd | 1.20261108.1, compatibility date 2026-11-01 |
@@ -321,9 +321,8 @@ Each figure is the lower of two runs that agree: within 10%, or within 10 ms whe
 
 <!-- calibration:begin agreement -->
 - Peaks agree to the 64 KiB page across runs, bar 1 Node point (`agreement`).
-- On workerd the peak equals the native figure at 66 of 66 points both ran (`workerd.validate_vs_native_pages`).
-- On Node it runs from 0.8 MiB lower (py_runner) to 6.8 MiB higher (code-heavy 4 MiB: 75.5 MiB against 68.7 MiB) than native; the cause is not established.
-- Unresolved after the third run: `empty_funcs_escaped x16384`, `node-validate/14/cold_ms` (15.0 s, 13.5 s, 11.0 s).
+- On workerd the peak equals the native figure at 65 of 66 points both ran (`workerd.validate_vs_native_pages`).
+- On Node it runs from 0.9 MiB lower (py_runner) to 0.1 MiB higher (code-heavy 256 KiB: 6.6 MiB against 6.5 MiB) than native; the cause is not established.
 <!-- calibration:end agreement -->
 
 ### Compiling ordinary code
@@ -333,16 +332,16 @@ VALIDATE on the compiler build, against component size. The code-heavy component
 <!-- calibration:begin validate -->
 | Component | Bytes | Functions | Peak | Native | Node | workerd |
 |---|---:|---:|---:|---:|---:|---:|
-| code-heavy 64 KiB | 65,037 | 87 | 3.1 MiB | 119 ms | 180 ms | 167 ms |
-| code-heavy 256 KiB | 261,512 | 345 | 6.5 MiB | 480 ms | 627 ms | 595 ms |
-| code-heavy 512 KiB | 522,898 | 690 | 11.1 MiB | 932 ms | 1.20 s | 1.15 s |
-| code-heavy 1 MiB | 1,048,750 | 1,378 | 20.2 MiB | 1.87 s | 2.41 s | 2.26 s |
-| code-heavy 2 MiB | 2,098,637 | 2,755 | 38.4 MiB | 3.75 s | 4.75 s | 4.50 s |
-| code-heavy 4 MiB | 4,203,401 | 5,510 | 68.7 MiB | 7.64 s | 9.57 s | 8.97 s |
-| code-heavy 8 MiB | 8,407,321 | 11,018 | 135.3 MiB | 15.2 s | 19.8 s | 17.9 s |
-| code-heavy 10 MiB | 10,412,966 | 13,638 | 159 MiB | 18.6 s | 24.6 s | 22.5 s |
-| js_runner | 989,855 | 2,214 | 35.6 MiB | 2.26 s | 3.25 s | 3.11 s |
-| py_runner | 5,894,917 | 7,698 | 146.9 MiB | 10.7 s | 13.3 s | 12.8 s |
+| code-heavy 64 KiB | 65,037 | 87 | 3.1 MiB | 118 ms | 177 ms | 161 ms |
+| code-heavy 256 KiB | 261,512 | 345 | 6.5 MiB | 474 ms | 612 ms | 576 ms |
+| code-heavy 512 KiB | 522,898 | 690 | 11.1 MiB | 936 ms | 1.18 s | 1.11 s |
+| code-heavy 1 MiB | 1,048,750 | 1,378 | 20.2 MiB | 1.86 s | 2.35 s | 2.20 s |
+| code-heavy 2 MiB | 2,098,637 | 2,755 | 38.4 MiB | 3.73 s | 4.68 s | 4.40 s |
+| code-heavy 4 MiB | 4,203,401 | 5,510 | 68.8 MiB | 7.46 s | 9.42 s | 8.80 s |
+| code-heavy 8 MiB | 8,407,321 | 11,018 | 135.2 MiB | 15.0 s | 19.4 s | 17.5 s |
+| code-heavy 10 MiB | 10,412,966 | 13,638 | 159 MiB | 18.5 s | 23.9 s | 22.0 s |
+| js_runner | 1,014,671 | 2,285 | 36.1 MiB | 2.31 s | 3.27 s | 3.05 s |
+| py_runner | 5,904,767 | 7,716 | 147.1 MiB | 10.3 s | 12.8 s | 12.2 s |
 <!-- calibration:end validate -->
 
 <!-- calibration:begin tenmib -->
@@ -354,10 +353,10 @@ Components made of many small functions, where the function count rather than th
 <!-- calibration:begin perfunction -->
 | Component | Bytes | Functions | Peak | Native | Outcome |
 |---|---:|---:|---:|---:|---|
-| 49,992 empty functions | 200,301 | 49,994 | 214.5 MiB | 5.13 s | accepted |
+| 49,992 empty functions | 200,301 | 49,994 | 214.5 MiB | 4.93 s | accepted |
 | 49,993 empty functions | 200,305 | 49,995 |  |  | refused before compiling, over 50,000 units |
-| 32,753 empty escaped functions | 213,102 | 32,755 | 288.3 MiB | 6.71 s | accepted |
-| 49,992 empty escaped functions | 333,775 | 49,994 | 428.9 MiB | 10.0 s | refused after compiling, instance state over 1 MiB |
+| 32,753 empty escaped functions | 213,102 | 32,755 | 288.3 MiB | 6.47 s | accepted |
+| 49,992 empty escaped functions | 333,775 | 49,994 | 428.9 MiB | 9.82 s | refused after compiling, instance state over 1 MiB |
 <!-- calibration:end perfunction -->
 
 The fitted lines, over the ordinary-code points above and the function-dense points (`fits`):
@@ -366,11 +365,11 @@ The fitted lines, over the ordinary-code points above and the function-dense poi
 ```text
 peak = a + b x bytes + f x functions
 a = 1.69 MiB                 (the trivial verb; 1,769,472 bytes)
-b = 36.0 bytes per byte      (fits.peak_bytes.b_bound_bytes_per_byte; 23.2 over the code-heavy points alone)
+b = 35.6 bytes per byte      (fits.peak_bytes.b_bound_bytes_per_byte; 23.2 over the code-heavy points alone)
 f = 4.4 KiB per function     (plain), 9.0 KiB (escaped); fits.peak_bytes.f_bytes_per_function
 
 time = c + d x size
-c = 1.5 ms
+c = 1.7 ms
 d = 0.0023 ms per byte       (fits.time_ms.d_bound_ms_per_byte; 0.0018 over the code-heavy points alone), 0.10 ms per plain function, 0.20 ms per escaped function
 ```
 <!-- calibration:end fit -->
@@ -382,17 +381,17 @@ Every other measured shape the compiler accepts goes past the line. The worst ra
 
 | Shape | Bytes per byte | At |
 |---|---:|---|
-| `tables_hostile` | 782,450 | tables_hostile x100, 2,337 bytes, 1,745.6 MiB |
-| `nested_br_table_one` | 28,136 | nested_br_table_one depth 25000, 133,834 bytes, 3,592.8 MiB |
+| `tables_hostile` | at least 458,696 | tables_hostile x100, 2,337 bytes, at least 1,024 MiB (restactd's compile child: 1,408.7 MiB) |
 | `nested_br_table` | 15,736 | nested_br_table 64 KiB, 65,511 bytes, 984.8 MiB |
+| `nested_br_table_one` | at least 14,252 | nested_br_table_one depth 15000, 75,216 bytes, at least 1,024 MiB (restactd's compile child: 1,299.6 MiB) |
 | `data_segments` | 3,904 | 30k data segments x1, 180,331 bytes, 673.1 MiB |
 | `memories_one_module` | 2,913 | memories_one_module 64 KiB, 64,938 bytes, 182.1 MiB |
-| `table_filled` | 1,628 | table_filled 2 MiB, 2,097,160 bytes, 3,256.8 MiB |
 | `empty_funcs_escaped` | 1,568 | empty_funcs_escaped x16384, 98,519 bytes, 149 MiB |
 | `escaped_funcs` | 1,410 | escaped functions x1, largest accepted, 213,101 bytes, 288.3 MiB |
 | `empty_funcs` | 1,159 | empty_funcs x16384, 65,869 bytes, 74.5 MiB |
 | `instance_tree` | 807 | instance_tree depth 10, 975 bytes, 2.4 MiB |
-| `adapters_opaque_alias` | 718 | adapters_opaque_alias 64 KiB, 65,127 bytes, 46.3 MiB |
+| `adapters_opaque_alias` | 708 | adapters_opaque_alias 64 KiB, 65,127 bytes, 45.7 MiB |
+| `table_filled` | at least 511 | table_filled 2 MiB, 2,097,160 bytes, at least 1,024 MiB (restactd's compile child: >8 GiB (capped)) |
 | `live_values` | 480 | live_values 8 KiB, 8,189 bytes, 5.4 MiB |
 | `adapters_latin1_wide` | 314 | adapters_latin1_wide 64 KiB, 65,304 bytes, 21.3 MiB |
 | `memories_many_modules` | 149 | memories_many_modules 256 KiB, 260,820 bytes, 38.8 MiB |
@@ -413,20 +412,20 @@ Some components cost far more than their size. `nested_br_table_one` is one func
 <!-- calibration:begin nesting -->
 | Depth | Bytes | Peak | Native time |
 |---:|---:|---:|---:|
-| 2,000 | 10,213 | 25.4 MiB | 27 ms |
-| 5,000 | 25,216 | 148.1 MiB | 107 ms |
-| 10,000 | 50,216 | 580.9 MiB | 370 ms |
-| 15,000 | 75,216 | 1,296.8 MiB | 747 ms |
-| 20,000 | 103,834 | 2,304.6 MiB | 1.27 s |
-| 25,000 | 133,834 | 3,592.8 MiB | 1.84 s |
+| 2,000 | 10,213 | 25.4 MiB | 26 ms |
+| 5,000 | 25,216 | 148.1 MiB | 100 ms |
+| 10,000 | 50,216 | 580.9 MiB | 332 ms |
+| 15,000 | 75,216 | refused at the maximum, above 1,024 MiB (restactd's compile child: 1,299.6 MiB) | 466 ms |
+| 20,000 | 103,834 | refused at the maximum, above 1,024 MiB (restactd's compile child: 2,303.1 MiB) | 472 ms |
+| 25,000 | 133,834 | refused at the maximum, above 1,024 MiB (restactd's compile child: 3,593.5 MiB) | 471 ms |
 <!-- calibration:end nesting -->
 
 <!-- calibration:begin nestingfacts -->
-- The peak grows with the square of the nesting depth, about 6.03 bytes times depth squared at the deepest point; a size cap holds it only on the sizes measured.
-- `nested_br_table` (a few functions): 4 KiB 5.4 MiB, 8 KiB 16.9 MiB, 16 KiB 63 MiB, 32 KiB 247.4 MiB, 64 KiB 984.8 MiB, 256 KiB 2,339.1 MiB, 512 KiB 2,339.8 MiB, 1 MiB 2,340.9 MiB, 2 MiB 2,343.3 MiB.
-- A native compile child on the same Wasmtime with restactd's engine configuration (not the compile-child binary) stays within 1.97% of those peaks at the 11 nesting points that have a native figure; `nested_br_table 4 KiB`, `nested_br_table 8 KiB`, `nested_br_table 16 KiB`, `nested_br_table_one depth 2000` have none.
-- Peaks above 1024 MiB, the default of restactd's compile memory ceiling: 10, of which the compiler accepts 7 (`nested_br_table 256 KiB`, `nested_br_table 512 KiB`, `nested_br_table 1 MiB`, `nested_br_table 2 MiB`, `nested_br_table_one depth 15000`, `nested_br_table_one depth 20000`, `nested_br_table_one depth 25000`) and refuses after compiling 3 (`memories_one_module 512 KiB`, `table_filled 2 MiB`, `tables_hostile x100`).
-- The largest need measured is `table_filled 2 MiB`: it reached 3,256.8 MiB and was refused its next growth at the 4 GiB limit of a wasm32 memory.
+- The peak grows with the square of the nesting depth, about 6.03 bytes times depth squared at the deepest point, as restactd's compile child measured it (the compiler was stopped at its maximum there); a size cap holds it only on the sizes measured.
+- `nested_br_table` (a few functions): 4 KiB 5.4 MiB, 8 KiB 16.9 MiB, 16 KiB 63 MiB, 32 KiB 247.4 MiB, 64 KiB 984.8 MiB, 256 KiB refused at the maximum, 512 KiB refused at the maximum, 1 MiB refused at the maximum, 2 MiB refused at the maximum.
+- A native compile child on the same Wasmtime with restactd's engine configuration (not the compile-child binary) stays within 2.03% of those peaks at the 4 nesting points the compiler completed that have a native figure; `nested_br_table 4 KiB`, `nested_br_table 8 KiB`, `nested_br_table 16 KiB`, `nested_br_table_one depth 2000` have none. The 7 points the compiler refused at its maximum have a native figure but no compiler peak to compare it with: `nested_br_table 256 KiB`, `nested_br_table 512 KiB`, `nested_br_table 1 MiB`, `nested_br_table 2 MiB`, `nested_br_table_one depth 15000`, `nested_br_table_one depth 20000`, `nested_br_table_one depth 25000`.
+- Peaks above 1024 MiB, the default of restactd's compile memory ceiling: 10, of which the compiler accepts none and refuses after compiling none and refuses at its declared maximum 10 (`nested_br_table 256 KiB` (restactd's compile child: 2,349 MiB), `nested_br_table 512 KiB` (restactd's compile child: 2,349.5 MiB), `nested_br_table 1 MiB` (restactd's compile child: 2,350.1 MiB), `nested_br_table 2 MiB` (restactd's compile child: 2,351.3 MiB), `memories_one_module 512 KiB` (restactd's compile child: 30.7 MiB), `table_filled 2 MiB` (restactd's compile child: >8 GiB (capped)), `tables_hostile x100` (restactd's compile child: 1,408.7 MiB), `nested_br_table_one depth 15000` (restactd's compile child: 1,299.6 MiB), `nested_br_table_one depth 20000` (restactd's compile child: 2,303.1 MiB), `nested_br_table_one depth 25000` (restactd's compile child: 3,593.5 MiB)).
+- The largest need measured is `table_filled 2 MiB`: it needed more than 8 GiB on restactd's compile child (killed at its cap), and the compiler refused it at its declared maximum.
 <!-- calibration:end nestingfacts -->
 
 The compiled-unit count does not refuse the nesting shapes, and the compiler produces an artifact for each whose peak is under its 1024 MiB maximum; one above it is refused (H14). Other shapes that the count accepts cost more than their size too, and VALIDATE refuses them only after compiling. A component declaring many tables costs a large fixed amount per table for a few bytes of declaration, so no practical size cap bounds it. One declaring many memories in one module grows linearly with its size, so a cap computed from that rate does bound it (`past_bound`). The compiler build's declared 1024 MiB maximum bounds the memory of a host that can neither preempt nor cap memory; a compile that reaches it is refused (H14), so a point whose peak is above 1024 MiB in the tables above is refused at the maximum on the shipped pair. On workerd the declared maximum bounds it as on native Wasmtime, and the isolate's own limit (`workerd.isolate_memory`) can stop it first. restactd's compile memory ceiling, `RESTACT_COMPILE_MAX_MEMORY_MB` (see [Configuration](../configuration.md)), refuses a compile that needs more, in the same words.
@@ -438,10 +437,10 @@ Every RUN hashes the artifact outside inner fuel (see [RUN in order](#run-in-ord
 <!-- calibration:begin hash -->
 | Artifact | Native | Node | workerd |
 |---:|---:|---:|---:|
-| 1 MiB | 6.2 | 6.9 | 7.2 |
-| 4 MiB | 6.2 | 5.9 | 6.6 |
-| 8 MiB | 6.2 | 5.7 | 6.3 |
-| 16 MiB | 6.3 | 5.6 | 6.3 |
+| 1 MiB | 3.1 | 4.8 | 3.5 |
+| 4 MiB | 3.2 | 3.7 | 3.4 |
+| 8 MiB | 3.2 | 3.6 | 3.4 |
+| 16 MiB | 3.2 | 3.5 | 3.4 |
 <!-- calibration:end hash -->
 
 Inner fuel per second (`published.fuel_per_second`): of the two verbs measured, one that only branches to itself burns the least fuel per second of wall-clock time and a mix of arithmetic, loads and stores the most; loops heavy in calls or host-import calls were not measured.
@@ -449,8 +448,8 @@ Inner fuel per second (`published.fuel_per_second`): of the two verbs measured, 
 <!-- calibration:begin fuel -->
 | Verb | Native | Node | workerd |
 |---|---:|---:|---:|
-| branch to itself | 2.25e8 | 2.13e8 | 1.92e8 |
-| arithmetic, load, store | 6.20e8 | 4.55e8 | 5.51e8 |
+| branch to itself | 2.33e8 | 2.22e8 | 1.89e8 |
+| arithmetic, load, store | 6.42e8 | 4.39e8 | 5.58e8 |
 <!-- calibration:end fuel -->
 
 The RUN case at a 32 MiB inner memory cap, a 12 MiB input and a 1 MiB component, an echo verb (`d13_case`, `workerd.d13_case`):
@@ -459,14 +458,14 @@ The RUN case at a 32 MiB inner memory cap, a 12 MiB input and a 1 MiB component,
 |  | Native | Node | workerd |
 |---|---:|---:|---:|
 | Linear-memory peak | 41.1 MiB | 41.1 MiB | 41.1 MiB |
-| Time | 29 ms | 37 ms | 64 ms |
+| Time | 24 ms | 34 ms | 49 ms |
 | Completes, echoes 12 MiB | yes | yes | yes |
 <!-- calibration:end d13 -->
 
 <!-- calibration:begin d13facts -->
 The workerd time includes the HTTP transfer of the 13.3 MiB frame and the 12 MiB answer. Growing the inner memory to its cap in the same case (the worst-case growth pattern) peaks at 101.6 MiB; with no input the echo peaks at 5 MiB.
 
-The workerd isolate figure for this case is an estimate, not a measurement: 41.1 MiB of linear memory, plus the 13.3 MiB frame buffer, plus a 13 MiB baseline for the host's own code in the isolate, is 67.4 MiB (79.4 MiB if the 12 MiB output copy is held too) (`workerd.isolate_memory.d13_estimate_mib`). Local workerd applies no isolate limit, and the process's resident growth around the call (3 to 91 MiB across runs) is garbage-collection noise, not a usable figure. The authoritative figure can only be measured on Cloudflare's platform.
+The workerd isolate figure for this case is an estimate, not a measurement: 41.1 MiB of linear memory, plus the 13.3 MiB frame buffer, plus a 13 MiB baseline for the host's own code in the isolate, is 67.4 MiB (79.4 MiB if the 12 MiB output copy is held too) (`workerd.isolate_memory.d13_estimate_mib`). Local workerd applies no isolate limit, and the process's resident growth around the call (-1 to 35 MiB across runs) is garbage-collection noise, not a usable figure. The authoritative figure can only be measured on Cloudflare's platform.
 <!-- calibration:end d13facts -->
 
 ### Size caps and function caps
@@ -478,14 +477,14 @@ A `(size cap, function cap)` pair for a memory budget is the largest component s
 |---|---:|---:|---|
 | workerd 128 MB isolate (122.1 MiB) less the restact-js runner's 13 MiB baseline; the compiler's own code is not counted (109.1 MiB) | 16 KiB | 63 MiB | none binds (4,096 to 49,992) |
 | Node 512 MiB | 32 KiB | 247.4 MiB | none binds (4,096 to 49,992) |
-| Node 1024 MiB, the default compile memory ceiling | 64 KiB | 984.8 MiB | none binds (4,096 to 49,992) |
-| Node 2048 MiB | 64 KiB | 984.8 MiB | none binds (4,096 to 49,992) |
+| Node 1024 MiB, the default compile memory ceiling | 10 MiB | 984.8 MiB | none binds (4,096 to 49,992) |
+| Node 2048 MiB | 10 MiB | 984.8 MiB | none binds (4,096 to 49,992) |
 <!-- calibration:end budget -->
 
 The worst peak behind each pair is the nesting shape, at the size cap. The pairs are computed over the points VALIDATE accepts, so they leave out the shapes it refuses after compiling. A budget of 1024 MiB or more is a memory the compiler's declared maximum already bounds, so a pair there is a size cap for time only.
 
 <!-- calibration:begin budgetfacts -->
-Over every shape the compiled-unit count accepts, including those VALIDATE refuses after compiling, the largest size cap by budget is (`budget_pairs.count_accepted_points`): 109.1 MiB: no size cap fits; 512 MiB: no size cap fits; 1,024 MiB: no size cap fits; 2,048 MiB: 64 KiB, worst peak 1,745.6 MiB. A host that can neither preempt nor cap memory is therefore not protected by a size cap alone.
+Over every shape the compiled-unit count accepts, including those VALIDATE refuses after compiling, the largest size cap by budget is (`budget_pairs.count_accepted_points`): 109.1 MiB: no size cap fits; 512 MiB: no size cap fits; 1,024 MiB: no size cap fits; 2,048 MiB: 10 MiB, worst peak at least 1,024 MiB. A host that can neither preempt nor cap memory is therefore not protected by a size cap alone.
 <!-- calibration:end budgetfacts -->
 
 ## Determinism

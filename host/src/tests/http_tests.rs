@@ -12,6 +12,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::tests::BlobUnbounded;
 use std::path::PathBuf;
 use crate::store::AttrsExt;
 use std::sync::atomic::AtomicU64;
@@ -3619,7 +3620,7 @@ async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
     let purged_sha = "e".repeat(64);
     rec.history[0].sha256 = purged_sha.clone();
     store.put_deployment(&rec).unwrap();
-    assert!(store.get_blob(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
+    assert!(store.blob_unbounded(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
 
     let (s, b) = rollback_as(&st, "/v1/rb:purged/rollback", &alice, &purged_sha, None, None).await;
     assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 503 unavailable: {b}");
@@ -13468,6 +13469,9 @@ async fn options_on_verbs_and_unknown() {
 
 const ID_CLAIMS: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","groups":["builders","mods"],"dept":"eng"}"#;
 
+// The same caller, who also consents to a verb storing their subject (ADR-0181).
+const ID_CLAIMS_CONSENT: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write identity:disclose","groups":["builders","mods"],"dept":"eng"}"#;
+
 #[tokio::test]
 async fn js_caller_identity() {
     // A JS verb reads its caller via the ambient `caller.*` globals (ADR-0027):
@@ -13541,7 +13545,7 @@ async fn subject_functions_link_wasm_tier() {
     let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     let st = auth_state();
-    let alice = mint(ID_CLAIMS);
+    let alice = mint(ID_CLAIMS_CONSENT);
     deploy_demo_as(&st, "verb=sk:who&kind=action&exec=public", &alice, &ident).await;
     deploy_demo_as(&st, "verb=sk:obj&kind=action&exec=public", &alice, &obj).await;
 
@@ -13568,7 +13572,7 @@ async fn subject_functions_link_wasm_tier() {
 #[tokio::test]
 async fn subject_functions_link_js_tier() {
     let Some(st) = js_auth_state() else { return };
-    let alice = mint(ID_CLAIMS);
+    let alice = mint(ID_CLAIMS_CONSENT);
     let src = "function invoke(i){\
         if(i=='kind') return caller.subjectKind();\
         try { if(i=='set') obj.setSubject('who'); else obj.setSubjectAt('other/1','who'); return 'ok'; }\
@@ -13590,7 +13594,7 @@ async fn subject_functions_link_js_tier() {
 #[tokio::test]
 async fn subject_functions_link_python_tier() {
     let Some(st) = py_auth_state() else { return };
-    let alice = mint(ID_CLAIMS);
+    let alice = mint(ID_CLAIMS_CONSENT);
     let src = "def invoke(i):\n    if i == 'kind':\n        return caller.subject_kind()\n    try:\n        if i == 'set':\n            obj.set_subject('who')\n        else:\n            obj.set_subject_at('other/1', 'who')\n        return 'ok'\n    except Exception as e:\n        return 'ERR:' + str(e)\n";
     let (s, b) = upload_src_as(&st, "verb=skpy:v&kind=action&lang=text/x-python&exec=public", &alice, "text/x-python", src).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");

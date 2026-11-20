@@ -92,7 +92,7 @@ Design the token vocabulary alongside the ACLs — they must agree:
   externally-issued authority.
 - **`prop:<name>`** — the subject named by *this object's* `<name>` value (needs `prop-matchers`);
   valid only in property ACLs / object `$policy`. The per-instance pattern: a mailbox's `letters`
-  readable by `prop:for` reads only to the subject that instance's `for` field names. A verb fills `for` with `obj.setSubject`/`setSubjectAt` (the real subject; ADR-0173).
+  readable by `prop:for` reads only to the subject that instance's `for` field names. A verb fills `for` with `obj.setSubject`/`setSubjectAt` (the real subject). On a pairwise host that call is refused `403` unless the caller's own token carries `identity:disclose` or the verb's owner started the work.
 - **`owner` / `public` / `sub:<id>`** — the object owner, everyone, a specific subject.
 
 Keep the set small and mint tokens whose claims exactly match the matchers your ACLs use.

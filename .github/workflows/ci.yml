@@ -23,7 +23,7 @@
 #                              of them, because the jobs and scripts/ci/lanes.sh test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree) and `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs). Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree) and `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -319,6 +319,10 @@ jobs:
         run: make check-confinement-default check-confinement-default-selftest
       - name: the release gate holds (no release profile sets debug-assertions)
         run: make check-release-gate
+      - name: wasm-runner calibration matches the pair's committed inputs
+        run: make check-calibration-inputs
+      - name: pair-inputs fingerprint self-test
+        run: make check-calibration-inputs-selftest
       - name: image scripts contract static check
         run: make image-check-test
       # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.
