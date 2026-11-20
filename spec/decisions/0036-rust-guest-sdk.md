@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0036 — Reusable Rust guest SDK (`restact-sdk`)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the SDK gains an `http` feature that selects the `-http-handler` worlds.
+
 
 ## Context
 

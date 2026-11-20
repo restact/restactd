@@ -27,7 +27,9 @@ advertises.
 }
 ```
 
-Unauthenticated requests get a redacted view (per-property `default`/`acl`
+Discovery lists only the verbs the caller may read or invoke (or owns), so two
+callers can see different lists; a bad credential gets `401`. Responses vary on
+the identity headers. Descriptors are redacted (per-property `default`/`acl`
 stripped); an authenticated read of `…:<verb>/meta` that the verb's `read`
 policy admits serves the full descriptor (a born-private verb's `meta` is
 owner-only, `403` for others).
@@ -58,7 +60,7 @@ owner-only, `403` for others).
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
-| `binary-values` / `object-binary` | binary object values / verb `get-bytes` |
+| `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
 | `object-binding` | a coupled verb↔object mode (`auto-create`/`strict`) is in effect (see `objectBinding`) |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
@@ -67,6 +69,7 @@ owner-only, `403` for others).
 | `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy` |
 | `readers-matchers` | `readers:<path>` in verb policy — whoever may read that object, checked live (ADR-0108) |
 | `compose-patterns` | wildcard `*:<verb>` entries in `?calls=` |
+| `verb-not-deployed` | a route that resolves to no verb answers `404 verb-not-deployed`; a verb that ran never passes that code up (its caller gets `not-found`) |
 | `runs-as-owner` | `?runs_as=owner` deploys (setuid-style verbs) |
 | `verb-private-default` | new verbs are born owner-only; `exec=public`\|`owner` is strict; an owner re-upload keeps the policy (ADR-0108) |
 | `verb-reference-deployment` | `POST /v1/modules` (the reference deployment profile) is offered; absent on older hosts that offer it anyway (ADR-0108) |
@@ -77,13 +80,19 @@ owner-only, `403` for others).
 | `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
 | `delegated-tokens` | grants API `/v1/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /v1/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens) |
 | `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /v1/tokens/grants/redeem` |
-| `identity-actor` | verbs may read the delegation actor via `identity.actor()` |
+| `identity-actor` | `identity.actor()` returns `delegated` under a delegation (the actor id on a disclosing host) |
+| `identity-subject-kind` / `identity-real` | `identity.subject-kind()` (always advertised); `identity-real` only when the operator discloses real subjects (`RESTACT_IDENTITY_DISCLOSE_REAL`), else verbs read pairwise ids (ADR-0173) |
+| `object-set-subject` | verbs store the caller's real subject in a property with `set-subject`/`set-subject-at` |
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
 | `schedules` | `POST /v1/schedules` timers |
+| `registration-outcomes` | schedule and subscription records carry `lastOutcome`, `lastError`, `consecutiveFailures` |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
 | `admin-reown` | `POST /admin/reown` (operator ownership recovery; `RESTACT_ADMIN_REOWN`) |
-| `query-input` | function input via `?input=` |
+| `query-input` | function input via `?input=`; a core rule, so every function path takes it and the token is always advertised |
 | `openapi-document` | `GET /openapi.json` — a generated OpenAPI 3.1 description of the live surface (always advertised on the reference host); merged with an operator-supplied base document when `RESTACT_OPENAPI_SPEC` is set (ADR-0055) |
+| `verb-schemas` | a deploy may declare `input_schema`/`output_schema` (JSON Schema 2020-12, ≤ 8 KiB each, advisory, never enforced); they appear as `inputSchema`/`outputSchema` in the verb's discovery entry and `meta`, and type `/openapi.json` and `restact mcp` tools (for an HTTP verb the declared output types `body`, not the whole tool result). Send the parameters only when this token is present |
+| `verb-http-handler` | `http=true` deploys (with `request_headers`, `http_produces`, `redirects`): the verb sets its own status, `Location`, header fields and content type. `service.httpVerbs.requestHeaders` lists the request-header ceiling. An HTTP verb's descriptor carries `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) and lists `rest-act:plugin/request` and `/response` in `interfaces`. Send the parameters only when the token is present |
+| `webhook-verification` | `verify=<scheme>` and `verify_secret=<ref>` deploys: the host checks a webhook's signature and replay before the verb runs. `service.httpVerbs.webhookSchemes` lists the schemes (`github`, `stripe`, `slack`, `standard-webhooks`). Send the parameters only when the token is present; see `restact-publish-verbs/references/verifiers.md` |
 
 A host may omit any of these. An optional feature that is not advertised is not
 a bug — calling it anyway typically yields `501`, `415`, or `404`.
@@ -94,5 +103,5 @@ a bug — calling it anyway typically yields `501`, `415`, or `404`.
 vendored x-restact extension schema (`references/x-restact-extension.schema.json`)
 — useful to confirm a server is well-formed before debugging your own requests.
 
-Per-resource discovery: `OPTIONS /v1/<obj>:<verb>` lists allowed methods and
-accepted source languages; `OPTIONS /v1/<obj>:<verb>/<prop>` lists the Allow set.
+Per-resource discovery: `OPTIONS /v1/<obj>:<verb>` answers `204` with an `Allow` header (the verb's
+method and `OPTIONS`); accepted source languages are in the discovery document; `OPTIONS /v1/<obj>:<verb>/<prop>` lists the Allow set.

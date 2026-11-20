@@ -2,7 +2,7 @@
 
 You will build a link shelf: a shared collection of bookmarks that two users add to, click through and search. Along the way you store object data, write verbs that act on it, query a collection, turn on authentication so callers cannot overwrite each other, and react to new links with a lifecycle hook. Plan on about 30 minutes.
 
-You need a running restactd with the JavaScript runner (see [Install](install.md)), `curl` and `openssl`. If you have not yet deployed a verb, do the [Quickstart](quickstart.md) first.
+You need a running restactd with the JavaScript runner (see [Install](install.md)) and `curl`. If you have not yet deployed a verb, do the [Quickstart](quickstart.md) first.
 
 ## 1. Start a host with authentication
 
@@ -16,7 +16,7 @@ That secret is a placeholder. For anything beyond this walkthrough, generate one
 
 Two things change when authentication is on. Anonymous callers can read but cannot deploy verbs or write data, and the host defaults to strict object binding, which means you must create an object before you deploy a verb on it. The tutorial uses both.
 
-In a second terminal, work in a new directory for the rest of the steps:
+In a second terminal, also at the repository root, make a directory for the rest of the steps:
 
 ```sh
 mkdir link-shelf && cd link-shelf
@@ -24,26 +24,22 @@ mkdir link-shelf && cd link-shelf
 
 ## 2. Make two users
 
-restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. For development, a short script mints tokens with the same secret:
+restactd checks the signature on a token and trusts its `sub` claim as the caller's identity. `restactd token mint` signs a token with the same secret. It reads `RESTACT_JWT_SECRET` from its own environment, so export the secret in the `link-shelf` terminal first. In a checkout, as in step 1, run it through cargo. The manifest path points cargo back at the repository root, one level above `link-shelf`:
 
 ```sh
-cat > token.sh <<'EOF'
-#!/usr/bin/env bash
-# usage: ./token.sh <subject>   prints an HS256 bearer token valid for one hour
-set -euo pipefail
-SECRET="${RESTACT_JWT_SECRET:-replace-with-at-least-32-random-bytes}"
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
-p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 3600 ))" | b64url)
-s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
-printf '%s.%s.%s\n' "$h" "$p" "$s"
-EOF
-chmod +x token.sh
-ALICE=$(./token.sh alice)
-BOB=$(./token.sh bob)
+export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+ALICE=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub alice --ttl 1h)
+BOB=$(cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --ttl 1h)
 ```
 
-The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open, or run the last two lines again in a new one.
+With an installed `restactd`, the last two lines are shorter:
+
+```sh
+ALICE=$(restactd token mint --sub alice --ttl 1h)
+BOB=$(restactd token mint --sub bob --ttl 1h)
+```
+
+The variables `ALICE` and `BOB` hold the two tokens for the rest of the tutorial. Keep the same shell open. In a new shell, `cd` to `link-shelf` and run all three lines again, because the new shell has no exported secret.
 
 ## 3. Store links as object data
 
@@ -58,7 +54,7 @@ curl -i -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/j
   localhost:8080/v1/links/rust-book
 ```
 
-Each returns `204 No Content`. Read the link back as Bob:
+Each creates its object and returns `201 Created`. Read the link back as Bob:
 
 ```sh
 curl -H "Authorization: Bearer $BOB" localhost:8080/v1/links/rust-book
@@ -79,7 +75,7 @@ curl -i -X PUT -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"detail":"'bob' may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":"","status":403,"title":"Forbidden","type":"about:blank"}
+{"detail":"may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":"","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
 ```http
@@ -90,7 +86,7 @@ www-authenticate: Bearer
 {"detail":"authentication required to mutate on this server","restact_code":"unauthorized","restact_verb":"","status":401,"title":"Unauthorized","type":"about:blank"}
 ```
 
-Object properties are always strings. You will store counts as strings and convert them in the verbs.
+A property can hold any JSON value, so the click count in the next step is stored as a number.
 
 ## 4. Count clicks with an action
 
@@ -102,8 +98,8 @@ cat > visit.js <<'EOF'
 function invoke(input) {
   const url = obj.get("url");
   if (!url) throw new Error("this link has no url");
-  const clicks = Number(obj.get("clicks") ?? "0") + 1;
-  obj.set("clicks", String(clicks));
+  const clicks = (obj.get("clicks") ?? 0) + 1;
+  obj.set("clicks", clicks);
   return { url, clicks };
 }
 EOF
@@ -116,7 +112,7 @@ curl -g -X POST -H "Authorization: Bearer $ALICE" --data-binary @visit.js \
   'localhost:8080/v1/modules?verb=links/{id}:visit&kind=action&lang=text/javascript&runs_as=owner&exec=public'
 ```
 
-Every deploy answers `201 Created` with a JSON descriptor of the verb, which the tutorial does not repeat.
+Every deploy answers `201 Created` with a small JSON object (`verb`, `kind`, `sha256`, `imports`), which the tutorial does not repeat.
 
 A new verb is private to its owner. `exec=public` lets anyone call it. Normally a verb runs with its caller's authority and so cannot write an object the caller does not own, which would stop Bob from bumping Alice's counter. `runs_as=owner` makes this one verb run with its owner's authority instead. That is a deliberate widening you opt into per verb; the default stays run-as-the-caller.
 
@@ -139,7 +135,7 @@ curl localhost:8080/v1/links/rust-book
 ```
 
 ```json
-{"clicks":"2","tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
+{"clicks":2,"tag":"rust","title":"The Rust Book","url":"https://doc.rust-lang.org/book/"}
 ```
 
 ## 5. Search the collection
@@ -159,7 +155,7 @@ function invoke(input) {
     title: o.properties.title,
     url: o.properties.url,
     tag: o.properties.tag,
-    clicks: Number(o.properties.clicks ?? "0"),
+    clicks: o.properties.clicks ?? 0,
   }));
 }
 EOF
@@ -184,7 +180,7 @@ curl localhost:8080/v1/links:search
 
 ## 6. Let users add links as themselves
 
-A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `caller.subject()` is the authenticated identity, and `obj.setAt` writes to another object *as the caller*:
+A direct `PUT` stores whatever the client sends and records no author. A verb can validate the input and stamp the caller's name on the link. Inside a verb, `obj.setSubject(name)` stores the caller's real subject in a property, and `obj.setAt` writes to another object *as the caller*. (`caller.subject()` is an opaque per-owner identifier by default, not the login name; see [Authentication](../guides/authentication.md#what-a-verb-sees-of-the-caller).)
 
 ```sh
 cat > add.js <<'EOF'
@@ -196,7 +192,7 @@ function invoke(input) {
   obj.setAt(path, "title", l.title ?? l.id);
   obj.setAt(path, "url", l.url);
   obj.setAt(path, "tag", l.tag ?? "misc");
-  obj.setAt(path, "addedBy", caller.subject() ?? "anonymous");
+  obj.setSubjectAt(path, "addedBy");
   return { added: path };
 }
 EOF
@@ -204,9 +200,10 @@ curl -X POST -H "Authorization: Bearer $ALICE" --data-binary @add.js \
   'localhost:8080/v1/modules?verb=links:add&kind=action&lang=text/javascript&exec=public'
 ```
 
-This verb does not set `runs_as=owner`, so it runs as whoever calls it. Bob adds two links:
+This verb does not set `runs_as=owner`, so it runs as whoever calls it. Storing the caller's real name is something the caller has to agree to, so a token whose holder allows it carries the `identity:disclose` scope. Without it the call is refused. Mint Bob a new token with `--scope identity:disclose` added to the command from step 2, and he adds two links. From a checkout, run the mint through cargo as step 2 shows (`cargo run -q -p restactd --manifest-path ../Cargo.toml -- token mint --sub bob --scope identity:disclose --ttl 1h`); with an installed `restactd`:
 
 ```sh
+BOB=$(restactd token mint --sub bob --scope identity:disclose --ttl 1h)
 curl -X POST -H "Authorization: Bearer $BOB" \
   --data '{"id":"axum","title":"Axum","url":"https://docs.rs/axum","tag":"rust"}' \
   localhost:8080/v1/links:add
@@ -230,7 +227,7 @@ curl -X POST -H "Authorization: Bearer $BOB" \
 ```
 
 ```json
-{"detail":"'bob' may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":":add","status":403,"title":"Forbidden","type":"about:blank"}
+{"detail":"may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":":add","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
 The same write check that blocked Bob's direct `PUT` in step 3 applies inside the verb. A verb can never do more than its caller. See [Identity and authority](../concepts/identity-and-authority.md).

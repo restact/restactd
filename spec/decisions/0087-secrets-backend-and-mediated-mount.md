@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0087 — External secrets backend and the natively mediated secrets mount (feature `secrets-management`)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `SecretsBackend::resolve`, behind a 30-second key cache.
+
 - Env flags: `RESTACT_SECRETS_URL` + `RESTACT_SECRETS_MOUNT` (both-or-neither; unset by
   default — unset means the feature does not exist); `RESTACT_SECRETS_TOKEN_FILE` (OpenBao
   adapter only)
@@ -23,7 +25,7 @@ use — to exist as named, governed, rotatable resources. They have no other hom
 **Why the values must not live in the object store:**
 
 1. The store is the plane untrusted verbs read and write. The `object` capability gives any
-   granted verb `get-at` over any path its runs-as-caller can read (draft §Object Data Access);
+   granted verb `get-at` over any path its runs-as-caller can read (Objects draft §Object Data Access);
    one policy mistake turns a data-disclosure blast radius into a credential-disclosure one. A
    verb's only outputs are catalog documents and object writes — both client-readable, both
    exfiltration channels for a value and nothing else.
@@ -39,8 +41,8 @@ leaves storage implementation-defined (draft §Consistency), and this host alrea
 idiom: `trait Store` (`host/src/store.rs`), `trait EventTransport` (`host/src/events.rs`),
 env-selected with a fail-fast boot check (ADR-0050). The protocol-visible surface reduces
 entirely to founding mechanisms: standard HTTP methods on object paths (draft §"Object data (the
-noun)"), accessor mediation (same section; draft §Active Properties), `$policy` evaluation by the
-one authorization engine (draft §Authorization and Identity, §Prefix-inherited object policy),
+noun)"), accessor mediation (Objects draft §Active Properties), `$policy` evaluation by the
+one authorization engine (draft §Authorization and Identity, Objects draft §Prefix-inherited object policy),
 collection listing, lifecycle events, Problem Details, and one new feature token.
 
 **The scope fact: no guest ever holds a value.** `wit/world.wit` has no sockets and no
@@ -142,7 +144,7 @@ PUT    /v1/<mount-path>     ← {"value":"…"}   create or rotate; value → ba
                                               persists, version bumps
 GET    /v1/<mount-path>     → metadata representation (the value was never stored, so there is
                                               nothing to strip; ordinary stored-representation GET)
-GET    /v1                  → the root object-collection listing (draft §Object collection
+GET    /v1                  → the root object-collection listing (Objects draft §Object collection
                                               listing, token `object-listing`) — ACL-filtered as
                                               always, so a reference the caller cannot read is
                                               omitted entirely (no existence oracle); paginated;
@@ -156,7 +158,7 @@ client-side over the returned `path` entries (or verb-side via `verb-object-quer
 prefix-scoped). A mount-scoped listing would be its own protocol ask.
 
 The founding hook is the accessor-mediation provision (draft §"Object data (the noun)",
-§Active Properties). The mediating code MUST be **native** (the ADR-0052 native-verb sense:
+Objects draft §Active Properties). The mediating code MUST be **native** (the ADR-0052 native-verb sense:
 host-side, `world.wit` untouched, indistinguishable to callers) — it cannot be an uploaded
 verb, because no guest has a path to the backend and no guest may ever hold a value.
 
@@ -231,8 +233,10 @@ R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unrea
     the only writer and the visible surface is the native one. A `value` member stored at a mount
     path before the mount was configured is never returned by a read path, is never inherited by
     a descendant, and never orders a query page (while a mount is configured, ordering by `value`
-    falls back to path order); the next mediated write drops it.
-R6. **Lifecycle events fire as for any data-plane mutation** (draft §Publishing events):
+    falls back to path order); the next mediated write drops it. Binary content stored at a mount path
+    before the mount was configured is likewise never served by any read path, and the next mediated
+    write drops its reference.
+R6. **Lifecycle events fire as for any data-plane mutation** (Events draft §Publishing events):
     `onCreate` on first PUT, `onChange` on rotation, `onDelete` on removal — zero new event
     machinery, and a watcher observes *rotation* (version bump) with no path to the value.
 R7. **Backend key derivation is mechanical and not user-visible**: the reference object's full
@@ -361,11 +365,11 @@ a stated capability difference between backends (the one D2b exception).
 ## References
 
 - Founding: draft §Consistency, §"Object data (the noun)" + §Active Properties (the mediation
-  provision), §Representations, §Authorization and Identity + §Prefix-inherited object policy,
-  §Object collection listing, §Publishing events, §Errors, §Conformance / §Discovery / §IANA;
+  provision, Objects draft), §Representations, §Authorization and Identity + Objects draft §Prefix-inherited object policy,
+  Objects draft §Object collection listing, Events draft §Publishing events; draft §Errors, §Conformance / §Discovery / §IANA;
   `spec/registries/feature-tokens.md`.
 - Shipped structure mirrored: `trait Store` (`host/src/store.rs`), `trait EventTransport`
-  (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/lib.rs`; ADR-0050), the
+  (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/boot.rs`; ADR-0050), the
   native-verb kind (ADR-0052), accessor dispatch (ADR-0031, ADR-0012).
 - Interacting decisions: ADR-0085 (governed-creation gate; D6), ADR-0062/ADR-0064
   (manage-tightening; D6), ADR-0031 (default-public baseline R4 removes at birth), ADR-0051

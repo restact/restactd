@@ -1,0 +1,756 @@
+//! ADR-0139: discovery, `/openapi.json` and the `/mcp` `list_verbs` tool list only the verbs a
+//! caller may read or invoke (or owns); a bad credential is a `401`; responses vary on the identity
+//! headers; invoking a verb the caller cannot see is still refused `401`/`403`, never answered as
+//! absent.
+//!
+//! Every cell that goes through the executor runs on both backends (in-process, and the process
+//! isolation executor, whose parent still builds discovery from its own registry). The fixtures
+//! are deployed straight through `Executor::deploy` with explicit policies, so no example
+//! artifact is needed.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::executors::Executor;
+use crate::policy::{Policy, Subject};
+use crate::process_exec::ProcessExecutor;
+use crate::store::{FsStore, MemStore, Store};
+use crate::wasm_exec::{DeployOptions, Limits, NativeVerbSpec, VerbKind, WasmtimeExecutor};
+
+const SECRET: &[u8] = b"visibility-tests-secret";
+
+// ---- tokens ------------------------------------------------------------------------------
+
+fn mint(payload: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(payload);
+    let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET).unwrap();
+    mac.update(format!("{h}.{p}").as_bytes());
+    format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+fn tok(sub: &str) -> String {
+    mint(&format!(r#"{{"sub":"{sub}","exp":9999999999}}"#))
+}
+
+fn expired() -> String {
+    mint(r#"{"sub":"alice","exp":100}"#)
+}
+
+fn bad_signature() -> String {
+    let t = tok("alice");
+    let (head, last) = t.split_at(t.len() - 1);
+    format!("{head}{}", if last == "A" { "B" } else { "A" })
+}
+
+// ---- fixtures ------------------------------------------------------------------------------
+
+fn subjects(tokens: &[&str]) -> Vec<Subject> {
+    tokens.iter().map(|t| Subject::parse_verb(t)).collect()
+}
+
+fn pol(owner: &str, read: &[&str], execute: &[&str]) -> Policy {
+    Policy { owner: owner.to_string(), read: subjects(read), execute: subjects(execute), write: subjects(&["owner"]) }
+}
+
+fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
+    DeployOptions {
+        http: None,
+        kind: VerbKind::Action,
+        limits: Limits::default(),
+        allowed_calls: calls.iter().map(|c| c.to_string()).collect::<HashSet<_>>(),
+        source_media_type: "application/wasm".to_string(),
+        policy,
+        grant_compose: !calls.is_empty(),
+        grant_data: false,
+        grant_event: false,
+        grant_llm: false,
+        produces: None,
+        description: None,
+        requires: Vec::new(),
+        schemas: Default::default(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        paused,
+        deployed_by: None,
+        stamp: Default::default(),
+    }
+}
+
+/// The core fixtures, all alice's. Routes are `vis:<name>` (object `vis`, verb `<name>`).
+const CORE: [&str; 7] = ["vis:public", "vis:private", "vis:emptied", "vis:execonly", "vis:readonly", "vis:readers", "vis:edge"];
+
+fn deploy_fixtures(exec: &dyn Executor, owner: &str, open: bool) {
+    let comp = crate::tests::link_at_deploy_tests::verb_component("");
+    let put = |route: &str, p: Policy, calls: &[&str], paused: bool| {
+        exec.deploy(route, &comp, opts(p, calls, paused)).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
+    };
+    if open {
+        // An anonymous-open host: the anonymous principal owns every upload, born owner-only.
+        for r in CORE {
+            put(r, Policy::owner_only(owner), &[], false);
+        }
+        return;
+    }
+    put("vis:public", pol(owner, &["public"], &["public"]), &[], false);
+    // The private verb declares a schema, so a leak of its components would be visible.
+    let mut private = opts(Policy::owner_only(owner), &[], false);
+    private.schemas = crate::registry::VerbSchemas {
+        input: Some(Arc::new(json!({"type": "object", "properties": {"hiddenSchemaField": {"type": "string"}}}))),
+        output: None,
+    };
+    exec.deploy("vis:private", &comp, private).unwrap_or_else(|e| panic!("deploy vis:private: {e:?}"));
+    // The owner emptied read and execute: the owner still lists it.
+    put("vis:emptied", Policy { owner: owner.into(), read: vec![], execute: vec![], write: subjects(&["owner"]) }, &[], false);
+    put("vis:execonly", pol(owner, &["owner"], &["sub:dave"]), &[], false);
+    put("vis:readonly", pol(owner, &["sub:erin"], &["owner"]), &[], false);
+    put("vis:readers", pol(owner, &["owner"], &["readers:vis-acl"]), &[], false);
+    // A public verb with a declared edge to the private one.
+    put("vis:edge", pol(owner, &["public"], &["public"]), &["vis:private"], false);
+    // A paused lifecycle hook lists exactly like an unpaused one.
+    put("vis-h:onChange", pol(owner, &["public"], &["public"]), &[], true);
+    put("vis-h:onCreate", pol(owner, &["public"], &["public"]), &[], false);
+    put("vis-h:onDelete", Policy::owner_only(owner), &[], true);
+    // A native default and an owner-only upload at one route: two entries, each on its own policy.
+    put("vis-s:run", Policy::owner_only(owner), &[], false);
+}
+
+type Keep = Option<tempfile::TempDir>;
+
+/// An executor on the named backend. `native` registers the shadowed native default and a native
+/// composer that calls `vis:private` (the composer's handler runs only in-process).
+fn make_exec(process: bool, native: bool) -> (Arc<dyn Executor>, Keep) {
+    let (inner, dir): (WasmtimeExecutor, Keep) = if process {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("fs store"));
+        fs.page_token_key(&[7u8; 32]).expect("page-token key");
+        let store: Arc<dyn Store> = fs;
+        (WasmtimeExecutor::new(store).expect("executor"), Some(dir))
+    } else {
+        (WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"), None)
+    };
+    if native {
+        let mut shadowed = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+        shadowed.limits = Limits::default();
+        inner.register_native_verb("vis-s:run", shadowed, Arc::new(|_| Ok(b"native".to_vec())));
+        let mut composer = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+        composer.granted_compose = true;
+        composer.allowed_calls = ["vis:private".to_string()].into_iter().collect();
+        inner.register_native_verb(
+            "vis-c:run",
+            composer,
+            Arc::new(|ctx| match ctx.compose("vis:private", Vec::new()) {
+                Ok(b) => Ok(format!("ok:{}", String::from_utf8_lossy(&b)).into_bytes()),
+                Err(e) => Ok(format!("ERR:{}:{}", e.code, e.message).into_bytes()),
+            }),
+        );
+    }
+    if let Some(d) = &dir {
+        let mut pe = ProcessExecutor::new(inner, Some(d.path().to_str().unwrap().to_string())).expect("process executor");
+        pe.set_confinement(None);
+        pe.with_test_compile_child();
+        pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
+        (Arc::new(pe), dir)
+    } else {
+        (Arc::new(inner), None)
+    }
+}
+
+struct Cfg {
+    jwt: bool,
+    mcp: bool,
+    trusted: crate::auth::TrustedHeaders,
+    base: Option<Value>,
+    /// The anonymous-open host: fixtures are owned by `anonymous` and no auth is configured.
+    open: bool,
+    /// `RESTACT_ADMIN_REOWN=sub:op`: an operator principal that does not own the fixtures.
+    operator: bool,
+    /// An OIDC verifier over this JWKS document, reading its token from the named header.
+    oidc: Option<(String, &'static str)>,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Cfg { jwt: true, mcp: false, trusted: Default::default(), base: None, open: false, operator: false, oidc: None }
+    }
+}
+
+struct World {
+    backend: &'static str,
+    st: Arc<AppState>,
+    _keep: Keep,
+}
+
+fn world(process: bool, cfg: Cfg) -> World {
+    let (exec, keep) = make_exec(process, !cfg.open);
+    let owner = if cfg.open { "anonymous" } else { "alice" };
+    deploy_fixtures(exec.as_ref(), owner, cfg.open);
+    let jwt = if cfg.jwt && !cfg.open { Some(SECRET.to_vec()) } else { None };
+    let mut st = Arc::try_unwrap(crate::tests::http_tests::mk_state(exec, jwt, cfg.trusted)).unwrap_or_else(|_| panic!("state already shared"));
+    st.mcp_enabled = cfg.mcp;
+    st.openapi_base = cfg.base;
+    if let Some((jwks, header)) = &cfg.oidc {
+        let ocfg = crate::oidc::OidcConfig {
+            issuer: "https://issuer.test/".into(),
+            jwks_url: "https://issuer.test/unused".into(),
+            audience: "restact-test".into(),
+            header: header.to_string(),
+            subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
+            ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+        };
+        let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(jwks));
+        st.oidc = Some(Arc::new(crate::oidc::OidcVerifier::new(&ocfg, provider)));
+    }
+    if cfg.operator {
+        st.reown_policy = Some(crate::policy::parse_subjects(&["sub:op".to_string()]));
+    }
+    World { backend: if process { "process-isolation" } else { "in-process" }, st: Arc::new(st), _keep: keep }
+}
+
+fn backends() -> [bool; 2] {
+    [false, true]
+}
+
+// ---- requests ------------------------------------------------------------------------------
+
+impl World {
+    async fn call(&self, method: &str, uri: &str, bearer: Option<&str>, hdrs: &[(&str, &str)], body: &[u8]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "localhost");
+        if let Some(t) = bearer {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if !body.is_empty() {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+        }
+        for (k, v) in hdrs {
+            b = b.header(*k, *v);
+        }
+        let resp = crate::build_router(self.st.clone(), Vec::new()).oneshot(b.body(Body::from(body.to_vec())).unwrap()).await.unwrap();
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
+        (status, headers, bytes)
+    }
+
+    async fn disc(&self, bearer: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+        let (s, h, b) = self.call("GET", "/.well-known/restact", bearer, &[], b"").await;
+        (s, h, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    /// Every listed route, whatever its prefix.
+    async fn all_routes(&self, bearer: Option<&str>) -> BTreeSet<String> {
+        let (s, _, v) = self.disc(bearer).await;
+        assert_eq!(s, StatusCode::OK, "{}: discovery: {v}", self.backend);
+        v["verbs"].as_array().expect("verbs").iter().map(|e| e["route"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The `vis:` core fixtures a caller sees.
+    async fn core(&self, bearer: Option<&str>) -> BTreeSet<String> {
+        self.all_routes(bearer).await.into_iter().filter(|r| r.starts_with("vis:")).collect()
+    }
+
+    async fn openapi(&self, bearer: Option<&str>, inm: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+        let hdrs: Vec<(&str, &str)> = inm.map(|t| ("if-none-match", t)).into_iter().collect();
+        let (s, h, b) = self.call("GET", "/openapi.json", bearer, &hdrs, b"").await;
+        (s, h, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    async fn put_obj(&self, who: &str, path: &str, read: &[&str]) {
+        let mut r = vec!["owner"];
+        r.extend(read);
+        let body = json!({"k": "v", "$policy": {"read": r, "write": ["owner"], "delete": ["owner"]}});
+        let (s, _, b) = self.call("PUT", &format!("/v1/{path}"), Some(&tok(who)), &[], body.to_string().as_bytes()).await;
+        assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "{}: PUT {path}: {s} {}", self.backend, String::from_utf8_lossy(&b));
+    }
+}
+
+fn set(routes: &[&str]) -> BTreeSet<String> {
+    routes.iter().map(|r| r.to_string()).collect()
+}
+
+fn vary(h: &HeaderMap) -> String {
+    h.get_all(header::VARY).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",").to_ascii_lowercase()
+}
+
+fn paths(doc: &Value) -> BTreeSet<String> {
+    doc["paths"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+}
+
+// ---- check 1: discovery ------------------------------------------------------------------
+
+/// Each principal lists exactly the verbs its policy admits for read or execute, plus its own.
+#[tokio::test]
+async fn discovery_lists_each_principal_only_what_it_may_read_or_invoke() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let public = set(&["vis:public", "vis:edge"]);
+        assert_eq!(w.core(None).await, public, "{b}: anonymous");
+        assert_eq!(w.core(Some(&tok("bob"))).await, public, "{b}: bob, another user");
+        assert_eq!(w.core(Some(&tok("alice"))).await, set(&CORE), "{b}: alice owns every verb, even the one she emptied");
+        let mut dave = public.clone();
+        dave.insert("vis:execonly".into());
+        assert_eq!(w.core(Some(&tok("dave"))).await, dave, "{b}: dave, execute-only, lists the verb he may invoke");
+        let mut erin = public.clone();
+        erin.insert("vis:readonly".into());
+        assert_eq!(w.core(Some(&tok("erin"))).await, erin, "{b}: erin, read-only, lists the verb she may read");
+    }
+}
+
+/// The `service` object is the same for every principal.
+#[tokio::test]
+async fn discovery_service_object_is_identical_across_principals() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let (_, _, anon) = w.disc(None).await;
+        for who in ["alice", "bob"] {
+            let (_, _, v) = w.disc(Some(&tok(who))).await;
+            assert_eq!(v["service"].to_string(), anon["service"].to_string(), "{}: service for {who}", w.backend);
+        }
+    }
+}
+
+/// `readers:<path>` is decided per request: admitted while the object's read admits carol, hidden
+/// again the moment it does not.
+#[tokio::test]
+async fn discovery_readers_matcher_follows_the_object_acl_per_request() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let carol = tok("carol");
+        w.put_obj("alice", "vis-acl", &[]).await;
+        assert!(!w.core(Some(&carol)).await.contains("vis:readers"), "{b}: carol is not yet admitted");
+        w.put_obj("alice", "vis-acl", &["sub:carol"]).await;
+        assert!(w.core(Some(&carol)).await.contains("vis:readers"), "{b}: carol is admitted by readers:vis-acl");
+        w.put_obj("alice", "vis-acl", &[]).await;
+        assert!(!w.core(Some(&carol)).await.contains("vis:readers"), "{b}: revoked at the next request");
+    }
+}
+
+/// A bad credential is the identity chain's `401`, never a silent downgrade to anonymous.
+#[tokio::test]
+async fn discovery_and_openapi_refuse_a_bad_credential_with_401() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        for (what, t) in [("bad signature", bad_signature()), ("expired", expired())] {
+            let (s, _, v) = w.disc(Some(&t)).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{}: discovery with a {what} token: {v}", w.backend);
+            let (s, _, v) = w.openapi(Some(&t), None).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{}: /openapi.json with a {what} token: {v}", w.backend);
+        }
+    }
+}
+
+/// A path-scoped sub-token reaches no verb route: `verbs` is empty, `service` is intact.
+#[tokio::test]
+async fn a_sub_token_lists_no_verbs_but_keeps_the_service_object() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        w.put_obj("alice", "vis-ws/1", &[]).await;
+        let (s, _, b) = w.call("POST", "/v1/tokens/sub", Some(&tok("alice")), &[], br#"{"prefix":"vis-ws/1"}"#).await;
+        assert_eq!(s, StatusCode::OK, "{}: mint: {}", w.backend, String::from_utf8_lossy(&b));
+        let sub = serde_json::from_slice::<Value>(&b).unwrap()["token"].as_str().expect("token").to_string();
+        let (s, _, v) = w.disc(Some(&sub)).await;
+        assert_eq!(s, StatusCode::OK, "{}: {v}", w.backend);
+        assert_eq!(v["verbs"], json!([]), "{}: a sub-token's authority reaches no verb route", w.backend);
+        let (_, _, anon) = w.disc(None).await;
+        assert_eq!(v["service"].to_string(), anon["service"].to_string(), "{}: service object", w.backend);
+    }
+}
+
+/// On a host with no auth configured the anonymous principal owns every upload and sees all.
+#[tokio::test]
+async fn an_anonymous_open_host_lists_everything() {
+    for process in backends() {
+        let w = world(process, Cfg { open: true, ..Default::default() });
+        assert_eq!(w.core(None).await, set(&CORE), "{}: nothing changes on an open host", w.backend);
+    }
+}
+
+/// A trusted-identity-header principal sees its own verbs like a bearer principal does.
+#[tokio::test]
+async fn a_trusted_header_principal_lists_its_own_verbs() {
+    let trusted = crate::auth::TrustedHeaders { subject_header: Some("x-vis-user".into()), ..Default::default() };
+    let w = world(false, Cfg { trusted, ..Default::default() });
+    async fn ids(w: &World, who: &str) -> BTreeSet<String> {
+        let (s, _, b) = w.call("GET", "/.well-known/restact", None, &[("x-vis-user", who)], b"").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        v["verbs"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap().to_string()).filter(|r| r.starts_with("vis:")).collect()
+    }
+    assert_eq!(ids(&w, "alice").await, set(&CORE), "the owner by trusted header");
+    assert_eq!(ids(&w, "bob").await, set(&["vis:public", "vis:edge"]), "another user by trusted header");
+}
+
+// ---- check 2: /openapi.json --------------------------------------------------------------
+
+/// `/openapi.json` documents the verbs the caller's discovery lists, and only those.
+#[tokio::test]
+async fn openapi_paths_match_the_callers_discovery_routes() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        for who in [None, Some(tok("bob")), Some(tok("alice"))] {
+            let t = who.as_deref();
+            let (s, _, doc) = w.openapi(t, None).await;
+            assert_eq!(s, StatusCode::OK, "{}", w.backend);
+            let documented: BTreeSet<String> = paths(&doc).into_iter().filter(|p| p.starts_with("/v1/vis:")).collect();
+            let listed: BTreeSet<String> = w.core(t).await.into_iter().map(|r| format!("/v1/{r}")).collect();
+            assert_eq!(documented, listed, "{}: openapi paths vs discovery for {:?}", w.backend, t.map(|_| "a token"));
+            // Discovery itself must be filtered, so the equality above is not vacuous.
+            let private = documented.contains("/v1/vis:private");
+            assert_eq!(private, who.is_some() && t == Some(tok("alice").as_str()), "{}: only the owner's document carries the private verb", w.backend);
+        }
+    }
+}
+
+/// The strong `ETag` is a hash of the caller's own body, compared after filtering, so a tag from
+/// one view never revalidates another.
+#[tokio::test]
+async fn openapi_etag_is_per_view() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let alice = tok("alice");
+        let (s, h, _) = w.openapi(Some(&alice), None).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let alice_tag = h.get(header::ETAG).expect("alice etag").to_str().unwrap().to_string();
+        let (_, h, _) = w.openapi(None, None).await;
+        let anon_tag = h.get(header::ETAG).expect("anonymous etag").to_str().unwrap().to_string();
+        assert_ne!(alice_tag, anon_tag, "{b}: alice's body lists verbs anonymous's does not");
+        let (s, _, _) = w.openapi(None, Some(&alice_tag)).await;
+        assert_eq!(s, StatusCode::OK, "{b}: alice's tag sent anonymously must not revalidate");
+        let (s, _, _) = w.openapi(Some(&alice), Some(&alice_tag)).await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "{b}: her own tag revalidates");
+    }
+}
+
+// ---- check 3: headers --------------------------------------------------------------------
+
+/// Both endpoints answer every `200`, `304` and `401` with `Vary` naming the identity headers, and
+/// mark a non-anonymous response `private`.
+#[tokio::test]
+async fn responses_vary_on_the_identity_headers_and_are_private_for_a_caller() {
+    let trusted = crate::auth::TrustedHeaders {
+        subject_header: Some("x-vis-user".into()),
+        roles_header: Some("x-vis-roles".into()),
+        scopes_header: Some("x-vis-scopes".into()),
+        groups_header: Some("x-vis-groups".into()),
+    };
+    let w = world(false, Cfg { trusted, ..Default::default() });
+    let alice = tok("alice");
+    let need = ["authorization", "x-vis-user", "x-vis-roles", "x-vis-scopes", "x-vis-groups"];
+    let has_all = |what: &str, h: &HeaderMap| {
+        let v = vary(h);
+        for n in need {
+            assert!(v.contains(n), "{what}: Vary must name {n}, got {v:?}");
+        }
+    };
+    let (s, h, _) = w.disc(None).await;
+    assert_eq!(s, StatusCode::OK);
+    has_all("discovery 200 anonymous", &h);
+    let (s, h, _) = w.disc(Some(&alice)).await;
+    assert_eq!(s, StatusCode::OK);
+    has_all("discovery 200 alice", &h);
+    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(cc.contains("private"), "discovery for a caller is private, got {cc:?}");
+    let (_, h, _) = w.disc(None).await;
+    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(!cc.contains("private"), "the anonymous response stays cacheable, got {cc:?}");
+    let (s, h, _) = w.disc(Some(&bad_signature())).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    has_all("discovery 401", &h);
+
+    let (s, h, _) = w.openapi(None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    has_all("openapi 200 anonymous", &h);
+    let (s, h, _) = w.openapi(Some(&alice), None).await;
+    assert_eq!(s, StatusCode::OK);
+    has_all("openapi 200 alice", &h);
+    let tag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(cc.contains("private"), "openapi for a caller is private, got {cc:?}");
+    let (_, h, _) = w.openapi(None, None).await;
+    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(!cc.contains("private"), "the anonymous openapi response stays cacheable, got {cc:?}");
+    let (s, h, _) = w.openapi(Some(&alice), Some(&tag)).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+    has_all("openapi 304", &h);
+    let (s, h, _) = w.openapi(Some(&expired()), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    has_all("openapi 401", &h);
+}
+
+/// An OIDC token that fails verification (signed by a key the verifier does not trust) is a `401` on
+/// both endpoints, never a degraded anonymous listing; a good one still lists.
+#[tokio::test]
+async fn an_invalid_oidc_token_is_refused_on_discovery_and_openapi() {
+    use crate::tests::sec_principal_tests::OidcKey;
+    let trusted = OidcKey::generate();
+    let stranger = OidcKey::generate();
+    let w = world(false, Cfg { oidc: Some((trusted.jwks.clone(), "authorization")), ..Default::default() });
+    let (s, _, _) = w.disc(Some(&trusted.token("alice"))).await;
+    assert_eq!(s, StatusCode::OK, "control: a valid OIDC token is served");
+    let (s, _, _) = w.openapi(Some(&trusted.token("alice")), None).await;
+    assert_eq!(s, StatusCode::OK, "control: a valid OIDC token is served on openapi");
+    let bad = stranger.token("alice");
+    let (s, _, _) = w.disc(Some(&bad)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "discovery with an untrusted OIDC token");
+    let (s, _, _) = w.openapi(Some(&bad), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "openapi with an untrusted OIDC token");
+}
+
+/// When the OIDC token comes from its own header, `Vary` names that header as well as `Authorization`.
+#[tokio::test]
+async fn vary_names_a_separate_oidc_header() {
+    use crate::tests::sec_principal_tests::OidcKey;
+    let key = OidcKey::generate();
+    let w = world(false, Cfg { oidc: Some((key.jwks.clone(), "x-vis-oidc")), ..Default::default() });
+    let tk = key.token("alice");
+    let (s, h, _) = w.call("GET", "/.well-known/restact", None, &[("x-vis-oidc", &tk)], b"").await;
+    assert_eq!(s, StatusCode::OK);
+    let v = vary(&h);
+    assert!(v.contains("x-vis-oidc") && v.contains("authorization"), "discovery Vary: {v:?}");
+    let (s, h, _) = w.call("GET", "/openapi.json", None, &[("x-vis-oidc", &tk)], b"").await;
+    assert_eq!(s, StatusCode::OK);
+    let v = vary(&h);
+    assert!(v.contains("x-vis-oidc") && v.contains("authorization"), "openapi Vary: {v:?}");
+}
+
+// ---- check 4: the operator base ----------------------------------------------------------
+
+fn base_doc() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Operator base", "version": "1"},
+        "paths": {"/v1/vis:private": {"post": {"operationId": "operatorPrivate", "summary": "documented by the operator",
+            "responses": {"200": {"description": "ok"}}}}},
+    })
+}
+
+/// A hidden verb merges as one that is not deployed: its documented path stays exactly as
+/// authored, with no live descriptor; the owner still gets the live `x-restact-verb`.
+#[tokio::test]
+async fn base_merge_treats_a_hidden_verb_as_not_deployed() {
+    for process in backends() {
+        let w = world(process, Cfg { base: Some(base_doc()), ..Default::default() });
+        let b = w.backend;
+        let authored = base_doc()["paths"]["/v1/vis:private"].clone();
+        let (_, _, anon) = w.openapi(None, None).await;
+        assert_eq!(anon["paths"]["/v1/vis:private"], authored, "{b}: anonymous sees the path as the operator wrote it");
+        assert!(!anon.to_string().contains("hiddenSchemaField"), "{b}: a hidden verb's schema is not in components for anonymous: {anon}");
+        let (_, _, bob) = w.openapi(Some(&tok("bob")), None).await;
+        assert_eq!(bob["paths"]["/v1/vis:private"], authored, "{b}: bob too");
+        assert!(!bob.to_string().contains("hiddenSchemaField"), "{b}: nor for bob");
+        let (_, _, alice) = w.openapi(Some(&tok("alice")), None).await;
+        let op = &alice["paths"]["/v1/vis:private"]["post"];
+        assert_eq!(op["operationId"], "operatorPrivate", "{b}: the operator's operation object is kept");
+        assert!(op.get("x-restact-verb").is_some(), "{b}: alice gets the live x-restact-verb: {op}");
+        assert!(alice.to_string().contains("hiddenSchemaField"), "{b}: the owner's document carries the verb's components: {alice}");
+    }
+}
+
+// ---- check 5: the facet ------------------------------------------------------------------
+
+async fn mcp(w: &World, bearer: Option<&str>, body: Value) -> Value {
+    let mut hdrs = vec![("accept", "application/json, text/event-stream"), ("mcp-protocol-version", "2025-11-25")];
+    hdrs.push(("content-type", "application/json"));
+    let (s, _, b) = w.call("POST", "/mcp", bearer, &hdrs, body.to_string().as_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{}: /mcp: {}", w.backend, String::from_utf8_lossy(&b));
+    serde_json::from_slice(&b).unwrap_or(Value::Null)
+}
+
+fn call_body(id: i64, name: &str, args: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+}
+
+/// `list_verbs` is the caller's inventory; `tools/list` is the same for everyone; `invoke_verb`
+/// on a hidden verb gets the HTTP plane's refusal.
+#[tokio::test]
+async fn facet_list_verbs_is_the_callers_inventory() {
+    for process in backends() {
+        let w = world(process, Cfg { mcp: true, ..Default::default() });
+        let b = w.backend;
+        let routes = |v: &Value| -> BTreeSet<String> {
+            v["result"]["structuredContent"]["verbs"].as_array().expect("verbs").iter().map(|e| e["route"].as_str().unwrap().to_string()).filter(|r| r.starts_with("vis:")).collect()
+        };
+        let (alice, bob) = (tok("alice"), tok("bob"));
+        let bob_list = mcp(&w, Some(&bob), call_body(1, "list_verbs", json!({}))).await;
+        assert!(!routes(&bob_list).contains("vis:private"), "{b}: bob must not list alice's private verb: {bob_list}");
+        assert_eq!(routes(&bob_list), set(&["vis:public", "vis:edge"]), "{b}: bob");
+        let alice_list = mcp(&w, Some(&alice), call_body(2, "list_verbs", json!({}))).await;
+        assert_eq!(routes(&alice_list), set(&CORE), "{b}: alice");
+
+        let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}});
+        let for_bob = mcp(&w, Some(&bob), list.clone()).await;
+        let for_alice = mcp(&w, Some(&alice), list).await;
+        assert!(for_bob["result"]["tools"].is_array(), "{b}: {for_bob}");
+        assert_eq!(for_bob["result"], for_alice["result"], "{b}: tools/list is identical for every caller");
+
+        let inv = mcp(&w, Some(&bob), call_body(4, "invoke_verb", json!({"route": "vis:private"}))).await;
+        assert_eq!(inv["result"]["isError"], true, "{b}: {inv}");
+        assert_eq!(inv["result"]["structuredContent"]["status"], 403, "{b}: the HTTP plane's refusal: {inv}");
+        assert_ne!(inv["result"]["structuredContent"]["restact_code"], "verb-not-deployed", "{b}: {inv}");
+    }
+}
+
+// ---- check 6: edges ----------------------------------------------------------------------
+
+/// A public verb's declared edge to a private verb stays in its descriptor, kind included.
+#[tokio::test]
+async fn a_listed_verbs_edge_to_a_hidden_verb_stays_visible() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let (_, _, v) = w.disc(Some(&tok("bob"))).await;
+        let edge = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "vis:edge").expect("bob lists vis:edge");
+        assert_eq!(edge["verb"]["callGraph"], json!([{"verb": "vis:private", "kind": "action"}]), "{}: {edge}", w.backend);
+        // The edge does not leak the callee itself.
+        assert!(!w.core(Some(&tok("bob"))).await.contains("vis:private"), "{}: the callee stays hidden", w.backend);
+    }
+}
+
+// ---- check 8: invocation -----------------------------------------------------------------
+
+/// Hiding a verb from the list never turns its refusal into an absence.
+#[tokio::test]
+async fn invoking_a_hidden_verb_is_refused_never_answered_as_absent() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let (s, _, body) = w.call("POST", "/v1/vis:private", Some(&tok("bob")), &[], b"{}").await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}: bob: {text}");
+        assert!(!text.contains("verb-not-deployed"), "{b}: {text}");
+        let (s, _, body) = w.call("POST", "/v1/vis:private", None, &[], b"{}").await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}: anonymous: {text}");
+        assert!(!text.contains("verb-not-deployed"), "{b}: {text}");
+        // Control: a route nothing is deployed at is still the absent-verb answer.
+        let (s, _, body) = w.call("POST", "/v1/vis:nothing", Some(&tok("alice")), &[], b"{}").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{b}: {}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains("verb-not-deployed"), "{b}: the absent route keeps its meaning");
+    }
+}
+
+/// A composed call to a hidden verb fails closed, as a refusal and not as an absent verb, so an
+/// optional-call guard cannot skip it. (The composer is a native verb; native handlers are not
+/// registered in the isolation worker, so this cell is in-process.)
+#[tokio::test]
+async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
+    let w = world(false, Cfg::default());
+    let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("bob")), &[], b"").await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, StatusCode::OK, "the composer itself is public: {text}");
+    assert!(text.starts_with("ERR:forbidden:"), "bob's composed call to alice's private verb is refused as forbidden: {text}");
+    assert!(!text.contains("verb-not-deployed"), "never reported as absent: {text}");
+    let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("alice")), &[], b"").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&body).starts_with("ERR:"), "control: the owner's composed call is admitted: {}", String::from_utf8_lossy(&body));
+}
+
+// ---- check 9: shadowing and pausing ------------------------------------------------------
+
+/// A native default and an owner-only upload at one route are two entries, each decided on its own
+/// policy: bob lists the native, alice lists both.
+#[tokio::test]
+async fn a_shadowed_native_and_its_upload_are_decided_separately() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let entries = |v: &Value| -> Vec<String> {
+            let mut m: Vec<String> = v["verbs"].as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").map(|e| e["verb"]["sourceMediaType"].as_str().unwrap().to_string()).collect();
+            m.sort();
+            m
+        };
+        let (_, _, bob) = w.disc(Some(&tok("bob"))).await;
+        assert_eq!(entries(&bob), vec!["application/x-native".to_string()], "{b}: bob lists only the public native default");
+        let (_, _, alice) = w.disc(Some(&tok("alice"))).await;
+        assert_eq!(entries(&alice), vec!["application/wasm".to_string(), "application/x-native".to_string()], "{b}: alice owns the upload and may use the native");
+    }
+}
+
+/// A paused lifecycle hook lists like an unpaused one: pausing changes hook firing, not listing.
+#[tokio::test]
+async fn a_paused_hook_lists_like_an_unpaused_one() {
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let hooks = |r: BTreeSet<String>| -> BTreeSet<String> { r.into_iter().filter(|x| x.starts_with("vis-h:")).collect() };
+        assert_eq!(hooks(w.all_routes(Some(&tok("bob"))).await), set(&["vis-h:onChange", "vis-h:onCreate"]), "{}: bob: public hooks, paused or not; the private paused one hidden", w.backend);
+        assert_eq!(hooks(w.all_routes(Some(&tok("alice"))).await), set(&["vis-h:onChange", "vis-h:onCreate", "vis-h:onDelete"]), "{}: alice", w.backend);
+    }
+}
+
+// ---- the isolation executor --------------------------------------------------------------
+
+/// `ProcessExecutor::descriptors()` carries the parent registry's policy, so the filter decides the
+/// same on the isolation backend as in-process.
+#[tokio::test]
+async fn the_process_executor_descriptors_carry_the_parents_policy() {
+    let (a, b) = (world(false, Cfg::default()), world(true, Cfg::default()));
+    for who in [None, Some(tok("bob")), Some(tok("dave")), Some(tok("alice"))] {
+        let t = who.as_deref();
+        assert_eq!(a.all_routes(t).await, b.all_routes(t).await, "the two backends list the same verbs");
+    }
+    assert!(!b.core(Some(&tok("bob"))).await.contains("vis:private"), "process-isolation hides alice's private verb from bob");
+}
+
+// ---- delegated tokens and operators ------------------------------------------------------
+
+/// A delegated token lists exactly what its grant's subject lists (ADR-0139 D1), read-only or
+/// write: listing is a `GET` that performs no act, so neither the grant's bound nor its surface
+/// narrows it, and the actor sees no more than the subject can reach.
+#[tokio::test]
+async fn a_delegated_token_lists_what_its_subject_lists() {
+    use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
+    use crate::tests::grants_tests::create;
+    for process in backends() {
+        let w = world(process, Cfg::default());
+        let b = w.backend;
+        let router = crate::grants::test_router(&w.st);
+        for (subject, expected) in [("alice", set(&CORE)), ("bob", set(&["vis:public", "vis:edge"]))] {
+            for read_only in [true, false] {
+                let g = create(&w.st, &tok(subject), "gina", json!({"read_only": read_only})).await;
+                let id = g["id"].as_str().expect("grant id").to_string();
+                let x = ok(xchg(&w.st, &id, &tok("gina"), ACCESS_TYPE).await);
+                let at = x.json["access_token"].as_str().expect("access_token").to_string();
+                let req = Request::builder()
+                    .method("GET")
+                    .uri("/.well-known/restact")
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {at}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{b}: delegated discovery for {subject}");
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let v: Value = serde_json::from_slice(&bytes).unwrap();
+                let got: BTreeSet<String> = v["verbs"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap().to_string()).filter(|r| r.starts_with("vis:")).collect();
+                assert_eq!(got, expected, "{b}: a read_only={read_only} delegated token on {subject}'s grant lists {subject}'s set");
+            }
+        }
+    }
+}
+
+/// An operator who does not own a verb gets no bypass: it is not listed, as `meta` is not readable.
+#[tokio::test]
+async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
+    for process in backends() {
+        let w = world(process, Cfg { operator: true, ..Default::default() });
+        let b = w.backend;
+        let op = tok("op");
+        let (s, _, _) = w.call("GET", "/v1/vis:private/meta", Some(&op), &[], b"").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}: precondition: the operator cannot read the verb's meta");
+        let listed = w.core(Some(&op)).await;
+        assert!(!listed.contains("vis:private"), "{b}: the operator must not list alice's owner-only verb; got {listed:?}");
+        assert_eq!(listed, set(&["vis:public", "vis:edge"]), "{b}: the operator lists what policy admits");
+    }
+}

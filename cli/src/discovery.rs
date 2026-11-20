@@ -76,6 +76,13 @@ impl ServiceInfo {
     pub fn has_feature(&self, tok: &str) -> bool {
         self.features.iter().any(|f| f == tok)
     }
+
+    /// The request-header names the host lets an HTTP verb declare (`service.httpVerbs.requestHeaders`,
+    /// the ceiling); `None` when the host advertises none, so nothing is known about it.
+    pub fn http_verb_header_ceiling(&self) -> Option<Vec<String>> {
+        let list = self.extra.get("httpVerbs")?.get("requestHeaders")?.as_array()?;
+        Some(list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,6 +114,39 @@ pub struct VerbDescriptor {
     pub runs_as: Option<String>,
     pub description: Option<String>,
     pub data_properties: Option<Value>,
+    /// Verb-declared schemas (ADR-0137, feature `verb-schemas`); advisory.
+    pub input_schema: Option<Value>,
+    pub output_schema: Option<Value>,
+    /// The HTTP shape of a verb declared with `http=true` (ADR-0161 D24); absent otherwise.
+    pub http_verb: Option<HttpVerbDescriptor>,
+}
+
+/// `httpVerb` in a verb's discovery entry: the request headers it declares, the media types it
+/// answers in and its redirect policy.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpVerbDescriptor {
+    #[serde(default)]
+    pub request_headers: Vec<String>,
+    #[serde(default)]
+    pub produces: Vec<String>,
+    pub redirects: Option<String>,
+    /// The signature scheme gating the verb (ADR-0161 D22). Present means only a signed delivery
+    /// reaches it; the secret reference is never in discovery.
+    pub verify: Option<VerifyDescriptor>,
+}
+
+/// `httpVerb.verify` in discovery: the scheme and nothing else of the gate.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VerifyDescriptor {
+    pub scheme: Option<String>,
+}
+
+impl VerbDescriptor {
+    /// True for an HTTP verb a signed delivery alone can reach.
+    pub fn is_verify_gated(&self) -> bool {
+        self.http_verb.as_ref().is_some_and(|h| h.verify.is_some())
+    }
 }
 
 // `Hash`: a route table keyed by `(String, VerbKind)` needs it, so
@@ -263,5 +303,30 @@ mod tests {
             .find(|entry| entry.route == "demo:greet")
             .expect("demo:greet route must be present");
         assert_eq!(greet.verb.kind, VerbKind::Function);
+    }
+
+    /// Verb-declared schemas (ADR-0137) parse into the descriptor; absent stays `None`.
+    #[test]
+    fn parses_declared_input_and_output_schemas() {
+        let doc: DiscoveryDoc = serde_json::from_value(serde_json::json!({
+            "service": {"features": ["verb-schemas"]},
+            "verbs": [
+                {"route": "demo:a", "verb": {"name": "a", "kind": "function",
+                    "inputSchema": {"type": "string"},
+                    "outputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}}},
+                {"route": "demo:b", "verb": {"name": "b", "kind": "function"}}
+            ]
+        }))
+        .unwrap();
+        let a = &doc.verbs[0].verb;
+        assert_eq!(a.input_schema, Some(serde_json::json!({"type": "string"})));
+        assert_eq!(
+            a.output_schema,
+            Some(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}}))
+        );
+        let b = &doc.verbs[1].verb;
+        assert_eq!((&b.input_schema, &b.output_schema), (&None, &None));
+        assert!(doc.service.has_feature(crate::host::VERB_SCHEMAS));
+        assert_eq!(crate::host::VERB_SCHEMAS, "verb-schemas");
     }
 }

@@ -4,7 +4,7 @@ Short answers to the questions people ask first, with a link to the page that ha
 
 ## Is restactd production ready?
 
-Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first public release or earlier if the maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
+Not yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first public release or earlier if the maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
 
 ## What is a verb?
 
@@ -57,7 +57,7 @@ Each call runs in a Wasmtime sandbox that can reach only the host functions its 
 
 ## What does a call cost?
 
-Every call has a budget and is metered, so cost is bounded and visible. Composed calls draw from one shared budget, and per-tenant quotas can cap invocations and compute over a window. A call that runs out returns `429` (fuel or quota), `408` (time) or `507` (memory); see [Errors and status codes](../reference/errors.md). Metrics and traces are covered in [Observability](../operate/observability.md).
+Every call has a budget and is metered, so cost is bounded and visible. Composed calls draw from one shared budget, and per-tenant quotas can cap invocations and compute over a window. A call that runs out returns `429` (fuel or quota), `504` (time) or `507` (memory); see [Errors and status codes](../reference/errors.md). Metrics and traces are covered in [Observability](../operate/observability.md).
 
 ## Does it scale horizontally?
 

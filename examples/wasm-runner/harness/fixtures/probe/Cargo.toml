@@ -1,0 +1,22 @@
+[package]
+name = "wasm-runner-probe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Test-only verb for the wasm-runner harness: one command per host-interface function, forge, and the WASI probes"
+
+[dependencies]
+# Bindings come straight from the superset world: no SDK feature selects the llm interface.
+wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"] }
+# Asks WASI for exactly n random bytes, which std cannot.
+wasip2 = "1"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+
+[workspace]

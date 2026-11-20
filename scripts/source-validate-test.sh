@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Deploy-time source validation budget (restact#491; amends ADR-0024/ADR-0025).
 #
 # Compile-only validation of an uploaded JS/Python source used a FIXED 50M-fuel / 1000 ms
@@ -16,7 +17,7 @@
 #       (success, or a well-formed 503 that changed nothing), judges it from ONE response,
 #       and the summary says which branch each case took. The deterministic timeout
 #       assertions (all four paths, both tiers, both backends) are the host tests in
-#       host/src/source_validate_budget_tests.rs, which shrink the window instead of racing it;
+#       host/src/tests/source_validate_budget_tests.rs, which shrink the window instead of racing it;
 #   (3) a genuine syntax error stays 422 `invalid-source`, also under the tiny window;
 #   (4) the window is operator-only: a bad / out-of-range value refuses to boot (below
 #       100, non-numeric, above the effective RESTACT_MAX_VERB_WALL_MS).
@@ -33,7 +34,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 B=localhost:$RESTACT_TEST_PORT
 JS='Content-Type: text/javascript'
 PY='Content-Type: text/x-python'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-source-validate.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init source-validate; LOG="$RUN_DIR/host.log"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/restact-source-validate-src.XXXXXX")"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -77,7 +78,7 @@ judge() {
 }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; rm -rf "$SCRATCH"; test_host_kill_port; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; rm -rf "$SCRATCH"; test_host_kill_port; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -97,16 +98,9 @@ boot_refused() {
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-source-validate.XXXXXX")"
   env RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
-  local pid=$! booted=0
-  for _ in $(seq 1 50); do
-    kill -0 "$pid" 2>/dev/null || break
-    if curl -sf "$B/healthz" >/dev/null 2>&1; then booted=1; break; fi
-    sleep 0.2
-  done
-  if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; fi
-  wait "$pid" 2>/dev/null; local ec=$?
-  if [ "$booted" = 1 ]; then bad "$d — host booted and served /healthz, must refuse"
-  elif [ "$ec" = 0 ]; then bad "$d — exited 0 without serving, expected a fatal non-zero exit"
+  local pid=$! ec
+  if ! test_host_wait_exit "$pid" 60 curl -sf -m 2 "$B/healthz"; then bad "$d — must refuse: $(test_host_not_refused "$LOG")"
+  elif ec=$TEST_HOST_EXIT; [ "$ec" = 0 ]; then bad "$d — exited 0 without serving, expected a fatal non-zero exit"
   else
     ok "$d (exit $ec)"
     grep -q "RESTACT_SOURCE_VALIDATE_WALL_MS" "$LOG" \

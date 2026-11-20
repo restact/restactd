@@ -1,0 +1,411 @@
+//! The one place PostgreSQL unit tests open backends and turn on the plaintext opt-out
+//! (restact#1164, restact#1166). `tests/pg_test_isolation_guards.rs` fails any other test code that does.
+//!
+//! The tests share one process and one server whose `max_connections` is the stock 100, so every
+//! backend is built with small pools and holds a [`Budget`] of connection units for as long as it
+//! lives. A test reserves everything it will open in ONE call; reserving in pieces lets tests that
+//! each hold part of their need wait on each other forever.
+
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use sqlx::Connection;
+
+use super::{EventLogBounds, PgBackend, PgBackends, PoolSizes};
+
+const PLAINTEXT_VAR: &str = "RESTACT_PG_ALLOW_PLAINTEXT";
+
+/// Cap on each pool of a test backend: a query still gets a connection beside a held advisory lock.
+pub(crate) const TEST_POOL_MAX_CONNECTIONS: u32 = 4;
+/// Query, lock and listener pools.
+pub(crate) const BACKEND_POOLS: u32 = 3;
+/// Single connections (raw `PgConnection`s, lock holders) one backend's test may open beside its pools.
+pub(crate) const MAX_EXTRA_LOCKERS: u32 = 4;
+/// Backends that may be live at once.
+pub(crate) const TEST_CONN_PERMITS: u32 = 5;
+
+/// Units a backend's pools take.
+pub(crate) const POOLS_WEIGHT: u32 = BACKEND_POOLS * TEST_POOL_MAX_CONNECTIONS;
+/// Units a default backend reserves: its pools plus the locker allowance.
+pub(crate) const BACKEND_WEIGHT: u32 = POOLS_WEIGHT + MAX_EXTRA_LOCKERS;
+/// All units: under the server's 100 slots with room for its reserved slots, the CI leg's own
+/// control connections and spawned child hosts.
+pub(crate) const TOTAL_UNITS: u32 = TEST_CONN_PERMITS * BACKEND_WEIGHT;
+
+/// A first-come first-served pool of connection units. Fairness keeps a large request from starving
+/// behind a stream of small ones.
+struct Gate {
+    state: Mutex<GateState>,
+    cv: Condvar,
+    total: u32,
+}
+
+struct GateState {
+    free: u32,
+    next_ticket: u64,
+    serving: u64,
+    /// Tickets of waiters that timed out before being served; `serving` skips them.
+    abandoned: Vec<u64>,
+}
+
+impl GateState {
+    fn skip_abandoned(&mut self) {
+        while let Some(i) = self.abandoned.iter().position(|t| *t == self.serving) {
+            self.abandoned.swap_remove(i);
+            self.serving += 1;
+        }
+    }
+}
+
+impl Gate {
+    const fn new(total: u32) -> Self {
+        Self { state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0, abandoned: Vec::new() }), cv: Condvar::new(), total }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn acquire(&'static self, units: u32) -> Budget {
+        assert!(
+            units <= self.total,
+            "a PG test asked for {units} connection units but the whole budget is {}",
+            self.total
+        );
+        let mut st = self.lock();
+        let ticket = st.next_ticket;
+        st.next_ticket += 1;
+        let deadline = Instant::now() + GATE_WAIT;
+        while st.serving != ticket || st.free < units {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let (free, serving) = (st.free, st.serving);
+                // Give the ticket up so the tests queued behind it are not stalled by this panic.
+                st.abandoned.push(ticket);
+                st.skip_abandoned();
+                self.cv.notify_all();
+                drop(st);
+                panic!(
+                    "a PG test waited {GATE_WAIT:?} for {units} connection units: {free} free of {}, ticket {ticket} \
+                     with {serving} being served; some test holds units it is not releasing",
+                    self.total
+                );
+            }
+            st = self.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        st.free -= units;
+        st.serving += 1;
+        st.skip_abandoned();
+        self.cv.notify_all();
+        Budget { gate: self, held: units, spent: 0 }
+    }
+
+    fn release(&self, units: u32) {
+        self.lock().free += units;
+        self.cv.notify_all();
+    }
+}
+
+/// Longer than any test holds a backend, so only a leak or a hold-and-wait reaches it.
+const GATE_WAIT: Duration = Duration::from_secs(300);
+
+static GATE: Gate = Gate::new(TOTAL_UNITS);
+
+/// Connection units held for a test, released on drop.
+pub(crate) struct Budget {
+    gate: &'static Gate,
+    held: u32,
+    spent: u32,
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        self.gate.release(self.held);
+    }
+}
+
+impl Budget {
+    pub(crate) fn units(&self) -> u32 {
+        self.held
+    }
+
+    /// Move `units` of this budget into a new one, for one more backend of the same test.
+    pub(crate) fn split(&mut self, units: u32) -> Budget {
+        assert!(
+            self.held - self.spent >= units,
+            "this PG test reserved too few connection units: needs {units} more, has {}",
+            self.held - self.spent
+        );
+        self.held -= units;
+        Budget { gate: self.gate, held: units, spent: 0 }
+    }
+
+    /// Count one raw connection against the units still unspent.
+    fn spend_one(&mut self) {
+        assert!(
+            self.spent < self.held,
+            "this PG test opened more raw connections than it reserved units for"
+        );
+        self.spent += 1;
+    }
+}
+
+thread_local! {
+    /// The budget a test reserved up front for everything it opens on its thread (see [`scope`]).
+    static AMBIENT: std::cell::RefCell<Option<Budget>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Clears the thread's ambient budget on drop.
+pub(crate) struct Scope(());
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        AMBIENT.with(|a| a.borrow_mut().take());
+    }
+}
+
+/// Make `budget` the thread's: the builders and [`raw_connect`] below draw from it instead of
+/// reserving their own, so a test that opens several backends and raw connections reserves the whole
+/// set at once. A test body runs on its own thread, so this holds across its `.await`s.
+pub(crate) fn scope(budget: Budget) -> Scope {
+    AMBIENT.with(|a| {
+        assert!(a.borrow_mut().replace(budget).is_none(), "a PG test scope is already open on this thread");
+    });
+    Scope(())
+}
+
+/// Units for one default backend: from the thread's scope when open, else a fresh reservation.
+fn backend_budget() -> Budget {
+    AMBIENT.with(|a| match a.borrow_mut().as_mut() {
+        Some(b) => b.split(POOLS_WEIGHT),
+        None => reserve(BACKEND_WEIGHT),
+    })
+}
+
+/// Wait for `units` and hold them until the returned budget drops. A request above the whole budget
+/// panics instead of waiting forever.
+pub(crate) fn reserve(units: u32) -> Budget {
+    GATE.acquire(units)
+}
+
+fn test_sizes() -> PoolSizes {
+    PoolSizes { query: TEST_POOL_MAX_CONNECTIONS, lock: TEST_POOL_MAX_CONNECTIONS, listener: TEST_POOL_MAX_CONNECTIONS }
+}
+
+/// Hold the environment lock with the plaintext opt-out on, setting it only when unset: a test that
+/// parks its own value there (the connect-audit test) keeps it, and the caller waits that test out
+/// instead of overwriting it. Hold the guard across the connect.
+pub(crate) fn allow_plaintext() -> MutexGuard<'static, ()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match std::env::var_os(PLAINTEXT_VAR) {
+            None => {
+                std::env::set_var(PLAINTEXT_VAR, "1");
+                return guard;
+            }
+            Some(v) if v.to_str().is_some_and(|v| crate::parse_switch(PLAINTEXT_VAR, v) == Ok(true)) => return guard,
+            Some(v) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "{PLAINTEXT_VAR}={v:?} never became unset or true; a PG test needs the opt-out"
+                );
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn open(
+    _env: &MutexGuard<'static, ()>,
+    budget: Budget,
+    url: &str,
+    bounds: Option<EventLogBounds>,
+) -> io::Result<PgBackends> {
+    let bounds = match bounds {
+        Some(b) => b,
+        None => super::event_log_bounds_from_env()?,
+    };
+    let pg = super::connect_inner(url, None, None, bounds, test_sizes())?;
+    pg.event_transport.backend().attach_budget(budget);
+    Ok(pg)
+}
+
+/// A backend set on `url` with the budget of one default backend.
+pub(crate) fn connect(url: &str) -> io::Result<PgBackends> {
+    connect_in(backend_budget(), url)
+}
+
+/// [`connect`] over units the test already reserved.
+pub(crate) fn connect_in(budget: Budget, url: &str) -> io::Result<PgBackends> {
+    let env = allow_plaintext();
+    open(&env, budget, url, None)
+}
+
+/// [`connect`] with explicit event-log bounds (several calls on one URL are several nodes).
+pub(crate) fn connect_with_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
+    let budget = backend_budget();
+    let env = allow_plaintext();
+    open(&env, budget, url, Some(bounds))
+}
+
+/// [`connect`] with environment variables set around the connect, restored after it, all under the
+/// environment lock: for tests that set a variable the connect reads.
+pub(crate) fn connect_with_env(url: &str, vars: &[(&str, &str)]) -> io::Result<PgBackends> {
+    connect_with_env_and_bounds(url, vars, None)
+}
+
+/// The limits for a test that queues more writers than a test pool holds. A writer's acquire wait counts
+/// the others' appends ahead of it, and a loaded machine can stretch that past the production 10 s default
+/// (statement below op, as in the host).
+pub(crate) const PATIENT_LIMITS: &[(&str, &str)] = &[
+    ("RESTACT_PG_OP_TIMEOUT_MS", "120000"),
+    ("RESTACT_PG_STATEMENT_TIMEOUT_MS", "115000"),
+    ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "110000"),
+];
+
+/// [`connect_with_bounds`] under [`PATIENT_LIMITS`].
+pub(crate) fn connect_patient_with_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
+    connect_with_env_and_bounds(url, PATIENT_LIMITS, Some(bounds))
+}
+
+fn connect_with_env_and_bounds(url: &str, vars: &[(&str, &str)], bounds: Option<EventLogBounds>) -> io::Result<PgBackends> {
+    let budget = backend_budget();
+    let env = allow_plaintext();
+    let saved: Vec<_> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+    for (k, v) in vars {
+        std::env::set_var(k, v);
+    }
+    let r = open(&env, budget, url, bounds);
+    for (k, old) in saved {
+        match old {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+    r
+}
+
+/// One bare backend (no store or coordinator on top) with the budget of one default backend.
+pub(crate) fn backend(url: &str) -> io::Result<Arc<PgBackend>> {
+    backend_in(backend_budget(), url)
+}
+
+/// [`backend`] over units the test already reserved.
+pub(crate) fn backend_in(budget: Budget, url: &str) -> io::Result<Arc<PgBackend>> {
+    let _env = allow_plaintext();
+    let b = PgBackend::connect_sized(url, test_sizes())?;
+    b.attach_budget(budget);
+    Ok(b)
+}
+
+/// A raw connection to `url`, counted against the thread's scope (a test's locker allowance). A connection
+/// outlives this call, so units reserved here would be released too early: open a [`scope`] first.
+pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {
+    AMBIENT.with(|a| match a.borrow_mut().as_mut() {
+        Some(b) => b.spend_one(),
+        None => panic!("a raw PG connection needs a test_support::scope reserved up front"),
+    });
+    sqlx::PgConnection::connect(url).await
+}
+
+/// The bare backend under a connected set, for a test that needs the pool.
+pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
+    pg.event_transport.backend().clone()
+}
+
+/// Delete the objects under `tag` and the exact paths `also` in one statement (a row at a time starves the
+/// tests waiting for connection units), crediting owners as `delete_attrs` does. Returns (deleted under `tag`, left under it).
+pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> io::Result<(i64, i64)> {
+    let pool = pg.pool();
+    let (tag, also) = (tag.to_owned(), also.to_vec());
+    pg.block(async move {
+        let io = |e: sqlx::Error| io::Error::other(e.to_string());
+        let deleted: i64 = sqlx::query_scalar(
+            "WITH gone AS (DELETE FROM object_attrs WHERE starts_with(object_path, $1) OR object_path = ANY($2) \
+             RETURNING object_path, CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END AS owner), \
+             by_owner AS (SELECT owner, count(*) AS n FROM gone WHERE owner IS NOT NULL GROUP BY owner), \
+             credit AS (UPDATE object_counts c SET n = GREATEST(c.n - b.n, 0) FROM by_owner b WHERE c.owner = b.owner RETURNING 1) \
+             SELECT count(*) FROM gone WHERE starts_with(object_path, $1)",
+        )
+        .bind(&tag)
+        .bind(&also)
+        .fetch_one(&pool)
+        .await
+        .map_err(io)?;
+        // Only the tag counts: a sibling test may write an `also` path again between the two statements.
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1)")
+            .bind(&tag)
+            .fetch_one(&pool)
+            .await
+            .map_err(io)?;
+        Ok((deleted, left))
+    })
+}
+
+/// Reserve, and make the thread's scope, `nodes` backends plus `lockers` raw connections.
+pub(crate) fn scope_for(nodes: u32, lockers: u32) -> Scope {
+    scope(reserve(nodes * POOLS_WEIGHT + lockers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "whole budget")]
+    fn a_request_above_the_whole_budget_panics_instead_of_waiting() {
+        let _ = reserve(TOTAL_UNITS + 1);
+    }
+
+    #[test]
+    fn a_request_waits_for_units_and_is_served_in_order() {
+        static G: Gate = Gate::new(4);
+        let held = G.acquire(3);
+        let t = std::thread::spawn(|| {
+            let b = G.acquire(2);
+            drop(b);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!t.is_finished(), "2 units were granted with only 1 free");
+        drop(held);
+        t.join().expect("the waiter proceeds once units are released");
+        assert_eq!(G.lock().free, 4, "every unit is back");
+    }
+
+    #[test]
+    fn a_timed_out_ticket_does_not_stall_the_ones_behind_it() {
+        let mut st = GateState { free: 2, next_ticket: 4, serving: 1, abandoned: vec![2, 1] };
+        st.skip_abandoned();
+        assert_eq!(st.serving, 3, "tickets 1 and 2 gave up, so ticket 3 is next");
+    }
+
+    #[test]
+    fn a_split_moves_units_and_each_part_releases_its_own() {
+        static G: Gate = Gate::new(6);
+        let mut all = G.acquire(6);
+        let part = all.split(4);
+        drop(part);
+        assert_eq!(G.lock().free, 4);
+        drop(all);
+        assert_eq!(G.lock().free, 6);
+    }
+
+    /// A backend keeps its units for its whole life: without `attach_budget` they would return as soon as the
+    /// connect did, and the budget would bound nothing.
+    #[test]
+    fn a_backend_holds_its_units() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP a_backend_holds_its_units: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let b = backend(&url).expect("connect postgres");
+        assert!(b.budget_units() >= POOLS_WEIGHT, "the backend holds {} units", b.budget_units());
+        drop(b);
+        let pg = connect(&url).expect("connect postgres");
+        assert!(pg.event_transport.backend().budget_units() >= POOLS_WEIGHT);
+    }
+}

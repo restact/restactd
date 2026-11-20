@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0135 — Install layout and script-runner lookup (restact#485, restact#516)
 
-Accepted 2026-10-29. The release design rulings of 2026-10-20 (Chris, decisions 4 and 5: runner
+Accepted 2026-10-29. The release design rulings of 2026-10-20 (decisions 4 and 5: runner
 hashes baked into release binaries, and no seeding from the working directory in an installed
 binary) are made concrete here. Amends ADR-0024 and ADR-0025 (where the runner file is found, and
 what "tier off" means) and ADR-0132 (what an installed layout seeds). Driven by restact#485

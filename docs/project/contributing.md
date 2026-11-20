@@ -13,16 +13,17 @@ Report a security problem privately, not in a public issue. See [`SECURITY.md`](
 [Development setup](../development.md) lists the toolchain, the `make` targets and the test suites. The short version:
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/<you>/restactd   # your fork
 cd restactd
+git remote add upstream https://github.com/stackumi/restactd
 ./scripts/bootstrap.sh     # Rust toolchain, wasm target, cargo-component and friends
 make build-all             # host, example verbs, and both scripting-tier runners
 make run                   # serves http://127.0.0.1:8080
 ```
 
-`./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
+`./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint, zizmor, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
 
-Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the Dockerfile builder stage's tag and digest. `make check-toolchain-pin` fails if they disagree.
+Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml`, the workspace `rust-version` and the `rust:` tag and digest of the Dockerfile's builder and runners stages. `make check-toolchain-pin` fails if they disagree.
 
 ## Formatting
 
@@ -30,10 +31,14 @@ The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into
 
 ## Branch and pull request
 
-1. Fork the repository or create a branch from `main`. Do your work on that branch, not on `main`.
+1. Fork the repository and do your work on a branch of your fork, not on its `main`.
 2. Keep a pull request to one concern. A change to behavior comes with its tests and its documentation in the same pull request.
 3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
-4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory, `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs. A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
+4. CI runs on the pull request. A change that touches only Markdown pages directly in `docs/` (including `docs/README.md`), any file under a `docs/` subdirectory other than `docs/guides/rust.md` (which `make check-rust-snippets` compiles), `docs-site/`, most design records in `spec/decisions/`, or top-level Markdown and licence files skips the heavy jobs. A change to Markdown elsewhere in the tree (for example under `cli/`), to a non-Markdown file directly in `docs/`, or to a file such as `Makefile` or `Cargo.toml`, still runs them.
+
+## Licence and sign-off
+
+restactd is licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE), and a contribution is licensed under the same terms (section 5 of the licence). Every commit must carry a `Signed-off-by:` line with your name and email, certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the change, or otherwise have the right to submit it under the project's licence. `git commit -s` adds the line; `git rebase --signoff $(git merge-base HEAD upstream/main)` adds it to the commits already on your branch, where `upstream` is this repository.
 
 ## Tests are the source of truth
 
@@ -43,7 +48,7 @@ When you change observable behavior, extend the tests in the same change:
 - `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
 - The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
 
-Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs (about 10 to 18 minutes on CI's runner with a warm build directory, and an estimated 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs most of the gates CI runs (about 9 to 17 minutes on an unchanged tree with a warm build directory, about 25 after a change to the host crate, and about 30 from a cold build directory; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins. It leaves out the black-box suites (`make suites`, the plugin end-to-end suite included) and the otel and PostgreSQL jobs (`make ci-otel`, `make postgres-test`).
 
 ## Rules that protect compatibility
 
@@ -52,6 +57,16 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.
 - The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
+
+## Comments
+
+A comment says why the code can't show, in as few lines as it takes, usually one or two. When an ADR holds the reasoning, link it instead of retelling it.
+
+- No history. Leave out "previously", "no longer", "before this change" and the like; the comment describes the code as it is, and git has the rest.
+- No internal labels. Stage, tranche, round and review-finding tags (`C.7a`, `fix round 1`, `SEC-H1`) mean nothing to the next reader.
+- Keep the reason a security check exists, shortened to a line. Never delete it.
+- A manifest gets one comment line per dependency, and only when the dependency's presence or pin needs explaining.
+- Items that are part of a public API carry documentation comments that follow the same rules.
 
 ## Secrets
 

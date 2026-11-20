@@ -2,9 +2,9 @@
 
 Gaps in the REST:ACT standard surfaced while building restact mcp: things the bridge needs that
 the draft doesn't specify, ambiguities, or places where MCP semantics and REST:ACT semantics
-don't line up. Convention mirrors the moo-code repo's HOST-REQUESTS.md — each entry states what was
-needed, the recommended spec/host change and why, and the interim workaround the bridge uses;
-entries are updated in place when the spec or host resolves them (cite the ADR/commit).
+don't line up. Each entry states what was needed, the recommended spec/host change and why, and
+the interim workaround the bridge uses; entries are updated in place when the spec or host resolves
+them (cite the ADR/commit).
 
 Entry template:
 
@@ -19,7 +19,9 @@ over additions to the mandatory core — see the [spec README](https://github.co
 **Interim:** how restact-mcp works around it today, and where in the code.
 ```
 
-## (a) Verb input schemas for tool descriptors — OPEN
+## (a) Verb input schemas for tool descriptors — SHIPPED (restact ADR-0137)
+
+**Shipped:** a verb declares `inputSchema`/`outputSchema` at deploy (feature `verb-schemas`); discovery and `:meta` carry them, and `restact mcp` prefers them over the OpenAPI chain, per half (DESIGN.md D29). `deploy_verb` takes `input_schema`/`output_schema`. The history below is kept as the record of the gap.
 
 **Wanted:** MCP `tools/list` requires a JSON Schema `inputSchema` per tool; REST:ACT verb
 descriptors (`x-restact-verb`) declare kind/capabilities/callGraph but nothing about the input
@@ -53,7 +55,7 @@ token. `describe()` (`src/tools.rs`) already put a descriptor's `description` fi
 generated tool description; it now has something to read. **`inputSchema` stays OPEN** — ADR-0102
 deliberately did not propose it (D6): it is a real schema change (`$defs.verb` is
 `additionalProperties: false`), the bridge's OpenAPI-document chain already meets the need, and a
-per-verb schema would inflate the unauthenticated discovery document. The `deploy_verb` tool still
+per-verb schema would inflate the discovery document. The `deploy_verb` tool still
 has no way to declare either field itself (its input schema forbids extra arguments) — a bridge
 follow-up, sequenced after ADR-0102.
 
@@ -92,7 +94,7 @@ advertised and optional, per the small-core model. The reference host additional
 generated, registry-derived document at `GET /openapi.json` (`host/src/openapi_doc.rs`) so a host
 with no hand-written doc still has SOMETHING to advertise.
 
-**Resolved (restact-mcp M3):** the bridge no longer needs `RESTACT_MCP_OPENAPI` at all to get
+**Resolved (M6):** the bridge no longer needs `RESTACT_MCP_OPENAPI` at all to get
 enrichment — `openapi::resolve` (`src/openapi.rs`) runs a per-host resolution chain on top of
 M5's original operator-config workaround, each step falling through to the next:
 
@@ -174,7 +176,7 @@ just being honest that the round trip is real; and folding three host calls into
 call would also break the M2 "problems become tool errors" posture for whichever of the three
 steps failed. An agent that wants this today does the three calls itself.
 
-**Field evidence (2026-07-05/06):** the second clean-room field run's own retrospective (eleven
+**Field evidence:** the second clean-room field run's own retrospective (eleven
 round-trips total, ~seven wasted) attributed three of those eleven directly to probe-verb
 deploy/delete overhead — a verb forged, called once, and deleted again purely to answer a one-off
 question, exactly the overhead a one-shot eval endpoint would collapse to a single call.
@@ -197,7 +199,7 @@ posture the draft already gives the reservation itself.
 **Interim:** restact-mcp does nothing here itself (a pure HTTP client has no way to conjure a verb
 the host doesn't serve) — an agent using the bridge today forges a one-off introspection verb per
 object shape it needs, or falls back to the data plane (`resources/list`/`resources/read`,
-`obj.shapeAt`). Evidence: the second clean-room field run (2026-07-05/06) hit this directly —
+`obj.shapeAt`). Evidence: the second clean-room field run hit this directly —
 part of its eleven round-trips were spent probing object shapes by hand because no `:list` existed
 to ask for them uniformly.
 
@@ -248,7 +250,7 @@ the string-coercion trap explicitly too. Both are documentation fixes on restact
 the fence — nothing here changes the bridge's code, since the bridge itself never reads
 shape/shapeAt results (only forged verb source, running host-side, ever does).
 
-## (j) `GET /v1` has no server-side path-prefix filter — SHIPPED (restact#456)
+## (j) `GET /v1` has no server-side path-prefix filter — SHIPPED (restact ADR-0028)
 
 `GET /v1` had no `prefix=`, so `list_objects` narrowed bridge-side and a small `pageSize` could return empty pages
 while matches remained. The host now takes `prefix` (feature `object-listing-prefix`; ADR-0028 amendment, L10): on a
@@ -270,7 +272,7 @@ learn which management routes were conditional.
 `POST /v1/modules` create-only, and advertises all of it as `verb-conditional-requests`. A host that does not
 advertise the token ignores those headers.
 
-**Bridge (Task 8b):** `delete_verb`, `rollback_verb`, `set_verb_policy` and `set_verb_props` offer `if_match`, and
+**Bridge:** `delete_verb`, `rollback_verb`, `set_verb_policy` and `set_verb_props` offer `if_match`, and
 `deploy_verb` offers `if_none_match: "*"` (create-only), each in the tool schema only when a host advertises
 `verb-conditional-requests` and refused at call time, naming the token, against a host that does not (never sent,
 never silently unconditional). `if_match` on a `deploy_verb` that creates a route or redeploys with options stays
@@ -279,7 +281,7 @@ refused: `POST /v1/modules` answers 400 to it (D10), and a conditional replaceme
 
 **Closed with it: a replacement was born public.** An options redeploy of an existing route is offered when the host
 advertises `verb-private-default` (an owner replacement keeps the verb's policy and `exec` sets `execute` alone, D2/D3,
-so the bridge sends one request and reads or restores no policy); without the token the PR A refusal stands
+so the bridge sends one request and reads or restores no policy); without the token the bridge still refuses it
 (DESIGN.md D23). A new verb is born owner-only on such a host.
 
 **Closed with it: create was not create-only.** With `verb-conditional-requests` the bridge sends
@@ -288,3 +290,15 @@ answers 412). Without the token the race remains, and the bridge does not claim 
 
 **The values to send:** `get_verb` returns `etags: {code, policy, props}` (only when the host advertises the
 token; a facet whose read carried no ETag is omitted), and every `if_match` description points at it.
+
+## (l) A declared `application/octet-stream` is indistinguishable from an undeclared body — OPEN
+
+**Needed:** the bridge returns a verb body by media type (DESIGN.md D31). Over HTTP the host
+serves a verb body with no `produces` as `application/octet-stream`, and nothing on the wire tells that apart from a
+verb that declares `application/octet-stream`.
+
+**Recommended change:** an undeclared body carries a marker (a response header, or no `Content-Type`), so a client can
+tell "the verb did not say" from "the verb said opaque bytes".
+
+**Interim workaround:** the bridge classifies both by content: JSON, then UTF-8 text, then a base64 blob typed
+`application/octet-stream`. It is lossless either way: the text block is the exact body, and a blob carries the exact bytes.

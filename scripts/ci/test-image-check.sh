@@ -11,7 +11,7 @@ fail=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 W=${RESTACT_TEST_WORKFLOW:-.github/workflows/docker.yml}
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-image-check.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 # runs_count FILE SCRIPT: how many times the workflow runs scripts/ci/SCRIPT.sh.

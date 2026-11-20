@@ -75,20 +75,28 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
             "/v1/tokens/grants",
             post(create_grant)
                 .get(list_grants)
-                .options(options_collection),
+                .options(options_collection)
+                .fallback(collection_not_allowed),
         )
         .route(
             "/v1/tokens/grants/{id}",
             get(get_grant)
                 .patch(patch_grant)
                 .delete(delete_grant)
-                .options(options_item),
+                .options(options_item)
+                .fallback(item_not_allowed),
         )
         // The exchange (D3) and the client-actor redeem (D8). The static
         // `redeem` segment wins over `{id}`.
-        .route("/v1/tokens/exchange", post(exchange).options(options_post))
-        .route("/v1/tokens/grants/redeem", post(redeem).options(options_post))
-        // The framework's own 405 / 413 / path-rejection responses are `no-store`
+        .route(
+            "/v1/tokens/exchange",
+            post(exchange).options(options_post).fallback(post_not_allowed),
+        )
+        .route(
+            "/v1/tokens/grants/redeem",
+            post(redeem).options(options_post).fallback(post_not_allowed),
+        )
+        // The fallback 405 and the framework's 413 / path-rejection responses are `no-store`
         // too (D2: every response).
         .layer(axum::middleware::map_response(|r: Response| async move {
             ns(r)
@@ -240,12 +248,24 @@ fn not_found() -> Response {
     ))
 }
 
-fn host_error(what: &str, e: impl std::fmt::Display) -> Response {
+/// A grant-store fault: the store cannot answer, so the caller may retry (503).
+fn store_unavailable(what: &str, e: impl std::fmt::Display) -> Response {
     tracing::warn!(target: crate::telemetry::facade::TARGET_STORE, "grants: {what}: {e}");
     ns(problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "host-error",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
         "grant store unavailable".into(),
+        ROUTE,
+    ))
+}
+
+/// A host fault that is not the store (task join, RNG): a retry is not a remedy (500).
+fn internal_fault(what: &str, e: impl std::fmt::Display) -> Response {
+    tracing::warn!(target: crate::telemetry::facade::TARGET_MGMT, "grants: {what}: {e}");
+    ns(problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "internal error".into(),
         ROUTE,
     ))
 }
@@ -347,7 +367,7 @@ async fn gate(
     Ok((principal, subject))
 }
 
-/// Run synchronous store work off the reactor; a store failure is a `500`.
+/// Run synchronous store work off the reactor; a store failure is a `503`, a task fault a `500`.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 async fn blocking<T, F>(f: F) -> Result<T, Response>
 where
@@ -356,8 +376,8 @@ where
 {
     match tokio::task::spawn_blocking(f).await {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(host_error("store", e)),
-        Err(j) => Err(host_error("task", j)),
+        Ok(Err(e)) => Err(store_unavailable("store", e)),
+        Err(j) => Err(internal_fault("task", j)),
     }
 }
 
@@ -370,6 +390,17 @@ fn snapshot_of(p: &Principal) -> GrantSnapshot {
         scopes: p.scopes.clone(),
         claims: p.claims.clone(),
     }
+}
+
+/// #863: PostgreSQL cannot store U+0000 in the recorded snapshot, so a credential holding it
+/// (issuer-controlled) cannot be granted from. Checked before anything is written.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+fn refuse_nul_snapshot(p: &Principal) -> Result<(), Response> {
+    let nul = |s: &String| s.contains('\0');
+    if p.roles.iter().chain(&p.groups).chain(&p.scopes).any(nul) || p.claims.iter().any(|(k, v)| nul(k) || nul(v)) {
+        return Err(bad("the credential's roles, groups, scopes or claims contain U+0000; a grant cannot record them"));
+    }
+    Ok(())
 }
 
 // ---- body parsing ------------------------------------------------------------
@@ -518,13 +549,16 @@ async fn create_grant(
     if actor.as_deref() == Some(subject.as_str()) {
         return bad("the actor of a grant may not be its subject");
     }
+    if let Err(r) = refuse_nul_snapshot(&principal) {
+        return r;
+    }
     if let Some(r) = rate_limited(&subject) {
         return r;
     }
     let now = now_unix();
     let id = match new_grant_id() {
         Ok(id) => id,
-        Err(e) => return host_error("id", e),
+        Err(e) => return internal_fault("id", e),
     };
     // A client actor gets a host-assigned random id and a one-time code (D8
     // step 3); only the code's hash is stored.
@@ -533,7 +567,7 @@ async fn create_grant(
         (None, Some(c)) => {
             let (cid, code) = match (random_b64::<16>(), random_b64::<32>()) {
                 (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => return host_error("random", e),
+                (Err(e), _) | (_, Err(e)) => return internal_fault("random", e),
             };
             let pending = PendingCode {
                 hash: sha256_hex(&code),
@@ -731,6 +765,9 @@ async fn patch_grant(
         Ok(c) => c,
         Err(r) => return r,
     };
+    if let Err(r) = refuse_nul_snapshot(&principal) {
+        return r;
+    }
     if let Some(r) = rate_limited(&subject) {
         return r;
     }
@@ -1011,7 +1048,7 @@ enum Bearer {
 /// signature and expiry, then `aud`.
 async fn classify_bearer(state: &Arc<AppState>, token: &str) -> Bearer {
     if let Some(secret) = state.jwt_secret.as_deref() {
-        if crate::auth::is_verified_delegated(token, secret, now_unix()) {
+        if crate::auth::is_verified_delegated(token, secret, now_unix(), state.jwt_max_ttl) {
             return Bearer::Confined(None);
         }
     }
@@ -1113,8 +1150,8 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
     };
     let Some(signing_key) = state.jwt_secret.clone() else {
         return ns(problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
             "no HS256 issuer configured; delegated tokens cannot be minted".into(),
             TOKEN_ROUTE,
         ));
@@ -1176,7 +1213,7 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
                     Some(current) if ct_eq(current, &presented) => {
                         let fresh = match random_b64::<32>() {
                             Ok(s) => s,
-                            Err(e) => return host_error("secret", e),
+                            Err(e) => return internal_fault("secret", e),
                         };
                         let rot = SecretRotation {
                             expected_hash: presented,
@@ -1313,7 +1350,7 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
     };
     let secret = match random_b64::<32>() {
         Ok(s) => s,
-        Err(e) => return host_error("secret", e),
+        Err(e) => return internal_fault("secret", e),
     };
     let (st, gid, h) = (state.clone(), grant.id.clone(), sha256_hex(&secret));
     match blocking(move || st.store.set_initial_secret(&gid, now_unix(), &h)).await {
@@ -1332,14 +1369,66 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
     )
 }
 
+// OPTIONS and the 405 `Allow` read the same slice; `ns` comes from the router layer.
+const POST_METHODS: &[&str] = &["POST", "OPTIONS"];
+const COLLECTION_METHODS: &[&str] = &["POST", "GET", "HEAD", "OPTIONS"];
+const ITEM_METHODS: &[&str] = &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"];
+
 async fn options_post() -> Response {
-    ns(options_response(&["POST", "OPTIONS"]))
+    ns(options_response(POST_METHODS))
 }
 
 async fn options_collection() -> Response {
-    ns(options_response(&["POST", "GET", "OPTIONS"]))
+    ns(options_response(COLLECTION_METHODS))
 }
 
 async fn options_item() -> Response {
-    ns(options_response(&["GET", "PATCH", "DELETE", "OPTIONS"]))
+    ns(options_response(ITEM_METHODS))
+}
+
+async fn post_not_allowed() -> Response {
+    crate::http_util::not_allowed(POST_METHODS)
+}
+
+async fn collection_not_allowed() -> Response {
+    crate::http_util::not_allowed(COLLECTION_METHODS)
+}
+
+async fn item_not_allowed() -> Response {
+    crate::http_util::not_allowed(ITEM_METHODS)
+}
+
+#[cfg(test)]
+mod fault_mapping_tests {
+    use super::*;
+
+    async fn answer(r: Response) -> (StatusCode, String) {
+        let st = r.status();
+        let b = axum::body::to_bytes(r.into_body(), 64 * 1024).await.unwrap_or_default();
+        (st, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn store_fault_is_503_unavailable() {
+        let (st, body) = answer(store_unavailable("store", "boom")).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("\"restact_code\":\"unavailable\""), "{body}");
+        assert!(!body.contains("boom"), "the fault detail stays in the log: {body}");
+    }
+
+    #[tokio::test]
+    async fn host_fault_is_500_internal() {
+        let (st, body) = answer(internal_fault("random", "boom")).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("\"restact_code\":\"internal\""), "{body}");
+        assert!(body.contains("internal error") && !body.contains("boom"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn blocking_maps_store_error_and_join_error_apart() {
+        let r = blocking::<(), _>(|| Err(std::io::Error::other("disk"))).await;
+        assert_eq!(answer(r.unwrap_err()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let r = blocking::<(), _>(|| panic!("task died")).await;
+        assert_eq!(answer(r.unwrap_err()).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

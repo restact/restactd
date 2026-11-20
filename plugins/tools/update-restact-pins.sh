@@ -15,6 +15,16 @@
 #                               from `git remote get-url origin`)
 #     --pins-file <path>       override the pins file to read/write (default:
 #                               plugins/restact-client/mcp/restact-pins.env)
+#     --rev <commit>           the 40-character commit the tag points at
+#                               (default: asked of GitHub, via gh or git
+#                               ls-remote); the bootstrap's source build pins it
+#
+#     --docs-dir <dir>         the docs whose install commands follow the rev
+#                               (default: plugins/, but only without --pins-file,
+#                               so a fixture run never touches them)
+#
+# Write mode also pins our install commands in the docs by commit (--rev after
+# --locked, --root under cargo-install/<rev>); --check refuses any that differ.
 #
 # Fetch order (unless --checksums-file is given): `gh release download <tag>
 # --pattern checksums.txt`, falling back to a plain curl of the release's
@@ -29,6 +39,9 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=lib-install-lines.sh
+# shellcheck source-path=SCRIPTDIR
+. "$(dirname "$0")/lib-install-lines.sh"
 
 # Deterministic function of the Rust target triple -> pin variable name (see
 # the contract documented at the top of restact-pins.env): uppercase, `-` -> `_`.
@@ -62,10 +75,10 @@ default_repo() {
   esac
 }
 
-# render_pins <tag>  — assumes TARGET_SHA[...] is populated for every entry of
+# render_pins <tag> <rev>  — assumes TARGET_SHA[...] is populated for every entry of
 # KNOWN_TARGETS; prints the pins file content to stdout.
 render_pins() {
-  local tag="$1" target var
+  local tag="$1" rev="$2" target var
   cat <<HEADER
 # Pinned restact release for the restact-client plugin's MCP bootstrap.
 #
@@ -74,10 +87,12 @@ render_pins() {
 # the values below):
 #
 #   - RESTACT_MCP_RELEASE_TAG empty ⇒ no release published yet ⇒ the bootstrap
-#     MUST fall back to \`cargo install --git https://github.com/<owner>/<repo>
-#     restact\` (HEAD of the default branch — there is no tag to pin to yet).
-#     A non-empty tag but a download/verify failure at runtime falls back the
-#     same way, except pinned via \`--tag <RESTACT_MCP_RELEASE_TAG>\`.
+#     MUST fall back to \`cargo install --locked --git
+#     https://github.com/<owner>/<repo> restact\` (HEAD of the default branch —
+#     there is no tag to pin to yet). A non-empty tag but a failed download at
+#     runtime falls back the same way, pinned via \`--rev
+#     <RESTACT_MCP_RELEASE_REV>\` (the commit the tag points at), else \`--tag\`.
+#     A sha256 mismatch never falls back: the bootstrap exits nonzero.
 #   - Each SHA256_<TARGET> variable name is a deterministic function of the
 #     Rust target triple: uppercase the triple and replace every \`-\` with \`_\`
 #     (e.g. \`x86_64-unknown-linux-gnu\` -> \`SHA256_X86_64_UNKNOWN_LINUX_GNU\`).
@@ -87,11 +102,18 @@ render_pins() {
 #     (built + uploaded by .github/workflows/release.yml) and verified against
 #     the pinned hex digest before use.
 #
+#   - Empty values are allowed on main between releases; only the next v* tag's
+#     preflight (scripts/release/preflight.sh) refuses them. Once another v* tag
+#     exists, RESTACT_MCP_RELEASE_TAG must name another v* tag in the repository
+#     (not necessarily the latest), the rev must be that tag's commit and every
+#     digest 64 lowercase hex, each name on exactly one NAME="value" line.
+#
 # Update by running: plugins/tools/update-restact-pins.sh <tag>
 # (then review the diff and commit — see "Release ritual" in plugins/README.md)
 
 HEADER
   printf 'RESTACT_MCP_RELEASE_TAG="%s"\n' "$tag"
+  printf 'RESTACT_MCP_RELEASE_REV="%s"\n' "$rev"
   for target in "${KNOWN_TARGETS[@]}"; do
     var="$(sha_var_name "$target")"
     printf '%s="%s"\n' "$var" "${TARGET_SHA[$target]}"
@@ -157,27 +179,57 @@ fetch_checksums() {
   curl -fsSL "https://github.com/${repo}/releases/download/${tag}/checksums.txt" -o "$dest"
 }
 
+# resolve_rev <tag> <repo>  — the commit <tag> points at on GitHub (never a
+# local tag, which can be stale or unpushed): the API via gh, else `git
+# ls-remote` (the peeled `^{}` line of an annotated tag wins). Prints nothing
+# when neither knows it.
+resolve_rev() {
+  local tag="$1" repo="$2" sha refs
+  [ -n "$repo" ] || repo="$(default_repo 2>/dev/null)" || return 0
+  if command -v gh >/dev/null 2>&1 && sha="$(gh api "repos/$repo/commits/$tag" --jq .sha 2>/dev/null)"; then
+    printf '%s' "$sha"
+    return 0
+  fi
+  refs="$(git ls-remote "https://github.com/$repo" "refs/tags/$tag" "refs/tags/$tag^{}" 2>/dev/null)" || return 0
+  sha="$(printf '%s\n' "$refs" | awk '$2 ~ /\^\{\}$/ {print $1; exit}')"
+  [ -n "$sha" ] || sha="$(printf '%s\n' "$refs" | awk 'NR == 1 {print $1}')"
+  printf '%s' "$sha"
+}
+
+# pin_install_lines <rev> <file> — pins each canonical install command in the file to
+# `--rev <rev>` and its --root to cargo-install/<rev>; anything else is left for --check.
+pin_install_lines() {
+  local rev="$1" file="$2" out
+  out="$(mktemp "${TMPDIR:-/tmp}/update-restact-pins-doc.XXXXXX")"
+  _install_scan rewrite "$rev" "$file" >"$out"
+  if ! cmp -s "$out" "$file"; then cat "$out" >"$file"; fi
+  rm -f "$out"
+}
+
 main() {
   [ $# -ge 1 ] || usage
   local tag="$1"; shift
   case "$tag" in --check|-h|--help) usage ;; esac
 
-  local check_mode="" checksums_file="" repo="" pins_file="$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env"
+  local check_mode="" checksums_file="" repo="" rev="" docs_dir="" pins_file="$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env" pins_given=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --check) check_mode=1 ;;
       --checksums-file) checksums_file="${2:?--checksums-file needs a path}"; shift ;;
       --repo) repo="${2:?--repo needs an owner/repo}"; shift ;;
-      --pins-file) pins_file="${2:?--pins-file needs a path}"; shift ;;
+      --pins-file) pins_file="${2:?--pins-file needs a path}"; pins_given=1; shift ;;
+      --docs-dir) docs_dir="${2:?--docs-dir needs a directory}"; shift ;;
+      --rev) rev="${2:?--rev needs a commit}"; shift ;;
       *) echo "error: unknown option: $1" >&2; usage ;;
     esac
     shift
   done
 
+  [ -n "$docs_dir" ] || [ -n "$pins_given" ] || docs_dir="$REPO_ROOT/plugins"
   local tmp=""
   if [ -z "$checksums_file" ]; then
     [ -n "$repo" ] || repo="$(default_repo)" || exit 1
-    tmp="$(mktemp -d)"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/update-restact-pins.XXXXXX")"
     # Double-quoted (not '...') so "$tmp" expands NOW, at trap-registration
     # time, baking the literal path into the trap command. `tmp` is `local` to
     # this function, and an EXIT trap set here still fires after `main`
@@ -193,25 +245,48 @@ main() {
   [ -f "$checksums_file" ] || { echo "error: checksums file not found: $checksums_file" >&2; exit 1; }
 
   parse_checksums "$checksums_file" "$tag"
+  [ -n "$rev" ] || rev="$(resolve_rev "$tag" "$repo")"
+  if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: cannot resolve tag $tag to a 40-character commit (got '${rev}'); pass --rev <commit>" >&2
+    exit 1
+  fi
   local rendered
-  rendered="$(render_pins "$tag")"
+  rendered="$(render_pins "$tag" "$rev")"
 
   if [ -n "$check_mode" ]; then
     if [ ! -f "$pins_file" ]; then
       echo "error: --check: pins file not found: $pins_file" >&2
       exit 1
     fi
+    local drift=0 problems=""
     if diff -u "$pins_file" <(printf '%s\n' "$rendered") >&2; then
       echo "ok: $pins_file matches $checksums_file (tag $tag)"
-      exit 0
+    else
+      echo "error: $pins_file is stale vs $checksums_file (tag $tag) — see diff above" >&2
+      drift=1
     fi
-    echo "error: $pins_file is stale vs $checksums_file (tag $tag) — see diff above" >&2
-    exit 1
+    if [ -n "$docs_dir" ]; then
+      # The docs are judged against the rev being checked, whatever the pins file says.
+      problems="$(install_line_problems "$docs_dir" <(printf 'RESTACT_MCP_RELEASE_REV="%s"\n' "$rev"))"
+      if [ -n "$problems" ]; then
+        printf '%s\n' "$problems" >&2
+        echo "error: install lines under $docs_dir do not follow --rev $rev" >&2
+        drift=1
+      else
+        echo "ok: install lines under $docs_dir carry --rev $rev"
+      fi
+    fi
+    exit "$drift"
   fi
 
   mkdir -p "$(dirname "$pins_file")"
   printf '%s\n' "$rendered" >"$pins_file"
-  echo "wrote $pins_file (tag $tag, ${#KNOWN_TARGETS[@]} targets)"
+  echo "wrote $pins_file (tag $tag, rev $rev, ${#KNOWN_TARGETS[@]} targets)"
+  if [ -n "$docs_dir" ]; then
+    local f
+    while IFS= read -r f; do pin_install_lines "$rev" "$f"; done < <(find "$docs_dir" -name '*.md' -type f | sort)
+    echo "pinned the cargo install lines under $docs_dir to --rev $rev"
+  fi
 }
 
 main "$@"

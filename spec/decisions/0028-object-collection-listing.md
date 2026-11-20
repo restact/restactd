@@ -73,7 +73,7 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
   that path's next write.
 - The frozen WIT contract is untouched — an HTTP/storage feature, not a guest capability.
 - Advertised in discovery (`object-listing`), enumerated in `featureToken`
-  (`openapi/x-restact-extension.schema.json`), specified in the draft (§Object collection listing),
+  (`openapi/x-restact-extension.schema.json`), specified in the Objects draft (§Object collection listing),
   gated in conformance (`OPT/OBJLIST-01`, `AUTHZ/OBJLIST-FILTER`).
 
 ## Access log
@@ -101,11 +101,12 @@ cardinality limit, and this line does not.
 
 ## Amendment (2026-10-19, restact#456): a `prefix` on the listing (feature `object-listing-prefix`)
 
-Driven by restact#456, which Chris approved on 2026-10-19 as option 1 of stackumi/stackumi#690. It
+Driven by restact#456, the first of three options for a downstream consumer that pages through
+one subtree of the store. It
 builds on restact#291 (sealed page tokens, [ADR-0071](0071-verb-object-query.md)'s amendment of the
 same date) and takes in the PostgreSQL fix for restact#378 as a prerequisite. New feature token:
-`object-listing-prefix`. On 2026-10-19 Chris approved the standard changes (L11) and the PostgreSQL
-change to byte order (L7), and ruled that a prefix must end in `/` (L2).
+`object-listing-prefix`. The standard changes (L11) and the PostgreSQL change to byte order (L7)
+are approved, and a prefix must end in `/` (L2).
 
 ### Context
 
@@ -294,8 +295,8 @@ gains one paragraph in §Object collection listing and one item in Security Cons
 feature-tokens registry gains the `object-listing-prefix` row; its `object-listing` row loses "under
 a prefix", which was never true. The x-restact schema's `featureToken` enum gains
 `object-listing-prefix`: spike-smoke validates live discovery against it
-(`openapi/scripts/check_discovery.py`), so the host cannot advertise the token without it. Chris
-approved all three on 2026-10-19.
+(`openapi/scripts/check_discovery.py`), so the host cannot advertise the token without it. All
+three are approved.
 
 ### Alternatives considered
 
@@ -333,8 +334,8 @@ approved all three on 2026-10-19.
 - **A seek parameter** (`startAt=<path>`) that keeps the old seek-and-read-on behaviour. Lost: it
   brings back a client-chosen scan position, which restact#291 removed, and the consumers' own
   `startsWith` filters show they want the subtree. Call sites that read past the subtree are reviewed
-  in stackumi#690.
-- **stackumi#690 options 2 and 3** (a sidecar-deployed `obj.query` verb; walk and filter
+  downstream.
+- **The other two downstream options** (a sidecar-deployed `obj.query` verb; walk and filter
   client-side). Not chosen: the first makes the sidecar deploy and version a verb to read a listing,
   and the second is O(store) per call and truncates silently at the sidecar's page limit.
 - **Let a sub-token list inside its scope.** Lost: it widens ADR-0092's v1 sub-token authority, which
@@ -344,7 +345,7 @@ approved all three on 2026-10-19.
 ### Consequences
 
 - `GET /v1?prefix=ws/7/` costs O(subtree) on every store, where a client used to page the whole
-  store. The stackumi sidecar can stop building tokens (stackumi#690). A client that wants `ws/7`
+  store. The downstream sidecar can stop building tokens. A client that wants `ws/7`
   and its subtree lists `prefix=ws/7/` and reads `ws/7` directly.
 - PostgreSQL listing and `obj.query` pages come back in byte order, as on Mem and Fs. `like_prefix`
   and the `LIKE` predicate go away.
@@ -395,6 +396,6 @@ diagnostics (L6). JS and Python runners: unchanged.
 ### References
 
 ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
-ADR-0092; draft §Object collection listing, §Collections, Security Considerations; restact#291,
-restact#378, restact#380, restact#456, restact#458; stackumi#690; restact-mcp `mcp/SPEC-GAPS.md` (j);
+ADR-0092; Objects draft §Object collection listing; draft §Collections, Security Considerations; restact#291,
+restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j);
 research memo A (`spec/decisions/board/research-memo-A.md`).

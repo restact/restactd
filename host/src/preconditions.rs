@@ -7,7 +7,9 @@ use axum::http::{HeaderMap, HeaderName};
 /// One entity-tag: `"opaque"` or `W/"opaque"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityTag {
+    /// True for a weak (`W/`) tag, which only the weak comparison matches.
     pub weak: bool,
+    /// The tag text between the quotes.
     pub opaque: String,
 }
 
@@ -15,7 +17,9 @@ pub struct EntityTag {
 /// of entity-tags. Repeated header lines combine as one comma list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntityTags {
+    /// The `*` form, matching any current representation.
     Star,
+    /// An explicit list of tags.
     Tags(Vec<EntityTag>),
 }
 
@@ -146,7 +150,9 @@ pub(crate) enum ReadPrecondition {
 /// The write preconditions of one request, parsed once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preconditions {
+    /// The parsed `If-Match` header, when sent.
     pub if_match: Option<EntityTags>,
+    /// The parsed `If-None-Match` header, when sent.
     pub if_none_match: Option<EntityTags>,
     /// Set when a header failed to parse. The refusal (`400`) is deferred to
     /// the point where the caller's authority has been checked, so a caller

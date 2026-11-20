@@ -4,7 +4,9 @@
 # bundled MCP bridge were curling the host's data plane directly and never reading the OpenAPI
 # spec resource, because the bridge exposed no data-plane tools of its own and nothing steered a
 # cold-start agent to the spec. This suite deploys no JS verbs, so (like m1-resources.sh) it does
-# NOT require the js-runner.
+# NOT require the js-runner. The discovery-failure round (#460) stages a failing discovery with a
+# tiny python3 stub server, so python3 is required (exit 2 without it). The stub listens on
+# M7_STUB_PORT (default 18197; set it to a free port when running suites side by side).
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -12,6 +14,7 @@ cd "$(dirname "$0")" || exit 1
 
 require_jq
 require_host_bin
+command -v python3 >/dev/null 2>&1 || { echo "python3 not found (stub discovery server)"; exit 2; }
 
 # Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
 # the old by-binary-path kill took out every host/bridge on the machine.
@@ -103,6 +106,24 @@ run_data_tools_round() {
     ok "put_object library/author/1 (a second object, different prefix): success"
   else
     bad "put_object library/author/1 ($BODY)"
+  fi
+
+  # -- a null member in put_object removes that property and keeps the others (put-null-removes) --
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"library/nullrm/1", value:{a:"1",b:"2"}}}')"
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"library/nullrm/1", value:{b:null}}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "put_object with a null member: success"
+  else
+    bad "put_object with a null member ($BODY)"
+  fi
+  mcp_req tools/call "$(jq -nc '{name:"get_object", arguments:{path:"library/nullrm/1"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true and (.result.structuredContent.a == "1")
+      and ((.result.structuredContent | has("b")) | not)
+    ' >/dev/null 2>&1; then
+    ok "put_object {b:null}: b removed, a kept"
+  else
+    bad "put_object {b:null} should remove b and keep a ($BODY)"
   fi
 
   mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{}}')"
@@ -259,8 +280,8 @@ run_instructions_round() {
 run_ancestor_claim_round() {
   say "M7 — put_object above another principal's object: a tool error carrying the 409 ancestor-claim refusal"
   local ALICE_AG BOB_AG
-  ALICE_AG=$(mint '{"sub":"alice","exp":9999999999}')
-  BOB_AG=$(mint '{"sub":"bob","exp":9999999999}')
+  ALICE_AG=$(mint_sub alice)
+  BOB_AG=$(mint_sub bob)
 
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
 
@@ -320,7 +341,7 @@ run_etag_round() {
 
   # The host's own ETag and body, via curl.
   local hdrs host_etag host_body
-  hdrs=$(mktemp)
+  hdrs=$(mktemp "${TMPDIR:-/tmp}/m7-data-tools.XXXXXX")
   host_body=$(curl -s -D "$hdrs" "$BASE/v1/etag/doc")
   host_etag=$(tr -d '\r' <"$hdrs" | awk 'tolower($1)=="etag:" {sub(/^[^:]*: */,""); print; exit}')
   rm -f "$hdrs"
@@ -381,11 +402,138 @@ run_etag_round() {
     bad "ETag should change after a write (before='$tool_etag' after='$etag2')"
   fi
 
+  # ADR-0148 cell 20 (restact#252): a `$policy` write moves the ETag, so a member put_object
+  # guarded by the tag taken before it is a 412 tool error and writes nothing.
+  mcp_req tools/call '{"name":"put_object","arguments":{"path":"etag/doc","value":{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}}}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "put_object {\$policy} on etag/doc succeeds"
+  else
+    bad "put_object {\$policy} setup ($BODY)"
+  fi
+  mcp_req tools/call "$(jq -nc --arg e "$etag2" '{name:"put_object", arguments:{path:"etag/doc", value:{title:"four"}, if_match:$e}}')"
+  if [ -n "$etag2" ] && [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError == true and (.result.structuredContent.status? == 412)
+    ' >/dev/null 2>&1; then
+    ok "ADR-0148: a member put_object with the pre-\$policy ETag is a 412 tool error"
+  else
+    bad "ADR-0148: a member put_object with the pre-\$policy ETag should be a 412 tool error ($BODY)"
+  fi
+  mcp_req tools/call '{"name":"get_object","arguments":{"path":"etag/doc"}}'
+  if printf '%s' "$BODY" | jq -e '.result.structuredContent.title == "two"' >/dev/null 2>&1; then
+    ok "ADR-0148: the refused put_object wrote nothing"
+  else
+    bad "ADR-0148: title should still be 'two' ($BODY)"
+  fi
+
   mcp_stop
   stop_host
 }
 
+# stackumi/restactd#460: a host whose DISCOVERY answers an HTTP failure. The reference host
+# never fails discovery, so a stub stands in (python3; killed by the recorded PID only).
+M7_STUB_PORT="${M7_STUB_PORT:-18197}"
+
+# start_discovery_stub <status> <problem|plain>: /healthz 200, /.well-known/restact -> <status>.
+# Every request path is logged to $STUB_LOG, so "discovery was asked" is asserted, not assumed.
+start_discovery_stub() {
+  python3 -I - "$M7_STUB_PORT" "$STUB_LOG" "$1" "$2" <<'PY' >/dev/null 2>&1 &
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+LOG, STATUS, KIND = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(LOG, "a") as f:
+            f.write("GET " + self.path + "\n")
+        if self.path.startswith("/healthz"):
+            code, body, ct = 200, b"ok", "text/plain"
+        elif self.path.startswith("/.well-known/restact"):
+            if KIND == "problem":
+                code, ct = STATUS, "application/problem+json"
+                body = json.dumps({"status": STATUS, "restact_code": "unauthenticated",
+                                   "detail": "stub: a bearer token is required here"}).encode()
+            else:
+                code, body, ct = STATUS, b"stub upstream melted", "text/plain"
+        else:
+            code, body, ct = 404, b'{"status":404}', "application/problem+json"
+        self.send_response(code)
+        self.send_header("content-type", ct)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+  STUB_PID=$!
+  for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$M7_STUB_PORT/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+}
+stop_discovery_stub() {
+  [ -n "${STUB_PID:-}" ] || return 0
+  kill "$STUB_PID" 2>/dev/null
+  wait "$STUB_PID" 2>/dev/null
+  STUB_PID=
+}
+# lib.sh's EXIT trap does not know the stub or its log: a failed round must not leave
+# serve_forever (or its port, or a temp file) behind.
+cleanup_discovery_stub() {
+  stop_discovery_stub
+  [ -n "${STUB_LOG:-}" ] && rm -f "$STUB_LOG"
+}
+trap 'mcp_stop; stop_host; cleanup_discovery_stub' EXIT
+
+run_discovery_http_failure_round() {
+  say "M7 — an HTTP failure from discovery inside a tool call is a TOOL error, not -32603 (#460)"
+  STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/m7-data-tools.XXXXXX")
+  local kind status label
+  for spec in "401 problem" "503 plain"; do
+    status=${spec% *}; kind=${spec#* }
+    : >"$STUB_LOG"
+    start_discovery_stub "$status" "$kind"
+    mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M7_STUB_PORT"
+    # control: list_objects without a prefix never needs discovery, so it was already a tool error
+    mcp_req tools/call '{"name":"list_objects","arguments":{}}'
+    label="discovery $status ($kind)"
+    printf '%s' "$BODY" | jq -e '(has("error") | not)' >/dev/null 2>&1 \
+      && ok "$label: list_objects {} is not a protocol error (control)" \
+      || bad "$label: list_objects {} came back as a protocol error: $BODY"
+    mcp_req tools/call '{"name":"list_objects","arguments":{"prefix":"notes/"}}'
+    if printf '%s' "$BODY" | jq -e --arg s "$status" '(has("error") | not) and .result.isError == true
+        and ([.result.content[]?.text] | join(" ") | contains($s))' >/dev/null 2>&1; then
+      ok "$label: list_objects {prefix} is a tool error naming the status"
+    else
+      bad "$label: list_objects {prefix} must be a tool error naming $status, not a protocol error: $BODY"
+    fi
+    if [ "$kind" = problem ]; then
+      printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "unauthenticated"' >/dev/null 2>&1 \
+        && ok "$label: the host's problem rides along as structured content" \
+        || bad "$label: the problem body was not relayed: $BODY"
+    fi
+    mcp_req tools/call '{"name":"put_object","arguments":{"path":"notes/a","value":{"k":"v"},"if_match":"\"e\""}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: put_object {if_match} is a tool error" \
+      || bad "$label: put_object {if_match} must be a tool error, not a protocol error: $BODY"
+    mcp_req tools/call '{"name":"host_features","arguments":{}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: host_features is a tool error" \
+      || bad "$label: host_features must be a tool error, not a protocol error: $BODY"
+    mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"shout","kind":"function","source":"return 1;"}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: deploy_verb is a tool error" \
+      || bad "$label: deploy_verb must be a tool error, not a protocol error: $BODY"
+    mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout"}}'
+    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+      && ok "$label: invoke_verb is a tool error" \
+      || bad "$label: invoke_verb must be a tool error, not a protocol error: $BODY"
+    grep -q "GET /.well-known/restact" "$STUB_LOG" \
+      && ok "$label: the stub's discovery route was actually hit (intercept fired)" \
+      || bad "$label: discovery never reached the stub: $(head -c 300 "$STUB_LOG")"
+    mcp_stop
+    stop_discovery_stub
+  done
+  rm -f "$STUB_LOG"
+}
+
 run_data_tools_round
+run_discovery_http_failure_round
 run_etag_round
 run_ancestor_claim_round
 run_write_gate_round

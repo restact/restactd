@@ -1,66 +1,63 @@
 ---
-/* SiteTitle -- the header brand, a sibling of restact-site's: the mark, then the REST:ACT wordmark
-   as live text (REST and the colon in ink, ACT in signal), then the product name in
-   the wire face.
+/* SiteTitle -- the header brand, restact-site's masthead lockup on the same band: the REST:ACT
+   wordmark (white, Public Sans 700, as on restact.org), linking to the main site, then
+   "restactd docs", linking to the docs home.
 
-   The mark is the file from docs/images, copied into src/assets/brand/ by the `restactd:brand`
-   integration in astro.config.mjs and chosen by scheme through Starlight's `logo` option, so
-   there is no hand-edited copy. The rise animation is not played here: it belongs to
-   a verb being invoked or deployed, and a docs page has neither. */
-import { logos } from 'virtual:starlight/user-images';
-import config from 'virtual:starlight/user-config';
-const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
+   Under restact.org/docs the docs share the site's origin, so the wordmark goes to `/`. On any
+   other host, such as the GitHub Pages build, `/` is not the main site, so it goes to restact.org. */
+import { SITE_HOME_URL } from '../../site.config.mjs';
+const { siteTitleHref } = Astro.locals.starlightRoute;
+const sameOrigin = new URL(SITE_HOME_URL).origin === new URL(import.meta.env.SITE ?? SITE_HOME_URL).origin;
+const home = sameOrigin ? '/' : `${SITE_HOME_URL}/`;
 ---
 
-<a href={siteTitleHref} class="site-title sl-flex" aria-label={`REST:ACT ${siteTitle}`}>
-  {
-    config.logo && logos.dark && !('src' in config.logo) && (
-      <>
-        <img class="mark light:sl-hidden print:hidden" alt="" src={logos.dark.src} width={logos.dark.width} height={logos.dark.height} />
-        <img class="mark dark:sl-hidden print:block" alt="" src={logos.light?.src} width={logos.light?.width} height={logos.light?.height} />
-      </>
-    )
-  }
-  <span class="wordmark" translate="no" aria-hidden="true">REST:<span class="lit">ACT</span></span>
-  <span class="product" translate="no" aria-hidden="true">{siteTitle}</span>
-</a>
+<div class="site-title sl-flex">
+  <a class="wordmark" href={home} translate="no">REST:ACT</a>
+  <a class="product" href={siteTitleHref} translate="no">restactd docs</a>
+</div>
 
 <style>
   .site-title {
     align-items: center;
-    gap: 10px;
-    color: var(--ink);
-    text-decoration: none;
+    gap: 14px;
     white-space: nowrap;
     min-width: 0;
   }
-  .site-title:hover {
-    color: var(--ink);
+  a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    color: var(--on-brand);
+    font-family: var(--font-brand);
+    text-decoration: none;
+    text-underline-offset: 0.35em;
   }
-  .mark {
-    height: 40px;
-    width: auto;
-    flex: none;
+  a:hover {
+    color: var(--on-brand);
   }
+  /* restact-site's .wordmark, value for value. */
   .wordmark {
-    font-family: var(--font-sans);
-    font-size: 21px;
+    font-size: 20px;
     font-weight: 700;
-    letter-spacing: -0.035em;
-    line-height: 1;
+    letter-spacing: 0.02em;
   }
-  .lit {
-    color: var(--signal);
-  }
+  /* The site's nav-link type, set off from the wordmark by a hairline. */
   .product {
-    padding-left: 12px;
-    border-left: 1px solid var(--line-strong);
-    font-family: var(--font-mono);
-    font-size: 13px;
-    line-height: 1.6;
-    color: var(--ink-3);
+    padding-left: 14px;
+    border-left: 1px solid rgb(255 255 255 / 0.35);
+    min-height: 24px;
+    font-size: 15px;
+    font-weight: 500;
   }
-  @media (max-width: 30rem) {
+  .product:hover {
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+  }
+  .site-title :focus-visible {
+    outline-color: var(--on-brand);
+  }
+  /* Below this the label would be clipped by the search and menu buttons; the wordmark stays. */
+  @media (max-width: 23.75rem) {
     .product {
       display: none;
     }

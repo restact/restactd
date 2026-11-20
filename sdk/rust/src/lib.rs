@@ -21,6 +21,10 @@
 //! | `event` (implies `object`) | `plugin-object-event` | `log`, `object`, `identity`, `event` |
 //! | `compose,event` | `plugin-object-compose-event` | `log`, `compose`, `object`, `identity`, `event` |
 //!
+//! The `http` feature adds the `request`/`response` imports and picks the smallest curated HTTP
+//! world: `http` alone is `plugin-http-handler`, `http,object` is `plugin-object-http-handler`, and
+//! any combination with `compose` or `event` is `plugin-object-compose-event-http-handler`.
+//!
 //! World selection is exact **at the leaf-crate boundary** — i.e. when the verb
 //! crate is the only crate in its build that depends on `restact-sdk`. Cargo
 //! features unify across a dependency graph, so a *transitive* dependency that
@@ -28,7 +32,16 @@
 //! hole: the host re-derives a component's capabilities from its **actual imports**
 //! (not from any guest claim) and still grant-gates `compose`/`object`/`event`, so a
 //! widened build is accurately reported and gated, never a silent escalation.
-//! Keep verb crates leaf to keep the manifest minimal.
+//! Keep verb crates leaf to keep the manifest minimal. With `http` the world can be wider than the
+//! enabled features; the component's imports are the manifest, and the host derives and grant-gates from them.
+//!
+//! ## Typed property values (`json` feature)
+//!
+//! `object::get`/`set`/`get_at`/`set_at`/`set_at_if`/`query` carry an `object::PropertyValue`
+//! (`Text` or `Json`, ADR-0136). The optional `json` Cargo feature adds `TryFrom` conversions to and
+//! from `serde_json::Value` (a string is `Text`; anything else is `Json` in RFC 8785 canonical form;
+//! top-level null is `invalid-input`). `json` takes effect with `object`; the SDK does no validation of a `Json` payload, the host refuses a bad one with
+//! `invalid-input`.
 //!
 //! ## Authoring a verb
 //!
@@ -61,6 +74,9 @@
 //!
 //! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
 //! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
+
+#[cfg(all(feature = "json", feature = "object"))]
+mod canonical;
 
 /// The raw `wit-bindgen` bindings for the selected world, generated in `build.rs`
 /// so downstream verb crates never touch wit-bindgen directly. The world is chosen
@@ -99,18 +115,24 @@ const _: () = {
         }
         true
     }
-    #[cfg(not(any(feature = "compose", feature = "object")))]
+    #[cfg(not(any(feature = "compose", feature = "object", feature = "http")))]
     assert!(eq(WORLD, "plugin"));
-    #[cfg(all(feature = "compose", not(feature = "object")))]
+    #[cfg(all(feature = "compose", not(feature = "object"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-compose"));
-    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event")))]
+    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object"));
-    #[cfg(all(feature = "object", feature = "compose", not(feature = "event")))]
+    #[cfg(all(feature = "object", feature = "compose", not(feature = "event"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object-compose"));
-    #[cfg(all(feature = "event", not(feature = "compose")))]
+    #[cfg(all(feature = "event", not(feature = "compose"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object-event"));
-    #[cfg(all(feature = "event", feature = "compose"))]
+    #[cfg(all(feature = "event", feature = "compose", not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object-compose-event"));
+    #[cfg(all(feature = "http", not(any(feature = "object", feature = "compose", feature = "event"))))]
+    assert!(eq(WORLD, "plugin-http-handler"));
+    #[cfg(all(feature = "http", feature = "object", not(any(feature = "compose", feature = "event"))))]
+    assert!(eq(WORLD, "plugin-object-http-handler"));
+    #[cfg(all(feature = "http", any(feature = "compose", feature = "event")))]
+    assert!(eq(WORLD, "plugin-object-compose-event-http-handler"));
 };
 
 // Surface the generated WIT types under stable, ergonomic names. The world-level
@@ -136,7 +158,8 @@ pub trait ErrorExt {
     fn invalid_input(message: impl Into<String>) -> Self;
     /// Code `not-found` → `404 Not Found`.
     fn not_found(message: impl Into<String>) -> Self;
-    /// An arbitrary `(code, message)` pair (unrecognized codes surface as `422`).
+    /// A `(code, message)` pair. The code is a lower-kebab-case token of at most 64 bytes; any other
+    /// code is reported as `invalid-input`. Unrecognized codes surface as `422`.
     fn new(code: impl Into<String>, message: impl Into<String>) -> Self;
 }
 
@@ -179,6 +202,53 @@ pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
     bindings::rest_act::plugin::event::publish(topic, name, data)
 }
 
+/// The HTTP request that started this frame and the verb's own HTTP response (the gated
+/// `request`/`response` capabilities, feature `verb-http-handler`, ADR-0161). Available with the
+/// `http` feature. Only a verb deployed with `http=true` may set a response, and the host validates
+/// every setter; an error is the host's `invocation-error` passed through.
+///
+/// ```ignore
+/// restact_sdk::http::response::set_status(201)?;
+/// ```
+#[cfg(feature = "http")]
+pub mod http {
+    /// The request side.
+    pub mod request {
+        use crate::bindings::rest_act::plugin::request as raw;
+        use crate::Error;
+
+        /// The method of the request that started this frame, or of the synthetic request every
+        /// other frame sees.
+        pub fn method() -> String {
+            raw::method()
+        }
+        /// The value of a request header the verb declared in `request_headers` (case-insensitive),
+        /// or `None` when the request does not carry it. An undeclared name is `invalid-input`.
+        pub fn header(name: &str) -> Result<Option<String>, Error> {
+            raw::header(name)
+        }
+    }
+
+    /// The response side.
+    pub mod response {
+        use crate::bindings::rest_act::plugin::response as raw;
+        use crate::Error;
+
+        /// Set the response status; refused (`invalid-verb-response`) outside what the verb may answer.
+        pub fn set_status(status: u16) -> Result<(), Error> {
+            raw::set_status(status)
+        }
+        /// Set a response header from the allowed set.
+        pub fn set_header(name: &str, value: &str) -> Result<(), Error> {
+            raw::set_header(name, value)
+        }
+        /// Set the content type, one of the verb's declared types.
+        pub fn set_content_type(value: &str) -> Result<(), Error> {
+            raw::set_content_type(value)
+        }
+    }
+}
+
 /// Read-only access to the **runs-as-caller** identity (the ambient `identity`
 /// capability). Available with the `object` feature (its world imports
 /// `identity`); a verb reveals no new authority by reading its own caller.
@@ -215,6 +285,11 @@ pub mod caller {
     pub fn claim(name: &str) -> Option<String> {
         identity::claim(name)
     }
+    /// Whether the subjects this interface returns are `Real` or `Pairwise` on this host.
+    pub fn subject_kind() -> SubjectForm {
+        identity::subject_kind()
+    }
+    pub use identity::SubjectForm;
 }
 
 /// Ergonomic access to the bound object's data (the gated `object` capability).
@@ -224,8 +299,9 @@ pub mod caller {
 /// (`forbidden-side-effect`). Ergonomic wrappers over `restact_sdk::bindings`.
 ///
 /// ```ignore
-/// let title = restact_sdk::object::get("title").unwrap_or_default();
-/// restact_sdk::object::set("views", &(views + 1).to_string())?;
+/// use restact_sdk::object::PropertyValue;
+/// let title = restact_sdk::object::get("title");
+/// restact_sdk::object::set("views", PropertyValue::Json((views + 1).to_string()))?;
 /// ```
 #[cfg(feature = "object")]
 pub mod object {
@@ -234,6 +310,41 @@ pub mod object {
 
     /// The shape of an object as visible to this verb.
     pub use raw::ObjectShape;
+
+    /// A property value (feature `typed-values`, ADR-0136): `Text` is a JSON string carried raw;
+    /// `Json` is any other JSON value as text (the host emits RFC 8785 canonical form). With the
+    /// SDK's `json` Cargo feature it converts to and from `serde_json::Value` (`TryFrom`).
+    pub use raw::PropertyValue;
+
+    #[cfg(feature = "json")]
+    impl TryFrom<serde_json::Value> for PropertyValue {
+        type Error = Error;
+        /// A string becomes `Text` (raw); any other value `Json` in canonical form. Top-level
+        /// null is `invalid-input` (a property is never null).
+        fn try_from(v: serde_json::Value) -> Result<Self, Error> {
+            match v {
+                serde_json::Value::Null => Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null")),
+                serde_json::Value::String(s) => Ok(PropertyValue::Text(s)),
+                other => Ok(PropertyValue::Json(crate::canonical::canonical(&other))),
+            }
+        }
+    }
+
+    #[cfg(feature = "json")]
+    impl TryFrom<PropertyValue> for serde_json::Value {
+        type Error = Error;
+        /// `Text` is a string; `Json` is parsed (malformed or null is `invalid-input`).
+        fn try_from(p: PropertyValue) -> Result<Self, Error> {
+            match p {
+                PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
+                PropertyValue::Json(t) => match serde_json::from_str::<serde_json::Value>(&t) {
+                    Ok(serde_json::Value::Null) => Err(<Error as crate::ErrorExt>::invalid_input("json property value is null")),
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}"))),
+                },
+            }
+        }
+    }
 
     /// The CONCRETE path of the bound object `this` — the object the verb was
     /// invoked on, never the route pattern it was deployed at (feature
@@ -248,20 +359,38 @@ pub mod object {
         raw::path()
     }
     /// Read a declared property of the bound object `this`.
-    pub fn get(name: &str) -> Option<String> {
+    pub fn get(name: &str) -> Option<PropertyValue> {
         raw::get(name)
     }
     /// Write a declared property of the bound object `this`.
-    pub fn set(name: &str, value: &str) -> Result<(), Error> {
-        raw::set(name, value)
+    pub fn set(name: &str, value: PropertyValue) -> Result<(), Error> {
+        raw::set(name, &value)
+    }
+    /// Remove a property of the bound object `this`. Removing an unset property succeeds; `not-found` when `this` holds no data.
+    pub fn remove(name: &str) -> Result<(), Error> {
+        raw::remove(name)
+    }
+    /// Remove a property of ANOTHER object by path, with the same cross-object authority as `set_at`.
+    /// `not-found` when no object is stored at `path` (a removal never creates one), or when the caller
+    /// may not remove the property and may not read the object either.
+    pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
+        raw::remove_at(path, name)
+    }
+    /// Write the runs-as caller's real subject to a property of the bound object `this`, returning nothing.
+    pub fn set_subject(name: &str) -> Result<(), Error> {
+        raw::set_subject(name)
+    }
+    /// `set_subject` for ANOTHER object by path, with the cross-object authority of `set_at`.
+    pub fn set_subject_at(path: &str, name: &str) -> Result<(), Error> {
+        raw::set_subject_at(path, name)
     }
     /// Read a property of ANOTHER object by path (ACL-gated against the caller).
-    pub fn get_at(path: &str, name: &str) -> Option<String> {
+    pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         raw::get_at(path, name)
     }
     /// Write a property on ANOTHER object by path (cross-object write-policy intersection).
-    pub fn set_at(path: &str, name: &str, value: &str) -> Result<(), Error> {
-        raw::set_at(path, name, value)
+    pub fn set_at(path: &str, name: &str, value: PropertyValue) -> Result<(), Error> {
+        raw::set_at(path, name, &value)
     }
     /// Conditional write — a per-property compare-and-swap. Write `value`
     /// to property `name` on `path` iff its current committed value equals `expected`
@@ -272,10 +401,10 @@ pub mod object {
     pub fn set_at_if(
         path: &str,
         name: &str,
-        value: &str,
-        expected: Option<&str>,
+        value: PropertyValue,
+        expected: Option<PropertyValue>,
     ) -> Result<(), Error> {
-        raw::set_at_if(path, name, value, expected)
+        raw::set_at_if(path, name, &value, expected.as_ref())
     }
     /// The shape of the bound object `this` (readable properties + children + verbs).
     pub fn shape() -> ObjectShape {
@@ -294,6 +423,19 @@ pub mod object {
     /// Read the binary representation of ANOTHER object by path, ACL-gated.
     pub fn get_bytes_at(path: &str) -> Option<(String, Vec<u8>)> {
         raw::get_bytes_at(path)
+    }
+    /// Store `data` as the binary representation of the bound object `this`, with media type
+    /// `content_type`. Authorized as a binary `PUT` by the principal the verb runs as, and subject to
+    /// `$policy`, the host's blob size cap and the storage quota (ADR-0160). A component that calls it
+    /// links only on a host with the `object-binary-write` feature, and a `function` verb gets
+    /// `forbidden-side-effect`.
+    pub fn set_bytes(content_type: &str, data: &[u8]) -> Result<(), Error> {
+        raw::set_bytes(content_type, data)
+    }
+    /// Store a binary representation on ANOTHER object by path, with the same authority, cap and
+    /// quota rules as `set_bytes` and the cross-object write-policy intersection of `set_at`.
+    pub fn set_bytes_at(path: &str, content_type: &str, data: &[u8]) -> Result<(), Error> {
+        raw::set_bytes_at(path, content_type, data)
     }
 
     /// One page of [`query`] results, its rows, and the keyset cursor that continues

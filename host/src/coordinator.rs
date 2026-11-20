@@ -23,9 +23,14 @@
 //! the caller (see that function's docs) — never a silent downgrade.
 //!
 //! The operations:
-//! * [`Coordinator::lock_for`] — a single-key lock for the deadlock-safe SNAPSHOT
-//!   read (`wasm_exec`'s object-data load), where a per-node lock is sufficient (a
+//! * [`Coordinator::lock_for`] — a single-key lock for a SNAPSHOT read
+//!   (`wasm_exec`'s foreign-object load), where a per-node lock is sufficient (a
 //!   row read is atomic; the commit path below is what guarantees write correctness).
+//! * [`Coordinator::stripe_of`] — the stripe index a key maps to under the coordinator's own
+//!   keyed hash; `lock_set_for` and `with_locks` both order by it.
+//! * [`Coordinator::lock_set_for`] — the distinct `lock_for` locks for a SET of keys, in
+//!   `with_locks` stripe order, so the snapshot takes each stripe once and cannot deadlock
+//!   against a writer.
 //! * [`Coordinator::with_locks`] — hold exclusive locks on a SET of keys across a
 //!   write critical section (the `body` does the reload→validate→persist). This is
 //!   where cross-node mutual exclusion for object writes lives.
@@ -49,6 +54,19 @@ use crate::store::{RegistrationRecord, Store};
 use crate::sync::LockExt;
 use crate::wasm_exec::InvokeError;
 
+/// One subscription's outcome in a topic claim ([`Coordinator::claim_subscription_fires_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// This node advanced the cursor and delivers.
+    Won,
+    /// This node advanced the cursor, but the topic was deleted after the event: it is skipped, and this node,
+    /// the only one that can say so, logs it. Only a transport with a shared log can report it.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    Refused,
+    /// A peer decided the pair, or the claim failed (fail closed).
+    Lost,
+}
+
 /// Coordinates object-write critical sections + schedule firing across the
 /// deployment. The single-node default is [`InProcessCoordinator`]; the clustered
 /// impl is the PostgreSQL backend (ADR-0050).
@@ -56,11 +74,50 @@ use crate::wasm_exec::InvokeError;
 /// `with_locks` acquires MULTIPLE keys in **sorted order** (deadlock-free, the
 /// `persist_atomic` pattern); any implementation must honor that ordering.
 pub trait Coordinator: Send + Sync {
-    /// Get-or-create the single-key lock guarding `key`'s snapshot read. In-process
-    /// this is an `Arc<Mutex<()>>`; the PostgreSQL impl returns a (per-node) one too
+    /// The single-key lock (a stripe) guarding `key`'s snapshot read. In-process this is
+    /// an `Arc<Mutex<()>>`; the PostgreSQL impl returns a (per-node) one too
     /// — a snapshot SELECT is atomic, so the read needs no cross-node lock (the
     /// write commit in [`with_locks`](Self::with_locks) is what serializes writers).
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>>;
+
+    /// The index of the stripe `key` maps to under this coordinator's own keyed hash. The
+    /// stripe hash is seeded per instance (per data directory under process isolation), so
+    /// the order can only come from the instance. A coordinator that maps keys through a `LockStripes` returns its index; a
+    /// wrapper must forward to what it wraps, or the snapshot order disagrees with the
+    /// wrapped `with_locks` order.
+    fn stripe_of(&self, key: &str) -> usize;
+
+    /// The snapshot-read locks for a SET of keys: the distinct `lock_for` mutexes, in the
+    /// global order a caller must take them in. The mutexes are non-reentrant, and two
+    /// keys can share one (a stripe), so a reader that takes `lock_for` per key blocks on
+    /// itself when they collide, and takes the stripes in a different order than
+    /// [`with_locks`](Self::with_locks) does, which can deadlock against a concurrent
+    /// writer. A caller locks the returned mutexes front to back, once each, and holds
+    /// them across its reads. The default orders by [`stripe_of`](Self::stripe_of) (the order
+    /// the in-process `with_locks` takes stripes in) and dedupes by identity; `stripe_of`
+    /// must return the index `lock_for` uses. Like `lock_for` it takes no cross-process or cross-node lock.
+    fn lock_set_for(&self, keys: &[&str]) -> Vec<Arc<Mutex<()>>> {
+        let mut by_stripe: Vec<(usize, &str)> =
+            keys.iter().map(|k| (self.stripe_of(k), *k)).collect();
+        // (stripe, key) is a total order, so the result does not depend on input order.
+        by_stripe.sort_unstable();
+        let mut out: Vec<Arc<Mutex<()>>> = Vec::with_capacity(by_stripe.len());
+        for (_, k) in by_stripe {
+            let m = self.lock_for(k);
+            if !out.iter().any(|o| Arc::ptr_eq(o, &m)) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// Whether this coordinator's locks exclude OTHER NODES (a shared database), so the verb
+    /// critical section (`management::verb_section`) must take a cluster lock and re-read the
+    /// route before deciding. `false` for every single-process coordinator. An embedder's custom
+    /// multi-node coordinator keeps per-process verb sections until it overrides this (restact#204).
+    fn spans_nodes(&self) -> bool {
+        false
+    }
 
     /// Hold exclusive write locks on `keys` (sorted internally) for the duration of
     /// `body`, which performs the reload→validate→persist. If `body` returns `Err`
@@ -78,11 +135,13 @@ pub trait Coordinator: Send + Sync {
 
     /// Atomically claim the right to fire schedule `rec` (whose `last_fired_unix` the
     /// caller has already advanced to "now"), given its previously-seen
-    /// `prev_fired`. Returns whether THIS node won the claim; the winner persists the
+    /// `prev_fired`. `Some(previous)` means THIS node won, `previous` being the stored
+    /// `last_fired` the claim replaced (the firing's due time is computed from it, not from
+    /// the possibly stale local copy); `None` means another node did. The winner persists the
     /// advance (so this call is the sole writer of `last_fired`, symmetric across
-    /// backends). In-process: always wins (single node) and persists. PostgreSQL: a
-    /// compare-and-swap `UPDATE … WHERE last_fired_unix = prev_fired` — one node wins.
-    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<bool>;
+    /// backends). In-process: always wins (single node), `previous` is `prev_fired`, and it
+    /// persists. PostgreSQL: a compare-and-swap on the row — one node wins.
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>>;
 
     /// Atomically claim the right to fire subscription `sub_id` for the event with
     /// `ev_seq`, so a subscription fires exactly ONCE cluster-wide (every node receives
@@ -91,6 +150,25 @@ pub trait Coordinator: Send + Sync {
     /// In-process: always wins (single node, one loop in order). PostgreSQL: advances the subscription's
     /// cursor, and the node that moves it past `ev_seq` wins.
     fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool;
+
+    /// [`Self::claim_subscription_fire`] for every subscription in `sub_ids` against one event,
+    /// in one call: `result[i]` is whether this node won `sub_ids[i]`. PostgreSQL overrides it so
+    /// an event costs a bounded number of round trips however many subscriptions match it
+    /// (restact#691); the default claims one at a time.
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        sub_ids.iter().map(|id| self.claim_subscription_fire(id, ev_seq)).collect()
+    }
+
+    /// [`Self::claim_subscription_fires`] for an event on `topic`, which also decides under the claim's own row
+    /// lock whether the topic was deleted after `ev_seq`: a subscription so refused still advances its cursor,
+    /// so no node delivers the pair later, and is reported [`Claim::Refused`] to the one node that advanced it.
+    /// Only PostgreSQL has a delete a peer can commit during the claim; the default has none.
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, _topic: &str) -> Vec<Claim> {
+        self.claim_subscription_fires(sub_ids, ev_seq)
+            .into_iter()
+            .map(|won| if won { Claim::Won } else { Claim::Lost })
+            .collect()
+    }
 
     /// Signal peer nodes that the deployment record for `route` changed (a runtime
     /// deploy / remove / policy / property edit), so each peer reloads that route's
@@ -116,43 +194,104 @@ pub trait Coordinator: Send + Sync {
 /// reference impl while bounding memory.
 const LOCK_STRIPES: usize = 4096;
 
+/// The fixed striped lock array behind every snapshot-read lock (`lock_for`): a storage
+/// key hashes to one of [`LOCK_STRIPES`] mutexes, so memory stays bounded however many
+/// distinct keys are seen. Shared by [`InProcessCoordinator`] and the PostgreSQL
+/// coordinator, so no backend grows a per-key lock map.
+pub(crate) struct LockStripes {
+    stripes: Vec<Arc<Mutex<()>>>,
+    /// HMAC-SHA256 key: the stripe a key maps to cannot be predicted without the seed.
+    key: ring::hmac::Key,
+}
+
+/// The OS random source failed, so the lock stripes cannot be seeded unpredictably.
+#[derive(Debug)]
+pub(crate) struct RandomSourceError;
+
+impl std::fmt::Display for RandomSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the OS random source failed; cannot seed the lock stripes")
+    }
+}
+
+impl std::error::Error for RandomSourceError {}
+
+impl From<RandomSourceError> for std::io::Error {
+    fn from(e: RandomSourceError) -> Self {
+        std::io::Error::other(e)
+    }
+}
+
+impl LockStripes {
+    /// Stripes keyed by a random per-process seed (no data directory to persist one in). A fixed
+    /// fallback would make the stripe mapping predictable, so a dead OS random source refuses
+    /// startup; the caller logs it.
+    pub(crate) fn new() -> Result<Self, RandomSourceError> {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        if getrandom::fill(&mut seed[..]).is_err() {
+            return Err(RandomSourceError);
+        }
+        Ok(Self::with_seed(&seed))
+    }
+
+    /// Stripes keyed by `seed` (the store's `locks/stripe.key`).
+    pub(crate) fn with_seed(seed: &[u8; 32]) -> Self {
+        Self {
+            stripes: (0..LOCK_STRIPES).map(|_| Arc::new(Mutex::new(()))).collect(),
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, seed),
+        }
+    }
+
+    /// Map a storage key to its stripe: HMAC-SHA256 of the key under the seed, truncated.
+    /// Every process sharing the seed (the server, its isolation workers, a restart) maps
+    /// a key to the same stripe, which the per-stripe lock files rely on.
+    pub(crate) fn stripe_index(&self, key: &str) -> usize {
+        let tag = ring::hmac::sign(&self.key, key.as_bytes());
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&tag.as_ref()[..8]);
+        (u64::from_le_bytes(b) as usize) % LOCK_STRIPES
+    }
+
+    pub(crate) fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.stripes[self.stripe_index(key)].clone()
+    }
+
+    fn at(&self, i: usize) -> &Arc<Mutex<()>> {
+        &self.stripes[i]
+    }
+}
+
 /// The default single-node coordinator: a fixed array of striped per-key locks
 /// plus the durable store (to persist a schedule claim). Selecting it keeps the
 /// host behaviorally identical to its pre-ADR-0050 self (two distinct keys may now
 /// share a stripe and serialize — acceptable; the deadlock-free ordering is
 /// preserved by acquiring stripes in sorted, deduped order).
 pub struct InProcessCoordinator {
-    /// Fixed striped lock array; `stripe_index(key)` selects a stripe. Bounded
-    /// memory (no unbounded growth per distinct key).
-    stripes: Vec<Arc<Mutex<()>>>,
+    /// Fixed striped lock array; bounded memory (no growth per distinct key).
+    stripes: LockStripes,
     /// The same durable store the executor uses, so `claim_schedule` persists the
     /// advanced `last_fired` to the one source of truth.
     store: Arc<dyn Store>,
 }
 
 impl InProcessCoordinator {
-    pub fn new(store: Arc<dyn Store>) -> Self {
-        Self {
-            stripes: (0..LOCK_STRIPES).map(|_| Arc::new(Mutex::new(()))).collect(),
-            store,
-        }
+    pub(crate) fn new(store: Arc<dyn Store>) -> Result<Self, RandomSourceError> {
+        Ok(Self { stripes: LockStripes::new()?, store })
     }
 
-    /// Map a storage key to its stripe. Uses a fixed-seed hasher so the assignment
-    /// is stable within and across processes (an isolation worker maps the same key
-    /// to the same stripe as the parent — though stripes are per-process locks, the
-    /// stability keeps `with_locks` ordering deterministic).
-    fn stripe_index(key: &str) -> usize {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut h);
-        (h.finish() as usize) % LOCK_STRIPES
+    /// A coordinator whose stripe hash is keyed by `seed`.
+    pub(crate) fn with_seed(store: Arc<dyn Store>, seed: &[u8; 32]) -> Self {
+        Self { stripes: LockStripes::with_seed(seed), store }
     }
 }
 
 impl Coordinator for InProcessCoordinator {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.stripes[Self::stripe_index(key)].clone()
+        self.stripes.lock_for(key)
+    }
+
+    fn stripe_of(&self, key: &str) -> usize {
+        self.stripes.stripe_index(key)
     }
 
     fn with_locks(
@@ -164,17 +303,17 @@ impl Coordinator for InProcessCoordinator {
         // hash to the same stripe must take that stripe once, and the global sorted
         // order keeps acquisition deadlock-free even when a write set's keys collide
         // on a stripe (the `persist_atomic` pattern). Guards held across `body`.
-        let mut stripes: Vec<usize> = keys.iter().map(|k| Self::stripe_index(k)).collect();
+        let mut stripes: Vec<usize> = keys.iter().map(|k| self.stripes.stripe_index(k)).collect();
         stripes.sort_unstable();
         stripes.dedup();
-        let _guards: Vec<_> = stripes.iter().map(|&i| self.stripes[i].lock_safe()).collect();
+        let _guards: Vec<_> = stripes.iter().map(|&i| self.stripes.at(i).lock_safe()).collect();
         body()
     }
 
-    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {
         // Single node always wins; persist the advance (the sole `last_fired` writer).
         self.store.put_registration(rec)?;
-        Ok(true)
+        Ok(Some(prev_fired))
     }
 
     fn claim_subscription_fire(&self, _sub_id: &str, _ev_seq: u64) -> bool {
@@ -192,12 +331,43 @@ impl Coordinator for InProcessCoordinator {
     }
 }
 
-/// Subdirectory of the filesystem data dir holding the per-stripe lock files.
-/// Deliberately NOT one of `FsStore`'s artifacts: `checkpoint` enumerates only the known
-/// artifacts, and `wipe_all` (ADR-0047's admin reset) clears only `blobs/`, `state/`, and
-/// the three JSON files — so lock files are neither snapshotted as tenant state nor
-/// removed by a reset, which is right for both.
+/// Lock-file subdirectory: `<data-dir>/locks` holds the data-directory lock (workers inherit the
+/// parent's locked descriptor), `<data-dir>/store/locks` the stripe and object-index locks workers open.
+/// Not a store artifact, so neither `checkpoint` nor `wipe_all` touches it (ADR-0125 D3).
 pub(crate) const LOCK_SUBDIR: &str = "locks";
+
+/// The stripe-seed file inside the store's [`LOCK_SUBDIR`].
+const STRIPE_SEED_FILE: &str = "stripe.key";
+
+/// The directory of the stripe locks and the seed: inside the store root, the only part of the data
+/// directory a worker opens. The data-directory lock stays out of it, in `<data-dir>/locks`.
+fn stripe_locks_dir(data_dir: &Path) -> PathBuf {
+    crate::store::fs_store_root(data_dir).join(LOCK_SUBDIR)
+}
+
+/// A missing or invalid stripe seed, kept distinct so boot can give the seed's own remedy.
+#[derive(Debug)]
+pub(crate) struct StripeSeedError(String);
+
+impl std::fmt::Display for StripeSeedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StripeSeedError {}
+
+/// Whether `e` came from [`seed_error`].
+pub(crate) fn is_seed_error(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<StripeSeedError>())
+}
+
+fn seed_error(data_dir: &Path, why: &str) -> io::Error {
+    io::Error::other(StripeSeedError(format!(
+        "cannot load the lock-stripe seed {}: {why}",
+        FileLockCoordinator::stripe_seed_path(data_dir).display()
+    )))
+}
 
 /// Acquire an exclusive advisory lock on `f`, blocking until it is available.
 ///
@@ -218,7 +388,7 @@ fn lock_file_exclusive(f: &fs::File) -> io::Result<()> {
 
 /// Try to take the exclusive lock without blocking; `ErrorKind::WouldBlock` means
 /// another holder has it — which is itself proof the lock is real (see
-/// [`FileLockCoordinator::open`]'s boot probe).
+/// [`FileLockCoordinator::open_server`]'s boot probe).
 #[cfg(unix)]
 fn try_lock_file_exclusive(f: &fs::File) -> io::Result<()> {
     use rustix::fs::{flock, FlockOperation};
@@ -240,7 +410,7 @@ fn unlock_file(f: &fs::File) -> io::Result<()> {
 
 // No `rustix::fs` backend off Unix. Rather than downgrade silently to process-local
 // locks (the exact false claim this module exists to prevent), report the platform as
-// unable to provide them; `FileLockCoordinator::open`'s boot probe then fails and its
+// unable to provide them; `FileLockCoordinator::open_server`'s boot probe then fails and its
 // caller refuses to start.
 #[cfg(not(unix))]
 fn lock_file_exclusive(_f: &fs::File) -> io::Result<()> {
@@ -292,7 +462,7 @@ impl Drop for StripeLock {
 /// provide, which the draft forbids.
 ///
 /// This impl maps `with_locks` onto `flock(LOCK_EX)` on
-/// `<data_dir>/locks/stripe-<n>.lock`, one file per lock stripe, acquired in the same
+/// `<data_dir>/store/locks/stripe-<n>.lock`, one file per lock stripe, acquired in the same
 /// **sorted + deduped stripe-index** order [`InProcessCoordinator`] uses. Dedup is
 /// load-bearing here rather than merely tidy: `flock` is per open-file-description, so
 /// acquiring one stripe twice in a single write set would self-deadlock.
@@ -310,7 +480,7 @@ impl Drop for StripeLock {
 ///   Spanning multiple hosts is the PostgreSQL backend's job (ADR-0050); a filesystem
 ///   data dir is not a cluster backend.
 pub struct FileLockCoordinator {
-    /// `<data_dir>/locks` — the directory holding `stripe-<n>.lock`.
+    /// `<data_dir>/store/locks` — the directory holding `stripe-<n>.lock`.
     dir: PathBuf,
     /// Delegate for the snapshot-read lock and the single-host claim/notify calls.
     inner: InProcessCoordinator,
@@ -326,22 +496,20 @@ pub(crate) fn locks_dir_error(dir: &Path, e: &io::Error) -> io::Error {
 }
 
 impl FileLockCoordinator {
-    /// Establish cross-process locks under `data_dir`, or fail.
+    /// Establish cross-process locks under `data_dir` with the given stripe seed, or fail.
     ///
-    /// Returns `Err` when the lock directory cannot be created OR when a lock cannot
-    /// actually be taken there. The caller MUST treat that as fatal: silently
+    /// Returns `Err` when a lock cannot actually be taken in the lock directory. The caller MUST treat that as fatal: silently
     /// continuing with process-local locks while discovery still advertises
     /// `atomic-conditional` / `object-cas` is precisely the claim the draft forbids
     /// ("a server MUST NOT claim a level it does not provide"), and it corrupts object
     /// state — including `$policy`, whose degradation direction is OPEN. This mirrors
     /// the posture `open_backends` already takes for a bad `RESTACT_DATABASE_URL`.
-    pub fn open(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
-        let dir = data_dir.join(LOCK_SUBDIR);
-        fs::create_dir_all(&dir).map_err(|e| locks_dir_error(&dir, &e))?;
-        let me = Self { dir, inner: InProcessCoordinator::new(store) };
+    fn open_with_seed(data_dir: &Path, store: Arc<dyn Store>, seed: &[u8; 32]) -> io::Result<Self> {
+        let dir = stripe_locks_dir(data_dir);
+        let me = Self { dir, inner: InProcessCoordinator::with_seed(store, seed) };
         // PROVE that locking works here, at boot, instead of discovering it on the
         // first object write (when the only honest response left is a 500).
-        // `create_dir_all` succeeds on filesystems and mounts where `flock` then does
+        // Directory creation succeeds on filesystems and mounts where `flock` then does
         // not. The probe is NON-blocking so a peer process already holding stripe 0
         // cannot stall startup — `WouldBlock` is itself proof the lock is real.
         let probe_path = me.stripe_path(0);
@@ -359,11 +527,40 @@ impl FileLockCoordinator {
         }
     }
 
-    /// Map a storage key to its stripe — the SAME mapping [`InProcessCoordinator`] uses,
-    /// so the parent and an isolation worker hash a key to the same lock FILE (and so a
-    /// write set's stripes can be sorted + deduped before acquisition).
-    pub(crate) fn stripe_index(key: &str) -> usize {
-        InProcessCoordinator::stripe_index(key)
+    /// The server's open: load the data directory's stripe seed, creating it first when
+    /// absent, then establish the locks. The server runs this at boot, before any worker
+    /// can be spawned; [`open_worker`](Self::open_worker) is the load-only counterpart.
+    pub fn open_server(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
+        let seed = Self::ensure_stripe_seed(data_dir)?;
+        Self::open_with_seed(data_dir, store, &seed)
+    }
+
+    /// Load `<data_dir>/store/locks/stripe.key`, creating it (and the directory) when absent.
+    pub(crate) fn ensure_stripe_seed(data_dir: &Path) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        let dir = stripe_locks_dir(data_dir);
+        fs::create_dir_all(&dir).map_err(|e| locks_dir_error(&dir, &e))?;
+        let mut fresh = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut fresh[..])
+            .map_err(|e| io::Error::other(format!("stripe seed: random source: {e}")))?;
+        crate::keyfile::get_or_create(&dir, STRIPE_SEED_FILE, &fresh).map_err(|e| seed_error(data_dir, &e))
+    }
+
+    /// An isolation worker's open: load the server's stripe seed, never create one. A
+    /// missing or bad file is an error, so a worker can never lock under a mapping the
+    /// server does not share.
+    pub fn open_worker(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
+        let dir = stripe_locks_dir(data_dir);
+        let seed = match crate::keyfile::read_if_present(&dir, STRIPE_SEED_FILE) {
+            Ok(Some(k)) => k,
+            Ok(None) => return Err(seed_error(data_dir, "absent; the server creates it at boot")),
+            Err(e) => return Err(seed_error(data_dir, &e)),
+        };
+        Self::open_with_seed(data_dir, store, &seed)
+    }
+
+    /// The stripe seed file: 32 random bytes, 0600, one per data directory.
+    pub(crate) fn stripe_seed_path(data_dir: &Path) -> PathBuf {
+        stripe_locks_dir(data_dir).join(STRIPE_SEED_FILE)
     }
 
     /// The lock file backing stripe `i`. Zero-length by design — the file is a name for
@@ -407,6 +604,10 @@ impl Coordinator for FileLockCoordinator {
         self.inner.lock_for(key)
     }
 
+    fn stripe_of(&self, key: &str) -> usize {
+        self.inner.stripe_of(key)
+    }
+
     fn with_locks(
         &self,
         keys: &[&str],
@@ -417,7 +618,7 @@ impl Coordinator for FileLockCoordinator {
         // opposite order cannot deadlock, and DEDUPED because `flock` is per
         // open-file-description — one stripe taken twice would block on itself forever,
         // with no self-deadlock detection to save us.
-        let mut stripes: Vec<usize> = keys.iter().map(|k| Self::stripe_index(k)).collect();
+        let mut stripes: Vec<usize> = keys.iter().map(|k| self.inner.stripes.stripe_index(k)).collect();
         stripes.sort_unstable();
         stripes.dedup();
         let mut guards: Vec<StripeLock> = Vec::with_capacity(stripes.len());
@@ -439,12 +640,20 @@ impl Coordinator for FileLockCoordinator {
         result
     }
 
-    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev_fired)
     }
 
     fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
         self.inner.claim_subscription_fire(sub_id, ev_seq)
+    }
+
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        self.inner.claim_subscription_fires(sub_ids, ev_seq)
+    }
+
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, topic: &str) -> Vec<Claim> {
+        self.inner.claim_subscription_fires_on(sub_ids, ev_seq, topic)
     }
 
     fn notify_registry_change(&self, route: &str) {
@@ -503,8 +712,134 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn the_snapshot_lock_array_is_bounded_however_many_keys_are_seen() {
+        let stripes = LockStripes::new().expect("stripes");
+        let mut distinct: Vec<Arc<Mutex<()>>> = Vec::new();
+        for n in 0..10_000 {
+            let m = stripes.lock_for(&format!("bound/{n}"));
+            if !distinct.iter().any(|d| Arc::ptr_eq(d, &m)) {
+                distinct.push(m);
+            }
+        }
+        assert!(distinct.len() <= LOCK_STRIPES, "{} distinct locks for 10k keys", distinct.len());
+    }
+
+    // ---- #956: the stripe hash is keyed by a per-data-dir secret seed ----
+
+    fn sample_keys() -> Vec<String> {
+        (0..1000).map(|n| format!("seed956/obj-{n}")).collect()
+    }
+
+    fn file_map(c: &FileLockCoordinator, keys: &[String]) -> Vec<usize> {
+        keys.iter().map(|k| c.inner.stripes.stripe_index(k)).collect()
+    }
+
+    #[test]
+    fn the_seed_file_is_persisted_and_server_worker_and_restart_agree_on_every_stripe() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = sample_keys();
+        let server = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        assert!(
+            FileLockCoordinator::stripe_seed_path(dir.path()).is_file(),
+            "the server must persist its stripe seed so the worker and a restart share it"
+        );
+        let worker = FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new())).unwrap();
+        assert_eq!(file_map(&server, &keys), file_map(&worker, &keys), "worker disagrees with server");
+        drop(server);
+        let restarted = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        assert_eq!(file_map(&worker, &keys), file_map(&restarted, &keys), "restart changed the mapping");
+    }
+
+    #[test]
+    fn different_data_dirs_map_the_same_keys_to_different_stripes() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let keys = sample_keys();
+        let a = FileLockCoordinator::open_server(d1.path(), Arc::new(MemStore::new())).unwrap();
+        let b = FileLockCoordinator::open_server(d2.path(), Arc::new(MemStore::new())).unwrap();
+        let (ma, mb) = (file_map(&a, &keys), file_map(&b, &keys));
+        let same = ma.iter().zip(&mb).filter(|(x, y)| x == y).count();
+        // Independent seeds agree on ~1/4096 of keys; a shared fixed hash agrees on all.
+        assert!(same < 50, "{same}/1000 keys share a stripe across two data dirs: the hash is not seeded");
+    }
+
+    #[test]
+    fn the_mapping_is_not_the_unkeyed_default_hasher_one() {
+        use std::hash::{Hash, Hasher};
+        let dir = tempfile::tempdir().unwrap();
+        let c = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let keys = sample_keys();
+        let same = keys
+            .iter()
+            .filter(|k| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut h);
+                (h.finish() as usize) % LOCK_STRIPES == c.inner.stripes.stripe_index(k)
+            })
+            .count();
+        assert!(same < 50, "{same}/1000 keys map as the predictable unkeyed hash does");
+    }
+
+    #[test]
+    fn a_worker_open_without_a_seed_file_fails_and_creates_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new()));
+        assert!(r.is_err(), "a worker must never mint its own seed");
+        assert!(
+            !FileLockCoordinator::stripe_seed_path(dir.path()).exists(),
+            "the failed worker open created a seed file"
+        );
+    }
+
+    #[test]
+    fn a_short_seed_file_is_refused_by_server_and_worker_and_left_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(stripe_locks_dir(dir.path())).unwrap();
+        let path = FileLockCoordinator::stripe_seed_path(dir.path());
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+            f.write_all(&[7u8; 31]).unwrap();
+        }
+        assert!(FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).is_err());
+        assert!(FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; 31], "the bad seed file was rewritten");
+    }
+
+    #[test]
+    fn a_worker_refuses_a_seed_file_looser_than_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let path = FileLockCoordinator::stripe_seed_path(dir.path());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let e = FileLockCoordinator::open_worker(dir.path(), Arc::new(MemStore::new())).err().unwrap();
+        assert!(e.to_string().contains("looser than 0600"), "{e}");
+    }
+
+    #[test]
+    fn the_seed_file_is_created_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let _c = FileLockCoordinator::open_server(dir.path(), Arc::new(MemStore::new())).unwrap();
+        let md = std::fs::metadata(FileLockCoordinator::stripe_seed_path(dir.path()))
+            .expect("the server creates the seed file");
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn two_in_process_coordinators_without_a_data_dir_draw_different_seeds() {
+        let (a, b) = (coord(), coord());
+        let same = sample_keys()
+            .iter()
+            .filter(|k| a.stripes.stripe_index(k) == b.stripes.stripe_index(k))
+            .count();
+        assert!(same < 50, "{same}/1000 keys share a stripe across two processes' seeds");
+    }
+
     fn coord() -> InProcessCoordinator {
-        InProcessCoordinator::new(Arc::new(MemStore::new()))
+        InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")
     }
 
     /// Poll `f` until it is true or `ms` elapses; returns whether it became true.
@@ -531,10 +866,10 @@ mod tests {
         let a1 = c.lock_for("counters/1");
         let a2 = c.lock_for("counters/1");
         assert!(Arc::ptr_eq(&a1, &a2), "same key yields the same stripe lock");
-        assert_eq!(c.stripes.len(), LOCK_STRIPES, "fixed, bounded stripe array");
+        assert_eq!(c.stripes.stripes.len(), LOCK_STRIPES, "fixed, bounded stripe array");
         // A different key resolves to some stripe in the same fixed array.
         let b = c.lock_for("counters/2");
-        assert!(c.stripes.iter().any(|s| Arc::ptr_eq(s, &b)));
+        assert!(c.stripes.stripes.iter().any(|s| Arc::ptr_eq(s, &b)));
     }
 
     #[test]
@@ -549,8 +884,7 @@ mod tests {
         'outer: for i in 0..LOCK_STRIPES + 1 {
             for j in (i + 1)..(i + 50) {
                 let (ki, kj) = (format!("k{i}"), format!("k{j}"));
-                if InProcessCoordinator::stripe_index(&ki)
-                    == InProcessCoordinator::stripe_index(&kj)
+                if c.stripe_of(&ki) == c.stripe_of(&kj)
                 {
                     collide = Some((ki, kj));
                     break 'outer;
@@ -596,7 +930,7 @@ mod tests {
     #[test]
     fn claim_schedule_single_node_always_wins_and_persists() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let c = InProcessCoordinator::new(store.clone());
+        let c = InProcessCoordinator::new(store.clone()).expect("coordinator");
         let rec = RegistrationRecord {
             id: "sch-1".into(),
             kind: "schedule".into(),
@@ -608,10 +942,12 @@ mod tests {
             created_at_unix: 1,
             last_fired_unix: 100,
             grant: None,
+            outcome: Default::default(),
         };
-        assert!(
+        assert_eq!(
             c.claim_schedule(&rec, 40).unwrap(),
-            "single node always wins"
+            Some(40),
+            "single node always wins, reporting the previous last-fired"
         );
         // Persisted the advance to the store.
         let got = store.registrations().unwrap();
@@ -652,7 +988,7 @@ mod tests {
     /// the PARENT half), the second process here has to be this binary.
     fn spawn_child(role: &str, dir: &Path, n: usize) -> ChildGuard {
         ChildGuard(
-            std::process::Command::new(std::env::current_exe().unwrap())
+            crate::tests::test_support::host_command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "coordinator::tests::child_process_entrypoint",
@@ -709,7 +1045,7 @@ mod tests {
         let dir = PathBuf::from(std::env::var(CHILD_DIR).unwrap());
         let n: usize = std::env::var(CHILD_N).unwrap().parse().unwrap();
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let c = FileLockCoordinator::open(&dir, store).unwrap();
+        let c = FileLockCoordinator::open_server(&dir, store).unwrap();
         match role.as_str() {
             // Read-modify-write a shared counter file under the key's write lock —
             // the exact shape of the host's load→validate→persist cycle.
@@ -776,7 +1112,7 @@ mod tests {
 
         // While the child holds the stripe, THIS process must block.
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let c = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+        let c = Arc::new(FileLockCoordinator::open_server(dir.path(), store).unwrap());
         let entered = Arc::new(AtomicBool::new(false));
         let (c2, e2) = (c.clone(), entered.clone());
         let waiter = std::thread::spawn(move || {
@@ -810,8 +1146,8 @@ mod tests {
         // exactly what two `InProcessCoordinator`s never do.
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let a = Arc::new(FileLockCoordinator::open(dir.path(), store.clone()).unwrap());
-        let b = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+        let a = Arc::new(FileLockCoordinator::open_server(dir.path(), store.clone()).unwrap());
+        let b = Arc::new(FileLockCoordinator::open_server(dir.path(), store).unwrap());
 
         let a_in = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
@@ -856,12 +1192,12 @@ mod tests {
         // sorted+deduped-by-stripe order is therefore load-bearing here.
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let c = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+        let c = Arc::new(FileLockCoordinator::open_server(dir.path(), store).unwrap());
         let mut collide: Option<(String, String)> = None;
         'outer: for i in 0..LOCK_STRIPES + 1 {
             for j in (i + 1)..(i + 50) {
                 let (ki, kj) = (format!("k{i}"), format!("k{j}"));
-                if FileLockCoordinator::stripe_index(&ki) == FileLockCoordinator::stripe_index(&kj) {
+                if c.stripe_of(&ki) == c.stripe_of(&kj) {
                     collide = Some((ki, kj));
                     break 'outer;
                 }
@@ -888,8 +1224,8 @@ mod tests {
         // wanting k1).
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let a = Arc::new(FileLockCoordinator::open(dir.path(), store.clone()).unwrap());
-        let b = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+        let a = Arc::new(FileLockCoordinator::open_server(dir.path(), store.clone()).unwrap());
+        let b = Arc::new(FileLockCoordinator::open_server(dir.path(), store).unwrap());
         let done = Arc::new(AtomicBool::new(false));
         let d2 = done.clone();
         std::thread::spawn(move || {
@@ -926,7 +1262,7 @@ mod tests {
         // A regular FILE where the data dir must be: no lock directory can exist
         // under it on any platform.
         let f = tempfile::NamedTempFile::new().unwrap();
-        let r = FileLockCoordinator::open(f.path(), store);
+        let r = FileLockCoordinator::open_server(f.path(), store);
         assert!(
             r.is_err(),
             "opening cross-process locks under a non-directory must be an error, not a silent downgrade"

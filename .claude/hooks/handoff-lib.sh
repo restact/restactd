@@ -5,7 +5,11 @@
 # (e.g. "Session f8c51a80." / "(session 4ee4fcc1, name …)"). Candidates: .claude/HANDOFF*.md and
 # .superpowers/sdd/*/HANDOFF*.md. Newest wins if several claim the same session.
 
-HANDOFF_MAX_AGE=${HANDOFF_MAX_AGE:-1800}   # a handoff older than this is stale (seconds)
+HANDOFF_MAX_AGE=${HANDOFF_MAX_AGE:-1800} # a handoff older than this is stale (seconds)
+
+# file_mtime FILE -> last-write time in epoch seconds. GNU stat first: on Linux `stat -f` means
+# file-system status, while macOS's BSD stat rejects -c with no output and falls through.
+file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 
 # handoff_for_session ROOT SESSION_ID -> prints the owning file's path, or nothing.
 handoff_for_session() {
@@ -14,7 +18,7 @@ handoff_for_session() {
   for f in "$root"/.claude/HANDOFF*.md "$root"/.superpowers/sdd/*/HANDOFF*.md; do
     [ -f "$f" ] || continue
     head -n 3 "$f" | grep -qiE "session[^0-9a-f]{0,3}${sid8}" || continue
-    m=$(stat -c %Y "$f")
+    m=$(file_mtime "$f")
     if [ "$m" -gt "$best_m" ]; then best=$f best_m=$m; fi
   done
   [ -n "$best" ] && echo "$best"
@@ -23,7 +27,7 @@ handoff_for_session() {
 
 # handoff_age FILE -> seconds since last write (huge if missing)
 handoff_age() {
-  if [ -f "$1" ]; then echo $(( $(date +%s) - $(stat -c %Y "$1") )); else echo 999999999; fi
+  if [ -f "$1" ]; then echo $(($(date +%s) - $(file_mtime "$1"))); else echo 999999999; fi
 }
 
 # rel ROOT PATH -> PATH relative to ROOT, for messages

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Guard the WIT contract (restact#374). The gate checks declarations: comment and blank-line
-# edits pass it but still need Chris's approval (ADR-0116). Any change to a declaration, and any
+# edits pass it but still need a maintainer's approval (ADR-0116). Any change to a declaration, and any
 # added or removed file, must be re-blessed on purpose:
 #   scripts/check-wit-contract.sh --update
-# Re-bless only for a change Chris approved. The baseline holds one sha256 per file of the text
+# Re-bless only for a change a maintainer approved. The baseline holds one sha256 per file of the text
 # with `//` comments (including `///`) and blank lines stripped.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -32,7 +32,7 @@ fi
 if diff -u "$base" <(digest); then
   echo "WIT contract unchanged ($(wc -l < "$base" | tr -d ' ') files; comments and blank lines ignored)"
 else
-  echo "ERROR: the WIT declarations changed (see the diff above). Comment edits pass this gate but every wit/ change needs Chris's approval (ADR-0116)."
-  echo "       Re-bless only a declaration change Chris approved, with: scripts/check-wit-contract.sh --update"
+  echo "ERROR: the WIT declarations changed (see the diff above). Comment edits pass this gate but every wit/ change needs a maintainer's approval (ADR-0116)."
+  echo "       Re-bless only a declaration change a maintainer approved, with: scripts/check-wit-contract.sh --update"
   exit 1
 fi

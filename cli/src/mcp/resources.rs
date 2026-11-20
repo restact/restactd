@@ -6,7 +6,6 @@
 
 use rmcp::model::{ReadResourceResult, Resource, ResourceContents};
 use serde::Deserialize;
-use serde_json::Value;
 
 use restact::host::HostClient;
 
@@ -74,21 +73,20 @@ pub fn object_to_resource(host_base: &str, entry: &ObjectSummary) -> Resource {
         ))
 }
 
-/// Map a successful `GET /v1/<path>` read to the MCP `ReadResourceResult`: one text
-/// contents entry carrying the body verbatim — `$`-prefixed system fields are ordinary
-/// JSON fields to the bridge and are never filtered. `mime_type` is `application/json`
-/// only when `is_json` (the raw response bytes actually parsed as JSON) — when the host
-/// answered 2xx with a non-JSON body, `HostClient::read_object`'s tolerant fallback
-/// still hands back structured `body` (wrapped under `$raw`), but it isn't really JSON
-/// content, so it keeps `ResourceContents::text`'s generic default `mime_type` instead
-/// of claiming `application/json` for bytes that didn't actually parse as JSON.
-pub fn body_to_read_result(uri: &str, body: &Value, is_json: bool) -> ReadResourceResult {
-    let text = serde_json::to_string(body).unwrap_or_else(|_| body.to_string());
-    let contents = ResourceContents::text(text, uri);
-    let contents = if is_json {
-        contents.with_mime_type("application/json")
-    } else {
-        contents
+/// Map a successful `GET /v1/<path>` read to the MCP `ReadResourceResult` by the same media-type
+/// rule as a tool result (`tools::classify_body`): text contents with the body as received, or a
+/// base64 blob of the exact bytes.
+pub fn body_to_read_result(uri: &str, bytes: &[u8], content_type: Option<&str>) -> ReadResourceResult {
+    use crate::mcp::tools::{classify_body, Body};
+    let contents = match classify_body(bytes, content_type) {
+        Body::Json { text, mime, .. } => {
+            ResourceContents::text(text, uri).with_mime_type(mime.unwrap_or("application/json"))
+        }
+        Body::Text { text, mime: Some(mime) } => ResourceContents::text(text, uri).with_mime_type(mime),
+        Body::Text { text, mime: None } => ResourceContents::text(text, uri),
+        Body::Binary { mime, .. } => {
+            ResourceContents::blob(restact::cmdargs::base64_encode(bytes), uri).with_mime_type(mime)
+        }
     };
     ReadResourceResult::new(vec![contents])
 }
@@ -192,9 +190,28 @@ mod tests {
     }
 
     #[test]
+    fn body_to_read_result_json_keeps_a_declared_json_type_and_names_undeclared_json() {
+        let mime_of = |ct: Option<&str>| match &body_to_read_result("u", br#"{"a":1}"#, ct).contents[0] {
+            ResourceContents::TextResourceContents { mime_type, .. } => mime_type.clone(),
+            other => panic!("expected text contents, got {other:?}"),
+        };
+        assert_eq!(
+            mime_of(Some("application/geo+json; charset=utf-8")).as_deref(),
+            Some("application/geo+json; charset=utf-8")
+        );
+        assert_eq!(mime_of(Some("application/json")).as_deref(), Some("application/json"));
+        assert_eq!(mime_of(None).as_deref(), Some("application/json"));
+        assert_eq!(mime_of(Some("application/octet-stream")).as_deref(), Some("application/json"));
+    }
+
+    #[test]
     fn body_to_read_result_json_body_verbatim_including_dollar_field() {
         let body = serde_json::json!({"$version": 3, "name": "architecture"});
-        let result = body_to_read_result("http://127.0.0.1:8080/v1/docs/architecture", &body, true);
+        let result = body_to_read_result(
+            "http://127.0.0.1:8080/v1/docs/architecture",
+            body.to_string().as_bytes(),
+            Some("application/json"),
+        );
         assert_eq!(result.contents.len(), 1);
         match &result.contents[0] {
             ResourceContents::TextResourceContents {
@@ -205,7 +222,7 @@ mod tests {
             } => {
                 assert_eq!(uri, "http://127.0.0.1:8080/v1/docs/architecture");
                 assert_eq!(mime_type.as_deref(), Some("application/json"));
-                let round_tripped: Value = serde_json::from_str(text).unwrap();
+                let round_tripped: serde_json::Value = serde_json::from_str(text).unwrap();
                 assert_eq!(round_tripped, body);
                 assert_eq!(round_tripped["$version"], 3);
             }
@@ -214,14 +231,98 @@ mod tests {
     }
 
     #[test]
-    fn body_to_read_result_non_json_body_does_not_claim_application_json() {
-        let body = serde_json::json!({"$raw": "plain text"});
-        let result = body_to_read_result("http://127.0.0.1:8080/v1/docs/x", &body, false);
+    fn body_to_read_result_text_is_unchanged_with_the_declared_mime() {
+        let result = body_to_read_result("http://h/v1/d/x", b"plain text", Some("text/plain; charset=utf-8"));
         match &result.contents[0] {
-            ResourceContents::TextResourceContents { mime_type, .. } => {
+            ResourceContents::TextResourceContents { mime_type, text, .. } => {
+                assert_eq!(text, "plain text");
+                assert_eq!(mime_type.as_deref(), Some("text/plain; charset=utf-8"));
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+        // Undeclared UTF-8 is text too and never claims application/json.
+        let result = body_to_read_result("http://h/v1/d/x", b"plain", None);
+        match &result.contents[0] {
+            ResourceContents::TextResourceContents { mime_type, text, .. } => {
+                assert_eq!(text, "plain");
                 assert_ne!(mime_type.as_deref(), Some("application/json"));
             }
             other => panic!("expected text contents, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn body_to_read_result_binary_is_a_blob_with_the_exact_bytes() {
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe";
+        for (ct, want) in [
+            (Some("image/png"), "image/png"),
+            (Some("application/pdf; v=1"), "application/pdf; v=1"),
+            (None, "application/octet-stream"),
+            (Some("application/octet-stream"), "application/octet-stream"),
+        ] {
+            let result = body_to_read_result("http://h/v1/art/x", png, ct);
+            assert_eq!(result.contents.len(), 1);
+            match &result.contents[0] {
+                ResourceContents::BlobResourceContents { uri, mime_type, blob, .. } => {
+                    assert_eq!(uri, "http://h/v1/art/x");
+                    assert_eq!(mime_type.as_deref(), Some(want), "{ct:?}");
+                    assert_eq!(blob, &restact::cmdargs::base64_encode(png));
+                }
+                other => panic!("expected blob contents, got {other:?}"),
+            }
+        }
+        let result = body_to_read_result("http://h/v1/art/x", b"caf\xe9", Some("text/plain"));
+        assert!(matches!(result.contents[0], ResourceContents::BlobResourceContents { .. }));
+    }
+
+    #[test]
+    fn body_to_read_result_unparseable_json_is_text_with_the_declared_mime() {
+        let result = body_to_read_result("http://h/v1/d/x", b"{not json", Some("application/json"));
+        match &result.contents[0] {
+            ResourceContents::TextResourceContents { text, mime_type, .. } => {
+                assert_eq!(text, "{not json");
+                assert_eq!(mime_type.as_deref(), Some("application/json"));
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn body_to_read_result_undeclared_json_is_application_json() {
+        for ct in [None, Some("application/octet-stream")] {
+            let result = body_to_read_result("http://h/v1/d/x", br#"{"a": 1}"#, ct);
+            match &result.contents[0] {
+                ResourceContents::TextResourceContents { text, mime_type, .. } => {
+                    assert_eq!(text, r#"{"a": 1}"#);
+                    assert_eq!(mime_type.as_deref(), Some("application/json"), "{ct:?}");
+                }
+                other => panic!("expected text contents, got {other:?}"),
+            }
+        }
+        // Non-UTF-8 with a parameterised octet-stream is bare, as a tool result's blob is.
+        let result = body_to_read_result("http://h/v1/d/x", b"\xff\xfe", Some("Application/Octet-Stream; x=1"));
+        match &result.contents[0] {
+            ResourceContents::BlobResourceContents { mime_type, .. } => {
+                assert_eq!(mime_type.as_deref(), Some("application/octet-stream"));
+            }
+            other => panic!("expected blob contents, got {other:?}"),
+        }
+    }
+
+    // A bridge pointed at a base URL with a path prefix: the resource URI is the object's real
+    // URL, so it carries the prefix; the object path parsed back never does.
+    #[test]
+    fn a_prefixed_base_round_trips_and_the_path_never_carries_the_prefix() {
+        let hosts = hosts(&["http://h:8080/restact/"]);
+        let uri = build_uri(hosts[0].base_url(), "docs/a");
+        assert_eq!(uri, "http://h:8080/restact/v1/docs/a");
+        assert_eq!(parse_uri(&hosts, &uri), Some((0, "docs/a".to_string())));
+    }
+
+    #[test]
+    fn a_prefixed_base_refuses_a_uri_outside_its_prefix() {
+        let hosts = hosts(&["http://h:8080/restact"]);
+        assert!(parse_uri(&hosts, "http://h:8080/v1/docs/a").is_none());
+        assert!(parse_uri(&hosts, "http://h:8080/other/v1/docs/a").is_none());
     }
 }

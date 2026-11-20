@@ -53,6 +53,7 @@ use base64::Engine as _;
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::store::ObjectPolicyRecord;
+use crate::secrets::SecretValue;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -92,8 +93,8 @@ pub(crate) const SECRET_TOO_SHORT: &str = "secret-too-short";
 /// (+) D4.5: a resolved value is not valid UTF-8, so it cannot be spliced into
 /// a header value or a JSON string verbatim — and "whole-value substitution,
 /// never interpretation" forbids mangling it into one. Refused by name rather
-/// than sent as a lossy copy (503, the `secret-unresolvable` class: the material
-/// exists but this host cannot carry it). Beyond D9's table, whose six
+/// than sent as a lossy copy (422: the value stays unusable until its owner
+/// rewrites it, so a retry cannot help). Beyond D9's table, whose six
 /// `secret-*` rows assume a value that can be spelled; the detail names the
 /// reference PATH only.
 pub(crate) const SECRET_NOT_UTF8: &str = "secret-not-utf8";
@@ -112,8 +113,8 @@ pub(crate) const SPLICE_BODY_NOT_JSON: &str = "splice-body-not-json";
 /// a path-scoped sub-token (D9, 403). The detail always names the rule.
 pub(crate) const EGRESS_DENIED: &str = "egress-denied";
 /// Required connector members absent/malformed, `tls` not `"required"`, an
-/// IP-literal host, `secretRefs` without `splice` (or `splice` without
-/// `secretRefs`), or a connector outside the declared prefix (D9, 422).
+/// IP-literal host, or `secretRefs` without `splice` (or `splice` without
+/// `secretRefs`) (D9, 422).
 pub(crate) const EGRESS_CONNECTOR_INVALID: &str = "egress-connector-invalid";
 /// The connector carries no `$policy` of its own, or its policy admits any
 /// other writer/deleter than `owner` (D1 rules 1 and 3 / A3; D9, 403).
@@ -140,14 +141,6 @@ pub(crate) const EGRESS_UPSTREAM_ERROR: &str = "egress-upstream-error";
 /// The literal `${secret:` appeared in caller-supplied headers or body — A2's
 /// scan-only examination, which can refuse but can never splice (D9, 403).
 pub(crate) const PLACEHOLDER_IN_CALLER_DATA: &str = "placeholder-in-caller-data";
-/// `RESTACT_EGRESS_MAX_INFLIGHT` exhausted; refuses rather than queues
-/// (D6/D9, 429).
-pub(crate) const EGRESS_BUSY: &str = "egress-busy";
-/// (+) The request method is not one of the six D2 admits (422).
-pub(crate) const EGRESS_METHOD_REFUSED: &str = "egress-method-refused";
-/// (+) The connector declares a typed `kind` (ADR-0095). Typed connectors are
-/// reached through their own typed interface, never this untyped surface (422).
-pub(crate) const CONNECTOR_TYPED_NOT_HTTP: &str = "connector-typed-not-http";
 /// (+) OQ5's creating-write refusal (the 2026-09-02 amendment, item 6): a write
 /// that CREATES an object under `RESTACT_EGRESS_CONNECTOR_PREFIX` carrying no
 /// `$policy` of its own, or one whose `write`/`delete` is not D1 rule 3's, is
@@ -159,13 +152,6 @@ pub(crate) const CONNECTOR_TYPED_NOT_HTTP: &str = "connector-typed-not-http";
 /// fallback. Reusing the name would also have forced one code to carry two
 /// statuses, which `http_util`'s single code→status table cannot express.
 pub(crate) const CONNECTOR_BIRTH_UNGOVERNED: &str = "connector-birth-ungoverned";
-/// (+) D2.2: a credentialed outbound call has exactly ONE execution locus, the
-/// server process. An isolation worker never resolves a secret value, so the
-/// surface refuses there rather than offering a weaker locus (503). Outside
-/// D9's table, like the three above: it stays as long as D2.2's rule does, and
-/// is retired the same way (producer AND table row) if the bidirectional
-/// worker↔parent channel ever admits workers.
-pub(crate) const EGRESS_UNAVAILABLE_IN_WORKER: &str = "egress-unavailable-in-worker";
 /// The six methods D2 admits. A mediated call is one request and one response:
 /// no streaming, no upgrade, no pipelining.
 pub(crate) const ALLOWED_METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
@@ -192,7 +178,7 @@ pub struct MediatedRequest {
     /// `ws/1/connectors/stripe`.
     pub connector: String,
     /// One of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`; anything else is
-    /// refused (`egress-method-refused`).
+    /// refused (`invalid-input`).
     pub method: String,
     /// The request target on the destination: a path beginning with `/`,
     /// optionally followed by `?<query>`. Carries no splice slots at all — it is
@@ -205,6 +191,9 @@ pub struct MediatedRequest {
 }
 
 impl MediatedRequest {
+    /// A request to `connector` with no headers and an empty body; add them with
+    /// [`with_header`](Self::with_header) and [`with_body`](Self::with_body). The connector's
+    /// configured destination is the origin; the caller supplies only the path.
     pub fn new(
         connector: impl Into<String>,
         method: impl Into<String>,
@@ -248,6 +237,7 @@ pub struct EgressMetering {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct MediatedResponse {
+    /// The origin's HTTP status code.
     pub status: u16,
     /// The D6 allowlisted subset, never `set-cookie` and never auth echoes.
     pub headers: Vec<(String, String)>,
@@ -256,6 +246,7 @@ pub struct MediatedResponse {
     /// True when the body was cut at the response ceiling — never silently
     /// complete.
     pub truncated: bool,
+    /// What the call cost in time and bytes.
     pub metering: EgressMetering,
 }
 
@@ -265,7 +256,9 @@ pub struct MediatedResponse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EgressError {
+    /// A stable `restact_code` naming the rule that refused.
     pub code: &'static str,
+    /// Which rule refused and the connector path; never a resolved secret value.
     pub detail: String,
     /// What the refused call actually COST (D6). A refusal that reached the
     /// network spent time and bytes, and reporting zeros for it made the two
@@ -276,14 +269,6 @@ pub struct EgressError {
 }
 
 impl EgressError {
-    /// (+) The `restact_code` an embedder's own route answers with when
-    /// [`crate::RouteContext::mediated_call`] returns `None` — the feature does
-    /// not exist on this host (D8). The host never produces this itself; it is
-    /// registered in the code→status table so every embedder's 404 reads the
-    /// same. (Beyond D9's table, like the three `egress-*` codes `egress.rs`
-    /// marks (+).)
-    pub const UNAVAILABLE: &'static str = "mediated-egress-unavailable";
-
     pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
@@ -318,45 +303,6 @@ impl std::fmt::Display for EgressError {
 // enters a caller-visible or persisted string, and the primary guarantee is
 // structural — the host never formats the bytes at all — not the part-4 scrub.
 // ---------------------------------------------------------------------------
-
-/// One resolved secret value, alive only while a request is being built.
-///
-/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
-/// `{:?}` on any structure that transitively holds one — a tracing span, a
-/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
-/// There is deliberately NO `Display`, no `Serialize`, and no public accessor:
-/// [`SecretValue::expose`] is crate-private and has exactly one caller, the
-/// splicer below.
-pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
-
-impl SecretValue {
-    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
-    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
-    pub(crate) fn expose_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
-    /// `None` when the material is not valid UTF-8, which the splicer refuses by
-    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
-    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
-    /// credential byte, and `from_utf8_lossy` would additionally allocate a
-    /// non-zeroized copy of the material to do it. Two callers: the
-    /// untyped connector's template substitutor (`substitute`, below) and
-    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
-    /// ONE fixed credential header slot directly (no template — D2 forbids a
-    /// typed connector from carrying `splice` at all).
-    pub(crate) fn expose_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
-    }
-}
-
-impl std::fmt::Debug for SecretValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the value, never its LENGTH (D9: "never values, never lengths").
-        f.write_str("[redacted:secret]")
-    }
-}
 
 /// The request as it will go on the wire: the caller's data with the
 /// connector's `splice` templates substituted (D4.4/D4.5). Header values and the
@@ -812,7 +758,7 @@ pub(crate) struct EgressConfig {
     pub(crate) connector_prefix: String,
     pub(crate) ceilings: EgressCeilings,
     /// D6's process-wide in-flight bound. Acquired before the send seam;
-    /// exhaustion refuses (`egress-busy`) rather than queueing.
+    /// exhaustion refuses (`unavailable`) rather than queueing.
     pub(crate) inflight: tokio::sync::Semaphore,
     /// TEST-ONLY seam. D5.5 binds two things together — an acknowledged
     /// loopback entry is both exempted from the blocked ranges AND served over
@@ -874,13 +820,13 @@ pub(crate) enum EgressBoot {
     /// is configured. No token, no warning, `mediated_call` → `None`.
     Absent,
     /// A misconfiguration that must not boot: the message is printed to
-    /// stderr as one `error:` line and the process exits — **at the default
+    /// stderr as one `error:` line and the host refuses to start — **at the default
     /// `RESTACT_LOG`.** Since ADR-0100 B.6 cluster 4's conversion to a
     /// `tracing::error!(target: TARGET_EGRESS, …)` event (m-1, review
     /// B6-c34.md — this doc previously stated the line unconditionally), an
     /// explicit `RESTACT_LOG` that disables `restact.egress` (e.g. `off`, or
     /// `info,restact.egress=off`) silences this line too, so the process
-    /// still exits 1 but with NO reason on stderr. See ADR-0100 D3 residual
+    /// still refuses to start (exit 1) but with NO reason on stderr. See ADR-0100 D3 residual
     /// (c) for the general operator-silencing posture this falls under.
     Fatal(String),
     /// The feature exists. `warnings` are printed to stderr as `warning:` lines
@@ -1130,12 +1076,12 @@ pub(crate) fn is_dns_name(h: &str) -> bool {
 /// `RESTACT_EGRESS_CONNECTOR_PREFIX` alone means nothing: D8 makes
 /// `RESTACT_EGRESS_ALLOW` the feature's on-switch, and a host with a stray
 /// prefix exported and no allowlist must stay byte-identical. Read from the
-/// environment rather than from [`AppState`] so the ENGINE — which enforces the
-/// creating-write rule inside the object write lock, and which also runs in a
-/// `RESTACT_ISOLATION=process` worker that inherits this env at spawn — reaches
-/// the same answer as the parent (the `governed_creation` /
-/// `secrets_mount_pattern` posture). `serve()`'s interlock still owns every
-/// FATAL case; this helper only reports the resulting prefix.
+/// environment rather than from [`AppState`] so the ENGINE, which enforces the
+/// creating-write rule inside the object write lock, reaches the same answer as
+/// the server. A `RESTACT_ISOLATION=process` worker's environment holds neither
+/// variable, so its own read is `None` and the parent hands it the resolved prefix
+/// (`WireRequest::egress_connector_prefix`). `serve()`'s interlock still owns
+/// every FATAL case; this helper only reports the resulting prefix.
 pub(crate) fn connector_prefix_from_env() -> Option<String> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok()?;
     if allow.trim().is_empty() {
@@ -1152,11 +1098,11 @@ pub(crate) fn connector_prefix_from_env() -> Option<String> {
 /// boot-verified backend) — the SAME source discovery's `secrets-management`
 /// token reads, so the two halves of this interlock can't disagree.
 ///
-/// FATAL outcomes print one `error:` line to **stderr** and exit, matching the
+/// FATAL outcomes print one `error:` line to **stderr** and return a `BootError`, matching the
 /// `open_backends` / governed-creation / secrets-backend precedents. Called from
 /// `serve()` only — never on the `RESTACT_WORKER` re-exec path, which returns
 /// through `run_worker` before `serve` is ever reached.
-pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig>> {
+pub(crate) fn egress_from_env(mount_in_service: bool) -> Result<Option<Arc<EgressConfig>>, crate::BootError> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok();
     let prefix = std::env::var("RESTACT_EGRESS_CONNECTOR_PREFIX").ok();
     let ceilings = EgressCeilings {
@@ -1190,7 +1136,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
         Ok(b) => b,
         Err(e) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "error: {e}");
-            std::process::exit(1);
+            return Err(crate::BootError::refused(e));
         }
     };
     match decide_egress_boot(
@@ -1204,11 +1150,11 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             // D8: no token, no warning, no quota dimension, `mediated_call` →
             // `None`. A host with the mount in service and no allowlist boots
             // exactly as it did before this ADR.
-            None
+            Ok(None)
         }
         EgressBoot::Fatal(msg) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "{msg}");
-            std::process::exit(1);
+            Err(crate::BootError::refused(msg))
         }
         EgressBoot::On { config, warnings } => {
             for w in warnings {
@@ -1224,7 +1170,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
                     ""
                 }
             );
-            Some(config)
+            Ok(Some(config))
         }
     }
 }
@@ -1261,7 +1207,7 @@ impl crate::RouteContext {
     ///
     /// `None` when the feature does not exist on this host (D8:
     /// `RESTACT_EGRESS_ALLOW` unset) — an embedder's route answers that with
-    /// `404 mediated-egress-unavailable`. Otherwise every `Err` carries a stable
+    /// `404 not-found`, as for any route the server does not serve. Otherwise every `Err` carries a stable
     /// `restact_code` (D9) and names the rule that refused.
     ///
     /// **The principal is not a parameter, and cannot be made one** (A1): it is
@@ -1274,10 +1220,10 @@ impl crate::RouteContext {
     /// could spend any principal's credential. Neither may this method consult
     /// [`crate::RouteContext::headers`]: that field is `pub` and the context is
     /// owned by the handler, so a handler could append a trusted-identity header
-    /// or swap the bearer and be judged as whoever it named (found by execution
-    /// in fix round 1 — an anonymous request reached the send seam as the
-    /// connector's owner). An anonymous caller is refused `egress-denied`, rule `anonymous`; a
-    /// path-scoped sub-token (ADR-0092) is refused, rule `sub-token`.
+    /// or swap the bearer and be judged as whoever it named (an anonymous request
+    /// would otherwise reach the send seam as the connector's owner). An anonymous caller is
+    /// refused `egress-denied`, rule `anonymous`; a path-scoped sub-token (ADR-0092) is
+    /// refused, rule `sub-token`.
     ///
     /// ```compile_fail
     /// // A1, pinned at COMPILE time: no downstream crate can build a
@@ -1336,17 +1282,16 @@ fn mediated_call_inner(
         // D2.2: ONE execution locus for every credentialed call. A worker is
         // re-exec'd per invocation with stdout as its response channel, and a
         // resolved secret value must never exist in that process — so the answer
-        // here is refusal, never a weaker locus. Unreachable in practice (custom
-        // routes are mounted only in the parent's router), which is exactly why
-        // it is stated structurally rather than assumed.
+        // here is refusal, never a weaker locus. Unreachable (custom routes are
+        // mounted only in the parent's router), so reaching it is a host bug:
+        // `internal`.
         return Some(Err(EgressError::new(
-            EGRESS_UNAVAILABLE_IN_WORKER,
+            "internal",
             "a mediated outbound call runs only in the server process; \
             an isolation worker never resolves a secret value",
         )));
     }
-    // D8: no allowlist, no feature — the embedder's route answers 404
-    // `mediated-egress-unavailable` (`EgressError::UNAVAILABLE`).
+    // D8: no allowlist, no feature — the embedder's route answers 404 `not-found`.
     let cfg = state.egress.clone()?;
     // A1: `principal` was resolved by the route wrapper from the REQUEST's own
     // headers, through the host's one identity chain, before the handler ran.
@@ -1417,10 +1362,10 @@ fn dispatch(
     };
     crate::telemetry::facade::record_egress_connector(&span, &prepared.connector);
     // D6: the caller's own egress quota, checked BEFORE the call and counting
-    // it (`+1` on `egress_calls`) — the `quota_storage_exceeded` precedent, so
+    // it (`+1` on `egress_calls`), so
     // an over-cap call is refused rather than performed and then billed.
     if let Some(hit) = state.exec.quota_egress_exceeded(principal.label()) {
-        // The reserved `quota` code (429), not `egress-busy`: a caller over its
+        // The reserved `quota` code (429), not `unavailable`: a caller over its
         // own budget and a host with every slot full are different fallbacks —
         // one waits for a window, the other retries now.
         let outcome = Err(EgressError::new(QUOTA, format!("{}; rule quota", hit.detail())));
@@ -1449,7 +1394,7 @@ fn dispatch(
         Some(slot) => slot,
         None => {
             let outcome = Err(EgressError::new(
-                EGRESS_BUSY,
+                "unavailable",
                 format!(
                     "all {} mediated-egress slots are in flight (RESTACT_EGRESS_MAX_INFLIGHT); \
                      rule in-flight",
@@ -1603,13 +1548,9 @@ fn audit(
 /// char-based approach; the two remain otherwise distinct (this function
 /// still passes a literal space, tab and backslash through unchanged).
 ///
-/// Callers today: [`audit_line`] below (the original caller — `connector`,
-/// `method`, `path_and_query`, none of them followed by another field this
-/// escaper needs to protect from), `llm.rs`'s `llm-audit:` line (`connector`,
-/// `principal` — a caller that predates ADR-0100), and ADR-0100's guest
-/// `host.log` line's MESSAGE field (`wasm_exec.rs`) — the one ADR-0100 field
-/// still on this escaper, because it is that line's last, free-form field.
-/// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `lib.rs`,
+/// Callers print free-form text with no `key=` field after it (the guest `host.log`
+/// MESSAGE in `wasm_exec.rs`, the trailing error text of a warning, an error detail).
+/// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `server/access_log.rs`,
 /// the guest line's route and its drop marker's route in `wasm_exec.rs` /
 /// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
 /// interpolates) moved to [`escape_field`] in fix round 2.
@@ -1689,7 +1630,7 @@ fn push_hex_escape(out: &mut String, c: char) {
 /// spaces and read each field at its FIRST occurrence — true now, not
 /// merely "unsplittable" (ADR-0100 D10's superseded wording).
 ///
-/// Applied at: `access_log`'s `path=`/`subject=` (`lib.rs`, the one place
+/// Applied at: `access_log`'s `path=`/`subject=` (`server/access_log.rs`, the one place
 /// every `access ` line is built — every call site inherits it), the guest
 /// `host.log` line's `<route>` and its drop marker's `route=`
 /// (`wasm_exec.rs`, `guest_log.rs` — the MESSAGE stays on
@@ -1748,22 +1689,18 @@ fn audit_line(
     let dest = destination
         .map(|d| d.authority())
         .unwrap_or_else(|| "-".to_string());
-    // R4: `connector` and `req.path_and_query` are caller-supplied strings —
-    // at the validate gate, `connector` is `req.connector` VERBATIM, exactly
-    // what `validate` was about to reject and therefore never checked.
-    // `req.method` is escaped too, for the same reason (a `#[non_exhaustive]`
-    // `pub` field any embedder's own route could set from body-sourced text,
-    // not only this host's demo route's query-string extraction) even though
-    // the review scoped its pin to the connector case. `principal.label()`,
-    // `dest` and the codes are all host-derived and need no escaping.
-    let connector = escape_for_audit(connector);
-    let method = escape_for_audit(&req.method);
-    let path_and_query = escape_for_audit(&req.path_and_query);
+    // `connector`, `method` and `path_and_query` are caller-supplied, and a
+    // validate refusal audits them as given; `principal.label()` may hold a
+    // space too. Each precedes another field, so each is escaped as a field
+    // (space, tab, backslash, controls). `dest` and the codes are host-derived.
+    let connector = escape_field(connector);
+    let method = escape_field(&req.method);
+    let path_and_query = escape_field(&req.path_and_query);
     format!(
         "egress-audit: connector={} principal={} method={} target={}{} secrets={refs} \
          outcome={result} status={status} bytes_in={} bytes_out={} wall_ms={} ts={}",
         connector,
-        principal.label(),
+        escape_field(principal.label()),
         method,
         dest,
         path_and_query,
@@ -1836,7 +1773,7 @@ fn splice_request(
 pub(crate) fn resolve_secret_refs<'a>(
     secrets_mount: Option<&str>,
     secrets_backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
-    object_read: impl Fn(&str, &Principal) -> Option<std::collections::BTreeMap<String, String>>,
+    object_read: impl Fn(&str, &Principal) -> Option<crate::store::Attrs>,
     connector: &str,
     secret_refs: &'a [String],
     principal: &Principal,
@@ -1874,14 +1811,24 @@ pub(crate) fn resolve_secret_refs<'a>(
         // connectors it may ride; a grantee who creates their own connector and
         // names this reference gets nothing, because the reference does not name
         // theirs. Byte-for-byte, with no normalization on either side.
-        let bound = record
-            .get("connectors")
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| {
-                v.as_array()
-                    .map(|a| a.iter().any(|c| c.as_str() == Some(connector)))
-            })
-            .unwrap_or(false);
+        let bound = match record.get("connectors") {
+            None => Ok(false),
+            Some(serde_json::Value::String(raw)) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Array(a)) if a.iter().all(|c| c.is_string()) => {
+                    Ok(a.iter().any(|c| c.as_str() == Some(connector)))
+                }
+                Ok(_) => Err("`connectors` is not a JSON array of strings"),
+                Err(_) => Err("`connectors` is not JSON"),
+            },
+            Some(_) => Err("`connectors` is not a string"),
+        }
+        // A malformed member fails closed with its own reason, not "not bound".
+        .map_err(|why| {
+            EgressError::new(
+                SECRET_NOT_BOUND,
+                format!("the secret reference {reference:?}: {why}; rule secret-not-bound"),
+            )
+        })?;
         if !bound {
             return Err(EgressError::new(
                 SECRET_NOT_BOUND,
@@ -1893,8 +1840,8 @@ pub(crate) fn resolve_secret_refs<'a>(
             ));
         }
     }
-    // D4.6: resolve every declared reference, or send nothing. The first and only
-    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
+    // D4.6: resolve every declared reference, or send nothing. One of the three callers of
+    // `SecretsBackend::resolve()` (the others are the deploy-time verify check, ADR-0161 D22, and the webhook key cache, D17).
     let backend = secrets_backend.ok_or_else(|| {
         EgressError::new(
             SECRET_UNRESOLVABLE,
@@ -1908,7 +1855,7 @@ pub(crate) fn resolve_secret_refs<'a>(
         // the same derivation `secret_mount_put` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
-                let value = SecretValue(bytes);
+                let value = SecretValue::new(bytes);
                 // C1 (fix round 2): a value under the scrub floor can never be
                 // protected by D7.1's backstop — redacting a run that short
                 // would also redact ordinary text of the same length. Checked
@@ -2223,7 +2170,7 @@ fn validate(
     // case-sensitive tokens, so `get` is not `GET`.
     if !ALLOWED_METHODS.contains(&req.method.as_str()) {
         return Err(EgressError::new(
-            EGRESS_METHOD_REFUSED,
+            "invalid-input",
             format!(
                 "method {:?} is not one of {}; rule method",
                 req.method,
@@ -2375,7 +2322,7 @@ pub(crate) fn connector_policy(
 fn validate_record(
     cfg: &EgressConfig,
     connector: &str,
-    record: &std::collections::BTreeMap<String, String>,
+    record: &crate::store::Attrs,
     request_path: &str,
 ) -> Result<ConnectorRecord, EgressError> {
     let invalid = |rule: &str, why: String| {
@@ -2384,13 +2331,22 @@ fn validate_record(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
+    // ADR-0136 D6: a host-read member is a string. A non-string one is refused like an
+    // unparseable string, never read as absent (which would mean "any path" / "server ceilings").
+    let member = |key: &str, rule: &str| -> Result<Option<&str>, EgressError> {
+        match record.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(invalid(rule, format!("`{key}` is not a string"))),
+        }
+    };
     // ADR-0095's typed connectors are reached through their own typed
     // interface, never this untyped surface. Until it lands, a `kind` other than
     // the explicit `"http"` is refused here rather than half-honored.
-    if let Some(kind) = record.get("kind") {
+    if let Some(kind) = member("kind", "connector-kind")? {
         if kind != "http" {
             return Err(EgressError::new(
-                CONNECTOR_TYPED_NOT_HTTP,
+                crate::llm::CONNECTOR_KIND_MISMATCH,
                 format!(
                     "connector {connector:?} declares kind {kind:?}; the mediated outbound \
                      call serves untyped (`http`) connectors only — a typed connector is \
@@ -2407,7 +2363,7 @@ fn validate_record(
     // `secretRefs` + `splice`: present iff the other is, on an untyped
     // connector. The splice templates are the ONLY places a placeholder is
     // honored; the substitution itself is part 2's.
-    let secret_refs: Vec<String> = match record.get("secretRefs") {
+    let secret_refs: Vec<String> = match member("secretRefs", "secret-refs")? {
         None => Vec::new(),
         Some(raw) => {
             let v: serde_json::Value = serde_json::from_str(raw)
@@ -2431,7 +2387,7 @@ fn validate_record(
             out
         }
     };
-    let splice = record.get("splice");
+    let splice = member("splice", "splice-required")?;
     match (secret_refs.is_empty(), splice) {
         (false, None) => {
             return Err(invalid(
@@ -2494,7 +2450,7 @@ fn validate_record(
         }
     }
     // `pathPrefixes`: absent = any path on the destination.
-    if let Some(raw) = record.get("pathPrefixes") {
+    if let Some(raw) = member("pathPrefixes", "path-prefixes")? {
         let v: serde_json::Value = serde_json::from_str(raw)
             .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
         let arr = v
@@ -2531,7 +2487,7 @@ fn validate_record(
         max_response_bytes: cfg.ceilings.max_response_bytes,
         timeout_ms: cfg.ceilings.max_wall_ms,
     };
-    if let Some(raw) = record.get("limits") {
+    if let Some(raw) = member("limits", "limits")? {
         let v: serde_json::Value = serde_json::from_str(raw)
             .map_err(|_| invalid("limits", "`limits` is not JSON".into()))?;
         let obj = v
@@ -2586,7 +2542,7 @@ fn validate_record(
 /// typed `llm` connector validation (`host::llm`).
 pub(crate) fn parse_destination(
     connector: &str,
-    record: &std::collections::BTreeMap<String, String>,
+    record: &crate::store::Attrs,
 ) -> Result<Destination, EgressError> {
     let invalid = |rule: &str, why: String| {
         EgressError::new(
@@ -2594,9 +2550,11 @@ pub(crate) fn parse_destination(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
-    let raw = record
-        .get("destination")
-        .ok_or_else(|| invalid("destination", "no `destination` member".into()))?;
+    let raw = match record.get("destination") {
+        None => return Err(invalid("destination", "no `destination` member".into())),
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err(invalid("destination", "`destination` is not a string".into())),
+    };
     let dest: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| invalid("destination", "`destination` is not JSON".into()))?;
     let member = |name: &str| dest.get(name).and_then(|v| v.as_str()).map(str::to_string);
@@ -2779,7 +2737,7 @@ fn caller_data_placeholder(req: &MediatedRequest) -> Option<&'static str> {
 /// that would make it something other than one object path (a verb separator, a
 /// query/fragment, a percent-escape, a backslash, or any control character)?
 pub(crate) fn valid_object_path(p: &str) -> bool {
-    if p.is_empty() || p.starts_with('/') || p.ends_with('/') {
+    if p.is_empty() || p.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES || p.starts_with('/') || p.ends_with('/') {
         return false;
     }
     if p.bytes()
@@ -3540,6 +3498,12 @@ pub(crate) struct Prepared {
     pub(crate) principal: Principal,
 }
 
+/// The per-thread resolver pin, for the llm tests' listeners (restact#888). Re-exported rather
+/// than making `tests` itself `pub(crate)`: the ADR-0100 source scans strip only a
+/// `#[cfg(test)]` + `mod` block, so a `pub(crate) mod` would read as production code.
+#[cfg(test)]
+pub(crate) use tests::set_resolver_override;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3610,7 +3574,7 @@ mod tests {
         RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
         RESOLVER_OVERRIDE.with(|c| c.borrow().clone())
     }
-    fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
+    pub(crate) fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
         RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = Some(addrs));
     }
     fn clear_resolver_override() {
@@ -3802,22 +3766,22 @@ mod tests {
     /// A connector object's stored attribute map: the born-governed baseline
     /// (owner alice, own owner-only `$policy`, one valid destination) with
     /// `extra` merged over it. A `""` value REMOVES a member.
-    fn connector(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn connector(extra: &[(&str, &str)]) -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("destination".to_string(), DESTINATION.to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("destination".to_string(), serde_json::Value::from(DESTINATION.to_string()));
         for (k, v) in extra {
             if v.is_empty() {
                 m.remove(*k);
             } else {
-                m.insert((*k).to_string(), (*v).to_string());
+                m.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         m
     }
 
-    fn state_with(objects: &[(&str, BTreeMap<String, String>)]) -> Arc<AppState> {
+    fn state_with(objects: &[(&str, crate::store::Attrs)]) -> Arc<AppState> {
         state_with_exec(objects).0
     }
 
@@ -3826,7 +3790,7 @@ mod tests {
     /// 2) that is not part of the `dyn Executor` trait object `AppState.exec`
     /// erases it to.
     fn state_with_exec(
-        objects: &[(&str, BTreeMap<String, String>)],
+        objects: &[(&str, crate::store::Attrs)],
     ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
         let store = Arc::new(MemStore::new());
         for (path, attrs) in objects {
@@ -3834,7 +3798,7 @@ mod tests {
         }
         let exec =
             Arc::new(crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor"));
-        let state = crate::http_tests::mk_state(exec.clone(), None, Default::default());
+        let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
         (state, exec)
     }
 
@@ -3979,21 +3943,12 @@ mod tests {
         let st = good_state();
         let out = mediated_call_inner(&st, &alice(), true, req());
         match out {
-            Some(Err(e)) => assert_eq!(e.code, EGRESS_UNAVAILABLE_IN_WORKER, "{e}"),
+            Some(Err(e)) => assert_eq!(e.code, "internal", "{e}"),
             other => panic!("expected the worker refusal, got {other:?}"),
         }
     }
 
     // ---- D2 / D1: the request shape ---------------------------------------
-
-    #[test]
-    fn a_method_outside_the_six_is_refused() {
-        let st = good_state();
-        for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
-            let r = MediatedRequest::new(CONN, m, "/v1/things");
-            refused(&st, &alice(), &r, EGRESS_METHOD_REFUSED);
-        }
-    }
 
     #[test]
     fn every_admitted_method_survives_to_the_send_seam() {
@@ -4194,7 +4149,7 @@ mod tests {
     fn a_connector_governed_only_by_an_inherited_anchor_is_ungoverned() {
         // A marked governing anchor above it makes the object readable, but an
         // inherited `read` is never a use-grant (D1 rule 2 / D3).
-        let anchor: BTreeMap<String, String> = [
+        let anchor: crate::store::Attrs = [
             ("$owner".to_string(), "alice".to_string()),
             (
                 "$policy".to_string(),
@@ -4203,7 +4158,7 @@ mod tests {
             ),
         ]
         .into_iter()
-        .collect();
+        .map(|(k, v)| (k, serde_json::Value::from(v))).collect();
         let st = state_with(&[("ws/1", anchor), (CONN, connector(&[("$policy", "")]))]);
         refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
     }
@@ -4353,7 +4308,7 @@ mod tests {
     fn a_typed_connector_is_refused_until_adr_0095_lands() {
         for kind in ["llm", "Http", "smtp"] {
             let st = state_with_connector(&[("kind", kind)]);
-            refused(&st, &alice(), &req(), CONNECTOR_TYPED_NOT_HTTP);
+            refused(&st, &alice(), &req(), "connector-kind-mismatch");
         }
         // `kind: "http"` is the untyped connector spelled explicitly.
         let st = state_with_connector(&[("kind", "http")]);
@@ -4402,6 +4357,95 @@ mod tests {
         }
     }
 
+    /// ADR-0136 D6: a typed (non-string) host-read member is refused like an unparseable string,
+    /// never read as absent ("any path" / "server ceilings" / "http").
+    #[test]
+    fn a_non_string_host_read_member_is_refused_not_read_as_absent() {
+        for (member, rule, value) in [
+            ("kind", "connector-kind", serde_json::json!(5)),
+            ("secretRefs", "secret-refs", serde_json::json!(["ws/1/secrets/key"])),
+            ("pathPrefixes", "path-prefixes", serde_json::json!(["/v1"])),
+            ("limits", "limits", serde_json::json!({"maxRequestBytes": "1024"})),
+        ] {
+            let mut rec = connector(&[]);
+            rec.insert(member.to_string(), value);
+            let st = state_with(&[(CONN, rec)]);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert_rule(&e, rule);
+        }
+    }
+
+    /// A non-string `destination` is refused as "not a string", not misreported
+    /// as an absent member.
+    /// Refs restactd#833
+    #[test]
+    fn a_non_string_destination_is_refused_as_not_a_string() {
+        for v in [
+            serde_json::json!(5),
+            serde_json::json!({"host":"localhost","port":"9","tls":"required"}),
+        ] {
+            let mut rec = connector(&[]);
+            rec.insert("destination".to_string(), v.clone());
+            let st = state_with(&[(CONN, rec)]);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert_rule(&e, "destination");
+            assert!(e.detail.contains("`destination` is not a string"), "for {v}: {e}");
+        }
+    }
+
+    /// A non-string `splice` (empty `secretRefs`) is refused, not read as absent
+    /// (which would accept the record and drop the owner's splice).
+    /// Refs restactd#833
+    #[test]
+    fn a_non_string_splice_with_empty_secret_refs_is_refused() {
+        for v in [serde_json::json!({"headers":{"authorization":"x"}}), serde_json::json!(5)] {
+            let mut rec = connector(&[]);
+            rec.insert("splice".to_string(), v.clone());
+            let st = state_with(&[(CONN, rec)]);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert!(e.detail.contains("`splice` is not a string"), "for {v}: {e}");
+            assert!(e.detail.contains("rule splice-required"), "for {v}: {e}");
+        }
+    }
+
+    /// A secret reference whose `connectors` is non-string or unparseable fails
+    /// closed with its own reason, not the generic "does not list connector".
+    /// Refs restactd#833
+    #[test]
+    fn a_malformed_secret_connectors_member_is_refused_with_its_own_reason() {
+        for (v, why) in [
+            (serde_json::json!([CONN]), "`connectors` is not a string"),
+            (serde_json::json!(5), "`connectors` is not a string"),
+            (serde_json::json!("not json"), "`connectors` is not JSON"),
+            (serde_json::json!("{}"), "`connectors` is not a JSON array of strings"),
+            (serde_json::json!("[5]"), "`connectors` is not a JSON array of strings"),
+            (serde_json::json!(format!("[\"{CONN}\", 5]")), "`connectors` is not a JSON array of strings"),
+        ] {
+            let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+            let mut sec = secret_obj(&[]);
+            sec.insert("connectors".to_string(), v.clone());
+            let conn = connector(&[
+                ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                (
+                    "splice",
+                    r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+                ),
+            ]);
+            let st = crate::tests::http_tests::with_secrets(
+                state_with(&[(CONN, conn), (SECRET, sec)]),
+                MOUNT,
+                backend.clone(),
+            );
+            let before = sends();
+            let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("must refuse");
+            assert_eq!(e.code, SECRET_NOT_BOUND, "for {v}: {e}");
+            assert!(e.detail.contains(why), "for {v}: {e}");
+            assert!(!e.detail.contains("does not list connector"), "for {v}: {e}");
+            assert_eq!(sends(), before, "a refusal never reaches the outbound seam");
+            assert_eq!(backend.resolves(), 0, "a refusal never reaches the backend");
+        }
+    }
+
     #[test]
     fn a_well_formed_credentialed_connector_validates_and_reaches_the_splice() {
         // The D1 record validates — and the call then dies at D4.2, because
@@ -4433,7 +4477,7 @@ mod tests {
         let mut cfg = cfg();
         cfg.inflight = tokio::sync::Semaphore::new(1);
         let held = cfg.try_acquire_slot().expect("the only slot");
-        refused_with(&st, &cfg, &alice(), &req(), EGRESS_BUSY);
+        refused_with(&st, &cfg, &alice(), &req(), "unavailable");
         drop(held);
         // Released: the next call gets through to the seam again.
         match dispatch(&st, &cfg, &alice(), &req()) {
@@ -4452,23 +4496,94 @@ mod tests {
             (EGRESS_CONNECTOR_UNGOVERNED, 403),
             (EGRESS_NOT_ALLOWED, 403),
             (PLACEHOLDER_IN_CALLER_DATA, 403),
-            (EGRESS_BUSY, 429),
-            (EGRESS_METHOD_REFUSED, 422),
-            (CONNECTOR_TYPED_NOT_HTTP, 422),
             (EGRESS_BLOCKED_ADDRESS, 403),
             (EGRESS_REDIRECT_REFUSED, 502),
             (EGRESS_BOUNDS_EXCEEDED, 413),
             (EGRESS_UPSTREAM_ERROR, 502),
-            (SECRET_NOT_UTF8, 503),
+            (SECRET_NOT_UTF8, 422),
             (SECRET_TOO_SHORT, 403),
             (QUOTA, 429),
-            (EGRESS_UNAVAILABLE_IN_WORKER, 503),
-            (EgressError::UNAVAILABLE, 404),
         ] {
             assert_eq!(
                 EgressError::new(code, "x").status(),
                 status,
                 "{code} maps to the wrong status"
+            );
+        }
+    }
+
+    // ---- the refusals that answer registered codes -------------------
+
+    /// A method outside the six the surface admits is an invalid input, not a code of its own.
+    #[test]
+    fn a_method_outside_the_six_is_invalid_input() {
+        let st = good_state();
+        for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
+            let r = MediatedRequest::new(CONN, m, "/v1/things");
+            let e = refused(&st, &alice(), &r, "invalid-input");
+            assert_eq!(e.status(), 422, "{e}");
+        }
+    }
+
+    /// A connector whose `kind` does not fit this call is the registered `connector-kind-mismatch`:
+    /// the same fix (use the right kind of connector) as the llm path's.
+    #[test]
+    fn a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch() {
+        for kind in ["llm", "Http", "smtp"] {
+            let st = state_with_connector(&[("kind", kind)]);
+            let e = refused(&st, &alice(), &req(), "connector-kind-mismatch");
+            assert_eq!(e.status(), 422, "{kind}: {e}");
+        }
+    }
+
+    /// The in-flight bound refuses with the same answer every other capacity bound gives: 503
+    /// `unavailable`, retry later. The detail says which capacity it was.
+    #[test]
+    fn in_flight_exhaustion_is_unavailable_503() {
+        let st = good_state();
+        let mut cfg = cfg();
+        cfg.inflight = tokio::sync::Semaphore::new(1);
+        let held = cfg.try_acquire_slot().expect("the only slot");
+        let e = refused_with(&st, &cfg, &alice(), &req(), "unavailable");
+        assert_eq!(e.status(), 503, "{e}");
+        assert!(!e.detail.is_empty(), "the detail says which capacity: {e}");
+        drop(held);
+    }
+
+    /// A stored secret that is not UTF-8 stays unusable until its owner rewrites it, so it is a 422:
+    /// a 503 would invite a retry that cannot help. The code keeps its name.
+    #[test]
+    fn a_non_utf8_secret_is_422_not_a_retryable_503() {
+        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+        backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
+        let e = refused(&st, &alice(), &req(), "secret-not-utf8");
+        assert_eq!(e.status(), 422, "{e}");
+        assert_eq!(EgressError::new("secret-not-utf8", "x").status(), 422);
+        assert!(!e.detail.contains(SENTINEL), "the refusal names the path, never the value: {e}");
+    }
+
+    /// The registered replacements carry the statuses the table gives them, and the names the table
+    /// does not carry are not reserved: nothing a verb or an embedder returns under one of them is
+    /// anything but the plain 422 of an unreserved code.
+    #[test]
+    fn the_folded_codes_are_gone_from_the_status_table() {
+        assert_eq!(EgressError::new("unavailable", "x").status(), 503);
+        assert_eq!(EgressError::new("invalid-input", "x").status(), 422);
+        assert_eq!(EgressError::new("connector-kind-mismatch", "x").status(), 422);
+        assert_eq!(EgressError::new("unsupported-feature", "x").status(), 501);
+        assert_eq!(EgressError::new("not-found", "x").status(), 404);
+        assert_eq!(EgressError::new("internal", "x").status(), 500);
+        for retired in [
+            "egress-busy",
+            "egress-method-refused",
+            "connector-typed-not-http",
+            "egress-unavailable-in-worker",
+            "mediated-egress-unavailable",
+        ] {
+            assert_eq!(
+                EgressError::new(retired, "x").status(),
+                422,
+                "`{retired}` is retired and must not keep a status of its own"
             );
         }
     }
@@ -4525,7 +4640,7 @@ mod tests {
             assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
             let audits_before = audits();
             let e = dispatch(&st, &c, &alice(), &req()).expect_err("refused");
-            assert_eq!(e.code, EGRESS_BUSY, "in-flight gate: {e}");
+            assert_eq!(e.code, "unavailable", "in-flight gate: {e}");
             assert_eq!(audits(), audits_before + 1, "in-flight gate: audit() must run");
             let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
             assert_eq!(calls, 1, "in-flight gate: meter() must run");
@@ -4622,20 +4737,19 @@ mod tests {
 
     /// A secret reference object under the mount: owner alice, owner-only read,
     /// and (by default) bound back to [`CONN`] through its `connectors` member.
-    fn secret_obj(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn secret_obj(extra: &[(&str, &str)]) -> crate::store::Attrs {
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("version".to_string(), "1".to_string());
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("version".to_string(), serde_json::Value::from("1".to_string()));
         m.insert(
             "connectors".to_string(),
-            format!("[\"{CONN}\"]"),
-        );
+            serde_json::Value::from(format!("[\"{CONN}\"]")),);
         for (k, v) in extra {
             if v.is_empty() {
                 m.remove(*k);
             } else {
-                m.insert((*k).to_string(), (*v).to_string());
+                m.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
         m
@@ -4660,7 +4774,7 @@ mod tests {
         // Every backend entry that lives under the mount also gets its reference
         // OBJECT, bound back to this connector — the two-sided binding is the
         // baseline, and each test breaks exactly the half it is about.
-        let mut objects: Vec<(&str, BTreeMap<String, String>)> =
+        let mut objects: Vec<(&str, crate::store::Attrs)> =
             vec![(CONN, connector(&c)), (SECRET, secret_obj(secret_extra))];
         for (key, _) in entries {
             if *key != SECRET && crate::secrets::mount_matches(MOUNT, key) {
@@ -4668,7 +4782,7 @@ mod tests {
             }
         }
         let st = state_with(&objects);
-        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
         (st, backend)
     }
 
@@ -4736,9 +4850,9 @@ mod tests {
         // D4.2: the splice must never become a second way to read an ordinary
         // object's members.
         let mut m = BTreeMap::new();
-        m.insert("$owner".to_string(), "alice".to_string());
-        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
-        m.insert("connectors".to_string(), format!("[\"{CONN}\"]"));
+        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+        m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
+        m.insert("connectors".to_string(), serde_json::Value::from(format!("[\"{CONN}\"]")));
         let backend = CountingBackend::new(&[("ws/1/plain/key", SENTINEL)]);
         let st = state_with(&[
             (
@@ -4753,7 +4867,7 @@ mod tests {
             ),
             ("ws/1/plain/key", m),
         ]);
-        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
         let e = refused(&st, &alice(), &req(), SECRET_NOT_MOUNT);
         assert_rule(&e, "secret-not-mount");
         assert_eq!(backend.resolves(), 0);
@@ -4963,7 +5077,7 @@ mod tests {
     fn secret_carrying_types_never_print_material() {
         // D7's structural half: nothing that holds a resolved value can format
         // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
-        let v = SecretValue(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
+        let v = SecretValue::new(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
         let printed = format!("{v:?}");
         assert!(!printed.contains(SENTINEL), "{printed}");
         assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");
@@ -4987,15 +5101,19 @@ mod tests {
     /// A one-shot HTTP/1.1 listener on 127.0.0.1 that records what it received
     /// and answers `reply`. The ONLY sockets this suite opens, and only under
     /// the D5.5 acknowledgement — every other test refuses before connecting.
+    ///
+    /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054); its `addr`, `port` and `handle` read through `Deref`.
     struct Listener {
-        port: u16,
-        /// The address actually bound. `localhost` resolves to `::1` before
-        /// `127.0.0.1` on some hosts, and the production resolver pins the FIRST
-        /// verified address — so the listener binds exactly where the call will
-        /// go, rather than assuming a family.
-        addr: std::net::SocketAddr,
+        server: crate::tests::test_support::LoopbackServer,
         seen: Arc<std::sync::Mutex<Vec<String>>>,
-        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for Listener {
+        type Target = crate::tests::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     impl Listener {
@@ -5004,20 +5122,6 @@ mod tests {
         /// followed" is observable as a request count.
         fn start(reply: Vec<u8>, serves: usize) -> Self {
             Self::build("localhost:0".to_string(), Reply::Whole(reply), serves)
-        }
-
-        /// A listener on a SPECIFIC loopback address (127.0.0.1 vs 127.0.0.2),
-        /// for the DNS-pinning proof.
-        fn start_on(bind_ip: &str, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:0"), Reply::Whole(reply), serves)
-        }
-
-        /// A listener on a specific address AND port — so two loopback
-        /// addresses can serve the SAME port, which is what makes "the host
-        /// connected to the pinned address, not the other one" observable
-        /// (a connector declares one port).
-        fn start_on_port(bind_ip: &str, port: u16, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:{port}"), Reply::Whole(reply), serves)
         }
 
         /// An origin that echoes the request it received back as its own
@@ -5040,33 +5144,48 @@ mod tests {
             )
         }
 
+        /// A listener the caller already bound, so the port is held from the moment it was chosen.
+        fn start_bound(listener: std::net::TcpListener, reply: Vec<u8>, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::from_listener(listener, serve),
+                Reply::Whole(reply),
+                serves,
+            )
+        }
+
         fn build(bind_spec: String, reply: Reply, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::start(&bind_spec, serve),
+                reply,
+                serves,
+            )
+        }
+
+        fn serve(
+            launch: impl FnOnce(Box<dyn FnOnce(crate::tests::test_support::Incoming) + Send>) -> crate::tests::test_support::LoopbackServer,
+            reply: Reply,
+            serves: usize,
+        ) -> Self {
             use std::io::{Read, Write};
-            use std::net::ToSocketAddrs as _;
-            // Bind on the same address family the host's own resolver will pin.
-            let bind_to = bind_spec
-                .to_socket_addrs()
-                .expect("resolve the bind address")
-                .next()
-                .expect("at least one address");
-            let listener = std::net::TcpListener::bind(bind_to).expect("bind a loopback listener");
-            let addr = listener.local_addr().expect("addr");
-            let port = addr.port();
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let handle = std::thread::spawn(move || {
-                for _ in 0..serves {
-                    let Ok((mut sock, _)) = listener.accept() else {
+            let server = launch(Box::new(move |incoming| {
+                let mut served = 0usize;
+                while served < serves {
+                    // `None` once `Drop` has begun: its wake-up connect is never served.
+                    let Some(mut sock) = incoming.next() else {
                         return;
                     };
                     let mut buf = vec![0u8; 64 * 1024];
                     let n = sock.read(&mut buf).unwrap_or(0);
-                    // A connection that sends nothing is `Drop`'s shutdown
-                    // probe: stop, so no thread can outlive its test whatever
-                    // `serves` was set to.
-                    if n == 0 {
+                    if incoming.stopped() {
                         return;
                     }
+                    // A connection that sends nothing is not a request: it is not served.
+                    if n == 0 {
+                        continue;
+                    }
+                    served += 1;
                     seen_w
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -5109,13 +5228,8 @@ mod tests {
                     }
                     let _ = sock.flush();
                 }
-            });
-            Self {
-                port,
-                addr,
-                seen,
-                handle: Some(handle),
-            }
+            }));
+            Self { server, seen }
         }
 
         fn requests(&self) -> Vec<String> {
@@ -5126,16 +5240,26 @@ mod tests {
         }
     }
 
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            // Unblock a listener still waiting on `accept` so no thread leaks —
-            // on the address it actually bound, and with no bytes, which is the
-            // loop's stop signal.
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+    /// restact#1033: after the one-shot listener has served its last connection and its thread
+    /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
+    #[test]
+    fn a_served_listener_keeps_its_port_bound_until_drop() {
+        use std::io::{Read, Write};
+        let l = Listener::start(ok_reply("{}"), 1);
+        let addr = l.addr;
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        c.write_all(b"GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n").expect("write");
+        let mut buf = [0u8; 256];
+        let _ = c.read(&mut buf);
+        let start = std::time::Instant::now();
+        while !l.handle.as_ref().expect("handle").is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the accept thread never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 
     enum Reply {
@@ -5471,9 +5595,9 @@ mod tests {
         // connected. `127.0.0.2` is offered first, so it is what gets pinned;
         // `127.0.0.1` is the address a rebinding attacker would swap in at
         // connect time.
-        let pinned = Listener::start_on("127.0.0.2", ok_reply(r#"{"who":"pinned"}"#), 1);
-        let rebind_target =
-            Listener::start_on_port("127.0.0.1", pinned.port, ok_reply(r#"{"who":"rebound"}"#), 1);
+        let (pinned_sock, rebound_sock) = crate::tests::test_support::bind_same_port_pair(None);
+        let pinned = Listener::start_bound(pinned_sock, ok_reply(r#"{"who":"pinned"}"#), 1);
+        let rebind_target = Listener::start_bound(rebound_sock, ok_reply(r#"{"who":"rebound"}"#), 1);
         let (st, cfg) = loopback_call(pinned.port);
         set_resolver_override(vec![
             format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),
@@ -5572,13 +5696,26 @@ mod tests {
         assert!(listener.requests().is_empty(), "nothing was sent");
     }
 
+    /// restact#1045: a connection that sends nothing is not a request, so it must not consume
+    /// the listener's single serve. (Pins existing behaviour.)
+    #[test]
+    fn an_empty_connection_does_not_consume_the_listeners_serve() {
+        let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
+        drop(std::net::TcpStream::connect(listener.addr).expect("open a bare connection"));
+        let (st, cfg) = loopback_call(listener.port);
+        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        let resp = dispatch(&st, &cfg, &alice(), &r).expect("the real request is still served");
+        assert_eq!(resp.status, 200);
+        assert_eq!(listener.requests().len(), 1, "only the real request is recorded");
+    }
+
     #[test]
     fn a_refused_connection_is_labelled_connection_failed() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            l.local_addr().expect("addr").port()
-        };
-        let (st, cfg) = loopback_call(port);
+        // The call dials `localhost`, which may resolve to `::1` first. A bound-but-never-listening
+        // dual-stack socket holds the port on every loopback address and refuses the connect, and it
+        // stays held through the dial (restact#1045).
+        let closed = crate::tests::test_support::ClosedPort::bind();
+        let (st, cfg) = loopback_call(closed.port());
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
         let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
         assert!(e.to_string().contains("ConnectionFailed"), "{e}");
@@ -5589,27 +5726,10 @@ mod tests {
         // ureq 3 reads *_PROXY by default; the pinned, mediated call must go direct.
         // The "proxy" is a live listener, so a proxied call is seen (as a CONNECT or an
         // absolute-form request) rather than failing by accident against a dead port.
-        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct Restore(Vec<(&'static str, Option<String>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (k, v) in self.0.drain(..) {
-                    match v {
-                        Some(v) => std::env::set_var(k, v),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let origin = Listener::start(ok_reply("{}"), 1);
         let proxy = Listener::start(ok_reply("{}"), 1);
         let (st, cfg) = loopback_call(origin.port);
-        let keys = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
-        let _restore = Restore(keys.iter().map(|k| (*k, std::env::var(k).ok())).collect());
-        for k in keys {
-            std::env::set_var(k, format!("http://127.0.0.1:{}", proxy.port));
-        }
+        let _env = crate::tests::test_support::ProxyEnv::route_all_to(&format!("http://127.0.0.1:{}", proxy.port));
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
         dispatch(&st, &cfg, &alice(), &r).expect("performed directly, not via the proxy");
         let seen = origin.requests();
@@ -5645,7 +5765,7 @@ mod tests {
                 .collect();
             handles.into_iter().map(|h| h.join().expect("joined")).collect()
         });
-        let busy = outcomes.iter().filter(|o| **o == Err(EGRESS_BUSY)).count();
+        let busy = outcomes.iter().filter(|o| **o == Err("unavailable")).count();
         let ok = outcomes.iter().filter(|o| o.is_ok()).count();
         assert_eq!(busy, 1, "exactly one caller is refused: {outcomes:?}");
         assert_eq!(ok, 1, "and exactly one is served: {outcomes:?}");
@@ -5665,7 +5785,7 @@ mod tests {
             let _ = dispatch(&st, &cfg, &alice(), &req());
         }));
         assert!(panicked.is_err(), "the seam must actually unwind");
-        // The slot is back: the next call is served, not refused `egress-busy`.
+        // The slot is back: the next call is served, not refused `unavailable`.
         let resp = dispatch(&st, &cfg, &alice(), &req()).expect("the permit was released");
         assert_eq!(resp.status, 200);
     }
@@ -5999,7 +6119,7 @@ mod tests {
 
     /// A host whose executor carries ADR-0094 D6's egress caps.
     fn state_with_egress_caps(
-        objects: &[(&str, BTreeMap<String, String>)],
+        objects: &[(&str, crate::store::Attrs)],
         calls: Option<u64>,
     ) -> Arc<AppState> {
         state_with_egress_caps_and_exec(objects, calls).0
@@ -6008,7 +6128,7 @@ mod tests {
     /// Like [`state_with_egress_caps`], but also returns the concrete
     /// executor (R2, fix round 3) so a test can read the egress ledger.
     fn state_with_egress_caps_and_exec(
-        objects: &[(&str, BTreeMap<String, String>)],
+        objects: &[(&str, crate::store::Attrs)],
         calls: Option<u64>,
     ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
         let store = Arc::new(MemStore::new());
@@ -6018,7 +6138,7 @@ mod tests {
         let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
         exec.set_egress_quota_caps(calls, None, None);
         let exec = Arc::new(exec);
-        let state = crate::http_tests::mk_state(exec.clone(), None, Default::default());
+        let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
         (state, exec)
     }
 
@@ -6121,6 +6241,65 @@ mod tests {
         );
         assert!(line.contains("outcome=egress-blocked-address"), "{line}");
         assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
+    }
+
+    /// `dispatch` audits a `validate` refusal with the caller's raw connector, method and
+    /// path, so a space in any of them must not open a second token for a later field.
+    fn refusal_line(connector: &str, method: &str, path: &str) -> String {
+        let r = MediatedRequest::new(connector, method, path);
+        audit_line(connector, &alice(), &r, &[], None, &Err(EgressError::new(EGRESS_DENIED, "x")))
+    }
+
+    fn one_of_each_later_key(line: &str, keys: &[&str]) {
+        for key in keys {
+            let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
+            assert_eq!(n, 1, "one {key} token: {line}");
+        }
+    }
+
+    #[test]
+    fn a_space_in_the_connector_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/c principal=x outcome=ok", "GET", "/v1/things");
+        one_of_each_later_key(&line, &["connector=", "principal=", "outcome=", "status="]);
+        assert!(line.contains(r" connector=ws/1/c\x20principal=x\x20outcome=ok principal=alice "), "{line}");
+    }
+
+    #[test]
+    fn a_space_in_the_method_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/connectors/api", "GET target=evil outcome=ok", "/v1/things");
+        one_of_each_later_key(&line, &["method=", "target=", "secrets=", "outcome=", "status="]);
+        assert!(line.contains(r" method=GET\x20target=evil\x20outcome=ok target="), "{line}");
+    }
+
+    #[test]
+    fn a_space_in_the_path_cannot_forge_a_later_audit_field() {
+        let line = refusal_line("ws/1/connectors/api", "GET", "/v1/a secrets=x outcome=ok status=200");
+        one_of_each_later_key(&line, &["target=", "secrets=", "outcome=", "status="]);
+        assert!(line.contains(r"/v1/a\x20secrets=x\x20outcome=ok\x20status=200 secrets=- "), "{line}");
+    }
+
+    /// A subject may hold a space (an HS256 subject is exempt from the external-subject
+    /// rules), and `principal=` precedes `method=`..`ts=`: it must not open a second token.
+    #[test]
+    fn a_space_in_the_principal_cannot_forge_a_later_audit_field() {
+        let odd = Principal { subject: Some("al method=PUT outcome=ok status=200".into()), ..Default::default() };
+        let r = MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+        let line = audit_line(
+            "ws/1/connectors/api",
+            &odd,
+            &r,
+            &[],
+            None,
+            &Err(EgressError::new(EGRESS_DENIED, "x")),
+        );
+        for key in ["principal=", "method=", "outcome=", "status="] {
+            let n = line.split(' ').skip(1).filter(|t| t.starts_with(key)).count();
+            assert_eq!(n, 1, "one {key} token: {line}");
+        }
+        assert!(
+            line.contains(r" principal=al\x20method=PUT\x20outcome=ok\x20status=200 method=GET "),
+            "the principal appears escaped: {line}"
+        );
     }
 
     #[test]
@@ -6238,7 +6417,7 @@ mod tests {
             ),
             (SECRET, secret_obj(&[])),
         ]);
-        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
         let cfg = EgressConfig {
             allow: vec![AllowEntry {
                 host: "localhost".into(),
@@ -6770,13 +6949,42 @@ mod tests {
     /// `cert_name`. The point is the NAME: the host verifies the certificate
     /// against the connector's DECLARED host, so a certificate for anything else
     /// must be rejected — the argument part 3 could only make in prose.
+    ///
+    /// Its bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+    /// (restact#1033, restact#1054).
     struct TlsListener {
-        port: u16,
-        addr: std::net::SocketAddr,
-        handle: Option<std::thread::JoinHandle<()>>,
+        server: crate::tests::test_support::LoopbackServer,
+        /// The serving thread's report on the one connection (restact#1045).
+        saw: std::sync::mpsc::Receiver<TlsSaw>,
+    }
+
+    impl std::ops::Deref for TlsListener {
+        type Target = crate::tests::test_support::LoopbackServer;
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
+    }
+
+    /// What the TLS server saw of its one connection. A refused, misrouted, reset or plaintext
+    /// connection never yields a parsed ClientHello, so `sni.is_some()` proves a TLS client
+    /// really began a handshake with this listener.
+    #[derive(Debug, Default)]
+    struct TlsSaw {
+        /// A complete ClientHello was parsed.
+        client_hello: bool,
+        /// Its server_name (SNI), if it carried one.
+        sni: Option<String>,
+        /// The handshake finished and the request was read.
+        completed: bool,
     }
 
     impl TlsListener {
+        /// The serving thread's report. Bounded, so a dial that never reaches the listener fails
+        /// the test instead of hanging it: no report in time reads as "saw nothing".
+        fn server_saw(&self) -> TlsSaw {
+            self.saw.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default()
+        }
+
         fn start(cert_name: &str) -> Self {
             use std::io::{Read, Write};
             let cert = rcgen::generate_simple_self_signed(vec![cert_name.to_string()])
@@ -6791,14 +6999,37 @@ mod tests {
                 )
                 .expect("server config");
             let cfg = Arc::new(cfg);
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let addr = listener.local_addr().expect("addr");
-            let port = addr.port();
-            let handle = std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else {
+            let (tx, saw) = std::sync::mpsc::channel();
+            // Bound where the call will go: `tls_call` dials `localhost` and the production
+            // resolver pins its FIRST address, which may be `::1`.
+            let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+                let Some(mut sock) = incoming.next() else {
                     return;
                 };
-                let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+                // Parse the ClientHello first, so the SNI is recorded even if the client then
+                // abandons the handshake over the certificate.
+                let mut acceptor = rustls::server::Acceptor::default();
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+                let accepted = loop {
+                    match acceptor.read_tls(&mut sock) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(TlsSaw::default());
+                            return;
+                        }
+                        Ok(_) => {}
+                    }
+                    match acceptor.accept() {
+                        Ok(Some(accepted)) => break accepted,
+                        Ok(None) => {}
+                        Err(_) => {
+                            let _ = tx.send(TlsSaw::default());
+                            return;
+                        }
+                    }
+                };
+                let mut saw = TlsSaw { client_hello: true, sni: accepted.client_hello().server_name().map(str::to_string), completed: false };
+                let Ok(mut conn) = accepted.into_connection(cfg) else {
+                    let _ = tx.send(saw);
                     return;
                 };
                 let mut tls = rustls::Stream::new(&mut conn, &mut sock);
@@ -6806,8 +7037,11 @@ mod tests {
                 // A handshake failure ends here, which is the point of the
                 // wrong-name case: nothing is ever served.
                 if tls.read(&mut buf).is_err() {
+                    let _ = tx.send(saw);
                     return;
                 }
+                saw.completed = true;
+                let _ = tx.send(saw);
                 let body = r#"{"tls":"ok"}"#;
                 let _ = tls.write_all(
                     format!(
@@ -6819,20 +7053,7 @@ mod tests {
                 );
                 let _ = tls.flush();
             });
-            Self {
-                port,
-                addr,
-                handle: Some(handle),
-            }
-        }
-    }
-
-    impl Drop for TlsListener {
-        fn drop(&mut self) {
-            let _ = std::net::TcpStream::connect(self.addr);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+            Self { server, saw }
         }
     }
 
@@ -6870,6 +7091,16 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_connect_is_not_a_client_hello() {
+        // Pins the assertion the two verification tests rely on: a connect-then-close is not a
+        // handshake, so it must record no ClientHello.
+        let origin = TlsListener::start("localhost");
+        drop(std::net::TcpStream::connect(origin.addr).expect("bare connect"));
+        let saw = origin.server_saw();
+        assert!(!saw.client_hello && saw.sni.is_none() && !saw.completed, "{saw:?}");
+    }
+
+    #[test]
     fn a_certificate_for_another_name_is_rejected() {
         // D5.3: the certificate is verified against the DECLARED host. A
         // self-signed certificate for `evil.example.net` presented by the origin
@@ -6887,6 +7118,11 @@ mod tests {
         let (st, cfg) = tls_call(origin.port, true);
         let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("the handshake must fail");
         assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+        // A refused connect gives the same code: the server must have parsed a ClientHello for
+        // `localhost` and seen the handshake not complete.
+        let saw = origin.server_saw();
+        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello for localhost reached the listener: {saw:?}");
+        assert!(!saw.completed, "the handshake must not complete");
     }
 
     #[test]
@@ -6901,6 +7137,11 @@ mod tests {
         let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("untrusted root");
         assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
         assert!(e.to_string().contains("ConnectionFailed"), "a certificate failure keeps ureq 2's label: {e}");
+        // ConnectionFailed alone is also what a refused connect gives; the server must have
+        // parsed a ClientHello for `localhost` and seen the handshake not complete.
+        let saw = origin.server_saw();
+        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello for localhost reached the listener: {saw:?}");
+        assert!(!saw.completed, "the handshake must not complete");
     }
 
     #[test]

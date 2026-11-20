@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0133 — The client verifies https against the operating system trust store (restact#513, restact#217)
 
-Accepted 2026-10-27, decided by Chris. The `restact` client crate moved from reqwest 0.12 to 0.13, which
+Accepted 2026-10-27. The `restact` client crate moved from reqwest 0.12 to 0.13, which
 ships no bundled root certificates, so the trust posture had to be chosen. [ADR-0100](0100-observability-tracing-otlp.md)
 D12 made the same choice for the host's OTLP exporter; this record applies it to the client.
 
@@ -51,3 +51,21 @@ binary embeds it. An outside embedder would mean moving to a preconfigured rustl
 - One reqwest version (0.13.5) in `Cargo.lock`. reqwest 0.13.5 still depends on tower-http 0.6 while the host is
   on 0.7, so two tower-http majors remain (restact#217).
 - Container images that run the client need `ca-certificates` (restactd's runtime image installs it; no first-party image ships the client).
+
+## Amendment (2026-10-30, restact#799): no process-wide provider
+
+Decision 3's last sentence ("An embedder that installs its own process-default provider before the client gets
+that provider instead of ring") no longer holds: the library's clients always use `ring`, whatever provider the
+embedder installs. An embedder that needs a FIPS or other provider for its own TLS installs it freely, but this
+library's clients will not use it.
+
+Library code no longer installs a process-wide rustls provider (restact#799). `ensure_tls_provider()` is gone.
+Every reqwest client built by `restact::host::build_client`, and every OTLP exporter client in the host's
+`telemetry.rs`, carries its own `rustls::ClientConfig` built with
+`ClientConfig::builder_with_provider(ring)` and handed to reqwest through `tls_backend_preconfigured`. An
+`https` config verifies through a `rustls_platform_verifier::Verifier` built on the same `ring` provider, so the
+platform trust store and the Linux `SSL_CERT_FILE` / `SSL_CERT_DIR` replacement are unchanged. A plain-`http`
+config has an empty root set. The OTLP `https://` endpoint now gets this client too, where it used to get the
+SDK's own. An embedding app may therefore install any provider, before or after using the library, and
+`CryptoProvider::get_default()` stays unset unless it does. No `main` installs one either: nothing the binaries
+link needs a process default.

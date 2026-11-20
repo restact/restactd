@@ -23,12 +23,13 @@
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.3.5",
-    "@astrojs/starlight": "0.42.7",
+    "@astrojs/starlight": "0.42.8",
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
+    "@fontsource-variable/public-sans": "^5.3.0",
     "@fontsource-variable/space-grotesk": "^5.2.10",
-    "astro": "7.4.3",
+    "astro": "7.4.12",
     "hast-util-from-html": "2.0.3",
-    "hast-util-to-html": "9.0.5",
+    "hast-util-to-html": "9.0.6",
     "playwright": "1.64.1",
     "rehype-mermaid": "^3.0.0",
     "starlight-llms-txt": "0.12.0"

@@ -44,7 +44,7 @@ mod otlp_stub;
 
 use c8_support::{
     attr_str, base_env, bearer, collect, deploy_js_with_wall_ms, dump, links, parent_span_id, send,
-    spans_in, spans_linking_to, start_js_host, Tp,
+    spans_in, spans_linking_to, start_js_host_fast, Tp,
 };
 use otlp_stub::{span_name, spans, trace_id, OtlpStub};
 
@@ -57,7 +57,8 @@ const WRITES: usize = 400;
 #[test]
 fn c8_r2_bounds_per_root_overflow_degrades_to_an_unmodified_local_flush_plus_link() {
     let stub = OtlpStub::start();
-    let Some(mut host) = start_js_host(base_env(&stub)) else { return };
+    // 400 durable writes: tmpfs keeps disk fsync latency out of the 30 s verb wall.
+    let Some(mut host) = start_js_host_fast(base_env(&stub)) else { return };
     let tok = bearer();
     // Orchestrator ask (2026-09-29, hosted CI red on #157/bb31f21): an
     // UNSPECIFIED `wall_ms` gets `Limits::default()`'s 2 s budget, which a

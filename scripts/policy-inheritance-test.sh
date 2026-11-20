@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Prefix-inherited object policy (ADR-0062).
 #
 # Runs the host with an HS256 bearer secret + a durable data dir + the feature
@@ -36,7 +37,7 @@ command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JW
 SECRET="test-secret-$$-padding-to-32-bytes"
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-policy-inherit.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init policy-inheritance; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -58,7 +59,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh durable data dir per start.
@@ -91,10 +92,10 @@ suite() {
 
   say "[$m] a marked anchor governs a policy-less descendant"
   # alice creates a private, marked workspace root, then a policy-less child.
-  code "[$m] alice creates marked anchor ws" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/v1/ws"
-  code "[$m] alice writes policy-less child ws/pages/p1" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"secret"}' "$B/v1/ws/pages/p1"
+  code "[$m] alice creates marked anchor ws" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/v1/ws"
+  code "[$m] alice writes policy-less child ws/pages/p1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"secret"}' "$B/v1/ws/pages/p1"
   # A deep descendant (depth 3) also created by alice.
-  code "[$m] alice writes deep child ws/pages/p1/blocks/b1" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"text":"deep"}' "$B/v1/ws/pages/p1/blocks/b1"
+  code "[$m] alice writes deep child ws/pages/p1/blocks/b1" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"text":"deep"}' "$B/v1/ws/pages/p1/blocks/b1"
 
   # Reads: owner + editor 200; stranger + anonymous 404 (absent-indistinguishable).
   code "[$m] owner alice reads child" 200 "${AH[@]}" "$B/v1/ws/pages/p1"
@@ -109,7 +110,7 @@ suite() {
 
   say "[$m] creation gate"
   code "[$m] stranger carol cannot first-write under the tree (404)" 404 -X PUT "${CH[@]}" -H "$JA" -d '{"body":"sneak"}' "$B/v1/ws/pages/p2"
-  code "[$m] editor bob first-writes under the tree (204)" 204 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/v1/ws/pages/p2"
+  code "[$m] editor bob first-writes under the tree (201)" 201 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/v1/ws/pages/p2"
   # bob's new object is still governed by alice's anchor — carol still can't read it.
   code "[$m] carol still 404 on bob-authored child" 404 "${CH[@]}" "$B/v1/ws/pages/p2"
 
@@ -129,12 +130,12 @@ suite() {
   code "[$m] the subtree is public again — anonymous reads p1" 200 "$B/v1/ws/pages/p1"
 
   say "[$m] a create of an anchor above another principal's object is refused 409 ancestor-claim"
-  code "[$m] alice creates sq-anc/inner" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"mine"}' "$B/v1/sq-anc/inner"
+  code "[$m] alice creates sq-anc/inner" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"mine"}' "$B/v1/sq-anc/inner"
   code "[$m] bob PUT sq-anc as a marked anchor above it -> 409" 409 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
   body "[$m] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
   code "[$m] the refused anchor does not exist" 404 "${AH[@]}" "$B/v1/sq-anc"
   code "[$m] alice's object is untouched" 200 "${AH[@]}" "$B/v1/sq-anc/inner"
-  code "[$m] alice (the descendant's owner) may create the anchor" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
+  code "[$m] alice (the descendant's owner) may create the anchor" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
 }
 
 # off_leg — the flag OFF: the same seed leaves a policy-less child world-readable
@@ -142,8 +143,8 @@ suite() {
 off_leg() {
   say "[flag-off] byte-identical when disabled"
   nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
-  code "[flag-off] alice creates 'marked' anchor (inert)" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/v1/ws"
-  code "[flag-off] anyone may first-write under it (no creation gate)" 204 -X PUT "${CH[@]}" -H "$JA" -d '{"body":"x"}' "$B/v1/ws/pages/p1"
+  code "[flag-off] alice creates 'marked' anchor (inert)" 201 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/v1/ws"
+  code "[flag-off] anyone may first-write under it (no creation gate)" 201 -X PUT "${CH[@]}" -H "$JA" -d '{"body":"x"}' "$B/v1/ws/pages/p1"
   code "[flag-off] a policy-less child is world-readable (anonymous 200)" 200 "$B/v1/ws/pages/p1"
   nbody "[flag-off] no source field in ?meta=policy" '"source"' "${AH[@]}" "$B/v1/ws?meta=policy"
 }

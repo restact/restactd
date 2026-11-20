@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0121 — Reserved subjects from external identity sources (restact#325)
 
-Accepted 2026-10-18 (Chris, on PR #409); not yet implemented. Driven by restact#325. Amends ADR-0026 (its "flat
+Accepted 2026-10-18 (PR #409); not yet implemented. Driven by restact#325. Amends ADR-0026 (its "flat
 subject namespace" trade-off, which this partly enforces in code) and ADR-0052 §3 (`HostBuilder` gains
 a fourth method). Extends the reservation list that ADR-0109 D8 and restact#276 started. No feature
 token and no discovery change: like every ADR-0026 mode this is deployment auth config, and
@@ -32,16 +32,16 @@ behind a proxy that forwards a username, a user can register `agent:w1:helper` a
 that agent. They then own what the agent owns, pass its `sub:` grants, and look like the agent to
 every verb and screen that classifies by prefix.
 
-Two reservations exist today in `reserved_subject_refused` (`host/src/lib.rs`), on every ordinary
+Two reservations exist today in `reserved_subject_refused` (`host/src/edge_auth.rs`), on every ordinary
 path: the exact subject `anonymous` (restact#276), and the prefix `client:` while the host advertises
 `delegated-client-actors` (ADR-0109 D8). Neither is configurable. ADR-0026 recorded the shared
 namespace as a known trade-off, left to a deployment rule ("one identity source per subject
 namespace"). This ADR puts the part of that rule that #325 needs into code.
 
-Chris approved the direction on 2026-10-18: an embedder reserves subject prefixes through
-`HostBuilder` and an environment variable, and a reserved prefix is refused when the subject comes
-from OIDC or the trusted header but allowed on HS256. He asked that the design also weigh a simpler
-rule: a set of characters an external subject may not contain, `:` among them.
+The direction: an embedder reserves subject prefixes through `HostBuilder` and an environment
+variable, and a reserved prefix is refused when the subject comes from OIDC or the trusted header but
+allowed on HS256. The design also weighs a simpler rule: a set of characters an external subject may
+not contain, `:` among them.
 
 ### What issuers put in `sub`
 
@@ -213,8 +213,8 @@ them would hand out the namespace map.
 **D7 — Control characters are refused on HS256 too.** The host refuses a control character in the
 subject on HS256 as well. The reason is store parity, not #325: a NUL subject behaves differently on
 PostgreSQL than on Mem and Fs, and NUL is the separator of the idempotency and `ck_owner` keys. No
-minting code has a reason to emit one. This is the only new rule HS256 subjects see; Chris approved
-it with the rest on 2026-10-18 (Rulings).
+minting code has a reason to emit one. This is the only new rule HS256 subjects see (Rulings,
+item 3).
 
 ## Alternatives considered
 
@@ -247,7 +247,7 @@ it with the rest on 2026-10-18 (Rulings).
 
 ## Consequences
 
-- `host/src/lib.rs`: `reserve_subject` takes the mechanism and the rules; `reserved_subject_refused`
+- `host/src/edge_auth.rs`: `reserve_subject` takes the mechanism and the rules; `reserved_subject_refused`
   becomes a classifier returning the refusal class. `AppState` holds the parsed rules. `serve()` parses
   both variables and merges the builder's entries; a parse error is boot-fatal. `HostBuilder` gains
   `reserve_subject_prefix`. The parsers live in `auth.rs` next to `TrustedHeaders`, as pure functions.
@@ -275,8 +275,7 @@ it with the rest on 2026-10-18 (Rulings).
 
 ### Downstream: stackumi
 
-stackumi is the embedder behind #325. Before it relies on the reservation it confirms, in
-stackumi/stackumi#688:
+stackumi is the embedder behind #325. Before it relies on the reservation it confirms:
 
 1. Every `agent:` subject reaches restactd as an HS256 bearer: the `/demo/token` mint
    (`src/demo_users.rs`, `mint_with_roles`), the sidecar's bearer (`agent/src/agentBearer.ts`, through
@@ -303,7 +302,7 @@ This ADR deliberately has no per-prefix exception for an external source.
 
 ## Test plan
 
-New unit file `host/src/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. Its helpers come
+New unit file `host/src/tests/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. Its helpers come
 from `sec_principal_tests.rs` (the `Cfg { oidc: Option<String> }` with `build`, `stock`,
 `trusted_x_user`, `assert_probe_refused`, `assert_probe_served`, and `OidcKey`, a runtime ES256 key
 with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` gains
@@ -405,7 +404,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
    logs, fail closed outside the task-local).
 4. **docs-keeper**: the Docs bullet under Consequences, the ADR-0026 and ADR-0052 notes,
    `make adr-check`, `make plugins-check`.
-5. **stackumi** (stackumi/stackumi#688, blocked by the release carrying step 2): Downstream.
+5. **stackumi** (blocked by the release carrying step 2): Downstream.
 
 ## Channel reach
 
@@ -444,12 +443,12 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
 
 ## Rulings
 
-Chris, 2026-10-18, on PR #409:
+Settled on PR #409:
 
 1. The combined rule: the reserved-prefix floor (D3) plus the default refusal of `:` (D4).
 2. Interior whitespace is refused by default (D4).
 3. Control characters are refused on HS256 too (D7).
-4. restact#325 stays the restactd implementation issue; the stackumi side is stackumi/stackumi#688.
+4. restact#325 stays the restactd implementation issue; the stackumi side is tracked downstream.
 5. External subjects refuse format characters (Cf) and U+FF1A by default; U+FF1A follows the colon
    rule (D1, D4). This ADR gives Cf no opt-out, as above.
 6. Custom routes answer `401` for a credential that is sent but fails (restact#419; amends ADR-0094
@@ -457,7 +456,7 @@ Chris, 2026-10-18, on PR #409:
 
 ## References
 
-restact#325, restact#276, restact#419, PR #409, stackumi/stackumi#688; ADR-0017, ADR-0026, ADR-0052 §3, ADR-0092,
+restact#325, restact#276, restact#419, PR #409; ADR-0017, ADR-0026, ADR-0052 §3, ADR-0092,
 ADR-0094 (A1), ADR-0109 (D4, D8, D12); stackumi ADR-0023, ADR-0025, ADR-0041. Issuer sources: GitHub
 Actions OIDC subject claim docs; GitLab CI ID token docs; Kubernetes `serviceaccount.MakeUsername`;
 Keycloak `StorageId`; Tailscale `tailcfg.UserID.String`, tsidp `server/token.go`; Casdoor

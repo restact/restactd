@@ -3,7 +3,7 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 fail=0; S=scripts/ci/last-green-main.sh
-D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
+D="$(mktemp -d "${TMPDIR:-/tmp}/test-last-green-main.XXXXXX")"; trap 'rm -rf "$D"' EXIT
 sha=0123456789abcdef0123456789abcdef01234567
 run() { # NAME BODY WANT
   printf '#!/usr/bin/env bash\n%s\n' "$2" >"$D/$1"; chmod +x "$D/$1"

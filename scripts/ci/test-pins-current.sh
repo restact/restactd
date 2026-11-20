@@ -22,7 +22,7 @@ set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/check-pins-current.sh"
 fx="$(cd "$here/../fixtures/pins" && pwd)"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-pins-current.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
@@ -48,6 +48,7 @@ printf '%s\n' "$OUT" | grep -q '12\.15\.0' && bad "12.15.0 (minor, 4 days old) i
 printf '%s\n' "$OUT" | grep -q '13\.0\.0'  && bad "13.0.0 (major, 6 days old) is inside the 7-day cooldown and must not be reported" || ok "pnpm: 13.0.0 (6 days) inside the 7-day major cooldown not reported"
 has '^BEHIND cargo-component 0\.21\.1 -> 0\.21\.2$' && ok "cargo-component (workflow tool: pin): patch 4 days old, past the 3-day patch tier, reported" || bad "cargo-component line missing/wrong (a 4-day-old patch must be reported): $OUT"
 printf '%s\n' "$OUT" | grep -qE 'cargo-deny' && bad "cargo-deny: 0.19.9 is 1 day old and 0.19.10 is yanked; nothing may be reported: $OUT" || ok "cargo-deny: in-cooldown patch and yanked version not reported"
+has '^BEHIND cargo-nextest 0\.9\.148 -> 0\.9\.150$' && ok "cargo-nextest: an aqua:owner/repo/name key in mise.toml is looked up as cargo-nextest" || bad "cargo-nextest line missing/wrong (backend key not mapped to its tool name): $OUT"
 printf '%s\n' "$OUT" | grep -qE 'gitleaks|8\.31' && bad "gitleaks pin equals the newest release (the rc is a prerelease): must be clean: $OUT" || ok "gitleaks: equal pin clean, prerelease ignored"
 printf '%s\n' "$OUT" | grep -qE 'shellcheck' && bad "shellcheck is current: $OUT" || ok "shellcheck: current pin clean"
 printf '%s\n' "$OUT" | grep -qE '^node|node ' && bad "node = \"24\" is floating, not an exact pin: $OUT" || ok "floating node pin skipped"

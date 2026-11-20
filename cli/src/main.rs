@@ -277,7 +277,6 @@ fn usage_message(e: &clap::Error, msg: &str) -> String {
 }
 
 fn main() -> ExitCode {
-    restact::host::ensure_tls_provider();
     let cli = match Cli::try_parse_from(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => {

@@ -63,7 +63,7 @@ internally inconsistent: §Object data said a declared member "additionally" fol
   authenticated host ADR-0113 limits a non-root declaration to the owner of the route's deepest
   concrete ancestor (under `strict`, when that ancestor exists).
 - **D10 — Normative text and conformance.** `spec/draft-byrd-restact-protocol-00.md` §Object data, the
-  `$policy` row, §Object Data Access, §Declared Data Properties and a new Security Considerations
+  `$policy` row, Objects draft §Object Data Access, §Declared Data Properties and a new Security Considerations
   bullet ("Declaration is not a grant") say the same thing as the code. Conformance cases
   `OPT/DATAPROP-NARROW-01..03` assert that a declared `write:[public]` ACL does not admit a principal
   the object's policy refuses.
@@ -175,7 +175,7 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
 - Seed defaults into the snapshot as before: they would count as `O`'s state for `prop:`,
   `final` and size.
 
-**Draft.** §Declared Data Properties says inheritance is "gated by the property's read `acl`
+**Draft.** Objects draft §Declared Data Properties says inheritance is "gated by the property's read `acl`
 exactly as a local read is, so it never reveals more than a direct read". A1 reads "local read"
 as the read of the member where it is stored, and reads `prop:`'s "concrete object the access
 targets" as `H`. That is the only reading under which the final clause holds. No draft change

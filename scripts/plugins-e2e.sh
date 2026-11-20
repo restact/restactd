@@ -8,10 +8,15 @@
 # plus the Codex/Cursor installer's lock semantics, plus (M5) the restact-client
 # plugin's bundled MCP bridge: builds `restact`, runs
 # plugins/restact-client/mcp/restact-bootstrap.sh with RESTACT_MCP_BOOTSTRAP_BIN
-# pointing at it (the same short-circuit a dev checkout or CI would use — no
-# network download in this suite), and drives it as an MCP client over stdio.
+# pointing at it (the same short-circuit a dev checkout or CI would use), plus
+# a download path served from a local file:// fixture through
+# RESTACT_MCP_RELEASE_BASE_URL (no network; those cells run `--version` through the
+# bootstrap rather than a full MCP session), and drives the bridge as an MCP client over stdio.
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
+#
+# RESTACT_PLUGINS_E2E_NO_BUILD=1 skips the cargo build and uses the binaries already in target/debug
+# (CI's suites lane: its warmup builds them, and a build here would swap restactd under the other lanes).
 #
 # Prereqs: the host + restact build (cargo), the JS runner TCB exists
 # (scripts/build-js-runner.sh) — the deploy tests upload text/javascript — and
@@ -49,8 +54,13 @@ command -v jq >/dev/null 2>&1 || {
 }
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restactd -p restact || exit 1
-DATA_DIR="$(mktemp -d)"
+if [ -z "${RESTACT_PLUGINS_E2E_NO_BUILD:-}" ]; then
+  cargo build -p restactd -p restact || exit 1
+fi
+for bin in "$RESTACTD" "$RESTACT"; do
+  [ -x "$bin" ] || { echo "missing $bin (build it, or unset RESTACT_PLUGINS_E2E_NO_BUILD)" >&2; exit 1; }
+done
+DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
     RESTACT_DATA_DIR="$DATA_DIR" \
@@ -64,7 +74,7 @@ cleanup() {
   fi
   kill "$HOST_PID" 2>/dev/null
   wait "$HOST_PID" 2>/dev/null
-  rm -rf "$DATA_DIR" "$TMPPROJ"
+  rm -rf "$DATA_DIR" "$TMPPROJ" "${BS_DIR:-}"
 }
 TMPPROJ=""
 trap cleanup EXIT
@@ -123,7 +133,7 @@ esac
 say "strict binding: object first, then deploy"
 code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
-if [ "$code" = 200 ] || [ "$code" = 204 ]; then ok "PUT /v1/e2e ($code)"; else bad "PUT /v1/e2e -> $code"; fi
+if [ "$code" = 201 ]; then ok "PUT /v1/e2e creates the object ($code)"; else bad "PUT /v1/e2e -> $code (a first PUT creates: 201)"; fi
 
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 # deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it
@@ -271,6 +281,121 @@ if [ -s "$MCP_STDERR_LOG" ]; then
   ok "bootstrap: diagnostics went to stderr, not stdout ($(wc -l <"$MCP_STDERR_LOG" | tr -d ' ') line(s))"
 fi
 
+# --- bootstrap public release download (#930) --------------------------------
+# The pinned release is public: with no gh and no token the bootstrap must still
+# fetch it with an unauthenticated curl of
+# $RESTACT_MCP_RELEASE_BASE_URL/<tag>/<asset> (default
+# https://github.com/<repo>/releases/download), verified against the pinned
+# sha256. A local file:// fixture stands in for GitHub; nothing here touches the
+# network. The cells run `--version` through the copied bootstrap rather than a
+# full MCP session: the binary it execs is what is under test.
+say "bootstrap: public release download (file:// fixture, no gh, no token, no cargo)"
+BS_TARGET=""
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64) BS_TARGET="x86_64-unknown-linux-gnu" ;;
+  Linux/aarch64) BS_TARGET="aarch64-unknown-linux-gnu" ;;
+  Darwin/arm64) BS_TARGET="aarch64-apple-darwin" ;;
+esac
+if [ -z "$BS_TARGET" ] || [ ! -x "$MCP_BIN" ]; then
+  echo "  skip : no pinned release target for this platform (or restact unbuilt)"
+else
+  BS_TAG="v0.0.0-e2e"
+  BS_ASSET="restact-$BS_TAG-$BS_TARGET.tar.gz"
+  BS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bootstrap-dl.XXXXXX")"
+  mkdir -p "$BS_DIR/script" "$BS_DIR/fixture/$BS_TAG" "$BS_DIR/pkg/restact-$BS_TAG-$BS_TARGET/bin" "$BS_DIR/path"
+  cp "$BOOTSTRAP" "$BS_DIR/script/restact-bootstrap.sh"
+  cp "$MCP_BIN" "$BS_DIR/pkg/restact-$BS_TAG-$BS_TARGET/bin/restact"
+  tar -czf "$BS_DIR/fixture/$BS_TAG/$BS_ASSET" -C "$BS_DIR/pkg" "restact-$BS_TAG-$BS_TARGET"
+  rm -rf "$BS_DIR/pkg"
+  BS_SHA="$(sha256sum "$BS_DIR/fixture/$BS_TAG/$BS_ASSET" | awk '{print $1}')"
+  BS_SHA_VAR="SHA256_$(printf '%s' "$BS_TARGET" | tr 'a-z-' 'A-Z_')"
+  # Only the tools the script needs: no gh, no cargo, no jq, no python3.
+  for t in bash env curl tar gzip sed find sha256sum shasum uname mkdir rm mv chmod mktemp head awk tr dirname cat sysctl; do
+    p="$(command -v "$t" 2>/dev/null)" && [ -x "$p" ] && ln -s "$p" "$BS_DIR/path/$t"
+  done
+  # bs_run <pins-sha> <base-url> <cache-dir> <out> <err> — the copied bootstrap, `--version`.
+  bs_run() {
+    printf 'RESTACT_MCP_RELEASE_TAG="%s"\n%s="%s"\n' "$BS_TAG" "$BS_SHA_VAR" "$1" >"$BS_DIR/script/restact-pins.env"
+    env -i HOME="$BS_DIR/home" PATH="$BS_DIR/path" TMPDIR="$BS_DIR" \
+        XDG_CACHE_HOME="$3" RESTACT_MCP_RELEASE_BASE_URL="$2" \
+        "$BS_DIR/script/restact-bootstrap.sh" --version >"$4" 2>"$5"
+  }
+  BS_WANT="$("$MCP_BIN" --version)"
+  BS_CACHE="$BS_DIR/cache"
+  BS_BIN="$BS_CACHE/restact/restact/$BS_TAG/restact-$BS_TAG-$BS_TARGET/bin/restact"
+
+  # Cell 1: no gh, no token -> the unauthenticated public download.
+  if bs_run "$BS_SHA" "file://$BS_DIR/fixture" "$BS_CACHE" "$BS_DIR/c1.out" "$BS_DIR/c1.err"; then
+    ok "public download: bootstrap exits 0 with no gh, no token and no cargo"
+  else
+    bad "public download: bootstrap failed with no gh/token/cargo: $(tail -n 3 "$BS_DIR/c1.err" | tr '\n' '|')"
+  fi
+  if [ "$(cat "$BS_DIR/c1.out")" = "$BS_WANT" ]; then
+    ok "public download: the downloaded release binary ran (--version matches)"
+  else
+    bad "public download: stdout is not the release binary's --version: $(cat "$BS_DIR/c1.out")"
+  fi
+  if grep -q "$BS_DIR/fixture/$BS_TAG/$BS_ASSET" "$BS_DIR/c1.err"; then
+    ok "public download: stderr names the release URL it downloaded from"
+  else
+    bad "public download: stderr does not name the release URL: $(tail -n 3 "$BS_DIR/c1.err" | tr '\n' '|')"
+  fi
+  if [ -x "$BS_BIN" ]; then
+    ok "public download: the cache holds the unpacked binary"
+  else
+    bad "public download: no unpacked binary in the cache at $BS_BIN"
+  fi
+  if [ -z "$(find "$BS_DIR" "$BS_CACHE" -name 'restact-bootstrap.??????' 2>/dev/null)" ] \
+     && [ -z "$(find "$BS_CACHE" -name '*.tar.gz' 2>/dev/null)" ]; then
+    ok "public download: no temp, staging dir or tarball left behind"
+  else
+    bad "public download: leftovers: $(find "$BS_DIR" "$BS_CACHE" -name 'restact-bootstrap.??????' 2>/dev/null | tr '\n' ' ')"
+  fi
+
+  # Cell 3: cache hit -> a dead base URL is never consulted. The cache is seeded
+  # by unpacking the fixture directly, so this pins the cache path on its own.
+  rm -rf "$BS_CACHE/restact/restact/$BS_TAG"
+  mkdir -p "$BS_CACHE/restact/restact/$BS_TAG"
+  tar -xzf "$BS_DIR/fixture/$BS_TAG/$BS_ASSET" -C "$BS_CACHE/restact/restact/$BS_TAG"
+  if bs_run "$BS_SHA" "file://$BS_DIR/does-not-exist" "$BS_CACHE" "$BS_DIR/c3.out" "$BS_DIR/c3.err" \
+     && [ "$(cat "$BS_DIR/c3.out")" = "$BS_WANT" ] && grep -q 'cache hit' "$BS_DIR/c3.err"; then
+    ok "cache hit: a second run starts from the cache with the base URL unreachable"
+  else
+    bad "cache hit: second run did not start from the cache: $(tail -n 3 "$BS_DIR/c3.err" | tr '\n' '|')"
+  fi
+
+  # Cell 2: sha mismatch -> refused, never executed, no tarball kept.
+  BS_BAD_CACHE="$BS_DIR/cache-bad"
+  BS_WRONG="0000000000000000000000000000000000000000000000000000000000000000"
+  if bs_run "$BS_WRONG" "file://$BS_DIR/fixture" "$BS_BAD_CACHE" "$BS_DIR/c2.out" "$BS_DIR/c2.err"; then
+    bad "sha mismatch: bootstrap exited 0 (it must refuse)"
+  else
+    ok "sha mismatch: bootstrap exits nonzero"
+  fi
+  if [ ! -s "$BS_DIR/c2.out" ]; then
+    ok "sha mismatch: the unverified binary never ran (empty stdout)"
+  else
+    bad "sha mismatch: stdout is not empty, the binary may have run: $(cat "$BS_DIR/c2.out")"
+  fi
+  if grep -q 'sha256 mismatch' "$BS_DIR/c2.err" && grep -q 'not retried as a source build' "$BS_DIR/c2.err"; then
+    ok "sha mismatch: stderr reports the mismatch, and that it is not retried as a source build"
+  else
+    bad "sha mismatch: stderr does not report it: $(tail -n 3 "$BS_DIR/c2.err" | tr '\n' '|')"
+  fi
+  if [ -z "$(find "$BS_BAD_CACHE" -name '*.tar.gz' 2>/dev/null)" ] \
+     && [ ! -e "$BS_BAD_CACHE/restact/restact/$BS_TAG/restact-$BS_TAG-$BS_TARGET/bin/restact" ]; then
+    ok "sha mismatch: no tarball and no unpacked binary left in the cache"
+  else
+    bad "sha mismatch: files left in the cache: $(find "$BS_BAD_CACHE" -type f 2>/dev/null | tr '\n' ' ')"
+  fi
+  if [ -z "$(find "$BS_DIR" -name 'restact-bootstrap.??????' 2>/dev/null)" ]; then
+    ok "sha mismatch: no temp or staging dir left behind"
+  else
+    bad "sha mismatch: leftovers: $(find "$BS_DIR" -name 'restact-bootstrap.??????' 2>/dev/null | tr '\n' ' ')"
+  fi
+  rm -rf "$BS_DIR"
+fi
+
 say "negative paths (the command must explain, not just fail)"
 cp "$TPL/hello.js" "$DATA_DIR/hello.rb"   # restact deploy takes the language from the extension: .wasm, .js, .py
 if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" 2>&1)"; then
@@ -313,7 +438,7 @@ else
 fi
 
 say "installer: copy, lock, check, modify, force, uninstall"
-TMPPROJ="$(mktemp -d)"
+TMPPROJ="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
 if command -v python3 >/dev/null 2>&1; then
   mkdir -p "$TMPPROJ/.agents/skills"
   printf '%s\n' '{"version":1,"skills":{"ast-grep":{"sourceType":"github"}}}' \

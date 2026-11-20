@@ -8,8 +8,9 @@
 //! boot (exit 1, a line naming `RESTACT_BIND` and asking for an IP literal). A name that resolves
 //! to one address and every IP literal are unchanged.
 //!
-//! Ports 9300-9303 are fixed (the cases need a port the test can probe or hold); the cases take a
-//! lock so they never overlap. Run with `cargo test -p restactd --test boot_refusals_568_555`.
+//! Ports 9300-9303 are fixed (the cases need a port the test can probe or hold); the cases take an
+//! in-process lock, and the `fixed-port` nextest group (.config/nextest.toml) is what serializes them
+//! across the per-test processes nextest runs. Run with `cargo test -p restactd --test boot_refusals_568_555`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "common/private_tempdir.rs"]

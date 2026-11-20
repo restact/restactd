@@ -6,6 +6,10 @@ summary: >-
 ---
 # ADR-0094 — The mediated outbound call: the host-side splice-and-send consumer of `resolve()` (feature `mediated-egress`)
 
+Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D2.2's worker channel is a framed exchange, not one request and one reply.
+
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `resolve`, and `SecretValue` moves to `secrets.rs`.
+
 - Env flags: `RESTACT_EGRESS_ALLOW` (the operator destination allowlist; unset by default — unset
   means the feature does not exist); `RESTACT_EGRESS_CONNECTOR_PREFIX` (required when ALLOW is
   set: where connector objects are born, D1/D8); `RESTACT_EGRESS_ALLOW_LOOPBACK` (an
@@ -73,7 +77,7 @@ where structured):
 |---|---|---|
 | `destination` | yes | JSON-encoded `{"host": "<dns-name>", "port": "<1–65535>", "tls": "required"}`. `host` is a DNS name — **never an IP literal** (an IP literal is refused at call time; the operator allowlist is the only place an address may be spelled). `tls` MUST be the literal `"required"` — **everywhere, with no connector-side exception**; any other value refuses the connector. (The harness-only loopback transport downgrade of D5.5 lives in operator configuration, never in this owner-writable object.) |
 | `secretRefs` | no | JSON-encoded array of object paths, each a reference object under the [ADR-0087] mount. The connector's **declared secret set**: only these references may be spliced into a call through this connector (D4). Absent or `[]` = a credential-free connector. |
-| `splice` | required iff `secretRefs` is non-empty **and the connector is untyped** (`kind` absent or `"http"` — a connector used through this surface); a connector of a typed `kind` ([ADR-0095]) MUST NOT carry `splice`, because the typed interface's registry row owns its splice sites. (On this surface any non-`http` kind is refused first, `connector-typed-not-http`; typed connectors go through their own interface.) | JSON-encoded `{"headers": {"<header-name>": "<template>", …}, "body": {"<json-pointer>": "<template>", …}}` — the **only places a placeholder is honored** (D4.4). Each template is an owner-written string that MAY contain `${secret:<path>}` placeholders; header names are lowercase; body pointers are RFC 6901 pointers into a JSON request body. |
+| `splice` | required iff `secretRefs` is non-empty **and the connector is untyped** (`kind` absent or `"http"` — a connector used through this surface); a connector of a typed `kind` ([ADR-0095]) MUST NOT carry `splice`, because the typed interface's registry row owns its splice sites. (On this surface any non-`http` kind is refused first, `connector-kind-mismatch`; typed connectors go through their own interface.) | JSON-encoded `{"headers": {"<header-name>": "<template>", …}, "body": {"<json-pointer>": "<template>", …}}` — the **only places a placeholder is honored** (D4.4). Each template is an owner-written string that MAY contain `${secret:<path>}` placeholders; header names are lowercase; body pointers are RFC 6901 pointers into a JSON request body. |
 | `pathPrefixes` | no | JSON-encoded array of URL path prefixes (each beginning with `/`). When present, a request path not under one of them is refused. Absent = any path on the destination. |
 | `limits` | no | JSON-encoded `{"maxRequestBytes", "maxResponseBytes", "timeoutMs"}`, decimal strings. Each is **clamped to the host ceiling**, never raised past it (the ADR-0071 clamp posture). Absent members take the host ceilings. |
 
@@ -198,8 +202,7 @@ Normative obligations on the surface, independent of its exact Rust shape:
    ([ADR-0095] D7 states the same rule from the verb tier's side): the value must never exist in a
    process that `process_exec` re-execs per invocation with stdout as its response channel. The
    surface is therefore **not** offered on `NativeCtx` in v1 (a native verb runs in workers too,
-   ADR-0052). The worker↔parent channel is one-shot — a `WireRequest` on stdin, stdin closed, a
-   `WireResponse` on stdout (`process_exec.rs`) — so there is no mid-invocation path by which a worker could ask the parent to perform the call on its behalf.
+   ADR-0052). The worker↔parent channel is a request frame on stdin, the worker's artifact queries and the parent's answers, and a reply frame on stdout (`process_exec.rs`, `frames.rs`); stdin stays open for that exchange (amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md)). It has no query kind for a call, so there is no mid-invocation path by which a worker could ask the parent to perform the call on its behalf.
    Offering the surface to native verbs, and typed calls under process isolation, share one
    prerequisite: a bidirectional worker↔parent channel over which the **parent** performs the call
    and returns the bounded, scrubbed response (restact#196). Until it exists, the answer under
@@ -361,12 +364,12 @@ there is **never** a partial send with an empty credential.
   ever needs a usage header widens the set there, naming it.
 - **Time**: `timeoutMs` clamped to `RESTACT_EGRESS_MAX_WALL_MS`, covering connect + TLS + full body.
 - **Concurrency**: `RESTACT_EGRESS_MAX_INFLIGHT` across the process; exhaustion refuses
-  (`egress-busy`, 429-class) rather than queues.
+  (`unavailable`, 503) rather than queues.
 - **Metering (Tier 0 of ADR-0051 salvage 3)**: every call — including refusals past the policy
   gate — debits the calling principal's quota with `egress_calls`, `egress_bytes` (request +
   response) and `egress_wall_ms`, new dimensions on the existing per-principal windowed quota
   ([ADR-0057]; caps `RESTACT_QUOTA_EGRESS_{CALLS,BYTES,WALL_MS}`). A caller over one of the three
-  gets the frozen draft's reserved `quota` code (429), not `egress-busy`, which means "every slot
+  gets the frozen draft's reserved `quota` code (429), not `unavailable`, which means "every slot
   is full, retry now". `MediatedResponse` returns the same Tier-0 facts so the embedder can ledger
   them (the spend plane is [ADR-0095] D6). The three dimensions are tallied **per node**, like the
   `storage` dimension (ADR-0053), even on PostgreSQL; cross-node accounting needs a `quota_usage`
@@ -430,7 +433,7 @@ The feature is **opt-in and absent by default**, and the interlock is deliberate
 - `RESTACT_EGRESS_ALLOW` unset → the feature does not exist, whatever else is configured. A host
   with the [ADR-0087] mount in service and no allowlist boots **exactly as without this ADR** —
   no warning, no token, `RouteContext::mediated_call` returns `None` (an embedder's route answers
-  `404 mediated-egress-unavailable`), no quota dimension registered, byte-identical.
+  `404 not-found`), no quota dimension registered, byte-identical.
 - `RESTACT_EGRESS_ALLOW` set **without** the mount in service, **or without
   `RESTACT_EGRESS_CONNECTOR_PREFIX`** → a **fatal boot error** (an `error:` line naming the
   missing variable): an allowlist with nothing to splice, or with no declared place for connectors
@@ -438,7 +441,7 @@ The feature is **opt-in and absent by default**, and the interlock is deliberate
 - All present → the feature exists and the token is advertised.
 
 The registry row for `mediated-egress` in `spec/registries/feature-tokens.md` is normative and the
-draft carries §mediated-egress. The token is a **client-facing** promise even though the surface
+Connectors draft carries §mediated-egress. The token is a **client-facing** promise even though the surface
 is embedder-facing: an embedder's own route that exposes a mediated call gates *that* route on
 this token, and a client seeing it may rely on every bound above holding behind whatever embedder
 route it is offered. No token, no mediated call behind any embedder route.
@@ -456,23 +459,28 @@ distinct caller fallback:
 |---|---|---|
 | `egress-denied` | 403 | the principal lacks `read` in the connector's own policy (or is anonymous / a sub-token); rule named |
 | `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` on an untyped connector |
-| `connector-typed-not-http` | 422 | a typed connector reached this untyped surface (any non-`http` kind is refused first, before `splice` validation) |
+| `connector-kind-mismatch` | 422 | a typed connector reached this untyped surface (any non-`http` kind is refused first, before `splice` validation) |
 | `egress-connector-ungoverned` | 403 | the connector carries no `$policy` of its own, or its policy is not D1 rule 3's literal owner-only |
 | `connector-birth-ungoverned` | 422 | OQ5's creating-write rule: the SHAPE of a write is refused (a separate code from the 403 above, which refuses a CALL through a stored connector) |
-| `egress-method-refused` | 422 | method outside D2's six |
+| `invalid-input` | 422 | method outside D2's six |
 | `splice-slot-conflict` / `splice-body-not-json` | 422 | D4 rule 4's caller-shape refusals |
 | `egress-not-allowed` | 403 | destination not in `RESTACT_EGRESS_ALLOW`, or path not under `pathPrefixes` |
 | `egress-blocked-address` | 403 | a resolved address falls in a blocked range |
 | `secret-not-declared` / `secret-not-bound` / `secret-not-mount` / `secret-denied` / `placeholder-in-caller-data` | 403 | D4 rules 1–4 |
 | `secret-too-short` | 403 | D7.1's floor: refused before it is spliced |
 | `secret-unresolvable` | 503 | backend unreachable or key absent at send time |
-| `secret-not-utf8` | 503 | D4.5 forbids interpretation, so a value that cannot be spelled into a header or JSON string is refused rather than sent mangled |
-| `egress-unavailable-in-worker` | 503 | D2.2's worker-role refusal |
+| `secret-not-utf8` | 422 | D4.5 forbids interpretation, so a value that cannot be spelled into a header or JSON string is refused rather than sent mangled |
 | `egress-redirect-refused` | 502 | upstream answered `3xx` |
 | `egress-bounds-exceeded` | 413 | request exceeds `maxRequestBytes` / header caps |
 | `egress-upstream-error` | 502 | connect/TLS/timeout failure (upstream `4xx`/`5xx` are **responses**, not errors) |
-| `egress-busy` | 429 | `RESTACT_EGRESS_MAX_INFLIGHT` exhausted |
-| `mediated-egress-unavailable` | 404 | D8's feature-absent answer an embedder's route returns when the surface yields `None` |
+| `unavailable` | 503 | `RESTACT_EGRESS_MAX_INFLIGHT` exhausted |
+
+**Amendment (2026-11-09, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): the table's retired names.**
+`egress-busy` answers `503 unavailable`. `egress-method-refused` answers `422 invalid-input` and
+`connector-typed-not-http` answers `422 connector-kind-mismatch`. `mediated-egress-unavailable` answers
+`501 unsupported-feature` on the `llm` path and `404 not-found` for an embedder route that gets `None`.
+`egress-unavailable-in-worker` is removed (an unreachable path); `secret-not-utf8` is `422`, because the stored
+value stays unusable until its owner rewrites it. The other rows keep their names and statuses.
 
 ## What is NOT asked
 

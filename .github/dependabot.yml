@@ -16,13 +16,33 @@
 # before Dependabot will propose it — this blunts the "compromised brand-new
 # release" attack window. Security updates for KNOWN advisories are still raised
 # promptly (the cooldown governs routine version bumps).
+#
+# PR volume: every heavy CI run costs ~70 minutes on the one arc-restact runner, so the
+# low-risk ecosystems (example verbs, docs-site npm, GitHub Actions, Docker, Compose, pip)
+# share ONE weekly multi-ecosystem PR (`weekly-tooling`). The host workspace and the
+# runner TCBs keep their own PRs: a bump there is reviewed on its own. A member entry
+# takes its schedule from the group and needs `patterns`; it keeps its own `cooldown`
+# and `ignore`. A key the parser rejects stops EVERY ecosystem, so check the
+# "Dependabot" tab under Insights > Dependency graph after editing this file.
 version: 2
+multi-ecosystem-groups:
+  weekly-tooling:
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    commit-message:
+      prefix: "chore(deps)"
 updates:
   # --- Rust: the host workspace (host + conformance) -----------------------
   # Where jsonwebtoken/ureq/wasmtime/axum etc. live. Full version + security
   # updates; minor/patch grouped into a single PR to cut noise.
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      # The wasm-runner pair pins the host's Wasmtime in lockstep; group-by gives one PR per
+      # dependency across these directories.
+      - "/examples/wasm-runner"
+      - "/examples/wasm-runner/harness"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -30,12 +50,21 @@ updates:
     commit-message:
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"
+    # wasmparser stays on the version wasmtime pulls in, so the runner validates with
+    # wasmtime's parser; it moves with a wasmtime bump.
+    ignore:
+      - dependency-name: "wasmparser"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     cooldown:
       default-days: 3
       semver-patch-days: 3
       semver-minor-days: 5
       semver-major-days: 7
     groups:
+      wasmtime:
+        patterns: ["wasmtime", "wasmtime-*"]
+        update-types: ["major", "minor", "patch"]
+        group-by: dependency-name
       cargo-minor-patch:
         update-types: ["minor", "patch"]
 
@@ -84,24 +113,23 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   # --- Rust: the example verbs and their SDK-authored siblings --------------
-  # Each has its own Cargo.lock outside the workspace. ONE grouped entry, so they arrive as a
-  # single weekly PR instead of eight. The runner TCBs and sdk/rust stay in the entry above.
+  # Each has its own Cargo.lock outside the workspace; they ride the weekly-tooling PR.
+  # The runner TCBs and sdk/rust stay in the entry above.
   - package-ecosystem: "cargo"
+    multi-ecosystem-group: "weekly-tooling"
+    patterns: ["*"]
     directories:
+      - "/examples/bytes-sdk"
       - "/examples/clock-probe-sdk"
       - "/examples/demo"
+      - "/examples/http-sdk"
+      - "/examples/http-probe"
       - "/examples/netizen"
       - "/examples/obj-probe-sdk"
       - "/examples/summarize"
       - "/examples/summarize-sdk"
       - "/examples/word-count"
       - "/examples/word-count-sdk"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "chore(deps)"
     cooldown:
       default-days: 3
       semver-patch-days: 3
@@ -112,92 +140,63 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "wit-bindgen-rt"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
-    groups:
-      example-verbs:
-        patterns: ["*"]
 
-  # --- npm: the docs site (pnpm lockfile) ------------------------------------
+  # --- npm: the docs site (pnpm lockfile); weekly-tooling ---------------------
+  # Majors ride the shared PR too; a breaking one is dropped from it, not merged blind.
   - package-ecosystem: "npm"
     directory: "/docs-site"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "chore(deps)"
-      prefix-development: "chore(deps-dev)"
+    multi-ecosystem-group: "weekly-tooling"
+    patterns: ["*"]
     cooldown:
       default-days: 3
       semver-patch-days: 3
       semver-minor-days: 5
       semver-major-days: 7
-    groups:
-      docs-site-minor-patch:
-        update-types: ["minor", "patch"]
 
-  # --- GitHub Actions: pin the CI/Docker workflow actions ------------------
-  # Supply-chain hygiene for actions/checkout, dtolnay/rust-toolchain,
-  # taiki-e/install-action, docker/*, etc. Grouped into one PR.
+  # --- GitHub Actions: pin the CI/Docker workflow actions; weekly-tooling ----
+  # Supply-chain hygiene for actions/checkout, taiki-e/install-action, docker/*, etc.
   - package-ecosystem: "github-actions"
     directories:
       - "/"
       - "/.github/actions/*"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "ci(deps)"
+    multi-ecosystem-group: "weekly-tooling"
+    patterns: ["*"]
     # Same cooldown rule as the docker entry below: the github-actions ecosystem
     # accepts only `default-days`, and a semver-*-days key stops every ecosystem.
     cooldown:
       default-days: 3
-    groups:
-      github-actions:
-        patterns: ["*"]
 
-  # --- Docker: the host image (/Dockerfile) and the release build container (/release/build.Dockerfile) -----
+  # --- Docker: the host image (/Dockerfile), the release build container (/release/build.Dockerfile)
+  # and the tracker of images pinned only in scripts, the Makefile and workflows
+  # (/scripts/ci/image-pins/Dockerfile, never built; check-image-pins.sh holds every copy to it). The tracker
+  # is outside .github/ because GitHub refuses a docker-ecosystem PR that writes under it -----
   - package-ecosystem: "docker"
     directories:
       - "/"
       - "/release"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "build(deps)"
+      - "/scripts/ci/image-pins"
+    multi-ecosystem-group: "weekly-tooling"
+    patterns: ["*"]
     # Docker tags are not semver, so the docker ecosystem accepts only
     # `default-days` — the semver-*-days keys are rejected at parse time and
     # take the WHOLE file down with them (every ecosystem's updates stop).
     cooldown:
       default-days: 3
-    groups:
-      docker-images:
-        patterns: ["*"]
 
-  # --- Docker Compose: the postgres and openbao demo stacks -----------------
+  # --- Docker Compose: the postgres and openbao demo stacks; weekly-tooling ---
   # Same cooldown rule as the docker entry above: `default-days` only.
   - package-ecosystem: "docker-compose"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "build(deps)"
+    multi-ecosystem-group: "weekly-tooling"
+    patterns: ["*"]
     cooldown:
       default-days: 3
 
-  # --- Python: the CI gate dependencies (scripts/ci/requirements.txt) -------
+  # --- Python: the CI gate dependencies (scripts/ci/requirements.txt); weekly-tooling
   - package-ecosystem: "pip"
     directory: "/scripts/ci"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "build(deps)"
+    multi-ecosystem-group: "weekly-tooling"
+    patterns: ["*"]
     cooldown:
       default-days: 3
       semver-patch-days: 3

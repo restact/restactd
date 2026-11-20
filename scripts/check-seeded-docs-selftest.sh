@@ -10,7 +10,7 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 g="$here/check-seeded-docs.py"
-t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
+t="$(mktemp -d "${TMPDIR:-/tmp}/check-seeded-docs-selftest.XXXXXX")"; trap 'rm -rf "$t"' EXIT
 fail=0
 bad() { echo "selftest: $1" >&2; fail=1; }
 

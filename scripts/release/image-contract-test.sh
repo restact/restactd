@@ -63,6 +63,8 @@ for k in source version revision licenses description; do
   has "org\.opencontainers\.image\.$k" "$TMP/final" && ok "OCI label $k" || bad "OCI label $k"
 done
 has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/stackumi/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
+has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "label licenses is Apache-2.0" || bad "label licenses is Apache-2.0"
+has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
 if [ -f "$DF" ] && ! grep -qE '(^|[ /"])(app|site|docs|spec|examples)(/|[ "]|$)' <(grep -E '^(COPY|ADD)' "$TMP/df"); then ok "no /app, site, docs, spec or examples"; else bad "no /app, site, docs, spec or examples"; fi
 if [ -f "$DF" ] && ! has '^RUN ' "$TMP/final"; then ok "no RUN in the final stage (distroless has no shell)"; else bad "no RUN in the final stage (distroless has no shell)"; fi
 
@@ -83,7 +85,7 @@ case "$1 $2" in
     for a in "$@"; do case "$a" in type=oci,dest=*) dest="${a#type=oci,dest=}"; dest="${dest%%,*}" ;; esac; done
     while [ $# -gt 0 ]; do [ "$1" = --platform ] && plat="$2"; shift; done
     printf 'SDE %s\n' "${SOURCE_DATE_EPOCH:-unset}" >> "$FAKE_LOG"
-    d="$(mktemp -d)"; mkdir -p "$d/blobs/sha256"
+    d="$(mktemp -d "${TMPDIR:-/tmp}/fake-oci.XXXXXX")"; mkdir -p "$d/blobs/sha256"
     ms=""
     for arch in amd64 arm64; do
       case "$plat" in *"linux/$arch"*) ;; *) continue ;; esac
@@ -142,7 +144,7 @@ bl="$(grep -oE '^buildx build --builder [^ ]+' "$TMP/log" | awk '{print $4}' | s
 cr="$(grep -E '^buildx create' "$TMP/log" | grep -oE -- '--name [^ ]+' | sort -u | wc -l)"
 [ "$bl" -eq 4 ] && [ "$cr" -eq 4 ] && ok "four distinct fresh builders (a created, used and removed per build)" || bad "four distinct fresh builders" "builders used=$bl created=$cr"
 sk="$(grep -E '^run ' "$TMP/log" | grep -oE '[a-z./-]*skopeo[^ ]*' | sort -u)"
-if [ -n "$sk" ] && ! printf '%s\n' "$sk" | grep -vqE '^quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}$'; then ok "skopeo runs from a digest-pinned quay.io/skopeo/stable container"; else bad "skopeo runs from a digest-pinned quay.io/skopeo/stable container" "[$sk]"; fi
+if [ -n "$sk" ] && ! printf '%s\n' "$sk" | grep -vqE '^quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}$'; then ok "skopeo runs from a digest-pinned quay.io/skopeo/stable -immutable container"; else bad "skopeo runs from a digest-pinned quay.io/skopeo/stable -immutable container" "[$sk]"; fi
 grep -qE '^(image )?inspect ' "$TMP/log" && ok "the loaded image's id is read back (docker image inspect)" || bad "the loaded image's id is read back (docker image inspect)" "no inspect call was made"
 # the smoke tested THE ARCHIVE's image: a loaded image whose config digest differs is refused
 stage "$S" FAKE_IMAGE_ID="sha256:$(printf 'x%.0s' {1..64} | tr x 0)"
@@ -190,7 +192,7 @@ push 0.1.0 false   # the refusal loop above left the log empty: re-run the good 
 t="$(tags)"; want="0.1 0.1-full 0.1.0 0.1.0-full full latest "
 [ "$t" = "$want" ] && ok "final release tags: X.Y.Z, X.Y, latest; X.Y.Z-full, X.Y-full, full" || bad "final release tags" "got [$t]"
 [ "$(grep -E '^run ' "$TMP/plog" | grep -c -- 'copy --all --preserve-digests')" -eq 6 ] && ok "every push is skopeo copy --all --preserve-digests" || bad "every push is skopeo copy --all --preserve-digests"
-grep -E '^run ' "$TMP/plog" | grep -qE 'quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}' && ! grep -E '^run ' "$TMP/plog" | grep -vqE 'quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}' && ok "skopeo runs from a digest-pinned container" || bad "skopeo runs from a digest-pinned container"
+grep -E '^run ' "$TMP/plog" | grep -qE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ! grep -E '^run ' "$TMP/plog" | grep -vqE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ok "skopeo runs from a digest-pinned -immutable container" || bad "skopeo runs from a digest-pinned -immutable container"
 grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-slim.tar docker://ghcr.io/stackumi/restactd:latest' && grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-full.tar docker://ghcr.io/stackumi/restactd:full' && ok "slim tags come from a-slim.tar, full tags from a-full.tar" || bad "slim tags come from a-slim.tar, full tags from a-full.tar"
 push 0.1.0-rc.1 true
 t="$(tags)"

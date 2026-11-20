@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0122 — Rename the MCP bridge to restact-mcp (restact#376)
 
-Accepted 2026-10-20 (Chris). Driven by restact#376.
+Accepted 2026-10-20. Driven by restact#376.
 
 ## Context
 
@@ -45,4 +45,4 @@ No bridge release has been cut and the pins file is empty, so no installed plugi
 - `make check-old-name` fails on a tracked path or file whose name contains the old name in any
   letter case, and on tracked content containing it, outside this ADR and `scripts/rebrand`.
 - ADR and board text that named the old project was rewritten in place, as the 2026-10 rebrand did.
-- The downstream rename in stackumi is stackumi/stackumi#680.
+- stackumi makes the same rename downstream.

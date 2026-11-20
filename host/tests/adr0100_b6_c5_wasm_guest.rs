@@ -48,7 +48,7 @@
 //! | `wasm_exec.rs:818-822` `"warning: object-data persist failed for '{}': {e}"` (the bound-instance write path) | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "best-effort persist failed, logged not silently dropped" shape as `:726`, but `d.object_path` here is the bound INSTANCE path, guest-chosen on a composed frame (unlike `:726`'s deployer-authored `@shared/<def_path>` key); `e` is the same store-layer `put_attrs` error class, host text. |
 //! | `wasm_exec.rs:828-832` `"warning: object-data persist skipped for '{}' (reload failed: {e})"` (the bound-instance reload-failure arm) | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "reload failed, best-effort skip" shape as `:708`, but `d.object_path` is the guest-chosen instance path, same as `:818`; `e` is the same store-layer `get_attrs` error class, host text. |
 //! | `wasm_exec.rs:925-929` `"warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): called only after the triggering invocation already succeeded (`persist_atomic`'s own doc: "called only on a successful invocation") — the WHOLE buffered write set is discarded silently, lost work not a visible request failure — but `p.key` can be a FOREIGN `obj.setAt(path, …)` target, the guest's own string argument (`buffer_foreign_set`), not only the bound instance's own path; `e` is the same store-layer `get_attrs` error class, host text. |
-//! | `wasm_exec.rs:968-972` `"warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "commit discarded, lost work" shape as `:925`, and same guest-chosen `p.key`. `e` chains `check_creation_gate` and `check_object_write` (`data.rs:2238`); `check_object_write`'s own `PropertyFinal`/`Forbidden` text interpolates `{name}` — the GUEST's own foreign `setAt` property name (`'{caller}' may not write property '{name}'`), not a fixed host template alone. |
+//! | `wasm_exec.rs:968-972` `"warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "commit discarded, lost work" shape as `:925`, and same guest-chosen `p.key`. `e` chains `check_creation_gate` and `check_object_write` (`data.rs:2238`); `check_object_write`'s own `PropertyFinal`/`Forbidden` text interpolates `{name}` — the GUEST's own foreign `setAt` property name (`may not write property '{name}'`), not a fixed host template alone. |
 //! | `wasm_exec.rs:983-987` `"warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "commit discarded" shape and same guest-chosen `p.key` as `:925`/`:968`; `e` is `data::check_object_size`'s own host-templated size-limit error (counts only, no guest text), but the whole message's target is decided by `p.key` (rule 8: ANY interpolated value can carry guest bytes). |
 //! | `wasm_exec.rs:1022-1025` `"warning: atomic-invocation persist failed: {e}"` (Phase B's `put_attrs_batch` failure) | WARN | `TARGET_WASM` | Same "commit discarded, lost work" shape as the DISCARDED sites above, but this one interpolates ONLY `e` — the store's own batch-write error, host text — never `p.key` or any guest-chosen value, so it stays on the host target. |
 //! | `wasm_exec.rs:1126` `eprintln!("{line}")`, the GUEST LINE | INFO | `TARGET_GUEST` (already minted, reused per the brief) | ADR-0100 D6's own exclusion target: an audit-style record of a guest's own `host.log` call, neither a failure nor lost work (rule 2's "everything else"); `line` is `[guest {escaped_route} log {level:?}] {escaped_message}`, ALREADY escaped by the caller (`escape_for_audit`/`escape_field`) before this call, so the byte-identical rule (rule 1) holds trivially — this call only ever adds `target:`/`level`, never touches the message text. |
@@ -263,6 +263,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -304,7 +308,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }
@@ -573,7 +577,7 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
             .query("kind", "action")
             .query("lang", "text/javascript")
             .query("calls", "*:touch")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000")
             .send(r#"function invoke(i){ return compose("things/" + i + ":touch", ""); }"#),
     );
@@ -809,7 +813,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // Rule 8: `e` may be an `InvokeError` carrying a guest message (the
         // brief's own worked example) — this site's target differs from its
         // two `[hook …] not fired` siblings immediately above.
-        fragment: "[hook {route}] not fired: {e}",
+        fragment: "[hook {route}] not fired: {e}{registrant_field}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
         args: "",
@@ -835,7 +839,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // P-1): now passed escaped, as `object_path_esc` (`escape_field`);
         // `e` is shadowed in place to its scrubbed text so the `{e}`
         // fragment itself is unchanged.
-        fragment: "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+        fragment: "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e}) principal='{who}'",
         level: "warn",
         target: "TARGET_GUEST_WASM",
         args: "object_path_esc",
@@ -900,7 +904,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // shadowed in place to its scrubbed text (the same double-echo
         // pattern as the governed-create-drop site above), so `{e}` itself
         // is unchanged.
-        fragment: "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
+        fragment: "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e}) principal='{who}'",
         level: "warn",
         target: "TARGET_GUEST_WASM",
         args: "key_esc",
@@ -969,7 +973,7 @@ fn b6c5_every_site_has_pinned_level_target_and_args() {
 // Facade constants — a source-text check, no compile dependency. GREEN
 // since 0ca8676 minted the three constants alongside converting this
 // cluster's seventeen sites (fix round 1, m-3: this comment previously said
-// "RED today" and that `src/spans_tests.rs`'s BEHAVIORAL export-filter half
+// "RED today" and that `src/tests/spans_tests.rs`'s BEHAVIORAL export-filter half
 // "uses bare string literals instead" — both were written BEFORE the
 // implementer ran and are stale now; `spans_tests.rs`'s cluster-5 probes
 // reference the real `facade::TARGET_WASM`/`TARGET_GUEST_WASM`/
@@ -1074,6 +1078,10 @@ impl PipedHostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&stderr_buf.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -1113,7 +1121,7 @@ impl PipedHostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }

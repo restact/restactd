@@ -43,10 +43,17 @@ ignore = [
     # affected operations. DROP THIS ENTRY once jsonwebtoken moves to p256 0.14 /
     # elliptic-curve 0.14.
     "RUSTSEC-2026-0387",
+    # Informational, not a vulnerability: `chrono` is unmaintained and has no
+    # patched release. Nothing here names it. `rmcp` (host and client; 3.9.0 and
+    # 3.10.0) and `monty` with `monty-types` (the Python runner; 1.4.0 to 1.6.0)
+    # require it unconditionally, so no version or feature choice of ours
+    # removes it. DROP THIS ENTRY once neither `rmcp` nor `monty` depends on
+    # `chrono`; re-check at every `rmcp` and `monty` bump.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
-# Permissive licenses only — REST:ACT itself is "Apache-2.0 OR MIT". This is the
+# Permissive licenses only (restactd itself is "Apache-2.0"). This is the
 # union actually seen across the axum/tokio/wasmtime/serde/jsonwebtoken/sha2/
 # rquickjs trees; CI will flag any addition, which is then a deliberate review.
 allow = [

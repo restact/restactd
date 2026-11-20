@@ -132,6 +132,13 @@ fn page(title: &str, body_html: &str) -> String {
     )
 }
 
+/// The text of a property value of either kind (a string raw, other JSON in canonical form).
+fn txt(v: object::PropertyValue) -> String {
+    match v {
+        object::PropertyValue::Text(s) | object::PropertyValue::Json(s) => s,
+    }
+}
+
 impl Guest for Component {
     fn invoke(_input: Payload) -> Result<Payload, InvocationError> {
         // Read the markdown from THIS object's data (not from invocation input).
@@ -139,8 +146,9 @@ impl Guest for Component {
             code: "not-found".to_string(),
             message: "object has no 'document' property to render".to_string(),
         })?;
+        let md = txt(md);
         // Optional human title; falls back to a generic one.
-        let title = object::get("title").unwrap_or_else(|| "REST:ACT Documentation".to_string());
+        let title = object::get("title").map_or_else(|| "REST:ACT Documentation".to_string(), txt);
         let body = render_markdown(&md);
         log(LogLevel::Debug, &format!("rendered {} bytes of markdown", md.len()));
         Ok(page(&title, &body).into_bytes())

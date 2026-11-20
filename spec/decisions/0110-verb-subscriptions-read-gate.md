@@ -8,6 +8,11 @@ summary: >-
 ---
 # ADR-0110 — Verb subscriptions are read-gated, at registration and at every delivery
 
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): D3 gains a third skip reason (`pre-delete`; ADR-0156 D7) for an event below its topic's deletion floor; on PostgreSQL the claim also decides such an event without delivery.
+
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md) (Chris, 2026-11-18): a delivery decided after an authorization change that followed the event's publish is skipped as `not-readable`.
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `onDelete` deliveries are gated on PostgreSQL too, and an exact-topic `onDelete` takes the same gate (residuals 1 and 3).
+
 Feature token `verb-subscriptions-read-gate`: advertised exactly when `verb-subscriptions` is, and the draft
 requires every server that advertises `verb-subscriptions` to advertise it (D6). No env flag: the gate cannot
 be turned off; `RESTACT_DISABLE_EVENTS` withdraws both tokens together. `RegistrationRecord` gains no field, so
@@ -36,7 +41,7 @@ gate exists to prevent exactly this.
 
 ### Why the standard allowed it
 
-- The SSE gate is normative (draft §Delivering events to clients): "read-gated by the same
+- The SSE gate is normative (Events draft §Delivering events to clients): "read-gated by the same
   authorization as reading the object … a client that could not `GET` the object's representation
   MUST NOT receive its events". A subtree delivery is gated per delivered object, and the gate for a
   deletion uses the authorization the object had before it was removed (ADR-0083).
@@ -55,7 +60,7 @@ gate exists to prevent exactly this.
   principal would return `200` rather than `404`, meaning the object exists and its effective object
   read policy admits the principal. The effective policy is the object's own `$policy`, else the
   nearest marked anchor's, else the default. This function is already the per-delivery gate for
-  subtree SSE (`lib.rs` `sse_subscribe`) and the disclosure filter for `Restact-Read-Set`
+  subtree SSE (`sse.rs` `sse_subscribe`) and the disclosure filter for `Restact-Read-Set`
   (ADR-0083).
 - `Executor::object_readable_from_snapshot(path, attrs, principal)` makes the same decision against
   the pre-delete snapshot that `object_delete` threads onto the published `onDelete` event
@@ -142,7 +147,7 @@ may read: a `deny` keyed on `group:contractors` would no longer match a registra
 groups. Revoking through a `deny` rule would then never stop a subscription. So the draft requires
 such a server to treat **every `deny` rule whose matcher depends on a role, group, scope or claim as
 matching the attenuated registrant**, at registration (stage 2) and at every delivery (D3). This
-keeps the draft's rule that attenuation only narrows and never widens (draft §Path-scoped
+keeps the draft's rule that attenuation only narrows and never widens (Delegation draft §Path-scoped
 sub-tokens). It refuses some registrants that a full re-derivation of their claims would admit. That
 is the fail-closed cost, and it is accepted because the registrant's claims cannot be re-derived at
 delivery time without a live credential. The reference host is deny-free and never evaluates a
@@ -160,7 +165,7 @@ topic object first, which the restact-builder seeding playbook already does by o
 last. Subscribe-before-create is refused, as SSE refuses it. Alternative E records what keeping the pattern would have cost.
 
 **Reserved host topics** (`@host/…`) have no backing object, so the gate is the authenticated-principal
-rule from draft §Publishing events. Registration already refuses an anonymous principal once auth is
+rule from Events draft §Publishing events. Registration already refuses an anonymous principal once auth is
 configured (the M3 mutation gate), so the registration side changes nothing for them.
 
 **What is unchanged:** the order of the target checks (`400`, `400`, `403`); the sub-token refusal
@@ -180,9 +185,10 @@ If it refuses, the delivery is a skip (below), and the skip itself takes the per
 | `name == "onDelete"` carrying `delete_pre_attrs` | `object_readable_from_snapshot(topic, snapshot, registrant)` | `not-readable` |
 | `name == "onDelete"` with **no** snapshot | never (fail closed) | `no-pre-delete-snapshot` |
 | any other event | `object_directly_readable(topic, registrant)` | `not-readable` |
+| any event below its topic's deletion floor (checked first) | never ([ADR-0156](0156-deletion-floor-beyond-replay.md) D7) | `pre-delete` |
 
 Keying the deletion rule on the event name with a required snapshot is deliberately the same rule the
-subtree SSE gate already applies (`lib.rs` `sse_subscribe`). It fails closed. Any event named
+subtree SSE gate already applies (`sse.rs` `sse_subscribe`). It fails closed. Any event named
 `onDelete` that arrives without the host's snapshot is skipped: one a guest published itself, or a
 host deletion that crossed the PostgreSQL transport. One helper (`event_read_gate`) serves both the subtree SSE branch and
 `deliver_event`, so the two read gates cannot drift apart. In its `onDelete` branch, a snapshot with **no attributes** counts as unreadable,
@@ -229,7 +235,7 @@ gate existed. The fields are:
 
 - the subscription id, which is host-generated;
 - the registrant, escaped exactly as on the over-quota line;
-- the reason, from the closed set `not-readable` | `no-pre-delete-snapshot`;
+- the reason, from the closed set `not-readable` | `no-pre-delete-snapshot` | `pre-delete`;
 - the event's sequence number.
 
 The line **never** carries the event's `data`, its `name`, the publishing `subject`, or the topic
@@ -384,7 +390,7 @@ Each case needs alice and bob tokens and a JS source tier and skips cleanly with
   `INSERT` per node per event (D3), the same cost a delivery already pays, bounded by the matching
   subscriptions.
 - **No record-shape, store, WIT, or js-runner change.** The host changes are `registrations.rs`, a
-  shared read-gate helper used by `lib.rs`'s subtree branch, and `discovery.rs`, plus tests.
+  shared read-gate helper used by `sse.rs`'s subtree branch, and `discovery.rs`, plus tests.
 - **The deny clause (D2) is not testable on the reference host.** It never evaluates a `deny` and no feature
   token says a server accepts `deny` rules, so a conformance case would have nothing to gate on; a
   deny-capable implementation must test the clause itself.
@@ -465,8 +471,8 @@ no longer exists, and residual 6's unclaimed skip is closed by the next decided 
 
 ## References
 
-- Draft §Events, §Publishing events (reserved host topics), §Delivering events to clients (SSE),
-  §Verb subscriptions (new), §Execution identity, §Verb Resolution, §Security Considerations.
+- Events draft §Events, Triggers, and Scheduling, §Publishing events (reserved host topics), §Delivering events to clients (SSE),
+  §Verb subscriptions (new); draft §Execution identity, §Verb Resolution; Events draft §Security Considerations.
 - [ADR-0014](0014-events-triggers-scheduling.md), [ADR-0039](0039-lifecycle-hooks-and-events.md),
   [ADR-0044](0044-runs-as-owner.md), [ADR-0045](0045-schedules-and-subscriptions.md),
   [ADR-0050](0050-postgres-active-active-backend.md), [ADR-0062](0062-prefix-inherited-object-policy.md),

@@ -41,7 +41,7 @@ if [ -z "$rq" ]; then
   [ -n "$rq" ] || die "rquickjs is not in $lock"
 fi
 
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-watch.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 adv="$tmp/advisories.json"
 if [ -n "${QUICKJS_WATCH_ADVISORIES:-}" ]; then
   [ -f "$QUICKJS_WATCH_ADVISORIES" ] || die "advisories file $QUICKJS_WATCH_ADVISORIES not found"

@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 root=$PWD
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sdk-package-check.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 echo "==> step 1: cargo publish --dry-run (sdk/rust)"

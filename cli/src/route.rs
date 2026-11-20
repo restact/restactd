@@ -175,6 +175,11 @@ pub struct CatalogEntry {
     pub host: usize,
     pub route: String,
     pub kind: VerbKind,
+    /// The MCP tool wraps the verb input as `{"input": ...}` (ADR-0137 D8).
+    pub wrapped_input: bool,
+    /// The tool advertises the verb's DECLARED object-rooted `outputSchema` (not an OpenAPI-derived
+    /// one), so a non-object body must be a tool error.
+    pub declared_output_schema: bool,
 }
 
 /// What [`resolve_route_kind`] found for a route.
@@ -296,7 +301,7 @@ pub fn resolve_route_kind<'a>(
 /// Whether template `a` outranks template `b` (both already known to match one concrete
 /// route, so same length): at the first segment where exactly one is a literal, that one
 /// wins. Identical shapes do not outrank each other.
-fn template_outranks(a: &str, b: &str) -> bool {
+pub(crate) fn template_outranks(a: &str, b: &str) -> bool {
     let (a_segs, _) = route_segments(a);
     let (b_segs, _) = route_segments(b);
     for (x, y) in a_segs.iter().zip(b_segs.iter()) {

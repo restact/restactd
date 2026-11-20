@@ -37,7 +37,12 @@ package rest-act:plugin@0.1.0 {
     }
   }
   interface object {
-    get: func(name: string) -> option<string>;
+    variant property-value {
+      text(string),
+      json(string),
+    }
+
+    get: func(name: string) -> option<property-value>;
   }
   interface host {
     use types.{log-level};

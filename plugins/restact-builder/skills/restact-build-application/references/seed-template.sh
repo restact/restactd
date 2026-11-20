@@ -23,35 +23,19 @@ LIB="$VERBS/_lib.js"                            # shared JS helpers, concatenate
 	--require-lang text/javascript
 
 # ---- token minting (HS256) -----------------------------------------------------------------
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-# mint <subject> [rolesJSON] — a bearer whose `roles` the host maps to Principal.roles.
+# `restactd token mint` signs a bearer with the secret in RESTACT_JWT_SECRET (read from its own
+# environment, never an argument) and prints the token alone. It ships with the host binary;
+# point RESTACTD at it if it is not on PATH.
+RESTACTD="${RESTACTD:-restactd}"
+# mint <subject> [token mint flags...] — e.g. `mint admin --role admin` or `mint eve --group eng`.
+# A `--role` maps to Principal.roles, a `--group` to the group: matcher.
 mint() {
 	subject="$1"
-	roles="${2:-}"
-	exp=$(($(date +%s) + 86400))
-	header="$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)"
-	if [ -n "$roles" ]; then
-		claims="{\"sub\":\"$subject\",\"roles\":$roles,\"exp\":$exp}"
-	else
-		claims="{\"sub\":\"$subject\",\"exp\":$exp}"
-	fi
-	payload="$(printf '%s' "$claims" | b64url)"
-	sig="$(printf '%s' "$header.$payload" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)"
-	printf '%s.%s.%s' "$header" "$payload" "$sig"
-}
-# mint_g <subject> <groupsJSON> — a bearer carrying a `groups` claim (for the group: matcher).
-mint_g() {
-	subject="$1"
-	groups="$2"
-	exp=$(($(date +%s) + 86400))
-	header="$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)"
-	claims="{\"sub\":\"$subject\",\"groups\":$groups,\"exp\":$exp}"
-	payload="$(printf '%s' "$claims" | b64url)"
-	sig="$(printf '%s' "$header.$payload" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)"
-	printf '%s.%s.%s' "$header" "$payload" "$sig"
+	shift
+	RESTACT_JWT_SECRET="$SECRET" "$RESTACTD" token mint --sub "$subject" --ttl 24h "$@"
 }
 
-ADMIN="$(mint admin '["admin"]')"   # the seeding principal — owns everything the seed creates
+ADMIN="$(mint admin --role admin)"   # the seeding principal — owns everything the seed creates
 
 # ---- wait for the host ---------------------------------------------------------------------
 printf '==> waiting for host at %s\n' "$B"
@@ -66,7 +50,7 @@ put_obj() {
 		-H 'Content-Type: application/json' -H "Authorization: Bearer $tok" \
 		--data-binary "$json" "$B/v1/$path")"
 	case "$code" in
-	200 | 204) : ;;
+	200 | 201 | 204) : ;;
 	*) printf '    WARN PUT /v1/%s -> %s\n' "$path" "$code" >&2 ;;
 	esac
 }

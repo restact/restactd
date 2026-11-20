@@ -71,3 +71,4 @@ payloads) instead of inventing a shape.
 - New optional feature `openapi-document`; new unauthenticated route `/openapi.json`.
 - Coverage: a feature-gated conformance check (`Level::Optional("openapi-document")`) resolves `service.openapi`, fetches it and asserts the extension members and that every discovery verb route appears in `paths`; `scripts/spike-smoke.sh` asserts the advert, the live document and the 304.
 - **Out of scope:** per-verb input schemas remain permissive (`additionalProperties: true`); deriving a real request schema per verb is a separate spec gap (#239).
+- **Amended 2026-11-02 by [ADR-0137](0137-verb-schemas.md) D7 (restactd#808, #239):** a verb whose deployer declares `input_schema`/`output_schema` gets those schemas in `/openapi.json`, each emitted once under `components.schemas` and referenced from the request body, the `200` response and a function's `?input=` parameter. A verb that declares none is unchanged and stays permissive.

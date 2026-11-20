@@ -375,12 +375,20 @@ fn assemble(pages: &[String]) -> Vec<u8> {
     out
 }
 
+/// The text of a property value of either kind (a string raw, other JSON in canonical form).
+fn txt(v: object::PropertyValue) -> String {
+    match v {
+        object::PropertyValue::Text(s) | object::PropertyValue::Json(s) => s,
+    }
+}
+
 impl Guest for Component {
     fn invoke(_input: Payload) -> Result<Payload, InvocationError> {
         let md = object::get("document").ok_or(InvocationError {
             code: "not-found".to_string(),
             message: "object has no 'document' property to render".to_string(),
         })?;
+        let md = txt(md);
         let pdf = render(&md);
         log(LogLevel::Debug, &format!("rendered {}-byte PDF", pdf.len()));
         Ok(pdf)

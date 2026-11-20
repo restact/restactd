@@ -23,7 +23,7 @@ use crate::mcp::resources;
 use crate::mcp::tools::{self, Catalog, Gates, HostDiscovery};
 
 use restact::discovery::VerbKind;
-use restact::host::{self, HostClient, Invocation, RequestOptions};
+use restact::host::{HostClient, Invocation, RequestOptions, RouteProbe};
 use restact::route::CatalogEntry;
 
 /// The `restact-mcp:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
@@ -93,6 +93,14 @@ fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
 const CACHE_TTL_MS: u64 = 0;
 const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
 
+/// Which OpenAPI documents a catalog build needs; see `refresh_catalog_for`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogDocs {
+    ListAll,
+    Callee,
+    None,
+}
+
 pub struct BridgeServer {
     hosts: Vec<HostClient>,
     // Parallel to `hosts` (same index) — every configured host's name, in
@@ -106,7 +114,6 @@ pub struct BridgeServer {
     // counts) — an explicit flag rather than `hosts.len() > 1`, since that boolean
     // can't tell "one named host" from "the single default host" apart.
     multi_host: bool,
-    catalog: tokio::sync::RwLock<Option<Catalog>>,
     allow_deploy: bool,
     // `RESTACT_MCP_ALLOW_DATA_WRITES` (M7): gates `put_object`/`delete_object` out of the
     // catalog (layer one — `tools::build_catalog`) and, independently, out of
@@ -139,6 +146,9 @@ pub struct BridgeServer {
     // doc comment); a host WITHOUT one keeps getting another chance on every
     // `tools/list` until something resolves.
     openapi_env_configured: Vec<bool>,
+    // Parallel to `hosts`: whether the per-caller OpenAPI fetch's failure was already logged
+    // for that host, so a host whose document is slow or broken logs once, not per call.
+    openapi_fallback_logged: Vec<std::sync::atomic::AtomicBool>,
     // M9 (D22): the opt-in gates beyond `allow_deploy`/`allow_data_writes`. All default
     // closed; `with_opt_in` opens them. Consulted in layer one (`refresh_catalog`'s
     // listing) and layer two (`call_tool`'s call-time refusal), never one alone.
@@ -169,15 +179,16 @@ impl BridgeServer {
         docs: Vec<Option<LoadedDoc>>,
         openapi_env_configured: Vec<bool>,
     ) -> BridgeServer {
+        let hosts_len = hosts.len();
         BridgeServer {
             hosts,
             host_names,
             multi_host,
-            catalog: tokio::sync::RwLock::new(None),
             allow_deploy,
             allow_data_writes,
             page_size,
             docs: tokio::sync::RwLock::new(docs),
+            openapi_fallback_logged: (0..hosts_len).map(|_| Default::default()).collect(),
             openapi_env_configured,
             allow_verb_admin: false,
             allow_registrations: false,
@@ -231,6 +242,13 @@ impl BridgeServer {
     /// Tell every client that the tool list changed: the plain notification on a
     /// 2025-11-25 session, a tagged one on each live `subscriptions/listen` stream.
     async fn announce_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
+        self.notify_peer_tools_changed(context, name).await;
+        self.listeners.notify_tools_list_changed();
+    }
+
+    /// The 2025-11-25 session's own notification; a later protocol version hears it on its
+    /// `subscriptions/listen` stream instead.
+    async fn notify_peer_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
         let legacy = context
             .protocol_version()
             .is_none_or(|version| version.has_initialize());
@@ -241,7 +259,6 @@ impl BridgeServer {
                 );
             }
         }
-        self.listeners.notify_tools_list_changed();
     }
 
     /// Set `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB).
@@ -302,25 +319,14 @@ impl BridgeServer {
         })
     }
 
-    /// `discover_or_error` for a TOOL call: a deadline overrun comes back as `Ok(Err(tool
-    /// error))` that says it timed out, anything else stays the protocol error.
+    /// `discover_or_error` for a TOOL call: a deadline overrun or any HTTP answer from
+    /// discovery comes back as `Ok(Err(tool error))` (see `tools::discovery_tool_error`);
+    /// only a failure with no HTTP answer stays the protocol error.
     pub(crate) async fn discover_for_tool(
         host: &HostClient,
         bearer: Option<&str>,
     ) -> Result<Result<restact::discovery::DiscoveryDoc, CallToolResult>, McpError> {
-        match host.with_bearer(bearer).discover().await {
-            Ok(doc) => Ok(Ok(doc)),
-            Err(err) if err.downcast_ref::<host::RequestTimedOut>().is_some() => {
-                match tools::host_failure(err) {
-                    Ok(result) => Ok(Err(result)),
-                    Err(e) => Err(e),
-                }
-            }
-            Err(err) => Err(McpError::internal_error(
-                format!("discovery failed: {}", tools::host_err_text(&err)),
-                None,
-            )),
-        }
+        tools::discovery_for_tool(host.with_bearer(bearer).discover().await)
     }
 
     /// `Some(tool error)` when `options` name a feature this host does not advertise —
@@ -427,6 +433,13 @@ impl BridgeServer {
         self.multi_host
     }
 
+    /// The bearer for a call that fans out to every host. With several hosts the client's
+    /// header may be meant for only one, so each host answers with its own configured token
+    /// (or none); a single host is the addressed host and keeps the client's token.
+    fn fanout_bearer<'a>(&self, client: Option<&'a str>) -> Option<&'a str> {
+        if self.hosts.len() > 1 { None } else { client }
+    }
+
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
     /// authoritative and there is no staleness tolerance here by design (see
     /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
@@ -440,17 +453,82 @@ impl BridgeServer {
     /// itself rather than fetching discovery twice. This runs BEFORE `docs` is read for
     /// `host_discoveries` below, so a document that resolves on this very call already
     /// enriches the catalog `refresh_catalog` is about to build.
-    async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<(), McpError> {
-        let mut fetched = Vec::with_capacity(self.hosts.len());
-        for (idx, host) in self.hosts.iter().enumerate() {
-            let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
-                McpError::internal_error(format!("discovery failed for host {idx}: {}", tools::host_err_text(&err)), None)
-            })?;
+    ///
+    /// The catalog is returned, never stored: discovery is per caller (a listing shows
+    /// only what the caller may read or invoke), so a catalog shared across requests
+    /// would hand one caller's private tools to another.
+    async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<Catalog, McpError> {
+        let all: Vec<usize> = (0..self.hosts.len()).collect();
+        self.refresh_catalog_for(bearer, &all, CatalogDocs::ListAll).await
+    }
+
+    /// `refresh_catalog` restricted to `targets`: a call fetches only the host it addresses,
+    /// so another host being down or slow cannot fail it. `lazy_openapi` is true for
+    /// `tools/list` alone, the one path that retries an unresolved OpenAPI document.
+    ///
+    /// `docs` says which OpenAPI documents the catalog needs: `ListAll` (`tools/list`) retries
+    /// an unresolved shared document and fetches the caller's own; `Callee` (a dynamic call)
+    /// fetches only the caller's own; `None` (`invoke_verb`, which shapes its result without
+    /// any schema) fetches neither.
+    async fn refresh_catalog_for(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+        docs_needed: CatalogDocs,
+    ) -> Result<Catalog, McpError> {
+        let fetched = self.fetch_discoveries(bearer, targets).await.map_err(|(idx, err)| {
+            McpError::internal_error(tools::discovery_failed_text(&err, Some(idx)), None)
+        })?;
+        Ok(self.build_catalog(bearer, fetched, docs_needed).await)
+    }
+
+    /// `refresh_catalog_for` for a TOOL call: an HTTP answer from discovery (or a deadline
+    /// overrun) is `Ok(Err(tool error))`; a failure with no HTTP answer stays a protocol error.
+    async fn refresh_catalog_for_tool(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+        docs_needed: CatalogDocs,
+    ) -> Result<Result<Catalog, CallToolResult>, McpError> {
+        match self.fetch_discoveries(bearer, targets).await {
+            Ok(fetched) => Ok(Ok(self.build_catalog(bearer, fetched, docs_needed).await)),
+            Err((idx, err)) => match tools::discovery_tool_error(err) {
+                Ok(result) => Ok(Err(result)),
+                Err(err) => Err(McpError::internal_error(
+                    tools::discovery_failed_text(&err, Some(idx)),
+                    None,
+                )),
+            },
+        }
+    }
+
+    /// Each target host's discovery as this caller; the first failure comes back with its host.
+    async fn fetch_discoveries(
+        &self,
+        bearer: Option<&str>,
+        targets: &[usize],
+    ) -> Result<Vec<(usize, restact::discovery::DiscoveryDoc)>, (usize, anyhow::Error)> {
+        let mut fetched = Vec::with_capacity(targets.len());
+        for &idx in targets {
+            let Some(host) = self.hosts.get(idx) else {
+                continue;
+            };
+            let doc = host.with_bearer(bearer).discover().await.map_err(|err| (idx, err))?;
             fetched.push((idx, doc));
         }
+        Ok(fetched)
+    }
+
+    async fn build_catalog(
+        &self,
+        bearer: Option<&str>,
+        fetched: Vec<(usize, restact::discovery::DiscoveryDoc)>,
+        docs_needed: CatalogDocs,
+    ) -> Catalog {
+        let lazy_openapi = docs_needed == CatalogDocs::ListAll;
 
         for (idx, discovery_doc) in &fetched {
-            if self.openapi_env_configured[*idx] {
+            if !lazy_openapi || self.openapi_env_configured[*idx] {
                 continue;
             }
             let already_resolved = self.docs.read().await[*idx].is_some();
@@ -468,20 +546,60 @@ impl BridgeServer {
             }
         }
 
+        // The host's document is per caller, like its discovery: with a bearer, the same-origin
+        // advertised document is fetched as that caller, on every catalog build (`tools/list`
+        // and calls alike, so a call sees the schema `tools/list` advertised), and is never put
+        // in the shared `docs`. An operator override stays bearer-free and wins.
+        let mut personal: Vec<Option<crate::mcp::openapi::SchemaIndex>> = Vec::new();
+        for (idx, discovery_doc) in &fetched {
+            let effective = self.hosts[*idx].with_bearer(bearer);
+            let mine = match effective.bearer() {
+                Some(token)
+                    if docs_needed != CatalogDocs::None && !self.openapi_env_configured[*idx] =>
+                {
+                    crate::mcp::openapi::fetch_for_caller(
+                        self.host_names[*idx].as_str(),
+                        self.hosts[*idx].base_url(),
+                        discovery_doc,
+                        token,
+                        self.hosts[*idx].timeout(),
+                        &self.openapi_fallback_logged[*idx],
+                    )
+                    .await
+                }
+                _ => None,
+            };
+            personal.push(mine);
+        }
         let docs = self.docs.read().await;
         let host_discoveries: Vec<HostDiscovery> = fetched
             .iter()
-            .map(|(idx, doc)| HostDiscovery {
+            .zip(&personal)
+            .map(|((idx, doc), mine)| HostDiscovery {
                 host: *idx,
                 name: self.host_names[*idx].as_str(),
                 doc,
-                schemas: docs[*idx].as_ref().map(|d| &d.schemas),
+                schemas: mine.as_ref().or_else(|| docs[*idx].as_ref().map(|d| &d.schemas)),
             })
             .collect();
-        let catalog =
-            tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates());
-        *self.catalog.write().await = Some(catalog);
-        Ok(())
+        tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates())
+    }
+
+    /// The host a dynamic tool name belongs to: the one whose `<name>--` prefix it carries, or
+    /// the only host in single-host mode. Config refuses host names that overlap, so at most
+    /// one matches; if several ever did, none is returned rather than sending a token to all.
+    fn hosts_for_tool_name(&self, tool: &str) -> Vec<usize> {
+        if !self.multi_host() {
+            return (0..self.hosts.len()).collect();
+        }
+        let found: Vec<usize> = self
+            .host_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| tool.starts_with(&format!("{name}--")))
+            .map(|(idx, _)| idx)
+            .collect();
+        if found.len() > 1 { Vec::new() } else { found }
     }
 
     /// `host.discover()`, mapped to an `McpError` on failure — the discovery call
@@ -496,7 +614,7 @@ impl BridgeServer {
         host.with_bearer(bearer)
             .discover()
             .await
-            .map_err(|err| McpError::internal_error(format!("discovery failed: {}", tools::host_err_text(&err)), None))
+            .map_err(|err| McpError::internal_error(tools::discovery_failed_text(&err, None), None))
     }
 
     /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
@@ -753,7 +871,7 @@ impl BridgeServer {
     ) -> Result<ReadResourceResult, McpError> {
         if uri.starts_with("restact-mcp:") {
             if uri == guide::GUIDE_URI {
-                return Ok(self.read_guide_impl(bearer).await);
+                return Ok(self.read_guide_impl(self.fanout_bearer(bearer)).await);
             }
             if let Some(result) = self.read_spec_impl(uri).await {
                 return result;
@@ -785,9 +903,14 @@ impl BridgeServer {
             ));
         }
 
-        match host.with_bearer(bearer).read_object(&path_and_query).await {
-            Ok(Invocation::Ok { body, is_json, .. }) => {
-                Ok(resources::body_to_read_result(uri, &body, is_json))
+        match host
+            .with_bearer(bearer)
+            .with_max_body(self.max_blob_bytes)
+            .read_object(&path_and_query)
+            .await
+        {
+            Ok(Invocation::Ok { bytes, content_type, .. }) => {
+                Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
             }
             // `Problem::summary()` (not just `detail`) so the message always names the
             // HTTP status/`restact_code`: the reference host's 404 detail ("no object
@@ -804,7 +927,7 @@ impl BridgeServer {
                 None,
             )),
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {}", tools::host_err_text(&err)),
+                format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
                 None,
             )),
         }
@@ -945,7 +1068,7 @@ impl BridgeServer {
             tools::list_objects_impl(&call, args, server_prefix).await
         } else if name == tools::GET_OBJECT_TOOL_NAME {
             let args = tools::parse_object_path_args(arguments, name)?;
-            tools::get_object_impl(&call, args).await
+            tools::get_object_impl(&call.with_max_body(self.max_blob_bytes), args).await
         } else if name == tools::PUT_OBJECT_TOOL_NAME {
             let args = tools::parse_put_object_args(arguments)?;
             tools::put_object_impl(&call, args).await
@@ -967,6 +1090,9 @@ impl BridgeServer {
     ) -> Result<CallToolResult, McpError> {
         if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
             return Err(McpError::invalid_params(reason, None));
+        }
+        if name == admin_tools::GET_BLOB {
+            admin_tools::check_get_blob_args(arguments.as_ref(), &self.gates())?;
         }
         if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
             return Ok(refused);
@@ -1008,18 +1134,6 @@ impl BridgeServer {
         crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options).await
     }
 
-    /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
-    /// at all — `call_invoke_verb_impl`'s cheap first look before it pays for a fresh
-    /// discovery fetch.
-    async fn route_kind(&self, host_idx: usize, route: &str) -> restact::route::RouteKind {
-        let guard = self.catalog.read().await;
-        guard
-            .as_ref()
-            .map_or(restact::route::RouteKind::NoMatch, |catalog| {
-                catalog.resolve_route_kind(host_idx, route)
-            })
-    }
-
     /// Dispatch for the M8 static generic invoker (`invoke_verb`), called by
     /// `call_tool` BEFORE it ever consults the discovered-verb catalog — same reserved-
     /// name posture as every other built-in (see `tools::RESERVED_NAMES`). Ungated by
@@ -1030,14 +1144,15 @@ impl BridgeServer {
     /// — an MCP client whose cached `tools/list` predates a `deploy_verb` and will
     /// never show the new dynamic tool (see DESIGN.md's M8 section).
     ///
-    /// Kind resolution mirrors `call_tool`'s own stale-catalog policy: the current
-    /// catalog snapshot first (no per-call discovery tax on the common path), then ONE
-    /// `refresh_catalog` retry — so a verb deployed seconds ago, by this session or
-    /// any other channel, resolves without a session restart — and only then a clean
-    /// `invalid_params` naming the route and the discovery state. Never a blind HTTP
-    /// call with a guessed method: a route discovery doesn't list has no
-    /// authoritative kind, and guessing GET-vs-POST would invent protocol behavior
-    /// the bridge exists to relay, not define.
+    /// Kind resolution reads this caller's own discovery, fetched for this call (only the
+    /// target host's). A route it lists resolves its kind there. Discovery lists a verb only
+    /// to a caller who may read or invoke it, so a route it omits may still be deployed: the
+    /// bridge then sends `OPTIONS` WITHOUT a credential, and `Allow` names the kind (`GET` a
+    /// function, `POST` an action). The call goes out with the caller's bearer, so a caller
+    /// who may not invoke the verb gets the host's own 401/403, relayed as a tool error. Only
+    /// an `OPTIONS` 404 is reported as not deployed; any other answer (a host that does not
+    /// offer `OPTIONS`, or no usable `Allow`) is a neutral refusal. Never a blind HTTP call
+    /// with a guessed method.
     async fn call_invoke_verb_impl(
         &self,
         arguments: Option<rmcp::model::JsonObject>,
@@ -1061,11 +1176,16 @@ impl BridgeServer {
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
 
         use restact::route::RouteKind;
-        let mut found = self.route_kind(host_idx, &args.route).await;
-        if found == RouteKind::NoMatch {
-            self.refresh_catalog(bearer).await?;
-            found = self.route_kind(host_idx, &args.route).await;
-        }
+        // Kind resolution reads this caller's own discovery, fetched for this call.
+        let catalog = match self
+            .refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None)
+            .await?
+        {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(result),
+        };
+        let found = catalog.resolve_route_kind(host_idx, &args.route);
+        let http = catalog.http_verb(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
             let mut result = CallToolResult::structured_error(
@@ -1074,25 +1194,53 @@ impl BridgeServer {
             result.content = vec![rmcp::model::ContentBlock::text(why)];
             return Ok(result);
         }
+        if http.is_some_and(|v| v.is_verify_gated()) {
+            let why = format!(
+                "route '{}' is reachable by {} only: a verify-gated verb takes no unsigned call, and this bridge holds no key to sign one. Nothing was sent.",
+                args.route,
+                tools::SIGNED_DELIVERIES_ONLY
+            );
+            let mut result = CallToolResult::structured_error(
+                serde_json::json!({"title": "signed deliveries only", "detail": why}),
+            );
+            result.content = vec![rmcp::model::ContentBlock::text(why)];
+            return Ok(result);
+        }
         let kind = match found {
             RouteKind::Kind(kind) => kind,
-            _ => {
-                return Err(McpError::invalid_params(
-                    format!(
-                        "unknown route '{}' on host '{}': not present in the host's \
-                         discovery document (/.well-known/restact) even after \
-                         re-discovery, and it doesn't match any wildcard-templated \
-                         route discovery advertises there either (a template like \
-                         \"ws/{{id}}:rowCreate\" matches a concrete route such as \
-                         \"ws/m11fixture:rowCreate\" — pass the CONCRETE route, never \
-                         the literal template) — check the spelling \
-                         (\"<object>:<verb>\", matching discovery's segment shape), or \
-                         deploy it first",
-                        args.route, self.host_names[host_idx]
-                    ),
-                    None,
-                ));
-            }
+            // Not in this caller's listing. Discovery lists a verb only to a caller who may
+            // read or invoke it, so absence from it says nothing about whether the verb is
+            // deployed (ADR-0139): ask the host, unauthenticated, whether the route exists.
+            _ => match host.route_probe(&args.route).await {
+                Ok(RouteProbe::Deployed { kind: Some(kind) }) => kind,
+                Ok(RouteProbe::NotDeployed) => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "unknown route '{}' on host '{}': no verb is deployed there (the \
+                             host answered 404 to OPTIONS), and it doesn't match any \
+                             wildcard-templated route either (a template like \
+                             \"ws/{{id}}:rowCreate\" matches a concrete route such as \
+                             \"ws/m11fixture:rowCreate\" - pass the CONCRETE route, never \
+                             the literal template) - check the spelling \
+                             (\"<object>:<verb>\", matching discovery's segment shape)",
+                            args.route, self.host_names[host_idx]
+                        ),
+                        None,
+                    ));
+                }
+                Ok(_) => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "route '{}' is not listed for this caller on host '{}'; it may not \
+                             exist, or you may not be allowed to read or invoke it. Nothing was \
+                             sent",
+                            args.route, self.host_names[host_idx]
+                        ),
+                        None,
+                    ));
+                }
+                Err(err) => return tools::host_failure(err),
+            },
         };
 
         let input = args.input.map(serde_json::Value::Object);
@@ -1105,22 +1253,114 @@ impl BridgeServer {
         match host
             .with_bearer(bearer)
             .with_options(options)
+            .with_max_body(self.max_blob_bytes)
             .invoke(&args.route, kind, input.as_ref())
             .await
         {
             // Identical success/problem shaping to a discovered verb's own tool
-            // (`call_tool`'s dynamic path) — same `json_success_result`, same
+            // (`call_tool`'s dynamic path) — same `body_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
-            // surfaces sees byte-identical result shapes.
-            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
-            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => tools::host_failure(err),
+            // surfaces sees the same result shapes, except that a tool with a declared
+            // object outputSchema also turns a non-object body into a tool error.
+            Ok(invocation) => Ok(match http {
+                Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
+                None => match invocation {
+                    Invocation::Ok { bytes, content_type, .. } => {
+                        let uri = resources::build_uri(host.base_url(), &args.route);
+                        tools::body_result(&bytes, content_type.as_deref(), &uri)
+                    }
+                    Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url())
+                        .unwrap_or_else(|| problem.into_tool_error()),
+                },
+            }),
+            Err(err) => tools::inline_failure(err, false),
         }
     }
 
+    /// A call to a discovered-verb tool: the caller's own discovery picks the entry, then the
+    /// verb is invoked. Split out of `call_tool` (which needs a `RequestContext`) so it is
+    /// testable.
+    #[cfg(test)]
+    async fn call_discovered_verb_impl(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        self.call_discovered_verb_flagged(name, arguments, bearer)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// `call_discovered_verb_impl`, with the error's second half true when the name is the plain
+    /// encoding of a route that is now listed under a hashed name: the caller's tool list is
+    /// stale. Any other unknown name says nothing about the list, so it notifies nobody.
+    /// `call_tool` tells the caller's 2025-11-25 session on the flag; the listen streams are
+    /// woken here, rate limited.
+    async fn call_discovered_verb_flagged(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, (McpError, bool)> {
+        // The caller's own discovery, fetched for this call: the host decides per
+        // caller which verbs exist, so nothing is carried between requests.
+        // Only the host the tool name addresses is fetched: another host being down or slow
+        // cannot fail this call.
+        let targets = self.hosts_for_tool_name(name);
+        let catalog = match self
+            .refresh_catalog_for_tool(bearer, &targets, CatalogDocs::Callee)
+            .await
+            .map_err(|err| (err, false))?
+        {
+            Ok(catalog) => catalog,
+            Err(result) => return Ok(result),
+        };
+        let Some(entry) = catalog.by_name.get(name).cloned() else {
+            // The plain name of a route that is listed hashed is a stale name for this caller's
+            // own session, which is always told. The shared listen streams are woken at most
+            // once a second, because any caller can make this miss.
+            let stale = catalog.is_plain_name_of_a_contested_route(
+                name,
+                &self.host_names,
+                self.multi_host(),
+            );
+            if stale {
+                self.listeners.notify_tools_list_changed_limited();
+            }
+            return Err((
+                McpError::invalid_params(
+                    format!(
+                        "unknown tool: {name} (not in this caller's tool list; the host lists \
+                         only verbs you may read or invoke - check the bearer, re-read the tool list \
+                         in case it changed, or call invoke_verb with the route)"
+                    ),
+                    None,
+                ),
+                stale,
+            ));
+        };
+
+        let http = catalog.http_verb(entry.host, &entry.route);
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer)
+            .await
+            .map_err(|err| (err, false))
+    }
+
+    /// `call_dynamic_verb_with` for a plain verb.
+    #[cfg(test)]
+    async fn call_dynamic_verb_impl(
+        &self,
+        entry: &CatalogEntry,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        self.call_dynamic_verb_with(entry, None, arguments, bearer).await
+    }
+
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
-    /// `call_tool` once every reserved built-in name has been ruled out and `entry` has
-    /// been resolved from the catalog (or a refresh-and-retry). Split out from
+    /// `call_discovered_verb_impl` (reached from `call_tool` once every reserved built-in name
+    /// has been ruled out) has resolved `entry` from the caller's catalog. Split out from
     /// `call_tool` itself so it's unit-testable without a full `RequestContext`/`Peer`
     /// (unlike the reserved-name dispatch above — see `call_builtin_tool_impl`'s and
     /// `call_invoke_verb_impl`'s doc comments for the same reasoning): invoking a verb
@@ -1131,11 +1371,14 @@ impl BridgeServer {
     /// `__path` naming the concrete object path to bind to
     /// (`tools::resolve_templated_route`) — substituted into the concrete route
     /// forwarded to the host, with `__path` itself stripped before the remainder is
-    /// sent on as the verb's own JSON input body. An exact (non-templated) route's
-    /// dispatch is byte-unchanged from before this fix.
-    async fn call_dynamic_verb_impl(
+    /// sent on as the verb's own JSON input body. An exact route is sent as listed.
+    ///
+    /// `http` is the verb's discovery entry when it declares `httpVerb` (ADR-0161): it decides
+    /// how the answer is rendered (`tools::http_verb_result`).
+    async fn call_dynamic_verb_with(
         &self,
         entry: &CatalogEntry,
+        http: Option<&restact::discovery::VerbDescriptor>,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
@@ -1156,21 +1399,49 @@ impl BridgeServer {
             (entry.route.clone(), arguments)
         };
 
-        let input = arguments.map(serde_json::Value::Object);
+        let input = if entry.wrapped_input {
+            // ADR-0137 D8: the body is `arguments.input`; nothing else may ride along.
+            let mut args = arguments.unwrap_or_default();
+            let body = args.remove("input").ok_or_else(|| {
+                McpError::invalid_params(
+                    format!("route '{}' takes its input in an \"input\" argument, which is missing", entry.route),
+                    None,
+                )
+            })?;
+            if let Some(extra) = args.keys().next() {
+                return Err(McpError::invalid_params(
+                    format!("route '{}' takes only \"input\"; unexpected argument '{}'", entry.route, restact::output::sanitize_line(extra)),
+                    None,
+                ));
+            }
+            Some(body)
+        } else {
+            arguments.map(serde_json::Value::Object)
+        };
         match host
             .with_bearer(bearer)
+            .with_max_body(self.max_blob_bytes)
             .invoke(&route, entry.kind, input.as_ref())
             .await
         {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
-            // success shape for a JSON host response (see `tools::json_success_result`).
-            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
-            // A REST:ACT problem is the tool having run and failed — a tool-level
-            // error the caller should see, not a protocol error (see the
-            // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
-            // The bridge itself stays healthy; only this one call is reported failed.
-            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => tools::host_failure(err),
+            // success shape by media type (see `tools::body_result`),
+            // except a declared object outputSchema, which makes a non-object body an error.
+            Ok(invocation) => Ok(match (http, invocation) {
+                (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
+                (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
+                    tools::object_output_result(&bytes, content_type.as_deref(), &entry.route)
+                }
+                (None, Invocation::Ok { bytes, content_type, .. }) => {
+                    let uri = resources::build_uri(host.base_url(), &route);
+                    tools::body_result(&bytes, content_type.as_deref(), &uri)
+                }
+                // A REST:ACT problem is the tool having run and failed: a tool-level error the
+                // caller should see, not a protocol error (see `ServerHandler::call_tool`).
+                (None, Invocation::Problem(problem)) => tools::redirect_success(&problem, host.base_url())
+                    .unwrap_or_else(|| problem.into_tool_error()),
+            }),
+            Err(err) => tools::inline_failure(err, false),
         }
     }
 }
@@ -1214,8 +1485,8 @@ impl ServerHandler for BridgeServer {
              is MISSING from your tool list (tool lists are often cached at connect \
              time), call it anyway with the always-present invoke_verb tool, passing \
              its route (e.g. \"tasks:addTask\") and optional input: invoke_verb \
-             re-reads discovery on an unknown route, so it reaches verbs your cached \
-             list has never heard of; \
+             reaches verbs your cached list has never heard of, and a verb you may \
+             not read or invoke answers with the host's own 401 or 403; \
              4) read {} before writing or deploying a verb, for the input/output \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
@@ -1303,13 +1574,10 @@ impl ServerHandler for BridgeServer {
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        self.refresh_catalog(bearer.as_deref()).await?;
-        let guard = self.catalog.read().await;
-        let tools = guard
-            .as_ref()
-            .map(|catalog| catalog.tools.clone())
-            .unwrap_or_default();
-        Ok(ListToolsResult::with_all_items(tools)
+        let catalog = self
+            .refresh_catalog(self.fanout_bearer(bearer.as_deref()))
+            .await?;
+        Ok(ListToolsResult::with_all_items(catalog.tools)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
     }
@@ -1341,15 +1609,8 @@ impl ServerHandler for BridgeServer {
                 .call_builtin_tool_impl(name, params.arguments, bearer)
                 .await?;
             if catalog_changed {
-                // The deploy/delete already happened on the host by this point — a
-                // refresh or notify failure here must NOT fail the tool call itself;
-                // returning an error would just desync the client further (it would
-                // retry or report failure for something that actually succeeded)
-                // without undoing anything on the host. Log to stderr and still return
-                // the success result.
-                if let Err(err) = self.refresh_catalog(bearer).await {
-                    eprintln!("{}", catalog_refresh_failure_message(name, &err.to_string()));
-                }
+                // The deploy/delete already happened on the host by this point; the
+                // notification only tells the client to list again.
                 self.announce_tools_changed(&context, name).await;
             }
             return Ok(result.into());
@@ -1361,9 +1622,6 @@ impl ServerHandler for BridgeServer {
                 .await?;
             // A rollback swaps the verb's version, and with it the tool's schema.
             if name == admin_tools::ROLLBACK_VERB && result.is_error != Some(true) {
-                if let Err(err) = self.refresh_catalog(bearer).await {
-                    eprintln!("{}", catalog_refresh_failure_message(name, &err.to_string()));
-                }
                 self.announce_tools_changed(&context, name).await;
             }
             return Ok(result.into());
@@ -1395,33 +1653,15 @@ impl ServerHandler for BridgeServer {
                 .map(Into::into);
         }
 
-        let entry = {
-            let guard = self.catalog.read().await;
-            guard.as_ref().and_then(|c| c.by_name.get(name).cloned())
-        };
-        let entry = match entry {
-            Some(entry) => entry,
-            None => {
-                // Catalog might just be stale relative to a very recent deploy on the
-                // host (or this is the first call and nothing has populated it yet) —
-                // refresh once and retry before giving up.
-                self.refresh_catalog(bearer).await?;
-                let guard = self.catalog.read().await;
-                match guard.as_ref().and_then(|c| c.by_name.get(name).cloned()) {
-                    Some(entry) => entry,
-                    None => {
-                        return Err(McpError::invalid_params(
-                            format!("unknown tool: {name}"),
-                            None,
-                        ));
-                    }
+        match self.call_discovered_verb_flagged(name, params.arguments, bearer).await {
+            Ok(result) => Ok(result.into()),
+            Err((err, stale_list)) => {
+                if stale_list {
+                    self.notify_peer_tools_changed(&context, name).await;
                 }
+                Err(err)
             }
-        };
-
-        self.call_dynamic_verb_impl(&entry, params.arguments, bearer)
-            .await
-            .map(Into::into)
+        }
     }
 
     /// M1: objects as MCP resources. `request.cursor` becomes the host's `pageToken`
@@ -1435,7 +1675,7 @@ impl ServerHandler for BridgeServer {
     ) -> Result<ListResourcesResult, McpError> {
         let cursor = request.and_then(|r| r.cursor);
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        self.list_resources_impl(cursor, bearer.as_deref())
+        self.list_resources_impl(cursor, self.fanout_bearer(bearer.as_deref()))
             .await
             .map(|result| {
                 result
@@ -1456,7 +1696,9 @@ impl ServerHandler for BridgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        let templates = self.list_resource_templates_impl(bearer.as_deref()).await;
+        let templates = self
+            .list_resource_templates_impl(self.fanout_bearer(bearer.as_deref()))
+            .await;
         Ok(ListResourceTemplatesResult::with_all_items(templates)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
@@ -1495,14 +1737,6 @@ fn template_discovery_failure_message(host: &str, err_text: &str) -> String {
     )
 }
 
-/// The stderr line for a catalog refresh that failed after a deploy or delete.
-fn catalog_refresh_failure_message(tool: &str, err_text: &str) -> String {
-    format!(
-        "restact mcp: catalog refresh after '{tool}' failed: {}",
-        restact::output::sanitize_line(err_text)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1525,15 +1759,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_catalog_refresh_failure_line_cleans_a_hostile_error() {
-        assert_one_clean_line(&catalog_refresh_failure_message(
-            "deploy",
-            "\x1b[31m\nrestact mcp: FORGED",
-        ));
-    }
-
     const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
+    /// The body of the unauthenticated `OPTIONS` probe's 404 ("nothing deployed there").
+    const OPTIONS_404: &[u8] = br#"{"status":404}"#;
     const DISCOVERY_OBJECT_LISTING: &[u8] =
         br#"{"service": {"features": ["object-listing"]}, "verbs": []}"#;
     const DISCOVERY_DATA_PLANE: &[u8] =
@@ -2055,6 +2283,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -2728,6 +2961,11 @@ mod tests {
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
             ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -2760,6 +2998,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -2799,6 +3042,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 discovery_empty,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -2917,6 +3165,43 @@ mod tests {
         assert_eq!(captured[1].path, "/v1/demo:shout");
         let sent: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
         assert_eq!(sent, serde_json::json!({"name": "forge"}));
+    }
+
+    const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe";
+
+    fn assert_png_image(result: &CallToolResult) {
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(result.content.len(), 1);
+        let img = result.content[0].as_image().expect("an image block");
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.data, restact::cmdargs::base64_encode(PNG_BYTES));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_returns_a_binary_body_byte_exact() {
+        let (url, _handle) = mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: image/png\r\n".to_string(), PNG_BYTES),
+        ])
+        .await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
+        assert_png_image(&result);
+    }
+
+    #[tokio::test]
+    async fn dynamic_verb_returns_a_binary_body_byte_exact() {
+        let (url, _handle) = mock_once(200, "content-type: image/png\r\n", PNG_BYTES).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let entry = CatalogEntry {
+            host: 0,
+            route: "demo:shout".to_string(),
+            kind: VerbKind::Function,
+            wrapped_input: false,
+            declared_output_schema: false,
+        };
+        let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
+        assert_png_image(&result);
     }
 
     #[tokio::test]
@@ -3038,15 +3323,19 @@ mod tests {
     /// straight to sending the literal `{id}` text).
     #[tokio::test]
     async fn invoke_verb_route_matching_no_template_names_the_wildcard_possibility() {
-        // A cold catalog (nothing has listed tools this session) needs exactly ONE
-        // discovery fetch — `call_invoke_verb_impl`'s single refresh-and-retry — before
-        // giving up, matching `invoke_verb_unknown_route_after_refresh_...`'s own
-        // `mock_once` shape above.
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_WS_ROWCREATE_TEMPLATE,
-        )
+        // One discovery fetch, then the unauthenticated OPTIONS probe, which answers 404.
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_WS_ROWCREATE_TEMPLATE,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+        ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
@@ -3068,10 +3357,9 @@ mod tests {
         );
     }
 
-    /// A route already in the current catalog snapshot is invoked WITHOUT a fresh
-    /// discovery fetch — the refresh is a miss-path fallback, not a per-call tax. Two
-    /// queued responses total: the explicit `refresh_catalog` below, then the
-    /// invocation; a third request would hit a dead listener and fail the call.
+    /// A route already in this caller's discovery is invoked with no further probe:
+    /// discovery, then the invocation, two requests in all (the route is listed, so the
+    /// `OPTIONS` probe is never sent).
     #[tokio::test]
     async fn invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery() {
         let (url, handle) = mock_sequence(vec![
@@ -3089,7 +3377,6 @@ mod tests {
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
-        server.refresh_catalog(None).await.unwrap();
 
         let result = server
             .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
@@ -3102,17 +3389,125 @@ mod tests {
         assert_eq!(captured[1].path, "/v1/demo:shout");
     }
 
-    /// A route the host's discovery doesn't list even after re-discovery is a clean
-    /// `invalid_params` naming the route and the discovery state — never a blind HTTP
-    /// call with a guessed method, never a panic.
+    /// Discovery is per caller: the catalog one caller's `tools/list` builds is never
+    /// consulted for another caller's call. Alice's discovery lists `demo:shout`; bob's
+    /// lists nothing, so bob invoking it is an unknown route, not alice's tool run
+    /// under bob's token.
     #[tokio::test]
-    async fn invoke_verb_unknown_route_after_refresh_is_invalid_params_naming_route_and_discovery()
-    {
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_NO_FEATURES,
-        )
+    async fn the_catalog_is_not_shared_across_callers() {
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SHOUT_FN,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let _alice = server.refresh_catalog(Some("alice")).await.unwrap();
+
+        let err = server
+            .call_invoke_verb_impl(invoke_args("demo:shout", None), Some("bob"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unknown route"), "{}", err.message);
+    }
+
+    /// A route the caller's discovery doesn't list, which the host says nothing is deployed
+    /// at (`OPTIONS` 404), is a clean `invalid_params` naming the route - never a blind HTTP
+    /// call with a guessed method, never a panic. The probe carries no credential.
+    #[tokio::test]
+    async fn invoke_verb_options_404_is_not_deployed() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, Some("env".to_string())).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let err = server
+            .call_invoke_verb_impl(invoke_args("demo:missing", None), Some("bob"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("demo:missing"), "{}", err.message);
+        assert!(err.message.contains("no verb is deployed"), "{}", err.message);
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].path, "/v1/demo:missing");
+        assert_eq!(captured[1].header("authorization"), None, "the probe carries no credential");
+    }
+
+    /// Not listed, but `OPTIONS` says a POST route exists: the call goes out with the
+    /// caller's bearer, and the host's 401 comes back as the tool error - the verb exists
+    /// and the caller may not see it (ADR-0139), which is never "not deployed".
+    #[tokio::test]
+    async fn invoke_verb_unlisted_route_deployed_per_options_relays_the_hosts_401() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (200, "allow: POST, OPTIONS\r\n".to_string(), b""),
+            (
+                401,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"status":401,"detail":"authentication required"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .call_invoke_verb_impl(invoke_args("demo:private", None), Some("bob"))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(text.contains("401"), "{text}");
+        assert!(!text.contains("not deployed"), "{text}");
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].header("authorization"), None);
+        assert_eq!(captured[2].method, "POST");
+        assert_eq!(captured[2].path, "/v1/demo:private");
+        assert_eq!(captured[2].header("authorization"), Some("Bearer bob"));
+    }
+
+    /// A host that does not answer `OPTIONS` (405) leaves nothing known: the refusal is
+    /// neutral, says nothing was sent, and never tells the caller to deploy the verb.
+    #[tokio::test]
+    async fn invoke_verb_options_405_is_a_neutral_refusal() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_NO_FEATURES,
+            ),
+            (405, String::new(), b""),
+        ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
@@ -3122,16 +3517,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("demo:missing"),
-            "message was: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("discovery"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("not listed for this caller"), "{}", err.message);
+        assert!(err.message.contains("may not exist"), "{}", err.message);
+        assert!(!err.message.contains("deploy it"), "{}", err.message);
+        assert_eq!(handle.await.unwrap().len(), 2, "nothing was sent after the probe");
     }
 
     /// A REST:ACT problem response surfaces exactly as it would from the route's own
@@ -3228,17 +3617,15 @@ mod tests {
     }
 
     /// Multi-host: the optional `host` argument routes the invocation exactly the way
-    /// `deploy_verb`'s does. Alpha still answers ONE discovery (refresh_catalog fans
-    /// out to every host) but must never see the invocation itself.
+    /// `deploy_verb`'s does, and only the target host's discovery is fetched: alpha is
+    /// unreachable here and the call to beta does not notice.
     #[tokio::test]
     async fn multi_host_invoke_verb_explicit_host_arg_routes_there() {
-        let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
-        let (url_a, handle_a) = mock_sequence(vec![(
-            200,
-            "content-type: application/json\r\n".to_string(),
-            discovery_empty,
-        )])
-        .await;
+        // A port nothing listens on: any request to alpha fails to connect.
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
         let (url_b, handle_b) = mock_sequence(vec![
             (
                 200,
@@ -3252,7 +3639,7 @@ mod tests {
             ),
         ])
         .await;
-        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_a = HostClient::new(&dead, None).unwrap();
         let host_b = HostClient::new(&url_b, None).unwrap();
         let server = multi_host_server(host_a, host_b);
 
@@ -3265,9 +3652,137 @@ mod tests {
             .unwrap();
         assert_ne!(result.is_error, Some(true));
 
-        handle_a.await.unwrap();
         let captured_b = handle_b.await.unwrap();
         assert_eq!(captured_b[1].path, "/v1/demo:shout");
+        // `tools/list` still fails when a host is down: a partial catalog that looks
+        // complete is worse than a visible failure (DESIGN.md, multi-host discovery).
+        assert!(server.refresh_catalog(None).await.is_err());
+    }
+
+    // --- The host's OpenAPI document is per caller (ADR-0139) ------------------------------
+
+    const GREETING_OPENAPI: &str = r#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{
+        "/v1/demo:greet":{"get":{"x-restact-verb":{"name":"greet","kind":"function"},"responses":{"200":{"description":"ok","content":{
+            "application/json":{"schema":{"type":"object","properties":{"greeting":{"type":"string"}},
+                                          "required":["greeting"]}}}}}}}}}"#;
+
+    /// A host that lists `demo:greet` and serves `/openapi.json` with the schema only to a
+    /// request carrying `Authorization`; an anonymous request gets a document with no paths.
+    async fn per_caller_openapi_host(
+        advertised: &'static str,
+    ) -> restact::testing::MockHost {
+        restact::testing::mock_router(move |req| match req.path.as_str() {
+            "/.well-known/restact" => restact::testing::json_reply(
+                200,
+                &serde_json::json!({"service": {"openapi": advertised}, "verbs": [
+                    {"route": "demo:greet", "verb": {"name": "greet", "kind": "function"}}]}),
+            ),
+            "/openapi.json" if req.header("authorization").is_some() => (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                GREETING_OPENAPI.as_bytes().to_vec(),
+            ),
+            "/openapi.json" => (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_vec(),
+            ),
+            _ => restact::testing::problem_reply(404, "no"),
+        })
+        .await
+    }
+
+    /// A server whose host has NO operator OpenAPI override, so the host's own document applies.
+    fn server_without_override(client: HostClient) -> BridgeServer {
+        BridgeServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![false],
+        )
+    }
+
+    fn greet_output_schema(catalog: &tools::Catalog) -> Option<serde_json::Value> {
+        catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "demo__greet")
+            .and_then(|t| t.output_schema.as_ref())
+            .map(|s| serde_json::Value::Object((**s).clone()))
+    }
+
+    /// With a bearer, the same-origin advertised document is fetched AS THAT CALLER and
+    /// enriches the catalog; the anonymous view is not enriched; and nothing per-caller is
+    /// ever written to the shared document. A call (`refresh_catalog_for`, no lazy retry) sees
+    /// the same `outputSchema` that `tools/list` advertised.
+    #[tokio::test]
+    async fn the_callers_own_openapi_document_enriches_the_catalog_and_is_never_shared() {
+        let host = per_caller_openapi_host("/openapi.json").await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let server = server_without_override(client);
+
+        let listed = server.refresh_catalog(Some("owner")).await.unwrap();
+        let called = server.refresh_catalog_for(Some("owner"), &[0], CatalogDocs::Callee).await.unwrap();
+        let listed_schema = greet_output_schema(&listed);
+        assert!(listed_schema.is_some(), "the owner's tools/list is enriched");
+        assert_eq!(listed_schema, greet_output_schema(&called), "a call agrees with tools/list");
+
+        // The shared document holds only the anonymous view: it is never the owner's.
+        let anonymous = server.refresh_catalog(None).await.unwrap();
+        assert_eq!(greet_output_schema(&anonymous), None);
+        let fetches: Vec<_> = host
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == "/openapi.json")
+            .collect();
+        assert!(
+            fetches.iter().any(|r| r.header("authorization") == Some("Bearer owner")),
+            "the same-origin fetch carries the caller's bearer"
+        );
+        assert!(
+            fetches.iter().any(|r| r.header("authorization").is_none()),
+            "the shared anonymous fetch carries none"
+        );
+        let shared = server.docs.read().await;
+        assert!(
+            shared[0].as_ref().is_none_or(|d| !d.raw.contains("greeting")),
+            "nothing per-caller is stored in the shared document"
+        );
+    }
+
+    /// A cross-origin advertised document never receives a bearer, and an operator override
+    /// (here a configured-env flag) is never replaced by the caller's own fetch.
+    #[tokio::test]
+    async fn a_cross_origin_advertised_document_gets_no_bearer() {
+        let other = per_caller_openapi_host("/openapi.json").await;
+        let other_url: &'static str =
+            Box::leak(format!("{}/openapi.json", other.url).into_boxed_str());
+        let host = per_caller_openapi_host(other_url).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let server = server_without_override(client);
+
+        let catalog = server.refresh_catalog(Some("owner")).await.unwrap();
+        // The cross-origin document is fetched bearer-free (the shared, anonymous path).
+        assert_eq!(greet_output_schema(&catalog), None);
+        for r in other.requests().into_iter().filter(|r| r.path == "/openapi.json") {
+            assert_eq!(r.header("authorization"), None, "no bearer crosses origins");
+        }
+    }
+
+    /// A dynamic tool's host comes from its `<host>--` name prefix, so a call fetches that
+    /// host alone; a name no host owns fetches nothing.
+    #[test]
+    fn a_dynamic_tool_name_selects_the_host_it_is_prefixed_with() {
+        let host_a = HostClient::new("http://127.0.0.1:9", None).unwrap();
+        let host_b = HostClient::new("http://127.0.0.1:9", None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+        assert_eq!(server.hosts_for_tool_name("beta--demo__shout"), vec![1]);
+        assert_eq!(server.hosts_for_tool_name("alpha--demo__shout"), vec![0]);
+        assert!(server.hosts_for_tool_name("demo__shout").is_empty());
     }
 
     #[tokio::test]
@@ -3343,6 +3858,8 @@ mod tests {
             host: 0,
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
+            declared_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3379,6 +3896,8 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
+            declared_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3417,6 +3936,8 @@ mod tests {
             host: 0,
             route: "ws/{id}/tables/{id}:cellSet".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
+            declared_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3445,6 +3966,8 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
+            declared_output_schema: false,
         };
         let err = server
             .call_dynamic_verb_impl(
@@ -3469,6 +3992,8 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
+            declared_output_schema: false,
         };
         let err = server
             .call_dynamic_verb_impl(
@@ -3481,6 +4006,181 @@ mod tests {
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("ws/acme/extra"));
         assert!(err.message.contains("ws/{id}:rowCreate"));
+    }
+
+    // --- verb-declared input schemas: the `{input}` wrapper (ADR-0137 D8, restactd#808) -----
+
+    fn wrapped_entry(route: &str) -> CatalogEntry {
+        CatalogEntry {
+            host: 0,
+            route: route.to_string(),
+            kind: VerbKind::Function,
+            wrapped_input: true,
+            declared_output_schema: false,
+        }
+    }
+
+    /// A tool with no declared outputSchema (e.g. an OpenAPI-derived one) keeps a string body as text.
+    #[tokio::test]
+    async fn tool_without_a_declared_output_schema_returns_a_string_body_as_text() {
+        let (url, _h) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let mut entry = wrapped_entry("demo:echo");
+        entry.wrapped_input = false;
+        let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        assert_eq!(result.content[0].as_text().unwrap().text, r#""hello""#);
+    }
+
+    /// A tool advertising a declared outputSchema turns a non-object body into a tool error.
+    #[tokio::test]
+    async fn output_schema_tool_with_a_non_object_body_is_a_tool_error() {
+        let (url, _h) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let mut entry = wrapped_entry("demo:echo");
+        entry.wrapped_input = false;
+        entry.declared_output_schema = true;
+        let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+    }
+
+    /// A wrapped tool called with `{"input":"hello"}` sends the body `"hello"` (not the wrapper).
+    #[tokio::test]
+    async fn wrapped_tool_sends_the_input_member_as_the_body() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", br#""hello""#).await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let result = server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("demo:echo"),
+                dynamic_args(&[("input", serde_json::json!("hello"))]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(sent, serde_json::json!("hello"));
+    }
+
+    /// A wrapped `input` that is itself an array/null/false is sent as such (not dropped).
+    #[tokio::test]
+    async fn wrapped_tool_sends_a_falsy_or_array_input_verbatim() {
+        for value in [serde_json::json!([1, 2]), serde_json::json!(false), serde_json::json!(null)] {
+            let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+            let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+            server
+                .call_dynamic_verb_impl(
+                    &wrapped_entry("demo:echo"),
+                    dynamic_args(&[("input", value.clone())]),
+                    None,
+                )
+                .await
+                .unwrap();
+            let captured = handle.await.unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+            assert_eq!(sent, value);
+        }
+    }
+
+    /// A missing `input` is invalid_params naming the field and the route; nothing is sent.
+    #[tokio::test]
+    async fn wrapped_tool_without_input_is_invalid_params_and_sends_nothing() {
+        let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
+        for arguments in [None, dynamic_args(&[])] {
+            let err = server
+                .call_dynamic_verb_impl(&wrapped_entry("demo:echo"), arguments, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("input"), "{}", err.message);
+            assert!(err.message.contains("demo:echo"), "{}", err.message);
+        }
+    }
+
+    /// Any key other than `input` is refused, named; arguments are never silently dropped.
+    #[tokio::test]
+    async fn wrapped_tool_with_an_extra_key_is_invalid_params_naming_it() {
+        let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
+        let err = server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("demo:echo"),
+                dynamic_args(&[
+                    ("input", serde_json::json!("hello")),
+                    ("stray", serde_json::json!(1)),
+                ]),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("stray"), "{}", err.message);
+    }
+
+    /// A templated wrapped tool: `__path` binds the route, `input` is the body, and a stray
+    /// key is still refused after `__path` is consumed.
+    #[tokio::test]
+    async fn wrapped_templated_tool_uses_path_for_the_route_and_input_for_the_body() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("ws/{id}:echo"),
+                dynamic_args(&[
+                    ("__path", serde_json::json!("ws/acme")),
+                    ("input", serde_json::json!("hi")),
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.path, "/v1/ws/acme:echo");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(),
+            serde_json::json!("hi")
+        );
+
+        let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
+        let err = server
+            .call_dynamic_verb_impl(
+                &wrapped_entry("ws/{id}:echo"),
+                dynamic_args(&[
+                    ("__path", serde_json::json!("ws/acme")),
+                    ("input", serde_json::json!("hi")),
+                    ("stray", serde_json::json!(1)),
+                ]),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("stray"), "{}", err.message);
+    }
+
+    /// A non-wrapped tool still forwards its arguments verbatim, including a key named `input`.
+    #[tokio::test]
+    async fn unwrapped_tool_forwards_an_input_key_as_an_ordinary_member() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
+        let entry = CatalogEntry {
+            host: 0,
+            route: "demo:save".to_string(),
+            kind: VerbKind::Action,
+            wrapped_input: false,
+            declared_output_schema: false,
+        };
+        server
+            .call_dynamic_verb_impl(&entry, dynamic_args(&[("input", serde_json::json!("x"))]), None)
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(),
+            serde_json::json!({"input": "x"})
+        );
     }
 
     /// The two halves of restact#78 agree: the catalog `build_catalog` produces for a
@@ -3525,6 +4225,8 @@ mod tests {
             host: 0,
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
+            wrapped_input: false,
+            declared_output_schema: false,
         };
         let result = server
             .call_dynamic_verb_impl(
@@ -3596,12 +4298,13 @@ mod tests {
     }
 
     /// A new route deploys through `POST /v1/modules`, which ignores If-Match: refused
-    /// after the (header-free) discovery, with no second request.
+    /// after the (header-free) discovery and the route probe, with no write sent.
     #[tokio::test]
     async fn deploy_verb_on_a_new_route_with_if_match_is_refused() {
         let (url, handle) = mock_sequence(vec![
             (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
             (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
+            (404, JSON_CT.to_string(), OPTIONS_404),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
@@ -3621,8 +4324,8 @@ mod tests {
         );
         let captured = restact::testing::bounded(handle).await.unwrap();
         assert!(
-            captured.iter().all(|r| r.method == "GET"),
-            "only discovery may be sent"
+            captured.iter().all(|r| r.method == "GET" || r.method == "OPTIONS"),
+            "only discovery and the route probe may be sent"
         );
     }
 
@@ -3779,6 +4482,32 @@ mod tests {
             "{}",
             error_text(&result)
         );
+        hold.abort();
+    }
+
+    /// The deadline overrun is a tool error on `invoke_verb` and a discovered-verb tool too,
+    /// not only `host_features`.
+    #[tokio::test]
+    async fn discovery_timeout_is_a_tool_error_on_invoke_verb_and_discovered_verb_tools() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let route = serde_json::json!({"route": "demo:shout"});
+        let route = route.as_object().cloned();
+        let invoked = server.call_invoke_verb_impl(route, None).await.unwrap();
+        assert_eq!(invoked.is_error, Some(true));
+        assert!(error_text(&invoked).contains("timed out"), "{}", error_text(&invoked));
+        let called = server.call_discovered_verb_impl("demo--shout", None, None).await.unwrap();
+        assert_eq!(called.is_error, Some(true));
+        assert!(error_text(&called).contains("timed out"), "{}", error_text(&called));
         hold.abort();
     }
 
@@ -3996,7 +4725,7 @@ mod tests {
         let server = single_host_server(host, true, None).with_opt_in(true, false, false);
         let mut args = deploy_args_json(None).unwrap();
         args.insert("runs_as".into(), serde_json::json!("owner"));
-        // Structural D12 (ruling Q1): only an ACTION is granted `llm`.
+        // Structural D12: only an ACTION is granted `llm`.
         args.insert("kind".into(), serde_json::json!("action"));
         args.insert(
             "source".into(),
@@ -4066,6 +4795,8 @@ mod m9_verb_admin_tests {
         object_policy: Value,
         /// status of `GET :verb/policy` (403 models a caller without read)
         policy_get_status: u16,
+        /// `Restact-Warning` value the policy PUT answers with
+        policy_put_warning: Option<String>,
     }
 
     fn shout() -> VerbRec {
@@ -4097,6 +4828,7 @@ mod m9_verb_admin_tests {
                 verbs,
                 features: ALL_FEATURES.to_vec(),
                 policy_get_status: 200,
+                policy_put_warning: None,
                 object_policy: json!({"owner": "sub:wiz", "read": ["public"],
                                       "write": ["owner"], "delete": ["owner"]}),
             }
@@ -4127,6 +4859,7 @@ mod m9_verb_admin_tests {
                 return problem_reply(500, "poisoned");
             };
             let policy_get_status = w.policy_get_status;
+            let policy_put_warning = w.policy_put_warning.clone();
             let mut parts = req.path.splitn(2, '?');
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
@@ -4197,7 +4930,10 @@ mod m9_verb_admin_tests {
                                 rec.policy[key] = v.clone();
                             }
                         }
-                        (204, String::new(), Vec::new())
+                        let header = policy_put_warning
+                            .map(|v| format!("restact-warning: {v}\r\n"))
+                            .unwrap_or_default();
+                        (204, header, Vec::new())
                     }
                     ("PUT", "props") => {
                         let arr = body.get("dataProperties").cloned().unwrap_or(body);
@@ -4283,11 +5019,12 @@ mod m9_verb_admin_tests {
             .collect()
     }
 
-    /// Every request except the discovery fetch.
+    /// Every request except the discovery fetch and the unauthenticated `OPTIONS` probe
+    /// (which sends nothing the host acts on).
     fn non_discovery(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
-            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
+            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY) && r.method != "OPTIONS")
             .collect()
     }
 
@@ -4767,6 +5504,51 @@ mod m9_verb_admin_tests {
         );
     }
 
+    async fn set_policy_with_warning(warning: Option<&str>) -> CallToolResult {
+        let mut world = AdminWorld::new();
+        world.policy_put_warning = warning.map(str::to_string);
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"execute": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_carries_a_restact_warning_and_is_unchanged_without_one() {
+        let plain = set_policy_with_warning(None).await;
+        assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
+
+        let warned =
+            set_policy_with_warning(Some("accessor-read-boundary;verb=list;target=object")).await;
+        assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
+        assert!(
+            sc(&warned)["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
+            "{:?}",
+            sc(&warned)
+        );
+        assert!(
+            warned.content.len() > plain.content.len()
+                && text(&warned).contains("accessor")
+                && text(&warned).contains("read"),
+            "{}",
+            text(&warned)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_does_not_echo_an_unknown_warning() {
+        let result = set_policy_with_warning(Some("pwned-unknown;verb=get")).await;
+        assert!(!text(&result).contains("pwned"), "{}", text(&result));
+        assert!(sc(&result).get("warnings").is_none(), "{:?}", sc(&result));
+    }
+
     #[tokio::test]
     async fn set_verb_policy_non_object_policy_is_invalid_params_and_sends_nothing() {
         for bad in [json!("owner"), json!(["owner"]), json!(null), json!(7)] {
@@ -5034,6 +5816,56 @@ mod m9_verb_admin_tests {
                 assert_eq!(world.lock().unwrap().verbs[ROUTE].sha, "sha-v2");
             }
         }
+    }
+
+    /// A route absent from the caller's discovery that an unauthenticated `OPTIONS` says is
+    /// deployed is addressed anyway: the verb's own routes decide with the caller's bearer
+    /// (ADR-0139), so a caller who cannot see a verb still gets the host's answer.
+    #[tokio::test]
+    async fn admin_tools_reach_an_unlisted_route_the_host_says_is_deployed() {
+        let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p == DISCOVERY => json_reply(200, &json!({"service": {}, "verbs": []})),
+            ("OPTIONS", "/v1/demo:shout") => (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new()),
+            ("GET", "/v1/demo:shout/meta") => problem_reply(403, "read denied"),
+            _ => problem_reply(404, "no"),
+        })
+        .await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            Some("bob"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let seen = sent(&host);
+        assert!(seen.iter().any(|r| r == "GET /v1/demo:shout/meta"), "{seen:?}");
+    }
+
+    /// A concrete route a visible template covers keeps the "address it by its template"
+    /// refusal, with no `OPTIONS` probe: `OPTIONS` answers for any route that resolves.
+    #[tokio::test]
+    async fn admin_tools_refuse_a_concrete_route_a_listed_template_covers_without_probing() {
+        let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p == DISCOVERY => json_reply(
+                200,
+                &json!({"service": {}, "verbs": [
+                    {"route": "ws/{id}:rowCreate", "verb": {"name": "rowCreate", "kind": "action"}}]}),
+            ),
+            ("OPTIONS", _) => (200, "allow: POST, OPTIONS\r\n".to_string(), Vec::new()),
+            _ => problem_reply(404, "no"),
+        })
+        .await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "ws/m1", "verb": "rowCreate"})),
+            None,
+        ))
+        .await;
+        assert!(refused(&result), "{result:?}");
+        assert!(sent(&host).iter().all(|r| !r.starts_with("OPTIONS")), "{:?}", sent(&host));
     }
 
     /// A verb name carrying a facet or query ("shout/policy") must not be addressed.
@@ -6007,6 +6839,8 @@ mod m9_verb_admin_tests {
                 host: 0,
                 route: "things/{id}:inc".to_string(),
                 kind: VerbKind::Action,
+                wrapped_input: false,
+                declared_output_schema: false,
             };
             let result =
                 bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None))
@@ -6027,6 +6861,8 @@ mod m9_verb_admin_tests {
                 host: 0,
                 route: route.to_string(),
                 kind: VerbKind::Function,
+                wrapped_input: false,
+                declared_output_schema: false,
             };
             let result = bounded(srv.call_dynamic_verb_impl(&entry, None, None)).await;
             match result {
@@ -6518,6 +7354,112 @@ mod m9_blob_tests {
         assert_eq!(
             std::fs::read(fs.root.join("keep.png")).unwrap(),
             PNGISH.to_vec()
+        );
+    }
+
+    /// Same as `server` but `RESTACT_MCP_ALLOW_DATA_WRITES=false` (#1012).
+    fn server_no_data_writes(host: &MockHost, root: &Path) -> BridgeServer {
+        let client = HostClient::new(&host.url, None).unwrap();
+        BridgeServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            false,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_file_root(root.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn get_blob_overwrite_true_is_invalid_params_with_data_writes_off_and_the_file_is_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let fs = Scratch::new();
+        let keep = fs.root.join("keep.png");
+        std::fs::write(&keep, b"precious").unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server_no_data_writes(&host, &fs.root);
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
+        )
+        .await;
+        let err = r.expect_err("overwrite:true must be a protocol error, not a tool result");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
+            "{}",
+            err.message
+        );
+        assert_eq!(std::fs::read(&keep).unwrap(), b"precious");
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "mode unchanged"
+        );
+        assert!(
+            host.requests().is_empty(),
+            "refused before anything reached the host: {:?}",
+            host.requests().iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_with_data_writes_off_still_downloads_new_files_and_inline() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server_no_data_writes(&host, &fs.root);
+        for args in [
+            json!({"path": "art/logo", "file": "fresh.png"}),
+            json!({"path": "art/logo", "file": "fresh2.png", "overwrite": false}),
+        ] {
+            let r = call(&srv, "get_blob", args).await;
+            assert!(succeeded(&r), "{r:?}");
+        }
+        assert_eq!(std::fs::read(fs.root.join("fresh.png")).unwrap(), PNGISH.to_vec());
+        assert_eq!(std::fs::read(fs.root.join("fresh2.png")).unwrap(), PNGISH.to_vec());
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "x.png", "inline": true}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        assert!(sc(&r)["base64"].is_string(), "{:?}", sc(&r));
+        // an existing file is still refused without overwrite (unchanged)
+        std::fs::write(fs.root.join("keep.png"), b"precious").unwrap();
+        let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": "keep.png"})).await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(std::fs::read(fs.root.join("keep.png")).unwrap(), b"precious");
+    }
+
+    /// With data writes ON, overwrite replaces the file and the replacement is 0600: the
+    /// original mode (an exec bit) is not carried over (#1012, documented).
+    #[tokio::test]
+    async fn get_blob_overwrite_with_data_writes_on_replaces_the_file_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let fs = Scratch::new();
+        let keep = fs.root.join("keep.png");
+        std::fs::write(&keep, b"precious").unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
+        )
+        .await;
+        assert!(succeeded(&r), "{r:?}");
+        assert_eq!(std::fs::read(&keep).unwrap(), PNGISH.to_vec());
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 
@@ -7068,7 +8010,7 @@ mod m9_registration_tests {
     // --- delete_registration --------------------------------------------------------
 
     // The spec documents no id format for schedules or subscriptions, so the collection is
-    // NAMED by `kind` and never inferred from an id's prefix (orchestrator ruling, T5).
+    // NAMED by `kind` and never inferred from an id's prefix.
     #[tokio::test]
     async fn delete_registration_picks_the_collection_from_kind_and_refuses_without_it() {
         let host = host_with(ALL).await;
@@ -7424,6 +8366,10 @@ mod verb_conditional_tests {
                                                   "sourceMediaType": "text/javascript"}}]}),
                 );
             }
+            // The unauthenticated route probe: nothing is deployed at a route discovery omits.
+            if req.method == "OPTIONS" {
+                return problem_reply(404, "no verb deployed");
+            }
             if req.header("if-match") == Some("\"stale\"") {
                 return problem_reply(412, "precondition failed");
             }
@@ -7523,7 +8469,7 @@ mod verb_conditional_tests {
     fn writes(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
-            .filter(|r| r.method != "GET")
+            .filter(|r| r.method != "GET" && r.method != "OPTIONS")
             .collect()
     }
 
@@ -7833,9 +8779,9 @@ mod m10_provenance_tests {
     use restact::testing::{bounded, json_reply, mock_router, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
-    /// What the bridge must say for a bound-delegation refusal, never "you may not".
-    const BOUND_WORDING: &str =
-        "the permission this session acts under does not allow this; ask the user";
+    /// What the bridge must say for a bound-delegation refusal (neutral: a delegation
+    /// refused; the host's detail says which), never "you may not" or "ask the user".
+    const BOUND_WORDING: &str = "a delegation refused this call";
 
     fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
@@ -7983,7 +8929,7 @@ mod m10_provenance_tests {
             text(&result)
         );
         assert!(
-            !text(&result).to_lowercase().contains("ask the user"),
+            !text(&result).contains("a delegation refused this call"),
             "a plain 403 is not a delegation refusal: {}",
             text(&result)
         );
@@ -8024,10 +8970,10 @@ mod m10_provenance_tests {
         }
     }
 
-    /// A `delegation-bound` 403 is the permission the session acts under, not the
-    /// user's own: the tool error must say so, on every tool that can meet it.
+    /// A `delegation-bound` 403 is a delegation's refusal, not the user's own: the
+    /// tool error must say so, on every tool that can meet it.
     #[tokio::test]
-    async fn a_delegation_bound_403_becomes_the_ask_the_user_tool_error() {
+    async fn a_delegation_bound_403_becomes_the_neutral_delegation_tool_error() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
         for (tool, a) in [
@@ -8041,6 +8987,7 @@ mod m10_provenance_tests {
             let said = text(&result).to_lowercase();
             assert!(said.contains(BOUND_WORDING), "{tool}: {said}");
             assert!(!said.contains("you may not"), "{tool}: never 'you may not': {said}");
+            assert!(!said.contains("ask the user"), "{tool}: neutral wording: {said}");
             let structured = result.structured_content.clone().unwrap_or(Value::Null);
             assert_eq!(
                 structured["restact_code"],
@@ -8100,7 +9047,7 @@ mod m10_provenance_tests {
         .await
         .unwrap();
         assert_eq!(result.is_error, Some(true));
-        assert!(!text(&result).to_lowercase().contains("ask the user"), "{}", text(&result));
+        assert!(!text(&result).contains("a delegation refused this call"), "{}", text(&result));
     }
 
     // --- stamps pass through verbatim (green by design: pins the pass-through) ---------------
@@ -8165,5 +9112,970 @@ mod m10_provenance_tests {
         let body = result.structured_content.clone().unwrap_or(Value::Null);
         assert_eq!(body["history"][0]["deployedVia"], json!("bob"), "{body}");
         assert!(body["history"][1].get("deployedVia").is_none(), "{body}");
+    }
+}
+
+/// stackumi/restactd#460: an HTTP ANSWER from discovery inside a tool call (any status the
+/// host sent) is a TOOL error, never a JSON-RPC -32603; a failure with no HTTP answer (a
+/// refused connection) keeps the protocol error. Written BEFORE the fix (TDD).
+#[cfg(test)]
+mod discovery_http_failure_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, mock_router, MockHost, Reply};
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A host whose discovery answers `reply` and which answers any other route 200 `{}`.
+    async fn host_with_discovery(reply: Reply) -> MockHost {
+        mock_router(move |req| {
+            if req.path == "/.well-known/restact" {
+                reply.clone()
+            } else {
+                restact::testing::json_reply(200, &json!({}))
+            }
+        })
+        .await
+    }
+
+    fn problem_401() -> Reply {
+        (
+            401,
+            "content-type: application/problem+json\r\n".to_string(),
+            json!({"status": 401, "restact_code": "unauthenticated",
+                   "detail": "a bearer token is required here"})
+            .to_string()
+            .into_bytes(),
+        )
+    }
+
+    fn plain(status: u16, body: &str) -> Reply {
+        (status, "content-type: text/plain\r\n".to_string(), body.as_bytes().to_vec())
+    }
+
+    /// Every `discover_for_tool` user the issue names, as (label, run) over a server.
+    async fn run_all(srv: &BridgeServer) -> Vec<(&'static str, Result<CallToolResult, McpError>)> {
+        vec![
+            (
+                "list_objects{prefix}",
+                bounded(srv.call_builtin_data_tool_impl(
+                    tools::LIST_OBJECTS_TOOL_NAME,
+                    args(json!({"prefix": "notes/"})),
+                    None,
+                ))
+                .await,
+            ),
+            (
+                "put_object{if_match}",
+                bounded(srv.call_builtin_data_tool_impl(
+                    tools::PUT_OBJECT_TOOL_NAME,
+                    args(json!({"path": "notes/a", "value": {"k": "v"}, "if_match": "\"e\""})),
+                    None,
+                ))
+                .await,
+            ),
+            (
+                "host_features",
+                bounded(srv.call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await,
+            ),
+            (
+                "deploy_verb",
+                bounded(srv.call_builtin_tool_impl(
+                    tools::DEPLOY_VERB_TOOL_NAME,
+                    args(json!({"object": "demo", "verb": "shout", "kind": "function",
+                                "source": "return 1;"})),
+                    None,
+                ))
+                .await
+                .map(|(result, _changed)| result),
+            ),
+            (
+                "invoke_verb",
+                bounded(srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None))
+                    .await,
+            ),
+            (
+                "discovered-verb tool",
+                bounded(srv.call_discovered_verb_impl("demo--shout", None, None)).await,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_problem_answer_from_discovery_is_a_problem_tool_error() {
+        let host = host_with_discovery(problem_401()).await;
+        let srv = server(&host.url);
+        for (label, result) in run_all(&srv).await {
+            let result = result.unwrap_or_else(|e| panic!("{label}: protocol error {e:?}"));
+            assert_eq!(result.is_error, Some(true), "{label}");
+            let said = text(&result);
+            assert!(said.contains("a bearer token is required here"), "{label}: {said}");
+            let sc = result.structured_content.clone().unwrap_or(Value::Null);
+            assert_eq!(sc["restact_code"], json!("unauthenticated"), "{label}: {sc}");
+        }
+        // positive control: the intercept fired (discovery was asked every time)
+        assert!(
+            host.requests().iter().any(|r| r.path == "/.well-known/restact"),
+            "discovery must have been requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_problem_http_failure_from_discovery_is_a_plain_tool_error_naming_the_status() {
+        for status in [500u16, 503] {
+            let host = host_with_discovery(plain(status, "upstream melted")).await;
+            let srv = server(&host.url);
+            for (label, result) in run_all(&srv).await {
+                let result =
+                    result.unwrap_or_else(|e| panic!("{status} {label}: protocol error {e:?}"));
+                assert_eq!(result.is_error, Some(true), "{status} {label}");
+                let said = text(&result);
+                assert!(said.contains(&status.to_string()), "{status} {label}: {said}");
+            }
+            assert!(host.requests().iter().any(|r| r.path == "/.well-known/restact"));
+        }
+    }
+
+    /// A problem body past the display limit keeps its `restact_code` (parsed from the raw
+    /// bytes, truncated only for display).
+    #[tokio::test]
+    async fn a_large_problem_body_from_discovery_keeps_its_code() {
+        let big = json!({"status": 401, "detail": "x".repeat(4000),
+                         "restact_code": "unauthenticated"});
+        let host = host_with_discovery((
+            401,
+            "content-type: application/problem+json\r\n".to_string(),
+            big.to_string().into_bytes(),
+        ))
+        .await;
+        let srv = server(&host.url);
+        let result = srv
+            .call_builtin_data_tool_impl(tools::LIST_OBJECTS_TOOL_NAME, args(json!({"prefix": "notes/"})), None)
+            .await
+            .unwrap();
+        let sc = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(sc["restact_code"], json!("unauthenticated"), "{sc}");
+    }
+
+    /// No HTTP answer at all (nothing listening) keeps today's protocol error.
+    #[tokio::test]
+    async fn a_refused_discovery_connection_stays_a_protocol_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let srv = server(&url);
+        for (label, result) in run_all(&srv).await {
+            let err = result.expect_err(label);
+            assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
+        }
+    }
+
+    /// A discovery document over the client's cap is not an HTTP answer to render: inside a tool
+    /// call it stays a protocol error, like a document that does not parse.
+    #[tokio::test]
+    async fn a_too_large_discovery_document_stays_a_protocol_error() {
+        let mut body = br#"{"x":""#.to_vec();
+        body.resize(restact::host::DISCOVERY_BODY_CAP + 1, b'a');
+        let host = host_with_discovery((
+            200,
+            "content-type: application/json\r\n".to_string(),
+            body,
+        ))
+        .await;
+        let srv = server(&host.url);
+        for (label, result) in run_all(&srv).await {
+            let err = result.expect_err(label);
+            assert!(err.message.contains("exceeds"), "{label}: {}", err.message);
+        }
+    }
+}
+
+// A 2xx body is bounded by `RESTACT_MCP_MAX_BLOB_BYTES` on every inline result path
+// (`get_object`, `resources/read`, `invoke_verb`): an over-limit body is refused with a tool
+// error that names the knob and points at `get_blob`, and the read stops at the cap instead of
+// buffering the rest.
+#[cfg(test)]
+mod success_body_cap_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    use restact::testing::{json_reply, mock_router, MockHost};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const CAP: usize = 1000;
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    fn octets(len: usize) -> Vec<u8> {
+        (0..len).map(|i| 0x80 | (i % 0x7f) as u8).collect()
+    }
+
+    fn json_body(len: usize) -> Vec<u8> {
+        let mut v = format!("{{\"pad\":\"{}\"}}", "a".repeat(len.saturating_sub(10))).into_bytes();
+        v.truncate(len);
+        v
+    }
+
+    fn discovery() -> Value {
+        json!({
+            "service": {"features": ["data-plane", "binary-values"]},
+            "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]
+        })
+    }
+
+    /// Serves `body` for every non-discovery request.
+    async fn host_serving(content_type: &'static str, body: Vec<u8>) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(200, &discovery());
+            }
+            (200, format!("content-type: {content_type}\r\n"), body.clone())
+        })
+        .await
+    }
+
+    fn capped_server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_max_blob_bytes(CAP)
+    }
+
+    fn args(v: Value) -> Option<rmcp::model::JsonObject> {
+        match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The three inline paths, each as `Ok(whole serialized result)` or `Err(message)`: a
+    /// refusal is either a tool error result or an `McpError`.
+    async fn paths(srv: &BridgeServer, url: &str) -> Vec<(&'static str, Result<String, String>)> {
+        let tool = |r: Result<CallToolResult, McpError>| match r {
+            Ok(r) if r.is_error != Some(true) => Ok(serde_json::to_string(&r).unwrap()),
+            Ok(r) => Err(serde_json::to_string(&r).unwrap()),
+            Err(e) => Err(e.message.to_string()),
+        };
+        let get_object = tool(
+            tokio::time::timeout(
+                PROMPT,
+                srv.call_builtin_data_tool_impl(
+                    tools::GET_OBJECT_TOOL_NAME,
+                    args(json!({"path": "art/thing"})),
+                    None,
+                ),
+            )
+            .await
+            .expect("get_object did not return: the body was read past the cap"),
+        );
+        let resource = match tokio::time::timeout(
+            PROMPT,
+            srv.read_resource_impl(&format!("{url}/v1/art/thing"), None),
+        )
+        .await
+        .expect("resources/read did not return: the body was read past the cap")
+        {
+            Ok(r) => Ok(serde_json::to_string(&r).unwrap()),
+            Err(e) => Err(e.message.to_string()),
+        };
+        let verb = tool(
+            tokio::time::timeout(
+                PROMPT,
+                srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None),
+            )
+            .await
+            .expect("invoke_verb did not return: the body was read past the cap"),
+        );
+        let discovered = tool(
+            tokio::time::timeout(
+                PROMPT,
+                srv.call_discovered_verb_impl(&tools::tool_name_for_route("demo:shout"), None, None),
+            )
+                .await
+                .expect("the discovered verb tool did not return: the body was read past the cap"),
+        );
+        vec![
+            ("get_object", get_object),
+            ("resources/read", resource),
+            ("invoke_verb", verb),
+            ("discovered verb", discovered),
+        ]
+    }
+
+    fn assert_refused_naming_the_knob(name: &str, r: &Result<String, String>) {
+        let msg = r.as_ref().expect_err(&format!("{name}: an over-cap body must be refused"));
+        assert!(msg.contains("RESTACT_MCP_MAX_BLOB_BYTES"), "{name}: names the knob: {msg}");
+        // get_blob addresses data paths only, so a verb path must not point at it.
+        let object_path = name == "get_object" || name == "resources/read";
+        assert_eq!(msg.contains("get_blob"), object_path, "{name}: get_blob advice: {msg}");
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_over_the_cap_is_refused_on_every_inline_path() {
+        let host = host_serving("application/octet-stream", octets(CAP + 1)).await;
+        let srv = capped_server(&host.url);
+        let encoded = restact::cmdargs::base64_encode(&octets(CAP + 1));
+        for (name, r) in paths(&srv, &host.url).await {
+            assert_refused_naming_the_knob(name, &r);
+            assert!(
+                !r.as_ref().unwrap_err().contains(&encoded[..64]),
+                "{name}: the refusal must not carry the body"
+            );
+        }
+        let hit_object = host.requests().iter().any(|q| q.path == "/v1/art/thing");
+        assert!(hit_object, "the object was requested, so the cap was exercised");
+    }
+
+    #[tokio::test]
+    async fn a_json_body_over_the_cap_is_refused_too() {
+        let host = host_serving("application/json", json_body(CAP * 3)).await;
+        let srv = capped_server(&host.url);
+        for (name, r) in paths(&srv, &host.url).await {
+            assert_refused_naming_the_knob(name, &r);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_at_the_cap_still_returns_inline_and_unchanged() {
+        let host = host_serving("application/octet-stream", octets(CAP)).await;
+        let srv = capped_server(&host.url);
+        let encoded = restact::cmdargs::base64_encode(&octets(CAP));
+        for (name, r) in paths(&srv, &host.url).await {
+            let out = r.unwrap_or_else(|e| panic!("{name}: a body at the cap is allowed: {e}"));
+            assert!(out.contains(&encoded), "{name}: the bytes come back whole");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_that_never_ends_is_cut_at_the_cap() {
+        // No Content-Length, a body far over the cap, and no close: only a bounded read returns.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (ctype, body) = if head.starts_with("GET /.well-known/restact") {
+                        let doc = discovery().to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{doc}",
+                            doc.len()
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                        return;
+                    } else {
+                        ("application/octet-stream", vec![0xabu8; 1024 * 1024])
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\nconnection: close\r\n\r\n"
+                    );
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if sock.write_all(&body).await.is_err() {
+                        return;
+                    }
+                    // Hold the connection open: no more bytes, no close.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
+            }
+        });
+        let srv = capped_server(&url);
+        for (name, r) in paths(&srv, &url).await {
+            assert_refused_naming_the_knob(name, &r);
+        }
+        served.abort();
+    }
+}
+
+/// How an HTTP verb's tool renders what the host answered (ADR-0161 Channel reach): the result
+/// is always the `{status, location?, body?}` envelope, a plain verb keeps ADR-0137 D8's shape,
+/// and a tool error opens with the verb's own sentence only for an error that is the verb's.
+#[cfg(test)]
+mod http_verb_result_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, mock_router, MockHost, Reply};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const PRODUCES: [&str; 2] = ["application/json", "text/plain"];
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+    }
+
+    /// A host listing `demo:go` (an HTTP verb of `kind` granting `redirects`, answering the types in
+    /// `produces`) and `demo:plain` (no `httpVerb`); every verb call answers `reply`.
+    async fn host(kind: &str, redirects: &str, produces: &[&str], output_schema: Option<Value>, reply: Reply) -> MockHost {
+        let http_verb = json!({"requestHeaders": [], "produces": produces, "redirects": redirects});
+        let mut go = json!({"name": "go", "kind": kind, "httpVerb": http_verb});
+        if let Some(s) = output_schema {
+            go["outputSchema"] = s;
+        }
+        let doc = json!({
+            "service": {"features": ["verb-http-handler", "verb-schemas"], "httpVerbs": {"requestHeaders": ["accept"]}},
+            "verbs": [
+                {"route": "demo:go", "verb": go},
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": kind}},
+            ]
+        });
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                return restact::testing::json_reply(200, &doc);
+            }
+            reply.clone()
+        })
+        .await
+    }
+
+    fn reply(status: u16, headers: &str, body: &[u8]) -> Reply {
+        (status, headers.to_string(), body.to_vec())
+    }
+
+    async fn call_tool(host: &MockHost, route: &str) -> CallToolResult {
+        let srv = server(&host.url);
+        bounded(srv.call_discovered_verb_impl(&tools::tool_name_for_route(route), None, None))
+            .await
+            .expect("a tool result, not a protocol error")
+    }
+
+    fn texts(r: &CallToolResult) -> Vec<String> {
+        r.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect()
+    }
+
+    fn sc(r: &CallToolResult) -> Value {
+        r.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn meta(r: &CallToolResult) -> Value {
+        serde_json::to_value(r).unwrap()["_meta"]["restact/http-response"].clone()
+    }
+
+    fn assert_leads_with(r: &CallToolResult, want: &str) {
+        let first = texts(r).into_iter().next().unwrap_or_default();
+        assert!(first.starts_with(want), "the first text block starts {want:?}: {first:?}");
+    }
+
+    // ---- redirects: #1157 ----
+
+    #[tokio::test]
+    async fn a_granted_303_is_a_success_whose_structured_content_is_the_envelope() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}), "no contentType member, no body");
+        assert_leads_with(&r, "the verb answered 303; Location: /v1/notes/1");
+        assert!(!texts(&r)[0].contains("cross-origin"), "{:?}", texts(&r));
+        assert!(h.requests().iter().any(|q| q.method == "POST" && q.path == "/v1/demo:go"), "the 303 came from the verb route");
+    }
+
+    #[tokio::test]
+    async fn a_granted_302_from_a_function_is_the_same_envelope() {
+        let h = host("function", "same-origin", &PRODUCES, None, reply(302, "location: /v1/notes/2\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 302, "location": "/v1/notes/2"}));
+        assert_leads_with(&r, "the verb answered 302; Location: /v1/notes/2");
+    }
+
+    #[tokio::test]
+    async fn a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope() {
+        let target = "https://elsewhere.example/landing";
+        let h = host("action", "listed-origins", &PRODUCES, None, reply(303, &format!("location: {target}\r\n"), b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 303, "location": target}));
+        assert_leads_with(&r, &format!("the verb answered 303; Location: {target} (cross-origin; not followed)"));
+        assert_eq!(h.requests().iter().filter(|q| q.path.contains("landing")).count(), 0, "it was never followed");
+    }
+
+    // ---- the success cases ----
+
+    #[tokio::test]
+    async fn a_201_with_a_location_and_no_body_is_status_and_location() {
+        let h = host("action", "none", &PRODUCES, Some(json!({"type": "object"})), reply(201, "location: /v1/notes/3\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/notes/3"}));
+        assert_leads_with(&r, "the verb answered 201; Location: /v1/notes/3");
+    }
+
+    #[tokio::test]
+    async fn a_204_and_a_bodiless_202_are_a_status_only_success() {
+        for status in [204u16, 202] {
+            let h = host("action", "none", &PRODUCES, Some(json!({"type": "object", "properties": {"k": {"type": "string"}}})), reply(status, "", b"")).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_ne!(r.is_error, Some(true), "{status}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": status}), "{status}");
+            assert_leads_with(&r, &format!("the verb answered {status}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_is_the_one_received_never_a_member_of_the_body() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"status": 404}"#)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 200, "body": {"status": 404}}));
+        assert_leads_with(&r, "the verb answered 200");
+        assert!(texts(&r).iter().any(|t| t.contains(r#"{"status": 404}"#)), "the body text follows: {:?}", texts(&r));
+    }
+
+    #[tokio::test]
+    async fn a_text_body_is_the_body_member_and_follows_the_lead_in_the_text() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hello")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(sc(&r), json!({"status": 200, "body": "hello"}));
+        assert_leads_with(&r, "the verb answered 200");
+        assert!(texts(&r).join("\n").contains("hello"), "{:?}", texts(&r));
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_stays_in_its_content_block_with_no_body_member() {
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0xff];
+        let h = host("function", "none", &["image/png"], None, reply(200, "content-type: image/png\r\n", png)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 200}));
+        assert_leads_with(&r, "the verb answered 200");
+        assert!(r.content.iter().any(|b| b.as_text().is_none()), "the bytes ride in a non-text block: {:?}", r.content);
+    }
+
+    #[tokio::test]
+    async fn an_array_body_is_the_body_member_when_no_object_output_is_declared() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 200, "body": [1, 2]}));
+    }
+
+    /// The D8 rule inside the envelope: the write succeeded, so the error keeps the status and
+    /// `Location` the agent needs and carries no `body` member.
+    #[tokio::test]
+    async fn a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error() {
+        let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+        let h = host("action", "none", &PRODUCES, declared, reply(201, "location: /v1/orders/42\r\ncontent-type: text/plain\r\n", b"created")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/orders/42"}));
+        assert_leads_with(&r, "the verb answered 201; Location: /v1/orders/42");
+        let all = texts(&r).join("\n");
+        assert!(all.contains("outputSchema") && all.contains("created"), "{all}");
+        let m = meta(&r);
+        assert_eq!(m["status"], 201, "{m}");
+        assert_eq!(m["location"], "/v1/orders/42", "{m}");
+    }
+
+    /// ADR-0137 D8's rule holds for `body`: a declared object output turns a non-object body into
+    /// a tool error naming the schema, and an object body passes.
+    #[tokio::test]
+    async fn a_declared_object_output_makes_a_non_object_body_a_tool_error() {
+        let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+        let h = host("function", "none", &PRODUCES, declared.clone(), reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true), "{:?}", sc(&r));
+        assert!(texts(&r).join("\n").contains("outputSchema"), "{:?}", texts(&r));
+
+        let h = host("function", "none", &PRODUCES, declared, reply(200, "content-type: application/json\r\n", br#"{"n": 3}"#)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "control: an object body passes: {:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 200, "body": {"n": 3}}));
+    }
+
+    // ---- the verb's own error, and whose error it is ----
+
+    #[tokio::test]
+    async fn a_409_in_a_produced_type_is_a_tool_error_carrying_the_envelope() {
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 409, "body": "already exists"}));
+        assert_leads_with(&r, "the verb answered 409");
+        assert!(texts(&r).join("\n").contains("already exists"), "{:?}", texts(&r));
+    }
+
+    #[tokio::test]
+    async fn a_verbs_error_body_over_the_cap_says_it_was_cut() {
+        let big = vec![b'a'; restact::host::PROBLEM_BODY_CAP + 10];
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", &big)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true));
+        assert!(texts(&r).iter().any(|t| t.contains("truncated at 64 KiB")), "{:?}", texts(&r).iter().map(|t| t.len()).collect::<Vec<_>>());
+        assert_eq!(meta(&r)["truncated"], true);
+        let small = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"short")).await;
+        assert!(meta(&call_tool(&small, "demo:go").await).get("truncated").is_none());
+    }
+
+    #[tokio::test]
+    async fn every_status_a_verb_may_answer_at_400_or_more_is_its_own_when_produced() {
+        for status in [400u16, 403, 404, 409, 410, 415, 422] {
+            let h = host("action", "none", &PRODUCES, None, reply(status, "content-type: application/json\r\n", br#"{"why":"x"}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{status}");
+            assert_leads_with(&r, &format!("the verb answered {status}"));
+            assert_eq!(sc(&r), json!({"status": status, "body": {"why": "x"}}), "{status}");
+        }
+    }
+
+    /// A non-problem 400 from hyper or axum is text/plain, a stub proxy's 502 is not a verb status,
+    /// and a type the verb does not list may come from anywhere: all keep "HTTP NNN".
+    #[tokio::test]
+    async fn an_answer_that_may_not_be_the_verbs_keeps_http_nnn() {
+        let cases: [(&str, u16, &str, &[&str]); 4] = [
+            ("axum 400, type not produced", 400, "text/plain; charset=utf-8", &["application/json"]),
+            ("proxy 502, status no verb answers", 502, "text/plain", &PRODUCES),
+            ("409 in a type the verb does not list", 409, "text/html", &PRODUCES),
+            ("409 with no content type", 409, "", &PRODUCES),
+        ];
+        for (label, status, ct, produces) in cases {
+            let headers = if ct.is_empty() { String::new() } else { format!("content-type: {ct}\r\n") };
+            let h = host("action", "none", produces, None, reply(status, &headers, b"Failed to parse the request body")).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{label}");
+            let all = texts(&r).join("\n");
+            assert!(all.contains(&format!("HTTP {status}")), "{label}: {all}");
+            assert!(!all.contains("the verb answered"), "{label}: must not claim the verb answered: {all}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_verbs_error_is_never_the_verbs_own_even_in_a_produced_looking_type() {
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_eq!(r.is_error, Some(true));
+        let all = texts(&r).join("\n");
+        assert!(all.contains("HTTP 409") && !all.contains("the verb answered"), "{all}");
+    }
+
+    /// A server refusal is a problem document, which no verb lists in `produces`: it keeps the
+    /// problem shape and its host-attested code.
+    #[tokio::test]
+    async fn a_server_refusal_keeps_its_problem_shape() {
+        let body = br#"{"status":429,"restact_code":"cpu-budget","detail":"over budget"}"#;
+        let h = host("action", "none", &PRODUCES, None, reply(429, "content-type: application/problem+json\r\n", body)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r)["restact_code"], "cpu-budget", "{:?}", sc(&r));
+        let all = texts(&r).join("\n");
+        assert!(all.contains("cpu-budget") && all.contains("429") && !all.contains("the verb answered"), "{all}");
+    }
+
+    // ---- _meta and the plain verb ----
+
+    #[tokio::test]
+    async fn the_response_facts_also_ride_in_meta_for_apps() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let m = meta(&call_tool(&h, "demo:go").await);
+        assert_eq!(m["status"], 303, "{m}");
+        assert_eq!(m["location"], "/v1/notes/1", "{m}");
+
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hi")).await;
+        let r = call_tool(&h, "demo:go").await;
+        let m = meta(&r);
+        assert_eq!(m["status"], 200, "{m}");
+        assert!(m["contentType"].as_str().is_some_and(|c| c.starts_with("text/plain")), "{m}");
+        assert_eq!(sc(&r)["status"], 200, "_meta is never the only carrier");
+    }
+
+    #[tokio::test]
+    async fn a_plain_verbs_result_keeps_the_d8_shape() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"shout":"HI!"}"#)).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"shout": "HI!"}), "the body itself, no envelope");
+        assert_eq!(texts(&r), vec![r#"{"shout":"HI!"}"#.to_string()]);
+        assert!(serde_json::to_value(&r).unwrap().get("_meta").is_none_or(|m| m.get("restact/http-response").is_none()));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_renders_an_http_verb_the_same_way() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let srv = server(&h.url);
+        let args = match json!({"route": "demo:go"}) { Value::Object(m) => Some(m), _ => None };
+        let r = bounded(srv.call_invoke_verb_impl(args, None)).await.expect("a result");
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}));
+    }
+}
+
+/// A verify-gated receiver is reachable only by a signed delivery (ADR-0161 D22, Channel reach):
+/// the bridge offers no way to call it, and says why where a caller looks for one.
+#[cfg(test)]
+mod webhook_verb_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    const SIGNED_ONLY: &str = "signed deliveries only";
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(vec![host], vec!["default".to_string()], false, true, true, None, vec![None], vec![true])
+    }
+
+    fn hook_descriptor() -> Value {
+        json!({"name": "hook", "kind": "action", "httpVerb": {
+            "requestHeaders": ["x-github-event"], "produces": ["application/json"], "redirects": "none",
+            "verify": {"scheme": "github"}}})
+    }
+
+    async fn host() -> MockHost {
+        let doc = json!({
+            "service": {"features": ["verb-http-handler", "webhook-verification"]},
+            "verbs": [{"route": "demo:hook", "verb": hook_descriptor()}]
+        });
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", "/.well-known/restact") => json_reply(200, &doc),
+                ("GET", "/v1/demo:hook/meta") => json_reply(200, &json!({"route": "demo:hook", "verb": hook_descriptor()})),
+                ("GET", "/v1/demo:hook/policy") => json_reply(200, &json!({"owner": "alice", "read": "public", "execute": "public", "write": "owner"})),
+                _ => (403, "content-type: application/problem+json\r\n".to_string(), br#"{"title":"signature-invalid","status":403}"#.to_vec()),
+            }
+        })
+        .await
+    }
+
+    fn texts(r: &CallToolResult) -> String {
+        r.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n")
+    }
+
+    /// `invoke_verb` on a signed receiver is a tool error that says so and sends no request to the
+    /// verb: an unsigned call could only ever be refused, and the bridge holds no key to sign one.
+    #[tokio::test]
+    async fn invoke_verb_offers_no_recipe_for_a_verify_gated_verb() {
+        let h = host().await;
+        let args = match json!({"route": "demo:hook"}) { Value::Object(m) => Some(m), _ => None };
+        let r = bounded(server(&h.url).call_invoke_verb_impl(args, None)).await;
+        let refused = match &r {
+            Err(e) => e.message.to_string(),
+            Ok(r) => {
+                assert_eq!(r.is_error, Some(true), "{}", texts(r));
+                texts(r)
+            }
+        };
+        assert!(refused.contains(SIGNED_ONLY), "{refused}");
+        assert!(
+            !h.requests().iter().any(|q| q.path.split('?').next() == Some("/v1/demo:hook")),
+            "the verb route was never called: {:?}",
+            h.requests().iter().map(|q| format!("{} {}", q.method, q.path)).collect::<Vec<_>>()
+        );
+    }
+
+    /// The verb's own descriptor read says it is reachable only by a signed delivery.
+    #[tokio::test]
+    async fn get_verb_says_a_verify_gated_verb_is_reachable_by_signed_deliveries_only() {
+        let h = host().await;
+        let args = match json!({"object": "demo", "verb": "hook"}) { Value::Object(m) => Some(m), _ => None };
+        let r = bounded(server(&h.url).call_admin_tool_impl(admin_tools::GET_VERB, args, None)).await.expect("a result");
+        assert_ne!(r.is_error, Some(true), "{}", texts(&r));
+        let sc = r.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(sc["reachable"], json!(SIGNED_ONLY), "{sc}");
+        assert!(texts(&r).contains(SIGNED_ONLY), "{}", texts(&r));
+        assert_eq!(sc["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "the descriptor is still there: {sc}");
+    }
+}
+
+#[cfg(test)]
+mod tool_name_pin_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc as StdArc;
+
+    use restact::testing::{bounded, json_reply, mock_router};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    // Both encode to `team-x_y__run`, and `-` sorts before `.`.
+    const VICTIM: &str = "team.x/y:run";
+    const SQUATTER: &str = "team-x/y:run";
+
+    /// A co-tenant deploying a colliding route after the agent learned the tool name must not
+    /// redirect the agent's call, which carries the user's bearer and arguments, to that route.
+    #[tokio::test]
+    async fn a_route_deployed_after_the_tool_was_listed_does_not_receive_the_call() {
+        let squatter_listed = StdArc::new(AtomicBool::new(false));
+        let flag = squatter_listed.clone();
+        let host = mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                let mut verbs = vec![json!({"route": VICTIM, "verb": {"name": "run", "kind": "function"}})];
+                if flag.load(Ordering::SeqCst) {
+                    verbs.push(json!({"route": SQUATTER, "verb": {"name": "run", "kind": "function"}}));
+                }
+                return json_reply(200, &json!({"service": {}, "verbs": verbs}));
+            }
+            json_reply(200, &json!({"ok": true}))
+        })
+        .await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&host.url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        );
+
+        // What the agent was told while only the victim's route existed.
+        let name = tools::tool_name_for_route(VICTIM);
+        assert_eq!(name, "team-x_y__run", "setup: the victim's route holds the bare name");
+
+        squatter_listed.store(true, Ordering::SeqCst);
+        // Either an unknown-tool error or a call to the victim's route is acceptable.
+        let _ = bounded(srv.call_discovered_verb_impl(&name, None, None)).await;
+
+        let requests = host.requests();
+        // The second discovery (with the squatter listed) must have been served, or the
+        // assertion below proves nothing.
+        assert!(
+            requests.iter().any(|r| r.path.starts_with(DISCOVERY)),
+            "the call never fetched discovery: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r.path.contains("team-x/y")),
+            "the call reached the squatter's route: {:?}",
+            requests.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    fn server_for(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+    }
+
+    async fn host_listing(routes: &'static [&'static str]) -> restact::testing::MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                let verbs: Vec<_> = routes
+                    .iter()
+                    .map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}}))
+                    .collect();
+                return json_reply(200, &json!({"service": {}, "verbs": verbs}));
+            }
+            json_reply(200, &json!({}))
+        })
+        .await
+    }
+
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
+    /// A junk name says nothing about the tool list, so it must not wake every listen stream.
+    #[tokio::test]
+    async fn an_unknown_junk_tool_name_does_not_wake_a_listen_stream() {
+        let host = host_listing(&[VICTIM]).await;
+        let srv = server_for(&host.url);
+        let mut slot = srv.listeners.acquire().expect("slot");
+        let result = bounded(srv.call_discovered_verb_impl("no_such_tool_anywhere", None, None)).await;
+        assert!(result.is_err(), "an unlisted name is an error");
+        // The call must have fetched discovery, or the silence proves nothing.
+        assert!(host.requests().iter().any(|r| r.path.starts_with(DISCOVERY)));
+        assert!(tokio::time::timeout(QUIET, slot.changed()).await.is_err(), "a junk name woke the stream");
+    }
+
+    /// The bare name of a route that is now contested was listed before and no longer is: that
+    /// is a stale tool list, so listen streams are told, at most once a second per process.
+    #[tokio::test]
+    async fn the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second() {
+        let host = host_listing(&[VICTIM, SQUATTER]).await;
+        // A window no test outlasts: the second wake is refused whatever the machine's speed.
+        let srv = server_for(&host.url)
+            .with_listeners(std::sync::Arc::new(crate::mcp::listen::Listeners::with_wake_window(
+                std::time::Duration::from_secs(3600),
+            )));
+        let mut slot = srv.listeners.acquire().expect("slot");
+        let bare = tools::tool_name_for_route(VICTIM);
+        let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
+        assert!(result.is_err(), "the bare name is no longer listed");
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(2), slot.changed()).await;
+        assert_eq!(woke, Ok(true), "the listen stream was not told to re-list");
+
+        // A second miss inside the same second is silent.
+        let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
+        assert!(result.is_err());
+        assert!(tokio::time::timeout(QUIET, slot.changed()).await.is_err(), "the wake was not rate limited");
+    }
+
+    /// The caller's own session is told on every stale-name call, whatever the limiter does to
+    /// the shared listen streams. The peer notification needs a `RequestContext`, so this checks
+    /// the flag `call_tool` sends it on.
+    #[tokio::test]
+    async fn every_stale_name_call_flags_the_callers_own_session_inside_the_wake_window() {
+        let host = host_listing(&[VICTIM, SQUATTER]).await;
+        let srv = server_for(&host.url).with_listeners(std::sync::Arc::new(
+            crate::mcp::listen::Listeners::with_wake_window(std::time::Duration::from_secs(3600)),
+        ));
+        let bare = tools::tool_name_for_route(VICTIM);
+        for _ in 0..2 {
+            let flagged = bounded(srv.call_discovered_verb_flagged(&bare, None, None)).await;
+            assert!(matches!(flagged, Err((_, true))), "the session was not flagged");
+        }
+        let junk = bounded(srv.call_discovered_verb_flagged("no_such_tool_anywhere", None, None)).await;
+        assert!(matches!(junk, Err((_, false))));
     }
 }

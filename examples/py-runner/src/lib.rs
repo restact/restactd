@@ -27,6 +27,7 @@
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
+//!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
@@ -53,11 +54,11 @@ mod bindings;
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::{log, LogLevel};
 #[cfg(not(test))]
-use bindings::rest_act::plugin::{compose, event, identity, llm, object};
+use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
 use test_host::host::{log, LogLevel};
 #[cfg(test)]
-use test_host::{compose, event, identity, llm, object};
+use test_host::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
 mod test_host;
 use bindings::{Guest, InvocationError, Payload};
@@ -80,12 +81,14 @@ static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
 struct Component;
 
-/// Frame prefix: ASCII "RA". Byte 2 is the mode (run vs. compile-only validate).
+/// Frame prefix: ASCII "RA". Byte 2 is the mode: run, compile-only validate, or the run of an HTTP verb.
 const FRAME_PREFIX: [u8; 2] = [0x52, 0x41];
 /// Run mode: evaluate the script and call its `invoke(input)`.
 const FRAME_RUN: u8 = 0x01;
 /// Validate mode: parse-only syntax check, no execution (ADR-0025).
 const FRAME_VALIDATE: u8 = 0x02;
+/// Run mode of a verb deployed with `http=true` (ADR-0161 D16).
+const FRAME_HTTP: u8 = 0x03;
 
 /// Heap memory cap set BELOW the host's 32 MiB Store limiter, so a runaway
 /// allocation faults catchably here before tripping the outer wasm memory trap.
@@ -125,7 +128,7 @@ fn os_policy() -> OsPolicy {
 /// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
 /// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
 /// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
-/// the message in a `script-frame` `InvocationError`. The host's `frame()` is the
+/// the message in an `internal` `InvocationError`. The host's `frame()` is the
 /// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
 /// runner has `parse_frame_*` below). Byte-for-byte identical to the JS runner.
 fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
@@ -153,7 +156,20 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// Wrap a host-capability error as a monty exception carrying the tagged code,
 /// to be raised into the script via `ExtFunctionResult::Error`.
 fn host_exc(code: &str, message: &str) -> MontyException {
-    MontyException::new(ExcType::RuntimeError, Some(format!("{HOST_ERR_TAG}{code}\u{1}{message}")))
+    let tagged = format!("{HOST_ERR_TAG}{code}\u{1}{message}");
+    if RUNNER_CODES.contains(&code) {
+        MINTED.with(|m| m.borrow_mut().insert(tagged.clone()));
+    }
+    MontyException::new(ExcType::RuntimeError, Some(tagged))
+}
+
+/// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+
+thread_local! {
+    /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
+    /// itself is not mistaken for the host (ADR-0147).
+    static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Map a propagating monty exception to an `InvocationError`. An uncaught host
@@ -163,7 +179,10 @@ fn exc_to_err(e: &MontyException) -> InvocationError {
     if let Some(msg) = e.message() {
         if let Some(rest) = msg.strip_prefix(HOST_ERR_TAG) {
             let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
-            return InvocationError { code: code.to_string(), message: message.to_string() };
+            if !RUNNER_CODES.contains(&code) || MINTED.with(|m| m.borrow().contains(msg)) {
+                return InvocationError { code: code.to_string(), message: message.to_string() };
+            }
+            return err("invalid-input", format!("the verb raised '{code}', a code only the host may raise: {message}"));
         }
     }
     err("script-error", e.to_string())
@@ -380,6 +399,87 @@ fn as_text(v: Option<ObjectRef<'_>>) -> String {
     }
 }
 
+/// ADR-0136 D1: a stored `property-value` as the Python object a script expects. `text` is a
+/// `str`; `json` is parsed (int stays int, bool stays bool, object is a dict).
+fn pv_to_monty(v: object::PropertyValue) -> Result<MontyObject, InvocationError> {
+    fn conv(v: serde_json::Value) -> MontyObject {
+        use serde_json::Value as J;
+        match v {
+            J::Null => MontyObject::none(),
+            J::Bool(b) => MontyObject::bool(b),
+            J::Number(n) => n.as_i64().map(MontyObject::int).unwrap_or_else(|| MontyObject::float(n.as_f64().unwrap_or(f64::NAN))),
+            J::String(s) => MontyObject::string(s),
+            J::Array(a) => MontyObject::list(a.into_iter().map(conv)),
+            J::Object(o) => MontyObject::dict(o.into_iter().map(|(k, v)| (MontyObject::string(k), conv(v)))),
+        }
+    }
+    match v {
+        object::PropertyValue::Text(t) => Ok(MontyObject::string(t)),
+        // The host stores canonical JSON it admitted; a text it cannot re-read is `invalid-input`
+        // (never a `str`, which a read-modify-write would store back as a string; restact#859).
+        object::PropertyValue::Json(j) => serde_json::from_str(&j)
+            .map(conv)
+            .map_err(|_| err("invalid-input", "a stored json property value could not be parsed")),
+    }
+}
+
+fn opt_pv_to_obj(v: Option<object::PropertyValue>) -> Result<MontyObject, InvocationError> {
+    v.map(pv_to_monty).unwrap_or_else(|| Ok(MontyObject::none()))
+}
+
+/// A value-or-error conversion as the script sees it: the value, or a raised host error.
+fn conv_result(r: Result<MontyObject, InvocationError>) -> ExtFunctionResult {
+    match r {
+        Ok(v) => ExtFunctionResult::Return(v),
+        Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+    }
+}
+
+/// A script value leaving as a `property-value`: a `str` is `text`, anything else its JSON.
+/// `None` is not a value (the host would have no member to store); use `obj.remove`.
+fn monty_to_pv(r: ObjectRef<'_>) -> Result<object::PropertyValue, String> {
+    if let Some(t) = r.as_str() {
+        return Ok(object::PropertyValue::Text(t.to_string()));
+    }
+    if is_none(r) {
+        return Err("a property value must not be None (use obj.remove to delete a property)".to_string());
+    }
+    check_pv(r, 0, &mut { MAX_JSON_BYTES })?;
+    to_json(&r.to_owned()).map(object::PropertyValue::Json)
+}
+
+/// Refuse any node outside the stored-value mapping (nested None, bool, int, finite float, str,
+/// list, dict with str keys) so the output-only `$`-tags are never persisted.
+fn check_pv(r: ObjectRef<'_>, depth: usize, budget: &mut usize) -> Result<(), String> {
+    if depth >= MAX_JSON_DEPTH {
+        return Err("value is nested too deeply".to_string());
+    }
+    // Shared nodes make the walk exponential in the heap size; bound the visits.
+    *budget = budget.checked_sub(1).ok_or_else(|| "value is too large".to_string())?;
+    match unstable::node(r) {
+        MontyNode::None | MontyNode::Bool(_) | MontyNode::String(_) => Ok(()),
+        MontyNode::Int(i) if i.unsigned_abs() < 1u64 << 53 => Ok(()),
+        MontyNode::Float(f) if f.is_finite() => Ok(()),
+        MontyNode::List(_) => r.items().unwrap_or_default().into_iter().try_for_each(|v| check_pv(v, depth + 1, budget)),
+        MontyNode::Dict(_) => r.pairs().unwrap_or_default().into_iter().try_for_each(|(k, v)| {
+            if k.as_str().is_none() {
+                return Err("a property value's dict keys must be str".to_string());
+            }
+            check_pv(v, depth + 1, budget)
+        }),
+        _ => Err("a property value may only be bool, int (within ±(2^53-1)), finite float, str, list or dict with str keys".to_string()),
+    }
+}
+
+fn subject_kind_name() -> String {
+    use crate::bindings::rest_act::plugin::identity::SubjectForm;
+    match identity::subject_kind() {
+        SubjectForm::Real => "real",
+        SubjectForm::Pairwise => "pairwise",
+    }
+    .to_string()
+}
+
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
     v.map(MontyObject::string).unwrap_or_else(MontyObject::none)
 }
@@ -400,12 +500,16 @@ const USAGE_CLASS: u128 = 6;
 const QUERY_PAGE_CLASS: u128 = 7;
 const QUERY_ROW_CLASS: u128 = 8;
 const QUERY_CURSOR_CLASS: u128 = 9;
+const REQUEST_CLASS: u128 = 10;
+const RESPONSE_CLASS: u128 = 11;
 const OBJ_INSTANCE: u128 = 0x11;
 const CALLER_INSTANCE: u128 = 0x12;
 const SHAPE_INSTANCE: u128 = 0x13;
 const LLM_INSTANCE: u128 = 0x14;
 const COMPLETION_INSTANCE: u128 = 0x15;
 const USAGE_INSTANCE: u128 = 0x16;
+const REQUEST_INSTANCE: u128 = 0x17;
+const RESPONSE_INSTANCE: u128 = 0x18;
 
 fn host_class(name: &str, id: u128) -> MontyObject {
     MontyObject::class_type(name, MontyUuid::from_u128(id), true, true, [])
@@ -431,6 +535,16 @@ fn caller_dataclass() -> MontyObject {
 /// method-call `FunctionCall` (ADR-0095 D3).
 fn llm_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
+}
+
+/// `request` resolves to this host class instance (ADR-0161 D6): `.method()` and `.header(name)`.
+fn request_dataclass() -> MontyObject {
+    MontyObject::class_instance(host_class("Request", REQUEST_CLASS), MontyUuid::from_u128(REQUEST_INSTANCE), [])
+}
+
+/// `response` resolves to this host class instance (ADR-0161 D6): the three setters.
+fn response_dataclass() -> MontyObject {
+    MontyObject::class_instance(host_class("Response", RESPONSE_CLASS), MontyUuid::from_u128(RESPONSE_INSTANCE), [])
 }
 
 fn int_of(v: u64) -> MontyObject {
@@ -587,13 +701,13 @@ fn shape_to_monty(s: object::ObjectShape) -> MontyObject {
 /// `.path`, `.properties` (a dict of the caller-readable values) and `.order_value`;
 /// `.cursor` is None once the result set is exhausted, else a value to pass straight
 /// back as `cursor=`. Every instance gets its own id so no two rows alias.
-fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
+fn query_page_to_monty(p: object::QueryPage) -> Result<MontyObject, InvocationError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x100);
     let id = || MontyUuid::from_u128(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)));
     let mut rows = Vec::with_capacity(p.objects.len());
     for row in p.objects {
         let props = MontyObject::dict(
-            row.properties.into_iter().map(|(k, v)| (MontyObject::string(k), MontyObject::string(v))),
+            row.properties.into_iter().map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o))).collect::<Result<Vec<_>, _>>()?,
         );
         rows.push(MontyObject::class_instance(
             host_class("QueryRow", QUERY_ROW_CLASS),
@@ -601,7 +715,7 @@ fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
             [
                 (MontyObject::string("path"), MontyObject::string(row.path)),
                 (MontyObject::string("properties"), props),
-                (MontyObject::string("order_value"), MontyObject::string(row.order_value)),
+                (MontyObject::string("order_value"), pv_to_monty(row.order_value)?),
             ],
         ));
     }
@@ -616,11 +730,11 @@ fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
         ),
         None => MontyObject::none(),
     };
-    MontyObject::class_instance(
+    Ok(MontyObject::class_instance(
         host_class("QueryPage", QUERY_PAGE_CLASS),
         id(),
         [(MontyObject::string("objects"), MontyObject::list(rows)), (MontyObject::string("cursor"), cursor)],
-    )
+    ))
 }
 
 fn invalid_input(detail: impl AsRef<str>) -> ExtFunctionResult {
@@ -703,33 +817,52 @@ fn query_call(args: &CallArgs) -> ExtFunctionResult {
         Ok((prefix, order_by, descending, predicate, limit, cursor)) => {
             let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
             let page = object::query(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref());
-            ExtFunctionResult::Return(query_page_to_monty(page))
+            conv_result(query_page_to_monty(page))
         }
         Err(m) => invalid_input(m),
     }
 }
 
-/// `obj.set_at_if(path, name, value, expected=None)`: write iff the property currently
-/// reads `expected` (None: iff absent). A stale expectation raises `precondition-failed`.
-fn set_at_if_call(args: &CallArgs) -> ExtFunctionResult {
-    let text = |i: usize, name: &str| -> Result<Option<String>, String> {
-        match arg_or_kw(args, i, name)? {
-            None => Ok(None),
-            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{name}` must be a string")),
+/// The arguments of `obj.set(name, value)` / `set_at(path, name, value)` /
+/// `set_at_if(path, name, value, expected=None)`, each given positionally or by keyword. The
+/// string parameters are strict; `value` is any non-None Python value; `expected` None or left
+/// out means "iff absent". A bad one is `invalid-input` (the host is never called).
+fn write_args(method: &str, args: &CallArgs, names: &[&str]) -> Result<(Vec<String>, object::PropertyValue, Option<object::PropertyValue>), String> {
+    if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
+        return Err(format!("`{method}` takes {}", names.join(", ")));
+    }
+    let get = |i: usize| -> Result<Option<ObjectRef<'_>>, String> {
+        match (args.arg(i), args.kwarg(names[i])) {
+            (Some(_), Some(_)) => Err(format!("`{}` was given twice", names[i])),
+            (a, k) => Ok(a.or(k)),
         }
     };
-    let read = || -> Result<(String, String, String, Option<String>), String> {
-        if args.args().len() > 4 || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| ["path", "name", "value", "expected"].contains(&n))) {
-            return Err("set_at_if takes path, name, value and expected".to_string());
-        }
-        let need = |i: usize, n: &str| text(i, n)?.ok_or_else(|| format!("`{n}` is required"));
-        Ok((need(0, "path")?, need(1, "name")?, need(2, "value")?, text(3, "expected")?))
+    let n_str = names.iter().position(|n| *n == "value").unwrap_or(0);
+    let mut strs = Vec::with_capacity(n_str);
+    for (i, n) in names.iter().enumerate().take(n_str) {
+        let v = get(i)?.filter(|v| !is_none(*v)).ok_or_else(|| format!("`{n}` is required"))?;
+        strs.push(v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?);
+    }
+    let value = monty_to_pv(get(n_str)?.ok_or("`value` is required")?)?;
+    let expected = match names.get(n_str + 1) {
+        Some(_) => get(n_str + 1)?.filter(|v| !is_none(*v)).map(monty_to_pv).transpose()?,
+        None => None,
     };
-    match read() {
-        Ok((path, name, value, expected)) => match object::set_at_if(&path, &name, &value, expected.as_deref()) {
-            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-        },
+    Ok((strs, value, expected))
+}
+
+fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
+    let names: &[&str] = match method {
+        "set" => &["name", "value"],
+        "set_at" => &["path", "name", "value"],
+        _ => &["path", "name", "value", "expected"],
+    };
+    match write_args(method, args, names) {
+        Ok((s, v, e)) => unit_result(match method {
+            "set" => object::set(&s[0], &v),
+            "set_at" => object::set_at(&s[0], &s[1], &v),
+            _ => object::set_at_if(&s[0], &s[1], &v, e.as_ref()),
+        }),
         Err(m) => invalid_input(m),
     }
 }
@@ -839,17 +972,23 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // event grant. Throws on a denied/invalid publish.
         "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| unit_result(event::publish(&t, &n, &d))),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(object::get(&n)))),
-        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| ret(opt_string_to_obj(object::get_at(&p, &n)))),
+        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| conv_result(opt_pv_to_obj(object::get(&n)))),
+        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| conv_result(opt_pv_to_obj(object::get_at(&p, &n)))),
         "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
         "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
-        "set" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(object::set(&n, &v))),
+        "set" if on(OBJ_INSTANCE) => set_call(function_name, args),
+        // obj.remove(name) / obj.remove_at(path, name): remove a data property (feature object-remove).
+        "remove" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::remove(&n))),
+        "remove_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n))),
+        // obj.set_subject(name) / obj.set_subject_at(path, name) (ADR-0173 D7).
+        "set_subject" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::set_subject(&n))),
+        "set_subject_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::set_subject_at(&p, &n))),
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
-        "set_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name", "value"], |[p, n, v]| unit_result(object::set_at(&p, &n, &v))),
+        "set_at" if on(OBJ_INSTANCE) => set_call(function_name, args),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
         "path" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(object::path()))),
         "query" if on(OBJ_INSTANCE) => query_call(args),
-        "set_at_if" if on(OBJ_INSTANCE) => set_at_if_call(args),
+        "set_at_if" if on(OBJ_INSTANCE) => set_call(function_name, args),
         "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
         "shape_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
         // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
@@ -866,6 +1005,18 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
         "invoker" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
         "actor" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
+        // caller.subject_kind() (ADR-0173 D6): "real" or "pairwise".
+        "subject_kind" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::string(subject_kind_name()))),
+        // request.method() / request.header(name) and response.set_status / set_header /
+        // set_content_type (ADR-0161 D6): the host validates each call.
+        "method" if on(REQUEST_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::method()))),
+        "header" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::header(&n) {
+            Ok(v) => ret(opt_string_to_obj(v)),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        }),
+        "set_status" if on(RESPONSE_INSTANCE) => set_status_call(args),
+        "set_header" if on(RESPONSE_INSTANCE) => with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(response::set_header(&n, &v))),
+        "set_content_type" if on(RESPONSE_INSTANCE) => with_strs(function_name, args, ["value"], |[v]| unit_result(response::set_content_type(&v))),
         other if receiver.is_some() => ExtFunctionResult::Error(MontyException::new(
             ExcType::AttributeError,
             Some(format!("object has no attribute '{other}'")),
@@ -874,6 +1025,26 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
         )),
+    }
+}
+
+/// `response.set_status(status)`: one `int` in 0..=65535, positional or keyword. The host decides
+/// whether the status is allowed for this verb.
+fn set_status_call(args: &CallArgs) -> ExtFunctionResult {
+    if args.args().len() > 1 || args.kwargs().any(|(k, _)| k.as_str() != Some("status")) {
+        return invalid_input("`set_status` takes status");
+    }
+    let v = match arg_or_kw(args, 0, "status") {
+        Ok(Some(v)) => v,
+        Ok(None) => return invalid_input("`status` is required"),
+        Err(m) => return invalid_input(m),
+    };
+    match unstable::node(v) {
+        MontyNode::Int(i) => match u16::try_from(*i) {
+            Ok(s) => unit_result(response::set_status(s)),
+            Err(_) => invalid_input("`status` must be between 0 and 65535"),
+        },
+        _ => invalid_input("`status` must be an integer"),
     }
 }
 
@@ -889,13 +1060,129 @@ fn value_to_bytes(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     }
 }
 
+/// The Python type D16 names for a returned value that is not a dict, with its article.
+fn type_word(v: &MontyObject) -> &'static str {
+    match unstable::root_node(v) {
+        MontyNode::String(_) => "a str",
+        MontyNode::Bytes(_) => "a bytes",
+        MontyNode::Bool(_) => "a bool",
+        MontyNode::Int(_) | MontyNode::BigInt(_) => "an int",
+        MontyNode::Float(_) => "a float",
+        MontyNode::List(_) => "a list",
+        MontyNode::Tuple(_) => "a tuple",
+        MontyNode::Set(_) => "a set",
+        MontyNode::FrozenSet(_) => "a frozenset",
+        _ => "an object",
+    }
+}
+
+/// A script-chosen key is echoed in a detail only when it is a short token (the host's rule for
+/// field names), so a huge or control-laden key cannot ride into the host's record of the refusal.
+fn printable_key(name: &str) -> &str {
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(tchar) {
+        name
+    } else {
+        "(unprintable key)"
+    }
+}
+
+fn bad_return(detail: impl Into<String>) -> InvocationError {
+    err("invalid-verb-response", detail)
+}
+
+/// Apply what an HTTP verb's `handle` returned (ADR-0161 D16): `None` is `{}`, anything but a
+/// dict is refused, and the keys are `status`, `headers` and `body`. Everything is checked
+/// before the first setter runs; an absent member (or `None`) leaves earlier setter calls in
+/// force, a returned one replaces them, and a refused setter ends the call with its own error.
+fn finish_http(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
+    if matches!(unstable::root_node(&v), MontyNode::None) {
+        return Ok(Vec::new());
+    }
+    let root = v.as_ref();
+    let Some(pairs) = root.pairs().filter(|_| matches!(unstable::root_node(&v), MontyNode::Dict(_))) else {
+        return Err(bad_return(format!("handle returned {}; return {{status, headers, body}}", type_word(&v))));
+    };
+    let (mut status, mut headers, mut body) = (None, None, None);
+    for (k, val) in &pairs {
+        match k.as_str() {
+            Some("status") => status = Some(*val),
+            Some("headers") => headers = Some(*val),
+            Some("body") => body = Some(*val),
+            Some(other) => return Err(bad_return(format!("handle returned '{}'; its keys are status, headers, body", printable_key(other)))),
+            None => return Err(bad_return("handle returned a non-string key; its keys are status, headers, body")),
+        }
+    }
+    let status = match status.filter(|s| !is_none(*s)) {
+        None => None,
+        Some(s) => match unstable::node(s) {
+            MontyNode::Int(i) => Some(u16::try_from(*i).map_err(|_| bad_return("handle returned a status outside 0..=65535"))?),
+            MontyNode::BigInt(_) => return Err(bad_return("handle returned a status outside 0..=65535")),
+            _ => return Err(bad_return("handle returned a status that is not an int")),
+        },
+    };
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if let Some(h) = headers.filter(|h| !is_none(*h)) {
+        let Some(hp) = h.pairs().filter(|_| matches!(unstable::node(h), MontyNode::Dict(_))) else {
+            return Err(bad_return("handle returned headers that are not a dict of str to str"));
+        };
+        for (n, val) in hp {
+            match (n.as_str(), val.as_str()) {
+                (Some(n), Some(val)) => fields.push((n.to_string(), val.to_string())),
+                _ => return Err(bad_return("handle returned headers that are not a dict of str to str")),
+            }
+        }
+    }
+    let body = match body {
+        Some(b) => value_to_bytes(b.to_owned())?,
+        None => Vec::new(),
+    };
+    if let Some(s) = status {
+        response::set_status(s)?;
+    }
+    for (n, val) in &fields {
+        if n.eq_ignore_ascii_case("content-type") {
+            response::set_content_type(val)?;
+        } else {
+            response::set_header(n, val)?;
+        }
+    }
+    Ok(body)
+}
+
+/// The HTTP-mode tail's `(used_handle, value)`: a `handle` return is applied, an `invoke` return
+/// keeps its plain meaning (ADR-0161 D16).
+fn finish_entry(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
+    let items = v.as_ref().items().unwrap_or_default();
+    match items.as_slice() {
+        [flag, value] => {
+            let value = value.to_owned();
+            if flag.as_bool() == Some(true) { finish_http(value) } else { value_to_bytes(value) }
+        }
+        _ => Err(err("internal", "malformed HTTP-mode result")),
+    }
+}
+
 /// Interpret `script` and call its `invoke(input)` with the request input.
 /// monty's module implicitly returns the value of its final expression, so a
 /// trailing `invoke(__restact_input)` makes `RunProgress::Complete` carry the
 /// return value directly.
+#[cfg(test)]
 fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
+    run_in(script, input, false)
+}
+
+/// `run`, or for an HTTP verb (`http`, ADR-0161 D16) the script's `handle` when it defines one,
+/// else `invoke`, with the return applied through `finish_http`.
+fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, InvocationError> {
     let user = String::from_utf8_lossy(script);
-    let source = format!("{user}\ninvoke(__restact_input)\n");
+    let source = if http {
+        format!(
+            "{user}\ntry:\n    __restact_entry = handle\n    __restact_is_handle = True\nexcept NameError:\n    __restact_entry = invoke\n    __restact_is_handle = False\n(__restact_is_handle, __restact_entry(__restact_input))\n"
+        )
+    } else {
+        format!("{user}\ninvoke(__restact_input)\n")
+    };
     let input = String::from_utf8_lossy(input).into_owned();
 
     let runner = MontyRun::new(source, "verb", vec!["__restact_input".to_string()], CompileOptions::default())
@@ -906,7 +1193,7 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
         .map_err(|e| exc_to_err(&e))?;
     loop {
         match progress {
-            RunProgress::Complete(v) => return value_to_bytes(v),
+            RunProgress::Complete(v) => return if http { finish_entry(v) } else { value_to_bytes(v) },
             RunProgress::NameLookup(lookup) => {
                 // The globals answer only a bare name; `caller.obj` or `obj.caller` is an attribute
                 // lookup on a host object and is undefined (an `AttributeError`).
@@ -918,6 +1205,10 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                     NameLookupResult::Value(llm_dataclass())
                 } else if lookup.name == "caller" {
                     NameLookupResult::Value(caller_dataclass())
+                } else if lookup.name == "request" {
+                    NameLookupResult::Value(request_dataclass())
+                } else if lookup.name == "response" {
+                    NameLookupResult::Value(response_dataclass())
                 } else if EXTERNALS.contains(&lookup.name.as_str()) {
                     NameLookupResult::Value(MontyObject::function(lookup.name.clone(), None))
                 } else {
@@ -960,11 +1251,12 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("script-frame", m))?;
+        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
-            FRAME_RUN => run(script, input),
+            // ADR-0161 D16: an HTTP verb's run (mode 0x03) is a run.
+            FRAME_RUN | FRAME_HTTP => run_in(script, input, mode == FRAME_HTTP),
             FRAME_VALIDATE => validate(script),
-            _ => Err(err("script-frame", "unknown script frame mode")),
+            _ => Err(err("internal", "unknown script frame mode")),
         }
     }
 }
@@ -974,7 +1266,7 @@ bindings::export!(Component with_types_in bindings);
 #[cfg(test)]
 mod tests {
     use super::test_host::{call, take_calls, Call};
-    use super::{parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+    use super::{check_pv, parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
 
     /// Run `call` as the body of a script that swallows nothing, and return what the host double
     /// recorded. A valid call returns normally.
@@ -1013,6 +1305,61 @@ mod tests {
         let empty = frame(FRAME_RUN, b"", b"");
         let (_, script, input) = parse_frame(&empty).unwrap();
         assert!(script.is_empty() && input.is_empty());
+    }
+
+    /// #1088: a payload the host would never build is a host fault, so the runner answers
+    /// `internal` (the detail keeps saying which part failed), never a runner-private code.
+    #[test]
+    fn a_malformed_frame_answers_internal() {
+        use super::{Component, Guest};
+        let mut oob = vec![0x52, 0x41, FRAME_RUN];
+        oob.extend_from_slice(&100u32.to_le_bytes());
+        oob.extend_from_slice(b"short");
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("empty", Vec::new()),
+            ("wrong magic", b"XX\x01\x00\x00\x00\x00".to_vec()),
+            ("length out of bounds", oob),
+            ("unknown mode", frame(0x7f, b"code", b"")),
+        ];
+        for (label, payload) in cases {
+            let e = <Component as Guest>::invoke(payload).expect_err(label);
+            assert_eq!(e.code, "internal", "{label}");
+            assert!(!e.message.is_empty(), "{label}: the message names the fault");
+        }
+    }
+
+    /// A script that types the host-error tag for a runner-minted code is refused, so only the
+    /// runner itself can raise one (ADR-0147).
+    #[test]
+    fn a_hand_built_tag_for_a_runner_code_is_a_forgery() {
+        for code in ["cpu-budget", "invalid-verb-response"] {
+            let script = format!("def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01{code}\\x01x')\n");
+            let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
+            assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
+            assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
+        }
+    }
+
+    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
+    /// `handle`, so the mode is accepted and behaves as a run.
+    #[test]
+    fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
+        use super::{Component, Guest};
+        let script = b"def invoke(i):\n    return 'A' + i\n";
+        let plain = <Component as Guest>::invoke(frame(0x01, script, b"x")).expect("mode 0x01 runs");
+        let http = <Component as Guest>::invoke(frame(0x03, script, b"x"))
+            .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
+        assert_eq!(http, plain, "0x03 answers what 0x01 answers");
+        assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
+    }
+
+    /// Only 0x01, 0x02 and 0x03 are modes; the next byte stays refused.
+    #[test]
+    fn mode_0x04_is_still_an_unknown_script_frame_mode() {
+        use super::{Component, Guest};
+        let e = <Component as Guest>::invoke(frame(0x04, b"def invoke(i):\n    return 1\n", b"")).expect_err("0x04 is no mode");
+        assert_eq!(e.code, "internal");
+        assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
     }
 
     #[test]
@@ -1065,7 +1412,7 @@ mod tests {
             "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview", "min",
             "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit", "range", "repr",
             "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
-            "tuple", "type", "vars", "zip", "llm", "compose", "publish", "log", "obj", "caller",
+            "tuple", "type", "vars", "zip", "llm", "compose", "publish", "log", "obj", "caller", "request", "response",
             "__builtins__", "__file__", "os", "sys", "json", "re", "math", "time", "datetime", "typing",
         ];
         let mut resolved: Vec<&str> = PROBED
@@ -1093,7 +1440,7 @@ mod tests {
         );
         // The runner's own names are a subset of the pin; `llm` (ADR-0095 D3, restact#558) is the
         // third host dataclass beside `obj` and `caller`.
-        for n in EXTERNALS.iter().chain(["obj", "caller", "llm"].iter()) {
+        for n in EXTERNALS.iter().chain(["obj", "caller", "llm", "request", "response"].iter()) {
             assert!(PINNED_NAMES.contains(n), "{n} must be pinned");
         }
         assert!(PINNED_NAMES.contains(&"llm"), "the py-runner binds the llm global");
@@ -1114,7 +1461,7 @@ mod tests {
         "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
         "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr",
         "reversed", "round", "set", "setattr", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
-        "obj", "caller", "llm", "log", "compose", "publish",
+        "obj", "caller", "llm", "log", "compose", "publish", "request", "response",
     ];
 
     /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
@@ -1142,7 +1489,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "header", "invoker", "is_anonymous", "method", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "set_content_type", "set_header", "set_status", "set_subject", "set_subject_at", "shape", "shape_at", "subject", "subject_kind"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
@@ -1182,20 +1529,30 @@ mod tests {
             ("get_bytes", "on(OBJ_INSTANCE)"),
             ("get_bytes_at", "on(OBJ_INSTANCE)"),
             ("groups", "on(CALLER_INSTANCE)"),
+            ("header", "on(REQUEST_INSTANCE)"),
             ("invoker", "on(CALLER_INSTANCE)"),
             ("is_anonymous", "on(CALLER_INSTANCE)"),
             ("log", "bare"),
+            ("method", "on(REQUEST_INSTANCE)"),
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
+            ("remove", "on(OBJ_INSTANCE)"),
+            ("remove_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
             ("scopes", "on(CALLER_INSTANCE)"),
             ("set", "on(OBJ_INSTANCE)"),
             ("set_at", "on(OBJ_INSTANCE)"),
             ("set_at_if", "on(OBJ_INSTANCE)"),
+            ("set_content_type", "on(RESPONSE_INSTANCE)"),
+            ("set_header", "on(RESPONSE_INSTANCE)"),
+            ("set_status", "on(RESPONSE_INSTANCE)"),
+            ("set_subject", "on(OBJ_INSTANCE)"),
+            ("set_subject_at", "on(OBJ_INSTANCE)"),
             ("shape", "on(OBJ_INSTANCE)"),
             ("shape_at", "on(OBJ_INSTANCE)"),
             ("subject", "on(CALLER_INSTANCE)"),
+            ("subject_kind", "on(CALLER_INSTANCE)"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -1208,6 +1565,14 @@ mod tests {
     /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
     /// `cfg(test)` the imports are a recording double, so "before any import" is an assertion
     /// that its call log is empty, and the valid rows assert the exact call that reached it.
+    #[test]
+    fn check_pv_charges_one_budget_unit_per_node() {
+        let v = MontyObject::list((0..4).map(MontyObject::int));
+        assert!(check_pv(v.as_ref(), 0, &mut 5).is_ok());
+        let err = check_pv(v.as_ref(), 0, &mut 4).unwrap_err();
+        assert_eq!(err, "value is too large");
+    }
+
     #[test]
     fn malformed_object_calls_raise_invalid_input_before_any_import() {
         let cases: &[(&str, &str)] = &[
@@ -1241,11 +1606,8 @@ mod tests {
             ("set_at_if_no_args", "obj.set_at_if()"),
             ("set_at_if_one_arg", "obj.set_at_if('p')"),
             ("set_at_if_no_value", "obj.set_at_if('p', 'n')"),
-            ("set_at_if_value_int", "obj.set_at_if('p', 'n', 5)"),
             ("set_at_if_path_int", "obj.set_at_if(1, 'n', 'v')"),
             ("set_at_if_name_none", "obj.set_at_if('p', None, 'v')"),
-            ("set_at_if_expected_int", "obj.set_at_if('p', 'n', 'v', 5)"),
-            ("set_at_if_expected_list", "obj.set_at_if('p', 'n', 'v', ['x'])"),
             ("set_at_if_five_positionals", "obj.set_at_if('p', 'n', 'v', None, 'x')"),
             ("set_at_if_unknown_kwarg", "obj.set_at_if('p', 'n', 'v', bogus=1)"),
             ("set_at_if_wrong_kwarg_names", "obj.set_at_if('p', key='n', value='v')"),
@@ -1270,6 +1632,11 @@ mod tests {
             ("query_defaults", "obj.query()", call("object::query", &["", "<none>", "false", "<none>", "0", "<none>"])),
             ("query_kwargs", "obj.query(prefix='a/', order_by='n', descending=True, predicate={'key': 'k', 'value': 'v'}, limit=3, cursor={'order_value': 'x', 'path': 'a/b'})", call("object::query", &["a/", "n", "true", "k=v", "3", "x|a/b"])),
             ("query_positional", "obj.query('a/', None, False, None, 2)", call("object::query", &["a/", "<none>", "false", "<none>", "2", "<none>"])),
+            ("set_int", "obj.set('k', 5)", call("object::set", &["k", "json:5"])),
+            ("set_int_max_safe", "obj.set('k', 2**53-1)", call("object::set", &["k", "json:9007199254740991"])),
+            ("set_int_min_safe", "obj.set('k', -(2**53-1))", call("object::set", &["k", "json:-9007199254740991"])),
+            ("set_dict", "obj.set('k', {'a': [1, True]})", call("object::set", &["k", "json:{\"a\":[1,true]}"])),
+            ("set_at_if_int_value_dict_expected", "obj.set_at_if('p', 'n', 5, {'a': 1})", call("object::set_at_if", &["p", "n", "json:5", "json:{\"a\":1}"])),
             ("set_at_if_positional", "obj.set_at_if('p', 'n', 'v')", call("object::set_at_if", &["p", "n", "v", "<none>"])),
             ("set_at_if_expected", "obj.set_at_if('p', 'n', 'v', 'old')", call("object::set_at_if", &["p", "n", "v", "old"])),
             ("set_at_if_expected_none", "obj.set_at_if('p', 'n', 'v', None)", call("object::set_at_if", &["p", "n", "v", "<none>"])),
@@ -1306,14 +1673,25 @@ mod tests {
             ("get_bytes_at_two", "obj.get_bytes_at('p', 'x')"),
             ("set_one", "obj.set('k')"),
             ("set_none_args", "obj.set()"),
-            ("set_value_int", "obj.set('k', 5)"),
             ("set_value_none", "obj.set('k', None)"),
+            ("set_value_tuple", "obj.set('k', (1, 2))"),
+            ("set_value_int_key_dict", "obj.set('k', {1: 'a'})"),
+            ("set_at_if_expected_tuple", "obj.set_at_if('p', 'n', 'v', (1,))"),
+            ("set_value_inf", "obj.set('k', float('inf'))"),
+            ("set_value_list_int_key_dict", "obj.set('k', [{1: 'a'}])"),
+            ("set_value_bigint", "obj.set('k', 2**70)"),
+            ("set_value_int_past_safe", "obj.set('k', 2**53)"),
+            ("set_value_int_past_neg_safe", "obj.set('k', -2**53)"),
+            ("set_value_shared_blowup", "obj.set('k', (a := [1], [a := [a, a] for _ in range(26)], a)[2])"),
+            ("set_value_nan", "obj.set('k', float('nan'))"),
+            ("set_value_bytes_in_list", "obj.set('k', [b'x'])"),
+            ("set_at_value_none", "obj.set_at('p', 'n', None)"),
+            ("set_at_if_value_none", "obj.set_at_if('p', 'n', None)"),
             ("set_name_none", "obj.set(None, 'v')"),
             ("set_three", "obj.set('k', 'v', 'x')"),
             ("set_unknown_kwarg", "obj.set('k', 'v', bogus=1)"),
             ("set_at_two", "obj.set_at('p', 'n')"),
             ("set_at_none_args", "obj.set_at()"),
-            ("set_at_value_int", "obj.set_at('p', 'n', 5)"),
             ("set_at_path_none", "obj.set_at(None, 'n', 'v')"),
             ("set_at_name_int", "obj.set_at('p', 1, 'v')"),
             ("set_at_four", "obj.set_at('p', 'n', 'v', 'x')"),
@@ -1389,6 +1767,10 @@ mod tests {
             ("set_kwargs", "obj.set(name='k', value='v')", call("object::set", &["k", "v"])),
             ("set_at", "obj.set_at(path='p', name='n', value='v')", call("object::set_at", &["p", "n", "v"])),
             ("set_at_positional", "obj.set_at('p', 'n', 'v')", call("object::set_at", &["p", "n", "v"])),
+            ("remove", "obj.remove('k')", call("object::remove", &["k"])),
+            ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
+            ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
+            ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
             ("shape", "obj.shape()", call("object::shape", &[])),
             ("shape_at", "obj.shape_at('p')", call("object::shape_at", &["p"])),
             ("path", "obj.path()", call("object::path", &[])),
@@ -1401,6 +1783,9 @@ mod tests {
             ("groups", "caller.groups()", call("identity::groups", &[])),
             ("invoker", "caller.invoker()", call("identity::invoker", &[])),
             ("actor", "caller.actor()", call("identity::actor", &[])),
+            ("subject_kind", "caller.subject_kind()", call("identity::subject_kind", &[])),
+            ("set_subject", "obj.set_subject('k')", call("object::set_subject", &["k"])),
+            ("set_subject_at", "obj.set_subject_at('p', 'k')", call("object::set_subject_at", &["p", "k"])),
             ("compose", "compose('v', 'i')", call("compose::invoke", &["v", "i"])),
             ("compose_verb_only", "compose('v')", call("compose::invoke", &["v", ""])),
             ("compose_kwargs", "compose(verb='v', input='i')", call("compose::invoke", &["v", "i"])),
@@ -1430,6 +1815,90 @@ mod tests {
         let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
         assert_eq!(e.code, "forbidden", "{e:?}");
         assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
+    }
+
+    /// restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
+    /// runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
+    /// (which a read-modify-write would store back as a string). The host never emits one today,
+    /// so the double supplies it verbatim.
+    #[test]
+    fn an_unparsable_json_property_value_raises_invalid_input() {
+        use super::test_host::set_json;
+        for (label, bad) in [("truncated", "{\"a\":"), ("garbage", "not json"), ("empty", "")] {
+            for read in ["obj.get('k')", "obj.get_at('p', 'k')"] {
+                set_json(Some(bad));
+                take_calls();
+                // Uncaught: the invocation fails with the code.
+                let src = format!("def invoke(i):\n    return {read}\n");
+                let e = run(src.as_bytes(), b"").expect_err(&format!("{label} {read}: returned a value instead of failing"));
+                assert_eq!(e.code, "invalid-input", "{label} {read}: {e:?}");
+                // Caught: the script sees an exception naming the code, not a str.
+                let src = format!(
+                    "def invoke(i):\n    try:\n        v = {read}\n        return 'no-error:' + str(v)\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+                );
+                let out = String::from_utf8(run(src.as_bytes(), b"").unwrap()).unwrap();
+                assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label} {read}: {out}");
+            }
+        }
+        set_json(None);
+    }
+
+    /// restact#859: reading an unparsable `json` value and writing it back must fail before any
+    /// `set`, so the JSON text is never stored back as a string.
+    #[test]
+    fn a_read_modify_write_of_an_unparsable_json_value_never_writes() {
+        use super::test_host::set_json;
+        set_json(Some("{\"a\":"));
+        take_calls();
+        let e = run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").expect_err("wrote back instead of failing");
+        assert_eq!(e.code, "invalid-input", "{e:?}");
+        let calls = take_calls();
+        assert!(calls.iter().all(|c| c.func != "object::set"), "an object::set was reached: {calls:?}");
+        set_json(None);
+    }
+
+    /// restact#859: `query_page_to_monty` converts both row property-values and the row's
+    /// order-value (both `property-value` in wit/object.wit); an unparsable `json` in either is
+    /// `invalid-input`, not a `str`. The cursor's order_value is a plain string, so it is exempt.
+    #[test]
+    fn a_query_page_with_an_unparsable_json_value_raises_invalid_input() {
+        use super::{object, query_page_to_monty};
+        let page = |props: &str, order: &str| object::QueryPage {
+            objects: vec![crate::bindings::rest_act::plugin::object::QueryObject {
+                path: "p/1".into(),
+                properties: vec![("k".into(), object::PropertyValue::Json(props.into()))],
+                order_value: object::PropertyValue::Json(order.into()),
+            }],
+            cursor: None,
+        };
+        for bad in ["{\"a\":", "not json", ""] {
+            let e = query_page_to_monty(page(bad, "1")).expect_err(&format!("property {bad:?}: converted"));
+            assert_eq!(e.code, "invalid-input", "property {bad:?}: {e:?}");
+            let e = query_page_to_monty(page("1", bad)).expect_err(&format!("order-value {bad:?}: converted"));
+            assert_eq!(e.code, "invalid-input", "order-value {bad:?}: {e:?}");
+        }
+        // Control: valid json in both converts.
+        assert!(query_page_to_monty(page("{\"a\":1}", "2")).is_ok());
+    }
+
+    /// Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
+    /// `text` value stays a `str`.
+    #[test]
+    fn a_valid_json_property_value_still_round_trips() {
+        use super::test_host::{set_json, set_text};
+        set_json(Some("{\"b\":true,\"l\":[1,2],\"n\":5}"));
+        take_calls();
+        let out = run(b"def invoke(i):\n    v = obj.get('k')\n    return [type(v['n']) is int, v['b'] is True, len(v['l'])]\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "[true,true,2]");
+        take_calls();
+        run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").unwrap();
+        assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("object::set", &["k", "json:{\"b\":true,\"l\":[1,2],\"n\":5}"])]);
+        set_json(None);
+        set_text(Some("plain"));
+        take_calls();
+        let out = run(b"def invoke(i):\n    return obj.get('k')\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "plain");
+        set_text(None);
     }
 
     /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
@@ -1982,5 +2451,294 @@ mod tests {
         assert_eq!(run(d, b"").unwrap(), b"5");
         let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
         assert_eq!(run(f, b"").unwrap(), b"[][1]");
+    }
+
+    // ---- HTTP-shaped verbs: frame mode 0x03, `handle`, `request` and `response` (ADR-0161 D16) ----
+
+    const FRAME_HTTP: u8 = 0x03;
+
+    /// Run `script` as the runner would for an HTTP verb (`0x03`) or any other verb (`0x01`),
+    /// through the component entry point, so the frame's mode is what decides.
+    fn framed(mode: u8, script: &str, input: &str) -> Result<Vec<u8>, super::InvocationError> {
+        use super::{Component, Guest};
+        take_calls();
+        <Component as Guest>::invoke(frame(mode, script.as_bytes(), input.as_bytes()))
+    }
+
+    fn http(script: &str) -> Result<Vec<u8>, super::InvocationError> {
+        framed(FRAME_HTTP, script, "")
+    }
+
+    /// The recorded calls with header names folded, in a stable order: the order a runner applies
+    /// the members in is not part of the contract.
+    fn applied() -> Vec<(String, Vec<String>)> {
+        let mut v: Vec<(String, Vec<String>)> = take_calls()
+            .into_iter()
+            .map(|c| {
+                let mut a = c.args;
+                if c.func == "response::set_header" {
+                    a[0] = a[0].to_ascii_lowercase();
+                }
+                (c.func.to_string(), a)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn pair(func: &str, args: &[&str]) -> (String, Vec<String>) {
+        (func.to_string(), args.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// The lead cell: the returned members reach the host's setters and the body is the payload.
+    /// `content-type` goes to the content-type setter, never to `set_header`.
+    #[test]
+    fn handle_return_is_applied_through_the_setters() {
+        let out = http(
+            "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x', 'Content-Type': 'text/csv'}, 'body': 'ok'}\n",
+        )
+        .unwrap();
+        assert_eq!(out, b"ok");
+        assert_eq!(
+            applied(),
+            vec![pair("response::set_content_type", &["text/csv"]), pair("response::set_header", &["location", "/x"]), pair("response::set_status", &["201"])]
+        );
+    }
+
+    /// Header names match case-insensitively: `CONTENT-TYPE` is the content type too.
+    #[test]
+    fn returned_header_names_match_case_insensitively() {
+        http("def handle(i):\n    return {'headers': {'CONTENT-TYPE': 'text/csv'}}\n").unwrap();
+        assert_eq!(applied(), vec![pair("response::set_content_type", &["text/csv"])]);
+    }
+
+    /// `handle` gets the request input, and `invoke` is not called in this mode.
+    #[test]
+    fn handle_runs_in_mode_3_and_gets_the_input_while_invoke_does_not() {
+        let s = "def handle(i):\n    return {'body': 'h:' + i}\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(FRAME_HTTP, s, "in").unwrap(), b"h:in");
+    }
+
+    /// Mode `0x01` never looks for `handle`.
+    #[test]
+    fn mode_1_never_calls_handle() {
+        let s = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(super::FRAME_RUN, s, "").unwrap(), b"invoke");
+        let e = framed(super::FRAME_RUN, "def handle(i):\n    return 'x'\n", "").unwrap_err();
+        assert_eq!(e.code, "script-error", "a handle alone is not an entry point in mode 1: {e:?}");
+    }
+
+    /// `None` counts as `{}`, with or without an explicit return: only the setter calls apply.
+    #[test]
+    fn a_handle_returning_none_applies_only_its_setter_calls() {
+        for s in ["def handle(i):\n    response.set_status(201)\n", "def handle(i):\n    response.set_status(201)\n    return None\n"] {
+            let out = http(s).unwrap();
+            assert!(out.is_empty());
+            assert_eq!(applied(), vec![pair("response::set_status", &["201"])]);
+        }
+    }
+
+    /// An absent member applies nothing of its own, so an earlier setter call stays in force.
+    #[test]
+    fn an_absent_member_applies_nothing() {
+        let out = http("def handle(i):\n    response.set_status(202)\n    return {'body': 'x'}\n").unwrap();
+        assert_eq!(out, b"x");
+        assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
+    }
+
+    /// An unknown key is `invalid-verb-response` with D16's text, before any setter is applied.
+    #[test]
+    fn an_unknown_returned_key_is_refused_before_any_setter_runs() {
+        let e = http("def handle(i):\n    return {'status': 201, 'status_code': 201}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
+        assert!(e.message.contains("handle returned 'status_code'; its keys are status, headers, body"), "{}", e.message);
+        assert_eq!(applied(), vec![], "a refused return applies none of its members");
+    }
+
+    /// A return that is not a dict and not `None` is refused, naming its type.
+    #[test]
+    fn a_non_dict_return_is_refused_naming_its_type() {
+        for (ret, ty) in [("'text'", "str"), ("[1]", "list"), ("7", "int"), ("True", "bool"), ("1.5", "float")] {
+            let e = http(&format!("def handle(i):\n    return {ret}\n")).unwrap_err();
+            assert_eq!(e.code, "invalid-verb-response", "{ret}: {e:?}");
+            assert!(e.message.contains("handle returned a") && e.message.contains(ty) && e.message.contains("return {status, headers, body}"), "{ret}: {}", e.message);
+        }
+    }
+
+    /// `body` follows `invoke`'s return rules.
+    #[test]
+    fn a_returned_body_is_rendered_as_invoke_renders_a_return() {
+        assert_eq!(http("def handle(i):\n    return {'body': 'text'}\n").unwrap(), b"text");
+        assert_eq!(http("def handle(i):\n    return {'body': b'raw'}\n").unwrap(), b"raw");
+        assert_eq!(http("def handle(i):\n    return {'body': None}\n").unwrap(), b"");
+        let v: serde_json::Value = serde_json::from_slice(&http("def handle(i):\n    return {'body': {'a': 1}}\n").unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"a": 1}));
+    }
+
+    /// A refused setter reaches the caller with its own code and the host's detail verbatim, so the
+    /// spelling the host chose (`response.set_status`) is what the caller sees (M-8).
+    #[test]
+    fn a_refused_setter_propagates_its_code_and_detail() {
+        use super::test_host::set_error;
+        set_error("invalid-verb-response", "response.set_status(401): not allowed");
+        let e = http("def handle(i):\n    response.set_status(401)\n    return {'body': 'x'}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
+        // The same refusal through a returned member.
+        let e = http("def handle(i):\n    return {'status': 401}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
+    }
+
+    /// Both globals exist in both modes and make exactly the call written.
+    #[test]
+    fn request_and_response_calls_reach_the_host_in_both_modes() {
+        use super::test_host::set_text;
+        set_text(Some("PATCH"));
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            let s = "def invoke(i):\n    response.set_status(201)\n    response.set_header('Location', '/x')\n    response.set_content_type('text/csv')\n    return request.method() + '/' + str(request.header('x-a'))\n\ndef handle(i):\n    return {'body': invoke(i)}\n";
+            let out = framed(mode, s, "").unwrap_or_else(|e| panic!("mode {mode}: {e:?}"));
+            assert_eq!(String::from_utf8(out).unwrap(), "PATCH/PATCH", "mode {mode}");
+            assert_eq!(
+                take_calls(),
+                vec![
+                    call("response::set_status", &["201"]),
+                    call("response::set_header", &["Location", "/x"]),
+                    call("response::set_content_type", &["text/csv"]),
+                    call("request::method", &[]),
+                    call("request::header", &["x-a"]),
+                ],
+                "mode {mode}"
+            );
+        }
+    }
+
+    /// A module-level assignment shadows the global in both modes, and no host call is made.
+    #[test]
+    fn a_module_level_assignment_shadows_request_and_response() {
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            let s = "response = 'mine'\nrequest = 'also'\n\ndef invoke(i):\n    return response + request\n\ndef handle(i):\n    return {'body': response + request}\n";
+            assert_eq!(framed(mode, s, "").unwrap(), b"minealso", "mode {mode}");
+            assert_eq!(take_calls(), vec![], "mode {mode}");
+        }
+    }
+
+    /// Arguments are read as strictly as every other host method: a wrong call raises
+    /// `invalid-input` before any import is reached.
+    #[test]
+    fn malformed_request_and_response_calls_raise_before_any_import() {
+        let cases = [
+            ("status_str", "response.set_status('201')"),
+            ("status_none", "response.set_status(None)"),
+            ("status_negative", "response.set_status(-1)"),
+            ("status_too_big", "response.set_status(70000)"),
+            ("status_none_args", "response.set_status()"),
+            ("status_two", "response.set_status(201, 202)"),
+            ("header_one", "response.set_header('a')"),
+            ("header_int", "response.set_header('a', 1)"),
+            ("ctype_none", "response.set_content_type(None)"),
+            ("ctype_two", "response.set_content_type('a', 'b')"),
+            ("req_header_none", "request.header()"),
+            ("req_header_int", "request.header(1)"),
+            ("req_method_arg", "request.method(1)"),
+        ];
+        for (label, call) in cases {
+            take_calls();
+            let e = run(format!("def invoke(i):\n    {call}\n    return 'ok'\n").as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: no import was reached");
+        }
+    }
+
+    /// Each method answers only on its own receiver. Negative: another host object cannot be made
+    /// to call the setters, and `request`/`response` expose nothing else.
+    #[test]
+    fn request_and_response_methods_answer_only_on_their_own_receiver() {
+        let cases = [
+            "obj.set_status(201)",
+            "caller.set_header('a', 'b')",
+            "llm.set_content_type('a')",
+            "request.set_status(201)",
+            "response.method()",
+            "response.header('a')",
+            "request.set_header('a', 'b')",
+            "request.get('a')",
+            "response.set('a', 'b')",
+            "obj.method()",
+            "caller.header('a')",
+            "request.response",
+            "response.request",
+        ];
+        for call in cases {
+            take_calls();
+            let e = run(format!("def invoke(i):\n    {call}\n    return 'ok'\n").as_bytes(), b"").expect_err(call);
+            assert!(e.message.contains("AttributeError"), "{call}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{call}: no import was reached");
+        }
+    }
+
+    /// An error from `request.header` (an undeclared name) reaches the caller with its code.
+    #[test]
+    fn a_refused_request_header_propagates_its_error() {
+        use super::test_host::set_error;
+        set_error("invalid-input", "request.header('x-b') needs request_headers");
+        let e = run(b"def invoke(i):\n    return request.header('x-b')\n", b"").unwrap_err();
+        assert_eq!(e.code, "invalid-input");
+        assert_eq!(e.message, "request.header('x-b') needs request_headers");
+    }
+
+    /// The editor stub documents `handle`, its three keys and the globals.
+    #[test]
+    fn the_python_stubs_document_handle_and_the_globals() {
+        const PYI: &str = include_str!("../../../sdk/python/restact.pyi");
+        const BUILTINS: &str = include_str!("../../../sdk/python/__builtins__.pyi");
+        for needle in ["def handle", "status", "headers", "body", "set_status", "set_header", "set_content_type", "def method", "def header"] {
+            assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
+        }
+        for g in ["request", "response"] {
+            assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
+        }
+    }
+
+    /// A key the script chose is echoed only when it is a short token: a megabyte key, or one with
+    /// a newline or control character, reads "(unprintable key)", while a plain one is verbatim.
+    #[test]
+    fn a_returned_key_is_echoed_only_when_it_is_a_short_token() {
+        let e = http("def handle(i):\n    return {'k' * 1000000: 1}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert!(e.message.len() < 200, "{} bytes", e.message.len());
+        assert!(e.message.contains("(unprintable key)"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'a\\'b\\n\\x01': 1}\n").unwrap_err();
+        assert!(e.message.contains("(unprintable key)") && !e.message.contains('\u{1}') && !e.message.contains('\n'), "{:?}", e.message);
+        let e = http("def handle(i):\n    return {'statusCode': 1}\n").unwrap_err();
+        assert!(e.message.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{}", e.message);
+    }
+
+    /// The type word carries its article, and an out-of-range big int status is not called a non-int.
+    #[test]
+    fn the_refusal_wording_is_grammatical() {
+        let e = http("def handle(i):\n    return 7\n").unwrap_err();
+        assert!(e.message.contains("handle returned an int; return {status, headers, body}"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 2**70}\n").unwrap_err();
+        assert!(e.message.contains("outside 0..=65535") && !e.message.contains("not an int"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 'x'}\n").unwrap_err();
+        assert!(e.message.contains("not an int"), "{}", e.message);
+    }
+
+    /// A member that is `None` is absent (D16 reads `None` as `undefined`), so an earlier setter stays.
+    #[test]
+    fn a_none_member_leaves_earlier_setter_calls_in_force() {
+        let out = http("def handle(i):\n    response.set_status(202)\n    return {'status': None, 'headers': None, 'body': 'x'}\n").unwrap();
+        assert_eq!(out, b"x");
+        assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
+    }
+
+    /// With no `handle`, `invoke` runs in mode 0x03 and a response-shaped dict is only a JSON body.
+    #[test]
+    fn an_invoke_return_in_mode_3_is_a_body_not_a_response() {
+        let out = http("def invoke(i):\n    return {'status': 201, 'note': 1}\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({"status": 201, "note": 1}));
+        assert_eq!(applied(), vec![], "no setter ran");
     }
 }

@@ -124,15 +124,17 @@ head="$(G -C "$P" rev-parse HEAD)"
 # Prove the tree is the PR's: compare against the ephemeral clone's index, whose stat data cannot match.
 G --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$P" diff --quiet --no-ext-diff HEAD || fallback "persistent tree differs from the checkout" warn
 
-# ---- 5. clean (the three target roots survive)
-for t in "$P"/target "$P"/examples/*/target "$P"/sdk/rust/target; do
+# ---- 5. clean (the target roots survive, the wasm-runner harness's nested ones included)
+WRH=examples/wasm-runner/harness
+for t in "$P"/target "$P"/examples/*/target "$P"/sdk/rust/target "$P/$WRH/target" "$P/$WRH/fixtures/probe/target" "$P/$WRH/fixtures/object-get/target"; do
   if [ -L "$t" ]; then rm -f "$t"; fi
 done
-G -C "$P" clean -ffdxq -e /target/ -e '/examples/*/target/' -e '/sdk/rust/target/'
+G -C "$P" clean -ffdxq -e /target/ -e '/examples/*/target/' -e '/sdk/rust/target/' \
+  -e "/$WRH/target/" -e "/$WRH/fixtures/probe/target/" -e "/$WRH/fixtures/object-get/target/"
 
 # ---- 6. scrub the kept target roots: only cargo build state survives
 has_state() { # a dir holding a .fingerprint two levels down (no pipeline: SIGPIPE under pipefail)
-  local t found; t="$(mktemp)"
+  local t found; t="$(mktemp "${TMPDIR:-/tmp}/workdir.XXXXXX")"
   find "$1" -mindepth 2 -maxdepth 2 -type d -name .fingerprint -print -quit > "$t"
   if [ -s "$t" ]; then found=0; else found=1; fi
   rm -f "$t"; return "$found"
@@ -141,7 +143,7 @@ scrub_root() { # a target root
   local r="$1" e b
   [ -d "$r" ] || return 0
   # profile output dirs (hold .fingerprint/): drop every non-directory (uplifts, .d, .cargo-lock)
-  local list; list="$(mktemp)"
+  local list; list="$(mktemp "${TMPDIR:-/tmp}/workdir.XXXXXX")"
   find "$r" -type d -name .fingerprint -prune > "$list"
   while IFS= read -r fp; do
     find "${fp%/*}" -mindepth 1 -maxdepth 1 ! -type d -exec rm -f {} +
@@ -159,10 +161,10 @@ scrub_root() { # a target root
     rm -rf "$e"
   done
 }
-for r in "$P/target" "$P"/examples/*/target "$P/sdk/rust/target"; do scrub_root "$r"; done
+for r in "$P/target" "$P"/examples/*/target "$P/sdk/rust/target" "$P/$WRH/target" "$P/$WRH/fixtures/probe/target" "$P/$WRH/fixtures/object-get/target"; do scrub_root "$r"; done
 find "$P" -path "$P/.git" -prune -o -name '*.cwasm' -exec rm -rf {} +
 find "$P" -path "$P/.git" -prune -o -name test-compile-cache -exec rm -rf {} + 2>/dev/null || true
-left="$(mktemp)"
+left="$(mktemp "${TMPDIR:-/tmp}/workdir.XXXXXX")"
 find "$P" -path "$P/.git" -prune -o \( -name '*.cwasm' -o -name test-compile-cache \) -print -quit > "$left"
 if [ -s "$left" ]; then fallback "scrub left compile-cache files" warn; fi
 rm -f "$left"

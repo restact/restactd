@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0132 — Example content is opt-in: `RESTACT_EXAMPLES` (restact#677)
 
-Accepted 2026-10-27 (Chris). Driven by restact#677. Amends ADR-0024 and ADR-0025 (the example
+Accepted 2026-10-27. Driven by restact#677. Amends ADR-0024 and ADR-0025 (the example
 verbs those tiers bootstrapped by default), ADR-0106 (D2/D5 say the bootstrap runs on every host), ADR-0047 (what `POST /admin/reset` re-runs) and
 ADR-0118 D11 (what the audit counts). No feature token, no discovery change, and nothing here
 changes the draft, the WIT package, the x-restact schema or a registry.

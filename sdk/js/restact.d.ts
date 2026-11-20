@@ -20,6 +20,27 @@
 //
 // The script defines the entry point itself: function invoke(input: string): string | object | Uint8Array | ArrayBuffer | null.
 // It is not declared here, so your own definition does not collide with it.
+//
+// A verb deployed with http=true may define function handle(input: string) instead. The host then
+// calls handle, falling back to invoke when there is none, and handle returns an object with any of
+// these members:
+//   status:  an integer HTTP status; an absent status keeps what response.setStatus set, and a
+//            returned one replaces it.
+//   headers: an object of header names to string values. Names match without regard to case, a
+//            returned header replaces an earlier response.setHeader call for that name, and
+//            content-type is applied as response.setContentType.
+//   body:    what invoke may return: a string, an object (sent as JSON), a Uint8Array or an ArrayBuffer;
+//            null or undefined is an empty body.
+// Returning undefined is the same as returning {}. Any other key, or a value that is not an object
+// (null and an array included), fails the call as invalid-verb-response. A response the host refuses,
+// from a setter or from a returned member, fails the call the same way. Without http=true the runner
+// never calls handle.
+//
+// For status and headers, undefined leaves the member absent, while null, a status that is not an
+// integer and a header value that is not a string fail the call as invalid-verb-response. Only own
+// properties of the returned object count. handle and invoke run synchronously: a returned Promise is
+// not awaited, so do not make them async. request and response are declared as globals below, so a
+// script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
 /** Write one line to the host log at info level. */
 declare function log(message: string): void;
@@ -101,10 +122,18 @@ interface RestactObj {
   getBytesAt(path: string): RestactBinaryValue | undefined;
   /** Write a property of the bound object. Throws if the caller may not write it. */
   set(name: string, value: string): void;
+  /** Remove a property of the bound object. Removing an unset property succeeds. Throws if the caller may not remove it, and throws not-found when the bound object holds no data. */
+  remove(name: string): void;
+  /** Remove a property of another object. Throws not-found when no object is stored at `path`. Otherwise throws if the caller may not remove it; that error is not-found too when the caller may not read the object. */
+  removeAt(path: string, name: string): void;
   /** Write a property of another object. Throws if the caller may not write it. */
   setAt(path: string, name: string, value: string): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
   setAtIf(path: string, name: string, value: string, expected: string | null | undefined): void;
+  /** Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it. */
+  setSubject(name: string): void;
+  /** Write the caller's real subject (not the value `subject()` returns) to a property of another object, without returning it. */
+  setSubjectAt(path: string, name: string): void;
   /** Read one page of objects under a path prefix, with the properties the caller can read. */
   query(...args: [] | [options: RestactQueryOptions]): RestactQueryPage;
   /** List the property, child and verb names of the bound object. */
@@ -180,8 +209,10 @@ interface RestactCaller {
   claim(name: string): string | undefined;
   /** The principal the whole call tree runs for. Undefined unless the verb was deployed with the invoker grant. */
   invoker(): string | undefined;
-  /** The id of the delegated actor, or undefined when no delegation applies. */
+  /** `"delegated"` when a delegation bounds the call and the host does not disclose real identifiers, the actor's id on one that does, or undefined when no delegation applies. */
   actor(): string | undefined;
+  /** Whether `subject()` and the invoker id are the caller's real ones or pairwise ones (one id per verb owner, shared by all of that owner's verbs). */
+  subjectKind(): "real" | "pairwise";
 }
 
 /** The identity of the caller the verb runs as. It needs no grant. */
@@ -193,3 +224,21 @@ interface Console {
   log(message: string): void;
 }
 declare var console: Console;
+
+/** The request that started this call. A call that no HTTP request started sees a synthetic one. In a verb not deployed with http=true, any call of request or response, method() included, ends the call as a 500 trap. */
+declare const request: {
+  /** The method of the request, such as "GET" or "POST". */
+  method(): string;
+  /** The value of a request header the verb declared in request_headers, or null when the request lacks it. Throws for a name the verb did not declare. */
+  header(name: string): string | null;
+};
+
+/** The verb's own HTTP response. Only a verb deployed with http=true may set it (any call otherwise ends the call as a 500 trap); a setter the host refuses throws and fails the call. */
+declare const response: {
+  /** Set the response status. A value that is not an integer from 0 to 65535 throws a TypeError, which the script may catch; the host refuses any other status outside its rules, and that refusal fails the call. */
+  setStatus(status: number): void;
+  /** Set a response header from the set the host allows. */
+  setHeader(name: string, value: string): void;
+  /** Set the content type, one of the types the verb declared. */
+  setContentType(value: string): void;
+};

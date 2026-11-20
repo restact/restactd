@@ -7,7 +7,7 @@
 # lines, and every line is length-bounded. The caps are constants on purpose; do not make them
 # overridable, since a larger value pushes the output past the limit.
 set -u
-export LC_ALL=C.UTF-8   # cut -c counts characters, never splitting a multi-byte sequence
+export LC_ALL=C.UTF-8 # cut -c counts characters, never splitting a multi-byte sequence
 INPUT=$(cat)
 SRC=$(echo "$INPUT" | jq -r '.source // "unknown"')
 SID=$(echo "$INPUT" | jq -r '.session_id // empty')
@@ -15,10 +15,10 @@ ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
 . "$(dirname "$0")/handoff-lib.sh"
 INDEX="$ROOT/.claude/HANDOFF.md"
 OWN=$(handoff_for_session "$ROOT" "$SID")
-LINE_MAX=800    # characters kept per own-handoff line; a longer line is cut and marked
-WHOLE_MAX=5800  # an own handoff up to this many characters is printed whole
-HEAD_MAX=1800   # characters of the head kept when trimming
-TAIL_MAX=4800   # characters of the Next section (or file tail) kept when trimming
+LINE_MAX=800   # characters kept per own-handoff line, a multiple of 100; a longer line is cut and marked
+WHOLE_MAX=5800 # an own handoff up to this many characters is printed whole
+HEAD_MAX=1800  # characters of the head kept when trimming
+TAIL_MAX=4800  # characters of the Next section (or file tail) kept when trimming
 INDEX_LINES=8
 
 # budget MAX: copy whole lines from stdin while the running character count stays within MAX.
@@ -27,17 +27,24 @@ budget() { awk -v max="$1" '{ n += length($0) + 1; if (n > max) exit; print }'; 
 # print_own FILE REL: the capped own-handoff body.
 print_own() {
   local f=$1 r=$2 tmp total hend anchor start
-  tmp=$(mktemp) || return
-  sed -E "s/^(.{$LINE_MAX}).+\$/\\1 […line cut]/" "$f" > "$tmp"
-  total=$(wc -l < "$tmp")
-  if [ "$(wc -m < "$tmp")" -le "$WHOLE_MAX" ]; then cat "$tmp"; rm -f "$tmp"; return; fi
-  hend=$(budget "$HEAD_MAX" < "$tmp" | wc -l); [ "$hend" -ge 1 ] || hend=1
+  tmp=$(mktemp "${TMPDIR:-/tmp}/session-start.XXXXXX") || return
+  # BSD, macOS and musl regex libraries cap a repeat count at 255, so LINE_MAX is matched in 100s.
+  sed -E "s/^((.{100}){$((LINE_MAX / 100))}).+\$/\\1 […line cut]/" "$f" >"$tmp"
+  total=$(wc -l <"$tmp")
+  if [ "$(wc -m <"$tmp")" -le "$WHOLE_MAX" ]; then
+    cat "$tmp"
+    rm -f "$tmp"
+    return
+  fi
+  hend=$(budget "$HEAD_MAX" <"$tmp" | wc -l)
+  [ "$hend" -ge 1 ] || hend=1
   head -n "$hend" "$tmp"
   # The real Next section: the FIRST heading or bold label; else the last bare "Next" line.
   anchor=$(grep -niE '^(#+[[:space:]]*|\*\*)next\b' "$tmp" | head -1 | cut -d: -f1)
   [ -n "$anchor" ] || anchor=$(grep -niE '^[#*[:space:]-]*next\b' "$tmp" | tail -1 | cut -d: -f1)
   if [ -n "$anchor" ]; then
-    start=$anchor; [ "$start" -gt "$hend" ] || start=$((hend + 1))
+    start=$anchor
+    [ "$start" -gt "$hend" ] || start=$((hend + 1))
     [ "$start" -le $((hend + 1)) ] || echo "[... handoff trimmed: lines $((hend + 1))-$((start - 1)) of $total omitted; the whole file is $r ...]"
     tail -n +"$start" "$tmp" | budget "$TAIL_MAX"
     [ "$(tail -n +"$start" "$tmp" | wc -m)" -le "$TAIL_MAX" ] || echo "[... handoff trimmed: the rest is in $r ...]"

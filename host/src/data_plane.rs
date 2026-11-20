@@ -6,16 +6,8 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
-use crate::http_util::{is_single_media_type, media_base};
+use crate::http_util::{is_json_media_type, is_single_media_type};
 use crate::preconditions::ReadPrecondition;
-
-/// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
-/// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
-/// JSON noun (property-merge), not a binary blob.
-fn is_json_media_type(ct: &str) -> bool {
-    let base = media_base(ct);
-    is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
-}
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
 /// is refused here. Call it after authentication, before any authority or lookup decision.
@@ -34,50 +26,30 @@ pub(crate) fn refuse_repeated_member(
     crate::strict_json::repeat_refusal(body, path)
 }
 
-/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
-/// A served blob of such a type is forced to download rather than render inline, to
-/// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
-fn is_script_capable_media_type(ct: &str) -> bool {
-    let base = media_base(ct);
-    matches!(
-        base.as_str(),
-        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "application/xml" | "text/xml"
-    ) || base.ends_with("+xml")
-}
-
-/// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
-/// returns the object's stored representation as a JSON object (the properties
-/// the caller may read); `PUT` merges a JSON object of string-valued properties,
-/// honoring per-property write ACL and `final`. Values are strings (the v1
-/// property model). Object-level ownership/policy is intentionally minimal in v1
-/// (reads filtered by per-property ACL; undeclared properties are public).
-/// A weak ETag over an object's representation: the sha256 of its canonical
-/// (BTreeMap-ordered) JSON. Stable for a given stored state + caller view, so it
-/// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
-/// concurrency on the data plane (ADR-0013 `conditional` level).
-pub(crate) fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
-    let canonical = serde_json::to_vec(attrs).unwrap_or_default();
-    format!("\"{}\"", crate::store::sha256_hex(&canonical))
-}
-
-/// Does the `If-Match` header value `want` admit the object's `current` state?
+/// Does the `If-Match` header value `want` admit the object's current tag? `current` is
+/// `ExecCtx::current_etag`'s answer (`None` when absent or unreadable).
 /// MIN-7: accept `*` (any existing object) OR a COMMA-LIST of validators (RFC 9110
 /// §13.1.1), consistent with the management `:code` path — the data plane previously
 /// compared a single exact ETag only. An absent object satisfies no `If-Match`.
 pub(crate) fn if_match_satisfied(
-    current: &Option<std::collections::BTreeMap<String, String>>,
+    current: &Option<String>,
     want: &str,
 ) -> bool {
     match current {
-        Some(attrs) => {
+        Some(tag) => {
             if want.trim() == "*" {
                 return true;
             }
-            let tag = object_etag(attrs);
             want.split(',').any(|t| t.trim() == tag)
         }
         None => false,
     }
+}
+
+/// The pre-write call-quota check for the embedder's `RouteExecutor` blob write. The stored-bytes
+/// cap is the store's, judged under the object lock (ADR-0152).
+pub(crate) fn blob_put_quota_hit(exec: &dyn crate::executors::Executor, tenant: &str) -> Option<crate::quota::QuotaHit> {
+    exec.quota_exceeded(tenant)
 }
 
 /// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
@@ -126,8 +98,12 @@ pub(crate) fn data_plane_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     // ADR-0109 D12: the delegation paths are reserved on every server, so no
@@ -152,13 +128,10 @@ pub(crate) fn data_plane_op(
     let mount_match = crate::secrets::is_mount_path(state, object_path);
     match *method {
         Method::GET => {
-            // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
-            // branches on `$blob` instead of `object_get_blob` (which re-read for every
-            // JSON object) followed by `object_get`. Same ACL gates as before.
+            // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
             match state.exec.object_get_repr(object_path, principal) {
-                ObjectRepr::Binary { content_type: ct, bytes } => {
-                    let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                ObjectRepr::Binary { content_type: ct, bytes, etag } => {
                     // Blob reads are ACL-gated per principal, so only a PRIVATE
                     // (browser) cache may hold them; the ETag revalidates after
                     // max-age. Without this a browser re-downloads every image on
@@ -195,17 +168,15 @@ pub(crate) fn data_plane_op(
                     // SECURITY (stored-XSS, review): a blob's bytes + Content-Type are
                     // CALLER-controlled and served on the host's own origin (default
                     // object policy is public-read; the site + API are same-origin).
-                    // Harden EXACTLY like the verb output path (invoke.rs): a restrictive
-                    // CSP neutralizes inline script in an HTML/SVG blob, and a
-                    // script-capable type is forced to download (`Content-Disposition:
-                    // attachment`). Images still display inline.
+                    // Same CSP const and classifier as the verb output path (invoke.rs), but
+                    // stricter on HTML: every script-capable type, text/html included, is an
+                    // attachment here (a verb's text/html stays inline under the CSP for the
+                    // docs pages and render-html). Images still display inline.
                     resp.headers_mut().insert(
                         "content-security-policy",
-                        HeaderValue::from_static(
-                            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'",
-                        ),
+                        HeaderValue::from_static(crate::http_util::STRICT_CSP),
                     );
-                    if is_script_capable_media_type(&ct) {
+                    if crate::http_util::is_script_capable_media_type(&ct) {
                         resp.headers_mut().insert(
                             axum::http::header::CONTENT_DISPOSITION,
                             HeaderValue::from_static("attachment"),
@@ -216,10 +187,9 @@ pub(crate) fn data_plane_op(
                     }
                     resp
                 }
-                ObjectRepr::Json(attrs) => {
-                    // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
-                    // representation; an `If-None-Match` hit is a 304 (cache revalidation).
-                    let etag = object_etag(&attrs);
+                ObjectRepr::Json(attrs, etag) => {
+                    // Conditional GET (ADR-0013 `conditional`): the ADR-0148 tag; an
+                    // `If-None-Match` hit is a 304 (cache revalidation).
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {
@@ -234,10 +204,7 @@ pub(crate) fn data_plane_op(
                             return r;
                         }
                     }
-                    let map: serde_json::Map<String, serde_json::Value> = attrs
-                        .into_iter()
-                        .map(|(k, v)| (k, serde_json::Value::String(v)))
-                        .collect();
+                    let map: serde_json::Map<String, serde_json::Value> = attrs.into_iter().collect();
                     let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
                     if let Ok(hv) = HeaderValue::from_str(&etag) {
                         resp.headers_mut().insert(axum::http::header::ETAG, hv);
@@ -255,6 +222,7 @@ pub(crate) fn data_plane_op(
                 ),
                 // restact#205: a store fault fails closed with a 5xx, never a 404.
                 ObjectRepr::Fault => store_fault_problem(object_path),
+                ObjectRepr::Integrity => blob_integrity_problem(object_path),
             }
         }
         Method::PUT => {
@@ -318,20 +286,13 @@ pub(crate) fn data_plane_op(
             }
             if is_binary {
                 let tenant = principal.label();
-                let n = body.len() as u64;
-                // Two quota dimensions (review Sec-H2): the fuel/calls quota (as a JSON
-                // PUT) AND the dedicated per-tenant STORAGE-bytes quota
-                // (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). A blob lives off the
-                // size-capped attribute map, so without a storage dimension a loop of
-                // media PUTs is unmetered storage / denial-of-wallet. Storage is checked
-                // BEFORE the write so an over-cap PUT is refused, not rolled back.
-                if let Some(hit) = state
-                    .exec
-                    .quota_exceeded(tenant)
-                    .or_else(|| state.exec.quota_storage_exceeded(tenant, n))
-                {
+                // The fuel/calls quota as for a JSON PUT. The stored-bytes quota
+                // (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0152) is the store's, checked under the
+                // object lock in the write itself.
+                if let Some(hit) = state.exec.quota_exceeded(tenant) {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
+                // The store charges the stored bytes to the row's owner under the object lock (ADR-0152).
                 let ct = content_type.clone().unwrap_or_default();
                 return match state.exec.object_put_blob_origin(
                     object_path,
@@ -341,10 +302,9 @@ pub(crate) fn data_plane_op(
                     (pre != Preconditions::default()).then_some(pre),
                     origin,
                 ) {
-                    Ok(_created) => {
+                    Ok(created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
-                        state.exec.quota_debit_storage(tenant, n); // the stored bytes
-                        empty_response(StatusCode::NO_CONTENT)
+                        put_success(created)
                     }
                     Err(e) => write_error_to_problem(object_path, e),
                 };
@@ -364,7 +324,7 @@ pub(crate) fn data_plane_op(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    "body must be a JSON object of string-valued properties".into(),
+                    "body must be a JSON object of properties".into(),
                     object_path,
                 );
             };
@@ -406,11 +366,11 @@ pub(crate) fn data_plane_op(
                     // than silently stripped, so a confused/malicious client
                     // never sees a PARTIAL success (e.g. `value` rotated but
                     // `$policy` silently dropped).
-                    if obj.keys().any(|k| k.starts_with('$')) {
+                    if obj.keys().any(|k| crate::wasm_exec::props::is_reserved_property(k)) {
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            "'$'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
+                            "'$'- and '@'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
                             object_path,
                         );
                     }
@@ -429,7 +389,7 @@ pub(crate) fn data_plane_op(
                         }
                         match v.as_str() {
                             Some(s) => {
-                                other.insert(k.clone(), s.to_string());
+                                other.insert(k.clone(), s.into());
                             }
                             None => {
                                 return problem(
@@ -454,16 +414,23 @@ pub(crate) fn data_plane_op(
                         &pre,
                         origin,
                     ) {
-                        Ok(_was_created) => {
+                        Ok(was_created) => {
                             state.exec.quota_debit(tenant, 0);
-                            empty_response(StatusCode::NO_CONTENT)
+                            put_success(was_created)
                         }
                         Err(e) => write_error_to_problem(object_path, e),
                     };
                 }
             }
             let mut incoming = std::collections::BTreeMap::new();
+            // Members given `null` (feature `put-null-removes`): removed, under the authority
+            // that sets them.
+            let mut removals = std::collections::BTreeSet::new();
             for (k, v) in obj {
+                if k == "$policy" && v.is_null() {
+                    removals.insert(k.clone());
+                    continue;
+                }
                 // `$policy` is the one reserved field a client may write: the object
                 // owner setting the object-level authorization policy (ADR-0031).
                 // Validate it here (well-formed doc, recognized matcher tokens) so a
@@ -498,7 +465,7 @@ pub(crate) fn data_plane_op(
                             object_path,
                         );
                     }
-                    incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
+                    incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
                     continue;
                 }
                 // `$owner` is the second client-writable reserved field, but ownership
@@ -507,7 +474,7 @@ pub(crate) fn data_plane_op(
                 if k == "$owner" {
                     match v.as_str().map(str::trim) {
                         Some(s) if !s.is_empty() => {
-                            incoming.insert(k.clone(), s.to_string());
+                            incoming.insert(k.clone(), s.into());
                             continue;
                         }
                         _ => {
@@ -520,25 +487,31 @@ pub(crate) fn data_plane_op(
                         }
                     }
                 }
-                // Every other `$`-prefixed name is a reserved system field,
+                // Every other `$`- or `@`-prefixed name is in a reserved namespace,
                 // host-managed and not client-writable (ADR-0023 / §13).
-                if k.starts_with('$') {
+                if crate::wasm_exec::props::is_reserved_property(k) {
                     return problem(
                         StatusCode::BAD_REQUEST,
                         "invalid-input",
-                        format!("'{k}' is a reserved system field and cannot be set"),
+                        format!("'{k}' is in a reserved namespace and cannot be set"),
                         object_path,
                     );
                 }
-                match v.as_str() {
-                    Some(s) => {
-                        incoming.insert(k.clone(), s.to_string());
+                // ADR-0136 D6: any JSON value but a top-level `null` (which removes). The number
+                // rule and normalization run on admission, so each stored state has one form.
+                if v.is_null() {
+                    removals.insert(k.clone());
+                    continue;
+                }
+                match crate::canonical_json::normalize_value(v.clone()) {
+                    Ok(nv) => {
+                        incoming.insert(k.clone(), nv);
                     }
-                    None => {
+                    Err(e) => {
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            format!("property '{k}' must be a string value"),
+                            format!("property '{k}': {e}"),
                             object_path,
                         )
                     }
@@ -564,6 +537,7 @@ pub(crate) fn data_plane_op(
                 object_path,
                 principal,
                 incoming,
+                removals,
                 (pre != Preconditions::default()).then_some(pre),
                 origin,
             ) {
@@ -571,11 +545,11 @@ pub(crate) fn data_plane_op(
                 // hook (registrant authority + event auto-publish, ADR-0035/0039)
                 // both happen INSIDE the executor's write path, under the object
                 // lock — so they can't race a concurrent first PUT and behave
-                // identically on both executor backends. The returned flag is unused
-                // here.
-                Ok(_was_created) => {
+                // identically on both executor backends. The returned flag selects
+                // the status: 201 when the PUT created the object, 204 on a replace.
+                Ok(was_created) => {
                     state.exec.quota_debit(tenant, 0);
-                    empty_response(StatusCode::NO_CONTENT)
+                    put_success(was_created)
                 }
                 Err(e) => write_error_to_problem(object_path, e),
             }
@@ -614,9 +588,9 @@ pub(crate) fn data_plane_op(
                 cascade,
                 (pre != Preconditions::default()).then_some(&pre),
             ) {
-                // The `onDelete` hook (registrant authority + event auto-publish,
-                // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
-                // coupled-mode cascade) commits — so a hook bound EXACTLY to a
+                // The `onDelete` bus event is recorded inside the executor BEFORE the store delete
+                // (restact#983), and the `onDelete` hook (registrant authority, ADR-0035/0039) fires
+                // there after the delete (and any coupled-mode cascade) commits — so a hook bound EXACTLY to a
                 // cascaded object won't resolve (it was removed) while a `{id}`/
                 // ancestor hook survives and fires.
                 Ok(()) => empty_response(StatusCode::NO_CONTENT),
@@ -671,13 +645,26 @@ pub(crate) fn meta_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     match facet {
+        // The set of `$policy` is refused to an anonymous caller under any auth (the M3 posture), so
+        // its readback is too: an ownerless object is owned by `anonymous`, which must not read it.
+        "policy" if state.is_anonymous_under_auth(principal) => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no readable object policy at /v1/{object_path}"),
+            object_path,
+        ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Some((owner, rec, source)) => {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
                     "owner": owner,
                     "read": rec.read,
@@ -698,10 +685,10 @@ pub(crate) fn meta_op(
                 }
                 json_response(StatusCode::OK, body)
             }
-            None if state.exec.object_governance_fault(object_path) => {
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no readable object policy at /v1/{object_path}"),
@@ -711,11 +698,12 @@ pub(crate) fn meta_op(
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
         "provenance" => match state.exec.object_provenance(object_path, principal) {
-            Some(body) => json_response(StatusCode::OK, body),
-            None if state.exec.object_governance_fault(object_path) => {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some(body)) => json_response(StatusCode::OK, body),
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no object data at /v1/{object_path}"),
@@ -729,6 +717,21 @@ pub(crate) fn meta_op(
             object_path,
         ),
     }
+}
+
+/// The success status of a data-plane `PUT`: `201 Created` when it created the
+/// object, `204 No Content` when it replaced one. No body, no `Location`.
+fn put_success(was_created: bool) -> Response {
+    empty_response(if was_created { StatusCode::CREATED } else { StatusCode::NO_CONTENT })
+}
+
+/// restact#999: the `500` a binary read answers for a `$blob` reference whose bytes are missing
+/// or corrupt. A fixed message: the sha and the store error are in the log only.
+pub(crate) fn blob_integrity_problem(object_path: &str) -> Response {
+    invoke_error_to_problem(
+        object_path,
+        InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string()),
+    )
 }
 
 /// restact#205: the `503` a read answers when the object store failed (never a `404`).
