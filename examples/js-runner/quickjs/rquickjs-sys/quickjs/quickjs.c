@@ -51978,12 +51978,11 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
         }
     }
     /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released a chunk at a time */
-    for(j = 0; j < results->len; j++) {
+    for(j = 0; results->len > 0; j++) {
         if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
             js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
             goto exception;
-        JS_FreeValue(ctx, results->arr[j]);
-        results->arr[j] = JS_UNDEFINED;
+        JS_FreeValue(ctx, results->arr[--results->len]); /* from the end, as value_buffer_free does */
     }
     js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);
     string_buffer_concat(b, sp, nextSourcePosition, sp->len);

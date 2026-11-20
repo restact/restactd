@@ -34,11 +34,11 @@ unchanged.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 32 ++++++++++++++++++++++++++++++--
- 1 file changed, 30 insertions(+), 2 deletions(-)
+ quickjs.c | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b5b901b..2a9b854 100644
+index b5b901b..501b781 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8809,6 +8809,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -101,23 +101,22 @@ index b5b901b..2a9b854 100644
          JS_FreeValue(ctx, namedCaptures);
          namedCaptures = JS_GetProperty(ctx, result, JS_ATOM_groups);
          if (JS_IsException(namedCaptures))
-@@ -51933,6 +51947,15 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -51933,6 +51947,14 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }
 +    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released a chunk at a time */
-+    for(j = 0; j < results->len; j++) {
++    for(j = 0; results->len > 0; j++) {
 +        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
 +            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
 +            goto exception;
-+        JS_FreeValue(ctx, results->arr[j]);
-+        results->arr[j] = JS_UNDEFINED;
++        JS_FreeValue(ctx, results->arr[--results->len]); /* from the end, as value_buffer_free does */
 +    }
 +    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);
      string_buffer_concat(b, sp, nextSourcePosition, sp->len);
      res = string_buffer_end(b);
      goto done1;
-@@ -52105,6 +52128,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -52105,6 +52127,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                  if (js_get_length64(ctx, &numberOfCaptures, z))
                      goto exception;
                  for(i = 1; i < numberOfCaptures; i++) {
@@ -128,7 +127,7 @@ index b5b901b..2a9b854 100644
                      sub = JS_GetPropertyInt64(ctx, z, i);
                      if (JS_IsException(sub))
                          goto exception;
-@@ -52118,6 +52145,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -52118,6 +52144,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                      if (lengthA == lim)
                          goto done;
                  }

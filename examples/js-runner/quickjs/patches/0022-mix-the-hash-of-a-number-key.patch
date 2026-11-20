@@ -21,10 +21,10 @@ License: MIT
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 3714c2f..dbaaeb0 100644
+index ec4269f..9944211 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -54931,6 +54931,8 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+@@ -54930,6 +54930,8 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
      hash_float64:
          u.d = d;
          h = (u.u32[0] ^ u.u32[1]) * 3163;
