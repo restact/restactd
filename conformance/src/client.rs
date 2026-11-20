@@ -3,6 +3,10 @@
 //! error statuses).
 
 use std::time::Duration;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 
 /// Marks a check error as "this server cannot run the check", not "the server failed it".
 pub const UNAVAILABLE: &str = "unavailable: ";
@@ -140,6 +144,74 @@ impl SseParser {
     }
 }
 
+/// Lets the client read an early final response. A server may answer and close before it has read the whole
+/// request body (RFC 9112, section 9.6), so the client's write of the rest fails with a reset or a broken pipe
+/// while the answer is already on the wire. The transport swallows that failure and discards the remaining
+/// output; the read that follows returns the response, or the write error when none arrived.
+#[derive(Debug)]
+struct EarlyResponse;
+
+impl Connector<Box<dyn Transport>> for EarlyResponse {
+    type Out = Box<dyn Transport>;
+
+    fn connect(&self, _: &ConnectionDetails, chained: Option<Box<dyn Transport>>) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| Box::new(EarlyResponseTransport { inner, write_error: None }) as Box<dyn Transport>))
+    }
+}
+
+#[derive(Debug)]
+struct EarlyResponseTransport {
+    inner: Box<dyn Transport>,
+    write_error: Option<(std::io::ErrorKind, String)>,
+}
+
+impl EarlyResponseTransport {
+    fn write_failure(&self) -> Option<ureq::Error> {
+        self.write_error.as_ref().map(|(kind, why)| ureq::Error::Io(std::io::Error::new(*kind, why.clone())))
+    }
+}
+
+impl Transport for EarlyResponseTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.write_error.is_some() {
+            return Ok(());
+        }
+        match self.inner.transmit_output(amount, timeout) {
+            Err(ureq::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                self.write_error = Some((e.kind(), e.to_string()));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let got = self.inner.await_input(timeout);
+        // Nothing more arrived after the failed write: that failure is the transport error.
+        match (&got, self.write_failure()) {
+            (Ok(false) | Err(ureq::Error::Io(_)), Some(failed)) => Err(failed),
+            _ => got,
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.write_error.is_none() && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
 pub struct Resp {
     pub status: u16,
     pub etag: Option<String>,
@@ -176,15 +248,16 @@ impl Client {
     pub fn new(base: String, token: Option<String>) -> Self {
         // 4xx/5xx are returned as a normal response, not an error. ureq 3 reads proxy
         // variables by default; ureq 2 never did.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // A redirect is handed back as sent: checks judge the status and Location a server answered with.
             .max_redirects(0)
             .max_redirects_will_error(false)
             .proxy(None)
             .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .into();
+            .build();
+        let connector = DefaultConnector::new().chain(EarlyResponse);
+        let agent = ureq::Agent::with_parts(config, connector, DefaultResolver::default());
         Self { agent, base, token, setup_skipped: None }
     }
 
@@ -615,5 +688,62 @@ mod tests {
         assert!(head.starts_with("get /x "), "{head}");
         assert!(!head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"), "{head}");
         assert!(head.contains("x-keep: 1"), "{head}");
+    }
+
+    /// A server that reads only the request head, answers `status` with `Connection: close` and closes
+    /// while the client is still writing a body it never reads (RFC 9112 allows this early final response).
+    /// Closing with unread data makes the kernel reset the connection, the hardest interleaving for a
+    /// client that must still read the answer.
+    fn early_responder(status_line: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = s.write_all(status_line.as_bytes());
+                    // Dropping the stream closes it with the body still unread.
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    const BIG_BODY: usize = 32 * 1024 * 1024;
+    const REFUSED: &str = "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\ncontent-length: 27\r\n\r\n{\"restact_code\":\"too-large\"}";
+
+    #[test]
+    fn an_early_final_response_is_read_when_the_body_write_fails() {
+        let base = early_responder(REFUSED);
+        let body = vec![b'x'; BIG_BODY];
+        for round in 0..5 {
+            let c = Client::new(base.clone(), None);
+            let r = c.send("POST", "/v1/modules", &[("content-type", "application/octet-stream")], Some(&body));
+            let r = r.unwrap_or_else(|e| panic!("round {round}: the 413 on the wire went unread: {e}"));
+            assert_eq!(r.status, 413, "round {round}");
+            assert!(r.body.contains("too-large"), "round {round}: {}", r.body);
+        }
+    }
+
+    #[test]
+    fn a_body_write_failure_with_no_response_is_a_transport_error_not_a_hang() {
+        let base = early_responder("");
+        let body = vec![b'x'; BIG_BODY];
+        let start = std::time::Instant::now();
+        let c = Client::new(base, None);
+        let e = match c.send("POST", "/v1/modules", &[], Some(&body)) {
+            Ok(r) => panic!("no response was sent, got {}", r.status),
+            Err(e) => e,
+        };
+        assert!(e.starts_with("transport"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{e}");
     }
 }
