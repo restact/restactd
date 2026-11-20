@@ -4,11 +4,10 @@ Date: Thu, 19 Nov 2026 12:00:00 -0600
 Subject: [PATCH] Weight the captures and the output loop of a regexp replace
 
 A regexp result with many captures was charged as if it had none. Exec
-charged 8 units a match, the loops that read a result's captures
+charged 8 units a match and the loops that read a result's captures
 (replace builds its substitution array from them, split appends them to
-its output) charged nothing, and the output loop of a global replace
-polled every 32 results at 8 units each. A custom exec sets the length
-of its result, so those loops are as long as a script wants: 1.9 billion
+its output) charged nothing. A custom exec sets the length of its
+result, so those loops are as long as a script wants: 1.9 billion
 fuel between two clock reads at a length of one million. An ordinary
 regexp with 10 groups put 16M between reads, one with 10 named groups
 and a function replacer 13M, one with 40 groups and a function replacer
@@ -19,12 +18,16 @@ fuel to build and release one) and 6 more for a named capture (its atom
 and its property of groups, about 2,500). With the d flag a capture also
 builds its [start, end] array, 6 more units, and a named one its
 property of indices.groups, 10 more. The capture loops of replace and
-split poll every 32 captures at 3 units each and debit the rest. Each
-result of the output loop is charged 8 units (the substitution array it
-makes and releases, the copy, and for a function replacer the call). The
-results are released once the output is built, as before (a WeakRef to
-one can tell when), but polled every 32 at 4 units each, not in one run
-that no poll covered.
+split poll every 32 captures at 3 units each and debit the rest. The
+output loop of a global replace keeps its weight of 8 units a result
+(the substitution array it makes and releases, the copy, and for a
+function replacer the call), now under the name JS_POLL_REPLACE_UNITS
+for what it covers. The results are released once the output is built,
+as before (a WeakRef to one can tell when), but before the tail of the
+source is copied, which lowers peak memory, and polled every 32 at 4
+units each, not in one run that no poll covered. That release is
+weighted per result, not per capture, so a result with many
+participating captures is released under-charged.
 
 The longest stretch of the cases measured, from a plain replace to 40
 groups with a function replacer and 30,000 captures from a custom exec,
@@ -105,7 +108,7 @@ index b5b901b..501b781 100644
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }
-+    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released a chunk at a time */
++    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released at a weight per result, not per capture */
 +    for(j = 0; results->len > 0; j++) {
 +        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
 +            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
@@ -135,3 +138,6 @@ index b5b901b..501b781 100644
                  q = p;
              }
          }
+-- 
+2.56.0
+

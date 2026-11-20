@@ -894,7 +894,7 @@ hot_cases! {
 }
 
 // Native consumers of a built-in iterator weigh what each step makes and stores, not only the step: a collected value, an
-// entries pair, a native adder (the review's shapes: 102 items a call, so that the fixed cost of a call is in the gap).
+// entries pair, a native adder (102 items a call, so that the fixed cost of a call is in the gap).
 hot_cases! {
     iterator_from_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { Array.from(s); }";
     iterator_spread_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { [...s]; }";

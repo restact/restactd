@@ -51977,7 +51977,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
         }
     }
-    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released a chunk at a time */
+    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released at a weight per result, not per capture */
     for(j = 0; results->len > 0; j++) {
         if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
             js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))

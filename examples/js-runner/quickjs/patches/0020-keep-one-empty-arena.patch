@@ -18,7 +18,9 @@ An arena that empties now moves to the end of its class's free list and
 stays, and is freed when the class already has an empty one there, so at
 most one empty 4 KiB arena is held per class (31 classes) and the
 allocation path is unchanged. The teardown pass frees it. Which blocks
-are allocated, and their contents, do not change.
+are allocated, and their contents, do not change. A retained empty
+arena counts as live, so the collection trigger and the out-of-memory
+boundary move by at most the retained arenas (up to 31 x 4 KiB).
 
 Upstream: none yet
 License: MIT

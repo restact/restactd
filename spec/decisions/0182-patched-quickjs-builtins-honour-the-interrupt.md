@@ -178,7 +178,9 @@ Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element
 `regexp_replace_delete` alone.
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
-empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact).
+empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
+empty arena counts as live, so the collection trigger and the out-of-memory boundary move by at most the retained arenas
+(up to 31 x 4 KiB).
 
 ## Alternatives considered
 

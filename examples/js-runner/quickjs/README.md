@@ -33,7 +33,9 @@ unpatched registry crate.
 ## Changing a patch
 
 Make the change in a quickjs-ng clone at `QUICKJS_NG_COMMIT`, regenerate the file with `git format-patch`, then
-`scripts/quickjs-vendor.sh --write` and `--check`. A patch touches only files the crate compiles (`quickjs.c`,
+`scripts/quickjs-vendor.sh --write` and `--check`. Every prefix of the series must apply to the pristine commit and compile with
+upstream's own warning flags, `-Wall -Wextra -Wno-sign-compare -Wno-unused-parameter` (the two classes its CMake build
+disables and its own source warns on), with no warning the pristine source lacks. A patch touches only files the crate compiles (`quickjs.c`,
 `libunicode.c`/`.h`, `libregexp.c`/`.h`, `cutils.h`); `--check` refuses a patch that touches anything else. The first patch
 also deletes `ALLOW_EMPTY_SERIES` from `SOURCE`; `--check` fails while both exist. Any change to the C source,
 `--write` included, needs `touch rquickjs-sys/build.rs` before the runner is built: the build script declares
