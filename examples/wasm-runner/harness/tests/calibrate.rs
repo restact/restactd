@@ -1,6 +1,7 @@
 //! Calibration of the wasm-runner pair (ADR-0162 D13): compile time and peak memory against size,
 //! the per-function and adversarial shapes, the runner's peak for the 32 MiB case, the in-runner hash
-//! cost and inner fuel per second. These are measurements, not checks, so every test is `#[ignore]`:
+//! cost and inner fuel per second. These are measurements, not checks, so every measurement is `#[ignore]`d
+//! (the two guards at the end, which check the drivers still link the pair, are not):
 //!
 //! ```sh
 //! CALIBRATION_RUN=run1 cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml \
@@ -18,7 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use wasm_runner_harness::bindings::{rest_act::plugin, PluginObjectComposeEventLlmHttpHandlerPre};
+use wasm_runner_harness::bindings::{rest_act::plugin, runner, PluginObjectComposeEventLlmHttpHandlerPre};
 use wasm_runner_harness::calibration_shapes::{self as shapes, Burn, Pair as Adapt};
 use wasm_runner_harness::engine::{self, Env};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader};
@@ -84,6 +85,11 @@ fn linker(engine: &Engine) -> Linker<St> {
     plugin::event::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("event");
     plugin::identity::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("identity");
     plugin::llm::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("llm");
+    // The runtime build imports `fuel` where a verb imports `compose`, and the outer world is the HTTP
+    // handler world, so the linker offers fuel, request and response too (as engine::linker does).
+    runner::restactd::wasm_runner::fuel::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("fuel");
+    plugin::request::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("request");
+    plugin::response::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut St| &mut s.doubles).expect("response");
     l
 }
 
@@ -850,4 +856,104 @@ fn calibrate_export_inputs() {
         m["adversarial"] = json!(true);
     }
     std::fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).expect("json")).expect("manifest");
+}
+
+// The guards below run on every `cargo test` (they are not `#[ignore]`d), so a change to the pair's
+// imports that the calibration drivers do not follow fails CI, not the next calibration window.
+
+/// The native calibration's linker links both builds of the pair, as their outer host must.
+#[test]
+fn calibration_linker_links_both_builds() {
+    let r = rig();
+    let l = linker(&r.engine);
+    for (name, c) in [("compiler", &r.compiler), ("runner", &r.runner)] {
+        if let Err(e) = l.instantiate_pre(c) {
+            panic!("calibrate.rs's linker() cannot link the {name} build; add what it imports: {e:#}");
+        }
+    }
+}
+
+/// `subject-kind` → `subjectKind`, the name jco gives a WIT function.
+fn camel(kebab: &str) -> String {
+    let mut out = String::new();
+    let mut up = false;
+    for ch in kebab.chars() {
+        if ch == '-' {
+            up = true;
+        } else if up {
+            out.extend(ch.to_uppercase());
+            up = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Whether `text` binds `name` as a quoted stub name (`'name'`) or a key or export (`name:`, `name =`).
+fn binds(text: &str, name: &str) -> bool {
+    if text.contains(&format!("'{name}'")) {
+        return true;
+    }
+    text.match_indices(name).any(|(i, _)| {
+        let before = text[..i].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        let rest = text[i + name.len()..].trim_start();
+        before && (rest.starts_with(':') || (rest.starts_with('=') && !rest.starts_with("==")))
+    })
+}
+
+/// The rest-act and restactd interfaces the runtime build imports, unversioned, each with its functions.
+fn runner_host_imports() -> Vec<(String, Vec<String>)> {
+    use wasmtime::component::types::ComponentItem;
+    let r = rig();
+    let mut out = Vec::new();
+    for (name, item) in r.runner.component_type().imports(&r.engine) {
+        if name.starts_with("wasi:") {
+            continue;
+        }
+        let ComponentItem::ComponentInstance(inst) = item.ty else { panic!("{name} is not an instance import") };
+        let fns = inst.exports(&r.engine).filter(|(_, i)| matches!(i.ty, ComponentItem::ComponentFunc(_))).map(|(f, _)| camel(f)).collect::<Vec<_>>();
+        // An interface of types alone (`types`) has nothing for a driver to bind.
+        if !fns.is_empty() {
+            out.push((name.split('@').next().unwrap_or(name).to_string(), fns));
+        }
+    }
+    assert!(!out.is_empty(), "the runtime build imports no rest-act or restactd interface");
+    out
+}
+
+/// The Node and workerd drivers give the runtime build every rest-act and restactd function it imports;
+/// jco refuses to instantiate a component with an import left undefined.
+#[test]
+fn calibration_js_drivers_bind_every_runner_import() {
+    let dir = fixtures::repo_root().join("examples/wasm-runner/calibration");
+    let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let lib = read("node/lib.mjs");
+    let worker = read("workerd/worker.mjs");
+    let mut missing = Vec::new();
+    for (iface, fns) in runner_host_imports() {
+        let key = format!("'{iface}':");
+        // Node: lib.mjs maps the interface to a module (`fuel`, `host`) or to a stub family (`stubs.<x>`).
+        let node = lib.split_once(&key).map(|(_, rest)| rest.split(',').next().unwrap_or("").trim().to_string());
+        let node_text = match node.as_deref() {
+            None => None,
+            Some(m) => match m.strip_prefix("stubs.") {
+                Some(fam) => read("node/imports/unstubbed.js").lines().find(|l| l.starts_with(&format!("export const {fam} ="))).map(str::to_string),
+                None => Some(read(&format!("node/imports/{m}.js"))),
+            },
+        };
+        // workerd: the entry runs from its key to the next line that opens another interface key.
+        let worker_text = worker.split_once(&key).map(|(_, rest)| {
+            let mut lines = rest.lines();
+            let first = lines.next().unwrap_or("").to_string();
+            lines.take_while(|l| !(l.trim_start().starts_with('\'') && l.contains("':"))).fold(first, |acc, l| acc + "\n" + l)
+        });
+        for (driver, text) in [("node", node_text), ("workerd", worker_text)] {
+            match text {
+                None => missing.push(format!("{driver}: no entry for {iface}")),
+                Some(t) => missing.extend(fns.iter().filter(|f| !binds(&t, f)).map(|f| format!("{driver}: {iface}.{f}"))),
+            }
+        }
+    }
+    assert!(missing.is_empty(), "the calibration drivers do not bind these runner imports: {missing:?}");
 }

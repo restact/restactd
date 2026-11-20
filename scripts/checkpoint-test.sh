@@ -109,8 +109,10 @@ ckpt_matrix() {
   [ -d "$DATA/snapshots/$SNAP/store/state" ] && ok "[$label] store/state/ copied" || bad "[$label] store/state/ missing in snapshot"
   [ ! -e "$DATA/snapshots/$SNAP/format.json" ] && ok "[$label] the snapshot top level carries no format.json (it is under store/)" || bad "[$label] a format.json sits at the snapshot top level"
 
-  # The events arrived on the stream.
-  sleep 0.5; kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
+  # The events arrived on the stream. The finished event is published before the POST answers, but a loaded
+  # box can delay its frame, so poll for its data line (8 s at most).
+  for _ in $(seq 1 80); do grep -q '^data: .*"ok":' "$sse" && break; sleep 0.1; done
+  kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
   grep -q 'checkpoint-started'  "$sse" && ok "[$label] SSE saw checkpoint-started"  || bad "[$label] no checkpoint-started in SSE ($(cat "$sse"))"
   grep -q 'checkpoint-finished' "$sse" && ok "[$label] SSE saw checkpoint-finished" || bad "[$label] no checkpoint-finished in SSE"
   grep -q '"ok":true' "$sse" && ok "[$label] finished event reports ok:true" || bad "[$label] finished event not ok"
@@ -145,17 +147,17 @@ say "(5) the format stamp guards the store root"
 stop_host
 printf '%s' '{"format":"something-else/9"}' > "$DATA/store/format.json"
 env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT ./target/debug/restactd >"$LOG" 2>&1 &
-FOREIGN=$!; sleep 1
+FOREIGN=$!
 # ADR-0100's F-2 amendment (2026-09-24): open_backends no longer falls back to an
 # ephemeral MemStore on ANY FsStore::open failure (including this foreign
 # format.json stamp) — it is now a fatal boot refusal (std::process::exit(1)),
 # matching a bad RESTACT_DATABASE_URL. The old "still alive, warned" branch is
 # unreachable now; require the exit plus the fatal line naming RESTACT_DATA_DIR.
-if kill -0 "$FOREIGN" 2>/dev/null; then
-  bad "foreign-format store must be a fatal boot refusal, but the host is still running"
-  kill "$FOREIGN" 2>/dev/null; wait "$FOREIGN" 2>/dev/null
+if ! test_host_wait_exit "$FOREIGN" 60 curl -sf -m 2 "$B/healthz"; then
+  bad "foreign-format store must be a fatal boot refusal: $(test_host_not_refused "$LOG")"
+elif [ "$TEST_HOST_EXIT" = 0 ]; then
+  bad "foreign-format store must be a fatal boot refusal, but the host exited 0"
 else
-  wait "$FOREIGN" 2>/dev/null
   if grep -q "fatal: cannot open RESTACT_DATA_DIR=$DATA:" "$LOG" && grep -q 'refusing to load' "$LOG"; then
     ok "foreign format refused at startup (fatal boot refusal)"
   else
@@ -168,12 +170,12 @@ say "(5b) a format.json at the data dir top level (not under store/) is refused,
 cp "$DATA/snapshots/$SNAP/store/format.json" "$DATA/store/format.json"
 printf '%s' '{"format":"restact-fsstore/1","createdAt":1}' > "$DATA/format.json"
 env RESTACT_DATA_DIR="$DATA" RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT" ./target/debug/restactd >"$LOG" 2>&1 &
-TOPL=$!; sleep 1
-if kill -0 "$TOPL" 2>/dev/null; then
-  bad "a top-level format.json must be a fatal boot refusal, but the host is still running"
-  kill "$TOPL" 2>/dev/null; wait "$TOPL" 2>/dev/null
+TOPL=$!
+if ! test_host_wait_exit "$TOPL" 60 curl -sf -m 2 "$B/healthz"; then
+  bad "a top-level format.json must be a fatal boot refusal: $(test_host_not_refused "$LOG")"
+elif [ "$TEST_HOST_EXIT" = 0 ]; then
+  bad "a top-level format.json must be a fatal boot refusal, but the host exited 0"
 else
-  wait "$TOPL" 2>/dev/null
   if grep -qi 'layout' "$LOG" && grep -qi 'migrat' "$LOG"; then ok "top-level format.json refused at startup, naming the layout and that nothing migrates it"
   else bad "host exited but not with the layout refusal ($(cat "$LOG"))"; fi
 fi

@@ -99,6 +99,12 @@ impl object::Host for ForwardHost {
     fn remove_at(&mut self, path: String, name: String) -> Reply<()> {
         self.reply(o_object::remove_at(&path, &name))
     }
+    fn set_subject(&mut self, name: String) -> Reply<()> {
+        self.reply(o_object::set_subject(&name))
+    }
+    fn set_subject_at(&mut self, path: String, name: String) -> Reply<()> {
+        self.reply(o_object::set_subject_at(&path, &name))
+    }
     fn shape(&mut self) -> wasmtime::Result<object::ObjectShape> {
         Ok(shape_in(o_object::shape()))
     }
@@ -173,6 +179,12 @@ impl identity::Host for ForwardHost {
     }
     fn actor(&mut self) -> wasmtime::Result<Option<String>> {
         Ok(o_identity::actor())
+    }
+    fn subject_kind(&mut self) -> wasmtime::Result<identity::SubjectForm> {
+        Ok(match o_identity::subject_kind() {
+            o_identity::SubjectForm::Real => identity::SubjectForm::Real,
+            o_identity::SubjectForm::Pairwise => identity::SubjectForm::Pairwise,
+        })
     }
 }
 

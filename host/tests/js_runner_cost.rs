@@ -1,4 +1,4 @@
-//! Fuel cost of the polled builtins on ordinary inputs (ADR-0173 cost budget, design section 4). Opt-in:
+//! Fuel cost of the polled builtins on ordinary inputs (ADR-0182 cost budget, design section 4). Opt-in:
 //! `scripts/quickjs-differential.sh` runs this against the pristine and the patched runner, with
 //! `QUICKJS_COST_OUT` naming a file for the table of `name<TAB>fuel` lines it compares. Without that variable
 //! the test does nothing, so a plain `cargo test` is unchanged.

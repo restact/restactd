@@ -20,9 +20,9 @@ If both variables are set, PostgreSQL wins.
 RESTACT_DATA_DIR=/var/lib/restact cargo run -p restactd --release
 ```
 
-The store is content-addressed: verb components and binary values are kept by hash, and deployments, registrations and object data sit beside them. The directory must exist or be creatable and be writable by the server's user.
+The store is content-addressed: verb components and binary values are kept by hash, and deployments, registrations and object data sit beside them. A read is bounded by what a write could have stored: 10 MiB for a component, 256 KiB for a script and `RESTACT_MAX_BLOB_BYTES` for a binary value. A stored file over its bound, a link in place of a blob file and a file that is not a regular file are refused as damaged, and the host logs the size of an oversize one. The directory must exist or be creatable and be writable by the server's user.
 
-The store's files live in `<data-dir>/store/`. Files that only the server process uses sit beside it: `locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json` and `webhook-replay.log`. A data directory that holds the older layout (`format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/` at its top level) is refused at start, and nothing migrates it; see [Troubleshooting](troubleshooting.md#the-data-directory-has-the-old-layout).
+The store's files live in `<data-dir>/store/`. Files that only the server process uses sit beside it: `locks/data-dir.lock`, `snapshots/`, `RESTORE-IN-PROGRESS.json`, `webhook-replay.log` and `identity.key`. A data directory that holds the older layout (`format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/` at its top level) is refused at start, and nothing migrates it; see [Troubleshooting](troubleshooting.md#the-data-directory-has-the-old-layout).
 
 If the directory cannot be opened (not writable, or a corrupt `store/deployments.json`, `store/registrations.json` or `store/format.json`), the host refuses to start. It never falls back to memory, because that would lose every write at the next restart.
 
@@ -32,7 +32,7 @@ The filesystem store belongs to one host process. The host takes an exclusive lo
 fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
 ```
 
-The text in that file only names the holder; the lock decides. Process-isolation workers inherit the lock, so the directory stays locked until the last worker of a killed host has exited. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock, except under `RESTACT_ISOLATION=process`, where the host refuses to start. Use PostgreSQL to run more than one node.
+The text in that file only names the holder; the lock decides. Process-isolation workers hold no handle on the lock; on Linux each one is killed when the host dies, so a killed host frees the directory at once and its workers die with it. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock, except under `RESTACT_ISOLATION=process`, where the host refuses to start. Use PostgreSQL to run more than one node.
 
 #### Binary values and reclamation
 
@@ -127,21 +127,21 @@ The store decides where state lives. The executor decides where verb code runs. 
 | Where a verb runs | A Wasmtime instance inside the host process | A fresh worker process per request, the same binary re-executed |
 | Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request: one request cannot read another request's memory or the host process's |
 | Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
-| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL` |
+| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL`. On macOS, or a Linux kernel or container without Landlock, it also refuses to start until `RESTACT_WORKER_CONFINEMENT` is `best-effort` or `off` (workers then run unconfined); see [what process isolation buys](../project/limits.md#what-process-isolation-buys) |
 
 Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
 
 Details of process isolation:
 
 - The worker re-opens the same store as the parent, so composition, shared budgets and capability attenuation all behave as they do in-process. The parent debits quota and fuel and kills a worker that passes `RESTACT_WORKER_TIMEOUT_MS` (default 30000).
-- Workers cache compiled components on disk so they do not recompile on every request. The cache lives in `RESTACT_COMPILE_CACHE_DIR` (default under `$XDG_CACHE_HOME/restactd` or `$HOME/.cache/restactd`), each entry is authenticated with an HMAC before loading, and `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB) caps it while the host runs, least recently used first, keeping the runners. In a container, mount a volume there or accept a cold cache after each restart. See [Isolation](../configuration.md#isolation).
+- The host caches compiled components on disk, and serves them to workers, so nothing recompiles on every request. The cache lives in `RESTACT_COMPILE_CACHE_DIR` (default under `$XDG_CACHE_HOME/restactd` or `$HOME/.cache/restactd`), each entry is authenticated with an HMAC before loading, and `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB) caps it while the host runs, least recently used first, keeping the runners. In a container, mount a volume there or accept a cold cache after each restart. See [Isolation](../configuration.md#isolation).
 - Workers write diagnostics to stderr only; the parent captures the response from stdout.
 
 ## Limits that bound storage and load
 
 | Variable | Default | What it bounds |
 |---|---|---|
-| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`. |
+| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`, and a stored value over it is not read: the `GET` answers `500` and the log names its size. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | unset | Bytes of binary values one owner holds. A `PUT` that would leave the owner over the cap gets `429` with no `Retry-After`; overwrites, deletes and reclaims give bytes back and a write that does not raise the total is never refused. On PostgreSQL the tally is the cluster's, in the `bytes` column of `object_counts`; see [recounting the tally](#recount-the-owner-tally). |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |
@@ -151,7 +151,7 @@ Details of process isolation:
 | `RESTACT_MAX_INFLIGHT_ANONYMOUS` | half of `RESTACT_MAX_INFLIGHT` | Under authentication, the requests without a verified identity that may be in flight at once; past it they get `429` `quota`. `off` or `0` removes it. |
 | `RESTACT_MAX_INFLIGHT_BODY_BYTES` | 268435456 (256 MiB) | Bytes of request bodies buffered at once on one node, not shared across nodes. A body that does not fit gets `503` with `Retry-After: 1` and is not acted on. At least 12582912; `off` or `0` removes it. |
 | `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` | half of the budget | Under authentication, the part of the budget that requests without a verified identity may hold; past it they get `429` `quota`. At least 12582912; `off` or `0` removes it. |
-| `RESTACT_MAX_BLOCKING_READS` | 64 | Store reads running at once on one node for listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event subscribes and a webhook delivery's reads before its signature check. A read waits 1 s for a permit, then gets `503` with `Retry-After: 1`. `off` or `0` removes it. |
+| `RESTACT_MAX_BLOCKING_READS` | 64 | Store reads running at once on one node for listings, `?meta`, `:verb` property reads, discovery, `/openapi.json`, event subscribes, schedule and subscription list and item reads, schedule or subscription create's reads, a subscription delivery's gate and a webhook delivery's reads before its signature check. A read waits 1 s for a permit, then gets `503` with `Retry-After: 1`. `off` or `0` removes it. |
 | `RESTACT_MAX_BLOCKING_READS_ANONYMOUS` | half of the limit | Under authentication, the part of the limit anonymous callers may hold; past it they get `429` `quota`. `off` or `0` removes it. |
 | `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` | 268435456 (256 MiB) | Bytes of response bodies over 64 KiB held at once on one node for clients that have not read them. A `GET` that does not fit gets `503` with `Retry-After: 1`; a write waits for room. At least 12582912; `off` or `0` removes it. |
 | `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
@@ -241,7 +241,7 @@ A snapshot has the same shape as the data directory: the store's files under `st
 
 #### Copy by hand
 
-With the host stopped, copying the data directory (or the store files in it: `store/` and `webhook-replay.log`) gives you a valid snapshot. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
+With the host stopped, copying the data directory (or the store files in it: `store/` and `webhook-replay.log`) gives you a valid snapshot. A copy of the whole data directory also holds `identity.key` and `store/page-token.key`, and a copy of `store/` holds `store/page-token.key`; a checkpoint never carries either key and a restore never installs them. Keep such a copy as secret as the keys, or leave those two files out. Keep `store/identity.key-id`: it is what makes a restore beside a different key refuse to start. Keep `store/identity.mode` too: without it the next boot adopts whatever `RESTACT_IDENTITY_DISCLOSE_REAL` says. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
 
 A damaged `objects.json` is never read as an empty index. The host refuses to start on one and names the file, and a running host answers any request that needs the index (a listing, a query, a write of a new object, a delete) with a `503` `unavailable` problem, leaving the file as it is. A verb's `obj.query` fails the same way instead of returning an empty page. Under process isolation, any verb write is refused while the index is damaged, not only a write of a new object. Under `RESTACT_CONSISTENCY=atomic-invocation`, a verb's write set is discarded and the call answers `503`, as that mode does for any store failure at commit. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.json` is an empty index.
 
@@ -282,6 +282,7 @@ A stopping host finishes a checkpoint that is already copying, with no cap, and 
 
 A snapshot holds the store: deployed verbs and their records, objects, registrations (including schedules and subscriptions) and grants. It does not hold:
 
+- `identity.key`, the pairwise-identity key, in the data directory beside `store/` ([The identity key](#the-identity-key)). A snapshot carries only its non-secret id, `store/identity.key-id`, and the recorded identity mode, `store/identity.mode`; `restactd restore` installs both and keeps the live key. Back the key up on its own: a store restored beside the wrong key, or none, refuses to boot.
 - `store/page-token.key`, the key that seals page tokens and query cursors. A restore makes a new one, so outstanding `pageToken`s and any query cursor a verb stored stop working. Nothing else depends on it. To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The data directory must support hard links, or the host refuses to boot.
 - The compile cache (`RESTACT_COMPILE_CACHE_DIR`). Verbs recompile once after a restore.
 - The lock files. `locks/data-dir.lock` belongs to the data directory and `store/locks/` to the store, and neither is copied. Under `RESTACT_ISOLATION=process` `store/locks/` holds the lock files and `stripe.key`, the seed that keys the write-lock stripe hash; the server creates a new seed at boot when none exists. Without process isolation, and on PostgreSQL, the host draws a random seed per process and writes no file. Never delete or replace `stripe.key` while the server runs: its isolation workers fail every invocation until it restarts, and a replaced seed would give the server and its workers different lock mappings.
@@ -337,6 +338,45 @@ The audit writes nothing, by construction: it never creates or stamps a store or
 
 To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#recovering-from-ancestor-claim); the remedy for a claim or an orphan is `POST /admin/reown`, or [`restactd reown`](#move-ownership-offline) when no server is running.
 
+## The identity key
+
+Verbs see a pairwise caller identifier derived from a per-store key ([Identity key](../configuration.md#identity-key)). A host over an empty store creates the key at first boot. For a store that already holds data from a build before the feature, create it with the server stopped:
+
+```sh
+restactd identity-key create             # filesystem: RESTACT_DATA_DIR; PostgreSQL: RESTACT_DATABASE_URL
+restactd identity-key create --replace   # a new key over a readable one: every identifier changes
+```
+
+A new key also changes the caller ids an `llm` budget records, so its `subCeilings` entries stop binding until you re-key them ([Who a budget bills](../guides/egress.md#who-a-budget-bills)).
+
+The command never prints the key and writes one stderr line. On the filesystem it takes the data-directory lock, so stop the server first. On PostgreSQL it connects as `restactd audit` does and migrates nothing; stop every node first.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Created, or replaced with `--replace`. |
+| 1 | A key id is recorded but the key is gone (restore the key, or pass `--replace`), an interrupted restore is pending, or the store or lock could not be used. |
+| 2 | Usage, no store configured, or an in-memory host. |
+| 3 | A key is already present; nothing changed. |
+| 6 | Busy: a server or another restactd command holds the data directory. |
+
+`create`'s exit 3 makes it safe to run on every deploy. In a container, run it in a one-off container on the data volume; on Kubernetes, as a Job (or Helm hook) before the Deployment starts, as for [restore](#containers-and-kubernetes):
+
+```sh
+docker run --rm -v restact-data:/data restactd:dev identity-key create
+```
+
+**The identity mode.** The store records whether its data was written under pairwise or real identifiers, and a boot whose `RESTACT_IDENTITY_DISCLOSE_REAL` disagrees with that record over a store that holds data refuses ([troubleshooting](troubleshooting.md#refuses-to-start-over-the-identity-key)). To change the mode on purpose, stop every node and run:
+
+```sh
+restactd identity-key mode real        # or pairwise
+```
+
+then set `RESTACT_IDENTITY_DISCLOSE_REAL` to match before starting. `mode` is the deliberate switch: never run it from the same configuration that sets `RESTACT_IDENTITY_DISCLOSE_REAL`, because that would defeat the refusal that protects the data. Exit `0` switched, `3` already in that mode, `1` for `pairwise` when there is no key (run `identity-key create` first), `2` usage or an in-memory host, `6` busy. A record that cannot be parsed is overwritten, which repairs a store whose boot refuses over it; one that cannot be read at all exits `1` and is left as found. On PostgreSQL the command needs the `identity_mode` table, so start a node once on a database an upgrade has not migrated yet. Every identifier verbs read changes. A PostgreSQL node that keeps running keeps the setting it booted with until it restarts. The record survives `POST /admin/reset` and is part of a checkpoint.
+
+**Restore.** `restactd restore` installs the snapshot's key id and keeps the live key, and accepts a data directory that holds only `identity.key`, so place the deployment's key at `<data-dir>/identity.key` before restoring its snapshot onto a new volume. Data restored beside a different key, or none, refuses at the next boot ([troubleshooting](troubleshooting.md#refuses-to-start-over-the-identity-key)). On PostgreSQL the key and its id are in `host_keys`, which `pg_dump` carries.
+
+**Losing the key** (or running `--replace`) changes every pairwise identifier: anything a verb stored under its caller's identifier no longer matches that caller.
+
 ## Move ownership offline
 
 `restactd reown` moves the verbs and objects that one subject owns, under one path, to another subject. It is the offline door to [`POST /admin/reown`](../http-api.md#operator-ownership-recovery-post-adminreown) and runs the same code, so the result is the same. It needs no running server, no bearer token and no `RESTACT_ADMIN_REOWN`. Use it when an owner has left and the server is down, or when no operator subject is set up.
@@ -356,6 +396,8 @@ The server skips a verb's secret slot when the slot lies under its secrets mount
 **Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. The change goes live when a server next starts on the directory and loads the records. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
 
 **PostgreSQL.** The command connects as one more node beside live servers, checks that the database schema matches this build (exit 2 if it does not), and tells the other nodes about each moved verb. It takes no data-directory lock. Under a coupled object binding the command locks each anchor object, so it serializes with a delete of that object on a running node; it cannot know a server's binding, so every node must share `RESTACT_OBJECT_BINDING`. A reown on another node can leave a window the command does not cover. Run `--dry-run` again afterwards: it selects nothing when the move held. A stopped cluster has no such windows.
+
+Pairwise caller identifiers are per owner, so after a move the verbs under it see each caller under the new owner's identifier, not the old one. Anything those verbs stored under the old identifiers no longer matches those callers, unless the host runs with `RESTACT_IDENTITY_DISCLOSE_REAL`. An llm budget whose owner changes is re-keyed the same way: its `subCeilings` entries stop binding until the new owner sets them again from the new `bySubject` keys.
 
 A moved object's event replay starts after the move, as with the HTTP route. On PostgreSQL the command records the cluster's event sequence; on a filesystem store it records the position of the durable event log in the directory, if there is one, and nothing otherwise, since a boot that finds no log keeps no earlier event. A log that is present but unreadable stops the move. A durable boot that follows a boot without `RESTACT_DURABLE_EVENTS` keeps the log's earlier events away from any object whose authority changed in between.
 

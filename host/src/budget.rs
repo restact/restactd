@@ -225,7 +225,7 @@ fn subject_ceiling(attrs: &crate::store::Attrs, path: &str, principal: &str) -> 
     let Some(entry) = map.get(principal) else { return Ok(None) };
     let entry = entry.as_object().ok_or_else(|| {
         // The detail reaches a guest, so the entry's principal is logged, not named there.
-        log_budget_refusal(path, "a `subCeilings` entry is not an object", &[("principal", principal)]);
+        log_budget_refusal(path, "a `subCeilings` entry is not an object", &[("key", principal)]);
         unconfigured(format!("the budget at {path:?}: a `subCeilings` entry is not an object"))
     })?;
     dec_member(entry.get("ceilingUsdMicros"))
@@ -408,8 +408,9 @@ pub(crate) fn resolve_budget(
 /// What a reserve bills, before the call is performed.
 #[derive(Clone, Debug)]
 pub(crate) struct ReserveRequest {
-    /// The billed principal — the REAL caller (D6.5: under `runs_as=owner` this
-    /// is the switched frame's originator, never the switched-to owner).
+    /// The key the billed principal is filed under: the caller's id as the budget's owner reads it
+    /// (ADR-0174), an opaque string here. The billed caller is the real one (D6.5: under `runs_as=owner`
+    /// the switched frame's originator, never the switched-to owner).
     pub(crate) principal: String,
     pub(crate) connector: String,
     /// The concrete route (D6's `verb`).
@@ -543,7 +544,7 @@ pub(crate) fn reserve(
                     log_budget_refusal(
                         &budget.state_path,
                         "a sub-ceiling would be exceeded",
-                        &[("principal", req.principal.as_str())],
+                        &[("key", req.principal.as_str())],
                     );
                     return Err(exhausted(format!(
                         "the caller's sub-ceiling ({sc}) would be exceeded on {:?}",

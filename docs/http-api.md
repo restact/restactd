@@ -253,8 +253,8 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   merge), not a blob.
 - A store error while reading a binary value is never a `404`. An error reading the object's
   attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
-  read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
-  check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
+  read"). A `$blob` reference whose bytes the store does not have, whose bytes fail the content-hash
+  check, or whose stored size is over `RESTACT_MAX_BLOB_BYTES`, is `500` (`internal`, "the stored value is damaged"); the hash or the size and the store error are logged
   with the escaped path, never sent. A read that loses the race with an overwrite of the same object
   (the old bytes were reclaimed between reading the attributes and the bytes) reads the object again;
   after three lost races it answers `503` (`unavailable`, with the fixed read message above; a
@@ -340,7 +340,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 ```
 
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream. Each
-  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events.
+  event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events, and an
+  event published before a later change to who may read the object is withheld.
   The topic's own `onDelete` is checked against the read policy the object had when it was deleted, on every
   store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
@@ -348,12 +349,12 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   last deleted, and neither does a live stream: an event published before the deletion that the stream has
   not read when the delete reaches its node is dropped, whether or not the path was re-created, and the
   stream receives the deletion's `onDelete`. On PostgreSQL a live stream also drops events its own replay already covered. A subscriber that falls behind receives a `gap` event
-  whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
+  whose data is `{"$publisher":{"kind":"host"}}`, signalling it should reconnect. No `gap` carries `missed`: a
+  count could include events the stream would have withheld from it. The same holds when the PostgreSQL log was trimmed
+  past a node's cursor. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
-  `missed` counting the evicted events after the cursor and after the topic's last deletion (an upper bound when many have been evicted or when
-  the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
-  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`. A `gap` frame carries
+  and so does a PostgreSQL replay query that failed. A clean reset also gives a stale cursor a `gap`, and so does an event the server could not finish checking before delivery: the event is withheld and the `gap` says only that. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of
@@ -365,20 +366,20 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   matcher only in `write` or `delete`, and the same-named property of a descendant record nothing (a matcher
   reads the members of the object whose policy it is, so the change to an ancestor anchor's property is what
   cuts its descendants). The host cannot tell a narrowing from a
-  widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame
-  without `missed` (the count would include events the subscriber never had), then the events after the
-  change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
+  widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame,
+  then the events after the change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
   a reserved `$replay-floor` attribute, which never appears in a representation and cannot be written.
   Deleting an anchor whose policy governs its descendants (`inherit: true`) leaves a tombstone at its path
   that cuts replay the same way, so deleting and re-creating the anchor never re-admits the descendants'
   earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
   internal store key that no request can address, list or write (`400`), and a delete that cannot record it
   is refused `503`.
-  The floor also holds back an event that reaches a stream late, which is any event on PostgreSQL (it arrives
-  through the shared log) and the events of an isolated verb whose run overlapped the change. An isolated verb
-  that itself changes a property a `prop:` matcher reads loses its events on that object and on the objects
-  whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame without
-  `missed` for a run of events withheld that way,
+  The floor also holds back an event that a stream judges only after a change that followed its publish: a stream
+  judges each event when it gets to it, so a client that pauses reading, a server under load, or the shared log on
+  PostgreSQL can leave an event waiting past a change. An isolated verb's events are held back whenever its run
+  overlapped the change. An isolated verb that itself changes a property a `prop:` matcher reads loses its
+  events on that object and on the objects whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame
+  for a run of events withheld that way,
   and only when its subscriber can read the topic. A subtree stream gets nothing for them, and a verb
   subscription skips them as `not-readable`.
   Changes at the identity provider, and operator settings such as `RESTACT_POLICY_INHERITANCE`, are not
@@ -758,7 +759,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | Code | Meaning |
 |---|---|
 | `200` / `202` | success / accepted (async) |
-| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or uses GC types (nothing is stored) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or would need more than 128 MiB to keep loaded once compiled, or uses GC types (nothing is stored) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and `not-declared` for a call edge the verb did not declare) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
@@ -770,7 +771,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
@@ -978,7 +979,9 @@ A registration body is strict. `POST /v1/schedules` takes `target` and `interval
 `id`, `createdAt`, `lastFiredAt` and `lastOutcome` included) or one of the wrong type is `400 invalid-input`, and
 nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and
 `DELETE` and neither `PUT` nor `PATCH`. The per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`)
-answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
+answers `429` `quota` without a `Retry-After`, since the cap does not reset with time. An authenticated caller who already has
+`RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (4) creates or deletes running is refused at once with `429` `quota` and
+`Retry-After: 1`; a refused `DELETE` removes nothing.
 
 `lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
 members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows

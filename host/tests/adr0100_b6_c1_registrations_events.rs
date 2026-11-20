@@ -500,7 +500,7 @@ fn b6c1_quota_exceeded_stderr_byte_identical() {
 /// `registrations.rs:613` — a schedule firing whose target invoke() returns
 /// an error. Driven by redeploying the SAME route as `kind=function` AFTER
 /// the schedule is created (creation itself validates the target exists and
-/// is an action, `validate_target`, `registrations.rs:181`) — the fire loop
+/// is an action, `validate_target_shape` in `registrations.rs`) — the fire loop
 /// calls `exec.invoke(route, Some(VerbKind::Action), ..)` directly, with no
 /// re-validation, so it now hits `InvokeError::MethodMismatch(Function)`,
 /// Display `"method does not match verb kind Function"`

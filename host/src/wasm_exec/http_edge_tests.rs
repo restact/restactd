@@ -54,10 +54,10 @@ impl R {
 /// A host over `store` with the HTTP-verb switch on and `origins` as the listed redirect origins.
 fn edge_on(store: Arc<dyn Store>, origins: &[&str]) -> Edge {
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    let component = crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
-    exec.ctx.pre_cache.lock_safe().insert(SHA.to_string(), pre);
+    exec.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));

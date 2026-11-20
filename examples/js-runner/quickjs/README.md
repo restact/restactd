@@ -2,7 +2,7 @@
 
 The JS runner (ADR-0024) embeds QuickJS through `rquickjs-sys`. This directory holds that crate as a committed copy
 so the C that runs untrusted scripts is reviewed in this repository, and so a reviewed patch series can sit on top of
-it (ADR-0173). `examples/js-runner/Cargo.toml` wires it in with `[patch.crates-io]`, and lists it under the
+it (ADR-0182). `examples/js-runner/Cargo.toml` wires it in with `[patch.crates-io]`, and lists it under the
 workspace `exclude` so clippy and the manifest guards never treat third-party code as a member.
 
 | Path | What |

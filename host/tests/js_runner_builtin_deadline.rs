@@ -199,7 +199,7 @@ fn hot(name: &str, body: &str) {
     hot_with_floor(name, body, MIN_FUEL_PER_TICK);
 }
 
-/// `hot`, with the floor a tick must cost: ADR-0173 D3 asks 500k fuel (50 fuel per unit) of loops that call a
+/// `hot`, with the floor a tick must cost: ADR-0182 D3 asks 500k fuel (50 fuel per unit) of loops that call a
 /// builtin on a tiny input, so a verb that does so cannot reach the tick cap before its fuel.
 fn hot_with_floor(name: &str, body: &str, floor: u64) {
     hot_checked(name, body, floor, true);
@@ -369,7 +369,7 @@ macro_rules! floor_only_cases {
     )*};
 }
 
-/// ADR-0173 D3's floor per tick (50 fuel per unit).
+/// ADR-0182 D3's floor per tick (50 fuel per unit).
 const D3_FLOOR: u64 = 500_000;
 
 // Loops that call a patched builtin on a tiny input: a charge taken for work not yet done would show here as a tick
@@ -738,7 +738,7 @@ fn the_tick_cap_environment_reaches_the_runner() {
     assert!(r.answer.contains("cpu-budget"), "a 3-tick cap must end an empty loop with cpu-budget, got: {}", r.answer);
 }
 
-// Builtins the sweep found beyond the named ones (ADR-0173 D3): a native loop with no poll of its own, one call or a loop of
+// Builtins the sweep found beyond the named ones (ADR-0182 D3): a native loop with no poll of its own, one call or a loop of
 // calls. A one-call body runs until the fuel safety net through `for (;;)` so a call that returns cannot end the run early.
 hot_cases! {
     // A virtual iterator (an array iterator over an array-like of 2**53-1 items) walked by a native consumer.
@@ -913,7 +913,7 @@ hot_cases! {
 }
 
 // Tiny inputs in a loop to the builtins the sweep patched: a charge for work not done would show here as a tick that costs
-// too little fuel (ADR-0173 D3's floor).
+// too little fuel (ADR-0182 D3's floor).
 floor_cases! {
     for_of_tiny_in_a_loop => "var a = [1, 2, 3]; for (;;) { for (var x of a) {} }";
     typedarray_indexof_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.indexOf(1); }";

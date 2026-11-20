@@ -158,6 +158,8 @@ fn make_exec(process: bool, native: bool) -> (Arc<dyn Executor>, Keep) {
     }
     if let Some(d) = &dir {
         let mut pe = ProcessExecutor::new(inner, Some(d.path().to_str().unwrap().to_string())).expect("process executor");
+        pe.set_confinement(None);
+        pe.with_test_compile_child();
         pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
         (Arc::new(pe), dir)
     } else {

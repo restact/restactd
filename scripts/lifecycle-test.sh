@@ -320,11 +320,10 @@ say "A delete under RESTACT_DISABLE_EVENTS still records its boundary in the dur
 kill_switch_floor_checks "kill-iso" RESTACT_ISOLATION=process
 
 # gap_floor_checks <label> [extra env...]: alice's events, her delete, mallory's binary re-create (its onCreate, ADR-0157) and
-# enough JSON writes to push the whole old incarnation out of a tiny ring. Resuming with alice's cursor, the gap
-# frame's missed count is mallory's own evicted events only (restact#1020, ADR-0156 D2): her onCreate plus N writes,
-# less the onChange frames still replayed.
+# enough JSON writes to push the whole old incarnation out of a tiny ring. Resuming with alice's cursor, the stream
+# carries one gap frame that names no count (ADR-0169) and nothing of alice's (ADR-0156 D2).
 gap_floor_checks() {
-  local p="$1" A M out n=25 kept missed; shift
+  local p="$1" A M out n=25 kept missed gaps; shift
   A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
   local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_EVENT_RING_MAX_BYTES=2048 "$@" || return 1
@@ -338,12 +337,14 @@ gap_floor_checks() {
   missed="$(printf '%s\n' "$out" | sed -n 's/.*"missed":\([0-9][0-9]*\).*/\1/p' | head -1)"
   [ "${kept:-0}" -gt 0 ] && [ "${kept:-0}" -lt "$n" ] && ok "[$p] control: the ring kept $kept of mallory's $n writes, so it evicted" || bad "[$p] control: ring kept '$kept' of $n (got: $out)"
   case "$out" in *alice*) bad "[$p] alice's subject crossed the deletion (got: $out)";; *) ok "[$p] nothing of alice's reached mallory's replay";; esac
-  [ "$missed" = "$((n + 1 - kept))" ] && ok "[$p] gap missed=$missed counts only mallory's evicted events" || bad "[$p] gap missed='$missed', want $((n + 1 - kept)) (mallory's evictions only; alice's must not count)"
+  gaps="$(printf '%s\n' "$out" | grep -c '^event: gap' || true)"
+  [ "${gaps:-0}" = 1 ] && ok "[$p] the resume got one gap frame" || bad "[$p] want one gap frame, got '$gaps' (got: $out)"
+  [ -z "$missed" ] && ok "[$p] the gap names no count" || bad "[$p] gap missed='$missed', want none (got: $out)"
 }
 
-say "The gap frame's missed count excludes the earlier incarnation (in-process)"
+say "The gap frame names no count and excludes the earlier incarnation (in-process)"
 gap_floor_checks "gap-inproc"
-say "The gap frame's missed count excludes the earlier incarnation (process isolation)"
+say "The gap frame names no count and excludes the earlier incarnation (process isolation)"
 gap_floor_checks "gap-iso" RESTACT_ISOLATION=process
 
 # republish_floor_checks <label> [extra env...]: a verb publishes on alice's object, then waits on a control object while
@@ -378,7 +379,10 @@ republish_floor_checks() {
   wait "$pid" 2>/dev/null
   case "$(cat "$done_")" in *released*) ok "[$p] control: the verb saw the release and returned";; *) bad "[$p] the verb did not return released (got: $(cat "$done_"))";; esac
   code "[$p] mallory writes her own object" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/v1/rooms1020/h"
-  sleep 1; kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null
+  # Frames reach one stream in publish order and a verb's events are published before its response, so her
+  # own onChange means any verb frame is already in the file; the poll gives up after 10 s.
+  for _ in $(seq 1 100); do grep -q '^event: onChange' "$live" && break; sleep 0.1; done
+  kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null
   out="$(cat "$live")"
   case "$out" in *"event: onChange"*) ok "[$p] control: mallory's live stream shows her own onChange";; *) bad "[$p] control: no onChange on mallory's live stream (got: $out)";; esac
   case "$out" in *ALICE-VERB-EVENT*|*worker-note*) bad "[$p] the verb's pre-delete event reached mallory's live stream (got: $out)";; *) ok "[$p] nothing of the verb's reached mallory's live stream";; esac

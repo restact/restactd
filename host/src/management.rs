@@ -477,7 +477,7 @@ fn prepared_from(
         Resolved::Skip | Resolved::Source => return None,
         Resolved::Gone => Err(GateOrDeploy::Busy(BUSY_DETAIL.to_string())),
         Resolved::Free(e) => Err(GateOrDeploy::Deploy(e)),
-        Resolved::Component(c) => exec.prepare_deploy_compiled(verb, bytes, opts, c).map_err(GateOrDeploy::Deploy),
+        Resolved::Component(c) => exec.prepare_deploy_compiled(verb, bytes, opts, *c).map_err(GateOrDeploy::Deploy),
         Resolved::Turned(a) => Err(match a.kind {
             AdmissionKind::QueueFull => GateOrDeploy::Gate { status: StatusCode::TOO_MANY_REQUESTS, code: "quota", detail: a.detail },
             _ => GateOrDeploy::Busy(BUSY_DETAIL.to_string()),
@@ -1461,6 +1461,8 @@ async fn upload_module_inner(
     };
     let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>, DeployExtras), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
+        // An anonymous deployer has no `deployed_by`, but its warm entry is still the anonymous key's.
+        let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(&who));
         let mut charge = charge;
         charge.mark_inline();
         tracing::dispatcher::with_default(&carry_dispatch, || {
@@ -2190,7 +2192,7 @@ pub(crate) async fn plan_property_write(
     let sha = digest.map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default();
     let carried = |outcome| Some(PreparedReplace::compiled(sha.clone(), outcome));
     match resolved {
-        Resolved::Component(c) => carried(Ok(c)),
+        Resolved::Component(c) => carried(Ok(*c)),
         Resolved::Failed(f) => carried(Err(match f.class.deploy_status() {
             503 => DeployError::Busy(crate::compile_cache::sched::BUSY_DETAIL.to_string()),
             504 => DeployError::CompileTimeout("the compile did not finish before the request deadline".to_string()),
@@ -2636,10 +2638,13 @@ fn property_op_locked(
             // disk-exhaustion channel parallel to `POST /v1/modules`.
             // The in-flight wasm permit for this validation is held by the caller
             // (`server/dispatch.rs`, taken before the verb lock like POST /v1/modules).
-            let put_result = if is_wasm {
-                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
-            } else {
-                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+            let put_result = {
+                let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+                if is_wasm {
+                    state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
+                } else {
+                    state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+                }
             };
             match put_result {
                 Some(Ok(info)) => {
@@ -2779,7 +2784,12 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            match state.exec.set_policy_hinted(route, np.clone(), deployed_by.clone(), via.clone(), hint) {
+            // The re-validation warms under the caller's key, like a deploy's.
+            let policy_result = {
+                let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+                state.exec.set_policy_hinted(route, np.clone(), deployed_by.clone(), via.clone(), hint)
+            };
+            match policy_result {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
@@ -2982,15 +2992,18 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            let rollback_result = state.exec.rollback(
-                route,
-                &target.sha256,
-                target.source_sha256.as_deref(),
-                target.source_media_type.as_deref(),
-                deployed_by.clone(),
-                via.clone(),
-                hint,
-            );
+            let rollback_result = {
+                let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+                state.exec.rollback(
+                    route,
+                    &target.sha256,
+                    target.source_sha256.as_deref(),
+                    target.source_media_type.as_deref(),
+                    deployed_by.clone(),
+                    via.clone(),
+                    hint,
+                )
+            };
             match rollback_result {
                 Some(Ok(info)) => {
                     let etag = format!("\"{}\"", info.sha256);

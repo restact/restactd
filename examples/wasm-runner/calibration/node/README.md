@@ -11,3 +11,6 @@ on a quiet machine: a timing is only meaningful with a 1-minute load below 4. `.
 joins two runs of the native and Node items into `../results.json`. The memory figure is the sum of the core
 memories' byte length after the call, which never shrinks, so it is the instance's peak and must equal the native
 harness's figure to the 64 KiB page.
+
+`package.json` overrides jco-std's exact `minimatch` pin to a release with the GHSA-g3hv-75wg-m249 fix. jco-std
+declares minimatch but never imports it. Drop the override once a jco-std release pins a fixed minimatch.

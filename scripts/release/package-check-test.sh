@@ -97,4 +97,22 @@ for c in restact-cwasm restactd restact-conformance restact; do
   if [ -n "$L" ] && [ -z "$extra" ]; then ok "$c package lists no docs/ or nested README.md"
   else bad "$c package lists doc files beyond its own README.md: ${extra:-<no listing>} (anchor the include as \"/README.md\")"; fi
 done
+
+# --verify drops --no-verify and --offline, and only those; the default keeps both. Shims stand in for git and cargo,
+# so no package is built: cargo records its arguments and fails.
+sh="$tmp/shims"; mkdir -p "$sh" "$tmp/fsrc"; printf '[workspace]\n' > "$tmp/fsrc/Cargo.toml"
+# shellcheck disable=SC2016  # the shim expands $1 itself
+printf '#!/bin/sh\ncase "$1" in archive) tar -C "%s" -cf - . ;; *) exit 0 ;; esac\n' "$tmp/fsrc" > "$sh/git"
+printf '#!/bin/sh\necho "$*" > "%s"\nexit 1\n' "$tmp/cargo.args" > "$sh/cargo"; chmod +x "$sh/git" "$sh/cargo"
+args_of() { rm -f "$tmp/cargo.args"; PATH="$sh:$PATH" bash "$chk" "$@" >/dev/null 2>&1; cat "$tmp/cargo.args" 2>/dev/null; }
+has() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
+a="$(args_of)"
+if has "$a" --no-verify && has "$a" --offline && has "$a" --locked; then ok "default packaging: --no-verify --offline --locked"
+else bad "default packaging args: '$a'"; fi
+a="$(args_of --verify)"
+if [ -n "$a" ] && ! has "$a" --no-verify && ! has "$a" --offline && has "$a" --locked && has "$a" --allow-dirty; then
+  ok "--verify: no --no-verify, no --offline, still --locked --allow-dirty"
+else bad "--verify must drop --no-verify and --offline only: '$a'"; fi
+OUT="$(bash "$chk" --bogus 2>&1)"; RC=$?
+if [ "$RC" -eq 2 ] && printf '%s' "$OUT" | grep -q -- '--verify'; then ok "an unknown flag: exit 2, usage names --verify"; else bad "unknown flag: rc=$RC out: $OUT"; fi
 exit "$fail"

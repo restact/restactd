@@ -167,6 +167,10 @@ To make an HS256 token for a server you operate, use `restactd token mint` (see 
 restactd token mint --sub alice --ttl 1h | restact context add local --url http://127.0.0.1:8080 --token-stdin
 ```
 
+## The server's identity-key command
+
+`restactd identity-key create [--replace]` is a `restactd` command, not a `restact` one: it makes the store's pairwise-identity key offline and never prints it. Exit codes: `0` created or replaced, `1` a key id is recorded but the key is gone (or an interrupted restore), `2` usage or no store, `3` a key is already present, `6` a server holds the data directory. `restactd identity-key mode <pairwise|real>` records the identity mode the store's data is read under, offline; exit codes: `0` switched, `1` pairwise with no key (run `create` first), `2` usage or no store, `3` already in that mode, `6` a server holds the data directory. Every identifier verbs read changes. See [The identity key](operate/storage.md#the-identity-key).
+
 ## Exit codes
 
 | Code | Meaning |

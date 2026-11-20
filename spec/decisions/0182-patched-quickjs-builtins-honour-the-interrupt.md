@@ -7,7 +7,7 @@ summary: >-
   runs no script. A static check proves the copy is the pinned crate plus the series. No wit/, standard,
   discovery or restactd behaviour change.
 ---
-# ADR-0173 — A patched QuickJS whose native builtins honour the interrupt
+# ADR-0182 — A patched QuickJS whose native builtins honour the interrupt
 
 **Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The approval covers every decision listed under "Approval" below, with one condition on D8. **Amends:** ADR-0024 sub-decision 4
 (the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own

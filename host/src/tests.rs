@@ -55,6 +55,15 @@ pub(crate) mod tree_deadline_tests;
 pub(crate) mod tree_deadline_hook_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
+/// The loaded-component charge holds against hostile component shapes.
+#[cfg(test)]
+pub(crate) mod component_charge_w1_tests;
+/// The charge ceiling at a deploy, the entry overhead and the old entry format.
+#[cfg(test)]
+pub(crate) mod compile_charge_ceiling_tests;
+/// The census sealed under the entry tag, `Refusal::Charge`, the open's admit and the real artifacts.
+#[cfg(test)]
+pub(crate) mod compile_charge_census_tests;
 #[cfg(test)]
 pub(crate) mod wasi_limits_tests;
 #[cfg(test)]
@@ -70,13 +79,40 @@ pub(crate) mod store_subdir_tests;
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
+#[cfg(test)]
+pub(crate) mod probe_deadline_tests;
 /// The compile child (ADR-0164): limits, driver, probe, hand-off.
 #[cfg(test)]
 pub(crate) mod compile_child_tests;
 #[cfg(test)]
+pub(crate) mod compile_child_domain_tests;
+#[cfg(test)]
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+/// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
+#[cfg(test)]
+pub(crate) mod process_artifact_tests;
+#[cfg(test)]
+pub(crate) mod artifact_accessor_tests;
+/// The worker side of the artifact query (ADR-0180 D2, D3).
+#[cfg(test)]
+pub(crate) mod worker_artifact_tests;
+/// A real worker whose artifact channel breaks ends at once with no reply (ADR-0180 D4).
+#[cfg(test)]
+pub(crate) mod worker_channel_break_tests;
+/// A real worker holds no cache root, key or compile hand-over, and refuses a half-open artifact channel (ADR-0180 D5).
+#[cfg(test)]
+pub(crate) mod worker_no_cache_key_tests;
+/// The operator's log line for a deploy refused for its charge.
+#[cfg(test)]
+pub(crate) mod compile_charge_log_tests;
+/// An isolation parent's lazy compile re-checks the disk entry after its slot wait.
+#[cfg(test)]
+pub(crate) mod compile_lazy_recheck_tests;
+/// A reload's scheduler turn, the cache's keys and the stats: the executor's loaded-component cache from outside (ADR-0168).
+#[cfg(test)]
+pub(crate) mod loaded_reload_tests;
 #[cfg(test)]
 pub(crate) mod compile_instance_tests;
 #[cfg(test)]
@@ -100,6 +136,11 @@ pub(crate) mod bootstrap_allowlist_tests;
 pub(crate) mod grants_tests;
 #[cfg(test)]
 pub(crate) mod schedule_delete_tests;
+#[cfg(test)]
+pub(crate) mod registration_blocking_tests;
+pub(crate) mod registration_churn_tests;
+#[cfg(test)]
+pub(crate) mod registration_read_blocking_tests;
 #[cfg(test)]
 pub(crate) mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
@@ -126,6 +167,10 @@ pub(crate) mod replay_floor_prop_tests;
 pub(crate) mod replay_floor_bus_tests;
 #[cfg(test)]
 pub(crate) mod late_delivery_tests;
+#[cfg(test)]
+pub(crate) mod live_floor_tests;
+#[cfg(test)]
+pub(crate) mod live_lag_gap_tests;
 #[cfg(test)]
 pub(crate) mod late_verdict_tests;
 #[cfg(test)]
@@ -283,6 +328,9 @@ pub(crate) mod compile_cache_tests;
 // The secrets-mount DELETE is one critical section (restact#584).
 #[cfg(test)]
 pub(crate) mod secret_mount_lock_tests;
+/// restactd#1690: blob reads are bounded by their class ceiling.
+#[cfg(test)]
+pub(crate) mod blob_bounded_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 pub(crate) mod blob_read_tests;
@@ -331,10 +379,62 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+
+#[cfg(test)]
+pub(crate) mod store_children_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_cost_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod wall_rig;
+
+#[cfg(test)]
+pub(crate) mod query_wall_tests;
+
+#[cfg(test)]
+pub(crate) mod store_query_deadline_tests;
+
+/// The worker confinement plan (ADR-0177): the pure ruleset plan, and a re-exec'd probe child under the real kernel domain.
+#[cfg(test)]
+pub(crate) mod confine_tests;
+
+/// ADR-0173: pairwise caller identity: derivation vectors, the key and its id, the boot matrix, the settings.
+#[cfg(test)]
+pub(crate) mod identity_key_tests;
+
+/// ADR-0181: `set-subject` needs the caller's consent unless the frame is on an owner-rooted chain.
+#[cfg(test)]
+pub(crate) mod set_subject_consent_tests;
+/// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
+#[cfg(test)]
+pub(crate) mod set_subject_tests;
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;
+pub(crate) mod sse_event_gate_tests;
 
 /// restact#1511 B5: the framed query/answer channel between an isolation parent and its worker.
 #[cfg(test)]
 pub(crate) mod frames_tests;
+
+/// A stored blob read with no bound, for tests that inspect what a store holds. Production reads always pass a
+/// class ceiling, so this exists only here.
+#[cfg(test)]
+pub(crate) trait BlobUnbounded {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>>;
+}
+
+#[cfg(test)]
+impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
+    fn blob_unbounded(&self, sha256: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(match self.get_blob_bounded(sha256, u64::MAX)? {
+            crate::store::BlobRead::Found(b) => Some(b),
+            crate::store::BlobRead::Missing => None,
+            crate::store::BlobRead::TooLarge { .. } => unreachable!("no blob exceeds u64::MAX"),
+        })
+    }
+}

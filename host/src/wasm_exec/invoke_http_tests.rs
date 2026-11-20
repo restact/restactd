@@ -106,11 +106,11 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
 
 /// [`install`] with `owner` as the verb's owner (a lifecycle hook's registrant).
 pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, bytes: &[u8], owner: &str) {
-    let component = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
+    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the fixture uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
     let sha = format!("invoke-http-test:{object}:{verb}");
-    exec.ctx.pre_cache.lock_safe().insert(sha.clone(), pre);
+    exec.ctx.pre_cache.lock_safe().insert(&sha, pre, 0, &super::pre_cache::Key::Host);
     exec.ctx.registry.insert(
         object,
         verb,
@@ -213,8 +213,10 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     inner.set_quotas(None, Some(1));
     let quotas = inner.ctx.quotas.clone();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    pe.set_confinement(None);
     crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     let host_bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    pe.with_test_compile_child();
     pe.set_exe(host_bin);
     let opts = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
     Executor::deploy(&pe, "ih/plainp:run", &guest(false, PLAIN), opts).expect("deploys");

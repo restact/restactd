@@ -49,7 +49,9 @@ impl Host {
         let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+        pe.set_confinement(None);
         crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+        pe.with_test_compile_child();
         pe.set_exe(exe(dir.path()));
         pe.set_worker_timeout_ms(kill_ms);
         Host { st: state(Arc::new(pe), store), dir: dir.path().to_path_buf(), _dir: dir }
@@ -138,14 +140,18 @@ async fn a_worker_lost_with_no_reply_leaves_the_key_accepted_and_a_resend_never_
     assert_eq!(h.spawns(), 2, "control: a new key starts a new run");
 }
 
-/// A worker that commits and is then killed before its response reaches the parent: the write is
-/// durable, the key is accepted, and no resend runs the verb a second time.
+/// A worker that commits and returns no reply: the write is durable, the key is accepted, and no resend runs
+/// the verb a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_killed_after_its_commit_leaves_the_key_accepted_and_a_resend_never_reruns() {
+async fn a_worker_that_commits_and_returns_no_reply_leaves_the_key_accepted_and_a_resend_never_reruns() {
     let (Some(wasm), real) = (guest(OPS), real_worker()) else { return };
-    // The real worker runs and commits; its reply is discarded and the process then outlives the kill.
-    let body = format!("echo x >> '{{count}}'\n'{}' \"$@\" > /dev/null\nexec sleep 120", real.display());
-    let h = Host::isolated(3_000, |d| script(d, "commit-then-lost.sh", &body));
+    // The real worker runs and commits; its reply is discarded, so the parent never sees one.
+    // The proxy still answers the worker's component queries; only the final reply never reaches the parent.
+    let h = Host::isolated(3_000, |d| {
+        let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(d, &real);
+        std::fs::write(out.join("mode"), "dropreply").unwrap();
+        script(d, "commit-then-lost.sh", &format!("echo x >> '{{count}}'\nexec '{}' \"$@\"", proxy.display()))
+    });
     deploy(&h.st, "cw/{id}:probe", 30_000, &wasm).await;
 
     let (first, body) = call(&h.st, "POST", "/v1/cw/1:probe", Some("k-commit"), "set greeting hello").await;

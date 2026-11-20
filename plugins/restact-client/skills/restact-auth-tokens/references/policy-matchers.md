@@ -13,7 +13,7 @@ grants); a single matcher may be written as a bare string.
 | `group:<g>` | caller is in the group (feature `caller-groups`) | `groups` (array) |
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
-| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data |
+| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data. A verb fills the property with the caller's REAL subject via `obj.setSubject(name)` (needs the caller's token to carry scope `identity:disclose` on a pairwise host, and on OIDC the IdP must issue it; `caller.subject()` is pairwise by default and never matches) |
 | `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /v1/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
 ## Verb policy (`GET`/`PUT /v1/<obj>:<verb>/policy`)

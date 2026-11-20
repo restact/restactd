@@ -50,6 +50,10 @@
       "js": "caller.actor",
       "py": "caller.actor"
     },
+    "identity.subject-kind": {
+      "js": "caller.subjectKind",
+      "py": "caller.subject_kind"
+    },
     "object.path": {
       "js": "obj.path",
       "py": "obj.path"
@@ -73,6 +77,14 @@
     "object.set-at-if": {
       "js": "obj.setAtIf",
       "py": "obj.set_at_if"
+    },
+    "object.set-subject": {
+      "js": "obj.setSubject",
+      "py": "obj.set_subject"
+    },
+    "object.set-subject-at": {
+      "js": "obj.setSubjectAt",
+      "py": "obj.set_subject_at"
     },
     "object.remove": {
       "js": "obj.remove",

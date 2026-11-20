@@ -764,15 +764,14 @@ fn open_openbao_backend(_url: String) -> Result<Option<Arc<dyn SecretsBackend>>,
 /// `RESTACT_SECRETS_URL` is ALSO set (the same both-or-neither rule `decide`
 /// enforces for the backend). Read from ONE source by every consumer that needs
 /// the mount PATTERN without needing the backend itself:
-/// `ExecCtx::secrets_mount_pattern` (R1's verb-tier `value`/`version` refusal,
-/// reachable identically in the parent AND a `RESTACT_ISOLATION=process`
-/// worker — the same env reaches the worker at spawn, mirroring
-/// `governed_creation_from_env`) and `AppState::secrets_mount` (D7's discovery
-/// token + the data-plane mediation's own mount check). A worker never runs
-/// `serve()`'s boot interlock, so it never re-validates the URL scheme/backend
-/// reachability here — by the time anything reads this, the parent's fail-fast
-/// boot check has already exited on any misconfiguration, so a clean
-/// `Some`/`None` pair is the only outcome a live process ever observes.
+/// `ExecCtx::secrets_mount_pattern` (R1's verb-tier `value`/`version` refusal)
+/// and `AppState::secrets_mount` (D7's discovery token + the data-plane
+/// mediation's own mount check). A `RESTACT_ISOLATION=process` worker's
+/// environment holds neither variable (the URL can name the credentials file),
+/// so the parent hands it the resolved pattern in the request
+/// (`WireRequest::secrets_mount_pattern`). A caller never re-validates the
+/// URL scheme or backend reachability here: `serve()`'s boot check has already
+/// exited on any misconfiguration.
 pub(crate) fn secrets_mount_pattern_from_env() -> Option<String> {
     secrets_mount_pattern(env_opt("RESTACT_SECRETS_URL").as_deref(), env_opt("RESTACT_SECRETS_MOUNT").as_deref())
 }
@@ -1057,12 +1056,6 @@ pub(crate) mod test_dirs {
         let dir = tempfile::tempdir().expect("tempdir");
         make_private(dir.path());
         dir
-    }
-
-    /// `create_dir_all(dir)` then 0700 on `dir` itself.
-    pub(crate) fn create_private_dir(dir: &Path) {
-        std::fs::create_dir_all(dir).expect("temp dir");
-        make_private(dir);
     }
 }
 

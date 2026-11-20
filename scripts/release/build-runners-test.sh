@@ -2,7 +2,9 @@
 # Static + stubbed tests for T5 (pinned, reproducible runner builds). No Docker, no compile.
 # Pins: release-cut-2026-10-29 section 5 T5 / release.md 4.5. Expected interface:
 #   release/versions.env          CARGO_COMPONENT_VERSION, WASI_SDK_VERSION, WASI_SDK_SHA256_X86_64
-#   release/build.Dockerfile      a `runners` stage
+#   release/build.Dockerfile      a `runners` stage that runs scripts/release/runners-inner.sh
+#   scripts/release/runners-inner.sh   the toolchain (checksum-verified WASI SDK) and the two --locked runner builds,
+#                                 run by the dev Dockerfile's `runners` stage as well (restact#795)
 #   scripts/release/build-runners.sh, `make release-runners`
 #   scripts/build-{js,py}-runner.sh warn on stderr when cargo-component differs from the pin.
 # The check-toolchain-pin rules live in scripts/check-toolchain-pin-selftest.sh.
@@ -18,6 +20,7 @@ chk() { # label cmd...
 }
 
 VE="$R/release/versions.env"; DF="$R/release/build.Dockerfile"; BR="$R/scripts/release/build-runners.sh"
+RI="$R/scripts/release/runners-inner.sh"
 chk "release/versions.env exists" test -f "$VE"
 for k in CARGO_COMPONENT_VERSION WASI_SDK_VERSION WASI_SDK_SHA256_X86_64; do
   chk "versions.env defines $k" grep -qE "^$k=.+" "$VE"
@@ -47,25 +50,27 @@ sep=[u for u in dk if u.get('directory')=='/release']
 both=[u for u in dk if {'/','/release'} <= set(u.get('directories',[])) and (u.get('groups') or u.get('multi-ecosystem-group'))]
 sys.exit(0 if both and not sep else 1)"
 
-# Guards that must bite (mutants of the real Dockerfile): the SDK checksum must not be soft, and both
-# runner builds must be --locked. Each check runs on the real file (must pass) and on a mutated copy (must fail).
+# Guards that must bite (mutants of the real runners-inner.sh, which holds the runner steps both Dockerfiles run): the
+# SDK checksum must not be soft, and both runner builds must be --locked. Each check runs on the real file (must pass)
+# and on a mutated copy (must fail).
 # shellcheck disable=SC2329  # called through chk/mutant
 sum_strict() { grep -qE 'sha256sum -c' "$1" && ! grep -E 'sha256sum -c' "$1" | grep -q '||' && ! grep -qE '\|\|[[:space:]]*(true|:)([[:space:]]|$)' "$1"; }
 # shellcheck disable=SC2329
 locked_both() { [ "$(grep -cE 'cargo component build' "$1")" -eq 2 ] && [ "$(grep -E 'cargo component build' "$1" | grep -c -- '--locked')" -eq 2 ]; }
 mutant() { # label check sed-expr
-  local m="$tmp/mut.Dockerfile"
-  chk "$1 (real file passes)" "$2" "$DF"
-  sed -E "$3" "$DF" > "$m"
-  if cmp -s "$DF" "$m"; then bad "$1: mutation did not apply"
-  elif "$2" "$m"; then bad "$1: mutated Dockerfile still passes the check"; else ok "$1: mutant caught"; fi
+  local m="$tmp/mut.sh"
+  chk "$1 (real file passes)" "$2" "$RI"
+  sed -E "$3" "$RI" > "$m"
+  if cmp -s "$RI" "$m"; then bad "$1: mutation did not apply"
+  elif "$2" "$m"; then bad "$1: mutated runners-inner.sh still passes the check"; else ok "$1: mutant caught"; fi
 }
-mutant "SDK checksum is not soft (sha256sum -c ... || true)" sum_strict 's/sha256sum -c - /sha256sum -c - || true /'
+mutant "SDK checksum is not soft (sha256sum -c ... || true)" sum_strict 's/sha256sum -c -$/sha256sum -c - || true/'
 # shellcheck disable=SC2329
-sum_aborts() { sed -e ':a;/\\$/N;s/\\\n//;ta' "$1" | grep -qE 'sha256sum -c -[[:space:]]*&&'; }
+sum_aborts() { grep -qE '^set -[a-z]*e' "$1" && grep -qE '^[[:space:]]*echo [^|]*\| sha256sum -c -[[:space:]]*$' "$1"; }
 # shellcheck disable=SC2329
 install_locked() { grep -E 'cargo install cargo-component' "$1" | grep -q -- '--locked'; }
-mutant "SDK checksum failure aborts the build (sha256sum -c ... && ...)" sum_aborts 's/^([[:space:]]*)&& mkdir \/opt/\1; mkdir \/opt/'
+mutant "SDK checksum failure aborts the build (its own statement under set -e)" sum_aborts 's/^set -euo pipefail/set -uo pipefail/'
+mutant "SDK checksum failure aborts the build (not hidden in an if / && chain)" sum_aborts 's/(sha256sum -c -)$/\1 \&\& true/'
 mutant "cargo install cargo-component is --locked" install_locked 's/ --locked( --version)/\1/'
 mutant "js runner build is --locked" locked_both '/js-runner/ s/ --locked//'
 mutant "py runner build is --locked" locked_both '/py-runner/ s/ --locked//'
@@ -183,27 +188,48 @@ t="$(tokens "$(cc_flags "$tmp/c5.env")")"
 if [ "$t" = "-ffile-prefix-map=$phys=." ]; then ok "a symlinked checkout maps the physical root, not the link path"
 else bad "a symlinked checkout must map the physical root $phys; got '$t'"; fi
 
-# The release image: both maps ride on the js-runner RUN line only, so the py runner and the fixtures stage never inherit them.
-dfj="$(sed -e ':a;/\\$/N;s/\\\n//;ta' "$DF")"
-js_run="$(printf '%s\n' "$dfj" | grep -E '^RUN .*examples/js-runner.*cargo component build' | head -1)"
-py_run="$(printf '%s\n' "$dfj" | grep -E '^RUN .*examples/py-runner.*cargo component build' | head -1)"
-case "$js_run" in *CFLAGS_wasm32_wasip2=*-ffile-prefix-map=/src=.*) ok "build.Dockerfile js-runner RUN maps its build root /src for the C compile" ;; *) bad "build.Dockerfile js-runner RUN must set CFLAGS_wasm32_wasip2 with -ffile-prefix-map=/src=.: '$js_run'" ;; esac
-case "$js_run" in *RUSTFLAGS=*--remap-path-prefix=/src=.*) ok "build.Dockerfile js-runner RUN remaps its build root /src for rustc" ;; *) bad "build.Dockerfile js-runner RUN must set RUSTFLAGS with --remap-path-prefix=/src=.: '$js_run'" ;; esac
-case "$js_run" in *RUSTFLAGS=*--remap-path-prefix=/usr/local/cargo=*) ok "build.Dockerfile js-runner RUN remaps /usr/local/cargo" ;; *) bad "build.Dockerfile js-runner RUN must set RUSTFLAGS with --remap-path-prefix=/usr/local/cargo=...: '$js_run'" ;; esac
-case "$py_run" in *CFLAGS_wasm32_wasip2*|*RUSTFLAGS*|*prefix-map*) bad "build.Dockerfile py-runner RUN must carry neither map: '$py_run'" ;; *) ok "build.Dockerfile py-runner RUN carries neither map" ;; esac
-chk "build.Dockerfile has no stage-wide ENV CFLAGS_wasm32_wasip2 or ENV RUSTFLAGS" sh -c "! grep -qE '^ENV (CFLAGS_wasm32_wasip2|RUSTFLAGS)=' '$DF'"
+# Both images build through runners-inner.sh: the maps ride on its js-runner build only, so the py runner and the
+# fixtures stage never inherit them.
+rij="$(sed -e ':a;/\\$/N;s/\\\n//;ta' "$RI")"
+js_run="$(printf '%s\n' "$rij" | grep -E '^ *\(cd examples/js-runner.*cargo component build' | head -1)"
+py_run="$(printf '%s\n' "$rij" | grep -E '^ *\(cd examples/py-runner.*cargo component build' | head -1)"
+case "$js_run" in *CFLAGS_wasm32_wasip2=*-ffile-prefix-map=/src=.*) ok "runners-inner.sh js-runner build maps its build root /src for the C compile" ;; *) bad "runners-inner.sh js-runner build must set CFLAGS_wasm32_wasip2 with -ffile-prefix-map=/src=.: '$js_run'" ;; esac
+case "$js_run" in *RUSTFLAGS=*--remap-path-prefix=/src=.*) ok "runners-inner.sh js-runner build remaps its build root /src for rustc (the vendored QuickJS is a path crate)" ;; *) bad "runners-inner.sh js-runner build must set RUSTFLAGS with --remap-path-prefix=/src=.: '$js_run'" ;; esac
+case "$js_run" in *RUSTFLAGS=*--remap-path-prefix=/usr/local/cargo=*) ok "runners-inner.sh js-runner build remaps /usr/local/cargo" ;; *) bad "runners-inner.sh js-runner build must set RUSTFLAGS with --remap-path-prefix=/usr/local/cargo=...: '$js_run'" ;; esac
+case "$py_run" in ''|*CFLAGS_wasm32_wasip2*|*RUSTFLAGS*|*prefix-map*) bad "runners-inner.sh py-runner build must exist and carry neither map: '$py_run'" ;; *) ok "runners-inner.sh py-runner build carries neither map" ;; esac
+for f in "$DF" "$R/Dockerfile"; do
+  chk "$(basename "$f") has no stage-wide ENV CFLAGS_wasm32_wasip2 or ENV RUSTFLAGS" sh -c "! grep -qE '^ENV (CFLAGS_wasm32_wasip2|RUSTFLAGS)=' '$f'"
+done
 df_canon="$(printf '%s' "$js_run" | grep -oE -- '--remap-path-prefix=/usr/local/cargo=[^ "]+' | head -1 | sed 's|^--remap-path-prefix=/usr/local/cargo=||')"
-if [ -n "$df_canon" ] && [ "$df_canon" = "$canon_set" ]; then ok "build.Dockerfile remaps /usr/local/cargo to the script's canonical value"
-else bad "build.Dockerfile must remap /usr/local/cargo to the script's value ('$canon_set'); found '$df_canon'"; fi
+if [ -n "$df_canon" ] && [ "$df_canon" = "$canon_set" ]; then ok "runners-inner.sh remaps /usr/local/cargo to the script's canonical value"
+else bad "runners-inner.sh must remap /usr/local/cargo to the script's value ('$canon_set'); found '$df_canon'"; fi
 
 chk "release/build.Dockerfile exists" test -f "$DF"
 chk "build.Dockerfile has a runners stage" grep -qiE '^FROM .* AS runners[[:space:]]*$' "$DF"
-chk "runners stage verifies the WASI SDK checksum (sha256sum -c / shasum -c)" grep -qE 'sha256sum -c|shasum -a 256 -c' "$DF"
-chk "runners stage builds --locked" grep -qE 'component build .*--locked|--locked .*component build' "$DF"
-chk "runners stage sets WASI_SDK so rquickjs-sys never downloads one" grep -qE 'WASI_SDK(_PATH)?=|ENV WASI_SDK' "$DF"
-chk "runners stage builds at a fixed /src path" grep -qE 'WORKDIR /src|/src' "$DF"
-chk "build.Dockerfile takes its pins from versions.env (no inline floating cargo-component)" \
-  sh -c "test -f '$DF' && ! grep -E 'cargo install cargo-component' '$DF' | grep -vqE -- '--version|CARGO_COMPONENT_VERSION'"
+chk "runners-inner.sh exists and is executable" test -x "$RI"
+chk "runners-inner.sh is shellcheck-clean" sh -c "! command -v shellcheck >/dev/null || shellcheck '$RI'"
+chk "runners-inner.sh verifies the WASI SDK checksum (sha256sum -c / shasum -c)" grep -qE 'sha256sum -c|shasum -a 256 -c' "$RI"
+chk "runners-inner.sh builds --locked" grep -qE 'component build .*--locked|--locked .*component build' "$RI"
+chk "runners-inner.sh builds at the fixed /src path (it refuses any other)" grep -qE '"\$PWD" = /src' "$RI"
+chk "runners-inner.sh takes its pins from versions.env (no inline floating cargo-component)" \
+  sh -c "! grep -E 'cargo install cargo-component' '$RI' | grep -vqE -- '--version|CARGO_COMPONENT_VERSION'"
+# Both Dockerfiles build their runners through it, from the same Rust image and /src, with WASI_SDK set (restact#795).
+for f in "$DF" "$R/Dockerfile"; do
+  n="${f#"$R"/}"
+  chk "$n: the runners stage runs runners-inner.sh toolchain, then build" \
+    sh -c "grep -qE '^RUN .*runners-inner\.sh toolchain' '$f' && grep -qE '^RUN .*runners-inner\.sh build ' '$f'"
+  chk "$n: the runners stage sets WASI_SDK so rquickjs-sys never downloads one" grep -qE '^ENV WASI_SDK=/opt/wasi-sdk' "$f"
+  chk "$n: the runners stage builds at WORKDIR /src" grep -qE '^WORKDIR /src' "$f"
+  chk "$n: no runner is built outside runners-inner.sh" sh -c "! grep -qE 'build-(js|py)-runner\.sh|(js|py)-runner.*cargo component build' '$f'"
+done
+chk "the runners stages of both Dockerfiles use the same Rust image" \
+  sh -c "[ \"\$(sed -nE 's/^FROM (--platform=[^ ]+ )?(rust:[^ ]+) AS runners\$/\\2/p' '$DF')\" = \"\$(sed -nE 's/^FROM (--platform=[^ ]+ )?(rust:[^ ]+) AS runners\$/\\2/p' '$R/Dockerfile')\" ]"
+chk "Dockerfile: the runners stage is linux/amd64 (the WASI SDK pin is the x86_64 build)" \
+  grep -qE '^FROM --platform=linux/amd64 rust:[^ ]+ AS runners$' "$R/Dockerfile"
+# The dev image joins the optional tiers through bind mounts: a COPY from an empty tier stage hits BuildKit's cache of
+# the full one, so a WITH_JS=false build after a default build would still carry js_runner.wasm.
+chk "Dockerfile: the tiers join by bind mount, not COPY --from=js|py" \
+  sh -c "grep -qE 'mount=type=bind,from=js,' '$R/Dockerfile' && grep -qE 'mount=type=bind,from=py,' '$R/Dockerfile' && ! grep -qE '^COPY --from=(js|py) ' '$R/Dockerfile'"
 
 chk "scripts/release/build-runners.sh exists and is executable" test -x "$BR"
 chk "build-runners.sh parses (bash -n)" bash -n "$BR"

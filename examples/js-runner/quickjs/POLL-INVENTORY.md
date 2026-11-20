@@ -1,4 +1,4 @@
-# Poll inventory (ADR-0173, #1349)
+# Poll inventory (ADR-0182, #1349)
 
 Every loop or bulk call in the vendored QuickJS that the patch series audited, with its status. Line numbers are at the base commit
 (rquickjs-sys 0.14.0, quickjs-ng 0.16.2, as pinned in `SOURCE`); the patched tree has moved them. Classes: V (unbounded virtual
@@ -101,7 +101,7 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
   `decodeURI('%2F'.repeat(2 << 20))` 13.2M, `unescape('%zz'.repeat(1 << 20))` 13.6M. The cells above grow from a few bytes, so they cannot see it, and
   the 0018 cells keep their growing outputs small for the same reason. Splitting the copy needs the old and the new block at once, which the heap
   limit counts twice where a realloc counts the difference: a `resize` from 12 to 13 MiB that completes today would answer out-of-memory, so the fix is
-  a decision (ADR-0173 D9), not a patch; options are in the issue.
+  a decision (ADR-0182 D9), not a patch; options are in the issue.
 - Other heap-sized single copies not split: the leaf copies of a rope flatten (`string_buffer_concat_value`), and the widening in `string_buffer_widen`.
   `JS_ToCStringLen` and `string_buffer_realloc` have no debit or poll of their own.
 - Single-limb `BigInt` division and `BigInt(string)` over about 400k characters; `Number(text)` of a long text.

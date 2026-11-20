@@ -49,6 +49,8 @@ pub fn http() -> ureq::Agent {
 
 #[path = "bound_port.rs"]
 mod bound_port;
+#[path = "worker_parent.rs"]
+pub mod worker_parent;
 #[allow(unused_imports)]
 pub use bound_port::closed_port;
 
@@ -209,6 +211,14 @@ impl HostProc {
     /// Start the host with a fresh data dir and wait for `/healthz`.
     pub fn start(extra_env: &[(&str, &str)]) -> Self {
         let data = crate::private_tempdir::private_tempdir();
+        let mut h = Self::start_in(data.path(), extra_env);
+        h.data = Some(data);
+        h
+    }
+
+    /// [`Self::start`] with the data dir on tmpfs where available.
+    pub fn start_fast(extra_env: &[(&str, &str)]) -> Self {
+        let data = crate::private_tempdir::private_tempdir_fast();
         let mut h = Self::start_in(data.path(), extra_env);
         h.data = Some(data);
         h

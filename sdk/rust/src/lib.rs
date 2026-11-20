@@ -285,6 +285,11 @@ pub mod caller {
     pub fn claim(name: &str) -> Option<String> {
         identity::claim(name)
     }
+    /// Whether the subjects this interface returns are `Real` or `Pairwise` on this host.
+    pub fn subject_kind() -> SubjectForm {
+        identity::subject_kind()
+    }
+    pub use identity::SubjectForm;
 }
 
 /// Ergonomic access to the bound object's data (the gated `object` capability).
@@ -370,6 +375,14 @@ pub mod object {
     /// may not remove the property and may not read the object either.
     pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
         raw::remove_at(path, name)
+    }
+    /// Write the runs-as caller's real subject to a property of the bound object `this`, returning nothing.
+    pub fn set_subject(name: &str) -> Result<(), Error> {
+        raw::set_subject(name)
+    }
+    /// `set_subject` for ANOTHER object by path, with the cross-object authority of `set_at`.
+    pub fn set_subject_at(path: &str, name: &str) -> Result<(), Error> {
+        raw::set_subject_at(path, name)
     }
     /// Read a property of ANOTHER object by path (ACL-gated against the caller).
     pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
