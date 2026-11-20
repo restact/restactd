@@ -547,6 +547,15 @@ const MISSING_TWO_LATE_FIRST: &str =
 const MISSING_TWO_EARLY_FIRST: &str =
     r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "aa-early" (func)) (export "zz-late" (func)))))"#;
 
+/// Two imports, each missing a function. `object` is declared first and sorts after `compose`, so only
+/// declaration order names it.
+const OBJECT_DECLARED_BEFORE_COMPOSE: &str = r#"(component
+  (import "rest-act:plugin/object@0.1.0" (instance (export "no-such-fn" (func))))
+  (import "rest-act:plugin/compose@0.1.0" (instance (export "no-such-fn" (func)))))"#;
+const COMPOSE_DECLARED_BEFORE_OBJECT: &str = r#"(component
+  (import "rest-act:plugin/compose@0.1.0" (instance (export "no-such-fn" (func))))
+  (import "rest-act:plugin/object@0.1.0" (instance (export "no-such-fn" (func)))))"#;
+
 /// (fixture name, bytes, the `DeployError::DisallowedImport` text, the HTTP `detail`)
 fn missing_function_cases() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
     vec![
@@ -567,6 +576,18 @@ fn missing_function_cases() -> Vec<(&'static str, Vec<u8>, &'static str, &'stati
             wasm(MISSING_TWO_EARLY_FIRST),
             "rest-act:plugin/object@0.1.0 (function 'aa-early')",
             "module imports forbidden interface 'rest-act:plugin/object@0.1.0 (function 'aa-early')'",
+        ),
+        (
+            "two imports each missing a function, object declared first",
+            wasm(OBJECT_DECLARED_BEFORE_COMPOSE),
+            "rest-act:plugin/object@0.1.0 (function 'no-such-fn')",
+            "module imports forbidden interface 'rest-act:plugin/object@0.1.0 (function 'no-such-fn')'",
+        ),
+        (
+            "two imports each missing a function, compose declared first",
+            wasm(COMPOSE_DECLARED_BEFORE_OBJECT),
+            "rest-act:plugin/compose@0.1.0 (function 'no-such-fn')",
+            "module imports forbidden interface 'rest-act:plugin/compose@0.1.0 (function 'no-such-fn')'",
         ),
     ]
 }
