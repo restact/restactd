@@ -29,7 +29,7 @@ License: MIT
  1 file changed, 90 insertions(+), 4 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index bdd90ed..88ca7fe 100644
+index fb064d4..205ed2f 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8822,6 +8822,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -41,7 +41,7 @@ index bdd90ed..88ca7fe 100644
  
  /* A charge is at most one tick, so the int counter cannot overflow and a huge
     operand cannot skip the handler. */
-@@ -48357,6 +48359,38 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
+@@ -48394,6 +48396,38 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
      return js_buffer_append_big(ctx, b, p, from, to);
  }
  
@@ -80,7 +80,7 @@ index bdd90ed..88ca7fe 100644
  static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
                                             int argc, JSValueConst *argv)
  {
-@@ -48368,6 +48402,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+@@ -48405,6 +48439,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
      int c, c1;
      StringBuffer b_s, *b = &b_s;
      JSString *sp, *rp;
@@ -88,7 +88,7 @@ index bdd90ed..88ca7fe 100644
  
      matched = argv[0];
      str = argv[1];
-@@ -48395,10 +48430,38 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+@@ -48432,10 +48467,38 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
  
      len = rp->len;
      i = 0;
@@ -129,7 +129,7 @@ index bdd90ed..88ca7fe 100644
          string_buffer_concat(b, rp, i, j);
          j0 = j++;
          c = string_get(rp, j++);
-@@ -48438,9 +48501,19 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+@@ -48475,9 +48538,19 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
                  goto norep;
              }
          } else if (c == '<' && !JS_IsUndefined(namedCaptures)) {
@@ -150,7 +150,7 @@ index bdd90ed..88ca7fe 100644
              name = js_sub_string(ctx, rp, j, k);
              if (JS_IsException(name))
                  goto exception;
-@@ -48458,7 +48531,16 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+@@ -48495,7 +48568,16 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
          }
          i = j;
      }
@@ -168,7 +168,7 @@ index bdd90ed..88ca7fe 100644
      return string_buffer_end(b);
  exception:
      string_buffer_free(b);
-@@ -51422,6 +51504,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -51459,6 +51541,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
      nextSourcePosition = 0;
      for(j = 0; j < results->len; j++) {
          JSValue result;
@@ -179,6 +179,3 @@ index bdd90ed..88ca7fe 100644
          result = results->arr[j];
          if (js_get_length32(ctx, &nCaptures, result) < 0)
              goto exception;
--- 
-2.56.0
-

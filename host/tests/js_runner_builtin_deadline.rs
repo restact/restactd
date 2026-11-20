@@ -437,6 +437,8 @@ hot_cases! {
     // Its cheapest comparisons (a reversed run, 47 fuel each) tick at 497k fuel, a hair under the 500k D3 asks of tiny calls.
     sort_of_100k_numbers => "var a = []; for (var i = 0; i < 100000; i++) { a.push((i * 7919) % 100003); } for (;;) { a.sort(); a.reverse(); }";
     sort_write_back_in_a_loop => "var a = []; for (var i = 0; i < 200000; i++) a.push((i * 7919) % 200003); for (;;) { a.sort(); a.reverse(); }";
+    // The pass that makes the ints' strings visits every element: one that is not an int is charged for the visit too.
+    sort_of_200k_strings_with_no_ints => "var a = new Array(200000).fill('x'); for (;;) { a.sort(); }";
     fast_slice_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i); for (;;) { a.slice(); }";
     sort_undefined_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(undefined); for (;;) { a.sort(); }";
     sort_trailing_delete_in_a_loop => "for (;;) { Array.prototype.sort.call({ length: 1000000, 0: 'a' }); }";
@@ -891,6 +893,32 @@ hot_cases! {
     iterator_sum_precise_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { Math.sumPrecise(u.values()); }";
 }
 
+// Native consumers of a built-in iterator weigh what each step makes and stores, not only the step: a collected value, an
+// entries pair, a native adder (the review's shapes: 102 items a call, so that the fixed cost of a call is in the gap).
+hot_cases! {
+    iterator_from_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { Array.from(s); }";
+    iterator_spread_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { [...s]; }";
+    iterator_to_array_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { s[Symbol.iterator]().toArray(); }";
+    iterator_from_map_entries_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Array.from(m.entries()); }";
+    iterator_spread_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { [...m]; }";
+    iterator_spread_array_entries_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { [...a.entries()]; }";
+    set_of_array_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { new Set(a); }";
+    map_of_pairs_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); for (;;) { new Map(p); }";
+    map_of_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { new Map(m); }";
+    object_from_entries_of_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Object.fromEntries(m); }";
+    object_from_entries_of_pairs_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); for (;;) { Object.fromEntries(p); }";
+    weak_set_of_objects_in_a_loop => "var o = []; for (var j = 0; j < 102; j++) o.push({}); for (;;) { new WeakSet(o); }";
+    map_group_by_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Map.groupBy(a, function (x) { return x & 7; }); }";
+    object_group_by_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Object.groupBy(a, function (x) { return x & 7; }); }";
+    // Small integer keys hashed into a few buckets, so the n-th insert walked a chain as long as the map.
+    map_set_of_small_integers_in_a_loop => "for (;;) { var m = new Map(); for (var i = 0; i < 2000; i++) m.set(i, i); }";
+    set_of_3000_integers_in_a_loop => "var a = []; for (var j = 0; j < 3000; j++) a.push(j); for (;;) { new Set(a); }";
+    // The fast path of a spread and the array-like path of Array.from have no iterator step to poll.
+    spread_of_a_fast_array_in_a_loop => "var a = new Array(1 << 16).fill(0); for (;;) { [...a]; }";
+    array_from_arraylike_in_a_loop => "for (;;) { Array.from({ length: 1 << 16 }); }";
+    array_from_arraylike_mapped_in_a_loop => "for (;;) { Array.from({ length: 1 << 16 }, function (x, i) { return i; }); }";
+}
+
 // The loop over the collected results of a global replace, with a replacement that has no `$` token.
 hot_cases! {
     regexp_replace_global_plain_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/a/g, 'c'); }";
@@ -898,6 +926,18 @@ hot_cases! {
     // phase within one run.
     regexp_replace_global_over_a_growing_heap => "var keep = new Array(1024), n = 0, s = 'ab'.repeat(3000); for (;;) { keep[n++] = []; keep[n++] = []; s.replace(/a/g, 'c'); }";
     regexp_replace_global_function_over_a_growing_heap => "var keep = new Array(1024), n = 0, s = 'ab'.repeat(3000); for (;;) { keep[n++] = []; keep[n++] = []; s.replace(/a/g, function () { return 'c'; }); }";
+}
+
+// The captures of a result: a loop of its own in replace and in split, as long as the result's `length`, and each one built
+// by exec. A custom `exec` sets that length; a regexp with many groups makes it long.
+hot_cases! {
+    regexp_replace_custom_exec_long_result => "var k = 0, re = /a/g; re.exec = function () { return k++ % 2 ? null : { length: 30000, 0: 'a', index: 0 }; }; for (;;) { 'a'.replace(re, 'c'); }";
+    regexp_split_custom_exec_long_result => "var h = 0; RegExp.prototype.exec = function () { if (h++ % 2) return null; this.lastIndex = 1; return { length: 30000, index: 0 }; }; for (;;) { 'ab'.split(/x/); }";
+    regexp_replace_global_two_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(a)(x)?/g, '$1c'); }";
+    regexp_replace_global_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/g, '$1c'); }";
+    regexp_replace_global_named_group_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(?<n>a)/g, '$<n>c'); }";
+    regexp_replace_global_forty_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = new RegExp('(a)' + '(x)?'.repeat(39), 'g'); for (;;) { s.replace(re, function () { return 'c'; }); }";
+    regexp_split_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.split(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/); }";
 }
 
 // A pattern of thousands of back-references to a capture of 33 to 64 bytes: each that matches is a step. (A capture of 32

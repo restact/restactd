@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Fri, 20 Nov 2026 12:00:00 -0600
+Subject: [PATCH] Weight the consumers of a built-in iterator by what a step
+ makes
+
+A native loop over a built-in iterator charged one unit a step, 50 to
+500 fuel, whatever the step did. Storing a value, building an entries
+pair and calling a native adder cost 1,000 to 3,000 fuel beside it, and
+nothing polled a native adder, so Array.from, spread and toArray of a
+wide string ran 12M fuel between two clock reads, Array.from of a map's
+entries 21M, new Set of an array 31M and new Map of a map 38M, at 102
+items a call.
+
+A consumer that stores each value (Array.from, spread, toArray and the
+iterator-to-array loops) is charged one unit more an item; a native
+adder (the Map, Set, WeakMap and WeakSet constructors,
+Object.fromEntries, Object.groupBy and Map.groupBy) 3 more; and an
+entries step 3 for the [key, value] array it builds, in the array,
+typed-array, Map and Set iterators. A step now charges 2 to 7 units for
+1,200 to 3,100 fuel.
+
+Two loops had no step to poll. The fast-array path of a spread copied
+every element with no poll (1.2 billion fuel for a million elements),
+and so did the array-like path of Array.from; each now polls every 32
+elements.
+
+Results are unchanged.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 8b473b6..9018a83 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8841,7 +8841,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+-#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
++#define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
++#define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
++#define JS_POLL_ADDER_UNITS        3 /* a native consumer's call for one item: Set add, Map set, Object.fromEntries, groupBy (1,000 to 3,000 fuel), beside the step's */
++#define JS_POLL_VIRTUAL_STEP_UNITS 2/* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
+ #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
+ #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
+ #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
+@@ -17930,6 +17933,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
+             goto general_case;
+         /* Handle fast arrays explicitly */
+         for (i = 0; i < count32; i++) {
++            /* a fast array is as long as the heap lets it be, and each element is defined here, not iterated */
++            if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && i != 0 &&
++                js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_COLLECT_UNITS))
++                goto exception;
+             if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++,
+                                              js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
+                 goto exception;
+@@ -17945,6 +17952,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
+                 /* value is JS_UNDEFINED */
+                 break;
+             }
++            js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
+             if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++, value, JS_PROP_C_W_E) < 0)
+                 goto exception;
+         }
+@@ -42240,6 +42248,7 @@ static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
+             goto exception;
+         if (done)
+             break; // v is JS_UNDEFINED
++        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
+ 
+         args[0] = v;
+         args[1] = js_int64(idx);
+@@ -42649,6 +42658,7 @@ static JSValue js_object_fromEntries(JSContext *ctx, JSValueConst this_val,
+             goto fail;
+         if (done)
+             break;
++        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
+ 
+         key = JS_UNDEFINED;
+         value = JS_UNDEFINED;
+@@ -43280,6 +43290,7 @@ static JSValue iterator_to_array(JSContext *ctx, JSValueConst items)
+             goto exception_close;
+         if (done)
+             break;
++        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
+         if (JS_DefinePropertyValueInt64(ctx, r, k, v,
+                                         JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+             goto exception_close;
+@@ -43708,6 +43719,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
+                 if (JS_IsException(v))
+                     goto exception_close;
+             }
++            js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
+             if (JS_DefinePropertyValueInt64(ctx, r, k, v,
+                                             JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                 goto exception_close;
+@@ -43729,6 +43741,10 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
+         if (JS_IsException(r))
+             goto exception;
+         for(k = 0; k < len; k++) {
++            /* an array-like is as long as its length says, which nothing bounds */
++            if (unlikely((k & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && k != 0 &&
++                js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_VIRTUAL_STEP_UNITS))
++                goto exception;
+             v = JS_GetPropertyInt64(ctx, arrayLike, k);
+             if (JS_IsException(v))
+                 goto exception;
+@@ -45759,6 +45775,7 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
+         } else {
+             JSValueConst args[2];
+             JSValue num;
++            js_interrupt_debit_small(ctx, JS_POLL_PAIR_UNITS);
+             num = js_uint32(idx);
+             args[0] = num;
+             args[1] = val;
+@@ -46604,6 +46621,7 @@ static JSValue js_iterator_proto_toArray(JSContext *ctx, JSValueConst this_val,
+             goto exception;
+         if (done)
+             break;
++        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
+         if (JS_DefinePropertyValueInt64(ctx, result, idx, item,
+                                         JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+             goto exception;
+@@ -54790,6 +54808,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
+                 goto fail;
+             if (done)
+                 break;
++            /* the adder is a native function unless a script replaced it, and a native call polls nothing */
++            js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
+             if (is_set) {
+                 ret = JS_Call(ctx, adder, obj, 1, vc(&item));
+                 if (JS_IsException(ret)) {
+@@ -55290,6 +55310,7 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
+             goto exception;
+         if (done)
+             break; // v is JS_UNDEFINED
++        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
+ 
+         args[0] = v;
+         args[1] = js_int64(idx);
+@@ -55515,6 +55536,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
+         if (it->kind == JS_ITERATOR_KIND_VALUE) {
+             return js_dup(args[1]);
+         } else {
++            js_interrupt_debit_small(ctx, JS_POLL_PAIR_UNITS);
+             return js_create_array(ctx, 2, args);
+         }
+     }
+@@ -63329,6 +63351,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+             goto fail;
+         if (done)
+             break;
++        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
+         if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
+             goto fail;
+         k++;

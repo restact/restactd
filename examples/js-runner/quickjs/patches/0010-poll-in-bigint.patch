@@ -1,48 +1,50 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Sun, 15 Nov 2026 15:29:18 -0600
-Subject: [PATCH] Poll for interrupts in BigInt multiplication, division,
- parsing and printing
+Subject: [PATCH] Poll for interrupts in BigInt multiply, divide, parsing and
+ printing
 
-`a * a`, `a / b`, `a ** n`, `BigInt(string)` and `toString` on a BigInt of up
-to a million bits ran the limb loops to the end without reaching the handler:
-one 480,000-bit square is 2.5 billion fuel, and a loop of small ones earned one
-unit per iteration however much each cost.
+`a * a`, `a / b`, `a ** n`, `BigInt(string)` and `toString` on a BigInt
+of up to a million bits ran the limb loops to the end without reaching
+the handler: one 480,000-bit square is 2.5 billion fuel, and a loop of
+small ones earned one unit per iteration however much each cost.
 
 The row loop of the schoolbook multiply, the quotient-limb loop of the
-division, the digit-group loops of the decimal conversions and the
-digit loops of the power-of-two radices count the limbs and digits they
-handle and charge them a window at a time (an eighth of a unit per limb
-step, a fourth per binary digit), and the handler runs if that used the
-tick up. An operation on a heap BigInt also charges the call, and a
-power-of-two radix converts in 64-bit windows so that no digit tests
-for a limb boundary. A cut-off operation frees its temporaries and
-answers NULL (or an exception for the conversion), which every caller
-already treats as an exception.
+division, the digit-group loops of the decimal conversions and the digit
+loops of the power-of-two radices count the limbs and digits they handle
+and charge them a window at a time (an eighth of a unit per limb step, a
+fourth per binary digit), and the handler runs if that used the tick up.
+An operation on a heap BigInt also charges the call, and a power-of-two
+radix converts in 64-bit windows so that no digit tests for a limb
+boundary. A cut-off operation frees its temporaries and answers NULL (or
+an exception for the conversion), which every caller already treats as
+an exception.
 
 A power-of-two text is parsed in a function of its own, a chunk of 2,048
 digits at a time, and each chunk is charged (the last one from 64
 digits), so that a short text runs the loop QuickJS has.
 
-js_atof scans and copies the text of a number a chunk at a time and polls, so a
-string of 300,000 digits no longer costs 24 million fuel before the first limb.
+js_atof scans and copies the text of a number a chunk at a time and
+polls, so a string of 300,000 digits no longer costs 24 million fuel
+before the first limb.
 
 Three exits are fixed. js_bigint_pow leaked its running result when a
-multiplication failed. `==` and the relational operators answered false when
-the interrupt handler stopped converting a string to a BigInt, so the script
-went on; the stop now reaches the caller, and any other failure of the
-conversion (a string over the size limit) keeps answering false. A division of
-a short number by a long one, which divides nothing but copies both operands,
-and the text of a number that is all spaces or zeros are charged too.
+multiplication failed. `==` and the relational operators answered false
+when the interrupt handler stopped converting a string to a BigInt, so
+the script went on; the stop now reaches the caller, and any other
+failure of the conversion (a string over the size limit) keeps answering
+false. A division of a short number by a long one, which divides nothing
+but copies both operands, and the text of a number that is all spaces or
+zeros are charged too.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 274 ++++++++++++++++++++++++++++++++++++++++++++----------
- 1 file changed, 227 insertions(+), 47 deletions(-)
+ quickjs.c | 275 ++++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 228 insertions(+), 47 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 41d7f9b..253f82f 100644
+index a897acb..91d1953 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8803,6 +8803,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -474,12 +476,13 @@ index 41d7f9b..253f82f 100644
      }
      buf[j] = '\0';
  
-@@ -15273,6 +15431,12 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
+@@ -15273,6 +15431,13 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
      JS_FreeValue(ctx, val);
      if (!str)
          return JS_EXCEPTION;
 +    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else.
-+       The count fits an int (a string is under 2^30 characters), so the unclamped debit is safe. */
++       The count fits an int (a string is under 2^30 characters, so its UTF-8 is under 3 * 2^30 bytes and len >> 3
++       under 2^29), so the unclamped debit is safe. */
 +    if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
 +        JS_FreeCString(ctx, str);
 +        return JS_EXCEPTION;
@@ -487,7 +490,7 @@ index 41d7f9b..253f82f 100644
      p = str;
      p += skip_spaces(p);
      if ((p - str) == len) {
-@@ -16195,12 +16359,20 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+@@ -16195,12 +16360,20 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
                tag1 == JS_TAG_STRING))) {
              if (tag1 == JS_TAG_STRING) {
                  op1 = JS_StringToBigInt(ctx, op1);
@@ -508,7 +511,7 @@ index 41d7f9b..253f82f 100644
                  if (JS_VALUE_GET_TAG(op2) != JS_TAG_BIG_INT &&
                      JS_VALUE_GET_TAG(op2) != JS_TAG_SHORT_BIG_INT) {
                  invalid_bigint_string:
-@@ -16327,12 +16499,20 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
+@@ -16327,12 +16500,20 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
              tag2 == JS_TAG_BIG_INT || tag2 == JS_TAG_SHORT_BIG_INT) {
              if (tag_is_string(tag1)) {
                  op1 = JS_StringToBigInt(ctx, op1);
@@ -529,6 +532,3 @@ index 41d7f9b..253f82f 100644
                  if (JS_VALUE_GET_TAG(op2) != JS_TAG_BIG_INT &&
                      JS_VALUE_GET_TAG(op2) != JS_TAG_SHORT_BIG_INT ) {
                  invalid_bigint_string:
--- 
-2.56.0
-

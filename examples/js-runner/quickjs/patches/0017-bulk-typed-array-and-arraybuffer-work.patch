@@ -43,7 +43,7 @@ License: MIT
  1 file changed, 264 insertions(+), 97 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 74e2ae4..cf6647e 100644
+index 787c23f..3a288c0 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -1497,6 +1497,8 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
@@ -152,7 +152,7 @@ index 74e2ae4..cf6647e 100644
  /* BigInt work builds up in `work` as limb steps (one multiply-add or divide step, about 30 fuel) and is charged, and the
     handler polled, a window of them at a time (out of line, so a short operation pays an add and a compare); the
     remainder carries to the next window. Nonzero means the handler stopped it: the caller unwinds. */
-@@ -60266,6 +60351,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
+@@ -60303,6 +60388,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
                            "SAB allocator hooks");
          goto fail;
      }
@@ -161,7 +161,7 @@ index 74e2ae4..cf6647e 100644
      abuf = js_malloc(ctx, sizeof(*abuf));
      if (!abuf)
          goto fail;
-@@ -60284,9 +60371,19 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
+@@ -60321,9 +60408,19 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
              memset(abuf->data, 0, sab_alloc_len);
          } else {
              /* the allocation must be done after the object creation */
@@ -184,7 +184,7 @@ index 74e2ae4..cf6647e 100644
          }
      } else {
          if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
-@@ -60739,8 +60836,24 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+@@ -60776,8 +60873,24 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
          if (!new_bs)
              return JS_ThrowOutOfMemory(ctx);
          bs = new_bs;
@@ -210,7 +210,7 @@ index 74e2ae4..cf6647e 100644
      }
      /* neuter the source */
      abuf->data = NULL;
-@@ -60753,6 +60866,11 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+@@ -60790,6 +60903,11 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                         JS_CLASS_ARRAY_BUFFER, bs,
                                         realloc_func, opaque,
                                         /*alloc_flag*/false);
@@ -222,7 +222,7 @@ index 74e2ae4..cf6647e 100644
  fini:
      if (magic == JS_ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE) {
          if (JS_IsException(ret))
-@@ -60770,7 +60888,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
+@@ -60807,7 +60925,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
  {
      JSArrayBuffer *abuf;
      uint8_t *data;
@@ -231,7 +231,7 @@ index 74e2ae4..cf6647e 100644
  
      abuf = JS_GetOpaque2(ctx, this_val, class_id);
      if (!abuf)
-@@ -60809,12 +60927,29 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
+@@ -60846,12 +60964,29 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
                                    max_int(len, 1));
          if (!data)
              return JS_ThrowOutOfMemory(ctx);
@@ -263,7 +263,7 @@ index 74e2ae4..cf6647e 100644
      return JS_UNDEFINED;
  }
  
-@@ -60900,7 +61035,8 @@ static JSValue js_array_buffer_slice(JSContext *ctx,
+@@ -60937,7 +61072,8 @@ static JSValue js_array_buffer_slice(JSContext *ctx,
              JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
          goto fail;
      }
@@ -273,7 +273,7 @@ index 74e2ae4..cf6647e 100644
      new_abuf->immutable = immutable;
      return new_obj;
   fail:
-@@ -61192,8 +61328,9 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
+@@ -61229,8 +61365,9 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
          /* copying between typed objects */
          if (src_p->class_id == p->class_id) {
              /* same type, use memmove */
@@ -285,7 +285,7 @@ index 74e2ae4..cf6647e 100644
              goto done;
          }
          if (dest_abuf->data == src_abuf->data) {
-@@ -61364,8 +61501,12 @@ static JSValue js_typed_array_with(JSContext *ctx, JSValueConst this_val,
+@@ -61401,8 +61538,12 @@ static JSValue js_typed_array_with(JSContext *ctx, JSValueConst this_val,
      if (copy_len > 0) {
          ta = p->u.typed_array;
          src_abuf = ta->buffer->u.array_buffer;
@@ -300,7 +300,7 @@ index 74e2ae4..cf6647e 100644
      }
  
      if (JS_SetPropertyInt64(ctx, arr, idx, val) < 0) {
-@@ -61615,13 +61756,25 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
+@@ -61652,13 +61793,25 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
      count = min_int(count, space);
      if (count > 0) {
          shift = typed_array_size_log2(p->class_id);
@@ -329,7 +329,7 @@ index 74e2ae4..cf6647e 100644
  static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
  {
-@@ -61693,23 +61846,18 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
+@@ -61730,23 +61883,18 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
      switch(shift) {
      case 0:
          if (k < final) {
@@ -358,7 +358,7 @@ index 74e2ae4..cf6647e 100644
          break;
      default:
          abort();
-@@ -61782,6 +61930,26 @@ exception:
+@@ -61819,6 +61967,26 @@ exception:
  #define special_lastIndexOf 1
  #define special_includes -1
  
@@ -385,7 +385,7 @@ index 74e2ae4..cf6647e 100644
  static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
                                        int argc, JSValueConst *argv, int special)
  {
-@@ -61921,17 +62089,20 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -61958,17 +62126,20 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              v = v64;
              if (inc > 0) {
                  pp = NULL;
@@ -414,7 +414,7 @@ index 74e2ae4..cf6647e 100644
              }
          }
          break;
-@@ -61946,12 +62117,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -61983,12 +62154,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
          scan16:
              pv = p->u.array.u.uint16_ptr;
              v = v64;
@@ -428,7 +428,7 @@ index 74e2ae4..cf6647e 100644
          }
          break;
      case JS_CLASS_INT32_ARRAY:
-@@ -61965,12 +62131,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62002,12 +62168,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
          scan32:
              pv = p->u.array.u.uint32_ptr;
              v = v64;
@@ -442,7 +442,7 @@ index 74e2ae4..cf6647e 100644
          }
          break;
      case JS_CLASS_FLOAT16_ARRAY:
-@@ -61981,29 +62142,14 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62018,29 +62179,14 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              /* special case: indexOf returns -1, includes finds NaN */
              if (special != special_includes)
                  goto done;
@@ -475,7 +475,7 @@ index 74e2ae4..cf6647e 100644
          }
          break;
      case JS_CLASS_FLOAT32_ARRAY:
-@@ -62014,20 +62160,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62051,20 +62197,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              /* special case: indexOf returns -1, includes finds NaN */
              if (special != special_includes)
                  goto done;
@@ -498,7 +498,7 @@ index 74e2ae4..cf6647e 100644
          }
          break;
      case JS_CLASS_FLOAT64_ARRAY:
-@@ -62038,20 +62174,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62075,20 +62211,10 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
              /* special case: indexOf returns -1, includes finds NaN */
              if (special != special_includes)
                  goto done;
@@ -521,7 +521,7 @@ index 74e2ae4..cf6647e 100644
          }
          break;
      case JS_CLASS_BIG_INT64_ARRAY:
-@@ -62066,12 +62192,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -62103,12 +62229,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
          scan64:
              pv = p->u.array.u.uint64_ptr;
              v = v64;
@@ -535,7 +535,7 @@ index 74e2ae4..cf6647e 100644
          }
          break;
      }
-@@ -62165,6 +62286,39 @@ exception:
+@@ -62202,6 +62323,39 @@ exception:
      return JS_EXCEPTION;
  }
  
@@ -575,7 +575,7 @@ index 74e2ae4..cf6647e 100644
  static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
                                        int argc, JSValueConst *argv)
  {
-@@ -62178,6 +62332,10 @@ static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
+@@ -62215,6 +62369,10 @@ static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
      if (typed_array_is_immutable(p))
          return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
      if (len > 0) {
@@ -586,7 +586,7 @@ index 74e2ae4..cf6647e 100644
          switch (typed_array_size_log2(p->class_id)) {
          case 0:
              {
-@@ -62302,16 +62460,23 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -62339,16 +62497,23 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
                     in increasing order, observable when the species
                     constructor returns a view over the same buffer that
                     overlaps the source ahead of it */
@@ -613,7 +613,7 @@ index 74e2ae4..cf6647e 100644
                  val = JS_GetPropertyValue(ctx, this_val, js_int32(start + n));
                  if (JS_IsException(val))
                      goto exception;
-@@ -62319,6 +62484,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -62356,6 +62521,7 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
                                          JS_PROP_THROW) < 0)
                      goto exception;
              }
@@ -621,7 +621,7 @@ index 74e2ae4..cf6647e 100644
          }
      }
      return arr;
-@@ -62950,7 +63116,8 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+@@ -62987,7 +63153,8 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
          goto fail;
      if (p->class_id == classid) {
          /* same type: copy the content */
@@ -631,6 +631,3 @@ index 74e2ae4..cf6647e 100644
      } else {
          for(i = 0; i < len; i++) {
              JSValue val;
--- 
-2.56.0
-

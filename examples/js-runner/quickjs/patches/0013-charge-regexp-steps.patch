@@ -310,7 +310,7 @@ index 44eded3..56b13a7 100644
  int lre_parse_escape(const uint8_t **pp, int allow_utf16);
  /* lre_is_space() is provided as an inline in libunicode.h */
 diff --git a/quickjs.c b/quickjs.c
-index 9c705ce..bdd90ed 100644
+index 6cd9c42..fb064d4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -606,6 +606,7 @@ struct JSContext {
@@ -338,7 +338,7 @@ index 9c705ce..bdd90ed 100644
  
  /* A charge is at most one tick, so the int counter cannot overflow and a huge
     operand cannot skip the handler. */
-@@ -48323,6 +48327,36 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
+@@ -48360,6 +48364,36 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
      return result;
  }
  
@@ -375,7 +375,7 @@ index 9c705ce..bdd90ed 100644
  static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
                                             int argc, JSValueConst *argv)
  {
-@@ -50525,6 +50559,21 @@ int lre_check_timeout(void *opaque)
+@@ -50562,6 +50596,21 @@ int lre_check_timeout(void *opaque)
              rt->interrupt_handler(rt, rt->interrupt_opaque));
  }
  
@@ -397,7 +397,7 @@ index 9c705ce..bdd90ed 100644
  void *lre_realloc(void *opaque, void *ptr, size_t size)
  {
      JSContext *ctx = opaque;
-@@ -50646,9 +50695,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -50683,9 +50732,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
      if (last_index > str->len) {
          rc = 2;
      } else {
@@ -415,7 +415,7 @@ index 9c705ce..bdd90ed 100644
      }
      if (rc != 1) {
          if (rc >= 0) {
-@@ -50866,8 +50920,9 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+@@ -50903,8 +50957,9 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
          if (last_index > str->len)
              break;
  
@@ -427,7 +427,7 @@ index 9c705ce..bdd90ed 100644
          if (ret != 1) {
              if (ret >= 0) {
                  if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
-@@ -50896,10 +50951,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+@@ -50933,10 +50988,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
          start = (capture[0] - str_buf) >> shift;
          end = (capture[1] - str_buf) >> shift;
          last_index = end;
@@ -440,7 +440,7 @@ index 9c705ce..bdd90ed 100644
          next_src_pos = end;
          if (!(re_flags & LRE_FLAG_GLOBAL)) {
              if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
-@@ -50916,7 +50969,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+@@ -50953,7 +51006,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
          }
          last_index = end;
      }
@@ -449,6 +449,3 @@ index 9c705ce..bdd90ed 100644
          goto fail;
      JS_FreeValue(ctx, str_val);
      js_free(ctx, capture);
--- 
-2.56.0
-

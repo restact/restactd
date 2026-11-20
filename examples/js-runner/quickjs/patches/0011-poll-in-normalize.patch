@@ -291,7 +291,7 @@ index 66c0b38..9e14bfe 100644
  /* Unicode character range functions */
  
 diff --git a/quickjs.c b/quickjs.c
-index 1070c93..3af9738 100644
+index 91d1953..a10202c 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8809,6 +8809,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -305,7 +305,7 @@ index 1070c93..3af9738 100644
  #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
-@@ -48989,6 +48993,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
+@@ -49026,6 +49030,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
      return !lre_is_cased(c1);
  }
  
@@ -320,7 +320,7 @@ index 1070c93..3af9738 100644
  static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
  {
      uint32_t *b;
-@@ -48997,9 +49009,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
+@@ -49034,9 +49046,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
      j = -1;
      n = p->len;
      b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
@@ -348,7 +348,7 @@ index 1070c93..3af9738 100644
      *pbuf = b;
      return j;
  }
-@@ -49033,24 +49060,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
+@@ -49070,24 +49097,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
  
      // TODO(bnoordhuis) skip normalization when input is latin1
      an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
@@ -393,7 +393,7 @@ index 1070c93..3af9738 100644
      if (i < n)
          cmp = compare_u32(as[i], bs[i]);
      else
-@@ -49123,7 +49167,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
+@@ -49160,7 +49204,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
      StringBuffer b_s, *b = &b_s;
      if (string_buffer_init(ctx, b, len))
          return JS_EXCEPTION;
@@ -411,7 +411,7 @@ index 1070c93..3af9738 100644
          if (string_buffer_putc(b, buf[i]))
              goto fail;
      }
-@@ -49183,10 +49236,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+@@ -49220,10 +49273,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
      }
  
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
@@ -427,6 +427,3 @@ index 1070c93..3af9738 100644
      val = JS_NewUTF32String(ctx, out_buf, out_len);
      js_free(ctx, out_buf);
      return val;
--- 
-2.56.0
-
