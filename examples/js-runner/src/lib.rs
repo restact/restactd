@@ -2561,7 +2561,7 @@ mod builtin_abort_tests {
     /// A repeat that is cut off frees the buffer it was filling: the memory in use after the abort is what it was before.
     #[test]
     fn an_aborted_repeat_frees_its_buffer() {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| c.eval::<(), _>("1").unwrap());
         rt.run_gc();
@@ -2579,7 +2579,7 @@ mod builtin_abort_tests {
     /// operands (built by `setup`, which stays) apart. (A BigInt is not a collected object, so only a count of the bytes
     /// in use sees a leak.)
     fn an_aborted_script_leaves_nothing_behind(setup: &str, script: &str, what: &str) {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| c.eval::<(), _>(setup).unwrap());
         rt.run_gc();
@@ -2721,7 +2721,7 @@ mod interpreted_unwind_tests {
 
     /// How many hook callbacks ran during a call. `trips` says whether the 3-tick cap must cut it off.
     fn callbacks_in(script: &str, trips: bool) -> i32 {
-        let (rt, tripped) = new_runtime(3, SCRIPT_HEAP_BYTES).unwrap();
+        let (rt, tripped, _) = new_runtime(3, SCRIPT_HEAP_BYTES).unwrap();
         let ctx = Context::full(&rt).unwrap();
         ctx.with(|ctx| {
             install_globals(&ctx).unwrap();
@@ -2966,7 +2966,7 @@ mod value_crossing_tests {
 
     /// The message of the exception `js_to_pv` left pending, or a failure if it returned a value.
     fn pending_message(script: &str) -> String {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let v: rquickjs::Value = c.eval(script).unwrap();
@@ -3006,7 +3006,7 @@ mod value_crossing_tests {
     /// Control: the victim of the interrupt cell is built under the cap, so the cell reaches stringify.
     #[test]
     fn the_stringify_victim_is_built_under_the_cap() {
-        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let (rt, _, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let n: usize = c
