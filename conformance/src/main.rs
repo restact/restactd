@@ -383,11 +383,13 @@ fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
     status(&c.send("POST", &path, &[("content-type", "text/javascript")], Some(bytes))?, 201)
 }
 
-/// Declare data properties on a verb's object via the `props` management plane.
-fn dp_props(c: &Client, route_q: &str, props_json: &str) -> Result<(), String> {
+/// Declare data properties on a verb's object via the `props` management plane. `decls_json` is
+/// the array of declarations; the wire body is the object that holds it as `dataProperties`.
+fn dp_props(c: &Client, route_q: &str, decls_json: &str) -> Result<(), String> {
     let path = format!("/v1/{route_q}/props");
     let h = &[("content-type", "application/json")];
-    status(&c.send("PUT", &path, h, Some(props_json.as_bytes()))?, 204)
+    let body = format!(r#"{{"dataProperties":{decls_json}}}"#);
+    status(&c.send("PUT", &path, h, Some(body.as_bytes()))?, 204)
 }
 
 // ---- event integrity (draft §Publishing events, §Delivering events to clients) --------------
@@ -2705,6 +2707,63 @@ fn checks(r: &mut Runner, disc: &Resp) {
             });
         }
     }
+
+    // The wire shape of a verb's `props`: GET serves an object whose only member is the
+    // `dataProperties` array, and PUT accepts only that object (draft §Declared Data Properties).
+    r.run("OPT/DATAPROP-SHAPE-01", Optional("data-properties"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let dep = c.send("POST", "/v1/modules?verb=dp-shape:op&kind=action", &[("content-type", "application/wasm")], Some(&demo))?;
+        status(&dep, 201)?;
+        dp_props(c, "dp-shape:op", r#"[{"name":"a"},{"name":"b","scope":"shared"}]"#)?;
+        let got = c.send("GET", "/v1/dp-shape:op/props", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v.as_object().map(|o| o.keys().collect::<Vec<_>>()) != Some(vec!["dataProperties"]) {
+            return Err(format!("props is not an object whose only member is dataProperties: {}", truncate(&got.body)));
+        }
+        let names: Vec<&str> = v["dataProperties"].as_array().ok_or("dataProperties is not an array")?.iter().filter_map(|d| d["name"].as_str()).collect();
+        if names != ["a", "b"] {
+            return Err(format!("declared a and b, read back {names:?}"));
+        }
+        // The served body is itself an accepted body, and a PUT replaces every declaration.
+        let h = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/dp-shape:op/props", h, Some(got.body.as_bytes()))?, 204)?;
+        dp_props(c, "dp-shape:op", r#"[{"name":"c"}]"#)?;
+        let after = c.send("GET", "/v1/dp-shape:op/props", &[], None)?;
+        let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+        if v["dataProperties"].as_array().map(|a| a.len()) != Some(1) || v["dataProperties"][0]["name"] != "c" {
+            return Err(format!("a PUT did not replace every declaration: {}", truncate(&after.body)));
+        }
+        Ok(())
+    });
+    // A body that is not that object (a bare array, any other member at any of the three levels, a
+    // missing or non-array `dataProperties`) is refused 400 invalid-input and changes nothing.
+    r.run("OPT/DATAPROP-SHAPE-02", Optional("data-properties"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let dep = c.send("POST", "/v1/modules?verb=dp-shape2:op&kind=action", &[("content-type", "application/wasm")], Some(&demo))?;
+        status(&dep, 201)?;
+        dp_props(c, "dp-shape2:op", r#"[{"name":"keep","scope":"shared"}]"#)?;
+        let before = c.send("GET", "/v1/dp-shape2:op/props", &[], None)?;
+        status(&before, 200)?;
+        let h = &[("content-type", "application/json")];
+        for body in [
+            r#"[{"name":"z"}]"#,
+            r#"[]"#,
+            r#"{}"#,
+            r#"{"dataProperties":[{"name":"z"}],"extra":1}"#,
+            r#"{"dataProperties":{"name":"z"}}"#,
+            r#"{"dataProperties":[{"name":"z","extra":1}]}"#,
+            r#"{"dataProperties":[{"name":"z","acl":{"extra":[]}}]}"#,
+        ] {
+            let r = c.send("PUT", "/v1/dp-shape2:op/props", h, Some(body.as_bytes()))?;
+            status(&r, 400).and_then(|_| contains(&r.body, "invalid-input")).map_err(|e| format!("{body}: {e}"))?;
+            let after = c.send("GET", "/v1/dp-shape2:op/props", &[], None)?;
+            if after.body != before.body {
+                return Err(format!("{body}: a refused PUT changed the declarations: {}", truncate(&after.body)));
+            }
+        }
+        Ok(())
+    });
 
     // Property-value inheritance (ADR-0031): an `inherit` property's `default` is
     // read on a CHILD object that has stored no value of its own (inherited from
@@ -5576,7 +5635,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                     &c.send("POST", "/v1/modules?verb=acgv/%7Bid%7D:bump&kind=action&exec=public&lang=text/javascript&wall_ms=30000", &aw, Some(&counter))?,
                     201,
                 )?;
-                status(&c.send("PUT", "/v1/acgv/%7Bid%7D:bump/props", &aj, Some(br#"[{"name":"count"}]"#))?, 204)?;
+                status(&c.send("PUT", "/v1/acgv/%7Bid%7D:bump/props", &aj, Some(br#"{"dataProperties":[{"name":"count"}]}"#))?, 204)?;
                 stored(&c.send("PUT", "/v1/acgv/1/inner", &aj, Some(br#"{"k":"v"}"#))?)?;
                 let refused = c.send("POST", "/v1/acgv/1:bump", &[("authorization", oh.as_str())], None)?;
                 status(&refused, 409).map_err(|e| format!("an operator invoking a verb that creates above alice's object: {e}"))?;
@@ -5617,7 +5676,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=cinh:decl&kind=action", &aw, Some(&demo))?, 201)?;
-        let props = br#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+        let props = br#"{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
         status(&c.send("PUT", "/v1/cinh:decl/props", &aj, Some(props))?, 204)?;
         stored(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"sec":"C-SECRET","pub":"C-OPEN"}"#))?)?;
         stored(&c.send("PUT", "/v1/cinh/1", &bj, Some(br#"{"x":"1"}"#))?)?;
@@ -5968,7 +6027,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
-        for (facet, body) in [("policy", &br#"{"execute":["public"]}"#[..]), ("props", &br#"[{"name":"n","scope":"shared"}]"#[..])] {
+        for (facet, body) in [("policy", &br#"{"execute":["public"]}"#[..]), ("props", &br#"{"dataProperties":[{"name":"n","scope":"shared"}]}"#[..])] {
             let uri = format!("/v1/conf:cvf/{facet}");
             let g = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
             status(&g, 200)?;
@@ -6191,7 +6250,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 "PUT",
                 "/v1/conf:rdn/props",
                 &hj,
-                Some(br#"[{"name":"body","acl":{"read":["readers:confws/a"]}}]"#),
+                Some(br#"{"dataProperties":[{"name":"body","acl":{"read":["readers:confws/a"]}}]}"#),
             )?,
             400,
         )
@@ -6582,7 +6641,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 "PUT",
                 "/v1/cnar/%7Bid%7D:op/props",
                 &h_json,
-                Some(br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#),
+                Some(br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]}"#),
             )?,
             204,
         )?;
@@ -6614,7 +6673,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 "PUT",
                 "/v1/cnar/%7Bid%7D:op/props",
                 &h_json,
-                Some(br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#),
+                Some(br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]}"#),
             )?,
             204,
         )?;
@@ -6650,7 +6709,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 "PUT",
                 "/v1/cnarv/%7Bid%7D:setter/props",
                 &h_json,
-                Some(br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#),
+                Some(br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#),
             )?,
             204,
         )?;
@@ -6693,7 +6752,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 "PUT",
                 "/v1/confvault/%7Bid%7D:op/props",
                 &h_json,
-                Some(br#"[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#),
+                Some(br#"{"dataProperties":[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#),
             )?,
             204,
         )?;
@@ -6721,7 +6780,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 "PUT",
                 "/v1/confpvault/%7Bid%7D:op/props",
                 &h_json,
-                Some(br#"[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#),
+                Some(br#"{"dataProperties":[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#),
             )?,
             204,
         )?;
@@ -6803,7 +6862,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
                 "PUT",
                 "/v1/confmail/%7Bid%7D:op/props",
                 &h_json,
-                Some(br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]"#),
+                Some(br#"{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}"#),
             )?,
             204,
         )?;
@@ -9790,7 +9849,7 @@ const IDENT_INV_PY: &str = "def invoke(i):\n    return {\"s\": caller.subject(),
 // `sv` names the caller through set-subject; `pw` writes subject() into the same property, which no matcher may honor.
 const IDENT_CLAIM_JS: &str = r#"function invoke(i){ if (i === "pw") { obj.set("for", caller.subject()); } else { obj.setSubject("for"); } return "ok"; }"#;
 const IDENT_CLAIM_PY: &str = "def invoke(i):\n    if i == \"pw\":\n        obj.set(\"for\", caller.subject())\n    else:\n        obj.set_subject(\"for\")\n    return \"ok\"\n";
-const IDENT_CLAIM_PROPS: &[u8] = br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]"#;
+const IDENT_CLAIM_PROPS: &[u8] = br#"{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}"#;
 
 fn ident_src(py: bool, js: &'static str, pys: &'static str) -> &'static str {
     if py { pys } else { js }
