@@ -8824,6 +8824,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_REPLACE_UNITS     12 /* global replace: one result of the loop that builds the output (4,000 to 11,000 fuel: a function replacer is the dearest) */
 #define JS_POLL_CAPTURE_UNITS      3 /* one capture of a regexp result: built by exec (about 1,200 fuel), then read and stored by replace or split (600 to 2,000) */
 #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
+#define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
+#define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
+#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
 #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
@@ -8844,7 +8847,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
 #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
 #define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
-#define JS_POLL_VIRTUAL_STEP_UNITS 2/* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
+#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
 #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
@@ -51161,7 +51164,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     }
     if (rc == 1) {
         /* the result and its captures, built for each match */
-        if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (capture_count - 1) * JS_POLL_CAPTURE_UNITS))
+        if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (capture_count - 1) * JS_POLL_CAPTURE_UNITS +
+                          ((re_flags & LRE_FLAG_INDICES) ? capture_count * JS_POLL_INDICES_UNITS : 0)))
             goto fail;
     }
     if (rc != 1) {
@@ -51232,7 +51236,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                     group_name = JS_NewAtom(ctx, group_name_ptr);
                     if (group_name == JS_ATOM_NULL)
                         goto fail;
-                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS);
+                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS +
+                                             ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS : 0));
                 }
                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
             }
@@ -51971,10 +51976,16 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             string_buffer_concat_value(b, rep_str);
             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
         }
-        /* released here, where the loop pays for it, not in one run at the end */
-        JS_FreeValue(ctx, result);
+    }
+    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released a chunk at a time */
+    for(j = 0; j < results->len; j++) {
+        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
+            goto exception;
+        JS_FreeValue(ctx, results->arr[j]);
         results->arr[j] = JS_UNDEFINED;
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);
     string_buffer_concat(b, sp, nextSourcePosition, sp->len);
     res = string_buffer_end(b);
     goto done1;

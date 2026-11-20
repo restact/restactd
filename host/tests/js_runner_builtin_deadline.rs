@@ -901,7 +901,7 @@ hot_cases! {
     iterator_to_array_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { s[Symbol.iterator]().toArray(); }";
     aggregate_error_of_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { new AggregateError(s); }";
     typed_array_of_wide_string_iterable_in_a_loop => "var o = { [Symbol.iterator]: function () { return '\\u0100'.repeat(102)[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
-    iterator_from_map_entries_in_a_loop =>"var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Array.from(m.entries()); }";
+    iterator_from_map_entries_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Array.from(m.entries()); }";
     iterator_spread_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { [...m]; }";
     iterator_spread_array_entries_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { [...a.entries()]; }";
     set_of_array_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { new Set(a); }";
@@ -912,6 +912,7 @@ hot_cases! {
     weak_set_of_objects_in_a_loop => "var o = []; for (var j = 0; j < 102; j++) o.push({}); for (;;) { new WeakSet(o); }";
     map_group_by_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Map.groupBy(a, function (x) { return x & 7; }); }";
     object_group_by_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Object.groupBy(a, function (x) { return x & 7; }); }";
+    object_group_by_distinct_keys_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { Object.groupBy(a, function (x) { return x; }); }";
     // Small integer keys hashed into a few buckets, so the n-th insert walked a chain as long as the map.
     map_set_of_small_integers_in_a_loop => "for (;;) { var m = new Map(); for (var i = 0; i < 2000; i++) m.set(i, i); }";
     set_of_3000_integers_in_a_loop => "var a = []; for (var j = 0; j < 3000; j++) a.push(j); for (;;) { new Set(a); }";
@@ -940,7 +941,10 @@ hot_cases! {
     regexp_replace_global_named_group_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(?<n>a)/g, '$<n>c'); }";
     regexp_replace_global_forty_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = new RegExp('(a)' + '(x)?'.repeat(39), 'g'); for (;;) { s.replace(re, function () { return 'c'; }); }";
     regexp_replace_global_ten_named_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = /(?<a>a)(?<b>x)?(?<c>x)?(?<d>x)?(?<e>x)?(?<f>x)?(?<g>x)?(?<h>x)?(?<i>x)?(?<j>x)?/g; for (;;) { s.replace(re, function () { return 'c'; }); }";
-    regexp_split_ten_groups_in_a_loop =>"var s = 'ab'.repeat(3000); for (;;) { s.split(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/); }";
+    regexp_split_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.split(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/); }";
+    // With the d flag each capture also builds its [start, end] array (and a named one its indices.groups property).
+    regexp_exec_indices_two_groups_in_a_loop => "var s = 'ab'.repeat(3000), re = /(a)(b)/dg; for (;;) { re.lastIndex = 0; while (re.exec(s) !== null) {} }";
+    regexp_exec_indices_named_groups_in_a_loop => "var s = 'a'.repeat(512), re = new RegExp(Array.from({ length: 64 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'dg'); for (;;) { re.lastIndex = 0; while (re.exec(s) !== null) {} }";
 }
 
 // A pattern of thousands of back-references to a capture of 33 to 64 bytes: each that matches is a step. (A capture of 32

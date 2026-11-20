@@ -32,5 +32,13 @@ function invoke(i) {
   });
   t('long named group name', function () { var nm = long(3000, 'n'); var o = {}; o[nm] = 'V'; var rx = /a/; rx.exec = function () { return { index: 0, 0: 'a', length: 1, groups: o }; }; return ['abc'.replace(rx, '<$<' + nm + '>>'), 'abc'.replace(rx, '$<' + nm)]; });
   t('rope values', function () { var rx = /a/; var r = 'x'.repeat(2000) + 'y'; rx.exec = function () { return { index: 0, 0: 'a', 1: r + r, length: 2 }; }; return [sum('abc'.replace(rx, '$1'))]; });
+  // A custom exec keeps a WeakRef to each result; the replacer asks whether the previous one is alive (replace holds every
+  // result until the output is built).
+  t('weak references to the results', function () {
+    var refs = [], k = 0, log = [], rx = /a/g;
+    rx.exec = function () { if (k >= 4) { k = 0; return null; } var r = { 0: 'a', length: 1, index: k++ }; refs.push(new WeakRef(r)); return r; };
+    var out = 'aaaa'.replace(rx, function (m, pos) { log.push(pos + ':' + (pos > 0 ? (refs[pos - 1].deref() === undefined ? 'gone' : 'alive') : '-')); return 'x'; });
+    return [out, log.join(',')];
+  });
   return LOG.join('\n');
 }

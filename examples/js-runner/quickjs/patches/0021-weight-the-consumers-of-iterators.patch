@@ -30,26 +30,24 @@ Results are unchanged.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 25 ++++++++++++++++++++++++-
- 1 file changed, 24 insertions(+), 1 deletion(-)
+ quickjs.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 94a2ff0..e9d40eb 100644
+index 74e412a..3714c2f 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8841,7 +8841,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -8844,6 +8844,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
--#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 +#define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
 +#define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
 +#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
-+#define JS_POLL_VIRTUAL_STEP_UNITS 2/* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
+ #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
  #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
  #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
- #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
-@@ -17930,6 +17933,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
+@@ -17933,6 +17936,10 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
              goto general_case;
          /* Handle fast arrays explicitly */
          for (i = 0; i < count32; i++) {
@@ -60,7 +58,7 @@ index 94a2ff0..e9d40eb 100644
              if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++,
                                               js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
                  goto exception;
-@@ -17945,6 +17952,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
+@@ -17948,6 +17955,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                  /* value is JS_UNDEFINED */
                  break;
              }
@@ -68,7 +66,7 @@ index 94a2ff0..e9d40eb 100644
              if (JS_DefinePropertyValueUint32(ctx, sp[-3], pos++, value, JS_PROP_C_W_E) < 0)
                  goto exception;
          }
-@@ -42240,6 +42248,7 @@ static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
+@@ -42243,6 +42251,7 @@ static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
              goto exception;
          if (done)
              break; // v is JS_UNDEFINED
@@ -76,7 +74,7 @@ index 94a2ff0..e9d40eb 100644
  
          args[0] = v;
          args[1] = js_int64(idx);
-@@ -42649,6 +42658,7 @@ static JSValue js_object_fromEntries(JSContext *ctx, JSValueConst this_val,
+@@ -42652,6 +42661,7 @@ static JSValue js_object_fromEntries(JSContext *ctx, JSValueConst this_val,
              goto fail;
          if (done)
              break;
@@ -84,7 +82,7 @@ index 94a2ff0..e9d40eb 100644
  
          key = JS_UNDEFINED;
          value = JS_UNDEFINED;
-@@ -43280,6 +43290,7 @@ static JSValue iterator_to_array(JSContext *ctx, JSValueConst items)
+@@ -43283,6 +43293,7 @@ static JSValue iterator_to_array(JSContext *ctx, JSValueConst items)
              goto exception_close;
          if (done)
              break;
@@ -92,7 +90,7 @@ index 94a2ff0..e9d40eb 100644
          if (JS_DefinePropertyValueInt64(ctx, r, k, v,
                                          JS_PROP_C_W_E | JS_PROP_THROW) < 0)
              goto exception_close;
-@@ -43708,6 +43719,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -43711,6 +43722,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
                  if (JS_IsException(v))
                      goto exception_close;
              }
@@ -100,7 +98,7 @@ index 94a2ff0..e9d40eb 100644
              if (JS_DefinePropertyValueInt64(ctx, r, k, v,
                                              JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                  goto exception_close;
-@@ -43729,6 +43741,10 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -43732,6 +43744,10 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
          if (JS_IsException(r))
              goto exception;
          for(k = 0; k < len; k++) {
@@ -111,7 +109,7 @@ index 94a2ff0..e9d40eb 100644
              v = JS_GetPropertyInt64(ctx, arrayLike, k);
              if (JS_IsException(v))
                  goto exception;
-@@ -45759,6 +45775,7 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
+@@ -45762,6 +45778,7 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
          } else {
              JSValueConst args[2];
              JSValue num;
@@ -119,7 +117,7 @@ index 94a2ff0..e9d40eb 100644
              num = js_uint32(idx);
              args[0] = num;
              args[1] = val;
-@@ -46604,6 +46621,7 @@ static JSValue js_iterator_proto_toArray(JSContext *ctx, JSValueConst this_val,
+@@ -46607,6 +46624,7 @@ static JSValue js_iterator_proto_toArray(JSContext *ctx, JSValueConst this_val,
              goto exception;
          if (done)
              break;
@@ -127,7 +125,7 @@ index 94a2ff0..e9d40eb 100644
          if (JS_DefinePropertyValueInt64(ctx, result, idx, item,
                                          JS_PROP_C_W_E | JS_PROP_THROW) < 0)
              goto exception;
-@@ -54789,6 +54807,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -54800,6 +54818,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
                  goto fail;
              if (done)
                  break;
@@ -136,7 +134,7 @@ index 94a2ff0..e9d40eb 100644
              if (is_set) {
                  ret = JS_Call(ctx, adder, obj, 1, vc(&item));
                  if (JS_IsException(ret)) {
-@@ -55289,6 +55309,7 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
+@@ -55300,6 +55320,7 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
              goto exception;
          if (done)
              break; // v is JS_UNDEFINED
@@ -144,7 +142,7 @@ index 94a2ff0..e9d40eb 100644
  
          args[0] = v;
          args[1] = js_int64(idx);
-@@ -55514,6 +55535,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
+@@ -55525,6 +55546,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
          if (it->kind == JS_ITERATOR_KIND_VALUE) {
              return js_dup(args[1]);
          } else {
@@ -152,7 +150,7 @@ index 94a2ff0..e9d40eb 100644
              return js_create_array(ctx, 2, args);
          }
      }
-@@ -63328,6 +63350,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+@@ -63339,6 +63361,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
              goto fail;
          if (done)
              break;
