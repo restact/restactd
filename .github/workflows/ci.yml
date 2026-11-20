@@ -323,6 +323,8 @@ jobs:
         run: make check-calibration-inputs-selftest
       - name: Rust sources are rustfmt-formatted
         run: make fmt-check
+      - name: rustfmt leaves the wasm-runner pair's inputs alone (+ self-test)
+        run: make check-fmt-skips-pair check-fmt-skips-pair-selftest
       - name: image scripts contract static check
         run: make image-check-test
       # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.

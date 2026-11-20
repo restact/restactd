@@ -22,6 +22,7 @@
 //!
 //! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
 //! appended and the run goes on.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
