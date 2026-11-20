@@ -64,18 +64,25 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 | Option | Meaning |
 |---|---|
 | `--kind function\|action` | Left out, the server's default applies. |
-| `--calls ROUTE:VERB` | A verb this one composes. Repeat it or separate the values with commas. |
+| `--calls ROUTE:VERB` | A verb this one composes. Repeat it or separate the values with commas; the client percent-encodes each entry and joins them with a raw comma. A comma always separates two entries here, so an entry that holds a comma (sent as `%2C`) has to be deployed with `POST /v1/modules` directly or through `restact mcp`. |
+| `--requires TOKEN,...` | Feature tokens the verb needs. Repeat it or separate the values with commas. A token the server does not advertise is refused with `501`. A redeploy without `--update` that leaves the flag out clears the list on the server, so repeat it to keep it (`--update` keeps it); `--requires ''` clears it explicitly. Not allowed with `--update`. |
 | `--produces TYPE`, `--description TEXT` | The output media type, and a description for people and models. |
 | `--input-schema FILE`, `--output-schema FILE` | A JSON Schema file for the verb's input or output, sent compact as `input_schema`/`output_schema`. The file is read and parsed first (subject to `--max-bytes`; not JSON is exit 2). A server that does not advertise `verb-schemas` is refused with exit 3. Not allowed with `--update`. |
 | `--exec public\|owner` | Who may invoke the verb. The default is `owner`. |
 | `--deny CAP` | Withhold a capability: `object`, `compose`, `event` or `llm`. Repeatable. |
 | `--fuel N`, `--mem-mb N`, `--wall-ms N` | Per-call limits. |
-| `--runs-as owner` | Run with the owner's authority. |
+| `--runs-as owner\|caller` | Run with the owner's authority, or the caller's (the default). |
+| `--http` | Declare an HTTP-shaped verb. The server must advertise `verb-http-handler`, else exit 3 naming it. |
+| `--request-header NAME` | A request header the HTTP verb reads. Repeat it; sent as one comma list. Needs `--http`. |
+| `--http-produces TYPE` | A media type the HTTP verb answers in. One per flag, repeatable; sent as one comma list. Needs `--http`. |
+| `--redirects none\|same-origin\|listed-origins` | Where the HTTP verb may redirect. Needs `--http`. |
 | `--lib FILE` | Put a library file in front of a `.js` or `.py` source. Repeatable; each file is followed by a newline. |
 | `--update` | Replace the code of an existing verb. |
 | `--create-only` | Fail with `412` if the verb already exists. The server must advertise `verb-conditional-requests`. |
 
-`--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--runs-as`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written.
+`--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--redirects`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written. A deploy that returns `warnings` prints each as a `warning:` line on stderr (not with `--json`, whose `result` carries them).
+
+A deploy sends its options in the request target, and a target over 65,534 bytes (the host address counts) is refused before the deploy is sent, with exit 2. The message gives the size and names the largest field, usually `input_schema` or `output_schema`; shorten that field. Each byte outside `A-Z a-z 0-9 . _ ~ -` counts three once encoded.
 
 ### Call
 
@@ -85,7 +92,15 @@ restact call notes/todo:save --input '{"text":"call Sam"}'
 restact call greeter:hello -o greeting.txt
 ```
 
-The method comes from the server's discovery document, matched against the route the way a client would. When discovery gives the route no single kind, the command stops with exit 2 and asks for `--get` or `--post`. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers, and `-o FILE` writes the response body to a file.
+The method comes from the server's discovery document, matched against the route the way a client would. A host lists a verb in discovery only to a caller who may read or invoke it, so a route missing from the listing may still be deployed. For such a route the command sends a credential-free `OPTIONS` and reads `Allow`: `GET` means a function and `POST` an action, and the call then goes out with your token, so a caller who may not use the verb gets the host's own 401 or 403 (exit 4). A 404 to the probe is a not-found failure (exit 1). When the probe gives no single kind (a 405, 501 or an `Allow` naming both) or discovery lists the route with conflicting kinds, the command stops with exit 2 and asks for `--get` or `--post`; either flag skips the probe. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers (a `--header` for either alongside its flag is refused with exit 2), and `-o FILE` writes the response body to a file.
+
+`--header NAME=VALUE` (repeatable) sends a request header. When discovery lists the verb, only the names its `httpVerb.requestHeaders` declares are accepted (any letter case); another name is refused with exit 2, naming the declared list, and nothing is sent. `--get` and `--post` do not change that. For a verb discovery does not list, the header is sent as given. `Authorization`, `Proxy-Authorization` and `Cookie` are refused locally (exit 2): the command sends its own token. So are the framing fields `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `TE`, `Upgrade`, `Expect` and `Trailer`, and a name given twice, since each field goes out once. `--header content-type=...` replaces the type the input implies; `--header accept` or `--header idempotency-key` together with `--accept` or `--idempotency-key` is exit 2 naming both.
+
+A `201`, or a `302` from a function or a `303` from an action whose discovery entry has `httpVerb` with `redirects` other than `none`, carrying a `Location`, is a success (exit 0): the `Location` goes to stderr as `Location: ...`, and `--json` adds a `location` member. The command never follows it. A `302` or `303` without a `Location`, or from any other verb, is still exit 1. The entry is read after the answer arrives, so `--get`, `--post` and `--header` change nothing about the outcome.
+
+Whose error a failed call is: the verb's own only when discovery gives the verb an `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422, and the response's media type is in `httpVerb.produces`. Then stderr reads `the verb answered NNN: <body>`, with the body cut at 1024 characters and marked `(truncated)`; in `--json` the same text is the error's `message` and there is no `problem` member. Any other failure, such as a proxy's `502` or the host's own `401`, keeps its `HTTP NNN` text.
+
+When the server answers a `get` or `list` accessor deploy with a `Restact-Warning` header (its `execute` policy is narrower than the read it fronts, which does not make it a read boundary), the command prints a `warning:` line on stderr; stdout and the exit status are unchanged. With `--json`, the document gains a `warnings` array of `{"code": "accessor-read-boundary", "verb": "get"|"list", "target": "object"|"instance"}`. Only members the client knows are kept, rebuilt from fixed text. `restact put` prints the same line for a verb policy write, such as `restact put 'notes/{id}:get/policy'`. See [HTTP API](http-api.md#deploy-a-verb).
 
 When stdout is piped or redirected, the response body goes out byte for byte, with no newline added. On a terminal, control characters are replaced, a newline is added if the body lacks one, and a binary body is refused unless you give `-o`.
 
@@ -98,11 +113,11 @@ restact ls objects --prefix notes/ --limit 20
 restact rm notes/x --yes
 ```
 
-`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. `ls objects --prefix` needs the server to advertise `object-listing-prefix`, and `--filter` needs `object-query`.
+`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. `ls objects` needs the server to advertise `object-listing`, `--prefix` also needs `object-listing-prefix`, and `--filter` needs `object-query`; otherwise the command exits 3.
 
 ## Choosing the server
 
-The target comes from the first of these that is set:
+The target is a base URL and may carry a path prefix. It comes from the first of these that is set:
 
 1. `--url`
 2. `--context`
@@ -152,6 +167,10 @@ To make an HS256 token for a server you operate, use `restactd token mint` (see 
 restactd token mint --sub alice --ttl 1h | restact context add local --url http://127.0.0.1:8080 --token-stdin
 ```
 
+## The server's identity-key command
+
+`restactd identity-key create [--replace]` is a `restactd` command, not a `restact` one: it makes the store's pairwise-identity key offline and never prints it. Exit codes: `0` created or replaced, `1` a key id is recorded but the key is gone (or an interrupted restore), `2` usage or no store, `3` a key is already present, `6` a server holds the data directory. `restactd identity-key mode <pairwise|real>` records the identity mode the store's data is read under, offline; exit codes: `0` switched, `1` pairwise with no key (run `create` first), `2` usage or no store, `3` already in that mode, `6` a server holds the data directory. Every identifier verbs read changes. See [The identity key](operate/storage.md#the-identity-key).
+
 ## Exit codes
 
 | Code | Meaning |
@@ -172,7 +191,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 
 | Variable | Meaning |
 |---|---|
-| `RESTACT_URL` | Server URL, below `--url` and `--context` in precedence. A target set this way gets no stored token. |
+| `RESTACT_URL` | Server base URL, which may carry a path (`https://h.example/restact`). Below `--url` and `--context` in precedence. A target set this way gets no stored token. |
 | `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. |
 | `RESTACT_CONTEXT` | Context name, below `--url`, `--context` and `RESTACT_URL`. |
 | `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
@@ -182,9 +201,9 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 
 ## restact mcp
 
-`restact mcp` runs the MCP bridge: it serves MCP over stdio, or Streamable HTTP when `RESTACT_MCP_LISTEN` is set, and turns a REST:ACT server's verbs into MCP tools. It takes `--url` and `--context` like every other command. When `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS` are unset, the bridge uses the selected context's URL and its stored token. Under `RESTACT_MCP_LISTEN` the context supplies the URL only, because a token there would become the identity of every client that connects without its own. Every other `RESTACT_MCP_*` setting is described in the [bridge README](../cli/docs/mcp/README.md).
+`restact mcp` runs the MCP bridge: it serves MCP over stdio, or Streamable HTTP when `RESTACT_MCP_LISTEN` is set, and turns a REST:ACT server's verbs into MCP tools. It takes `--url` and `--context` like every other command. When `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS` are unset, the bridge uses the selected context's URL and its stored token. Under `RESTACT_MCP_LISTEN` the context supplies the URL only, because a token there would become the identity of every client that connects without its own. A listener is reachable by every local user and process, so `RESTACT_MCP_LISTEN` with `RESTACT_MCP_FILE_ROOT` or a fallback token (`RESTACT_MCP_BEARER`) refuses to start unless `RESTACT_MCP_ALLOW_SHARED_LISTENER` is on. Every other `RESTACT_MCP_*` setting is described in the [bridge README](../cli/docs/mcp/README.md).
 
-The bridge checks its configuration before it serves anything. A bad target URL, listen address, number, switch or local OpenAPI file exits 2 with nothing on stdout, and a message that never repeats a credential. The five switches (`RESTACT_MCP_ALLOW_PLAINTEXT`, `RESTACT_MCP_ALLOW_DEPLOY`, `RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS`) take `1`, `true`, `on` or `yes` to turn on and `0`, `false`, `off` or `no` to turn off, in any case; any other value is an error. `RESTACT_MCP_FILE_ROOT` is not checked at startup.
+The bridge checks its configuration before it serves anything. A bad target URL, listen address, number, switch or local OpenAPI file exits 2 with nothing on stdout, and a message that never repeats a credential. The six switches (`RESTACT_MCP_ALLOW_SHARED_LISTENER`, `RESTACT_MCP_ALLOW_PLAINTEXT`, `RESTACT_MCP_ALLOW_DEPLOY`, `RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS`) take `1`, `true`, `on` or `yes` to turn on and `0`, `false`, `off` or `no` to turn off, in any case; any other value is an error. `RESTACT_MCP_FILE_ROOT` is not checked at startup.
 
 Each log and warning line the bridge writes to stderr starts with `restact mcp:`. A bridge refusal prints `restact mcp: <reason>` and exits with the CLI's usual code, like every other command. The bridge ignores the global `--json`, `--timeout` and `--max-bytes`: stdout is the MCP wire, and `RESTACT_MCP_REQUEST_TIMEOUT_SECS` sets the request timeout.
 

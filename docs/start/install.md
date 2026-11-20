@@ -26,8 +26,9 @@ The host comes in two flavours. `restactd` is the default: it keeps data in memo
 | `restactd-full-vVERSION-TARGET.tar.gz` | The host with PostgreSQL, OpenBao and OpenTelemetry. |
 | `restact-vVERSION-TARGET.tar.gz` | The `restact` client and its MCP bridge. |
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
-| `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components alone. The host archives already contain them. |
-| `checksums.txt` | SHA-256 of every archive above. |
+| `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components, which the host archives also contain, and the wasm-runner pair, which they do not. |
+| `restactd-docs-vVERSION.tar.gz` | These docs as static files, built for restact.org/docs. A `.sha256` file sits beside it. |
+| `checksums.txt` | SHA-256 of every file above. |
 
 ### Verify
 
@@ -71,6 +72,20 @@ restactd-v0.1.0-x86_64-unknown-linux-gnu/
   share/restactd/runners/SHA256SUMS
 ```
 
+The runners tarball unpacks to the same `share/restactd/runners/` layout, with one more directory for hosts that embed the wasm-runner (restactd itself does not load it):
+
+```text
+share/restactd/runners/js_runner.wasm
+share/restactd/runners/py_runner.wasm
+share/restactd/runners/SHA256SUMS
+share/restactd/runners/wasm-runner/wasm_compiler.wasm
+share/restactd/runners/wasm-runner/wasm_runner.wasm
+share/restactd/runners/wasm-runner/wasm-runner.json
+share/restactd/runners/wasm-runner/SHA256SUMS
+```
+
+The wasm-runner's files, their checksums and how a host pins them are in [The wasm-runner](../reference/wasm-runner.md).
+
 The host finds the runners by their place next to the binary: a `restactd` in `bin/` looks in the sibling `share/restactd/runners/`, so the JavaScript and Python tiers work from the unpacked directory without any setting. If you copy the binary somewhere else, copy `share/` with it and keep the two side by side, for example `/usr/local/bin/restactd` and `/usr/local/share/restactd/`. The runner variables are in [Configuration](../configuration.md).
 
 A release build reports its version number as the first line on stdout, in place of the `dev` a source build prints. `restactd --version` prints that line without starting the server.
@@ -99,14 +114,16 @@ Releases publish two images to `ghcr.io/stackumi/restactd`:
 A release candidate gets only the exact `VERSION` and `VERSION-full` tags. Run one:
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/stackumi/restactd:$VERSION
 ```
+
+The container listens on `0.0.0.0` inside it, so with no authentication configured it refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` is set. That is fine for trying it on your own machine. Anywhere else, set `RESTACT_JWT_SECRET` instead (see [Configuration](../configuration.md)).
 
 For production, pin the image by digest rather than by tag. The digests are listed in each release's notes, and you can read one from the registry:
 
 ```sh
 docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd@sha256:<digest>
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_JWT_SECRET="$SECRET" ghcr.io/stackumi/restactd@sha256:<digest>
 ```
 
 The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
@@ -121,7 +138,8 @@ You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and networ
 git clone https://github.com/stackumi/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
-cargo install cargo-component --locked   # builds the JavaScript runner; compiles from source
+# cargo-component builds the JavaScript runner; it compiles from source
+cargo install cargo-component --locked --version 0.21.1
 make build-js-runner                     # the JavaScript verb tier
 cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
@@ -155,7 +173,7 @@ Without them the server still starts. It omits a language tier whose runner is m
 | Everything | `make build-all` | Host, example verbs and both runners. |
 | The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
 
-`./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools`, `cargo-component`, `wac` and `wkg`, and the repository's git hooks. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
+`./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools` and `cargo-component` at their pinned versions, the repository's git hooks, and the gate tools through mise (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint and zizmor). It also checks that PyYAML and jsonschema are importable. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
 
 If you use [mise](https://mise.jdx.dev), `mise.toml` in the repository pins the same toolchain.
 
@@ -190,7 +208,7 @@ make docker-run        # serves http://127.0.0.1:8080 until Ctrl-C
 
 Things to know about the image:
 
-- It listens on `0.0.0.0:8080` inside the container, and `make docker-run` publishes that port on `127.0.0.1` only. `PORT=0.0.0.0:8080 make docker-run` publishes it on every interface, which serves an unauthenticated server to your network unless you configure authentication.
+- It listens on `0.0.0.0:8080` inside the container, and `make docker-run` publishes that port on `127.0.0.1` only. The image has no authentication, so `make docker-run` passes `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` only while it publishes on loopback: `PORT=0.0.0.0:8080 make docker-run` is refused at boot rather than serving an unauthenticated host to your network. To expose it, run `docker run` with `RESTACT_JWT_SECRET` (see [Run with Docker](../operate/docker.md)).
 - It persists to the `/data` volume. `make docker-run` mounts the named volume `restact-data` there, so data survives restarts.
 - It answers only to the `Host` names `localhost`, `127.0.0.1` and `[::1]` until you set `RESTACT_ALLOWED_HOSTS` to the names your clients use.
 - It has a health check that calls `/healthz` every 30 seconds.

@@ -2,24 +2,31 @@
 //! PostgreSQL (ADR-0050) — cross-node idempotency single-flight, async operations,
 //! and cumulative quota.
 //!
-//! The `SharedState` trait is infallible by design (it mirrors the in-memory
-//! contract, which cannot fail). The PostgreSQL impl can hit a DB error; it degrades
-//! gracefully — logged, then a SAFE default chosen per seam by its risk:
-//! `idem_claim` fails **closed** (`InProgress` → the HTTP layer 409s and the client
-//! retries; review SEC-H3 — a refusal beats letting a transient blip during a
-//! double-submit run BOTH side-effecting actions), `op_create` fails closed
-//! (`Saturated`), and reads (`op_get`/`op_list`) return empty. Quota
-//! ([`PgQuotaStore`]) fails **open** — the cumulative circuit breaker opens on a DB
-//! blip rather than blocking everyone (a soft cap, not a hard gate).
+//! The `SharedState` trait mirrors the in-memory contract, which cannot fail, so every
+//! seam but `op_list` is infallible. The PostgreSQL impl can hit a DB error; it logs it
+//! and chooses a SAFE outcome per seam by its risk: `idem_claim` fails **closed**
+//! (`InProgress` → the HTTP layer 409s and the client retries; review SEC-H3 — a
+//! refusal beats letting a transient blip during a double-submit run BOTH
+//! side-effecting actions), `op_create` fails closed (`Saturated`), `op_get` returns
+//! none, and `op_list` returns the error (the HTTP layer answers 503, since an empty
+//! list would claim the caller has no operations). Quota ([`PgQuotaStore`]) fails
+//! **open** — the cumulative circuit breaker opens on a DB blip rather than blocking
+//! everyone (a soft cap, not a hard gate).
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::invoke::random_op_suffix;
 use crate::quota::QuotaStore;
 use crate::shared_state::{IdemOutcome, OpCreate, OperationView, SharedState, MAX_OPERATIONS};
 use crate::store::sha256_hex;
+use crate::sync::LockExt;
+use crate::webhook_replay::{
+    FullScope, HolderToken, NearFull, OwnerTag, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
+};
 
 use super::{to_io, PgBackend};
 
@@ -28,17 +35,150 @@ type OpRow = (bool, Option<Vec<u8>>, Option<serde_json::Value>);
 /// The same, prefixed with the id (the listing query).
 type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>);
 
+/// The class key of `op_create`'s per-owner advisory lock (`pg_advisory_xact_lock(class,
+/// hashtext(owner))`). The two-key space never overlaps the single-key locks the coordinator,
+/// grants and the prune leader take.
+const OP_CREATE_LOCK_CLASS: i32 = 0x6f70_6331;
+
 pub struct PgSharedState {
     backend: Arc<PgBackend>,
     /// Node-local monotonic prefix for operation ids; the random suffix makes the id
     /// globally unique across nodes even though the counter resets per process.
     op_counter: AtomicU64,
+    replay: ReplayState,
 }
 
-impl PgSharedState {
-    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend, op_counter: AtomicU64::new(0) }
+/// This node's replay-guard configuration and its cached counts. The counts are refreshed from the
+/// table at most every `count_refresh_secs`; claims this node made since are added on top.
+struct ReplayState {
+    cfg: ReplayConfig,
+    counts: Mutex<ReplayCounts>,
+}
+
+#[derive(Default)]
+struct ReplayCounts {
+    host: Option<CachedCount>,
+    owners: HashMap<OwnerTag, CachedCount>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedCount {
+    at: Instant,
+    /// The table's count at `at`.
+    base: usize,
+    /// Claims this node made since, less its releases.
+    mine: usize,
+}
+
+impl CachedCount {
+    fn total(&self) -> usize {
+        self.base + self.mine
     }
+}
+
+/// Owners tracked in the count cache before it is dropped and refilled.
+const MAX_CACHED_OWNERS: usize = 4096;
+
+impl PgSharedState {
+    #[cfg(test)]
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
+        use crate::webhook_replay::{ReplayCaps, DEFAULT_HOST_CAP};
+        let caps = ReplayCaps { host: DEFAULT_HOST_CAP, per_owner: Some(DEFAULT_HOST_CAP / 4) };
+        Self::with_replay(backend, ReplayConfig { caps, lease_secs: 95, count_refresh_secs: 10 })
+    }
+
+    /// A node with its own caps, lease and count refresh, for the replay guard.
+    pub(crate) fn with_replay(backend: Arc<PgBackend>, cfg: ReplayConfig) -> Self {
+        Self { backend, op_counter: AtomicU64::new(0), replay: ReplayState { cfg, counts: Mutex::new(ReplayCounts::default()) } }
+    }
+
+    fn replay_error(&self, op: &str, e: &io::Error) {
+        tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard {op} failed err={e}");
+    }
+
+    /// The table's count of live identities (accepted and unexpired, or pending), for the host (`owner` `None`) or one owner.
+    fn count_now(&self, owner: Option<OwnerTag>) -> io::Result<usize> {
+        let pool = self.backend.pool();
+        let n: i64 = self.backend.block(async move {
+            let q = match owner {
+                None => sqlx::query_scalar("SELECT count(*) FROM webhook_replay WHERE (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)"),
+                Some(o) => sqlx::query_scalar(
+                    "SELECT count(*) FROM webhook_replay WHERE owner = $1 AND (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)",
+                )
+                .bind(o.to_vec()),
+            };
+            q.fetch_one(&pool).await.map_err(to_io)
+        })?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// The cached count for the host or `owner`, re-read when older than the refresh interval.
+    fn cached_count(&self, owner: Option<OwnerTag>) -> io::Result<usize> {
+        let ttl = Duration::from_secs(self.replay.cfg.count_refresh_secs);
+        {
+            let c = self.replay.counts.lock_safe();
+            let hit = match owner {
+                None => c.host,
+                Some(o) => c.owners.get(&o).copied(),
+            };
+            if let Some(h) = hit.filter(|h| h.at.elapsed() < ttl) {
+                return Ok(h.total());
+            }
+        }
+        let base = self.count_now(owner)?;
+        let fresh = CachedCount { at: Instant::now(), base, mine: 0 };
+        let mut c = self.replay.counts.lock_safe();
+        match owner {
+            None => c.host = Some(fresh),
+            Some(o) => {
+                if c.owners.len() >= MAX_CACHED_OWNERS {
+                    c.owners.clear();
+                }
+                c.owners.insert(o, fresh);
+            }
+        }
+        Ok(base)
+    }
+
+    /// Add `delta` (+1 for a claim, -1 for a release) to this node's tally beside the cached counts.
+    fn bump_counts(&self, owner: &OwnerTag, claimed: bool) {
+        let mut c = self.replay.counts.lock_safe();
+        let step = |n: &mut CachedCount| n.mine = if claimed { n.mine + 1 } else { n.mine.saturating_sub(1) };
+        if let Some(h) = c.host.as_mut() {
+            step(h);
+        }
+        if let Some(o) = c.owners.get_mut(owner) {
+            step(o);
+        }
+    }
+}
+
+/// The claim statement. `$1` id, `$2` owner, `$3` holder, `$4` retain-until (or NULL), `$5` retain-for
+/// seconds, `$6` lease seconds, `$7` whether a cap forbids a new identity. It inserts, or takes over a row
+/// that expired or whose claim lapsed, and reports what the table held.
+const CLAIM_SQL: &str = "\
+    WITH t AS (SELECT extract(epoch FROM now())::bigint AS secs), \
+    ins AS ( \
+        INSERT INTO webhook_replay (id, owner, holder, state, retain_until, retain_for, claimed_at, lapse_at) \
+        SELECT $1, $2, $3, 'pending', COALESCE($4::bigint, t.secs + $5::bigint), CASE WHEN $4::bigint IS NULL THEN $5::bigint END, t.secs, \
+               now() + make_interval(secs => $6::bigint::float8) \
+        FROM t WHERE NOT $7 \
+        ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, holder = EXCLUDED.holder, state = 'pending', \
+            retain_until = EXCLUDED.retain_until, retain_for = EXCLUDED.retain_for, claimed_at = EXCLUDED.claimed_at, lapse_at = EXCLUDED.lapse_at \
+        WHERE (webhook_replay.state = 'accepted' AND webhook_replay.retain_until < (SELECT secs FROM t)) \
+           OR (webhook_replay.state = 'pending' AND COALESCE(webhook_replay.lapse_at < now(), false)) \
+        RETURNING 1 \
+    ) \
+    SELECT EXISTS (SELECT 1 FROM ins), \
+           (SELECT w.state FROM webhook_replay w WHERE w.id = $1 \
+             AND ((w.state = 'accepted' AND w.retain_until >= (SELECT secs FROM t)) \
+               OR (w.state = 'pending' AND NOT COALESCE(w.lapse_at < now(), false))))";
+
+/// What a claim found: it won, an identity is live in this state, or nothing is there to claim.
+enum ClaimRow {
+    Won,
+    Live(String),
+    Absent,
 }
 
 /// The owner column of an idempotency row, derived from the ck ("principal\0route\0
@@ -157,25 +297,61 @@ impl SharedState for PgSharedState {
         let id_s = id.clone();
         let now = crate::store::now_unix() as i64;
         let r: io::Result<bool> = self.backend.block(async move {
-            // Bound the in-flight set PER TENANT, atomically (review SEC-H4/P-H3): the
-            // count + insert are ONE statement (no TOCTOU overshoot), and the count is
-            // scoped to `owner` so one tenant flooding async ops cannot deny them to
-            // every OTHER tenant cluster-wide (the `operations_inflight` partial index
-            // keeps the per-owner count cheap). The table is otherwise pruned by a
-            // background job (ADR-0050). `rows_affected() == 0` → at the cap → Saturated.
+            // One owner's creates run one at a time across nodes: the transaction takes a
+            // per-owner advisory lock (the two-key space under OP_CREATE_LOCK_CLASS, apart
+            // from the single-key locks the coordinator, grants and prune take) before the
+            // statement below starts, so its snapshot sees every earlier create for that
+            // owner. Without it, READ COMMITTED creators racing at the bound each count
+            // the same rows and all insert.
+            //
+            // The insert is refused (no row) once `owner` holds MAX_OPERATIONS in-flight
+            // operations (the `operations_inflight` partial index keeps that count cheap),
+            // so a tenant flooding async ops cannot deny them to any other tenant. An
+            // accepted insert also deletes the owner's SETTLED operations beyond the newest
+            // MAX_OPERATIONS (`created_at DESC, id DESC`), the way the in-process table
+            // evicts its oldest settled entry; an in-flight row is never deleted. An owner
+            // therefore holds at most 2 * MAX_OPERATIONS rows: settling converts a row
+            // without adding one, and only an accepted create adds one.
+            //
+            // The eviction ranks the owner's settled rows without locking them (holders do not
+            // change the rank), then locks only the rows past the newest MAX_OPERATIONS, with
+            // SKIP LOCKED so it never waits on, or deadlocks with, the leader's retention prune,
+            // which deletes overlapping settled rows. A target the prune holds is skipped: the
+            // prune deletes it when it commits; if the prune rolls back, the owner's next accepted
+            // create or the next prune tick removes it.
+            // In that window an owner can hold more than 2 * MAX_OPERATIONS rows, and `op_list`
+            // answers an error (see its backstop) rather than a short list.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+                .bind(OP_CREATE_LOCK_CLASS)
+                .bind(&owner_s)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
             let inserted = sqlx::query(
-                "INSERT INTO operations (id, owner, created_at) \
-                 SELECT $1, $2, $3 \
-                 WHERE (SELECT count(*) FROM operations WHERE owner = $2 AND NOT done) < $4",
+                "WITH ins AS ( \
+                   INSERT INTO operations (id, owner, created_at) \
+                   SELECT $1, $2, $3 \
+                   WHERE (SELECT count(*) FROM operations WHERE owner = $2 AND NOT done) < $4 \
+                   RETURNING id), \
+                 ev AS ( \
+                   DELETE FROM operations WHERE owner = $2 AND done AND EXISTS (SELECT 1 FROM ins) \
+                   AND id IN (SELECT id FROM operations WHERE id IN \
+                              (SELECT id FROM operations WHERE owner = $2 AND done \
+                               ORDER BY created_at DESC, id DESC OFFSET $4) \
+                              FOR UPDATE SKIP LOCKED) \
+                   RETURNING 1) \
+                 SELECT id FROM ins",
             )
             .bind(&id_s)
             .bind(&owner_s)
             .bind(now)
             .bind(MAX_OPERATIONS as i64)
-            .execute(&pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(to_io)?
-            .rows_affected();
+            .len();
+            tx.commit().await.map_err(to_io)?;
             Ok(inserted == 1)
         });
         match r {
@@ -252,11 +428,12 @@ impl SharedState for PgSharedState {
         let pool = self.backend.pool();
         let id_s = id.to_string();
         let owner_s = owner.to_string();
-        let err = serde_json::json!({
-            "restact_code": "cancelled",
-            "title": "operation cancellation requested",
-            "status": 200,
-        });
+        let err = crate::http_util::problem_value(
+            axum::http::StatusCode::OK,
+            "cancelled",
+            "operation cancellation requested".into(),
+            id,
+        );
         let r: io::Result<Option<OperationView>> = self.backend.block(async move {
             // Cancel a not-yet-done op (owner-scoped), returning the post-cancel view.
             let updated: Option<OpRow> = sqlx::query_as(
@@ -296,36 +473,42 @@ impl SharedState for PgSharedState {
         })
     }
 
-    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)> {
+    fn op_list(&self, owner: &str) -> io::Result<Vec<(String, OperationView)>> {
         let pool = self.backend.pool();
         let owner_s = owner.to_string();
         let r: io::Result<Vec<(String, OperationView)>> = self.backend.block(async move {
-            // Oldest-first (insertion order ≈ created_at, id as the tiebreaker). Bounded
-            // by MAX_OPERATIONS so a busy tenant's `GET /operations` stays in line with
-            // the in-process ≤1024 — settled rows linger between prune ticks, so without
-            // a LIMIT the list (and its scan + serialize cost) could grow far past it.
-            let rows: Vec<OpListRow> =
-                sqlx::query_as(
-                    "SELECT id, done, result, error FROM operations \
-                     WHERE owner = $1 ORDER BY created_at, id LIMIT $2",
-                )
-                .bind(&owner_s)
-                .bind(MAX_OPERATIONS as i64)
-                .fetch_all(&pool)
-                .await
-                .map_err(to_io)?;
+            // Oldest-first (`created_at`, then id). `op_create` keeps an owner at most
+            // 2 * MAX_OPERATIONS rows (at most MAX_OPERATIONS in flight), so the list is
+            // complete. The LIMIT is only a backstop one row past that ceiling: hitting
+            // it is an error, never a silently short list. The ceiling can be passed
+            // briefly: an eviction skips rows the retention prune holds (all older than the
+            // retention and settled), and they remain visible until the prune commits, or
+            // until the next create after a rolled-back prune. The list then errors until then.
+            let cap = 2 * MAX_OPERATIONS;
+            let rows: Vec<OpListRow> = sqlx::query_as(
+                "SELECT id, done, result, error FROM operations \
+                 WHERE owner = $1 ORDER BY created_at, id LIMIT $2",
+            )
+            .bind(&owner_s)
+            .bind(cap as i64 + 1)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
+            if rows.len() > cap {
+                return Err(io::Error::other(format!("owner holds more than {cap} operations")));
+            }
             Ok(rows
                 .into_iter()
                 .map(|(id, done, result, error)| (id, OperationView { done, result, error }))
                 .collect())
         });
-        r.unwrap_or_else(|e| {
+        if let Err(e) = &r {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "warning: async-op list failed: {e}"
             );
-            Vec::new()
-        })
+        }
+        r
     }
 
     fn reset(&self) {
@@ -342,33 +525,205 @@ impl SharedState for PgSharedState {
             );
         }
     }
+
+    // The replay guard fails closed: a database error answers `InFlight` (a 409 the sender retries), never a claim.
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
+        let Some(token) = HolderToken::random() else {
+            tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard: the system random source failed; refusing the claim");
+            return WebhookClaim::Full(FullScope::Host);
+        };
+        let caps = self.replay.cfg.caps;
+        let counts = self.cached_count(None).and_then(|h| match caps.per_owner {
+            Some(_) => self.cached_count(Some(*owner)).map(|o| (h, o)),
+            None => Ok((h, 0)),
+        });
+        let (host_n, owner_n) = match counts {
+            Ok(c) => c,
+            Err(e) => {
+                self.replay_error("count", &e);
+                return WebhookClaim::InFlight;
+            }
+        };
+        let host_full = host_n >= caps.host;
+        let owner_full = caps.per_owner.is_some_and(|c| owner_n >= c);
+        let (until, for_secs) = match retention {
+            Retention::Until(t) => (Some(t.min(i64::MAX as u64) as i64), 0i64),
+            Retention::For(s) => (None, s.min(i64::MAX as u64 / 2) as i64),
+        };
+        for _ in 0..3 {
+            let (pool, id_b, owner_b, holder_b) = (self.backend.pool(), id.to_vec(), owner.to_vec(), token.as_bytes().to_vec());
+            let lease = self.replay.cfg.lease_secs.min(i64::MAX as u64 / 2) as i64;
+            let full = host_full || owner_full;
+            let row: io::Result<ClaimRow> = self.backend.block(async move {
+                let (won, live): (bool, Option<String>) = sqlx::query_as(CLAIM_SQL)
+                    .bind(id_b)
+                    .bind(owner_b)
+                    .bind(holder_b)
+                    .bind(until)
+                    .bind(for_secs)
+                    .bind(lease)
+                    .bind(full)
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
+                Ok(match (won, live) {
+                    (true, _) => ClaimRow::Won,
+                    (false, Some(state)) => ClaimRow::Live(state),
+                    (false, None) => ClaimRow::Absent,
+                })
+            });
+            match row {
+                Ok(ClaimRow::Won) => {
+                    self.bump_counts(owner, true);
+                    if let Some(cap) = caps.per_owner {
+                        let after = owner_n + 1;
+                        if after.saturating_mul(5) >= cap.saturating_mul(4) && owner_n.saturating_mul(5) < cap.saturating_mul(4) {
+                            crate::webhook_replay::audit_near_full(&NearFull { owner: *owner, count: after, cap });
+                        }
+                    }
+                    return WebhookClaim::Claimed(token);
+                }
+                Ok(ClaimRow::Live(state)) if state == "accepted" => return WebhookClaim::Accepted,
+                Ok(ClaimRow::Live(_)) => return WebhookClaim::InFlight,
+                Ok(ClaimRow::Absent) if full => {
+                    return WebhookClaim::Full(if owner_full { FullScope::Owner } else { FullScope::Host });
+                }
+                // The row went between the insert and the read (a prune or a release); claim again.
+                Ok(ClaimRow::Absent) => {}
+                Err(e) => {
+                    self.replay_error("claim", &e);
+                    return WebhookClaim::InFlight;
+                }
+            }
+        }
+        WebhookClaim::InFlight
+    }
+
+    fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let lease = self.replay.cfg.lease_secs.min(i64::MAX as u64 / 2) as i64;
+        let r: io::Result<WebhookStart> = self.backend.block(async move {
+            let done = sqlx::query(
+                "UPDATE webhook_replay SET lapse_at = now() + make_interval(secs => $3::bigint::float8) \
+                 WHERE id = $1 AND holder = $2 AND state = 'pending'",
+            )
+            .bind(&id_b)
+            .bind(&holder_b)
+            .bind(lease)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            if done.rows_affected() > 0 {
+                return Ok(WebhookStart::Run);
+            }
+            // The claim was lost; answer as a claim would now.
+            let state: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM webhook_replay WHERE id = $1 AND (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)",
+            )
+            .bind(&id_b)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(match state.as_deref() {
+                Some("accepted") => WebhookStart::Accepted,
+                _ => WebhookStart::InFlight,
+            })
+        });
+        r.unwrap_or_else(|e| {
+            self.replay_error("start", &e);
+            WebhookStart::InFlight
+        })
+    }
+
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query(
+                "UPDATE webhook_replay SET state = 'accepted', lapse_at = NULL, \
+                 retain_until = CASE WHEN retain_for IS NULL THEN retain_until \
+                                     ELSE extract(epoch FROM now())::bigint + retain_for END \
+                 WHERE id = $1 AND holder = $2 AND state = 'pending'",
+            )
+            .bind(id_b)
+            .bind(holder_b)
+            .execute(&pool)
+            .await
+            .map(|d| d.rows_affected() > 0)
+            .map_err(to_io)
+        });
+        match r {
+            Ok(true) => true,
+            Ok(false) => {
+                crate::webhook_replay::audit_claim_lost("accept");
+                false
+            }
+            Err(e) => {
+                self.replay_error("accept", &e);
+                false
+            }
+        }
+    }
+
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query("DELETE FROM webhook_replay WHERE id = $1 AND holder = $2 AND state = 'pending' RETURNING owner")
+                .bind(id_b)
+                .bind(holder_b)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)
+        });
+        match r {
+            Ok(Some(row)) => {
+                use sqlx::Row;
+                if let Some(owner) = row.try_get::<Vec<u8>, _>(0).ok().and_then(|o| OwnerTag::try_from(o).ok()) {
+                    self.bump_counts(&owner, false);
+                }
+                true
+            }
+            Ok(None) => {
+                crate::webhook_replay::audit_claim_lost("release");
+                false
+            }
+            Err(e) => {
+                self.replay_error("release", &e);
+                false
+            }
+        }
+    }
+
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
+        let cfg = self.replay.cfg.caps;
+        let read = |o: Option<OwnerTag>| {
+            self.count_now(o).unwrap_or_else(|e| {
+                self.replay_error("fill", &e);
+                0
+            })
+        };
+        ReplayFill { owner_count: read(Some(*owner)), owner_cap: cfg.per_owner, host_count: read(None), host_cap: cfg.host }
+    }
 }
 
-/// Cross-node cumulative quota over PostgreSQL (ADR-0050).
+/// Cross-node cumulative quota over PostgreSQL (ADR-0050). The accounting window arrives with each call
+/// (ADR-0057, ADR-0161 D20), already bounded to 100 years by `quota.rs`'s one reader, so the `as i64`
+/// cast can't wrap and the interval math can't overflow; expiry is judged by the DB clock
+/// (`now() - window_start`), so every node agrees on the rollover.
 pub struct PgQuotaStore {
     backend: Arc<PgBackend>,
-    /// Accounting window (`RESTACT_QUOTA_WINDOW_SECS`, ADR-0057; unset/`0` → lifetime).
-    /// Expiry is judged by the DB clock (`now() - window_start`), not a node's, so
-    /// every node agrees on the rollover. Parsed by the ONE shared reader in
-    /// `quota.rs` (bounded ≤ 100 years, so the `as i64` cast can't wrap and the
-    /// interval math can't overflow) so this backend and the in-process tally can
-    /// never disagree on the window.
-    window_secs: Option<i64>,
 }
 
 impl PgQuotaStore {
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        let window_secs =
-            crate::quota::window_secs_from_env().ok().flatten().map(|s| s as i64);
-        Self { backend, window_secs }
+        Self { backend }
     }
 }
 
 impl QuotaStore for PgQuotaStore {
-    fn usage(&self, tenant: &str) -> (u64, u64) {
+    fn usage(&self, tenant: &str, window_secs: Option<u64>) -> (u64, u64) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r: io::Result<(u64, u64)> = self.backend.block(async move {
             // An expired window reads as zero (the row simply doesn't match); the
             // next debit does the actual reset — lazy, like the in-process tally.
@@ -400,10 +755,10 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
-    fn usage_many(&self, tenants: &[String]) -> std::collections::HashMap<String, (u64, u64)> {
+    fn usage_many(&self, tenants: &[String], window_secs: Option<u64>) -> std::collections::HashMap<String, (u64, u64)> {
         let pool = self.backend.pool();
         let tenants_v = tenants.to_vec();
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r: io::Result<std::collections::HashMap<String, (u64, u64)>> = self.backend.block(async move {
             // The same expiry rule as `usage`, for every tenant at once.
             let rows: Vec<(String, i64, i64)> = sqlx::query_as(
@@ -430,11 +785,11 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
-    fn debit(&self, tenant: &str, fuel: u64) {
+    fn debit(&self, tenant: &str, fuel: u64, window_secs: Option<u64>) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
         let fuel_i = fuel as i64;
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r = self.backend.block(async move {
             // Atomic cumulative upsert: one round-trip, cluster-wide. With a window
             // configured, a debit landing after the window elapsed restarts the tally
@@ -478,10 +833,10 @@ impl QuotaStore for PgQuotaStore {
         }
     }
 
-    fn window_remaining_secs(&self, tenant: &str) -> Option<u64> {
+    fn window_remaining_secs(&self, tenant: &str, window_secs: Option<u64>) -> Option<u64> {
         // Advisory Retry-After for an already-refused caller (cold path, one
         // round-trip). Judged by the same DB clock as the rollover itself.
-        let window = self.window_secs?;
+        let window = window_secs? as i64;
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
         let r: io::Result<Option<i64>> = self.backend.block(async move {
@@ -512,5 +867,557 @@ impl QuotaStore for PgQuotaStore {
                 "warning: quota reset failed: {e}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #1025: a cancelled running operation's `error` on PostgreSQL is the same full
+    /// problem value the in-memory backend stores. Needs `RESTACT_DATABASE_URL`
+    /// (skips without it unless `RESTACT_TEST_REQUIRE_PG` is set).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_cancelled_operation_error_is_the_full_problem_value() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP pg_cancelled_operation_error_is_the_full_problem_value: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
+        crate::shared_state::tests::assert_cancelled_error_shape(pg.shared.as_ref());
+    }
+
+    /// The scratch connection the `op_list` tests drive directly: a `PgSharedState` over its
+    /// own backend (migrated, no prune loop), so a test can also reach the pool.
+    fn op_backend(url: &str) -> Arc<PgBackend> {
+        crate::pg::test_support::backend(url).expect("connect postgres")
+    }
+
+    fn with_lockers() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS)
+    }
+
+    fn op_url(what: &str) -> Option<String> {
+        let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+        if url.is_none() {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
+        }
+        url
+    }
+
+    fn new_op(s: &PgSharedState, owner: &str) -> String {
+        match s.op_create(owner) {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!("op_create({owner}) saturated"),
+        }
+    }
+
+    /// #1097: a store failure while listing is an `Err` (the handler answers 503), not an
+    /// empty list that reads as "the caller has no operations".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_list_store_error_is_err() {
+        let Some(url) = op_url("pg_op_list_store_error_is_err") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        let owner = format!("oplist-err-{}", random_op_suffix());
+        let _ = new_op(&s, &owner);
+        assert_eq!(s.op_list(&owner).expect("a healthy store lists").len(), 1);
+
+        let pool = backend.pool();
+        backend
+            .block(async move {
+                pool.close().await;
+                Ok(())
+            })
+            .expect("close the pool");
+        assert!(s.op_list(&owner).is_err(), "a closed pool must surface as Err, not an empty list");
+    }
+
+    /// #1097: one owner's retained operations are bounded at `MAX_OPERATIONS` settled, the
+    /// way the in-process table is: the newest survive, an in-flight operation is never
+    /// evicted, an evicted id answers `None`, and another owner is untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_list_keeps_the_newest_and_evicts_only_settled() {
+        let Some(url) = op_url("pg_op_list_keeps_the_newest_and_evicts_only_settled") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        let tag = random_op_suffix();
+        let owner = format!("oplist-bound-{tag}");
+        let other = format!("oplist-other-{tag}");
+
+        // `created_at` has one-second resolution and ids tie-break lexically, so pin each
+        // row's age explicitly: row i is i seconds newer than row 0, all in the past.
+        let base = crate::store::now_unix() as i64 - 100_000;
+        let age = |id: &str, i: usize| {
+            let pool = backend.pool();
+            let id = id.to_string();
+            backend
+                .block(async move {
+                    sqlx::query("UPDATE operations SET created_at = $2 WHERE id = $1")
+                        .bind(&id)
+                        .bind(base + i as i64)
+                        .execute(&pool)
+                        .await
+                        .map_err(to_io)?;
+                    Ok(())
+                })
+                .expect("pin created_at");
+        };
+
+        // The other owner: one settled, one in-flight.
+        let other_done = new_op(&s, &other);
+        s.op_settle(&other_done, Ok(b"theirs".to_vec()));
+        let other_live = new_op(&s, &other);
+
+        // MAX_OPERATIONS operations; the 3 oldest stay in flight, the rest settle.
+        const IN_FLIGHT_OLDEST: usize = 3;
+        const EXTRA: usize = 10;
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..MAX_OPERATIONS {
+            let id = new_op(&s, &owner);
+            age(&id, i);
+            if i >= IN_FLIGHT_OLDEST {
+                s.op_settle(&id, Ok(format!("r{i}").into_bytes()));
+            }
+            ids.push(id);
+        }
+        // EXTRA more: each settles except the last, which stays the newest in-flight row.
+        for j in 0..EXTRA {
+            let i = MAX_OPERATIONS + j;
+            let id = new_op(&s, &owner);
+            age(&id, i);
+            if j + 1 < EXTRA {
+                s.op_settle(&id, Ok(format!("r{i}").into_bytes()));
+            }
+            ids.push(id);
+        }
+        let newest = ids.last().unwrap().clone();
+
+        let listed = s.op_list(&owner).expect("list");
+        let listed_ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+        let settled = listed.iter().filter(|(_, v)| v.done).count();
+        assert!(settled <= MAX_OPERATIONS, "{settled} settled operations retained, bound is {MAX_OPERATIONS}");
+        assert!(listed_ids.contains(&newest.as_str()), "the newest operation must be listed");
+        for id in &ids[..IN_FLIGHT_OLDEST] {
+            assert!(listed_ids.contains(&id.as_str()), "in-flight {id} must never be evicted");
+            assert!(s.op_get(id, &owner).is_some_and(|v| !v.done), "in-flight {id} still answers");
+        }
+        // Everything created is either listed or gone, and gone means evicted-settled only.
+        let evicted: Vec<&String> = ids.iter().filter(|id| !listed_ids.contains(&id.as_str())).collect();
+        assert_eq!(evicted.len(), ids.len() - listed.len());
+        assert!(!evicted.is_empty(), "{} operations created but none evicted", ids.len());
+        // Exactly the newest MAX_OPERATIONS settled rows survive: the evicted ones are the
+        // OLDEST settled ids, and no more were dropped than the bound requires.
+        assert_eq!(settled, MAX_OPERATIONS, "eviction keeps the newest {MAX_OPERATIONS} settled, no fewer");
+        let oldest_settled: Vec<&String> =
+            ids[IN_FLIGHT_OLDEST..IN_FLIGHT_OLDEST + evicted.len()].iter().collect();
+        assert_eq!(evicted, oldest_settled, "the oldest settled operations are evicted first");
+        for id in evicted {
+            assert!(s.op_get(id, &owner).is_none(), "evicted {id} must answer None (404)");
+        }
+        // Oldest-first, as the in-process table lists.
+        let order: Vec<usize> = listed_ids.iter().map(|l| ids.iter().position(|i| i == l).unwrap()).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "list is oldest-first: {order:?}");
+
+        // The other owner's rows are untouched.
+        let theirs = s.op_list(&other).expect("list other");
+        assert_eq!(theirs.len(), 2, "another owner's operations are not evicted");
+        assert!(s.op_get(&other_done, &other).is_some_and(|v| v.done));
+        assert!(s.op_get(&other_live, &other).is_some_and(|v| !v.done));
+    }
+
+    /// Insert `n` rows for `owner` straight into the table (ids `<prefix><i>`, `created_at`
+    /// `base + i`), so a test can stand an owner at a bound without running each create.
+    fn seed_ops(backend: &Arc<PgBackend>, owner: &str, prefix: &str, n: usize, done: bool, base: i64) {
+        let pool = backend.pool();
+        let (owner, prefix) = (owner.to_string(), prefix.to_string());
+        backend
+            .block(async move {
+                sqlx::query(
+                    "INSERT INTO operations (id, owner, done, created_at) \
+                     SELECT $1 || i, $2, $3, $4 + i FROM generate_series(1::bigint, $5) AS i",
+                )
+                .bind(&prefix)
+                .bind(&owner)
+                .bind(done)
+                .bind(base)
+                .bind(n as i64)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+                Ok(())
+            })
+            .expect("seed operations");
+    }
+
+    /// #1097: the listing's LIMIT is a backstop one row past the most an owner can hold
+    /// (`2 * MAX_OPERATIONS`): that many list in full, and one more is an `Err`, never a
+    /// silently short list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_list_past_the_backstop_is_err() {
+        let Some(url) = op_url("pg_op_list_past_the_backstop_is_err") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        let tag = random_op_suffix();
+        let owner = format!("oplist-cap-{tag}");
+        let base = crate::store::now_unix() as i64 - 100_000;
+        let max = MAX_OPERATIONS as i64;
+        seed_ops(&backend, &owner, &format!("cap-{tag}-s-"), MAX_OPERATIONS, true, base);
+        seed_ops(&backend, &owner, &format!("cap-{tag}-f-"), MAX_OPERATIONS, false, base + max);
+        let full = s.op_list(&owner).expect("2 * MAX_OPERATIONS operations list in full");
+        assert_eq!(full.len(), 2 * MAX_OPERATIONS);
+        seed_ops(&backend, &owner, &format!("cap-{tag}-x-"), 1, true, base + 2 * max);
+        assert!(s.op_list(&owner).is_err(), "a list past the backstop must be Err, not cut short");
+    }
+
+    /// #1097: creators racing at an owner's in-flight bound cannot overshoot it, so the owner
+    /// never holds more than `2 * MAX_OPERATIONS` operations and its listing stays complete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_create_racing_creators_cannot_overshoot() {
+        let Some(url) = op_url("pg_op_create_racing_creators_cannot_overshoot") else { return };
+        let backend = op_backend(&url);
+        let s = PgSharedState::new(backend.clone());
+        const RACERS: usize = 8;
+        let max = MAX_OPERATIONS as i64;
+        for round in 0..5 {
+            let tag = random_op_suffix();
+            let owner = format!("oplist-race-{tag}");
+            let base = crate::store::now_unix() as i64 - 100_000;
+            // MAX_OPERATIONS settled and one short of MAX_OPERATIONS in flight.
+            seed_ops(&backend, &owner, &format!("race-{tag}-s-"), MAX_OPERATIONS, true, base);
+            seed_ops(&backend, &owner, &format!("race-{tag}-f-"), MAX_OPERATIONS - 1, false, base + max);
+            let barrier = std::sync::Barrier::new(RACERS);
+            let created = std::thread::scope(|sc| {
+                let racers: Vec<_> = (0..RACERS)
+                    .map(|_| {
+                        sc.spawn(|| {
+                            barrier.wait();
+                            matches!(s.op_create(&owner), OpCreate::Created(_))
+                        })
+                    })
+                    .collect();
+                racers.into_iter().map(|h| h.join().expect("racer")).filter(|c| *c).count()
+            });
+            assert_eq!(created, 1, "round {round}: {created} racing creates admitted past the in-flight bound");
+            let listed = s.op_list(&owner).expect("an owner at the bound lists in full");
+            assert_eq!(listed.len(), 2 * MAX_OPERATIONS, "round {round}");
+            assert_eq!(listed.iter().filter(|(_, v)| !v.done).count(), MAX_OPERATIONS, "round {round}");
+        }
+    }
+
+    // ---- #1110 / #1111: the isolation pin, and eviction and prune never waiting on each other ----------
+
+    /// Create a scratch database (optionally with `ALTER DATABASE .. SET <alter>`), hand `body` its URL, and
+    /// drop it afterwards. The shared database and the role are never altered, since other tests use them.
+    async fn with_scratch<F, Fut>(what: &str, alter: Option<&str>, body: F)
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let Some(url) = op_url(what) else { return };
+        let _lockers = with_lockers();
+        let (base, query) =
+            url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+        let slash = base.rfind('/').expect("database url has a database name");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let name = format!("pglk{}x{nanos}", std::process::id());
+        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
+        let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut admin)
+            .await
+            .expect("create scratch database");
+        if let Some(a) = alter {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ALTER DATABASE {name} SET {a}")))
+                .execute(&mut admin)
+                .await
+                .expect("alter scratch database");
+        }
+        body(scratch_url).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
+            .execute(&mut admin)
+            .await;
+    }
+
+    async fn count_ids(c: &mut sqlx::PgConnection, ids: &[String]) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM operations WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_one(c)
+            .await
+            .expect("count rows")
+    }
+
+    /// #1110: the host pins READ COMMITTED on every connection it opens, whatever the database's
+    /// `default_transaction_isolation` says. The advisory-lock bounds (`op_create`'s cap and eviction, the
+    /// grants paths) depend on a transaction that waited on a lock seeing what committed while it waited.
+    /// Kills: a connect path that leaves the server default, so a REPEATABLE READ database takes its snapshot
+    /// before the lock wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_connections_pin_read_committed_on_a_repeatable_read_database() {
+        with_scratch(
+            "pg_connections_pin_read_committed_on_a_repeatable_read_database",
+            Some("default_transaction_isolation = 'repeatable read'"),
+            |url| async move {
+                let backend = op_backend(&url);
+                let pool = backend.pool();
+                let level: String = backend
+                    .block(async move {
+                        let mut tx = pool.begin().await.map_err(to_io)?;
+                        let l: String = sqlx::query_scalar("SHOW transaction_isolation")
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(to_io)?;
+                        tx.rollback().await.map_err(to_io)?;
+                        Ok(l)
+                    })
+                    .expect("read the isolation level");
+                assert_eq!(level, "read committed", "the host's connections must not inherit the database default");
+            },
+        )
+        .await;
+    }
+
+    /// #1111: an eviction whose targets include rows another transaction holds (the retention prune
+    /// mid-flight) does not wait for it, and the create succeeds.
+    /// Kills: an eviction that blocks on the prune's row locks (a 503 to a caller who did nothing wrong).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_create_eviction_does_not_wait_on_locked_rows() {
+        use sqlx::Connection as _;
+        let Some(url) = op_url("pg_op_create_eviction_does_not_wait_on_locked_rows") else { return };
+        let _lockers = with_lockers();
+        let backend = op_backend(&url);
+        let s = Arc::new(PgSharedState::new(backend.clone()));
+        let tag = random_op_suffix();
+        let owner = format!("evict-lock-{tag}");
+        let prefix = format!("evl-{tag}-");
+        let base = crate::store::now_unix() as i64 - 100_000;
+        const EXTRA: usize = 5;
+        // MAX_OPERATIONS + EXTRA settled rows: the EXTRA oldest (ids `<prefix>1..=EXTRA`) are the targets.
+        seed_ops(&backend, &owner, &prefix, MAX_OPERATIONS + EXTRA, true, base);
+        let id = |i: usize| format!("{prefix}{i}");
+        let locked: Vec<String> = vec![id(1), id(2)];
+        let unlocked: Vec<String> = (3..=EXTRA).map(id).collect();
+
+        // The prune, mid-flight: another connection holds the two oldest rows.
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("locker connection");
+        let mut held = other.begin().await.expect("begin");
+        let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = ANY($1) FOR UPDATE")
+            .bind(&locked)
+            .fetch_all(&mut *held)
+            .await
+            .expect("lock the rows");
+        assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
+
+        let mut creator = {
+            let (s, owner) = (s.clone(), owner.clone());
+            tokio::task::spawn_blocking(move || s.op_create(&owner))
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut creator).await;
+        // Release the held transaction before any assertion, so a failure cannot hang the suite.
+        held.rollback().await.expect("release the held rows");
+        let timed_out = waited.is_err();
+        let created = match waited {
+            Ok(r) => r.expect("creator thread"),
+            Err(_) => creator.await.expect("creator thread"),
+        };
+        assert!(!timed_out, "op_create waited more than 2s on rows another transaction holds");
+        assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed, not answer Saturated");
+        let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        assert_eq!(count_ids(&mut c, &unlocked).await, 0, "the unlocked targets are evicted");
+    }
+
+    /// #1111: the eviction locks only the rows it deletes. The newest settled row is held by another
+    /// transaction during the create; it is not a target, so every one of the 5 targets is deleted and the
+    /// owner is left with exactly MAX_OPERATIONS settled rows (a held row is still ranked, not skipped).
+    /// Kills: an eviction that locks the rows its OFFSET passes over, which skips the held newest row in
+    /// the rank, so a sixth row stays (MAX_OPERATIONS + 1 left), and that takes row locks on every settled row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_op_create_eviction_ranks_held_rows_and_locks_only_targets() {
+        use sqlx::Connection as _;
+        let Some(url) = op_url("pg_op_create_eviction_ranks_held_rows_and_locks_only_targets") else { return };
+        let _lockers = with_lockers();
+        let backend = op_backend(&url);
+        let s = Arc::new(PgSharedState::new(backend.clone()));
+        let tag = random_op_suffix();
+        let owner = format!("evict-rank-{tag}");
+        let prefix = format!("evr-{tag}-");
+        let base = crate::store::now_unix() as i64 - 100_000;
+        const EXTRA: usize = 5;
+        seed_ops(&backend, &owner, &prefix, MAX_OPERATIONS + EXTRA, true, base);
+        let newest = format!("{prefix}{}", MAX_OPERATIONS + EXTRA);
+
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("locker connection");
+        let mut held = other.begin().await.expect("begin");
+        let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = $1 FOR UPDATE")
+            .bind(&newest)
+            .fetch_all(&mut *held)
+            .await
+            .expect("lock the newest row");
+        assert_eq!(got.len(), 1, "the fixture must hold the newest row");
+
+        let mut creator = {
+            let (s, owner) = (s.clone(), owner.clone());
+            tokio::task::spawn_blocking(move || s.op_create(&owner))
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut creator).await;
+        held.rollback().await.expect("release the held row");
+        let timed_out = waited.is_err();
+        let created = match waited {
+            Ok(r) => r.expect("creator thread"),
+            Err(_) => creator.await.expect("creator thread"),
+        };
+        assert!(!timed_out, "op_create waited on a row it does not delete");
+        assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed");
+        let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+        let targets: Vec<String> = (1..=EXTRA).map(|i| format!("{prefix}{i}")).collect();
+        assert_eq!(count_ids(&mut c, &targets).await, 0, "every unheld row past the newest MAX_OPERATIONS is evicted");
+        let settled: i64 = sqlx::query_scalar("SELECT count(*) FROM operations WHERE owner = $1 AND done")
+            .bind(&owner)
+            .fetch_one(&mut c)
+            .await
+            .expect("count settled");
+        assert_eq!(settled, MAX_OPERATIONS as i64, "exactly the newest MAX_OPERATIONS settled rows remain");
+    }
+
+    /// #1111: the retention prune does not wait on rows another transaction holds (an eviction
+    /// mid-flight), and still deletes the old settled rows it can take.
+    /// Kills: a prune that blocks on an eviction's row locks (or deadlocks with it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_does_not_wait_on_locked_rows() {
+        use sqlx::Connection as _;
+        with_scratch("pg_prune_does_not_wait_on_locked_rows", None, |url| async move {
+            let backend = op_backend(&url);
+            let tag = random_op_suffix();
+            let owner = format!("prune-lock-{tag}");
+            let old = format!("pol-{tag}-");
+            let now = crate::store::now_unix() as i64;
+            // Six old settled rows (the prune's), one old in-flight row, one recent settled row.
+            seed_ops(&backend, &owner, &old, 6, true, 100);
+            seed_ops(&backend, &owner, &format!("pof-{tag}-"), 1, false, 100);
+            seed_ops(&backend, &owner, &format!("por-{tag}-"), 1, true, now);
+            let id = |i: usize| format!("{old}{i}");
+            let locked: Vec<String> = vec![id(1), id(2)];
+            let free: Vec<String> = (3..=6).map(id).collect();
+            let keep = vec![format!("pof-{tag}-1"), format!("por-{tag}-1")];
+
+            let mut other = crate::pg::test_support::raw_connect(&url).await.expect("locker connection");
+            let mut held = other.begin().await.expect("begin");
+            let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = ANY($1) FOR UPDATE")
+                .bind(&locked)
+                .fetch_all(&mut *held)
+                .await
+                .expect("lock the rows");
+            assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
+
+            let mut pc = crate::pg::test_support::raw_connect(&url).await.expect("prune connection");
+            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000).await });
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut prune).await;
+            held.rollback().await.expect("release the held rows");
+            let timed_out = waited.is_err();
+            if timed_out {
+                prune.await.expect("prune task");
+            }
+            assert!(!timed_out, "prune_tick waited more than 2s on rows another transaction holds");
+            let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
+            assert_eq!(count_ids(&mut c, &free).await, 0, "the old settled rows that were free are deleted");
+            assert_eq!(count_ids(&mut c, &keep).await, 2, "an in-flight row and a recent row survive");
+        })
+        .await;
+    }
+
+    /// Seeds `table` with `seed`, logs the size of every DELETE statement against it (a statement-level
+    /// trigger over the transition table), runs one `prune_tick` on that same connection, and returns the
+    /// logged sizes plus the surviving keys from `keys`.
+    /// Deterministic because it counts statements and rows, never time, so load cannot move it.
+    async fn prune_logging_statements(
+        url: &str,
+        table: &str,
+        seed: &'static str,
+        keys: &'static str,
+    ) -> (Vec<i64>, Vec<String>) {
+        let mut c = crate::pg::test_support::raw_connect(url).await.expect("connect");
+        sqlx::query("CREATE TABLE delete_log (n bigint NOT NULL)").execute(&mut c).await.expect("log table");
+        sqlx::query(
+            "CREATE FUNCTION log_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN INSERT INTO delete_log SELECT count(*) FROM gone; RETURN NULL; END $$",
+        )
+        .execute(&mut c)
+        .await
+        .expect("create trigger function");
+        let trig: &'static str = if table == "operations" {
+            "CREATE TRIGGER log_delete AFTER DELETE ON operations REFERENCING OLD TABLE AS gone \
+             FOR EACH STATEMENT EXECUTE FUNCTION log_delete()"
+        } else {
+            "CREATE TRIGGER log_delete AFTER DELETE ON idempotency REFERENCING OLD TABLE AS gone \
+             FOR EACH STATEMENT EXECUTE FUNCTION log_delete()"
+        };
+        sqlx::query(trig).execute(&mut c).await.expect("create trigger");
+        let now = crate::store::now_unix() as i64;
+        sqlx::query(seed).bind(now).execute(&mut c).await.expect("seed");
+        crate::pg::prune_tick(&mut c, now - 1_000).await;
+        let sizes: Vec<i64> =
+            sqlx::query_scalar("SELECT n FROM delete_log").fetch_all(&mut c).await.expect("read log");
+        let mut left: Vec<String> = sqlx::query_scalar(keys).fetch_all(&mut c).await.expect("survivors");
+        left.sort();
+        (sizes, left)
+    }
+
+    /// #1154: the operations prune is a series of bounded statements, so a big backlog is never one long
+    /// DELETE. In-flight and recent rows survive.
+    /// Kills: a single unbounded DELETE (one statement of 3000 rows).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_operations_deletes_in_bounded_batches() {
+        with_scratch("pg_prune_operations_deletes_in_bounded_batches", None, |url| async move {
+            drop(op_backend(&url));
+            // 3000 old settled rows, one old in-flight row, one recent settled row.
+            let (sizes, left) = prune_logging_statements(
+                &url,
+                "operations",
+                "INSERT INTO operations (id, owner, done, created_at) \
+                 SELECT 'old-' || i, 'o', true, 100 + i FROM generate_series(1::bigint, 3000) AS i \
+                 UNION ALL SELECT 'inflight', 'o', false, 100 \
+                 UNION ALL SELECT 'recent', 'o', true, $1",
+                "SELECT id FROM operations",
+            )
+            .await;
+            let max = sizes.iter().copied().max().unwrap_or(0);
+            assert!(max <= crate::pg::PRUNE_BATCH, "a prune statement deleted {max} rows: {sizes:?}");
+            assert!(sizes.len() >= 3, "3000 rows need at least 3 statements, saw {sizes:?}");
+            assert_eq!(sizes.iter().sum::<i64>(), 3000, "the whole backlog drains: {sizes:?}");
+            assert_eq!(left, ["inflight", "recent"], "only the in-flight and the recent row survive");
+        })
+        .await;
+    }
+
+    /// #1154: the idempotency prune is bounded the same way (its key column is `ck`, not `id`).
+    /// Kills: a single unbounded DELETE on the idempotency table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_idempotency_deletes_in_bounded_batches() {
+        with_scratch("pg_prune_idempotency_deletes_in_bounded_batches", None, |url| async move {
+            drop(op_backend(&url));
+            let (sizes, left) = prune_logging_statements(
+                &url,
+                "idempotency",
+                "INSERT INTO idempotency (ck, state, owner, created_at) \
+                 SELECT 'old-' || i, 'done', 'o', 100 + i FROM generate_series(1::bigint, 3000) AS i \
+                 UNION ALL SELECT 'recent', 'done', 'o', $1",
+                "SELECT ck FROM idempotency",
+            )
+            .await;
+            let max = sizes.iter().copied().max().unwrap_or(0);
+            assert!(max <= crate::pg::PRUNE_BATCH, "a prune statement deleted {max} rows: {sizes:?}");
+            assert!(sizes.len() >= 3, "3000 rows need at least 3 statements, saw {sizes:?}");
+            assert_eq!(sizes.iter().sum::<i64>(), 3000, "the whole backlog drains: {sizes:?}");
+            assert_eq!(left, ["recent"], "only the recent key survives");
+        })
+        .await;
     }
 }

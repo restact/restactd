@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0133 — The client verifies https against the operating system trust store (restact#513, restact#217)
 
-Accepted 2026-10-27, decided by Chris. The `restact` client crate moved from reqwest 0.12 to 0.13, which
+Accepted 2026-10-27. The `restact` client crate moved from reqwest 0.12 to 0.13, which
 ships no bundled root certificates, so the trust posture had to be chosen. [ADR-0100](0100-observability-tracing-otlp.md)
 D12 made the same choice for the host's OTLP exporter; this record applies it to the client.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-test for classify-jobs.sh and classify-event.sh's gate outputs (restact#439): path lists ->
-# expected otel / postgres / plugins_e2e / mcp. Run by `make ci-classify-test` and CI's `static` job.
+# expected otel / postgres / plugins_e2e / mcp (and wasm_runner, by tw/wev below). Run by `make ci-classify-test` and CI's `static` job.
 # classify-jobs.sh checks HEAD content from the repo root, so the content-triggered cases name real
 # repo files (the comments say which text they rely on); renaming one breaks this test loudly.
 set -u
@@ -20,6 +20,14 @@ check() {
 }
 t() { PATHS="${*:2}"; check "$@"; }
 F="false false false false"; T="true true true true"
+# wasm_runner is its own key (the gate for the wasm-runner job): want true|false, then the paths.
+tw() {
+  local want="$1"; shift; PATHS="$*"
+  local got
+  if [ "$#" -eq 0 ]; then got="$(printf '' | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^wasm_runner=//p')"
+  else got="$(printf '%s\n' "$@" | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^wasm_runner=//p')"; fi
+  if [ "$got" = "$want" ]; then echo "ok   wasm_runner=$want <- $PATHS"; else echo "FAIL wasm_runner want '$want' got '$got' <- $PATHS"; fail=1; fi
+}
 [ -x scripts/ci/classify-jobs.sh ] || { echo "FAIL scripts/ci/classify-jobs.sh missing or not executable"; fail=1; }
 
 # Nothing gated: docs, and host code with no feature text.
@@ -37,13 +45,17 @@ t "false true false false" host/src/quota.rs
 t "false true false false" host/src/pg/x.rs
 t "false true false false" host/src/pg/migrations/0007_x.sql
 t "false true false false" host/src/store.rs
-t "false true false false" host/src/grants.rs host/src/grants_exchange_tests.rs
-t "false true false false" host/src/delegation.rs host/src/delegation_edge_tests.rs
-t "false true false false" host/src/delegation_provenance_tests.rs   # prov_ filter
-t "false true false false" host/src/delegation_actor_tests.rs        # idactor_ filter
+t "false true false false" host/src/grants.rs host/src/tests/grants_exchange_tests.rs
+t "false true false false" host/src/delegation.rs host/src/tests/delegation_edge_tests.rs
+t "false true false false" host/src/tests/delegation_provenance_tests.rs   # prov_ filter
+t "false true false false" host/src/tests/delegation_actor_tests.rs        # idactor_ filter
+# boot.rs, server/serve.rs and worker.rs carry `feature = "postgres"` text; the other host modules are on a path rule.
+for p in boot server/serve worker; do t "false true false false" "host/src/$p.rs"; done
+for p in custom_routes demo edge_auth sse server/dispatch server/middleware server/router server/access_log; do t "false true false false" "host/src/$p.rs"; done
+t "$F" host/src/server.rs                                              # mod declarations only
 t "false false true false" host/src/cli/token.rs                       # restactd token mint: plugins-e2e mints its tokens with it
 t "false true true true" host/src/provenance.rs                      # code under the prov_ tests; also read by the bridge/plugins (review I2)
-t "false true false false" scripts/postgres-test.sh
+t "false true false false" scripts/postgres-test.sh scripts/replay-floor-test.sh
 # both: host/src/process_exec.rs and host/src/telemetry/facade.rs carry both feature texts.
 t "true true false false" host/src/process_exec.rs
 t "true true false false" host/src/telemetry/facade.rs
@@ -67,9 +79,18 @@ for p in host/tests/support/otlp_stub.rs host/tests/support/c7a_host.rs host/tes
 t "false true false false" host/src/shared_state.rs
 for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true true" "$p"; done
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
+# wasm_runner: only its own paths, not the rest of the common set.
+for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/codes.rs wit/world.wit Makefile \
+         scripts/build-wasm-runner.sh scripts/build-examples.sh rust-toolchain.toml \
+         host/src/wasm_exec/lifecycle.rs host/src/wasm_exec/component_count.rs host/src/wasi_limits.rs examples/demo/src/lib.rs examples/word-count/src/lib.rs examples/netizen/src/lib.rs examples/http-probe/src/lib.rs \
+         .github/workflows/ci.yml; do tw true "$p"; done
+for p in host/Cargo.toml Cargo.lock scripts/check-unsafe.sh scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
+         host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
+tw true            # empty stdin
+tw true ''         # a blank line
 # Common set: everything runs.
 for p in .github/workflows/ci.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Makefile Cargo.toml Cargo.lock \
-         host/Cargo.toml rust-toolchain.toml mise.toml wit/world.wit wit/object.wit; do t "$T" "$p"; done
+         host/Cargo.toml rust-toolchain.toml mise.toml .config/nextest.toml wit/world.wit wit/object.wit; do t "$T" "$p"; done
 t "$T" docs/x/a.md Cargo.lock                     # one trigger among skippable paths
 t "$T" '"docs/design/caf\303\251.md"'             # git-quoted path: conservative
 t "$T" host/src/http_util.rs '"a\"b.rs"'
@@ -81,7 +102,7 @@ t "false true false false" host/src/pg/does_not_exist_anywhere.rs
 
 # A file named `-` must not make grep read the path list (review C1): run in a scratch dir where it exists.
 D0="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-jobs.XXXXXX")"; echo x >"$D0/-"
-got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | tr '\n' ' ')"
+got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | grep -v '^wasm_runner=' | tr '\n' ' ')"
 if [ "$got" = "otel=true postgres=true plugins_e2e=true mcp=true " ]; then echo "ok   file named '-' then Cargo.lock"; else echo "FAIL file named '-': got '$got'"; fail=1; fi
 rm -rf "$D0"
 
@@ -146,4 +167,9 @@ ev "$HT" push "$base" "$docs" "" refs/heads/feature     # any other ref stays he
 ev "$HT" push "$base" "$docs" "" ""
 ev "$HT" workflow_dispatch "$base" "$docs" "" "$M"      # manual run stays heavy
 ev "$HF" pull_request "$base" "$docs" "" "$M"           # PR path unchanged (ref ignored)
+# classify-event.sh carries wasm_runner on every path (all true, all false for a draft, false on a light push).
+wev() { local want="$1"; shift; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^wasm_runner=//p')"
+  if [ "$got" = "$want" ]; then echo "ok   event wasm_runner=$want <- $*"; else echo "FAIL event wasm_runner want '$want' got '$got' <- $*"; fail=1; fi; }
+wev true push "$base" "$code"; wev true workflow_dispatch "" ""; wev false pull_request "$base" "$docs"; wev false pull_request "$base" "$lock" true
+wev false pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
 exit "$fail"

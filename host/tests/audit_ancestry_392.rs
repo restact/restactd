@@ -23,7 +23,7 @@
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
-#[path = "../src/require_artifact.rs"]
+#[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 use std::collections::BTreeMap;
@@ -269,6 +269,10 @@ impl Drop for Host {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failing test shows why the host misbehaved, e.g. why a runner did not register (#1485).
+        if std::thread::panicking() {
+            eprintln!("--- host output ---\n{}", self.output());
+        }
     }
 }
 
@@ -311,7 +315,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
             std::thread::sleep(Duration::from_millis(100));
             panic!("host exited ({:?}) instead of booting:\n{}", st.code(), text(&stderr));
         }
-        assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s");
+        assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s; stderr:\n{}", text(&stderr));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -573,7 +577,7 @@ fn an_orphan_whose_blob_is_missing_is_still_listed() {
     for (name, backend) in BACKENDS {
         let d = private_tempdir::private_tempdir();
         seed_orphans(d.path(), backend);
-        let blobs = d.path().join("blobs");
+        let blobs = d.path().join("store").join("blobs");
         let mut gone = 0;
         for e in std::fs::read_dir(&blobs).unwrap() {
             let p = e.unwrap().path();
@@ -630,10 +634,21 @@ const BOOT_LINE: &str = "1 same-level pattern pairs are won by the leftmost lite
 #[test]
 fn a_serving_host_prints_the_one_boot_line_only_when_pairs_differ() {
     require_js!();
+    // The count runs off the serving path; a debug marker says it finished (the line precedes it).
+    let env = [("RESTACT_LOG", "warn,restactd=info,restact.=info,restact.boot=debug")];
+    let wait_count = |h: &Host, n: u32| {
+        let marker = format!("precedence count finished: {n}");
+        let end = Instant::now() + Duration::from_secs(120);
+        while !h.output().contains(&marker) {
+            assert!(Instant::now() < end, "the precedence count never finished:\n{}", h.output());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     let flip = private_tempdir::private_tempdir();
     seed_crossed_pair(flip.path(), true);
-    let h = boot(flip.path(), &[]);
+    let h = boot(flip.path(), &env);
     assert!(h.healthy());
+    wait_count(&h, 1);
     let out = h.output();
     assert_eq!(out.lines().filter(|l| l.contains("same-level pattern pairs")).count(), 1, "one boot line:\n{out}");
     assert!(out.lines().any(|l| l.trim_end() == BOOT_LINE || l.contains(BOOT_LINE)), "the boot line:\n{out}");
@@ -644,8 +659,9 @@ fn a_serving_host_prints_the_one_boot_line_only_when_pairs_differ() {
 
     let clean = private_tempdir::private_tempdir();
     seed_uncrossed(clean.path());
-    let h = boot(clean.path(), &[]);
+    let h = boot(clean.path(), &env);
     assert!(h.healthy());
+    wait_count(&h, 0);
     let out = h.output();
     assert!(!out.contains("same-level pattern pairs"), "no boot line on a clean store:\n{out}");
     assert!(!out.contains("restactd audit ancestry"), "no hint on a clean store:\n{out}");
@@ -683,13 +699,17 @@ fn a_directory_that_is_not_a_store_root_is_exit_two_with_nothing_on_stdout() {
     let empty = parent.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     let nofmt = parent.path().join("no-format");
-    std::fs::create_dir(&nofmt).unwrap();
-    std::fs::write(nofmt.join("objects.json"), "{}").unwrap();
+    std::fs::create_dir_all(nofmt.join("store")).unwrap();
+    std::fs::write(nofmt.join("store").join("objects.json"), "{}").unwrap();
     let foreign = parent.path().join("foreign-format");
-    std::fs::create_dir(&foreign).unwrap();
-    std::fs::write(foreign.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    std::fs::create_dir_all(foreign.join("store")).unwrap();
+    std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    // A format.json at the data dir's top level, not under store/, is refused.
+    let old_layout = parent.path().join("old-layout");
+    std::fs::create_dir(&old_layout).unwrap();
+    std::fs::write(old_layout.join("format.json"), r#"{"format":"restact-fsstore/1","createdAt":1}"#).unwrap();
 
-    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign)] {
+    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("old layout", &old_layout)] {
         let before = if dir.exists() { Some(tree(dir)) } else { None };
         let o = audit(dir, INPROC);
         assert_eq!(o.code, 2, "[{what}] {}", o.dump());
@@ -704,7 +724,7 @@ fn a_directory_that_is_not_a_store_root_is_exit_two_with_nothing_on_stdout() {
             }
         }
         if what != "unknown format" {
-            assert!(!dir.join("format.json").exists(), "[{what}] the audit stamped a format.json");
+            assert!(!dir.join("store").join("format.json").exists(), "[{what}] the audit stamped a format.json");
         }
     }
 }
@@ -899,7 +919,7 @@ fn a_store_without_the_page_token_key_audits_like_any_other() {
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_claim_after(d.path(), INPROC, false);
-    let key = d.path().join("page-token.key");
+    let key = d.path().join("store").join("page-token.key");
     assert!(key.exists(), "control: the serving host created the key");
     let with_key = audit_with(d.path(), &guard_on(INPROC));
     assert_eq!(with_key.code, 3, "control: {}", with_key.dump());
@@ -913,7 +933,7 @@ fn a_store_without_the_page_token_key_audits_like_any_other() {
     // And a clean store without the key exits 0.
     let c = private_tempdir::private_tempdir();
     seed_clean(c.path());
-    std::fs::remove_file(c.path().join("page-token.key")).unwrap();
+    std::fs::remove_file(c.path().join("store").join("page-token.key")).unwrap();
     let o = audit_with(c.path(), &guard_on(INPROC));
     assert_eq!(o.code, 0, "{}", o.dump());
     assert_eq!(o.last(), DONE_CLEAN, "{}", o.dump());
@@ -927,7 +947,7 @@ fn an_offline_checkpoint_snapshot_audits_and_carries_no_key() {
     let snap = out.path().join("snap");
     let cp = run(&["checkpoint", "--out", snap.to_str().unwrap()], Some(d.path()), &[]);
     assert_eq!(cp.code, 0, "checkpoint: {}", cp.dump());
-    assert!(!snap.join("page-token.key").exists(), "control: a snapshot never carries the key");
+    assert!(!snap.join("page-token.key").exists() && !snap.join("store").join("page-token.key").exists(), "control: a snapshot never carries the key");
     let before = tree(&snap);
     let o = audit_with(&snap, &guard_on(INPROC));
     assert_eq!(o.code, 3, "a snapshot is auditable: {}", o.dump());
@@ -959,12 +979,12 @@ fn the_audit_creates_neither_blobs_nor_state_on_a_stamped_root_missing_them() {
     for gone in ["blobs", "state"] {
         let d = private_tempdir::private_tempdir();
         seed_clean(d.path());
-        std::fs::remove_dir_all(d.path().join(gone)).unwrap();
+        std::fs::remove_dir_all(d.path().join("store").join(gone)).unwrap();
         let before = tree(d.path());
         let o = audit_with(d.path(), &guard_on(INPROC));
         assert!(o.code == 0 || o.code == 2, "[{gone} missing] {}", o.dump());
         assert_same_tree(&format!("[{gone} missing]"), &before, &tree(d.path()));
-        assert!(!d.path().join(gone).exists(), "[{gone} missing] the audit created {gone}/");
+        assert!(!d.path().join("store").join(gone).exists(), "[{gone} missing] the audit created {gone}/");
     }
 }
 
@@ -982,7 +1002,7 @@ fn boot_seconds(dir: &Path) -> f64 {
 
 /// Rewrite `deployments.json` of a store holding one JS verb into `n` verbs, cloning its record.
 fn fan_out_deployments(dir: &Path, routes: &[String]) {
-    let p = dir.join("deployments.json");
+    let p = dir.join("store").join("deployments.json");
     let recs: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     let t = recs.iter().find(|r| r["route"] == "seed:v").expect("the seed verb").clone();
     let out: Vec<serde_json::Value> = routes
@@ -1034,7 +1054,7 @@ fn host_authored_text_is_not_escaped_and_stored_route_values_are() {
     let d = private_tempdir::private_tempdir();
     seed_crossed_pair(d.path(), true);
     // Make the tie certain: both records carry the same deploy second.
-    let p = d.path().join("deployments.json");
+    let p = d.path().join("store").join("deployments.json");
     let mut recs: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     for r in recs.iter_mut() {
         r["created_at_unix"] = serde_json::json!(1_700_000_000u64);
@@ -1236,7 +1256,7 @@ fn stock_with_ownerless_anchors(dir: &Path) {
         assert_eq!(h.call(None, "PUT", &format!("/v1/{a}"), "application/json", b"{}") / 100, 2, "anchor {a}");
     }
     h.stop();
-    for e in std::fs::read_dir(dir.join("state")).unwrap() {
+    for e in std::fs::read_dir(dir.join("store").join("state")).unwrap() {
         let p = e.unwrap().path();
         let Ok(mut j) = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&p).unwrap()) else { continue };
         let Some(m) = j.as_object_mut() else { continue };

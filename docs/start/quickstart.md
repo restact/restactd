@@ -62,7 +62,7 @@ location: /v1/greeter:hello
 …
 ```
 
-The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. The response body is a JSON descriptor of the deployed verb.
+The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. The response body is a JSON object with the verb's `verb` route, `kind`, the `sha256` of its source and its `imports`. The full descriptor is in the discovery document and at `:verb/meta`.
 
 ## 3. Call it with GET
 
@@ -152,7 +152,7 @@ restact discover
 
 That prints a summary: the version, the object binding mode, the features, the accepted languages and the verbs. `restact discover --raw` prints the whole document, which is what `curl localhost:8080/.well-known/restact` returns.
 
-The document has two parts. `service` carries the accepted source languages, the list of optional `features` this host advertises, and the default limits. `verbs` lists every deployed verb with its route, kind and capabilities. Your two verbs appear there:
+The document has two parts. `service` carries the accepted source languages, the list of optional `features` this host advertises, and the default limits. `verbs` lists the deployed verbs the caller may see (read, run or own) with their route, kind and capabilities. Your two verbs appear there:
 
 ```json
 {
@@ -236,5 +236,6 @@ Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. 
 - Build a multi-user app with object data, queries, authentication and a lifecycle hook: [Tutorial: build a small app](tutorial.md).
 - Understand the pieces: [The model in one page](../concepts/overview.md).
 - Write verbs in depth: [JavaScript](../guides/javascript.md), [Python](../guides/python.md), [Rust](../guides/rust.md).
+- Control a verb's status, headers and redirects: [HTTP verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).
 - Every route, header and status code: [HTTP API](../http-api.md).
 - Turn on authentication: [Add authentication](../guides/authentication.md).

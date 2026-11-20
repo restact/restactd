@@ -1,0 +1,23 @@
+{
+  "name": "wasm-runner-calibration-node",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Node 22 calibration of the wasm-runner pair (jco-transpiled)",
+  "type": "module",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "dependencies": {
+    "@bytecodealliance/jco": "1.41.0",
+    "@bytecodealliance/preview2-shim": "0.31.0"
+  },
+  "scripts": {
+    "transpile": "node transpile.mjs",
+    "calibrate": "node --expose-gc calibrate.mjs"
+  },
+  "overrides": {
+    "@bytecodealliance/jco-std": {
+      "minimatch": "11.0.8"
+    }
+  }
+}

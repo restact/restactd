@@ -10,6 +10,9 @@ use super::*;
 use crate::executors::Executor;
 
 impl Executor for WasmtimeExecutor {
+    fn identity_disclosed(&self) -> bool {
+        self.ctx.identity.disclose_real
+    }
     fn deploy(
         &self,
         route: &str,
@@ -38,6 +41,25 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         WasmtimeExecutor::prepare_deploy(self, route, bytes, want_wasm, opts)
     }
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        WasmtimeExecutor::deploy_compiler(self)
+    }
+    fn precheck_deploy(&self, route: &str, opts: &DeployOptions) -> std::result::Result<(), DeployError> {
+        WasmtimeExecutor::precheck_deploy(self, route, opts)
+    }
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        component: crate::compile_cache::Loaded,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        WasmtimeExecutor::prepare_wasm_with(self, route, bytes, opts, Some(component))
+    }
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {
+        self.ctx.seams.pass(crate::compile_cache::GateStage::InClosure);
+    }
     fn commit_deploy(
         &self,
         route: &str,
@@ -55,6 +77,9 @@ impl Executor for WasmtimeExecutor {
     }
     fn object_fire_created(&self, object_path: &str, principal: &Principal) {
         WasmtimeExecutor::object_fire_created(self, object_path, principal)
+    }
+    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
+        WasmtimeExecutor::object_publish_created(self, object_path, principal)
     }
     fn object_discard_created(&self, object_path: &str) {
         WasmtimeExecutor::object_discard_created(self, object_path)
@@ -75,6 +100,16 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         WasmtimeExecutor::invoke(self, route, required, principal, input)
     }
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> std::result::Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        WasmtimeExecutor::invoke_http(self, route, required, principal, input, entry)
+    }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
     }
@@ -86,9 +121,6 @@ impl Executor for WasmtimeExecutor {
     }
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         WasmtimeExecutor::resolve_defining_route(self, route)
-    }
-    fn resolve_produces(&self, route: &str) -> Option<String> {
-        WasmtimeExecutor::resolve_produces(self, route)
     }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
@@ -104,6 +136,12 @@ impl Executor for WasmtimeExecutor {
     }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
+    }
+    fn set_advertised_features(&self, features: Arc<std::collections::BTreeSet<String>>) {
+        WasmtimeExecutor::set_advertised_features(self, features)
+    }
+    fn advertised_features(&self) -> Option<Arc<std::collections::BTreeSet<String>>> {
+        WasmtimeExecutor::advertised_features(self)
     }
     fn verb_paused(&self, route: &str) -> bool {
         WasmtimeExecutor::verb_paused(self, route)
@@ -149,6 +187,34 @@ impl Executor for WasmtimeExecutor {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         WasmtimeExecutor::set_policy(self, route, policy, deployed_by, via)
+    }
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        WasmtimeExecutor::set_policy_hinted(self, route, policy, deployed_by, via, hint)
+    }
+    fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
+        self.ctx.compile_sched.clone()
+    }
+    fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        WasmtimeExecutor::plan_policy_digest(self, route)
+    }
+    fn plan_rollback_digest(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
+        WasmtimeExecutor::plan_rollback_digest(self, route, target_sha256, target_source_sha256, target_source_media_type)
+    }
+    fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        WasmtimeExecutor::read_stored_blob(self, digest)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         WasmtimeExecutor::verb_props(self, route)
@@ -199,6 +265,12 @@ impl Executor for WasmtimeExecutor {
     }
     fn reload_route(&self, route: &str) {
         WasmtimeExecutor::reload_route(self, route)
+    }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_held(self, route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_definitions(self, route)
     }
     fn reload_all(&self) {
         WasmtimeExecutor::reload_all(self)
@@ -258,16 +330,6 @@ impl Executor for WasmtimeExecutor {
             self, prefix, order_by, descending, predicate, limit, token, principal,
         )
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -279,29 +341,27 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put_blob_origin(self, object_path, principal, content_type, bytes, pre, origin)
     }
-    fn object_get_blob(
+    fn object_get_blob_checked(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<(String, Vec<u8>)> {
-        WasmtimeExecutor::object_get_blob(self, object_path, principal)
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, InvokeError> {
+        WasmtimeExecutor::object_get_blob_checked(self, object_path, principal)
     }
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        self.ctx.replay_floor(topic)
+    }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
-    }
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
     }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_egress_exceeded(self, tenant)
@@ -312,7 +372,7 @@ impl Executor for WasmtimeExecutor {
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_owner(self, object_path)
     }
     fn object_policy(
@@ -320,11 +380,23 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
     }
-    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
+    fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         WasmtimeExecutor::object_provenance(self, object_path, principal)
+    }
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        WasmtimeExecutor::accessor_read_advisory(self, route, caller, anonymous_only)
     }
     fn object_delete(
         &self,
@@ -335,17 +407,14 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<(), InvokeError> {
         WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
     }
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        WasmtimeExecutor::verb_creation_gate(self, route, owner)
+    }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_exceeded(self, tenant)
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         WasmtimeExecutor::quota_debit(self, tenant, fuel)
-    }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        WasmtimeExecutor::quota_storage_exceeded(self, tenant, additional)
-    }
-    fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
-        WasmtimeExecutor::quota_debit_storage(self, tenant, bytes)
     }
     fn secret_mount_put(
         &self,

@@ -66,7 +66,7 @@ fn grants_json() -> String {
 }
 
 fn stored_grant_count(data: &std::path::Path) -> usize {
-    let text = std::fs::read_to_string(data.join("grants.json")).unwrap_or_else(|_| "[]".into());
+    let text = std::fs::read_to_string(data.join("store").join("grants.json")).unwrap_or_else(|_| "[]".into());
     serde_json::from_str::<Vec<serde_json::Value>>(&text).expect("grants.json").len()
 }
 
@@ -123,7 +123,7 @@ fn off_revokes_every_stored_grant_before_serving_and_on_keeps_them() {
     // Seed: boot once so the store stamps its layout, then write a grant.
     let data = private_tempdir::private_tempdir();
     let _ = run_to_boot_line(data.path(), "on");
-    std::fs::write(data.path().join("grants.json"), grants_json()).expect("seed a grant");
+    std::fs::write(data.path().join("store").join("grants.json"), grants_json()).expect("seed a grant");
     assert_eq!(stored_grant_count(data.path()), 1);
 
     let _ = run_to_boot_line(data.path(), "on");

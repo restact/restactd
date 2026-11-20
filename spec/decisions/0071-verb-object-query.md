@@ -5,6 +5,7 @@ summary: >-
   objects under a prefix with order-by, one equality predicate and a host-clamped per-call limit
   (1000), the primitive GET /v1 uses. Pure read, committed state only. Its cursor and the GET /v1
   pageToken are AEAD-sealed under a store-held key, bound to query and subject (restact#291).
+  Wall-clock bounded.
 ---
 # ADR-0071 — A verb-tier object query (`object.query`, feature `verb-object-query`)
 
@@ -194,10 +195,9 @@ value, per 10 000 rows scanned. The cursor also accepted any position a caller m
 draft already forbids clients to rely on (§Collections: a client MUST NOT construct or mutate a
 `pageToken`).
 
-Ruling (Chris, 2026-10-18): seal both with authenticated encryption under a key the host generates
-at first boot and keeps in the shared store; refuse a token the server did not issue with
-`invalid-input`; keep `query-cursor` as declared, so the only `wit/` change is its doc comment; no
-draft change.
+Ruling: seal both with authenticated encryption under a key the host generates at first boot and
+keeps in the shared store; refuse a token the server did not issue with `invalid-input`; keep
+`query-cursor` as declared, so the only `wit/` change is its doc comment; no draft change.
 
 ### Decisions
 
@@ -227,6 +227,10 @@ for none or `0x01` then the `lp` value.
   `0x02` for the verb query (`object.query`, `NativeCtx::query`).
 - `order_by` is the *effective* ordering, after restact#261's fallback to path order, so a cursor
   minted under property order is never resumed under path order. The listing's is always none.
+  A column orders a page only if the row filter could show it to this caller on every declaration
+  of that name: instance scope and a read ACL that statically admits the caller. Otherwise (a
+  `shared`-scope declaration, or a read ACL that needs the row or does not admit the caller) the
+  column is ignored: path order, and each row's order value is its path.
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
@@ -329,7 +333,7 @@ would only re-open the disclosure.
   round trips, the plugins. A client that built a `pageToken` now gets `400`. stackumi's sidecar
   does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has no
   `prefix` parameter. stackumi pins restactd by revision, so nothing breaks before it bumps; the
-  replacement is undecided and tracked in stackumi#690.
+  replacement is undecided and tracked downstream.
 - A refused verb cursor is a trap the verb cannot catch (a composing parent can). A verb that keeps
   a cursor across invocations fails until the cursor is cleared if the key is regenerated (a
   restored Fs checkpoint, a deleted key) or its effective ordering flips (a policy change on the
@@ -380,8 +384,21 @@ unchanged round trip. Python tier: no query bridge.
 - Sessions of one subject share tokens regardless of scopes; rows are filtered for the session that
   presents the token.
 
+## Amendment (2026-11-17, restactd#1600): the invocation's wall clock
+
+A verb's `object.query` checks the invocation's wall-clock deadline before each store batch, the first
+included, and before each row's permission check. The query carries the deadline into the store, and the
+Mem and Fs scans check it before each object read. Once it has passed, the invocation ends with `timeout`
+(504 at the root), as any overrun does. The call never returns a short page, and a JavaScript or Python verb
+cannot catch the error.
+
+- The accepted overrun is one store read plus one row's ancestor walk (memoised, bounded by path depth) on
+  every backend. On PostgreSQL the read is one batch round trip, which the `LIMIT` bounds.
+- `GET /v1`, the `/mcp` listing and the native `query` capability are unchanged: they pass no deadline.
+- No knob, feature token, `wit/` or spec change.
+
 ## References
 
 ADR-0023, ADR-0033, ADR-0038, ADR-0044, ADR-0050, ADR-0052, ADR-0053, ADR-0061, ADR-0062,
-ADR-0070, ADR-0077, ADR-0119; draft §Object Data Access, §Collections; restact#261, restact#291,
-restact#380, stackumi#690; RFC 8439.
+ADR-0070, ADR-0077, ADR-0119; Objects draft §Object Data Access; draft §Collections; restact#261, restact#291,
+restact#380; RFC 8439.

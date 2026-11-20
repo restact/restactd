@@ -5,7 +5,7 @@
 //! unauthenticated discovery document uses ([`crate::discovery::service_config_json`]
 //! and [`crate::discovery::verb_descriptor_redacted`]). Sharing those single
 //! sources guarantees the OpenAPI document cannot drift from discovery and never
-//! reveals more than unauthenticated discovery does.
+//! reveals more than the same caller's discovery document does.
 //!
 //! Per-verb request/response body schemas are PERMISSIVE unless the verb declared
 //! `inputSchema`/`outputSchema` (ADR-0137 D7): each is emitted ONCE under
@@ -69,9 +69,9 @@ fn operation_id(method: &str, route: &str) -> String {
 /// body schemas. `descriptor` MUST be the redacted descriptor (never the full
 /// one) so the document never exceeds unauthenticated discovery. `route` here
 /// is always the CANONICAL route string (verbatim from the registry, possibly
-/// with a duplicate `{id}` for a multi-wildcard binding) — it only feeds the
-/// operationId/summary text, so it stays untouched by the path-key
-/// disambiguation `openapi_paths` does. `param_names` is the (already
+/// with a duplicate `{id}` for a multi-wildcard binding) — it feeds the
+/// operationId/summary text and names the accessor an HTTP verb's statuses
+/// depend on, so it stays untouched by the path-key disambiguation `openapi_paths` does. `param_names` is the (already
 /// disambiguated, in path order) list of path-parameter names for the PATH KEY
 /// this operation is nested under; OpenAPI 3.1 requires a `parameters` entry
 /// for every `{...}` template variable in the path, so an entity-bound (`{id}`)
@@ -98,8 +98,50 @@ fn verb_operation(
             }
         }
     });
+    // An HTTP verb (ADR-0161 D24) lists the statuses its kind and grant admit and its declared
+    // request headers; the statuses the draft refuses never appear.
+    let mut parameters: Vec<serde_json::Value> = Vec::new();
+    if let Some(h) = descriptor.get("httpVerb") {
+        let action = kind == VerbKind::Action;
+        // The accessor name narrows 201 and 204 as `response::check_status` does; an accessor never redirects.
+        let leaf = crate::wasm_exec::split_route(route).1;
+        let accessor = crate::wasm_exec::accessor_required_kind(leaf).is_some();
+        let mut codes: Vec<&str> = vec!["200", "400", "403", "404", "409", "410", "415", "422"];
+        if !accessor || matches!(leaf, "create" | "update" | "set" | "delete") {
+            codes.push("204");
+        }
+        if action {
+            codes.push("202");
+            if !accessor || leaf == "create" {
+                codes.push("201");
+            }
+        }
+        if !accessor && h["redirects"].as_str().is_some_and(|r| r != "none") {
+            codes.push(if action { "303" } else { "302" });
+        }
+        codes.sort_unstable();
+        let responses = op["responses"].as_object_mut();
+        if let Some(responses) = responses {
+            for c in codes {
+                responses.entry(c).or_insert_with(|| {
+                    let mut r = serde_json::json!({ "description": http_status_text(c) });
+                    if c == "302" || c == "303" {
+                        r["headers"] = serde_json::json!({ "Location": { "description": "The redirect target", "schema": { "type": "string" } } });
+                    }
+                    r
+                });
+            }
+        }
+        for name in h["requestHeaders"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+            // OpenAPI 3.1 ignores a header parameter named Accept, Content-Type or Authorization.
+            if ["accept", "content-type", "authorization"].iter().any(|r| name.eq_ignore_ascii_case(r)) {
+                continue;
+            }
+            parameters.push(serde_json::json!({ "name": name, "in": "header", "required": false, "schema": { "type": "string" } }));
+        }
+    }
     if !param_names.is_empty() {
-        let parameters: Vec<serde_json::Value> = param_names
+        let path_parameters: Vec<serde_json::Value> = param_names
             .iter()
             .map(|name| {
                 serde_json::json!({
@@ -110,9 +152,29 @@ fn verb_operation(
                 })
             })
             .collect();
+        parameters.splice(0..0, path_parameters);
+    }
+    if !parameters.is_empty() {
         op["parameters"] = serde_json::Value::Array(parameters);
     }
     op
+}
+
+fn http_status_text(code: &str) -> &'static str {
+    match code {
+        "201" => "Created",
+        "202" => "Accepted",
+        "204" => "No content",
+        "302" | "303" => "Redirect",
+        "400" => "Bad request",
+        "403" => "Forbidden",
+        "404" => "Not found",
+        "409" => "Conflict",
+        "410" => "Gone",
+        "415" => "Unsupported media type",
+        "422" => "Invalid input",
+        _ => "Invocation result",
+    }
 }
 
 /// One generated `components.schemas` entry and the operation site that must still reference it
@@ -166,7 +228,7 @@ fn apply_schemas(
             let param = serde_json::json!({
                 "name": "input", "in": "query", "required": false,
                 "description": "The function's input as JSON text (feature query-input); a request \
-                                body wins when both are present.",
+                                carrying both this parameter and a body is refused (400).",
                 "content": {"application/json": {"schema": r}}
             });
             match op.get_mut("parameters").and_then(|p| p.as_array_mut()) {
@@ -218,12 +280,12 @@ fn disambiguate_path_params(object_path: &str) -> (String, Vec<String>) {
 /// `disambiguate_path_params`), with a single method chosen by the verb's
 /// kind. Iterates the SAME descriptor source as the discovery handler and
 /// applies the same redaction.
-fn openapi_paths(state: &AppState) -> (serde_json::Map<String, serde_json::Value>, Vec<Component>) {
+fn openapi_paths(state: &AppState, principal: &Principal) -> (serde_json::Map<String, serde_json::Value>, Vec<Component>) {
     let mut paths = serde_json::Map::new();
     let mut comps = Vec::new();
-    for vi in state.exec.descriptors() {
+    for vi in crate::discovery::visible_descriptors(state, principal) {
         let method = method_for_kind(vi.kind);
-        let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
+        let descriptor = crate::discovery::verb_descriptor_redacted(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
         let path_key = format!("/v1/{disambiguated_path}:{verb}");
@@ -239,9 +301,9 @@ fn openapi_paths(state: &AppState) -> (serde_json::Map<String, serde_json::Value
 /// the MERGE of that base with the live generated parts (ADR-0055,
 /// [`merge_openapi_base`]) when `RESTACT_OPENAPI_SPEC` loaded one onto
 /// [`AppState::openapi_base`].
-pub(crate) fn openapi_document(state: &AppState) -> serde_json::Value {
+pub(crate) fn openapi_document(state: &AppState, principal: &Principal) -> serde_json::Value {
     let live_x_restact = crate::discovery::service_config_json(state);
-    let (generated_paths, comps) = openapi_paths(state);
+    let (generated_paths, comps) = openapi_paths(state, principal);
     let mut doc = match &state.openapi_base {
         Some(base) => merge_openapi_base(base, live_x_restact, &generated_paths),
         None => serde_json::json!({
@@ -389,37 +451,59 @@ pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value>
     }
 }
 
-/// A strong ETag over the serialized document body: `"<sha256-hex>"`. Mirrors the
-/// data plane's content-hash ETag (`data_plane.rs`), driving `If-None-Match` 304
+/// A strong ETag over the serialized document body: `"<sha256-hex>"`. Same shape as
+/// the data plane's quoted-hex ETag, driving `If-None-Match` 304
 /// revalidation. Deterministic for a given body.
 fn body_etag(body: &[u8]) -> String {
     format!("\"{}\"", store::sha256_hex(body))
 }
 
 /// `GET /openapi.json` — the discovery-advertised OpenAPI document (ADR-0054).
-/// Unauthenticated, like discovery. Serialized once; a strong content-hash ETag
+/// Computed for the caller (ADR-0139): only the verbs discovery lists to them. Serialized once; a strong content-hash ETag
 /// supports `If-None-Match` conditional GETs (304 Not Modified).
 pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let doc = openapi_document(&state);
+    use crate::discovery::with_identity_headers;
+    // ADR-0139 D2: authenticated like any other request; a failed credential is the helper's `401`.
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
+        Ok((p, _delegation)) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
+    let authenticated = principal.subject.is_some();
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
+    let (st, pr) = (state.clone(), principal.clone());
+    let doc = match crate::invoke::run_blocking_read(permit, move || openapi_document(&st, &pr)).await {
+        Ok(d) => d,
+        Err(j) => {
+            return with_identity_headers(
+                &state,
+                crate::http_util::problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("openapi task failed: {j}"), ""),
+                false,
+            )
+        }
+    };
     let body = serde_json::to_vec(&doc).unwrap_or_default();
     let etag = body_etag(&body);
-    // Conditional GET: a matching `If-None-Match` is a cache revalidation → 304.
+    // Conditional GET: a matching `If-None-Match` is a cache revalidation → 304. The tag is a hash of
+    // THIS caller's filtered body, so one view's tag never matches another's.
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
         if inm == etag {
             let mut r = empty_response(StatusCode::NOT_MODIFIED);
             if let Ok(hv) = HeaderValue::from_str(&etag) {
                 r.headers_mut().insert(ETAG, hv);
             }
-            return r;
+            return with_identity_headers(&state, r, authenticated);
         }
     }
-    etag_response(StatusCode::OK, &etag, "application/json", body)
+    with_identity_headers(&state, etag_response(StatusCode::OK, &etag, "application/json", body), authenticated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_tests::fresh_state;
+    use crate::tests::http_tests::fresh_state;
 
     #[test]
     fn method_maps_function_to_get_and_action_to_post() {
@@ -430,7 +514,7 @@ mod tests {
     #[test]
     fn document_has_openapi_shape_and_shared_service_config() {
         let state = fresh_state();
-        let doc = openapi_document(&state);
+        let doc = openapi_document(&state, &Principal::anonymous());
         assert_eq!(doc["openapi"], "3.1.0");
         assert!(doc["info"]["title"].is_string());
         assert!(doc["info"]["version"].is_string());

@@ -142,7 +142,7 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. |
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
-| `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise. |
+| `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix. See below. |
 
 `get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
@@ -191,15 +191,15 @@ def invoke(input):
         "roles": caller.roles(),
         "scopes": caller.scopes(),
         "groups": caller.groups(),
-        "dept": caller.claim("dept"),
+        "kind": caller.subject_kind(),
         "actor": caller.actor(),
         "invoker": caller.invoker(),
     }
 ```
 
-`caller.actor()` is the delegated client's id when the request runs under a delegated token, else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs; it is `None` unless the verb was deployed with `?invoker=1`.
+`caller.actor()` is the string `delegated` when the request runs under a delegated token (the actor's id on a host that discloses real identities), else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs; it is `None` unless the verb was deployed with `?invoker=1`.
 
-On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"dept":null,"actor":null,"invoker":null}`. With a bearer token, the subject and claims come from the token. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"kind":"pairwise","actor":null,"invoker":null}`. With a bearer token, the subject is an opaque pairwise identifier by default (`caller.subject_kind()` is `"pairwise"`, or `"real"` on a host that discloses) and `caller.claim()` returns `None` except for operator-listed names. To record the real subject, call `obj.set_subject(name)` or `obj.set_subject_at(path, name)`; the caller's token needs the `identity:disclose` scope on a pairwise host. An older runner lacks `subject_kind`, `set_subject` and `set_subject_at`; rebuild it with `scripts/build-py-runner.sh`. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
 
 ## Call another verb
 
@@ -258,7 +258,7 @@ Each invocation runs under per-request limits that discovery reports under `defa
 
 ## Editor completion and type checks
 
-`obj`, `caller`, `llm`, `log` and `compose` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides.
+`obj`, `caller`, `llm`, `log`, `compose` and `publish` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides. `publish` is described in [Write verbs: Python](../authoring-verbs.md#python-server-side-no-toolchain).
 
 ## Next steps
 

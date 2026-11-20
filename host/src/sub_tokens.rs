@@ -41,7 +41,7 @@
 //!   `GET /v1` collection listing, `/operations*`, `/admin/*`,
 //!   `/v1/schedules*`, `/v1/subscriptions*`) — refused outright for a
 //!   sub-scoped principal, as before.
-//! - `lib.rs`'s `custom_route_handler` wrapper (every embedder-registered
+//! - `custom_routes.rs`'s `custom_route_handler` wrapper (every embedder-registered
 //!   route, e.g. a downstream `/chat` proxy) refuses a request that verifies
 //!   as a sub-token BEFORE the embedder's own handler ever runs — a v1
 //!   sub-token has no authority on any surface an embedder controls, and an
@@ -271,8 +271,8 @@ pub(crate) async fn mint_sub_token(
             // Fail closed: a store that cannot answer is not a licence to mint.
             Ok(Err(_)) | Err(_) => {
                 return problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
                     "grant store unavailable".into(),
                     ROUTE,
                 )
@@ -331,8 +331,8 @@ pub(crate) async fn mint_sub_token(
         // drifting.
         None => {
             return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported-feature",
                 "no HS256 issuer configured; sub-tokens cannot be minted".into(),
                 ROUTE,
             )
@@ -340,12 +340,12 @@ pub(crate) async fn mint_sub_token(
     };
     // D2's load-bearing attenuation check: can the CALLER itself read `prefix`,
     // against LIVE policy (the same read gate the data plane uses:
-    // `Executor::object_get`, which returns `None` for absent-OR-denied,
-    // indistinguishable — the same fail-closed shape `GET /v1/<path>` itself
-    // exhibits). Synchronous FsStore I/O, so run it off the reactor — carrying
+    // `Executor::object_directly_readable_checked`: `false` for absent-OR-denied,
+    // indistinguishable, like `GET /v1/<path>`; `Err` for a store fault, which is a 503, not a
+    // refusal of authority). Synchronous FsStore I/O, so run it off the reactor — carrying
     // the span and dispatch across that hop (the same carry `list_objects_handler`
     // and `meta_op`'s blocking hop use), or the `restact.policy` span
-    // `object_read_allowed` mints resolves the ambient dispatcher on the
+    // `object_read_allowed_checked` mints resolves the ambient dispatcher on the
     // blocking pool's own thread and is silently dropped from this request's
     // tree instead of nesting under `restact.auth`.
     let st = state.clone();
@@ -355,19 +355,22 @@ pub(crate) async fn mint_sub_token(
     let readable = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
             let _entered = carry_span.enter();
-            st.exec.object_get(&prefix2, &p2).is_some()
+            st.exec.object_directly_readable_checked(&prefix2, &p2)
         })
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or(Ok(false));
+    let readable = match readable {
+        Ok(r) => r,
+        Err(_) => {
+            return crate::data_plane::store_fault_problem(ROUTE);
+        }
+    };
     if !readable {
         return problem(
             StatusCode::FORBIDDEN,
             "forbidden",
-            format!(
-                "'{}' may not read '{prefix}'; a sub-token cannot be minted for it",
-                principal.label()
-            ),
+            format!("may not read '{prefix}'; a sub-token cannot be minted for it"),
             ROUTE,
         );
     }
@@ -405,8 +408,14 @@ pub(crate) async fn mint_sub_token(
     )
 }
 
+const MINT_METHODS: &[&str] = &["POST", "OPTIONS"];
+
 pub(crate) async fn options_mint_sub_token() -> Response {
-    options_response(&["POST", "OPTIONS"])
+    options_response(MINT_METHODS)
+}
+
+pub(crate) async fn mint_not_allowed() -> Response {
+    crate::http_util::not_allowed(MINT_METHODS)
 }
 
 // ---- D2: per-principal mint rate limit --------------------------------------
@@ -507,7 +516,7 @@ impl MintRateLimiter {
 /// verified** (H2 fix): `secret` is the SAME `RESTACT_JWT_SECRET`-derived key
 /// `authenticate_request` itself verifies against (threaded in by
 /// `cors_layer`'s caller, `serve`), reusing [`crate::auth::authenticate`]
-/// directly — the identical HS256 + `aud` + `exp` + `prefix`-required
+/// directly — the identical HS256 + `aud` + `exp` + lifetime cap + `prefix`-required
 /// verification the real request will be judged by, not a mere unverified
 /// peek at the claims. This closes the exploit primitive where a
 /// `sub-token`-SHAPED-but-garbage-signed bearer got the same CORS allowance
@@ -536,6 +545,7 @@ pub(crate) fn null_origin_allowed(
     parts: &axum::http::request::Parts,
     secret: Option<&[u8]>,
     trusted_headers: &TrustedHeaders,
+    max_ttl: Option<u64>,
 ) -> bool {
     if origin.as_bytes() != b"null" {
         return false;
@@ -578,7 +588,7 @@ pub(crate) fn null_origin_allowed(
         });
     let Some(token) = token else { return false };
     matches!(
-        crate::auth::authenticate(Some(token), Some(secret), crate::store::now_unix()),
+        crate::auth::authenticate(Some(token), Some(secret), crate::store::now_unix(), max_ttl),
         Ok(p) if p.sub_scope.is_some()
     )
 }
@@ -725,7 +735,7 @@ mod tests {
             .unwrap();
         let origin = axum::http::HeaderValue::from_static("null");
         let (parts, _) = std::mem::replace(&mut req, axum::http::Request::new(())).into_parts();
-        assert!(null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted()));
+        assert!(null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted(), None));
     }
 
     /// H2 (part of): a preflight declaring a MUTATING follow-up method must
@@ -745,7 +755,7 @@ mod tests {
             .unwrap();
         let origin = axum::http::HeaderValue::from_static("null");
         let (parts, _) = std::mem::replace(&mut req, axum::http::Request::new(())).into_parts();
-        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted(), None));
     }
 
     #[test]
@@ -756,7 +766,7 @@ mod tests {
             .unwrap();
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("https://evil.example");
-        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, Some(&secret()), &no_trusted(), None));
     }
 
     /// H2 core fix: the actual request is granted the allowance ONLY for a
@@ -796,16 +806,54 @@ mod tests {
         };
 
         assert!(
-            null_origin_allowed(&origin, &mk(&genuine_sub_token), Some(&real_secret), &no_trusted()),
+            null_origin_allowed(&origin, &mk(&genuine_sub_token), Some(&real_secret), &no_trusted(), None),
             "a genuinely-signed sub-token is allowed"
         );
         assert!(
-            !null_origin_allowed(&origin, &mk(&ordinary_token), Some(&real_secret), &no_trusted()),
+            !null_origin_allowed(&origin, &mk(&ordinary_token), Some(&real_secret), &no_trusted(), None),
             "an ordinary bearer is never allowed"
         );
         assert!(
-            !null_origin_allowed(&origin, &mk(&bogus_signed_sub_token), Some(&real_secret), &no_trusted()),
+            !null_origin_allowed(&origin, &mk(&bogus_signed_sub_token), Some(&real_secret), &no_trusted(), None),
             "H2: a sub-token-SHAPED bearer signed with the WRONG key must be refused, not just peeked at"
+        );
+    }
+
+    /// A sub-token the verifier refuses (no `exp`, or a lifetime over the cap) gets no null-origin
+    /// allowance either: CORS must not extend to a bearer the real request will answer 401.
+    #[test]
+    fn null_origin_allowed_refuses_an_expless_or_over_cap_sub_token() {
+        let real_secret = secret();
+        let now = crate::store::now_unix();
+        let sub = |claims: serde_json::Value| crate::auth::mint_hs256(&claims, &real_secret);
+        let within = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x", "exp": now + 300}));
+        let no_exp = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x"}));
+        let over_cap = sub(serde_json::json!({"aud": SUBTOKEN_AUD, "sub": "a", "prefix": "x", "exp": now + 7200}));
+        let origin = axum::http::HeaderValue::from_static("null");
+        let mk = |token: &str| {
+            axum::http::Request::builder()
+                .method("GET")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        assert!(
+            null_origin_allowed(&origin, &mk(&within), Some(&real_secret), &no_trusted(), Some(3600)),
+            "control: a within-cap sub-token keeps the allowance"
+        );
+        assert!(
+            !null_origin_allowed(&origin, &mk(&no_exp), Some(&real_secret), &no_trusted(), None),
+            "an exp-less sub-token never gets the allowance, cap or no cap"
+        );
+        assert!(
+            !null_origin_allowed(&origin, &mk(&over_cap), Some(&real_secret), &no_trusted(), Some(3600)),
+            "an over-cap sub-token gets none"
+        );
+        assert!(
+            null_origin_allowed(&origin, &mk(&over_cap), Some(&real_secret), &no_trusted(), None),
+            "control: the same token with the cap off keeps it"
         );
     }
 
@@ -835,7 +883,7 @@ mod tests {
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("null");
         assert!(
-            !null_origin_allowed(&origin, &parts, Some(&real_secret), &trusted),
+            !null_origin_allowed(&origin, &parts, Some(&real_secret), &trusted, None),
             "ambient trusted-header identity would win server-side; CORS must not open for the bearer"
         );
         // Sanity: with NO trusted header on the request (feature configured,
@@ -847,7 +895,7 @@ mod tests {
             .body(())
             .unwrap();
         let (parts2, _) = req2.into_parts();
-        assert!(null_origin_allowed(&origin, &parts2, Some(&real_secret), &trusted));
+        assert!(null_origin_allowed(&origin, &parts2, Some(&real_secret), &trusted, None));
     }
 
     #[test]
@@ -864,7 +912,7 @@ mod tests {
             .unwrap();
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("null");
-        assert!(!null_origin_allowed(&origin, &parts, Some(&real_secret), &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, Some(&real_secret), &no_trusted(), None));
     }
 
     #[test]
@@ -876,6 +924,6 @@ mod tests {
             .unwrap();
         let (parts, _) = req.into_parts();
         let origin = axum::http::HeaderValue::from_static("null");
-        assert!(!null_origin_allowed(&origin, &parts, None, &no_trusted()));
+        assert!(!null_origin_allowed(&origin, &parts, None, &no_trusted(), None));
     }
 }

@@ -8,8 +8,10 @@ summary: >-
   and discovery are unchanged.
 ---
 # ADR-0126 — Script verbs read binary values, capped at a quarter of the script heap (restact#559)
- Accepted 2026-10-21 (Chris approved D3, D7 and the content-type refusal). Driven by restact#559 and
-Chris's rulings of the same day: bind `get-bytes` and `get-bytes-at` in both runners, in the #558
+
+Amended by [ADR-0160](0160-verb-tier-binary-write.md): the compiled tier writes binary values with set-bytes and set-bytes-at; the script tiers read and do not write at the public release, and their write follows it with a heap-derived cap like this ADR's read cap (ADR-0160 D7).
+ Accepted 2026-10-21, with D3, D7 and the content-type refusal approved. Driven by restact#559 and
+the rulings of the same day: bind `get-bytes` and `get-bytes-at` in both runners, in the #558
 branch; cap a read at a quarter of the script heap, checked before the copy, with an error that
 names the limit and points at compiled verbs; tie the cap to the heap, not to a new setting. Amends
 ADR-0053 (a script frame's `get-bytes` is capped) and ADR-0024/ADR-0025 (the host-runner contract

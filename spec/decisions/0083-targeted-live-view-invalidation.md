@@ -9,6 +9,9 @@ summary: >-
 ---
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
+Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a subtree delivery decided after an authorization change that followed the event's publish is suppressed (Chris, 2026-11-18).
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): an `onDelete` carries its pre-delete read set for the subtree gate, and the ring no longer keeps its attributes.
+
 ## Context
 
 A client rendering a live view needs **block-scoped repaint**: when object X changes, repaint only
@@ -31,8 +34,8 @@ mutation, and fixes only the three event *names* (`onCreate`, `onChange`, `onDel
 shape is specified**. The `{event, object, subject}` payload is real host behavior that no client
 may rely on until it is normative. The fix is not a new event vocabulary: it is making the
 already-targeted lifecycle events reachable from the one subscription a page holds, plus telling
-the client what each view read. The normative wire contract now lives in the draft (§"The read set
-of an invocation" and §Delivering events to clients); this record keeps the decisions and the why.
+the client what each view read. The normative wire contract now lives in the Events draft (§"The read set
+of an invocation" and §Delivering events to clients (SSE)); this record keeps the decisions and the why.
 
 ## Decision
 
@@ -124,7 +127,7 @@ deepest first), forwarding the RAW event to any ancestor with a subtree subscrib
 hash miss per ancestor while nothing has opted in and has no silent-loss mode. The alternative, the
 lossy bounded global `tap` of ADR-0045, was rejected: a lagging receiver silently misses events with
 no gap signal, the exact staleness this feature removes. `EventBus` stays principal-agnostic; the
-per-connection read gate runs in `sse_subscribe` (`lib.rs`) at render time:
+per-connection read gate runs in `sse_subscribe` (`sse.rs`) at render time:
 `object_directly_readable` for `onCreate`/`onChange` and `object_readable_from_snapshot` for
 `onDelete`. The pre-delete snapshot is captured by `object_delete` inside the delete's own per-key
 lock and rides the internal `Event` as `delete_pre_attrs: Option<Arc<BTreeMap<..>>>`, which is
@@ -189,5 +192,15 @@ does not consume them.
   [ADR-0059](0059-ui-catalog-v0.3-subscribe.md) — `page.subscribe` and the anchor-topic pattern;
   [ADR-0044](0044-runs-as-owner.md); [ADR-0062](0062-prefix-inherited-object-policy.md);
   [ADR-0071](0071-verb-object-query.md); ADR-0110 (Residual 1).
-- `spec/draft-byrd-restact-protocol-00.md` §Publishing events, §Delivering events to clients and
+- Events draft §Publishing events, §Delivering events to clients (SSE) and
   §"The read set of an invocation".
+
+## Amendment (2026-11-05, stackumi/restact#64): where the read-set requirement lives
+
+The spec split moved the read-set requirements to the events draft, whose "The read set of an
+invocation" defines `Restact-Read-Set` and `Restact-Read-Set-Coarse` for a server that advertises
+`targeted-invalidation`. The core draft's "Extension specifications" section keeps the two names
+reserved and says a server MUST NOT emit either unless it advertises that token, which binds even a
+server that implements the feature without advertising it. The reference host emitted the headers with
+eventing off, when it withholds the token; restactd#1100 gates the emission on the same predicate as
+the advertisement.

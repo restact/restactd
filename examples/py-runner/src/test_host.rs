@@ -27,6 +27,7 @@ pub fn call(func: &'static str, args: &[&str]) -> Call {
 struct State {
     calls: Vec<Call>,
     text: Option<String>,
+    json: Option<String>,
     error: Option<(String, String)>,
 }
 
@@ -42,6 +43,17 @@ pub fn take_calls() -> Vec<Call> {
 /// Make every `option<string>` import on this thread return `v`.
 pub fn set_text(v: Option<&str>) {
     STATE.with(|s| s.borrow_mut().text = v.map(str::to_string));
+}
+
+/// Make `object::get` / `object::get_at` return a `json` property-value carrying exactly `v`
+/// (verbatim, so a test can hand the runner text it cannot parse). Takes precedence over `set_text`.
+pub fn set_json(v: Option<&str>) {
+    STATE.with(|s| s.borrow_mut().json = v.map(str::to_string));
+}
+
+fn pv_out() -> Option<crate::bindings::rest_act::plugin::object::PropertyValue> {
+    use crate::bindings::rest_act::plugin::object::PropertyValue;
+    STATE.with(|s| s.borrow().json.clone()).map(PropertyValue::Json).or_else(|| text().map(PropertyValue::Text))
 }
 
 /// Make every `result<_, invocation-error>` import on this thread fail with this error.
@@ -138,6 +150,39 @@ pub mod identity {
         rec("identity::actor", vec![]);
         text()
     }
+    pub fn subject_kind() -> crate::bindings::rest_act::plugin::identity::SubjectForm {
+        rec("identity::subject_kind", vec![]);
+        crate::bindings::rest_act::plugin::identity::SubjectForm::Real
+    }
+}
+
+pub mod request {
+    use super::*;
+    /// The method the double reports; `GET` unless a test sets one.
+    pub fn method() -> String {
+        rec("request::method", vec![]);
+        text().unwrap_or_else(|| "GET".to_string())
+    }
+    pub fn header(name: &str) -> Result<Option<String>, InvocationError> {
+        rec("request::header", vec![name.to_string()]);
+        failure().map_or_else(|| Ok(text()), Err)
+    }
+}
+
+pub mod response {
+    use super::*;
+    pub fn set_status(status: u16) -> Result<(), InvocationError> {
+        rec("response::set_status", vec![status.to_string()]);
+        unit()
+    }
+    pub fn set_header(name: &str, value: &str) -> Result<(), InvocationError> {
+        rec("response::set_header", vec![name.to_string(), value.to_string()]);
+        unit()
+    }
+    pub fn set_content_type(value: &str) -> Result<(), InvocationError> {
+        rec("response::set_content_type", vec![value.to_string()]);
+        unit()
+    }
 }
 
 pub mod object {
@@ -161,7 +206,7 @@ pub mod object {
     }
     pub fn get(name: &str) -> Option<PropertyValue> {
         rec("object::get", vec![name.to_string()]);
-        text().map(PropertyValue::Text)
+        super::pv_out()
     }
     pub fn set(name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
         rec("object::set", vec![name.to_string(), pv(value)]);
@@ -175,9 +220,17 @@ pub mod object {
         rec("object::remove_at", vec![path.to_string(), name.to_string()]);
         unit()
     }
+    pub fn set_subject(name: &str) -> Result<(), InvocationError> {
+        rec("object::set_subject", vec![name.to_string()]);
+        unit()
+    }
+    pub fn set_subject_at(path: &str, name: &str) -> Result<(), InvocationError> {
+        rec("object::set_subject_at", vec![path.to_string(), name.to_string()]);
+        unit()
+    }
     pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         rec("object::get_at", vec![path.to_string(), name.to_string()]);
-        text().map(PropertyValue::Text)
+        super::pv_out()
     }
     pub fn set_at(path: &str, name: &str, value: &PropertyValue) -> Result<(), InvocationError> {
         rec("object::set_at", vec![path.to_string(), name.to_string(), pv(value)]);
@@ -253,11 +306,19 @@ mod pins {
     pin!(fn(&str) -> Option<String>; real::identity::claim, dbl::identity::claim);
     pin!(fn() -> Option<String>; real::identity::invoker, dbl::identity::invoker);
     pin!(fn() -> Option<String>; real::identity::actor, dbl::identity::actor);
+    pin!(fn() -> real::identity::SubjectForm; real::identity::subject_kind, dbl::identity::subject_kind);
+    pin!(fn() -> String; real::request::method, dbl::request::method);
+    pin!(fn(&str) -> Result<Option<String>, E>; real::request::header, dbl::request::header);
+    pin!(fn(u16) -> Result<(), E>; real::response::set_status, dbl::response::set_status);
+    pin!(fn(&str, &str) -> Result<(), E>; real::response::set_header, dbl::response::set_header);
+    pin!(fn(&str) -> Result<(), E>; real::response::set_content_type, dbl::response::set_content_type);
     pin!(fn() -> Option<String>; real::object::path, dbl::object::path);
     pin!(fn(&str) -> Option<real::object::PropertyValue>; real::object::get, dbl::object::get);
     pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);
     pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
+    pin!(fn(&str) -> Result<(), E>; real::object::set_subject, dbl::object::set_subject);
+    pin!(fn(&str, &str) -> Result<(), E>; real::object::set_subject_at, dbl::object::set_subject_at);
     pin!(fn(&str, &str) -> Option<real::object::PropertyValue>; real::object::get_at, dbl::object::get_at);
     pin!(fn(&str, &str, &real::object::PropertyValue) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
     pin!(fn(&str, &str, &real::object::PropertyValue, Option<&real::object::PropertyValue>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);

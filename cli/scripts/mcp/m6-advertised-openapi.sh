@@ -163,6 +163,40 @@ run_suite() {
 
   mcp_stop
   stop_host
+
+  ### Round 4 — the host's document is per caller (ADR-0139): an owner-only verb is enriched for
+  ### its owner's bearer (the same-origin advertised document is fetched with it) and absent
+  ### from an anonymous caller's tools/list #####################################################
+
+  local owner_jwt
+  owner_jwt=$(mint_sub alice)
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  req PUT "$BASE/v1/mine" '{"s":"anchor"}' "$owner_jwt"
+  is_2xx || bad "create mine object as alice ($RC): $BODY"
+  deploy_js "mine:priv" function "" "$owner_jwt" 'function invoke() { return { ok: true }; }'
+  if [ "$RC" = 201 ]; then ok "seed mine:priv as alice (201, born owner-only)"; else bad "seed mine:priv as alice ($RC): $BODY"; fi
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$owner_jwt"
+  mcp_req tools/list '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="mine__priv")) as $t
+      | $t.outputSchema != null
+    ' >/dev/null 2>&1; then
+    ok "owner bearer: mine__priv is listed AND enriched (outputSchema present) from the caller's own /openapi.json"
+  else
+    bad "owner bearer: mine__priv should be enriched from the owner's own document ($BODY)"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
+  mcp_req tools/list '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '[.result.tools[].name] | index("mine__priv") == null' >/dev/null 2>&1; then
+    ok "anonymous: the owner-only mine__priv is absent from tools/list"
+  else
+    bad "anonymous: mine__priv should not be listed ($BODY)"
+  fi
+  mcp_stop
+  stop_host
 }
 
 run_suite

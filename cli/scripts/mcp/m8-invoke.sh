@@ -5,7 +5,7 @@
 # tool exists because the bridge cannot control CLIENT-side tool-list caching: an MCP client
 # that snapshots tools/list at connect time never surfaces a dynamic tool registered after
 # deploy_verb, however promptly the bridge emits notifications/tools/list_changed (a
-# downstream M4 field failure — see DESIGN.md's M8 section). This suite deploys JS verbs, so
+# failure seen in a field run; see DESIGN.md's M8 section). This suite deploys JS verbs, so
 # (like m2-forge.sh) it requires the js-runner.
 set -u
 cd "$(dirname "$0")" || exit 1

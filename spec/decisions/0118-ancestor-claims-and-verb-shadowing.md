@@ -9,17 +9,17 @@ summary: >-
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
-Proposed 2026-10-17; accepted 2026-10-21 (Chris), restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
+Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
 adopted amendments ([board/board-report.md](board/board-report.md); votes in
-[board/votes.md](board/votes.md)) and Chris's rulings of the same day, C1 to C9 (C9:
+[board/votes.md](board/votes.md)) and the rulings of the same day, C1 to C9 (C9:
 [board/c9-review.md](board/c9-review.md)).
 
 **Implementation (2026-10-26).** Steps 1a (restact#370), 1b-i (the probe), 1b-ii (the guard, restact#292
 and #371) and 1c (restact#373) are implemented. Steps 1d and restact#213 are not.
 
 Driven by restact#292 (strict binding does not protect an ancestor nobody has created yet),
-restact#213 (may an entity owner shadow an inherited verb?) and stackumi/stackumi#631 (the same
-family, measured downstream). D8 fixes restact#370 (same-level precedence depends on deploy order).
+restact#213 (may an entity owner shadow an inherited verb?) and a downstream report of the same
+family, measured in a production consumer. D8 fixes restact#370 (same-level precedence depends on deploy order).
 Amends ADR-0113 D7 and its `implicit` boot warning, ADR-0079 residuals 2 and 4, ADR-0062's
 prefix-squatting residual, ADR-0031 §4 "Not covered", ADR-0030 (coupled `DELETE`, D6), ADR-0111
 (the reown selection, D6) and ADR-0029.
@@ -35,7 +35,7 @@ moves to its own proposed ADR.
 tests the owner of a route's deepest concrete ancestor only when that ancestor exists. Measured:
 alice `PUT /v1/ws/1` (204); bob `PUT /v1/ws` (204), so bob owns the ancestor; bob deploys `ws:get`
 with `exec=public` (201); alice's `GET /v1/ws/1` returns bob's output. Accessor dispatch
-(`lib.rs` ~3640, `accessor_for_method` ~3918; ADR-0031/0037) walks the ancestry and invokes the
+(`server/dispatch.rs`, `accessor_for_method`; ADR-0031/0037) walks the ancestry and invokes the
 resolved verb as the caller, so alice's own PUT/PATCH/DELETE on `ws/1` runs bob's code with alice's
 authority.
 
@@ -276,7 +276,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     principal with K or more own descendants under an absent X needs the operator to create X
     (Consequences). Another principal cannot make P's probe more expensive, because only P's own
     rows are walked before the first foreign one. P can make its own probe slower, up to K, and the
-    timing of that walk is residual H4b. The depth concern raised on #292 (`/a/r/e/a/l/l/y/...`)
+    timing of that walk is residual H4b. The walk also ends by the writing caller's deadline (a verb
+    frame's wall, the tree's, a worker's or the request's): a read that runs past it refuses the write as
+    `timeout` (504), not as a store error or a claim, and a verb's guest cannot catch it. The depth concern raised on #292 (`/a/r/e/a/l/l/y/...`)
     applies to option (b) below, not to this probe.
   - **No ancestor locking.** A race in which P's probe of `X` passes while Q creates `X/d` lets
     Q's object land under P's new `X`. The result is the same as if P had created X a moment
@@ -341,13 +343,13 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     silently skip. The in-process leg keeps the baseline posture. There is no third conformance
     leg.
   - **Worker switch.** A process-isolation worker refuses to start without `RESTACT_ANCESTRY_GUARD`.
-  - **Boot posture line.** One line beside `object binding:` (`lib.rs:1339`), in one of these forms:
+  - **Boot posture line.** One line beside `object binding:` (`server/serve.rs`), in one of these forms:
     - `ancestor-creation guard: on (strict binding, policy inheritance on); operator exemption: [sub:ops-1] (RESTACT_ADMIN_REOWN)`
     - `…; operator exemption: none (RESTACT_ADMIN_REOWN unset)`
     - `ancestor-creation guard: off (no authentication configured)`
     - `ancestor-creation guard: off (implicit binding, policy inheritance off)`
 
-    The REOWN boot line (`lib.rs:1394`) and its `docs/configuration.md` row say that REOWN also
+    The REOWN boot line (`server/serve.rs`) and its `docs/configuration.md` row say that REOWN also
     carries this ADR's direct-create exemption. ADR-0113's `implicit` warning adds that the guard
     is off.
 
@@ -434,7 +436,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   read-only delegated grant (ADR-0109), which admits only function invocations, so a shadow it
   reaches can return false output but cannot change state or spend from a typed connector. On the
   reference host a path-scoped sub-token runs no verb at all, accessors included, and reads only
-  the stored representation (`sub_tokens.rs:11-40`, `lib.rs:3651`). So for a reader it bypasses a
+  the stored representation (`sub_tokens.rs:11-40`, `server/dispatch.rs`). So for a reader it bypasses a
   shadow accessor entirely.
 
 ### Phase 2: sealing (not accepted by this ADR)
@@ -488,7 +490,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 
 - **D11 — Forward-only, with an audit.** No existing object, verb or owner is refused, removed or
   re-owned at upgrade. A read-only audit lists what the upgrade would leave in place.
-  - **How it runs** (amended by ADR-0124 D1; Chris, 2026-10-20). `restactd audit ancestry` audits
+  - **How it runs** (amended by ADR-0124 D1). `restactd audit ancestry` audits
     the store and exits, with no listener and no serve-and-audit mode, and prints `ancestry-audit:`
     lines. It never creates or stamps a store.
   - **Exit codes.** 0, no findings; 3, findings; 1, the audit could not complete, including a data
@@ -510,7 +512,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
        deploy-order, route-order and D8 winners. Natives are included.
     3. Orphan definitions: every definition whose anchor object is absent or owned by someone other
        than the definition's owner.
-  - **Counting rules** (restact#392). An operator-exempt ancestor is listed as `exempt` and left out of the claim count and the exit code, since an operator-owned ancestor is by design no squat. The class compares the ancestor's stamp with every foreign descendant's: `after` when later than all, `before` when earlier than all, else `unknown` (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest. Claims and orphans are in scope only when the audit's own environment turns the guard on (D2: authentication configured, and a coupled binding mode or `RESTACT_POLICY_INHERITANCE`, computed with the server's own parsing); orphans only under a coupled mode (D3); with the guard off one `ancestry-audit:` note says so and neither is listed or counted. Precedence changes are always listed and counted. State that this host's startup bootstrap writes (the backing objects, `docs/<stem>` with exactly `{document, title}`, and the bootstrap verbs whose stored record equals what the bootstrap deploy writes: route, file hash, kind, limits, allowed calls, policy, grants, produces, runs-as and paused flags, with no declared data property; read from the same environment the server reads) is listed as class `host-bootstrap` and not counted; the match is exact, so an extra anonymous object, an edited doc, a verb bootstrap did not deploy or deployed differently, a different hash or an unreadable file is counted (Chris, 2026-10-27). The audit mints and checks no page token and creates nothing. The boot line is a stderr `warning:` event printed after serving starts, once the count finishes.
+  - **Counting rules** (restact#392). An operator-exempt ancestor is listed as `exempt` and left out of the claim count and the exit code, since an operator-owned ancestor is by design no squat. The class compares the ancestor's stamp with every foreign descendant's: `after` when later than all, `before` when earlier than all, else `unknown` (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest. Claims and orphans are in scope only when the audit's own environment turns the guard on (D2: authentication configured, and a coupled binding mode or `RESTACT_POLICY_INHERITANCE`, computed with the server's own parsing); orphans only under a coupled mode (D3); with the guard off one `ancestry-audit:` note says so and neither is listed or counted. Precedence changes are always listed and counted. State that this host's startup bootstrap writes (the backing objects, `docs/<stem>` with exactly `{document, title}`, and the bootstrap verbs whose stored record equals what the bootstrap deploy writes: route, file hash, kind, limits, allowed calls, policy, grants, produces, runs-as and paused flags, with no declared data property; read from the same environment the server reads) is listed as class `host-bootstrap` and not counted; the match is exact, so an extra anonymous object, an edited doc, a verb bootstrap did not deploy or deployed differently, a different hash or an unreadable file is counted. The audit mints and checks no page token and creates nothing. The boot line is a stderr `warning:` event printed after serving starts, once the count finishes.
   - **Line format.** A finding names the ancestor and its owner, its class, the descendant count,
     the number of other owners, what it hosts (bound verbs, hooks, declarations or an anchor) and
     the remediation call. The run ends with
@@ -616,7 +618,7 @@ that remains is H4b.
 
 ## Proposed draft and registry text
 
-Chris approved this text on 2026-10-17 (C3 to C5). The restact-specs PR carries it; the x-restact
+This text is approved (C3 to C5). The restact-specs PR carries it; the x-restact
 `featureToken` enum already lists the token. Phase-2 text is held out (D10).
 
 **§Object Binding**, a new paragraph after "Under a coupled mode, because the object owns its verbs…":
@@ -852,8 +854,7 @@ guard. Both orders work on today's host. The `rev-bump-restact` checklist names 
 **The stackumi issue.** One stackumi issue lists the items below, including the
 `RESTACT_ADMIN_REOWN` Helm value and the explicit signal, and Security's point that an agent's
 restraints stay out of agent-owned subtrees. It lists the three gaps in the security note as
-pre-existing items, not as consequences of this ADR. It is filed before the phase-1 PR merges, and
-this ADR links it (stackumi/stackumi#681).
+pre-existing items, not as consequences of this ADR. It is filed before the phase-1 PR merges.
 
 **Client handling.** The stackumi client handles `409 ancestor-claim` as terminal, not retryable.
 
@@ -887,8 +888,7 @@ this ADR links it (stackumi/stackumi#681).
   precondition, `precondition-failed` swallowed; `:288`, `:586`), then claim the message. The first
   poster owns the root today too, so ownership does not change.
 - **Flows 3 and 4 need an operator.** Stock stackumi configures none. Stackumi sets
-  `RESTACT_ADMIN_REOWN` to a dedicated operator subject, not the steward's everyday account
-  (stackumi/stackumi#603), and its operator requests carry the reference host's explicit signal
+  `RESTACT_ADMIN_REOWN` to a dedicated operator subject, not the steward's everyday account, and its operator requests carry the reference host's explicit signal
   (D1). The Helm chart has no env passthrough, so this needs a new Helm value, which
   `check-deploy.sh` checks.
   - **Flow 3, delete then re-create.** The objects screen (`objectsScreen.ts:546`) warns before it
@@ -957,7 +957,7 @@ that touches storage runs Mem, Fs and PostgreSQL.
    restart and on PG, with the left-to-right winner; CORE/RES-05; a hook parity cell.
 2. **Step 1b-i, the probe** (`store.rs`, `pg/`). `probe_foreign_descendant` with the Mem and Fs
    overrides and the PG override, and the bench that sets K. No behaviour change.
-3. **Step 1b-ii, the guard** (`wasm_exec/data.rs`, `wasm_exec.rs`, `management.rs`, `lib.rs`,
+3. **Step 1b-ii, the guard** (`wasm_exec/data.rs`, `wasm_exec.rs`, `management.rs`, `server/dispatch.rs`,
    `discovery.rs`, `openapi_doc.rs`, `http_util.rs`, `process_exec.rs`). The switch, the admission
    function, the guard at every site, the call-time pre-check and the 409, the token and its
    conformance check, the exemption and its request signal (after restact#285), the auto-create
@@ -977,8 +977,7 @@ that touches storage runs Mem, Fs and PostgreSQL.
 
 Phase 2 (sealing) belongs to D10's own ADR.
 
-**Follow-up issues:** the stackumi issue (stackumi/stackumi#681, before the phase-1 PR merges;
-Downstream), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
+**Follow-up issues:** the stackumi issue (before the phase-1 PR merges; Downstream), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
 S5, H5). `secret_mount_put` no longer stamps `$owner` on a legacy ownerless slot (#275). The
 `object-binding` advertisement is #388.
 
@@ -992,8 +991,7 @@ loaded it. A store read error refuses the operation.
 ## References
 
 restact#292, restact#213, restact#285, restact#291, restact#205, restact#307, restact#370,
-restact#371, restact#373, restact#378, restact#380, restact#388, stackumi/stackumi#631,
-stackumi/stackumi#603. ADR-0029, ADR-0030, ADR-0031, ADR-0035, ADR-0037, ADR-0044, ADR-0046,
+restact#371, restact#373, restact#378, restact#380, restact#388. ADR-0029, ADR-0030, ADR-0031, ADR-0035, ADR-0037, ADR-0044, ADR-0046,
 ADR-0052, ADR-0060, ADR-0062, ADR-0079, ADR-0085, ADR-0087, ADR-0095, ADR-0100, ADR-0109, ADR-0110,
 ADR-0111, ADR-0112, ADR-0113. RFC 4918 §9.7.1. Expert-board record:
 [board/board-report.md](board/board-report.md), [board/votes.md](board/votes.md) and the papers

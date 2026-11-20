@@ -12,8 +12,8 @@ native host + example verbs + both scripting runners, in a slim distroless non-r
 
 | Setting | Value | Note |
 |---|---|---|
-| `RESTACT_BIND` | `0.0.0.0:8080` | The host defaults to `127.0.0.1` (unreachable from outside the container), so the image overrides it. |
-| `RESTACT_ALLOWED_HOSTS` | `localhost` | The image answers to `localhost`/`127.0.0.1`/`[::1]` only; any other `Host` gets `403`. Set the names clients use (`-e RESTACT_ALLOWED_HOSTS=restact.example.com`) when you reach it by another name (ADR-0117). |
+| `RESTACT_BIND` | `0.0.0.0:8080` | The host defaults to `127.0.0.1` (unreachable from outside the container), so the image overrides it. With no auth set the host then refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` is passed; the image does not set it. |
+| `RESTACT_ALLOWED_HOSTS` | `localhost` | The image answers to `localhost`/`127.0.0.1`/`[::1]` only; any other `Host` gets `403`. Set the names clients use (`-e RESTACT_ALLOWED_HOSTS=restact.example.com`) when you reach it by another name (ADR-0117). This stops DNS rebinding, not other machines (a caller can send `Host: localhost`): publish an unauthenticated container on `127.0.0.1` (`-p 127.0.0.1:8080:8080`). |
 | `RESTACT_DATA_DIR` | `/data` | A `VOLUME`; persist it. |
 | workdir | `/app` | So the relative default `RESTACT_*_WASM` paths resolve, and repo docs resolve when `RESTACT_BUILTIN_SITE=1` is set (ADR-0106; off by default — the image does NOT bake it in). |
 | healthcheck | `restactd healthcheck` (exec form) | Liveness: one GET of `/healthz` on `RESTACT_BIND`. The image has no `curl`. |
@@ -45,6 +45,8 @@ docker run -d -p 8080:8080 \
   -v restact-data:/data \
   restactd:dev
 ```
+
+`RESTACT_ISOLATION=process` Landlock-confines each worker, so the container exits at boot if its runtime blocks the `landlock_*` calls (gVisor) or its kernel has no Landlock; the fatal line names `RESTACT_WORKER_CONFINEMENT` (`best-effort` or `off` runs workers unconfined).
 
 ### The volume-ownership gotcha
 
@@ -83,8 +85,10 @@ The demo runs anonymous-open (no `RESTACT_JWT_SECRET`) so a write on one node re
 with no token — the simplest illustration. It sets `RESTACT_PG_ALLOW_PLAINTEXT=1` because that
 `postgres:16` has no TLS (fine on the trusted compose network; **drop it in production** and use
 `sslmode=verify-full`). For an authenticated cross-node demo, set the **same** `RESTACT_JWT_SECRET`
-on both nodes (a token minted against node A validates on node B). Each node binds `0.0.0.0:8080`
-*inside* its container (so the image healthcheck works); only the host port mapping differs.
+on both nodes (a token minted against node A validates on node B), and drop
+`RESTACT_ALLOW_UNAUTHENTICATED_BIND`, which the compose file sets only because the demo has no auth.
+Each node binds `0.0.0.0:8080` *inside* its container (so the image healthcheck works); only the
+host port mapping differs.
 
 ### Health probes — wire the right one to the right check
 
@@ -96,8 +100,8 @@ on both nodes (a token minted against node A validates on node B). Each node bin
 
 - **`max_connections`** ≥ N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few LISTEN
   conns), plus up to `RESTACT_MAX_WASM_INFLIGHT` worker conns under `RESTACT_ISOLATION=process`.
-- **`RESTACT_PG_LOCK_POOL_SIZE`** is the per-node concurrent-object-write ceiling (each write holds
-  one lock connection for its critical section) — raise it for write-heavy clusters.
+- **`RESTACT_PG_LOCK_POOL_SIZE`** is the per-node ceiling on concurrent object writes and verb-management
+  writes (each holds one lock connection for its critical section) — raise it for write-heavy clusters.
 - **Front a large cluster with PgBouncer in *session* mode** — transaction mode breaks the session
   advisory locks the write serialization relies on.
 - **Degradation is deliberate:** the idempotency claim **fails closed** (→ `409`) and the cross-node

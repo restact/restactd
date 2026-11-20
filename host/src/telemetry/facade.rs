@@ -247,8 +247,8 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
         // `Remote{code,..}` (returned by a process-isolated worker,
         // `process_exec.rs`) is reachable ONLY through `host_err`'s
-        // `"host-error"` sentinel now — every OTHER case this used to
-        // classify by `code` (a guest's own chosen code, an execute
+        // `"internal"` sentinel — every OTHER case
+        // classified by `code` (a guest's own chosen code, an execute
         // refusal, a busy loop) is tagged NATIVELY, in-process, on the
         // worker, via `invoke_outcome`/`wire_tag_for` and sent on the wire,
         // before it is ever flattened to this `code` string — so this arm
@@ -265,14 +265,18 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         | Err(InvokeError::TooLarge(_))
         | Err(InvokeError::Trap(_))
         | Err(InvokeError::Unavailable(_))
+        | Err(InvokeError::Busy { .. })
+        | Err(InvokeError::Superseded(_))
+        | Err(InvokeError::Internal(_))
         | Err(InvokeError::Refused { .. })
+        | Err(InvokeError::BadRequest(_))
         | Err(InvokeError::NotFound)
         | Err(InvokeError::VerbNotDeployed) => InvokeOutcome::VerbError,
     }
 }
 
 /// The WORKER's tag computation, extracted to ONE function so the
-/// `RESTACT_WORKER` path (`lib.rs`'s `run_worker`) and the oracle pin
+/// `RESTACT_WORKER` path (`worker.rs`'s `run_worker`) and the oracle pin
 /// (`b1_oracle_isolated_outcome_matches_in_process_for_every_native_class`
 /// below) call the SAME code, rather than the oracle re-implementing
 /// `invoke_outcome(&result)` as its own copy — a copy pins only that two
@@ -520,7 +524,7 @@ pub(crate) fn record_auth_success(
     // `restact.auth` (the `/v1/{*path}` dispatch path and `upload_module`,
     // each of which mints its own); `http.server` (B3 made it ROUTER-WIDE, so
     // it is ambient-current for every embedder-registered custom/native
-    // route's `authenticate_request` call in `lib.rs`'s generic `on(...)`
+    // route's `authenticate_request` call in `custom_routes.rs`'s generic `on(...)`
     // wrapper — a route with no dedicated `restact.auth` span, exactly the
     // "static/custom route" case this comment originally described as
     // `Span::none()`); `restact.mcp.call_tool` (`mcp_facet.rs`'s `call_tool`
@@ -671,7 +675,7 @@ pub(crate) fn record_egress_connector(span: &tracing::Span, connector: &str) {
 /// is already a fixed `&'static str` constant `egress.rs` alone defines —
 /// this is a type layer over an already-closed taxonomy, never a new source
 /// of truth, and `Other` is a defensive catch-all (never expected to be
-/// hit; `egress.rs` mints no code outside this list) rather than a panic,
+/// hit; `egress.rs` mints no code outside this list, `llm.rs`'s kind-mismatch included) rather than a panic,
 /// the same reasoning behind `WireOutcomeTag`'s `Unknown` fallback variant: a
 /// `&'static str` origin can't be proven exhaustive at compile time the way
 /// a native Rust enum (`InvokeError`) can.
@@ -697,11 +701,11 @@ pub(crate) enum EgressOutcome {
     EgressBoundsExceeded,
     EgressUpstreamError,
     PlaceholderInCallerData,
-    EgressBusy,
-    EgressMethodRefused,
-    ConnectorTypedNotHttp,
     ConnectorBirthUngoverned,
-    EgressUnavailableInWorker,
+    Unavailable,
+    InvalidInput,
+    Internal,
+    ConnectorKindMismatch,
     /// Defensive catch-all — see the doc comment above.
     Other(&'static str),
 }
@@ -729,11 +733,11 @@ impl EgressOutcome {
             EgressOutcome::EgressBoundsExceeded => "egress-bounds-exceeded",
             EgressOutcome::EgressUpstreamError => "egress-upstream-error",
             EgressOutcome::PlaceholderInCallerData => "placeholder-in-caller-data",
-            EgressOutcome::EgressBusy => "egress-busy",
-            EgressOutcome::EgressMethodRefused => "egress-method-refused",
-            EgressOutcome::ConnectorTypedNotHttp => "connector-typed-not-http",
             EgressOutcome::ConnectorBirthUngoverned => "connector-birth-ungoverned",
-            EgressOutcome::EgressUnavailableInWorker => "egress-unavailable-in-worker",
+            EgressOutcome::Unavailable => "unavailable",
+            EgressOutcome::InvalidInput => "invalid-input",
+            EgressOutcome::Internal => "internal",
+            EgressOutcome::ConnectorKindMismatch => "connector-kind-mismatch",
             EgressOutcome::Other(code) => code,
         }
     }
@@ -759,11 +763,11 @@ impl EgressOutcome {
             "egress-bounds-exceeded" => EgressOutcome::EgressBoundsExceeded,
             "egress-upstream-error" => EgressOutcome::EgressUpstreamError,
             "placeholder-in-caller-data" => EgressOutcome::PlaceholderInCallerData,
-            "egress-busy" => EgressOutcome::EgressBusy,
-            "egress-method-refused" => EgressOutcome::EgressMethodRefused,
-            "connector-typed-not-http" => EgressOutcome::ConnectorTypedNotHttp,
             "connector-birth-ungoverned" => EgressOutcome::ConnectorBirthUngoverned,
-            "egress-unavailable-in-worker" => EgressOutcome::EgressUnavailableInWorker,
+            "unavailable" => EgressOutcome::Unavailable,
+            "invalid-input" => EgressOutcome::InvalidInput,
+            "internal" => EgressOutcome::Internal,
+            "connector-kind-mismatch" => EgressOutcome::ConnectorKindMismatch,
             other => EgressOutcome::Other(other),
         }
     }
@@ -942,6 +946,7 @@ const LLM_OUTCOME: &str = "restact.llm.outcome";
 const LLM_DIRECTION: &str = "restact.llm.direction";
 const LLM_PROVIDER: &str = "restact.llm.provider";
 const GUEST_LOG_REASON: &str = "restact.guest.log.reason";
+const STORE_BLOB_PATH: &str = "restact.store.blob.path";
 
 // ── D5 instrument names ───────────────────────────────────────────────────
 pub(crate) const M_HTTP_DURATION: &str = "http.server.request.duration";
@@ -964,6 +969,8 @@ const M_LLM_TOKENS: &str = "restact.llm.tokens";
 const M_AUTH_DECISIONS: &str = "restact.auth.decisions";
 const M_POLICY_DECISIONS: &str = "restact.policy.decisions";
 const M_GUEST_LOG_DROPPED: &str = "restact.guest.log.dropped";
+const M_STORE_BLOB_RECLAIMED: &str = "restact.store.blob.reclaimed";
+const M_STORE_BLOB_RECLAIMED_BYTES: &str = "restact.store.blob.reclaimed_bytes";
 
 /// ADR-0100 D5: the route view's cardinality limit. Only referenced
 /// from `telemetry::meter_provider_builder`'s `with_view` closure (otel-only
@@ -1105,7 +1112,7 @@ pub(crate) fn record_invoke_fuel_metric(route_pattern: &str, kind: &'static str,
 
 /// `restact.isolation` (D4: resource-only; §6-5 additionally admits it as a
 /// per-point LABEL on `restact.invoke.inflight` only). Set once at boot
-/// (`main`'s isolation-backend decision, `lib.rs`); read by
+/// (`main`'s isolation-backend decision, `server/serve.rs`); read by
 /// [`record_invoke_inflight`] below. `OnceLock` rather than a plain global:
 /// tests that never call the setter get the documented default.
 static ISOLATION_POSTURE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -1423,6 +1430,46 @@ pub(crate) fn record_guest_log_dropped(reason: &str, n: u64) {
     crate::telemetry::metrics::add_counter(M_GUEST_LOG_DROPPED, n, &a);
 }
 
+/// `restact.store.blob.path`: which reclaim found the blob unheld (closed set, ADR-0151).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlobReclaimPath {
+    /// A row write dropped the last reference.
+    Overwrite,
+    /// An invocation's pins were released.
+    Release,
+    /// The boot pass over stored blobs.
+    Boot,
+    /// The pass a live checkpoint deferred to its end.
+    Checkpoint,
+    /// PostgreSQL's leader prune expired a stale pin.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    PinExpiry,
+}
+
+impl BlobReclaimPath {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            BlobReclaimPath::Overwrite => "overwrite",
+            BlobReclaimPath::Release => "release",
+            BlobReclaimPath::Boot => "boot",
+            BlobReclaimPath::Checkpoint => "checkpoint",
+            BlobReclaimPath::PinExpiry => "pin-expiry",
+        }
+    }
+}
+
+/// `restact.store.blob.reclaimed` (blobs) and `.reclaimed_bytes`, labelled by backend and reclaim path.
+/// Nothing is recorded for an empty reclaim. PostgreSQL's trigger path (an overwrite or delete of a row)
+/// is not counted: a trigger cannot hand a size to Rust and a shared counter row would be a hot spot.
+pub(crate) fn record_blob_reclaimed(backend: &'static str, path: BlobReclaimPath, freed: &crate::store::Reclaimed) {
+    if freed.blobs == 0 {
+        return;
+    }
+    let a = [(STORE_BACKEND, backend.to_string()), (STORE_BLOB_PATH, path.as_str().to_string())];
+    crate::telemetry::metrics::add_counter(M_STORE_BLOB_RECLAIMED, freed.blobs, &a);
+    crate::telemetry::metrics::add_counter(M_STORE_BLOB_RECLAIMED_BYTES, freed.bytes, &a);
+}
+
 // ── pre-existing `restact.`-prefixed LOG-LINE prefixes ─────────────────────
 //
 // NOT attribute keys, and not part of the D4 facade this file otherwise
@@ -1442,13 +1489,13 @@ pub(crate) const TARGET_ACCESS: &str = "restact.access";
 // this file is the pin's ONE exemption, so every `restact.`-prefixed
 // literal a non-facade call site needs is minted here, once, and
 // interpolated everywhere else.
-/// `lib.rs`'s SSE-subscribe event target (D4: "SSE subscriptions get an
+/// `sse.rs`'s SSE-subscribe event target (D4: "SSE subscriptions get an
 /// event … never a long-lived span" — a bare, static message, never the
 /// concrete topic).
 ///
 /// **body exported: path-free** (ADR-0100 D6;
 /// re-audited 2026-09-25 at 3b78013): ONE production site,
-/// `host/src/lib.rs:2843`, `tracing::debug!(target: TARGET_SSE, "sse
+/// `host/src/sse.rs`, `tracing::debug!(target: TARGET_SSE, "sse
 /// subscribe")` — a compile-time string literal, no interpolation, DEBUG
 /// level. Listed in [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_SSE: &str = "restact.sse";
@@ -1458,7 +1505,7 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// rule as every other diagnostic this crate emits (D1).
 pub(crate) const TARGET_WORKER: &str = "restact.worker";
 /// ADR-0100 B.6 cluster 1: `registrations.rs`'s schedule/subscription
-/// diagnostics (a quota-exceeded skip, a firing-task/claim-persist failure,
+/// diagnostics (a quota skip, a firing-task/claim-persist failure,
 /// a min-gap drop, a lagged subscription-delivery skip, and the `postgres`-
 /// feature reload failure) — a `tracing` event target rather than a raw
 /// `eprintln!`, so each is subject to the SAME export-filter admission rule
@@ -1477,8 +1524,8 @@ pub(crate) const TARGET_REGISTRATIONS: &str = "restact.registrations";
 /// excludes that whole prefix — never hands it to an exporter (D4 never-list).
 pub(crate) const TARGET_GUEST_REGISTRATIONS: &str = "restact.guest.registrations";
 /// ADR-0100 B.6 cluster 1: event diagnostics — `events.rs`'s durable event log
-/// persist-failure line, and the SSE framing refusals in `lib.rs`
-/// (`event_to_sse`, `event_to_sse_no_id`) and `process_exec.rs` — same reasoning as [`TARGET_REGISTRATIONS`] above (two consts
+/// persist-failure line, the SSE framing refusals in `sse.rs`
+/// (`event_to_sse`, `event_to_sse_no_id`), its failed-gate-read warning (`EventGate::gate_live`) and `process_exec.rs` — same reasoning as [`TARGET_REGISTRATIONS`] above (two consts
 /// back; [`TARGET_GUEST_REGISTRATIONS`] sits between them for the unrelated,
 /// guest-text reason documented on it).
 pub(crate) const TARGET_EVENTS: &str = "restact.events";
@@ -1523,7 +1570,7 @@ pub(crate) const TARGET_MGMT: &str = "restact.mgmt";
 /// a count, never guest/caller text.
 pub(crate) const TARGET_INVOKE: &str = "restact.invoke";
 /// ADR-0100 B.6 cluster 4: `egress.rs`'s boot-time diagnostics
-/// (`EgressBoot::Fatal`'s exit(1) line and `EgressBoot::On`'s loopback
+/// (`EgressBoot::Fatal`'s refusal line and `EgressBoot::On`'s loopback
 /// acknowledgement warning) — both built entirely from
 /// operator-configured `RESTACT_EGRESS_*` env values at boot, never
 /// guest/caller text.
@@ -1543,6 +1590,10 @@ pub(crate) const TARGET_GUEST_AUDIT_EGRESS: &str = "restact.guest.audit.egress";
 /// verb-authored `requested_model` (D4 never-list: a guest-chosen
 /// model-name string).
 pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
+/// The snapshot-load store fault on the `@shared/{def_path}` key rides this target
+/// too: the key is deployer-chosen, so it is host text (any concrete-path fault
+/// rides [`TARGET_GUEST_WASM`] instead).
+///
 /// ADR-0100 B.6 cluster 5: `wasm_exec.rs`'s best-effort STORE-LAYER
 /// persist/reload diagnostics (the buffered-write merge closure's
 /// reload/`put_attrs` failures, and the atomic-invocation commit's final
@@ -1576,6 +1627,10 @@ pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// reaches this target, matching F-2/`secrets.rs::read_map`'s S-1 shape —
 /// `Category::Syntax`/`Category::Eof` never quoted input and are unchanged.
 pub(crate) const TARGET_WASM: &str = "restact.wasm";
+/// `store_fault`'s records and the policy-anchor-walk and blob-integrity records
+/// (`wasm_exec/data.rs`) also ride this target, since they name a concrete
+/// object path; `restact.guest=off` silences them along with the rest.
+///
 /// ADR-0100 B.6 cluster 5, rule 8 (fix round 1, review B6-c5.md's B-1):
 /// every `wasm_exec.rs` diagnostic whose message can carry a byte the
 /// CALLER or GUEST chose at runtime rides this `restact.guest.`-prefixed
@@ -1616,7 +1671,7 @@ pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
 /// `count`/`reason` are host-computed, and `window` is a compile-time
 /// constant, so nothing on this line is guest-authored text.
 pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
-/// ADR-0100 B.6 cluster 6: `lib.rs`'s boot-time configuration diagnostics —
+/// ADR-0100 B.6 cluster 6: `boot.rs`'s boot-time configuration diagnostics —
 /// store/coordinator selection (`open_backends`, `select_fs_coordinator`),
 /// the governed-creation interlock, the isolation-fallback notice, the
 /// trusted-header-plus-OIDC warning, the `RESTACT_OBJECT_BINDING` warning,
@@ -1629,7 +1684,7 @@ pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
 /// this target is OPERATOR-supplied env (e.g. `RESTACT_DATA_DIR`,
 /// `RESTACT_OBJECT_BINDING`, `RESTACT_OIDC_JWKS_URL`) or host/library error
 /// text — `sqlx`'s connection error, or an `io::Error` (including the
-/// lock-establishment failure, whose message `FileLockCoordinator::open`
+/// lock-establishment failure, whose message `FileLockCoordinator::open_server`
 /// builds around the operator's own lock-dir path, `coordinator.rs:331-336`
 /// — NOT a `Display` of `FileLockCoordinator` itself; n-6)
 /// — never guest- or caller-authored bytes, so rule 8 never applies to
@@ -1649,18 +1704,26 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// (escaped), so the body is NOT in [`EXPORT_BODY_TARGETS`]: it reaches stderr and no exporter.
 /// Under the default filter (`restact.` at info) these lines print.
 pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
-/// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
+/// ADR-0100 B.6 cluster 6: `server/serve.rs`'s process-lifecycle notices — today,
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
 /// Fully static text; never guest- or caller-authored.
 ///
 /// **body exported: path-free** (ADR-0100 D6;
 /// re-audited 2026-09-25 at 3b78013): ONE production site,
-/// `host/src/lib.rs:2164-2167`, `tracing::info!(target: TARGET_LIFECYCLE,
+/// `host/src/server/serve.rs`, `tracing::info!(target: TARGET_LIFECYCLE,
 /// "shutdown signal received; draining in-flight requests")` — a
 /// compile-time string literal, no interpolation, INFO level. Listed in
 /// [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
-/// ADR-0100 B.6 cluster 6: `lib.rs`'s per-request auth diagnostic — today,
+/// `server/listen.rs`'s connection events: the throttled "connection cap reached" warning and the
+/// debug line for a connection that ended on an error. Both messages carry host-computed numbers
+/// and hyper's own error text only; no peer address, path or caller value.
+///
+/// **body exported: path-free** (two production sites in `host/src/server/listen.rs`, each a
+/// literal with inline-captured numbers or a hyper error, no field and no argument). Listed in
+/// [`EXPORT_BODY_TARGETS`] below.
+pub(crate) const TARGET_CONNECTIONS: &str = "restact.connections";
+/// ADR-0100 B.6 cluster 6: `edge_auth.rs`'s per-request auth diagnostic — today,
 /// only the OIDC-token-rejection warning (`auth: OIDC rejected token:
 /// {e}`). `{e}` is `oidc::OidcError`'s own `Display` (`oidc.rs`) — MOST
 /// variants are fixed host strings or wrap `jsonwebtoken`'s own fixed-tag
@@ -1728,6 +1791,8 @@ pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// credential findings) — never guest-authored, so rule 8 never applies to
 /// this target itself (contrast [`TARGET_GUEST_AUDIT_SECRETS`] below).
 pub(crate) const TARGET_SECRETS: &str = "restact.secrets";
+/// The webhook replay guard's audit lines (capacity warning, lost claim). Host-authored.
+pub(crate) const TARGET_WEBHOOK_AUDIT: &str = "restact.webhook.audit";
 /// ADR-0100 D4, rule 8 (superseding this pin file's own original `TARGET_SECRETS_AUDIT` host-target
 /// proposal): `secrets.rs`'s D8 metadata-only audit line (`secrets-audit:`)
 /// rides this `restact.guest.`-prefixed target because its `path`
@@ -1765,10 +1830,8 @@ pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets
 /// only, whose `DisallowedImport` variant can carry a WASM **component
 /// author's own import name** (m-6): still ruled a HOST
 /// target, because these are operator-configured artifacts and the
-/// mechanism is host validation, not guest output, and the name itself is
-/// confined to wasmparser's extern-name grammar — a name containing a
-/// newline is rejected outright with a fixed message, so no line can be
-/// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
+/// mechanism is host validation, not guest output, and `DeployError`'s `Display` cleans the
+/// name, so no line can be forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
 /// table for the per-site trace and its live-driven `DisallowedImport` pins).
 pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
@@ -1841,7 +1904,7 @@ pub(crate) const LOG_QUERY: &str = "restact.query";
 /// it. An embedder that reuses either literal target string is responsible
 /// for its own re-audit against the path-free criterion above.
 #[cfg_attr(not(feature = "otel"), allow(dead_code))]
-pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE];
+pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE, TARGET_CONNECTIONS];
 
 #[cfg(test)]
 mod tests {
@@ -1904,7 +1967,7 @@ mod tests {
     /// is ever flattened to a `code` string — so the only `Remote` the
     /// parent's `invoke_outcome` ever sees (reached only for host-side
     /// failures that never got a worker to classify anything) is
-    /// `host_err`'s own `"host-error"` sentinel. An earlier design
+    /// `host_err`'s own `"internal"` sentinel. An earlier design
     /// re-derived a tag from `Remote`'s `code` (`"forbidden"` →
     /// policy-denied, `"cpu-budget"`/`"quota"` → fuel-exhausted) — retired,
     /// because `code` can be a guest's own chosen string, so classifying by
@@ -1914,11 +1977,12 @@ mod tests {
     /// that used to steer, now classifies `WorkerFailed`.
     #[test]
     fn remote_always_classifies_worker_failed_regardless_of_code() {
-        for code in ["forbidden", "cpu-budget", "quota", "host-error", "script-error", ""] {
+        for code in ["forbidden", "cpu-budget", "quota", "internal", "script-error", ""] {
             let err = InvokeError::Remote {
                 status: 500,
                 code: code.to_string(),
                 detail: String::new(),
+                over_limit: false,
             };
             assert_eq!(
                 invoke_outcome(&Err(err)),
@@ -1951,7 +2015,7 @@ mod tests {
     /// The REAL mechanism: under isolation the worker never leaves the
     /// parent to re-interpret a bare `code`. It classifies its OWN failure
     /// natively, in-process, on the fully-typed `InvokeError`, via
-    /// `invoke_outcome(&result)` — the exact call `lib.rs`'s
+    /// `invoke_outcome(&result)` — the exact call `worker.rs`'s
     /// `RESTACT_WORKER` path makes before flattening to `code`/`detail` —
     /// and sends that tag (as a `WireOutcomeTag`) on `WireResponse.outcome`.
     /// (a) below reproduces that computation for every native class AND,
@@ -2004,7 +2068,7 @@ mod tests {
         // one of these codes, regardless of which one the guest chose.
         let guest_reserved_codes = [
             "forbidden",
-            "host-error",
+            "internal",
             "cpu-budget",
             "quota",
             "timeout",

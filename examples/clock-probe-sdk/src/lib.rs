@@ -13,13 +13,41 @@
 //! relative to the first reading, wall entries are nanoseconds since the Unix
 //! epoch. A host that installs coarse clocks (1 ms granularity, no jitter) makes
 //! every `mono` entry and every `wall` entry a multiple of 1_000_000.
+//!
+//! Sleep modes (restact#976: a WASI host call must end within the verb's wall
+//! limit). `std::thread::sleep` on wasm32-wasip2 is `monotonic-clock.subscribe-duration`
+//! followed by a blocking `poll`, so each mode parks the invocation inside a host import,
+//! where neither fuel nor epoch interruption applies. The input selects the mode:
+//!
+//! - `sleep:max`   sleeps `Duration::MAX` (saturates to a `u64::MAX` ns pollable)
+//! - `poll:never`  sleeps `Duration::from_nanos(u64::MAX)` (the same never-ready pollable)
+//! - `sleep:<ms>`  sleeps that many milliseconds, then answers `slept:<ms>`
+//!
+//! Any other input (including the empty body) runs the clock probe above.
 use restact_sdk::{export_verb, Error, Payload, Verb};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct ClockProbe;
 
 impl Verb for ClockProbe {
-    fn invoke(_input: Payload) -> Result<Payload, Error> {
+    fn invoke(input: Payload) -> Result<Payload, Error> {
+        match std::str::from_utf8(&input).map(str::trim) {
+            Ok("sleep:max") => {
+                std::thread::sleep(Duration::MAX);
+                return Ok(b"woke".to_vec());
+            }
+            Ok("poll:never") => {
+                std::thread::sleep(Duration::from_nanos(u64::MAX));
+                return Ok(b"woke".to_vec());
+            }
+            Ok(m) if m.starts_with("sleep:") => {
+                if let Ok(ms) = m["sleep:".len()..].parse::<u64>() {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    return Ok(format!("slept:{ms}").into_bytes());
+                }
+            }
+            _ => {}
+        }
         let t0 = Instant::now();
         let mut mono: Vec<u128> = vec![0];
         let mut wall: Vec<u128> = Vec::new();

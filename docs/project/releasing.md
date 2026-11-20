@@ -6,7 +6,7 @@ A release is a version bump merged to `main`, then a tag on the merge commit. Th
 
 The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `restact`) share one number: `[workspace.package] version` in the root `Cargo.toml`. Each says `version.workspace = true`. The same file carries the exact `=` requirements in `[workspace.dependencies]`, and `Cargo.lock` carries the members' `version` lines. `CHANGELOG.md` has an `## [Unreleased]` heading that becomes the release heading.
 
-`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the three SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`) must match it.
+`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the six SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
 
 A tag `vX.Y.Z` must equal the workspace version. A binary built with `RESTACT_RELEASE_VERSION=X.Y.Z` fails to build if the crate version differs, and a build without the variable prints `dev` as its version.
 
@@ -42,17 +42,21 @@ make release-local VERSION=0.1.0-dev    # build the tarballs into dist/, smoke t
 make release-images VERSION=0.1.0-dev   # build the slim and -full images from those tarballs; nothing is pushed
 ```
 
-`release-local` builds the Linux x86_64 tarballs in Docker (macOS builds natively) with the same scripts the workflow calls. `release-images` needs Docker and the tarballs `release-local` left in `dist/`, and builds `linux/amd64` only.
+`release-local` builds the Linux tarballs for the machine's own architecture (x86_64 or aarch64) in a manylinux_2_28 Docker container (macOS builds natively) with the same scripts the workflow calls. `release-images` needs Docker and the tarballs `release-local` left in `dist/`, and builds `linux/amd64` only.
+
+The smoke boots one host under process isolation, which refuses to start without Landlock. On a Linux kernel or container that lacks it, run `release-local` with `RESTACT_WORKER_CONFINEMENT=best-effort` set; macOS needs nothing, since the smoke passes `off` there.
 
 ## The release workflow
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. The jobs:
+Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies in the private repository; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:
 
-1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty and that the commit is on `main`.
-2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners.
+1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty, that the commit is on `main` and, once another `v*` tag exists, that the bridge pins in `plugins/restact-client/mcp/restact-pins.env` are filled and consistent (the first `v*` tag must carry empty pins).
+2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org` and `DOCS_BASE=/docs`, and packs it with `scripts/release/docs-tarball.sh`. The private dry run skips that job.
 3. The slim and `-full` images are built from the tarball binaries, each twice with a pinned BuildKit. The two builds must produce the same digests. The image is smoked, then kept for `publish`.
 4. `verify` checks the asset set, writes `checksums.txt` and renders the release notes as a check; `publish` writes them.
 5. `publish` runs only for a tag in the public repository and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/stackumi/restactd`.
+
+The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and `restactd-docs-vVERSION.tar.gz.sha256`. The tarball unpacks to one directory, `restactd-docs-vVERSION/`, holding the built site. The restact.org site repository vendors it: `pnpm sync:docs vVERSION` downloads both files from the release, checks the hash and unpacks the site under `/docs`.
 
 Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
 
@@ -65,7 +69,27 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the `release` environment when `publish` reaches it.
 7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
-8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
+8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one.
+
+## The wasm-runner calibration
+
+The calibration tables in [The wasm-runner](../reference/wasm-runner.md#calibration) come from the pair's sha256s. Whenever either wasm file changes, which a Wasmtime bump or an engine-config change does, re-run the calibration in `examples/wasm-runner/calibration/` and update the reference tables in the same pull request. A change that leaves both sha256s as they were does not need a re-run. `results.json` records a fingerprint of the committed files that build the pair (`pair_inputs`), and `make check-calibration-inputs` fails in the static CI job when a change to one of them has not been followed by a re-run or the anchors fold below, which record the new fingerprint. A Dependabot bump to `examples/wasm-runner`'s lock trips it too: it needs the release build plus the anchors fold, or a full re-run if the sha256s change. Any change to either sha256 needs the full re-run (below). The calibrated pair is the Docker release build's (`make release-runners`, which the release workflow's `runners` job also runs). Its `verify` job checks the built `runners/wasm-runner/SHA256SUMS` against `pair_sha256` with `scripts/release/check-calibrated-pair.sh`: a difference fails a release or a dry run and only warns on a nightly. The anchor set is the check only for a release build whose sha256s equal `pair_sha256` in `results.json`: the measured pair is then the published pair, and the check confirms the release build reproduces it. It is seven points (six VALIDATE points and the D13 RUN, about two and a half minutes; the `nested_br_table_one` depth 15,000 point is expected to trap at the compiler's declared 1024 MiB maximum, with a peak of at most 16,384 pages, not to complete), and it does not time the hash cost or inner fuel per second, and it does not cover the shapes, Node or workerd. Three steps, from the repository root:
+
+1. Build the pair: `make release-runners`, which writes `dist/runners/wasm-runner/`.
+2. Run the anchors on it, on a quiet machine, reading the load at its start and end:
+
+```sh
+WASM_RUNNER_PAIR_DIR=dist/runners/wasm-runner CALIBRATION_ANCHOR_LABEL=release \
+  cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture
+```
+
+3. Fold the result into the tracked file, which needs no raw runs:
+
+```sh
+node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-runner/calibration/runs/anchors-release.json
+```
+
+The fold refuses a release pair whose sha256s differ from `pair_sha256`, and a result with a peak or time that disagrees with the full run's needs the full re-run. A full re-run produces the raw runs in `examples/wasm-runner/calibration/runs/`, which git ignores; `assemble.mjs` regenerates `results.json` from them, and only from them. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. A Wasmtime bump from Dependabot never passes on its own: it may arrive split, and it never edits `examples/wasm-runner/wasm-runner.json`. Consolidate it by hand: the Wasmtime pins (`wasmtime`, plus `wasmtime-environ` and `wasmtime-wasi` where a manifest has them) in `host/Cargo.toml`, `examples/wasm-runner/Cargo.toml` and `examples/wasm-runner/harness/Cargo.toml`, the three `Cargo.lock` files and `wasm-runner.json`, which `scripts/release/wasm-runner-test.sh` checks agree. Our own `wasmparser` pins in the same three manifests move with wasmtime's copy, to the version the new Wasmtime uses, and are not bumped on their own.
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 

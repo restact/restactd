@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::mcp::problem::ProblemExt;
 use crate::mcp::tools;
 
-use restact::discovery::VerbKind;
+use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::host::{HostCall, Invocation};
 
 fn default_language() -> String {
@@ -39,6 +39,9 @@ pub struct DeployArgs {
     pub source: String,
     #[serde(default)]
     pub calls: Option<Vec<String>>,
+    /// Feature tokens the verb needs; `Some([])` clears the list, `None` keeps it.
+    #[serde(default)]
+    pub requires: Option<Vec<String>>,
     pub produces: Option<String>,
     /// D23 options. `runs_as`/`invoker`/`exec` are admin-gated (`check_deploy_args`).
     /// Values are closed at parse time (`parse_deploy_args`): a value the host would
@@ -62,6 +65,15 @@ pub struct DeployArgs {
     pub input_schema: Option<Value>,
     #[serde(default, deserialize_with = "some_value")]
     pub output_schema: Option<Value>,
+    /// ADR-0161 HTTP-shaped verb declaration. `Some(false)` is the only way to drop one on a
+    /// redeploy; `None` keeps what the verb has.
+    pub http: Option<bool>,
+    pub request_headers: Option<Vec<String>>,
+    pub http_produces: Option<Vec<String>>,
+    pub redirects: Option<String>,
+    /// ADR-0161 D22: the signature scheme and the secret reference gating the verb; `none` clears it.
+    pub verify: Option<String>,
+    pub verify_secret: Option<String>,
 }
 
 /// Keep an explicit JSON `null` as `Some(Value::Null)` (serde maps it to `None` by default).
@@ -85,6 +97,7 @@ impl Default for DeployArgs {
             language: None,
             source: String::new(),
             calls: None,
+            requires: None,
             produces: None,
             runs_as: None,
             invoker: None,
@@ -99,6 +112,12 @@ impl Default for DeployArgs {
             llm: None,
             input_schema: None,
             output_schema: None,
+            http: None,
+            request_headers: None,
+            http_produces: None,
+            redirects: None,
+            verify: None,
+            verify_secret: None,
         }
     }
 }
@@ -134,7 +153,22 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     let args: DeployArgs = deserialize_args(arguments, "deploy_verb")?;
     require_non_empty("object", &args.object)?;
     require_non_empty("verb", &args.verb)?;
-    require_closed("runs_as", args.runs_as.as_deref(), &["owner"])?;
+    require_closed("runs_as", args.runs_as.as_deref(), &["owner", "caller"])?;
+    if args.http == Some(false) {
+        for (name, given) in [
+            ("request_headers", args.request_headers.is_some()),
+            ("http_produces", args.http_produces.is_some()),
+            ("redirects", args.redirects.is_some()),
+        ] {
+            if given {
+                return Err(McpError::invalid_params(
+                    format!("'http': false drops the HTTP declaration, so it cannot be given with '{name}'"),
+                    None,
+                ));
+            }
+        }
+    }
+    require_closed("redirects", args.redirects.as_deref(), &["none", "same-origin", "listed-origins"])?;
     require_closed("exec", args.exec.as_deref(), &["public", "owner"])?;
     for (name, value) in [
         ("compose", &args.compose),
@@ -179,14 +213,14 @@ pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), McpError
     Ok(())
 }
 
-/// `calls: string[]` -> the CSV the host's `calls=` query param expects; omitted
-/// entirely (not sent as `calls=`) when absent or empty, per the brief's "empty/absent
-/// => param omitted".
+/// `calls: string[]` -> the per-entry-encoded list the host's `calls=` query param expects; omitted
+/// entirely (not sent as `calls=`) when absent or empty: an empty list and no list mean
+/// the same thing.
 fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
     calls
         .as_ref()
         .filter(|list| !list.is_empty())
-        .map(|list| list.join(","))
+        .map(restact::host::encode_calls)
 }
 
 /// The logic behind `deploy_verb`: fetch discovery fresh (host-is-authoritative, same
@@ -199,9 +233,9 @@ fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
 /// `host_name`/`multi_host` name the RESOLVED host this call actually landed on (see
 /// `bridge::call_builtin_tool_impl`'s `resolve_host`) — the success text/structured
 /// content must name the tool exactly as `tools::build_catalog` would name it in
-/// `tools/list`, so in multi-host mode that's the `<host>--<encoded-route>` form, not
-/// the single-host encoding `tools::tool_name_for_route` alone produces. Getting this
-/// wrong means the announced name doesn't match anything `call_tool` will accept.
+/// `tools/list` (`tools::listed_tool_name`): host-prefixed in multi-host mode, and hashed
+/// when another route shares the encoding. Getting this wrong means the announced name
+/// doesn't match anything `call_tool` will accept.
 pub async fn deploy_impl(
     host: &HostCall<'_>,
     args: DeployArgs,
@@ -213,17 +247,9 @@ pub async fn deploy_impl(
     // sent, and drops empty object segments.
     let route = crate::mcp::route::verb_route(&args.object, &args.verb)?;
 
-    let doc = match host.discover().await {
+    let doc = match tools::discovery_for_tool(host.discover().await)? {
         Ok(doc) => doc,
-        Err(err) if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() => {
-            return tools::host_failure(err).map(|result| (result, false));
-        }
-        Err(err) => {
-            return Err(McpError::internal_error(
-                format!("discovery failed before deploy: {}", tools::host_err_text(&err)),
-                None,
-            ));
-        }
+        Err(result) => return Ok((result, false)),
     };
     // ADR-0137: a schema is never sent to a host that does not advertise `verb-schemas` (D22).
     if [&args.input_schema, &args.output_schema].iter().any(|s| s.as_ref().is_some_and(|v| !v.is_null()))
@@ -238,6 +264,29 @@ pub async fn deploy_impl(
             false,
         ));
     }
+    if (args.verify.is_some() || args.verify_secret.is_some()) && !doc.service.has_feature(WEBHOOK_VERIFICATION) {
+        return Ok((
+            refusal(format!(
+                "'verify' and 'verify_secret' need a host that advertises the \
+                 `{WEBHOOK_VERIFICATION}` feature, which this host does not. Nothing was sent."
+            )),
+            false,
+        ));
+    }
+    let names_http = args.http.is_some()
+        || args.request_headers.is_some()
+        || args.http_produces.is_some()
+        || args.redirects.is_some();
+    if names_http && !doc.service.has_feature(HTTP_VERB_HANDLER) {
+        return Ok((
+            refusal(format!(
+                "'http', 'request_headers', 'http_produces' and 'redirects' need a host that \
+                 advertises the `{HTTP_VERB_HANDLER}` feature, which this host does not. \
+                 Nothing was sent."
+            )),
+            false,
+        ));
+    }
     // The host keys verbs by a normalized route, so compare canonical forms, and from here on
     // address the verb by the route discovery names (never the caller's spelling): an alias
     // of an existing route must not reach the create path, whose POST replaces the verb.
@@ -247,8 +296,26 @@ pub async fn deploy_impl(
         .iter()
         .find(|entry| canonical_route(&entry.route) == wanted);
     let route = existing.map_or(route, |entry| entry.route.clone());
-    let route_exists = existing.is_some();
     let create_only = host.if_none_match_set();
+    // Whether the route is an existing verb is decided exactly, never by what `OPTIONS` says
+    // alone: `OPTIONS` reports whether a route RESOLVES (an ancestor or a wildcard definition
+    // answers for a child route), not whether it is registered. So: (1) listed exactly is
+    // existing; (2) otherwise a definition in the caller's own listing that covers the route
+    // (a template, or an ancestor, as the host's resolution walks) makes it a create, as it
+    // was before verbs were listed per caller; (3) otherwise an unauthenticated `OPTIONS`
+    // 200 is a verb the caller cannot see (ADR-0139). An ancestor the caller cannot see still
+    // sends a child deploy to `PUT :code`; the host decides (DESIGN.md D19).
+    let route_exists = if existing.is_some() {
+        true
+    } else if create_only || covered_by_listing(&doc, &route) {
+        false
+    } else {
+        match host.route_probe(&route).await {
+            Ok(restact::host::RouteProbe::Deployed { .. }) => true,
+            Ok(_) => false,
+            Err(err) => return tools::host_failure(err).map(|result| (result, false)),
+        }
+    };
     let born_private = doc.service.has_feature(restact::host::VERB_PRIVATE_DEFAULT);
     let verb_conditional = doc
         .service
@@ -292,7 +359,8 @@ pub async fn deploy_impl(
         }
     }
 
-    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
+    // The name `tools/list` will show, which is not the plain encoding when another route shares it.
+    let tool_name = tools::listed_tool_name(&doc, host_name, &route, multi_host);
     let kind = match args.kind {
         VerbKind::Function => "function",
         VerbKind::Action => "action",
@@ -304,11 +372,15 @@ pub async fn deploy_impl(
     // Whether the request is `POST /v1/modules`, whose 404/405/501 means the host does not
     // offer the reference deployment profile (ADR-0108 D13).
     let mut via_post = true;
+    let host_gated = existing.is_some_and(|e| e.verb.is_verify_gated());
     let (invocation, created, runs_as_owner, llm_granted) = if !route_exists || create_only {
         // A create. Under create-only an existing route still goes here, never to a bare
         // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
         // covers a route this caller cannot see.
         let params = module_params(&route, kind, &args.language_or_default(), &args, None);
+        if let Err(e) = host.check_module_target(&params) {
+            return Ok((target_too_long(&e), false));
+        }
         let owner = args.runs_as.as_deref() == Some("owner");
         // The route was absent from discovery, so this deploy must create and never replace
         // a verb another caller made in between (or one this caller cannot see): with the
@@ -321,8 +393,9 @@ pub async fn deploy_impl(
                 .await
         };
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
-        // `llm` (ruling Q1: the D12 criterion is structural, not a source scan).
-        let llm = kind == "action" && args.llm.as_deref() != Some("deny");
+        // `llm` (the D12 criterion is structural, not a source scan).
+        let names_scheme = args.verify.as_deref().is_some_and(|v| v != "none");
+        let llm = kind == "action" && args.llm.as_deref() != Some("deny") && !names_scheme;
         (invocation, true, owner, llm)
     } else if options_redeploy {
         if !born_private {
@@ -345,6 +418,9 @@ pub async fn deploy_impl(
                 .unwrap_or_else(default_language)
         });
         let params = module_params(&route, kind, &language, &args, Some(&descriptor));
+        if let Err(e) = host.check_module_target(&params) {
+            return Ok((target_too_long(&e), false));
+        }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
         let invocation = host
             .post_module_params(&params, &language, &args.source)
@@ -374,17 +450,45 @@ pub async fn deploy_impl(
         (invocation, false, owner, llm)
     };
     let invocation = match invocation {
+        Ok(Invocation::Problem(p)) if via_post => Invocation::Problem(p.for_deploy()),
         Ok(invocation) => invocation,
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
 
     match invocation {
-        Invocation::Ok { body, .. } => {
+        Invocation::Ok { body, warnings: host_warnings, .. } => {
             let mut warnings = Vec::new();
             if runs_as_owner && llm_granted {
                 warnings.push(D12_WARNING.to_string());
             }
-            let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
+            // The host's own `warnings` array (a deploy answer's, ADR-0161): strings only, one
+            // line each and bounded, since they reach the model as text.
+            if let Some(list) = body.get("warnings").and_then(Value::as_array) {
+                warnings.extend(
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(|w| restact::output::sanitize_line(w).chars().take(HOST_WARNING_LIMIT).collect::<String>()),
+                );
+            }
+            // The host's recorded declaration decides; a body that carries none falls back to what
+            // was asked (a named scheme, `none`, else the gate the verb already had).
+            let gated = match body.get("http").and_then(Value::as_object) {
+                Some(h) => h.get("verify").is_some_and(|v| !v.is_null()),
+                None => match args.verify.as_deref() {
+                    Some("none") => false,
+                    Some(_) => true,
+                    None => host_gated,
+                },
+            };
+            let result = deploy_success_result(
+                &route,
+                tool_name.as_deref(),
+                body,
+                created,
+                &warnings,
+                &host_warnings,
+                gated,
+            );
             Ok((result, true))
         }
         // A REST:ACT problem is the deploy attempt having run and failed at the host
@@ -461,9 +565,36 @@ pub(crate) fn canonical_route(route: &str) -> String {
     format!("{}:{verb}", segments.join("/"))
 }
 
+/// Whether a definition in the caller's own listing covers `route`: same verb name, and its
+/// object path is the route's path or one of its ancestors, each segment equal or a wildcard.
+/// This mirrors the host's resolution walk (`registry::resolve`), so a route that would
+/// inherit a listed verb is a create beside it, not the verb itself.
+pub(crate) fn covered_by_listing(doc: &DiscoveryDoc, route: &str) -> bool {
+    fn split(route: &str) -> (Vec<String>, String) {
+        let canonical = canonical_route(route);
+        let (path, verb) = canonical
+            .rsplit_once(':')
+            .map_or(("", canonical.as_str()), |(p, v)| (p, v));
+        (
+            path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            verb.to_string(),
+        )
+    }
+    let (segs, verb) = split(route);
+    doc.verbs.iter().any(|entry| {
+        let (pattern, entry_verb) = split(&entry.route);
+        entry_verb == verb
+            && pattern.len() <= segs.len()
+            && pattern
+                .iter()
+                .zip(&segs)
+                .all(|(p, c)| p == "{id}" || p == c)
+    })
+}
+
 /// D12 (upstream ADR-0095 B4), echoed to the model when a verb runs as its owner AND is
 /// granted `llm` (structural, from the deploy's own declarations or the verb's descriptor,
-/// never from scanning its source; ruling Q1).
+/// never from scanning its source).
 const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted the `llm` \
     capability. An elevated verb that can use llm makes its execute policy the spend policy of \
     every connector it names, so keep its execute list narrower than the \
@@ -475,6 +606,7 @@ const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted t
 /// count — a declaration given for an existing route must never be silently ignored.
 fn has_option_arguments(args: &DeployArgs) -> bool {
     args.calls.is_some()
+        || args.requires.is_some()
         || args.produces.is_some()
         || args.runs_as.is_some()
         || args.invoker.is_some()
@@ -489,7 +621,19 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.llm.is_some()
         || args.input_schema.is_some()
         || args.output_schema.is_some()
+        || args.http.is_some()
+        || args.request_headers.is_some()
+        || args.http_produces.is_some()
+        || args.redirects.is_some()
+        || args.verify.is_some()
+        || args.verify_secret.is_some()
 }
+
+/// The longest host warning, in characters, relayed to the model.
+const HOST_WARNING_LIMIT: usize = 512;
+
+const HTTP_VERB_HANDLER: &str = "verb-http-handler";
+const WEBHOOK_VERIFICATION: &str = "webhook-verification";
 
 const INTERFACE_PREFIX: &str = "rest-act:plugin/";
 
@@ -514,13 +658,20 @@ fn module_params(
     let mut p: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
     if let Some(d) = base {
         let caps = d.get("capabilities");
+        // The host clears the list on any POST that omits it, so re-send what it shows.
+        if let Some(r) = d.get("requiresFeatures").and_then(Value::as_array) {
+            let toks: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
+            if !toks.is_empty() {
+                p.insert("requires", toks.join(","));
+            }
+        }
         if let Some(graph) = d.get("callGraph").and_then(Value::as_array) {
             let verbs: Vec<&str> = graph
                 .iter()
                 .filter_map(|e| e.get("verb").and_then(Value::as_str))
                 .collect();
             if !verbs.is_empty() {
-                p.insert("calls", verbs.join(","));
+                p.insert("calls", restact::host::encode_calls(&verbs));
             }
         }
         if let Some(fuel) = caps
@@ -572,11 +723,41 @@ fn module_params(
         if let Some(v) = d.get("description").and_then(Value::as_str) {
             p.insert("description", v.to_string());
         }
-        if d.get("runsAs").and_then(Value::as_str) == Some("owner") {
+        // Clearing a gate must not restate the owner for the caller: the host refuses `verify=none`
+        // on an owner-run verb unless the deployment states `runs_as` (ADR-0161 D22).
+        let clearing_gate = args.verify.as_deref() == Some("none")
+            && args.runs_as.is_none()
+            && d.get("httpVerb").and_then(|h| h.get("verify")).is_some();
+        if d.get("runsAs").and_then(Value::as_str) == Some("owner") && !clearing_gate {
             p.insert("runs_as", "owner".to_string());
         }
         if d.get("invoker").and_then(Value::as_bool) == Some(true) {
             p.insert("invoker", "1".to_string());
+        }
+        // The host re-declares an HTTP verb from the upload, so the stored declaration rides along.
+        if let Some(h) = d.get("httpVerb") {
+            p.insert("http", "true".to_string());
+            // Discovery lists the verb's `produces` type first, then its `http_produces`; only the
+            // latter is sent back, or the list grows by one on every redeploy and keeps a type the
+            // deployer replaced.
+            let own = d.get("produces").and_then(Value::as_str).map(restact::http_verb::media_base);
+            for (param, key) in [("request_headers", "requestHeaders"), ("http_produces", "produces")] {
+                let names: Vec<&str> = h
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let names: Vec<&str> = names
+                    .into_iter()
+                    .filter(|n| param != "http_produces" || own.as_deref() != Some(restact::http_verb::media_base(n).as_str()))
+                    .collect();
+                if !names.is_empty() {
+                    p.insert(param, names.join(","));
+                }
+            }
+            if let Some(r) = h.get("redirects").and_then(Value::as_str) {
+                p.insert("redirects", r.to_string());
+            }
         }
     }
     // Given arguments override. `calls`: an explicit empty list clears the edges on a
@@ -586,6 +767,9 @@ fn module_params(
             Some(csv) => p.insert("calls", csv),
             None => p.remove("calls"),
         };
+    }
+    if let Some(r) = &args.requires {
+        p.insert("requires", r.join(","));
     }
     for (key, value) in [
         ("produces", args.produces.clone()),
@@ -599,10 +783,19 @@ fn module_params(
         ("object", args.object_data.clone()),
         ("event", args.event.clone()),
         ("llm", args.llm.clone()),
+        // Never carried: discovery shows the scheme only, and the host keeps a gate that is omitted.
+        ("verify", args.verify.clone()),
+        ("verify_secret", args.verify_secret.clone()),
     ] {
         if let Some(v) = value {
             p.insert(key, v);
         }
+    }
+    // The host requires a new signed receiver to be public and llm-free (ADR-0161 D22), so a create
+    // naming a scheme sends both; a redeploy never does (D33). An explicit `exec` or `llm` wins.
+    if base.is_none() && args.verify.as_deref().is_some_and(|v| v != "none") {
+        p.entry("exec").or_insert_with(|| "public".to_string());
+        p.entry("llm").or_insert_with(|| "deny".to_string());
     }
     // A schema is JSON: `null` clears the half (no parameter, nothing carried over).
     for (key, schema) in [("input_schema", &args.input_schema), ("output_schema", &args.output_schema)] {
@@ -614,6 +807,31 @@ fn module_params(
                 p.insert(key, v.to_string());
             }
             None => {}
+        }
+    }
+    // `http=false` drops the declaration, so it sends no HTTP parameter at all; a list given
+    // empty clears what was carried over.
+    if args.http == Some(false) {
+        for key in ["http", "request_headers", "http_produces", "redirects"] {
+            p.remove(key);
+        }
+    } else {
+        if args.http == Some(true) {
+            p.insert("http", "true".to_string());
+        }
+        for (key, list) in [("request_headers", &args.request_headers), ("http_produces", &args.http_produces)] {
+            match list {
+                Some(l) if l.is_empty() => {
+                    p.remove(key);
+                }
+                Some(l) => {
+                    p.insert(key, l.join(","));
+                }
+                None => {}
+            }
+        }
+        if let Some(r) = &args.redirects {
+            p.insert("redirects", r.clone());
         }
     }
     match args.invoker {
@@ -681,6 +899,7 @@ fn unsupported_create_note(status: Option<u16>, advertised: bool) -> String {
 fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
     let named: Vec<&str> = [
         ("calls", args.calls.is_some()),
+        ("requires", args.requires.is_some()),
         ("produces", args.produces.is_some()),
         ("runs_as", args.runs_as.is_some()),
         ("invoker", args.invoker.is_some()),
@@ -695,6 +914,12 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("llm", args.llm.is_some()),
         ("input_schema", args.input_schema.is_some()),
         ("output_schema", args.output_schema.is_some()),
+        ("http", args.http.is_some()),
+        ("request_headers", args.request_headers.is_some()),
+        ("http_produces", args.http_produces.is_some()),
+        ("redirects", args.redirects.is_some()),
+        ("verify", args.verify.is_some()),
+        ("verify_secret", args.verify_secret.is_some()),
     ]
     .into_iter()
     .filter_map(|(k, given)| given.then_some(k))
@@ -714,6 +939,19 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         "options": named,
     }));
     result.content = vec![ContentBlock::text(message)];
+    result
+}
+
+/// The tool error for a deploy whose request target is over the limit, so the agent can shorten
+/// the named field instead of seeing an opaque transport failure.
+fn target_too_long(e: &restact::cmdargs::TargetTooLong) -> CallToolResult {
+    let detail = e.to_string();
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "deploy request too long",
+        "detail": detail,
+        "field": e.field.as_ref().map(|(name, _)| name),
+    }));
+    result.content = vec![ContentBlock::text(detail)];
     result
 }
 
@@ -746,10 +984,16 @@ pub async fn delete_impl(
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
 
-    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
-
     match invocation {
-        Invocation::Ok { .. } => Ok((delete_success_result(&route, &tool_name), true)),
+        Invocation::Ok { .. } => {
+            // A failed discovery fetch leaves the tool out rather than guessing a name.
+            let tool_name = host
+                .discover()
+                .await
+                .ok()
+                .and_then(|doc| tools::listed_tool_name(&doc, host_name, &route, multi_host));
+            Ok((delete_success_result(&route, tool_name.as_deref()), true))
+        }
         Invocation::Problem(problem) => Ok((problem.into_tool_error(), false)),
     }
 }
@@ -777,10 +1021,12 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 
 fn deploy_success_result(
     route: &str,
-    tool_name: &str,
-    host_body: Value,
+    tool_name: Option<&str>,
+    mut host_body: Value,
     created: bool,
     warnings: &[String],
+    host_warnings: &[restact::warning::AccessorReadBoundary],
+    gated: bool,
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
@@ -788,22 +1034,58 @@ fn deploy_success_result(
     // will never show the new tool; a downstream M4 field failure — see DESIGN.md's
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
-    let text = format!(
-        "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
-         '{tool_name}' once tools/list_changed has been picked up — or immediately \
-         via the invoke_verb tool with route '{route}' (no tools/list round-trip \
-         needed; use that if '{tool_name}' does not appear in your tool list)."
-    );
+    // A verify-gated verb is no tool and takes no unsigned call, so there is no recipe to give.
+    let text = if let (false, None) = (gated, tool_name) {
+        // The name tied with another route's, so no tool is listed for this one.
+        format!(
+            "Deployed '{route}' to the REST:ACT host. No MCP tool is listed for it (its name \
+             is claimed by another route); call it with the invoke_verb tool and route '{route}'."
+        )
+    } else if gated {
+        format!(
+            "Deployed '{route}' to the REST:ACT host. It is reachable by {} only: a call \
+             without a valid signature is refused at the host, so it is not an MCP tool.",
+            tools::SIGNED_DELIVERIES_ONLY
+        )
+    } else {
+        let tool_name = tool_name.unwrap_or_default();
+        format!(
+            "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
+             '{tool_name}' once tools/list_changed has been picked up — or immediately \
+             via the invoke_verb tool with route '{route}' (no tools/list round-trip \
+             needed; use that if '{tool_name}' does not appear in your tool list)."
+        )
+    };
     let mut content = vec![ContentBlock::text(text)];
     content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
+    content.extend(host_warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
     let mut result = CallToolResult::success(content);
-    // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
+    // D9: `route`/`tool` are present (`tool` not for a verify-gated verb, D33); `host` only when the host's response body
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
-    let mut structured = json!({"route": route, "tool": tool_name, "created": created});
-    if !warnings.is_empty() {
-        structured["warnings"] = json!(warnings);
+    // The bridge shows a gate's scheme only; the reference and the account behind it stay with the owner.
+    if let Some(v) = host_body.pointer_mut("/http/verify").and_then(Value::as_object_mut) {
+        v.retain(|k, _| k == "scheme");
+    }
+    let mut structured = json!({"route": route, "created": created});
+    if let (false, Some(tool_name), Some(o)) = (gated, tool_name, structured.as_object_mut()) {
+        o.insert("tool".to_string(), json!(tool_name));
+    }
+    if gated {
+        // A verb no tool serves names no tool (the exception to D9).
+        if let Some(o) = structured.as_object_mut() {
+            o.remove("tool");
+        }
+        structured["reachable"] = json!(tools::SIGNED_DELIVERIES_ONLY);
+    }
+    if !warnings.is_empty() || !host_warnings.is_empty() {
+        let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
+        structured["warnings"] = json!(warnings
+            .iter()
+            .map(String::as_str)
+            .chain(codes)
+            .collect::<Vec<_>>());
     }
     if let Some(host) = meaningful_host_body(&host_body) {
         structured["host"] = host;
@@ -812,16 +1094,20 @@ fn deploy_success_result(
     result
 }
 
-fn delete_success_result(route: &str, tool_name: &str) -> CallToolResult {
-    let text = format!(
-        "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
-         being listed once tools/list_changed has been picked up."
-    );
+fn delete_success_result(route: &str, tool_name: Option<&str>) -> CallToolResult {
+    let text = match tool_name {
+        Some(tool_name) => format!(
+            "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
+             being listed once tools/list_changed has been picked up."
+        ),
+        None => format!("Deleted '{route}' from the REST:ACT host."),
+    };
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(json!({
-        "route": route,
-        "tool": tool_name,
-    }));
+    let mut structured = json!({"route": route});
+    if let (Some(tool_name), Some(o)) = (tool_name, structured.as_object_mut()) {
+        o.insert("tool".to_string(), json!(tool_name));
+    }
+    result.structured_content = Some(structured);
     result
 }
 
@@ -894,7 +1180,7 @@ mod tests {
     #[test]
     fn calls_array_joins_two_entries_with_comma() {
         let calls = Some(vec!["demo:greet".to_string(), "demo:wave".to_string()]);
-        assert_eq!(calls_csv(&calls).as_deref(), Some("demo:greet,demo:wave"));
+        assert_eq!(calls_csv(&calls).as_deref(), Some("demo%3Agreet,demo%3Awave"));
     }
 
     #[test]
@@ -910,6 +1196,7 @@ mod tests {
         "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]
     }"#;
     const DISCOVERY_EMPTY: &str = r#"{"service": {}, "verbs": []}"#;
+    const OPTIONS_404: &[u8] = br#"{"status":404}"#;
 
     #[tokio::test]
     async fn existing_route_redeploys_via_put() {
@@ -953,6 +1240,11 @@ mod tests {
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
             ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -974,15 +1266,350 @@ mod tests {
         assert!(changed);
 
         let captured = handle.await.unwrap();
-        assert_eq!(captured[1].method, "POST");
-        assert!(captured[1].path.starts_with("/v1/modules?"));
-        assert!(captured[1].path.contains("verb=demo%3Ashout"));
-        assert!(captured[1].path.contains("kind=action"));
-        assert!(captured[1].path.contains("lang=text%2Fjavascript"));
-        assert!(captured[1]
-            .path
-            .contains("calls=demo%3Agreet%2Cdemo%3Awave"));
-        assert!(captured[1].path.contains("produces=text%2Fplain"));
+        assert_eq!(captured[2].method, "POST");
+        assert!(captured[2].path.starts_with("/v1/modules?"));
+        assert!(captured[2].path.contains("verb=demo%3Ashout"));
+        assert!(captured[2].path.contains("kind=action"));
+        assert!(captured[2].path.contains("lang=text%2Fjavascript"));
+        assert!(
+            captured[2].path.contains("calls=demo%3Agreet,demo%3Awave"),
+            "{}",
+            captured[2].path
+        );
+        assert!(captured[2].path.contains("produces=text%2Fplain"));
+    }
+
+    #[tokio::test]
+    async fn a_calls_entry_holding_a_comma_is_sent_as_a_percent_encoded_comma() {
+        let (url, handle) = mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_EMPTY.as_bytes()),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
+            (201, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Action,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            calls: Some(vec!["w,z:fn".to_string(), "demo:wave".to_string()]),
+            ..Default::default()
+        };
+        deploy_impl(&host.with_bearer(None), args, "default", false).await.unwrap();
+        let captured = handle.await.unwrap();
+        // The inner comma is `%2C`; only the separator between entries is raw.
+        assert!(captured[2].path.contains("calls=w%2Cz%3Afn,demo%3Awave"), "{}", captured[2].path);
+    }
+
+    #[tokio::test]
+    async fn a_bare_414_on_a_create_deploy_names_the_query_string_and_a_proxy() {
+        let (url, _handle) = mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_EMPTY.as_bytes()),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
+            (414, String::new(), b""),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Action,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        let (result, _) = deploy_impl(&host.with_bearer(None), args, "default", false).await.unwrap();
+        let text = text_blocks(&result).join("\n");
+        assert!(text.contains("query string"), "{text}");
+        assert!(text.contains("server or a proxy in front of it"), "{text}");
+    }
+
+    // --- Restact-Warning on a deploy ----------------------------------------------------
+
+    fn text_blocks(result: &CallToolResult) -> Vec<String> {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect()
+    }
+
+    async fn deploy_creating(warning_header: &str) -> CallToolResult {
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
+                201,
+                format!("content-type: application/json\r\n{warning_header}"),
+                b"{}",
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "get".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        result
+    }
+
+    #[tokio::test]
+    async fn a_restact_warning_header_reaches_the_deploy_result() {
+        let plain = deploy_creating("").await;
+        let warned = deploy_creating(
+            "restact-warning: accessor-read-boundary;verb=get;target=instance\r\n",
+        )
+        .await;
+        assert_ne!(warned.is_error, Some(true));
+        let structured = warned.structured_content.clone().unwrap();
+        assert!(
+            structured["warnings"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
+            "structured was {structured:?}"
+        );
+        let blocks = text_blocks(&warned);
+        assert!(
+            blocks.len() > text_blocks(&plain).len()
+                && blocks.iter().any(|b| b.contains("accessor") && b.contains("read")),
+            "a content block carries the warning: {blocks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deploy_without_the_header_is_unchanged() {
+        let plain = deploy_creating("").await;
+        let structured = plain.structured_content.clone().unwrap();
+        assert!(structured.get("warnings").is_none(), "structured was {structured:?}");
+        assert_eq!(text_blocks(&plain).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_malformed_warning_is_dropped_not_echoed() {
+        for value in [
+            "pwned-unknown;verb=get",
+            "\"pwned-quoted\"",
+            "accessor-read-boundary;verb=pwned-verb;target=object",
+        ] {
+            let result = deploy_creating(&format!("restact-warning: {value}\r\n")).await;
+            let all = format!(
+                "{} {:?}",
+                text_blocks(&result).join(" "),
+                result.structured_content
+            );
+            assert!(!all.contains("pwned"), "{value}: echoed in {all}");
+            assert!(
+                result.structured_content.unwrap().get("warnings").is_none(),
+                "{value}: nothing known, so no warning"
+            );
+        }
+        let long = deploy_creating(&format!(
+            "restact-warning: accessor-read-boundary;verb=get;target={}\r\n",
+            "A".repeat(2048)
+        ))
+        .await;
+        let all = format!("{} {:?}", text_blocks(&long).join(" "), long.structured_content);
+        assert!(!all.contains("AAAAAAAA"), "a 2 KiB value is not echoed");
+    }
+
+    // --- A verb the caller cannot see (ADR-0139) --------------------------------------
+
+    /// Discovery lists a verb only to a caller who may read or invoke it, so a write grantee
+    /// who cannot see one is not told it is absent: an unauthenticated `OPTIONS` confirms the
+    /// route, and a plain redeploy goes to `PUT :code` as it did when every verb was listed.
+    #[tokio::test]
+    async fn an_unlisted_but_deployed_route_redeploys_via_put() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (200, "allow: GET, OPTIONS\r\n".to_string(), b""),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+
+        let (_result, changed) = deploy_impl(&host.with_bearer(Some("bob")), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].header("authorization"), None);
+        assert_eq!(captured[2].method, "PUT");
+        assert_eq!(captured[2].path, "/v1/demo:shout/code");
+    }
+
+    /// An options redeploy of an unlisted, deployed route goes through `read_descriptor`,
+    /// which refuses a caller who cannot read the verb: nothing is replaced.
+    #[tokio::test]
+    async fn an_unlisted_but_deployed_route_with_options_needs_read() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {"features": ["verb-private-default"]}, "verbs": []}"#,
+            ),
+            (200, "allow: POST, OPTIONS\r\n".to_string(), b""),
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                br#"{"status":403,"detail":"read denied"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Action,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            produces: Some("text/plain".to_string()),
+            ..Default::default()
+        };
+
+        let (result, changed) = deploy_impl(&host.with_bearer(Some("bob")), args, "default", false)
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 3, "no write was sent");
+        assert_eq!(captured[2].path, "/v1/demo:shout/meta");
+    }
+
+    /// `OPTIONS` answers for any route that RESOLVES, so it cannot tell a child from the verb
+    /// itself. A route a listed definition covers (an ancestor, or a wildcard template) is a
+    /// create beside it, and the probe is not even sent.
+    #[tokio::test]
+    async fn a_route_covered_by_a_listed_definition_is_a_create_not_a_redeploy() {
+        for (listed, deploy_object, deploy_verb) in [
+            ("demo:shout", "demo/sub", "shout"),
+            ("ws/{id}:rowCreate", "ws/m1", "rowCreate"),
+        ] {
+            let route = listed.to_string();
+            let host = restact::testing::mock_router(move |req| {
+                if req.method == "GET" && req.path == "/.well-known/restact" {
+                    return restact::testing::json_reply(
+                        200,
+                        &json!({"service": {}, "verbs": [
+                            {"route": route, "verb": {"name": "x", "kind": "function"}}]}),
+                    );
+                }
+                if req.method == "OPTIONS" {
+                    return (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new());
+                }
+                (200, "content-type: application/json\r\n".to_string(), b"{}".to_vec())
+            })
+            .await;
+            let client = HostClient::new(&host.url, None).unwrap();
+            let args = DeployArgs {
+                object: deploy_object.to_string(),
+                verb: deploy_verb.to_string(),
+                kind: VerbKind::Function,
+                language: Some("text/javascript".to_string()),
+                source: "return 1;".to_string(),
+                ..Default::default()
+            };
+            let (_r, changed) = deploy_impl(&client.with_bearer(None), args, "default", false)
+                .await
+                .unwrap();
+            assert!(changed, "{listed}");
+            let seen = host.requests();
+            let last = seen.last().unwrap();
+            assert_eq!(last.method, "POST", "{listed}: {seen:?}");
+            assert!(last.path.starts_with("/v1/modules?"), "{listed}: {}", last.path);
+            assert!(seen.iter().all(|r| r.method != "OPTIONS"), "{listed}: no probe is sent");
+        }
+    }
+
+    /// A probe that fails at transport level is a failure to report, never a create. The host
+    /// would accept a POST here, so a create would succeed: only the mapping keeps it unsent.
+    #[tokio::test]
+    async fn a_failed_probe_is_surfaced_not_turned_into_a_create() {
+        let host = restact::testing::mock_router(|req| match req.method.as_str() {
+            "GET" => restact::testing::json_reply(200, &json!({"service": {}, "verbs": []})),
+            // A header line with no colon: the response cannot be parsed.
+            "OPTIONS" => (200, "not a header line\r\n".to_string(), Vec::new()),
+            _ => (201, "content-type: application/json\r\n".to_string(), b"{}".to_vec()),
+        })
+        .await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        // Either a tool error or a protocol error is a surfaced failure; a create is neither.
+        if let Ok((result, changed)) = deploy_impl(&client.with_bearer(None), args, "default", false).await {
+            assert!(!changed);
+            assert_eq!(result.is_error, Some(true));
+        }
+        let seen = host.requests();
+        assert!(seen.iter().any(|r| r.method == "OPTIONS"), "{seen:?}");
+        assert!(seen.iter().all(|r| r.method != "POST" && r.method != "PUT"), "{seen:?}");
+    }
+
+    /// The probe never carries a credential, not even the env-configured bearer.
+    #[tokio::test]
+    async fn the_probe_carries_no_authorization_even_with_an_env_bearer() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (200, "allow: GET, OPTIONS\r\n".to_string(), b""),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, Some("env".to_string())).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        deploy_impl(&host.with_bearer(None), args, "default", false).await.unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "OPTIONS");
+        assert_eq!(captured[1].header("authorization"), None);
+        assert_eq!(captured[2].header("authorization"), Some("Bearer env"));
     }
 
     // --- Success content --------------------------------------------------------------
@@ -994,6 +1621,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -1029,6 +1661,72 @@ mod tests {
         assert_eq!(structured["tool"], "demo__shout");
     }
 
+    /// Discovery listing the given routes; every other request answers as a host would for a
+    /// new route (404 on OPTIONS, 200 elsewhere, 204 on DELETE).
+    async fn host_listing(routes: &'static [&'static str]) -> restact::testing::MockHost {
+        restact::testing::mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == "/.well-known/restact" {
+                return restact::testing::json_reply(
+                    200,
+                    &json!({"service": {}, "verbs": routes.iter()
+                        .map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}}))
+                        .collect::<Vec<_>>()}),
+                );
+            }
+            match req.method.as_str() {
+                "OPTIONS" => (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404.to_vec()),
+                "DELETE" => (204, String::new(), Vec::new()),
+                _ => restact::testing::json_reply(200, &json!({})),
+            }
+        })
+        .await
+    }
+
+    /// The tool name a deploy announces is the one tools/list will show: a route sharing its
+    /// encoding with another is listed hashed, never bare.
+    #[tokio::test]
+    async fn deploy_announces_the_listed_name_of_a_route_that_shares_an_encoding() {
+        let host = host_listing(&["team.x/y:run"]).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeployArgs {
+            object: "team-x/y".to_string(),
+            verb: "run".to_string(),
+            kind: VerbKind::Function,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            calls: None,
+            produces: None,
+            ..Default::default()
+        };
+        let (result, changed) = deploy_impl(&client.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true), "{:?}", result.content);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "team-x/y:run");
+        assert_eq!(structured["tool"], "team-x_y__run_9a6b6cc39d78b367");
+    }
+
+    #[tokio::test]
+    async fn delete_announces_the_listed_name_of_a_route_that_shares_an_encoding() {
+        // Both routes are listed (the squatter contested) when the squatter is deleted.
+        let host = host_listing(&["team.x/y:run", "team-x/y:run"]).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let args = DeleteArgs {
+            object: "team-x/y".to_string(),
+            verb: "run".to_string(),
+        };
+        let (result, changed) = delete_impl(&client.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "team-x/y:run");
+        assert_eq!(structured["tool"], "team-x_y__run_9a6b6cc39d78b367");
+    }
+
     // --- Host problem responses --------------------------------------------------------
 
     #[tokio::test]
@@ -1040,6 +1738,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 422,
@@ -1073,7 +1776,16 @@ mod tests {
 
     #[tokio::test]
     async fn delete_verb_success_names_the_route_and_tool() {
-        let (url, handle) = mock_sequence(vec![(204, String::new(), b"")]).await;
+        // The delete, then the discovery fetch that names the tool as `tools/list` shows it.
+        let (url, handle) = mock_sequence(vec![
+            (204, String::new(), b""),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {}, "verbs": []}"#,
+            ),
+        ])
+        .await;
         let host = HostClient::new(&url, None).unwrap();
         let args = DeleteArgs {
             object: "demo".to_string(),
@@ -1096,6 +1808,27 @@ mod tests {
         let captured = handle.await.unwrap();
         assert_eq!(captured[0].method, "DELETE");
         assert_eq!(captured[0].path, "/v1/demo:shout/code");
+    }
+
+    #[tokio::test]
+    async fn delete_without_discovery_names_no_tool() {
+        let (url, _handle) = mock_sequence(vec![
+            (204, String::new(), b""),
+            (500, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeleteArgs { object: "demo".to_string(), verb: "shout".to_string() };
+        let (result, changed) = delete_impl(&host.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["route"], "demo:shout");
+        assert!(structured.get("tool").is_none(), "{structured}");
+        let text = format!("{:?}", result.content);
+        assert!(!text.contains("MCP tool") && !text.contains("demo__shout"), "{text}");
     }
 
     #[tokio::test]
@@ -1158,6 +1891,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 422,
                 "content-type: application/problem+json\r\n".to_string(),
                 problem_body,
@@ -1189,6 +1927,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 422,
                 "content-type: application/problem+json\r\n".to_string(),
                 problem_body,
@@ -1216,6 +1959,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 403,
@@ -1249,6 +1997,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (
                 503,
@@ -1339,6 +2092,11 @@ mod tests {
                 DISCOVERY_EMPTY.as_bytes(),
             ),
             (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
+            ),
+            (
                 200,
                 "content-type: application/json\r\n".to_string(),
                 host_body,
@@ -1369,7 +2127,7 @@ mod tests {
 
     /// The success text must name `invoke_verb` as the immediate-call path: a client
     /// that caches `tools/list` at connect time never surfaces the just-deployed
-    /// dynamic tool (a downstream M4 field failure — see DESIGN.md's M8 section), so
+    /// dynamic tool (a failure seen in a field run; see DESIGN.md's M8 section), so
     /// the deploy result itself has to hand the agent a way to call the verb that
     /// doesn't depend on a re-list.
     #[tokio::test]
@@ -1379,6 +2137,11 @@ mod tests {
                 200,
                 "content-type: application/json\r\n".to_string(),
                 DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                OPTIONS_404,
             ),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
@@ -1505,6 +2268,8 @@ mod m9_deploy_tests {
         meta_status: u16,
         put_policy_status: u16,
         post_reply: Option<(u16, String)>,
+        /// The body of a successful `POST /v1/modules` (default `{}`).
+        post_ok: Option<Value>,
         features: Vec<&'static str>,
     }
 
@@ -1517,6 +2282,7 @@ mod m9_deploy_tests {
                 meta_status: 200,
                 put_policy_status: 204,
                 post_reply: None,
+                post_ok: None,
                 features: vec!["conditional-requests"],
             }
         }
@@ -1587,7 +2353,7 @@ mod m9_deploy_tests {
                     if world.post_resets_policy {
                         world.policy = default_policy();
                     }
-                    json_reply(201, &json!({}))
+                    json_reply(201, &world.post_ok.clone().unwrap_or(json!({})))
                 }
                 _ => problem_reply(404, "no such route in the mock"),
             }
@@ -1781,7 +2547,7 @@ mod m9_deploy_tests {
         assert_eq!(structured(&result)["created"], json!(false));
     }
 
-    // --- options redeploy of an existing route is refused (review B1, orchestrator ruling) ---
+    // --- options redeploy of an existing route is refused ---
 
     /// Every option, each alone, on an existing route: a tool error naming it, and nothing
     /// but discovery reaches the host. (Includes `calls`/`produces`, which ride the same
@@ -2041,7 +2807,7 @@ mod m9_deploy_tests {
     // --- refusals ---------------------------------------------------------------------------
 
     /// `POST /v1/modules` ignores If-Match, so an options redeploy cannot honour it either
-    /// (SPEC-GAPS (k), the 2026-10-03 ruling): refused, never sent, never silently
+    /// (SPEC-GAPS (k)): refused, never sent, never silently
     /// unconditional.
     #[tokio::test]
     async fn options_redeploy_with_if_match_is_refused_and_nothing_is_written() {
@@ -2076,7 +2842,6 @@ mod m9_deploy_tests {
     fn invalid_option_values_are_invalid_params_at_parse_time() {
         for bad in [
             json!({"runs_as": "root"}),
-            json!({"runs_as": "caller"}),
             json!({"exec": "everyone"}),
             json!({"invoker": "yes"}),
             // Only "deny" exists: a "grant"/"allow" would be silently swallowed while a
@@ -2155,7 +2920,7 @@ mod m9_deploy_tests {
         );
     }
 
-    /// Ruling Q1: the criterion is structural (the verb runs as its owner AND is granted
+    /// The D12 criterion is structural (the verb runs as its owner AND is granted
     /// `llm`), not a scan of the source. A new owner ACTION is granted `llm` unless it
     /// withholds it, so it warns even when its source never mentions `llm`.
     #[tokio::test]
@@ -2795,5 +3560,646 @@ mod m9_deploy_tests {
         let (_, _) = deploy(&host, json!({})).await;
         assert!(module_posts(&host).is_empty());
         assert!(host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")));
+    }
+    // --- `requires` (feature tokens the verb needs) ---------------------------------------
+
+    fn requires_args(json: Value) -> Option<JsonObject> {
+        json.as_object().cloned()
+    }
+
+    fn query_of(args: Value, base: Option<&Value>) -> Vec<(String, String)> {
+        let mut a = json!({"object": "demo", "verb": "v", "kind": "function", "source": "x"});
+        a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        let parsed = parse_deploy_args(requires_args(a)).unwrap();
+        module_params("demo:v", "function", "text/javascript", &parsed, base)
+    }
+
+    fn requires_values(q: &[(String, String)]) -> Vec<&str> {
+        q.iter().filter(|(k, _)| k == "requires").map(|(_, v)| v.as_str()).collect()
+    }
+
+    #[test]
+    fn requires_array_is_forwarded_as_a_comma_list() {
+        let q = query_of(json!({"requires": ["a-one", "b-two"]}), None);
+        assert_eq!(requires_values(&q), vec!["a-one,b-two"], "{q:?}");
+    }
+
+    #[test]
+    fn empty_requires_array_forwards_an_empty_parameter() {
+        let q = query_of(json!({"requires": []}), None);
+        assert_eq!(requires_values(&q), vec![""], "{q:?}");
+    }
+
+    #[test]
+    fn absent_requires_sends_no_parameter_on_a_create() {
+        let q = query_of(json!({}), None);
+        assert!(requires_values(&q).is_empty(), "{q:?}");
+    }
+
+    #[test]
+    fn an_options_redeploy_carries_the_verbs_requires_over_and_an_empty_array_clears_it() {
+        // A POST re-declare that omits `requires` clears it on the host, so the bridge
+        // re-sends what the descriptor shows, like every other declaration.
+        let base = json!({"requiresFeatures": ["object-data-access"], "kind": "function"});
+        let kept = query_of(json!({"wall_ms": 1500}), Some(&base));
+        assert_eq!(requires_values(&kept), vec!["object-data-access"], "{kept:?}");
+        let cleared = query_of(json!({"requires": []}), Some(&base));
+        assert_eq!(requires_values(&cleared), vec![""], "{cleared:?}");
+    }
+
+    #[test]
+    fn requires_alone_makes_a_redeploy_an_options_redeploy() {
+        let parsed = parse_deploy_args(requires_args(json!({
+            "object": "demo", "verb": "v", "kind": "function", "source": "x",
+            "requires": ["verb-schemas"]
+        })))
+        .unwrap();
+        assert!(has_option_arguments(&parsed), "a declaration must not be dropped by a bare PUT :code");
+    }
+
+    #[test]
+    fn requires_that_is_not_an_array_of_strings_is_invalid_params() {
+        let err = parse_deploy_args(requires_args(json!({
+            "object": "demo", "verb": "v", "kind": "function", "source": "x",
+            "requires": "verb-schemas"
+        })))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
+    // --- request-target limit on a deploy ---------------------------------------------------
+
+    /// A schema whose string value costs exactly `cost` bytes once percent-encoded (`{` is three).
+    fn schema_costing(cost: usize) -> Value {
+        json!({"p": format!("{}{}", "{".repeat(cost / 3), "x".repeat(cost % 3))})
+    }
+
+    /// Deploys a schema making the encoded target `target_len(origin_len)` bytes; a probe deploy on
+    /// the same mock first fixes the fixed part of the target.
+    async fn deploy_target_at(target_len: impl Fn(usize) -> usize) -> (CallToolResult, MockHost) {
+        let host = host_for(schema_world(World::absent())).await;
+        let (probe, _) = deploy(&host, json!({"input_schema": schema_costing(0)})).await;
+        assert_ne!(probe.is_error, Some(true), "{}", all_text(&probe));
+        let base = one_post(&host).path.len();
+        let cost = target_len(host.url.len()) - base;
+        let (result, _) = deploy(&host, json!({"input_schema": schema_costing(cost)})).await;
+        (result, host)
+    }
+
+    fn assert_refused_naming_field(result: &CallToolResult, host: &MockHost) {
+        assert_eq!(result.is_error, Some(true), "{}", all_text(result));
+        let text = all_text(result);
+        assert!(text.contains("65534") || text.contains("65,534"), "names the limit: {text}");
+        assert!(text.contains("input_schema"), "names the field: {text}");
+        assert_eq!(module_posts(host).len(), 1, "only the probe was sent: {:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn a_deploy_whose_encoded_target_is_over_65534_bytes_is_refused_naming_the_field() {
+        let (result, host) = deploy_target_at(|_| 65_535).await;
+        assert_refused_naming_field(&result, &host);
+    }
+
+    /// The HTTP stack counts the origin in the same 65,534 bytes, so a target the server would
+    /// accept can still be unsendable: it is refused the same way, not as an opaque failure.
+    #[tokio::test]
+    async fn a_target_the_http_stack_cannot_send_is_refused_naming_the_field() {
+        let (result, host) = deploy_target_at(|origin| 65_534 - origin + 1).await;
+        assert_refused_naming_field(&result, &host);
+    }
+
+    /// `~` is three bytes on the wire and a space one (`+`), whatever a different
+    /// encoder would say: the check measures the bytes that are sent.
+    #[tokio::test]
+    async fn a_tilde_heavy_schema_is_refused_by_what_goes_on_the_wire() {
+        let host = host_for(schema_world(World::absent())).await;
+        let schema = json!({"p": "~".repeat(22_000)});
+        let (result, _) = deploy(&host, json!({"input_schema": schema})).await;
+        assert_eq!(result.is_error, Some(true), "{}", all_text(&result));
+        let text = all_text(&result);
+        assert!(text.contains("65534") && text.contains("input_schema"), "{text}");
+        assert!(module_posts(&host).is_empty(), "{:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn a_space_heavy_schema_that_fits_on_the_wire_is_sent() {
+        let host = host_for(schema_world(World::absent())).await;
+        let schema = json!({"p": " ".repeat(25_000)});
+        let (result, _) = deploy(&host, json!({"input_schema": schema})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let posts = module_posts(&host);
+        assert_eq!(posts.len(), 1, "{:?}", host.requests());
+        assert!(posts[0].path.len() + host.url.len() <= 65_534);
+    }
+
+    #[tokio::test]
+    async fn the_largest_sendable_target_goes_out_and_counts_the_encoded_length() {
+        let (result, host) = deploy_target_at(|origin| 65_534 - origin).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let posts = module_posts(&host);
+        assert_eq!(posts.len(), 2, "{:?}", host.requests());
+        assert_eq!(posts[1].path.len(), 65_534 - host.url.len(), "`{{` is three bytes, not one");
+    }
+
+    // --- HTTP-shaped verbs (ADR-0161 Channel reach): the deploy parameters -------------------
+
+    fn parse(extra: Value) -> Result<DeployArgs, McpError> {
+        let mut base = json!({"object": "demo", "verb": "shout", "kind": "action", "source": "x"});
+        if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+            b.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        parse_deploy_args(base.as_object().cloned())
+    }
+
+    /// `runs_as` takes `owner` or `caller` and nothing else; `http` is a boolean, the two lists are
+    /// arrays of strings and `redirects` is one of the host's three words.
+    #[test]
+    fn the_http_parameters_parse_and_their_values_are_closed() {
+        for ok in [
+            json!({"runs_as": "caller"}),
+            json!({"runs_as": "owner"}),
+            json!({"http": true}),
+            json!({"http": false}),
+            json!({"http": true, "request_headers": ["x-a", "accept"], "http_produces": ["text/plain"], "redirects": "same-origin"}),
+            json!({"redirects": "none"}),
+            json!({"redirects": "listed-origins"}),
+            json!({"request_headers": []}),
+        ] {
+            parse(ok.clone()).unwrap_or_else(|e| panic!("{ok} must parse: {e:?}"));
+        }
+        for bad in [
+            json!({"runs_as": "root"}),
+            json!({"http": "yes"}),
+            json!({"redirects": "any-origin"}),
+            json!({"redirects": true}),
+            json!({"request_headers": "x-a"}),
+            json!({"request_headers": [1]}),
+            json!({"http_produces": "text/plain"}),
+        ] {
+            let err = parse(bad.clone()).map(|_| ()).expect_err(&format!("{bad} must be refused"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    fn http_world(descriptor: Value) -> World {
+        let mut w = World::with(descriptor).born_private();
+        w.features.push("verb-http-handler");
+        w
+    }
+
+    /// A deployed HTTP verb: the descriptor carries `httpVerb`, the produces type first.
+    fn http_descriptor() -> Value {
+        let mut d = plain_descriptor();
+        d["kind"] = json!("action");
+        d["produces"] = json!("text/plain");
+        d["httpVerb"] = json!({
+            "requestHeaders": ["x-a", "x-b"],
+            "produces": ["text/plain", "application/json"],
+            "redirects": "same-origin"
+        });
+        d
+    }
+
+    const HTTP_KEYS: [&str; 4] = ["http", "request_headers", "http_produces", "redirects"];
+
+    fn http_query(q: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        q.iter().filter(|(k, _)| HTTP_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_create_sends_the_http_declaration_as_the_hosts_query_parameters() {
+        let mut w = World::absent();
+        w.features.push("verb-http-handler");
+        let host = host_for(w).await;
+        let (result, changed) = deploy(
+            &host,
+            json!({"kind": "action", "http": true, "request_headers": ["x-a", "accept"],
+                   "http_produces": ["text/plain", "application/json"], "redirects": "same-origin",
+                   "runs_as": "caller"}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let q = query(&one_post(&host));
+        assert_eq!(
+            http_query(&q),
+            pairs(&[("http", "true"), ("request_headers", "x-a,accept"),
+                    ("http_produces", "text/plain,application/json"), ("redirects", "same-origin")]),
+            "{q:?}"
+        );
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("caller"), "{q:?}");
+    }
+
+    #[tokio::test]
+    async fn a_create_that_names_no_http_argument_sends_none() {
+        let mut w = World::absent();
+        w.features.push("verb-http-handler");
+        let host = host_for(w).await;
+        let (_, _) = deploy(&host, json!({"kind": "action", "wall_ms": 3000})).await;
+        let q = query(&one_post(&host));
+        assert!(http_query(&q).is_empty(), "{q:?}");
+    }
+
+    /// An options redeploy re-declares everything from the upload, so the stored declaration rides
+    /// along unless the caller names it.
+    #[tokio::test]
+    async fn an_options_redeploy_carries_the_http_declaration_over() {
+        let host = host_for(http_world(http_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(
+            http_query(&q),
+            pairs(&[("http", "true"), ("request_headers", "x-a,x-b"),
+                    ("http_produces", "application/json"), ("redirects", "same-origin")]),
+            "{q:?}"
+        );
+        assert_eq!(q.get("description").map(String::as_str), Some("Louder."), "{q:?}");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_http_argument_overrides_the_carried_one_and_the_rest_ride_over() {
+        for (extra, want) in [
+            (json!({"request_headers": ["x-c"]}), pairs(&[("http", "true"), ("request_headers", "x-c"), ("http_produces", "application/json"), ("redirects", "same-origin")])),
+            (json!({"redirects": "none"}), pairs(&[("http", "true"), ("request_headers", "x-a,x-b"), ("http_produces", "application/json"), ("redirects", "none")])),
+            (json!({"http_produces": ["application/json"]}), pairs(&[("http", "true"), ("request_headers", "x-a,x-b"), ("http_produces", "application/json"), ("redirects", "same-origin")])),
+            (json!({"request_headers": []}), pairs(&[("http", "true"), ("http_produces", "application/json"), ("redirects", "same-origin")])),
+        ] {
+            let host = host_for(http_world(http_descriptor())).await;
+            let mut args = extra.as_object().cloned().unwrap_or_default();
+            args.insert("kind".into(), json!("action"));
+            let (result, _) = deploy(&host, Value::Object(args)).await;
+            assert_ne!(result.is_error, Some(true), "{extra}: {}", all_text(&result));
+            assert_eq!(http_query(&query(&one_post(&host))), want, "{extra}");
+        }
+    }
+
+    /// `http=false` is the only way to drop the declaration, and it is a POST of its own (a bare
+    /// `PUT :code` would carry none of the declaration and silently keep or lose it).
+    #[tokio::test]
+    async fn http_false_is_the_only_way_to_drop_the_declaration() {
+        let host = host_for(http_world(http_descriptor())).await;
+        let (result, changed) = deploy(&host, json!({"kind": "action", "http": false})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let q = query(&one_post(&host));
+        assert!(http_query(&q).is_empty(), "no http parameter of any kind: {q:?}");
+        assert!(!host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")), "not a PUT :code");
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_of_a_plain_verb_sends_no_http_parameter() {
+        let mut d = plain_descriptor();
+        d["kind"] = json!("action");
+        let host = host_for(http_world(d)).await;
+        let (_, _) = deploy(&host, json!({"kind": "action", "wall_ms": 3000})).await;
+        assert!(http_query(&query(&one_post(&host))).is_empty());
+    }
+
+    /// The host's own warnings join the bridge's, as text and in `structuredContent.warnings`.
+    #[tokio::test]
+    async fn host_warnings_merge_with_the_bridges_own_in_text_and_structured_content() {
+        let host = restact::testing::mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", "/.well-known/restact") => json_reply(200, &json!({"service": {"features": ["verb-http-handler"]}, "verbs": []})),
+                ("POST", "/v1/modules") => (
+                    201,
+                    "content-type: application/json\r\nrestact-warning: accessor-read-boundary;verb=get;target=instance\r\n".to_string(),
+                    b"{}".to_vec(),
+                ),
+                _ => problem_reply(404, "no such route in the mock"),
+            }
+        })
+        .await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "runs_as": "owner", "source": LLM_SOURCE})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert_eq!(query(&one_post(&host)).get("http").map(String::as_str), Some("true"), "the deploy was an HTTP one");
+        let warnings = structured(&result)["warnings"].as_array().cloned().unwrap_or_default();
+        assert!(warnings.iter().any(|w| w == "accessor-read-boundary"), "the host's warning: {warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.to_lowercase().contains("owner"))),
+            "the bridge's own warning is still there: {warnings:?}"
+        );
+        let text = all_text(&result);
+        assert!(text.contains("accessor") && text.to_lowercase().contains("owner"), "both reach the text: {text}");
+    }
+
+    /// Discovery renders `httpVerb.produces` as the top-level type then `http_produces`, so a
+    /// redeploy sends only the part after it: 16 stay 16, and a replaced `produces` is not kept.
+    #[tokio::test]
+    async fn the_carry_over_leaves_the_produces_type_out_of_http_produces() {
+        let mut d = http_descriptor();
+        let many: Vec<String> = (0..16).map(|i| format!("application/x-t{i}")).collect();
+        let mut merged = vec!["text/plain".to_string()];
+        merged.extend(many.iter().cloned());
+        d["httpVerb"]["produces"] = json!(merged);
+        let host = host_for(http_world(d)).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("http_produces").map(String::as_str), Some(many.join(",").as_str()), "16, not 17: {q:?}");
+        assert_eq!(q.get("produces").map(String::as_str), Some("text/plain"), "{q:?}");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_produces_type_is_not_carried_into_http_produces() {
+        let host = host_for(http_world(http_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "produces": "text/html"})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("produces").map(String::as_str), Some("text/html"), "{q:?}");
+        assert_eq!(q.get("http_produces").map(String::as_str), Some("application/json"), "the old text/plain is gone: {q:?}");
+    }
+
+    /// `http: false` drops the declaration, so naming another HTTP argument with it contradicts.
+    #[test]
+    fn http_false_with_another_http_argument_is_refused() {
+        for other in [
+            json!({"request_headers": ["x-a"]}),
+            json!({"http_produces": ["text/plain"]}),
+            json!({"redirects": "none"}),
+        ] {
+            let mut args = other.as_object().cloned().unwrap_or_default();
+            args.insert("http".into(), json!(false));
+            let err = parse(Value::Object(args)).map(|_| ()).expect_err("must be refused");
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("http") && err.message.contains(other.as_object().and_then(|o| o.keys().next()).map_or("", String::as_str)), "{}", err.message);
+        }
+        parse(json!({"http": false})).expect("http=false alone is fine");
+    }
+
+    /// The host's own `warnings` array in the deploy answer reaches the text and
+    /// `structuredContent.warnings`.
+    #[tokio::test]
+    async fn the_hosts_warnings_array_reaches_the_text_and_structured_content() {
+        let host = restact::testing::mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", "/.well-known/restact") => json_reply(200, &json!({"service": {"features": ["verb-http-handler"]}, "verbs": []})),
+                ("POST", "/v1/modules") => json_reply(201, &json!({"warnings": ["this deployment removes the http declaration the verb had", 7, "line one\nline two", "x".repeat(600)]})),
+                _ => problem_reply(404, "no such route in the mock"),
+            }
+        })
+        .await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "llm": "deny"})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let w = structured(&result)["warnings"].as_array().cloned().unwrap_or_default();
+        assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.contains("removes the http declaration"))), "{w:?}");
+        assert!(all_text(&result).contains("removes the http declaration"), "{}", all_text(&result));
+        assert!(w.iter().all(Value::is_string), "strings only: {w:?}");
+        assert!(w.iter().all(|x| !x.as_str().unwrap().contains('\n')), "one line each: {w:?}");
+        assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("line one") && s.contains("line two"))), "{w:?}");
+        assert!(w.iter().all(|x| x.as_str().unwrap().chars().count() <= 512), "bounded: {w:?}");
+        assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("xxx"))), "{w:?}");
+    }
+
+    /// A list that holds only the verb's own `produces` type ends empty, so no key is sent.
+    #[tokio::test]
+    async fn a_carried_list_that_ends_empty_sends_no_http_produces() {
+        let mut d = http_descriptor();
+        d["httpVerb"]["produces"] = json!(["text/plain"]);
+        let host = host_for(http_world(d)).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert!(!q.contains_key("http_produces"), "{q:?}");
+        assert_eq!(q.get("produces").map(String::as_str), Some("text/plain"), "{q:?}");
+    }
+
+    // --- verify-gated verbs (ADR-0161 D22, Channel reach): the deploy parameters -------------
+
+    const SIGNED_ONLY: &str = "signed deliveries only";
+    const SECRET_REF: &str = "ws/1/secrets/hook-key";
+
+    fn webhook_features(mut w: World) -> World {
+        w.features.push("verb-http-handler");
+        w.features.push("webhook-verification");
+        w
+    }
+
+    fn gated_descriptor() -> Value {
+        let mut d = http_descriptor();
+        d["httpVerb"]["verify"] = json!({"scheme": "github"});
+        d
+    }
+
+    fn verify_query(q: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        q.iter().filter(|(k, _)| k.starts_with("verify")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// A create names the scheme and the secret reference to the host; the deploy answers that the
+    /// verb is reachable only by a signed delivery and hands out no `invoke_verb` recipe (a call
+    /// without a signature is a 403 at the host).
+    #[tokio::test]
+    async fn a_verify_gated_deploy_sends_the_gate_and_reports_signed_deliveries_only() {
+        let host = host_for(webhook_features(World::absent())).await;
+        let (result, changed) = deploy(
+            &host,
+            json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let q = query(&one_post(&host));
+        assert_eq!(verify_query(&q), pairs(&[("verify", "github"), ("verify_secret", SECRET_REF)]), "{q:?}");
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
+        assert!(!all_text(&result).contains("invoke_verb"), "no recipe for a verb no tool call can reach: {}", all_text(&result));
+        assert!(structured(&result).get("tool").is_none(), "no tool name for a verb that is no tool: {}", structured(&result));
+    }
+
+    /// Control: a deploy with no gate keeps the recipe and reports no `reachable`.
+    #[tokio::test]
+    async fn an_ungated_deploy_keeps_its_recipe_and_has_no_reachable() {
+        let host = host_for(webhook_features(World::absent())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(structured(&result).get("reachable").is_none(), "{}", structured(&result));
+        assert!(all_text(&result).contains("invoke_verb"), "{}", all_text(&result));
+    }
+
+    /// A source-only redeploy of a verify-gated verb is still a gated verb: the answer says so.
+    #[tokio::test]
+    async fn a_code_redeploy_of_a_gated_verb_still_reports_signed_deliveries_only() {
+        let host = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action"})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")), "{:?}", host.requests());
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
+        assert!(!all_text(&result).contains("invoke_verb"), "{}", all_text(&result));
+    }
+
+    /// The host keeps the gate when `verify` and `verify_secret` are omitted, so an options
+    /// redeploy sends neither (sending the scheme without the reference would be refused, and the
+    /// reference is never in discovery); the HTTP declaration still rides over.
+    #[tokio::test]
+    async fn an_options_redeploy_of_a_gated_verb_sends_no_verify_and_no_secret() {
+        let host = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert!(verify_query(&q).is_empty(), "{q:?}");
+        assert_eq!(q.get("http").map(String::as_str), Some("true"), "the HTTP declaration still rides over: {q:?}");
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
+    }
+
+    /// `verify` and `verify_secret` need `webhook-verification`, as the HTTP parameters need
+    /// `verb-http-handler`: refused naming the token, with nothing sent.
+    #[tokio::test]
+    async fn verify_parameters_are_refused_naming_the_feature_when_the_host_lacks_it() {
+        for extra in [
+            json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF}),
+            json!({"kind": "action", "http": true, "verify": "none"}),
+            json!({"kind": "action", "http": true, "verify_secret": SECRET_REF}),
+        ] {
+            let mut w = World::absent();
+            w.features.push("verb-http-handler");
+            let host = host_for(w).await;
+            let (result, changed) = deploy(&host, extra.clone()).await;
+            assert_eq!(result.is_error, Some(true), "{extra}: {}", all_text(&result));
+            assert!(!changed);
+            assert!(all_text(&result).contains("webhook-verification"), "{extra}: {}", all_text(&result));
+            assert!(module_posts(&host).is_empty(), "{extra}: nothing was sent: {:?}", host.requests());
+        }
+    }
+
+    /// A refusal the host makes of the gate (D22: here the rule on clearing `verify` of an
+    /// owner-run verb) is relayed as the host said it, like any other 400.
+    #[tokio::test]
+    async fn a_host_refusal_of_the_gate_is_passed_through_as_a_400() {
+        let detail = "verify=none removes the signature check from a verb that runs as its owner, so anyone could run it as the owner; add runs_as=owner to confirm that, or runs_as=caller to run it as each caller";
+        let mut world = webhook_features(World::with(gated_descriptor()).born_private());
+        world.post_reply = Some((
+            400,
+            json!({"type": "about:blank", "title": "invalid", "status": 400, "detail": detail, "restact_code": "invalid-input"}).to_string(),
+        ));
+        let host = host_for(world).await;
+        let (result, changed) = deploy(&host, json!({"kind": "action", "verify": "none"})).await;
+        assert_eq!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(!changed);
+        assert_eq!(query(&one_post(&host)).get("verify").map(String::as_str), Some("none"), "the request WAS sent");
+        assert!(all_text(&result).contains(detail), "the host's words come back: {}", all_text(&result));
+        assert!(structured(&result).get("reachable").is_none(), "{}", structured(&result));
+    }
+
+    #[test]
+    fn the_verify_parameters_parse_as_strings() {
+        parse(json!({"verify": "github", "verify_secret": SECRET_REF})).expect("strings parse");
+        for bad in [json!({"verify": 1}), json!({"verify_secret": ["a"]})] {
+            let err = parse(bad.clone()).map(|_| ()).expect_err(&format!("{bad} must be refused"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    fn owner_gated_descriptor() -> Value {
+        let mut d = gated_descriptor();
+        d["runsAs"] = json!("owner");
+        d
+    }
+
+    /// Clearing the gate of an owner-run verb must reach the host without a `runs_as` the caller
+    /// never stated, so the host's D22 refusal can fire; the refusal comes back as the host said it.
+    #[tokio::test]
+    async fn clearing_verify_does_not_carry_the_owner_runs_as_over() {
+        let detail = "verify=none removes the signature check from a verb that runs as its owner; add runs_as";
+        let mut world = webhook_features(World::with(owner_gated_descriptor()).born_private());
+        world.post_reply = Some((
+            400,
+            json!({"type": "about:blank", "title": "invalid", "status": 400, "detail": detail, "restact_code": "invalid-input"}).to_string(),
+        ));
+        let host = host_for(world).await;
+        let (result, changed) = deploy(&host, json!({"kind": "action", "verify": "none"})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("verify").map(String::as_str), Some("none"), "{q:?}");
+        assert!(!q.contains_key("runs_as"), "the carried runs_as would defeat the host's rule: {q:?}");
+        assert_eq!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(!changed);
+        assert!(all_text(&result).contains(detail), "{}", all_text(&result));
+    }
+
+    /// Controls: a stated `runs_as` is sent, and a scheme (not `none`) still carries the owner over.
+    #[tokio::test]
+    async fn a_stated_runs_as_is_sent_and_a_scheme_keeps_the_carried_one() {
+        let host = host_for(webhook_features(World::with(owner_gated_descriptor()).born_private())).await;
+        deploy(&host, json!({"kind": "action", "verify": "none", "runs_as": "owner"})).await;
+        assert_eq!(query(&one_post(&host)).get("runs_as").map(String::as_str), Some("owner"));
+        let host = host_for(webhook_features(World::with(owner_gated_descriptor()).born_private())).await;
+        deploy(&host, json!({"kind": "action", "verify": "github", "verify_secret": SECRET_REF})).await;
+        assert_eq!(query(&one_post(&host)).get("runs_as").map(String::as_str), Some("owner"));
+    }
+
+    /// Naming a scheme on a create sets the two things the host requires of a signed receiver.
+    #[tokio::test]
+    async fn a_scheme_on_a_create_sends_exec_public_and_llm_deny() {
+        let host = host_for(webhook_features(World::absent())).await;
+        deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("exec").map(String::as_str), Some("public"), "{q:?}");
+        assert_eq!(q.get("llm").map(String::as_str), Some("deny"), "{q:?}");
+    }
+
+    /// No scheme, no default: `none` and an absent `verify` send neither.
+    #[tokio::test]
+    async fn no_scheme_means_no_implicit_exec_or_llm() {
+        for extra in [
+            json!({"kind": "action", "http": true, "verify": "none"}),
+            json!({"kind": "action", "http": true}),
+        ] {
+            let host = host_for(webhook_features(World::absent())).await;
+            deploy(&host, extra.clone()).await;
+            let q = query(&one_post(&host));
+            assert!(!q.contains_key("exec") && !q.contains_key("llm"), "{extra}: {q:?}");
+        }
+    }
+
+    /// An explicit `exec` or `llm` is the caller's and is kept.
+    #[tokio::test]
+    async fn an_explicit_exec_or_llm_beats_the_default() {
+        let host = host_for(webhook_features(World::absent())).await;
+        deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF, "exec": "owner"})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("exec").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(q.get("llm").map(String::as_str), Some("deny"), "{q:?}");
+    }
+
+    /// An existing verb is never widened by a default: an options redeploy sends no implicit
+    /// `exec` or `llm`, whether it names a scheme or not.
+    #[tokio::test]
+    async fn an_options_redeploy_sends_no_implicit_exec_or_llm() {
+        for (desc, extra) in [
+            (http_descriptor(), json!({"kind": "action", "verify": "github", "verify_secret": SECRET_REF})),
+            (owner_gated_descriptor(), json!({"kind": "action", "description": "x"})),
+        ] {
+            let host = host_for(webhook_features(World::with(desc).born_private())).await;
+            deploy(&host, extra.clone()).await;
+            let q = query(&one_post(&host));
+            assert!(!q.contains_key("exec") && !q.contains_key("llm"), "{extra}: {q:?}");
+        }
+    }
+
+    /// The bridge shows a gate's scheme and never the reference or the account behind it.
+    #[tokio::test]
+    async fn the_deploy_answer_shows_the_scheme_only() {
+        let mut world = webhook_features(World::absent());
+        world.post_ok = Some(json!({"http": {"verify": {"scheme": "github", "secret": SECRET_REF, "accepted_by": "alice"}}}));
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        assert_eq!(structured(&result)["host"]["http"]["verify"], json!({"scheme": "github"}), "{}", structured(&result));
+        assert!(!structured(&result).to_string().contains(SECRET_REF), "{}", structured(&result));
+    }
+
+    /// `reachable` follows the host's answer: a `201` that records no gate is not signed-only,
+    /// whatever the arguments named; one that records it is, and a body with no `http` falls back to the arguments.
+    #[tokio::test]
+    async fn reachable_follows_the_hosts_answer() {
+        let mut world = webhook_features(World::absent());
+        world.post_ok = Some(json!({"http": {"requestHeaders": []}}));
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        assert!(structured(&result).get("reachable").is_none(), "the host recorded no gate: {}", structured(&result));
+        let mut world = webhook_features(World::absent());
+        world.post_ok = Some(json!({"http": {"verify": {"scheme": "github"}}}));
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "verify": "none"})).await;
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
     }
 }

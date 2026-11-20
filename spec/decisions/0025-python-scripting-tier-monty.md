@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0025 — Python scripting tier: a second embed-and-interpret runner (monty)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+
 
 ## Context
 
@@ -186,18 +188,18 @@ parse-only validation is the contract, consistent with ADR-0024.
     optional arguments of `query` and `set_at_if` read `None` as left out.
     `compose` and `publish` read theirs the same way, except that the trailing `input` and
     `data` may be left out (they read as empty); a given one must be a string.
-  - Chris ruled on 2026-10-19: `eval()` and `exec()` stay available and are documented. They
-    run inside the same VM, under the same limits and name resolution, so they add no reach
-    beyond the script itself; the docs warn against passing caller input to them, since that
-    hands the caller code execution under the verb's authority, including `runs_as=owner`.
-  - Chris ruled on 2026-10-19: the `BlueOak-1.0.0` license (minicbor, via monty-types) is
-    accepted in `deny.toml`, and the wider language monty 1.1.0 implements (classes, `%` and
-    `str.format`, `collections`, `itertools`, `functools`, `time`, seeded `random`) is
-    accepted. The runner stays on `=1.1.0` (superseded by the 2026-10-28 amendment below).
+  - `eval()` and `exec()` stay available and are documented. They run inside the same VM,
+    under the same limits and name resolution, so they add no reach beyond the script itself;
+    the docs warn against passing caller input to them, since that hands the caller code
+    execution under the verb's authority, including `runs_as=owner`.
+  - The `BlueOak-1.0.0` license (minicbor, via monty-types) is accepted in `deny.toml`, and the
+    wider language monty 1.1.0 implements (classes, `%` and `str.format`, `collections`,
+    `itertools`, `functools`, `time`, seeded `random`) is accepted. The runner stays on `=1.1.0`
+    (superseded by the 2026-10-28 amendment below).
 - 2026-10-28: the runner moves to monty `=1.4.0`, with `monty-types`, `monty-alloc` and `monty-macros` at
   the same exact version (monty requires `monty-macros` with a caret range, so it is pinned too), and
   `scripts/build-py-runner.sh` builds with `--locked`. The 5-day minor cooldown was waived to 2 days
-  as a one-off. Chris ruled on 2026-10-28:
+  as a one-off. Also decided:
   - The wider pure surface is accepted: `hashlib` (without `file_digest`/`scrypt`), the `os.path`
     string functions, `csv`, `bisect`, `tomllib`, `match` statements, dataclass `field` and `decimal`.
     `yield` and the other statements monty 1.4.0 refuses at parse (`del`, `yield from`, class

@@ -22,6 +22,41 @@ def invoke(input):
     return {"count": n}           # dict/list/number are JSON-serialized
 ```
 
+## HTTP verbs: `handle(input)` (feature `verb-http-handler`)
+
+Deployed with `http=true`, a script defines `handle(input)` (synchronous, never `async`) instead of
+`invoke` and returns the response; without `http=true` `handle` is never called.
+
+```js
+function handle(input) {
+  if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
+  const n = (obj.get("count") || 0) + 1;
+  obj.set("count", n);
+  obj.setAt("demo/notes/" + n, "text", input);          // the new resource is a child object
+  const lang = request.header("accept-language");        // null when the request has none
+  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" },
+           body: lang === null ? "created" : "created (" + lang + ")" };
+}
+// A signed webhook receiver is the same shape plus verify=<scheme> and verify_secret=<ref> (references/verifiers.md):
+// it derives a work-item key from signed payload fields, writes the item and answers 202; a schedule drains the items.
+// deploy: an action on `demo` with http=true, request_headers=accept-language, http_produces=text/plain
+```
+
+| Member | Meaning |
+|---|---|
+| `status` | integer; absent keeps what `response.setStatus(n)` set |
+| `headers` | names to strings: `content-type` goes to the content-type setter, others to `setHeader` (only `Content-Disposition`, `Cache-Control` (a function only: `no-store`, `must-revalidate`), `Content-Language`, `Location`; at most 8192 bytes together) |
+| `body` | what `invoke` may return |
+
+Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
+Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
+Any other key (e.g. `statusCode`), a refused status or header, or an undeclared content type is
+`500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
+`200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
+`303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
+discards the verb's writes, hooks and events; the body is still sent. `request.header` reads only the names
+declared in `request_headers`. An HTTP verb composes functions only and cannot call `set-at-if`.
+
 ## Text in, and the object-value trap
 
 - `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).
@@ -33,7 +68,7 @@ def invoke(input):
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it. `setAtIf`/`set_at_if` `expected`
@@ -44,7 +79,12 @@ def invoke(input):
   this release** (an old runner blob answers `500 verb-unlinkable`).
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
-  transforms, author the verb in Rust/wasm.
+  transforms, author the verb in Rust/wasm. Script verbs cannot write a binary value; a compiled verb
+  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
+- A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
+  (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
+  `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request
+  (rethrown as caught) keeps its code and status.
 
 ## Capability globals
 
@@ -62,18 +102,20 @@ invoker's rights.
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
-| `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale |
+| `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |
 | `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); feature `verb-object-query` |
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant, not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}` |
-| `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous |
+| `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous; by default an opaque PAIRWISE id (stable per user per verb owner, ADR-0173), not the login name |
+| `caller.subjectKind()` | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` (feature `identity-subject-kind`); an older runner lacks it |
+| `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | `obj.set_subject(name)` / `obj.set_subject_at(path, name)` | `object.set-subject`/`set-subject-at` | stores the caller's REAL subject in a property (a `set` of it); feature `object-set-subject`; anonymous caller refused; on a pairwise host the caller's token needs scope `identity:disclose` (never a delegated one; a frame on a chain rooted in its verb's owner, such as `runs_as=owner`, a hook, or the owner's own verb called by the owner, is exempt, delegated or not; on OIDC the IdP must issue the scope); an older runner lacks it |
 | `caller.isAnonymous()` | `caller.is_anonymous()` | `identity.is-anonymous` | |
 | `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
-| `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None` |
+| `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None`; `null` unless the operator lists the name (`RESTACT_IDENTITY_CLAIMS`) or discloses |
 | `caller.invoker()` | `caller.invoker()` | `identity.invoker` | feature `identity-invoker`: the original caller under `runs_as=owner`; `null`/`None` unless the verb was deployed with `?invoker=1` |
-| `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the delegation actor's id under a delegated token's bounds, else `null` |
+| `caller.actor()` | `caller.actor()` | `identity.actor` | feature `identity-actor` (ambient): the string `delegated` under a delegated token's bounds (the real actor id on a disclosing host), else `null` |
 
 ## No module system → concatenate
 
@@ -92,5 +134,8 @@ scales to dozens of verbs sharing one helper file).
   exception message (and source location) in the problem `detail`. That text is
   **caller-visible** — never put secrets in error messages; do use it as your
   debugging channel.
+- A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
+  (a script that catches the failure and returns still succeeds); Python's heap
+  limit raises `MemoryError`, a `422` `script-error`.
 - The source is re-parsed on **every invocation** (no bytecode cache) — keep
   hot verbs small.

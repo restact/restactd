@@ -6,8 +6,7 @@
 /// Extract the caller's own bearer from a Streamable HTTP MCP request, if this request
 /// arrived that way at all: rmcp's `StreamableHttpService` injects the raw
 /// `http::request::Parts` of the POST that carried this JSON-RPC request into
-/// `RequestContext.extensions` (the settled
-/// M4 spike — not shipped, gitignored) — absent entirely on stdio, where `extensions`
+/// `RequestContext.extensions` — absent entirely on stdio, where `extensions`
 /// never gets this typed entry, so callers degrade to the env-configured bearer with
 /// no transport-specific branching of their own.
 ///
@@ -131,6 +130,7 @@ mod tests {
                 "RESTACT_MCP_HOSTS" => Some("alpha=http://a:8080,beta=http://b:8080".to_string()),
                 "RESTACT_MCP_BEARER_ALPHA" => Some("alpha-token".to_string()),
                 "RESTACT_MCP_BEARER" => Some("global-token".to_string()),
+                "RESTACT_MCP_SHARED_BEARER" => Some("1".to_string()),
                 _ => None,
             }
         };

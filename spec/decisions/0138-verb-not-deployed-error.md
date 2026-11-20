@@ -9,8 +9,8 @@ summary: >-
 ---
 # ADR-0138 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
 
-Proposed 2026-10-30; accepted 2026-10-30. Chris approved the standard change on 2026-10-29
-(stackumi/restact#30, ruling on stackumi/stackumi#746), and on 2026-10-30 accepted this design as
+Proposed 2026-10-30; accepted 2026-10-30. The standard change was approved on 2026-10-29
+(stackumi/restact#30), and this design was accepted as
 proposed: the `featureToken` enum value falls within that approval, the token is the code's own
 string, the verb-property plane and `OPTIONS` keep `not-found`, P4 goes into the draft, and a code a
 verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043](0043-compose-call-patterns.md)
@@ -19,7 +19,7 @@ verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043]
 **No `wit/` change**: the code is a new value of the existing `invocation-error.code` string, and
 the runners and SDK do not change. The standard changes (draft text, a registry row, the
 `featureToken` schema enum) are under "Draft and registry changes"; they fall within the approval
-above, and the restact-specs PR still needs Chris's OK to merge.
+above, and the restact-specs PR still needs the maintainer's OK to merge.
 
 ## Context
 
@@ -118,7 +118,7 @@ guards its descendants. C5 applies only when none holds one.
 | B1 | Unbound `/:verb` | resolves at the root only; `verb-not-deployed` when the root has none, even if `a:verb` exists |
 | B2 | Bound literal `a/b:verb` | the walk `a/b`, `a`, root |
 | B3 | Entity `counters/{id}:incr` | resolves for every `counters/<x>`, stored or not, readable or not, so the code says nothing about instances |
-| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (draft §Object Binding) |
+| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (Objects draft §Object Binding) |
 | P1 | Execute denied | `401` / `403` (H7, C7) |
 | P2 | `read` denied on `code`/`meta`, execute allowed | the verb runs |
 | P3 | Bound to an object the caller may not read | resolution ignores objects; the verb runs or is refused by execute policy, and its reads of that object answer `not-found` |
@@ -206,7 +206,7 @@ try {
 - **Token `verb-not-deployed`**, the code's own string (the `object-binding` precedent). The
   reference host and every embedder build always advertise it.
 - **No off-switch.** Turning a sharper error code off would only restore the ambiguity, and there
-  are no deployments to stay compatible with (Chris's no-shim ruling). The off state is what a
+  are no deployments to stay compatible with (the no-shim ruling). The off state is what a
   server without the token does.
 - **Contract**: the registry row under "Draft and registry changes". **Without the token** absence
   and refusal look alike, and a composer following D5 fails closed: every optional call looks
@@ -291,7 +291,7 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
    WIT. In this repo, add the token to the `featureToken` enum of
    `openapi/x-restact-extension.schema.json` and run `python3 openapi/scripts/validate.py`. The
    `invocation-error.code` comment ("e.g. invalid-input, not-found") stays accurate; naming the new
-   code there would need Chris's approval (ADR-0116) and could ride the WIT-comment lane (#627).
+   code there would need the maintainer's approval (ADR-0116) and could ride the WIT-comment lane (#627).
 
 ## Alternatives considered
 
@@ -318,7 +318,7 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
 ## Consequences
 
 - A composing verb can call an optional verb safely. stackumi's three mutators switch to the D5
-  test (stackumi/stackumi#746).
+  test.
 - An absent route's code changes for every invocation. Clients keyed on `404` see no difference;
   clients keyed on `not-found` for "no such verb" switch. The `restact` CLI prints
   `verb-not-deployed (HTTP 404): no verb deployed`.
@@ -352,7 +352,7 @@ public surfaces (the router, `Executor::invoke`), so they compile today and fail
   and `invoke_error_to_ie`, with `not-found` kept for objects; the D3 rewrite of `Guest`, `Remote`
   and `Refused`, other codes untouched; the telemetry outcome `VerbError`; A3 at the bare-path
   mapping.
-- **HTTP, in-process** (`host/src/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
+- **HTTP, in-process** (`host/src/tests/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
   `GET`, `HEAD` and `POST`, bound and unbound (B1), with the B2 and B3 controls running; H1 (`..`)
   and H3 (`@`, the edge's `400 invalid-input`); H2 (a sub-token and a read-only grant get the same `403` on an
   absent and a present route); H5; H7 (bob `403`, anonymous `401`, born-private `403`); H9 (an
@@ -389,7 +389,7 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 
 ## Implementation plan
 
-1. **Approval and spec** (orchestrator): Chris approves this ADR and the restact-specs PR.
+1. **Approval and spec** (orchestrator): the maintainer approves this ADR and the restact-specs PR.
 2. **Host tests** (test-engineer): the unit, HTTP, composition, accessor, native, isolation and
    `/mcp` cells in `host/src/`, the flipped pins, and the two `obj-remove-probe` commands (built by
    `scripts/build-examples.sh`). Done when each fails for the right reason.
@@ -406,7 +406,7 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 5. **Review** (code-reviewer): D2 to D4, the D7 parity points, test quality.
 6. **Docs** (docs-keeper, same PR): the Channel reach list and the docs fix under Consequences, then
    `make plugins-sync`, the re-bless, `make plugins-check`, `make adr-check`. The status moves to
-   accepted with Chris's approval.
+   accepted with the maintainer's approval.
 
 ## Residual risk
 
@@ -424,10 +424,10 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 
 ## References
 
-restactd#737, #803, #750, #627; stackumi/restact#30; stackumi/stackumi#746; ADR-0012, ADR-0023
+restactd#737, #803, #750, #627; stackumi/restact#30; ADR-0012, ADR-0023
 (#583 amendment), ADR-0030, ADR-0043, ADR-0052, ADR-0092, ADR-0093, ADR-0108, ADR-0109,
 ADR-0116, ADR-0117, ADR-0130. Code: `host/src/wasm_exec.rs` (`invoke_core`, `compose_invoke_inner`,
 `invoke_error_to_ie`, `WasmtimeExecutor::invoke`, `invoke_metered`), `host/src/registry.rs`,
-`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/lib.rs`
+`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/server/dispatch.rs`
 (bare-path dispatch), `host/src/discovery.rs`, `examples/js-runner/src/lib.rs`,
 `examples/py-runner/src/lib.rs`, `wit/world.wit`.
