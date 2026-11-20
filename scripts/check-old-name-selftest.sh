@@ -7,8 +7,11 @@
 # Other file types (Markdown, ADRs, the CHANGELOG) may name the old binary in prose.
 #
 # Each row adds one throwaway file to a TEMPORARY git index (GIT_INDEX_FILE), so the repository's own
-# index is never touched, writes it into the working tree, runs the real gate, and removes it again.
-# The unmodified tree must pass first, or every "fails" row below would prove nothing.
+# index is never touched, writes it into the working tree, runs the gate's checks on that file alone
+# (scripts/check-old-name.sh FILE, the rules `make check-old-name` runs over the whole tree), and
+# removes it again. The unmodified tree must pass the whole gate first, or every "fails" row below
+# would prove nothing; one row also runs the whole gate over a planted file, so the per-file run
+# cannot drift from what CI enforces.
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root" || exit 1
@@ -21,17 +24,21 @@ fail=0
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fail=1; }
 
-# gate <name> <content>: stage <name> in a temporary index, run the real gate, set RC and OUT.
+# gate [--whole] <name> <content>: stage <name> in a temporary index, run the gate's checks on that
+# file alone (or, with --whole, the whole `make check-old-name` gate), set RC and OUT.
 gate() {
+  local whole=0; [ "$1" = --whole ] && { whole=1; shift; }
   local name="$fixture_dir/$1" content="$2"
   printf '%s\n' "$content" > "$root/$name"; made+=("$name")
   GIT_INDEX_FILE="$tmpidx" git read-tree HEAD || { echo "cannot read HEAD into a temporary index"; exit 2; }
   GIT_INDEX_FILE="$tmpidx" git update-index --add -- "$name" || { echo "cannot stage $name"; exit 2; }
-  OUT="$(GIT_INDEX_FILE="$tmpidx" make --no-print-directory check-old-name 2>&1)"; RC=$?
+  if [ "$whole" = 1 ]; then OUT="$(GIT_INDEX_FILE="$tmpidx" make --no-print-directory check-old-name 2>&1)"; RC=$?
+  else OUT="$(GIT_INDEX_FILE="$tmpidx" ./scripts/check-old-name.sh "$name" 2>&1)"; RC=$?; fi
   rm -f "$root/$name"
 }
-fails() { # fails <label> <name> <content>
-  gate "$2" "$3"
+fails() { # fails [--whole] <label> <name> <content>
+  local w=(); [ "$1" = --whole ] && { w=(--whole); shift; }
+  gate ${w[@]+"${w[@]}"} "$2" "$3"
   if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -q "$2"; then ok "$1: refused, and the output names the file"
   else bad "$1: wanted the gate to fail naming $2; rc=$RC out: $(printf '%s' "$OUT" | tail -3 | tr '\n' '|' | head -c 300)"; fi
 }
@@ -60,6 +67,14 @@ BIN="$ROOT/target/debug/restact-mcp"'
 fails "shell: cargo install --git ... restact-mcp" old-name-fixture-4.sh '#!/usr/bin/env bash
 cargo install --git https://example.invalid/r.git restact-mcp'
 fails "json: an MCP server command"          old-name-fixture-5.json '{"mcpServers":{"x":{"command":"restact-mcp"}}}'
+fails --whole "whole gate: exec of the old binary" old-name-fixture-11.sh '#!/usr/bin/env bash
+exec restact-mcp "$@"'
+
+# Forbidden: the old bridge name in a tracked path or in tracked content (split, so this file
+# does not match itself).
+old_bridge='verbs''mith'
+fails "path: the old bridge name in a file name" "old-name-fixture-12-$old_bridge.txt" 'nothing to see'
+fails "content: the old bridge name in a file"   old-name-fixture-13.txt "launch the $old_bridge bridge"
 
 # Allowed: the names that stay.
 passes "shell: the serverInfo string"        old-name-fixture-6.sh '#!/usr/bin/env bash

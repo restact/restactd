@@ -25,13 +25,14 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 8080 is undisturbed
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above); RESTACT_TEST_PORT, port-scoped cleanup (restact#300)
+. ./scripts/lib/run-dir.sh
 test_host_preflight
 B=127.0.0.1:$RESTACT_TEST_PORT
 curl -sf "$B/healthz" >/dev/null 2>&1 && { echo "error: a host already answers on :$RESTACT_TEST_PORT; pick a free RESTACT_TEST_PORT" >&2; exit 2; }
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 JS='Content-Type: text/javascript'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-reset.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init reset; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -45,7 +46,7 @@ bodyeq() { local d="$1" w="$2"; shift 2; local o c g; o="$(curl -gs -w $'\n%{htt
 nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh data dir.
@@ -104,6 +105,8 @@ start_host || exit 1
 nbody "discovery omits admin-reset when unconfigured" 'admin-reset' "$B/.well-known/restact"
 code "POST /admin/reset is 404 when unconfigured" 404 -X POST "$B/admin/reset"
 code "OPTIONS /admin/reset is 404 when unconfigured" 404 -X OPTIONS "$B/admin/reset"
+code "GET /admin/reset is 404 when unconfigured (route not revealed)" 404 "$B/admin/reset"
+code "PUT /admin/reset is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/reset"
 
 say "(2)+(3) open host, public matcher: the wipe matrix (in-process backend)"
 start_host RESTACT_ADMIN_RESET=public || exit 1
@@ -111,7 +114,7 @@ wipe_matrix "in-process"
 
 say "(4) the wipe hit the disk: a restart over the same data dir is clean"
 # Leave one fresh post-reset object, restart, and verify pre-reset state stayed gone.
-code "post-reset write lands" 204 -X PUT -H "$JA" --data-binary '{"alive":"yes"}' "$B/v1/fresh/1"
+code "post-reset write lands" 201 -X PUT -H "$JA" --data-binary '{"alive":"yes"}' "$B/v1/fresh/1"
 start_host_same RESTACT_ADMIN_RESET=public || exit 1
 code "the pre-reset object stays gone across restart" 404 "$B/v1/ctr/1"
 body "the post-reset object survived the restart" '"alive"' "$B/v1/fresh/1"

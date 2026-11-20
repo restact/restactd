@@ -14,7 +14,7 @@
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
-#[path = "../src/require_artifact.rs"]
+#[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 use std::collections::BTreeSet;

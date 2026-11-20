@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # the fixtures are literal shell text
 # Self-test for the suite-lane manifest scripts/ci/lanes.txt and its runner scripts/ci/lanes.sh
 # (restact#872, #881). Run by `make check-lanes` and CI's `static` job. Needs no host and no build.
 #
@@ -6,10 +7,10 @@
 #   - `#` starts a comment line; blank lines are ignored.
 #   - lane is one of warmup, A, B, C. The command is everything after the second `|`.
 #   - an optional gate is a `?gate` suffix on the LABEL (`mcp?mcp`, `plugins-e2e?plugins_e2e`); the
-#     runner skips ?mcp when RESTACT_GATE_MCP is false and runs ?plugins_e2e only when RESTACT_GATE_PLUGINS_E2E is true.
+#     runner skips ?mcp when RESTACT_GATE_MCP is false and ?plugins_e2e when RESTACT_GATE_PLUGINS_E2E is false.
 #   - the LAST warmup entry must be exactly `cargo build -p restactd` ("settle": the unified -p restactd -p restact
-#     build yields a different restactd binary), and plugins-e2e, if present, must be the LAST entry of lane C (its
-#     `-p restactd -p restact` build swaps that binary).
+#     build yields a different restactd binary), and plugins-e2e, if present, must be the LAST entry of lane C and run
+#     with RESTACT_PLUGINS_E2E_NO_BUILD=1 (its own `-p restactd -p restact` build would swap that binary).
 #   - a suite is "placed" when its `scripts/<name>` path appears in some entry's command.
 # lanes.sh must carry one greppable line: LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"
 #   (each lane's base port P; a lane uses P..P+3).
@@ -21,9 +22,10 @@ cd "$(dirname "$0")/../.." || exit 2
 fail=0
 
 # Black-box scripts/*-test.sh that are NOT lane suites. Each needs a reason.
-EXCLUDE="postgres-test.sh check-verb-types-test.sh"
+EXCLUDE="postgres-test.sh check-verb-types-test.sh js-runner-repro-test.sh"
 #   postgres-test.sh          own CI job (postgres), needs a database service
 #   check-verb-types-test.sh  a static-gate self-test (Makefile check-verb-types), starts no host
+#   js-runner-repro-test.sh   builds the JS runner twice from source and starts no host (make js-runner-repro)
 
 suites() { # the expected placed set: every scripts/*-test.sh minus EXCLUDE, plus spike-smoke.sh
   local f b
@@ -58,11 +60,22 @@ check_lanes() {
   dup="$(printf '%s' "$allcmds" | sort | uniq -d)"; [ -z "$dup" ] || err "duplicate command(s): $dup"
 
   lane_of() { grep -E "^[^|]*\|[^|]*\|.*($1)" <<<"$rows" | cut -d'|' -f1; }
-  # 1. every suite placed; exactly once except conformance (legs) and cli-test (variants + run).
+  # 1. every suite placed; exactly once except conformance (legs), cli-test (variants + run) and compile-ceiling (backends).
   for s in $(suites); do
     n="$(grep -cE "scripts/$s([^A-Za-z0-9_.-]|\$)" <<<"$allcmds")"
     case "$s" in
       conformance-test.sh|cli-test.sh) [ "$n" -ge 1 ] || err "$s is not in the manifest" ;;
+      compile-ceiling-test.sh)  # one entry runs both backends; split entries must cover both, so no row goes unrun
+        if [ "$n" -gt 1 ]; then
+          for b in inproc process; do
+            grep -qE "RESTACT_COMPILE_CEILING_BACKENDS=$b (\\./)?scripts/$s" <<<"$allcmds" \
+              || err "$s is split across entries but none runs RESTACT_COMPILE_CEILING_BACKENDS=$b"
+          done
+        else
+          [ "$n" -eq 1 ] || err "$s is not in the manifest"
+          grep -E "scripts/$s" <<<"$allcmds" | grep -q 'RESTACT_COMPILE_CEILING_BACKENDS=' \
+            && err "$s has one entry and it names one backend; the other backend's rows would go unrun"
+        fi ;;
       *) [ "$n" -eq 1 ] || err "$s appears $n times in the manifest (want exactly 1, or add it to EXCLUDE with a reason)" ;;
     esac
   done
@@ -88,6 +101,10 @@ check_lanes() {
     lastc="$(grep -E '^C\|' <<<"$rows" | tail -1)"
     case "$lastc" in *scripts/plugins-e2e.sh*) ;; *) err "plugins-e2e must be the last entry of lane C, got last: $lastc" ;; esac
   fi
+  local perun
+  while IFS= read -r perun; do
+    case "$perun" in *RESTACT_PLUGINS_E2E_NO_BUILD=1*) ;; *) err "plugins-e2e run without RESTACT_PLUGINS_E2E_NO_BUILD=1: $perun" ;; esac
+  done < <(grep -E 'scripts/plugins-e2e.sh' <<<"$rows")
   # 4. conformance legs
   local legs="" lanes_in="" lg l conf li lo
   conf="$(grep -E 'scripts/conformance-test.sh' <<<"$rows")"
@@ -109,7 +126,7 @@ check_lanes() {
       k="${kv%%=*}"; p="${kv#*=}"
       case "$p" in ''|*[!0-9]*) err "bad port in LANE_PORTS: $kv"; continue ;; esac
       ports="$ports $p"
-      for q in 8080 8087 9180; do
+      for q in 8080 9180; do
         if [ "$q" -ge "$p" ] && [ "$q" -le $((p+3)) ]; then err "lane $k block $p..$((p+3)) hits reserved port $q"; fi
       done
       if [ "$((p+3))" -ge 18080 ] && [ "$p" -le 18196 ]; then err "lane $k block hits the fixed 18080-18196 mcp ports"; fi
@@ -152,10 +169,12 @@ good="$T/good.txt"
   done
 } >"$good"
 echo 'LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"' >"$T/lanes.sh"
-{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; } >"$T/pe-last.txt"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|RESTACT_PLUGINS_E2E_NO_BUILD=1 ./scripts/plugins-e2e.sh"; } >"$T/pe-last.txt"
 expect pass "plugins-e2e last in lane C" "$T/pe-last.txt" "$T/lanes.sh"
-{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; echo "C|late|echo late"; } >"$T/neg-pe.txt"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|RESTACT_PLUGINS_E2E_NO_BUILD=1 ./scripts/plugins-e2e.sh"; echo "C|late|echo late"; } >"$T/neg-pe.txt"
 expect fail "negative: plugins-e2e not last in lane C" "$T/neg-pe.txt" "$T/lanes.sh"
+{ cat "$good"; echo "C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh"; } >"$T/neg-pe-build.txt"
+expect fail "negative: plugins-e2e without NO_BUILD" "$T/neg-pe-build.txt" "$T/lanes.sh"
 grep -v 'warmup|settle' "$good" >"$T/neg-settle.txt"
 expect fail "negative: no settle as the last warmup entry" "$T/neg-settle.txt" "$T/lanes.sh"
 expect pass "synthetic good manifest" "$good" "$T/lanes.sh"
@@ -164,6 +183,17 @@ grep -v 'cas-test' "$good" >"$T/neg-missing.txt"
 expect fail "negative: a suite missing (cas-test)" "$T/neg-missing.txt" "$T/lanes.sh"
 { cat "$good"; echo "A|dup|./scripts/auth-test.sh"; } >"$T/neg-dup.txt"
 expect fail "negative: a duplicate (auth-test twice)" "$T/neg-dup.txt" "$T/lanes.sh"
+# compile-ceiling may split by backend, but the split must cover both backends.
+{ grep -v 'compile-ceiling-test' "$good"; echo "A|cc-p|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh"
+  echo "B|cc-i|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compile-ceiling-test.sh"; } >"$T/cc-split.txt"
+expect pass "compile-ceiling split into its two backends" "$T/cc-split.txt" "$T/lanes.sh"
+{ grep -v 'compile-ceiling-test' "$good"; echo "A|cc-p|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh"
+  echo "B|cc-p2|RESTACT_COMPILE_CEILING_BACKENDS=process RESTACT_X=1 ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc.txt"
+expect fail "negative: compile-ceiling split with no inproc entry" "$T/neg-cc.txt" "$T/lanes.sh"
+for b in inproc process; do
+  { grep -v 'compile-ceiling-test' "$good"; echo "B|cc-$b|RESTACT_COMPILE_CEILING_BACKENDS=$b ./scripts/compile-ceiling-test.sh"; } >"$T/neg-cc-$b.txt"
+  expect fail "negative: compile-ceiling's only entry runs $b alone" "$T/neg-cc-$b.txt" "$T/lanes.sh"
+done
 sed 's/^C|mcp?mcp/A|mcp?mcp/' "$good" >"$T/neg-mcp.txt"
 expect fail "negative: mcp in lane A" "$T/neg-mcp.txt" "$T/lanes.sh"
 sed 's/^C|cli-test/A|cli-test/' "$good" >"$T/neg-cli.txt"
@@ -195,18 +225,84 @@ runner() { # runner DESC want(pass|fail) MANIFEST-CONTENT [grep-pattern-in-outpu
   else echo "ok   runner: $desc"; fi
 }
 runner "all entries pass -> exit 0" pass $'warmup|w|true\nA|a|true' "PASS" RESTACT_LANES=3
+if grep -q 'memory:' "$T/out.txt" || [ -e "$T/rt/lanes/A/a.mem" ]; then echo "FAIL runner: a passing entry printed memory counters"; fail=1
+else echo "ok   runner: a passing entry prints no memory counters"; fi
+runner "a failing entry's line carries the memory counters" fail $'A|bad|exit 1' '\[A\] bad FAIL\(rc=1\) [0-9.]+m \(memory: memory\.max=[^ ]+ memory\.peak=[^ ]+ oom=[^ ]+ oom_kill=[^ ]+ psi\.cpu:' RESTACT_LANES=3
+if grep -q '^lanes.sh: bad failed (memory: memory.max=' "$T/rt/lanes/A/bad.log" 2>/dev/null; then echo "ok   runner: the memory counters are in the failing entry's log"
+else echo "FAIL runner: no memory line in the failing entry's log"; fail=1; fi
+# The counters' values, from a fixture cgroup: a misread oom_kill is the one thing they exist to show.
+mkdir -p "$T/cg"; echo max >"$T/cg/memory.max"; echo 123456 >"$T/cg/memory.peak"
+printf 'low 0\nhigh 5\nmax 7\noom 2\noom_kill 1\noom_group_kill 0\n' >"$T/cg/memory.events"
+got="$(MEMORY_COUNTERS_CGROUP="$T/cg" bash scripts/ci/memory-counters.sh)"
+case "$got" in "memory.max=max memory.peak=123456 oom=2 oom_kill=1 psi.cpu:"*) echo "ok   memory counters read the cgroup's files" ;;
+  *) echo "FAIL memory counters from a fixture cgroup: $got"; fail=1 ;; esac
+rm -f "$T/cg/memory.peak" "$T/cg/memory.events"
+got="$(MEMORY_COUNTERS_CGROUP="$T/cg" bash scripts/ci/memory-counters.sh)"
+case "$got" in "memory.max=max memory.peak=n/a oom=n/a oom_kill=n/a psi.cpu:"*) echo "ok   memory counters print n/a for missing files" ;;
+  *) echo "FAIL memory counters with missing files: $got"; fail=1 ;; esac
 runner "a failing entry -> non-zero (serial)" fail $'warmup|w|true\nA|bad|exit 1\nB|b|true' "FAIL\(rc=1\)" RESTACT_LANES=1
 runner "a failing entry does not stop its lane, still non-zero" fail $'A|bad|exit 1\nA|after|echo ran' "after PASS" RESTACT_LANES=3
 runner "warmup failure under 3 lanes -> non-zero, lanes NOT RUN" fail $'warmup|w|exit 1\nA|a|true' "NOT RUN" RESTACT_LANES=3
 runner "a gated entry with its gate false -> exit 0 and SKIP" pass $'A|ok|true\nC|m?mcp|exit 1' "SKIP" RESTACT_LANES=3 RESTACT_GATE_MCP=false
 runner "an entry no lane runner serves is NOT RUN -> non-zero (warmup fine)" fail $'warmup|w|true\nA|a|true\nD|orphan|true' "orphan NOT RUN" RESTACT_LANES=3
+runner "lane entries see RESTACT_GUESTS_PREBUILT=1" pass $'warmup|w|test "$RESTACT_GUESTS_PREBUILT" = 1\nA|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=3
+runner "serial entries see RESTACT_GUESTS_PREBUILT=1" pass $'A|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=1 RESTACT_GUESTS_PREBUILT=
 # A suite that leaks a background child holding stdout must not stall serial mode past its own exit.
 t0=$SECONDS
 runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 12 & echo done' "leak PASS" RESTACT_LANES=1
 [ $((SECONDS - t0)) -lt 8 ] || { echo "FAIL runner: serial run took $((SECONDS - t0))s with a leaked sleep 12 (want < 8)"; fail=1; }
+# A restactd the entry leaks (an isolating host is non-dumpable, so no port lookup finds it) is reaped by process group;
+# one outside the entry's group is left alone.
+if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
+  . scripts/lib/test-host.sh
+  mkdir -p "$T/bin"; cp "$(command -v sleep)" "$T/bin/restactd"
+  rm -f "$T/leak.pid"
+  "$T/bin/restactd" 60 & outside=$!
+  # The entry returns only once its child has exec'd: until then the child's name is the shell's, which the reap,
+  # matching on the name, rightly passes over.
+  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & c=\$!; echo \$c >\"$T/leak.pid\"; for i in \$(seq 200); do [ \"\$(ps -o comm= -p \$c)\" = restactd ] && break; sleep 0.05; done" "leak PASS" RESTACT_LANES=1
+  # the reap line is in the entry's own log, not the console tail (which stops 0.6 s after the entry)
+  if grep -q 'reaping leaked restactd' "$T/rt/lanes/A/leak.log" 2>/dev/null; then echo "ok   runner: the reap is logged in the entry's log"; else echo "FAIL runner: no reap line in the entry's log"; fail=1; fi
+  leaked="$(cat "$T/leak.pid" 2>/dev/null)"
+  if [ -n "$leaked" ] && ! test_host_running "$leaked"; then echo "ok   runner: the leaked restactd is gone"; else echo "FAIL runner: leaked restactd pid '$leaked' still alive"; kill "$leaked" 2>/dev/null; fail=1; fi
+  if test_host_running "$outside"; then echo "ok   runner: a restactd outside the entry's group is untouched"; else echo "FAIL runner: reaped a restactd outside the entry's group"; fail=1; fi
+  kill "$outside" 2>/dev/null; wait "$outside" 2>/dev/null
+else echo "skip runner: process-group reap case (no setsid here)"; fi
 if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
   runner "a timed-out entry -> non-zero, says so" fail $'A|slow|sleep 30' "timed out after 1s" RESTACT_LANES=3 RESTACT_LANES_TIMEOUT=1
+  if grep -q '^\[A\] slow FAIL(rc=124) .*(memory: memory.max=' "$T/out.txt"; then echo "ok   runner: a cut entry's line carries the memory counters"
+  else echo "FAIL runner: a cut entry's line lacks the memory counters"; fail=1; fi
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
+
+# --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---
+scripts/ci/check-guests-prebuilt.sh || { echo "FAIL guests-prebuilt static check"; fail=1; }
+mkdir -p "$T/gp/scripts/ci" "$T/gp/scripts/lib"
+# gp_case want DESC SUITE-BODY [LANES-COMMAND]: a scratch tree whose one lane suite has this body
+gp_case() {
+  local want="$1" desc="$2" body="$3" cmd="${4:-./scripts/x-test.sh}" rc
+  rm -f "$T"/gp/scripts/*.sh "$T"/gp/scripts/lib/*.sh
+  printf 'A|x|%s\n' "$cmd" >"$T/gp/scripts/ci/lanes.txt"
+  printf '#!/usr/bin/env bash\n%s\n' "$body" >"$T/gp/scripts/x-test.sh"
+  [ -n "${GP_LIB:-}" ] && printf '#!/usr/bin/env bash\n%s\n' "$GP_LIB" >"$T/gp/scripts/lib/build.sh"
+  scripts/ci/check-guests-prebuilt.sh "$T/gp" >/dev/null 2>&1; rc=$?
+  if [ "$want" = reject ] && [ "$rc" -ne 0 ]; then echo "ok   guests-prebuilt check rejects $desc"
+  elif [ "$want" = accept ] && [ "$rc" -eq 0 ]; then echo "ok   guests-prebuilt check accepts $desc"
+  else echo "FAIL guests-prebuilt check: $desc (want $want, rc=$rc)"; fail=1; fi
+}
+gp_case reject "a direct cargo component build" '( cd examples/demo && cargo component build --release )'
+gp_case accept "build_guest" 'build_guest component demo'
+gp_case accept "a build on a guests_prebuilt line" 'guests_prebuilt || ( cd examples/demo && cargo component build --release )'
+GP_LIB='( cd examples/demo && cargo component build --release )' gp_case reject "a build in a sourced scripts/lib helper" '. "$(dirname "$0")/lib/build.sh"'
+GP_LIB='( cd examples/demo && cargo component build --release )' gp_case reject "a build in a scripts/lib file nothing sources" 'true'
+gp_case reject "a guests_prebuilt comment on the line above" $'# guests_prebuilt\n( cd examples/demo && cargo component build --release )'
+gp_case reject "a trailing guests_prebuilt comment" '( cd examples/demo && cargo component build --release )  # guests_prebuilt'
+gp_case reject "a build-js-runner.sh path under \$ROOT" '"$ROOT/scripts/build-js-runner.sh"'
+gp_case reject "--target=wasm32-wasip2" '( cd examples/demo && cargo build --release --target=wasm32-wasip2 )'
+gp_case reject "a backslash-continued build" $'( cd examples/demo && cargo component \\\n  build --release )'
+gp_case reject "make build-examples" 'make build-examples'
+gp_case reject "make build-all" 'make -j2 build-all'
+gp_case reject "a build typed into a lanes.txt command" 'true' 'cargo component build --release'
+gp_case accept "a skip message naming a build script" 'echo "skip: runner not built (scripts/build-js-runner.sh)"'
 
 if [ "$fail" -eq 0 ]; then echo "test-lanes: all ok"; else echo "test-lanes: FAILED"; fi
 exit "$fail"

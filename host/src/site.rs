@@ -36,9 +36,9 @@ pub(crate) async fn healthz() -> &'static str {
 /// The shared "no resource" 404 (ADR-0106 D4): `problem+json` naming the
 /// request path, byte-for-byte what `repo_doc` already returned for any path
 /// outside its safelist. Used directly as the router's fallback when the
-/// built-in site is off (`build_router_with`, `lib.rs`), and by `repo_doc`'s
+/// built-in site is off (`build_router_with`, `server/router.rs`), and by `repo_doc`'s
 /// own refusals below, so the two can never drift.
-fn not_found_response(req_path: &str) -> Response {
+pub(crate) fn not_found_response(req_path: &str) -> Response {
     problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
 }
 
@@ -52,6 +52,11 @@ pub(crate) async fn not_found(uri: Uri) -> Response {
 /// Only the four known filenames are served, so there is no path traversal.
 pub(crate) async fn site_asset(name: &'static str, ctype: &'static str) -> Response {
     let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
+    site_asset_in(&dir, name, ctype).await
+}
+
+/// [`site_asset`] over an explicit site directory (tests call this, restact#1030).
+pub(crate) async fn site_asset_in(dir: &str, name: &'static str, ctype: &'static str) -> Response {
     match std::fs::read(format!("{dir}/{name}")) {
         Ok(bytes) => {
             let mut resp = Response::new(Body::from(bytes));
@@ -216,13 +221,19 @@ li a:hover{{background:rgba(79,209,197,.08);color:#4fd1c5}}\
 /// validated to a bare `*.html` filename (alnum/dash/dot only), so there is no
 /// path traversal.
 pub(crate) async fn use_case_page(Path(name): Path<String>) -> Response {
+    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
+    use_case_page_in(&dir, &name).await
+}
+
+/// [`use_case_page`] over an explicit site directory (tests call this, restact#1030).
+pub(crate) async fn use_case_page_in(dir: &str, name: &str) -> Response {
+    let name = name.to_string();
     let valid = name.ends_with(".html")
         && !name.contains("..")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
     if !valid {
         return problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name);
     }
-    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
     match std::fs::read(format!("{dir}/uses/{name}")) {
         Ok(bytes) => {
             let mut resp = Response::new(Body::from(bytes));
@@ -236,11 +247,10 @@ pub(crate) async fn use_case_page(Path(name): Path<String>) -> Response {
 }
 
 /// The built-in static site's route block (ADR-0106 D1/D3): the 10 pages,
-/// the use-case detail route, the 3 assets and the 6 example sources — moved
-/// here as ONE contiguous block, unchanged, from `lib.rs`'s former
-/// unconditional `build_router`. Merged into the main router only when
+/// the use-case detail route, the 3 assets and the 6 example sources, kept as ONE
+/// contiguous block. Merged into the main router only when
 /// [`crate::HostBuilder::with_builtin_site`] turns the switch on
-/// (`build_router_with`, `lib.rs`), BEFORE the custom-route loop, so a
+/// (`build_router_with`, `server/router.rs`), BEFORE the custom-route loop, so a
 /// site-on collision still panics at the same point it always has.
 pub(crate) fn site_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -334,7 +344,6 @@ pub(crate) fn site_routes() -> Router<Arc<AppState>> {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use axum::extract::Path as AxumPath;
     use std::path::Path as FsPath;
 
     async fn body_string(resp: Response) -> String {
@@ -349,43 +358,42 @@ mod tests {
 
     #[tokio::test]
     async fn site_asset_and_use_case_page_from_site_dir() {
-        // A throwaway site dir; this is the only test that reads RESTACT_SITE_DIR.
+        // A throwaway site dir, passed explicitly: no process-environment mutation (restact#1030).
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("index.html"), b"<h1>home</h1>").unwrap();
         std::fs::create_dir_all(dir.path().join("uses")).unwrap();
         std::fs::write(dir.path().join("uses/case-1.html"), b"<h1>case</h1>").unwrap();
-        std::env::set_var("RESTACT_SITE_DIR", dir.path());
+        let sd = dir.path().to_str().unwrap();
 
         // A known asset is served with the declared content type and a
         // revalidate-before-reuse cache directive (so an edited play.js/HTML is
         // never served stale and the playground's buttons can't outrun a cached
         // script's functions).
-        let resp = site_asset("index.html", "text/html; charset=utf-8").await;
+        let resp = site_asset_in(sd, "index.html", "text/html; charset=utf-8").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
         assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
         assert!(body_string(resp).await.contains("home"));
 
         // A missing asset → 404 problem.
-        let resp = site_asset("nope.html", "text/html").await;
+        let resp = site_asset_in(sd, "nope.html", "text/html").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // A valid use-case page name → served, with the same revalidate directive.
-        let resp = use_case_page(AxumPath("case-1.html".to_string())).await;
+        let resp = use_case_page_in(sd, "case-1.html").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
         assert!(body_string(resp).await.contains("case"));
 
         // Invalid names (traversal, non-html, bad chars) → 404, never read.
         for bad in ["../secret.html", "nothtml.txt", "bad name.html", "a/b.html"] {
-            let resp = use_case_page(AxumPath(bad.to_string())).await;
+            let resp = use_case_page_in(sd, bad).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "name {bad}");
         }
         // A validly-named but absent page → 404.
-        let resp = use_case_page(AxumPath("absent.html".to_string())).await;
+        let resp = use_case_page_in(sd, "absent.html").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        std::env::remove_var("RESTACT_SITE_DIR");
     }
 
     #[tokio::test]

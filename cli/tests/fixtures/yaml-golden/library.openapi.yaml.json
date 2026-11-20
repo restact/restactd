@@ -275,8 +275,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored."
+            "description": "Replaced."
           },
           "403": {
             "$ref": "#/components/responses/Problem"
@@ -342,8 +345,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored (PUT merges string-valued fields; per-property write ACLs and `final` are honored)."
+            "description": "Replaced (PUT merges string-valued fields; per-property write ACLs and `final` are honored)."
           },
           "403": {
             "$ref": "#/components/responses/Problem"
@@ -402,8 +408,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored."
+            "description": "Replaced."
           },
           "403": {
             "$ref": "#/components/responses/Problem"

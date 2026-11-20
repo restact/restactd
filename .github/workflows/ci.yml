@@ -15,33 +15,35 @@
 #                              heavy because a test reads it). A
 #                              classify failure runs everything heavy. Docs-only PRs skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
-#                              `otel`, `postgres`, `plugins_e2e` and `mcp`. On a ready PR each job
-#                              runs only when the change touches its trigger paths (the evidence is
+#                              `otel`, `postgres`, `plugins_e2e`, `mcp` and `wasm_runner` (`plugins_e2e` and `mcp` gate suite entries, not
+#                              jobs). On a ready PR each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
-#                              of them, because the jobs test `!= 'false'`, so an unset output runs.
+#                              of them, because the jobs and scripts/ci/lanes.sh test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
-#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-lanes` (the suite-lane manifest) and `make otel-tests-test` (the otel job's test selection). Builds no crate.
+#                              validator, the playground JS tests, adr-check, the classify self-test, `make check-calibration-inputs` (the wasm-runner calibration's recorded input fingerprint), `make check-lanes` (the suite-lane manifest), `make otel-tests-test` (the otel job's test selection), `make check-c4` (the C4 model against the source tree) and `make check-deny-legs` (the deny recipe and the supply-chain job run the same legs). Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
-#   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
+#   supply-chain   arc-light   always runs: cargo-deny over the workspace, the runner TCBs and the SDK + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
-#                              (conformance, mcp) and both runners' native tests.
+#                              (conformance, mcp), both runners' native tests and the wasm-runner pair's clippy (its tests run in the `wasm-runner` job).
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
 #                              examples as REQUIRED steps, runs restactd's whole suite once
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, runs the
 #                              integration binaries concurrently under cargo-nextest; `make host-tests` locally), then every black-box suite listed in
 #                              scripts/ci/lanes.txt, run by scripts/ci/lanes.sh (`make suites` locally) with RESTACT_REQUIRE_JS/PY=1
 #                              (a missing runner FAILS instead of skipping) on both executor backends, plus the
-#                              `restact mcp` bridge suites (only when `mcp` is true). RESTACT_LANES (repo variable
-#                              RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in three concurrent lanes.
-#   plugins-e2e    arc-restact heavy, needs lint-test: the `restact` CLI and the remaining plugin scripts against a local host (gated: `plugins_e2e`).
+#                              `restact mcp` bridge suites (only when `mcp` is true) and plugins-e2e, the `restact` CLI
+#                              and the remaining plugin scripts against a local host (only when `plugins_e2e` is true).
+#                              RESTACT_LANES (repo variable RESTACT_CI_LANES, default 1) = 1 runs them serially, 3 in
+#                              three concurrent lanes.
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
+#   wasm-runner    arc-restact heavy, needs lint-test: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
 #   otel           arc-restact heavy, needs lint-test: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
-# The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
+# The heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
 # anyway, so a clippy or unit-test failure now stops the ~70 minutes behind it for free.
 #
@@ -116,6 +118,7 @@ jobs:
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
       otel: ${{ steps.c.outputs.otel }}
+      wasm_runner: ${{ steps.c.outputs.wasm_runner }}
       postgres: ${{ steps.c.outputs.postgres }}
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
       mcp: ${{ steps.c.outputs.mcp }}
@@ -221,8 +224,16 @@ jobs:
         run: make check-runner-routing
       - name: every STATIC_GATES entry has a step in this job
         run: make check-static-gates
+      - name: the Makefile deny recipe and the supply-chain job run the same cargo-deny legs
+        run: make check-deny-legs
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
+      - name: the image-pin resolve check and its --list mode (offline self-test)
+        run: make check-image-pins-resolve-test
+      - name: no workflow step installs from the distro mirrors
+        run: make check-no-apt-test
+      - name: the docs build image matches the locked Playwright version
+        run: make check-playwright-image-test
       - name: pins-behind-cooldown report self-test (offline)
         run: make check-pins-current-test
       - name: pins issue updater self-test (stubbed gh)
@@ -300,10 +311,23 @@ jobs:
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
       - name: the demos publish an open host on loopback only (+ self-test)
         run: make check-loopback-publish check-loopback-publish-selftest
+      - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
+        run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+      - name: process-isolation scripts take the worker-confinement rule (+ self-test)
+        run: make check-confinement-default check-confinement-default-selftest
+      - name: the release gate holds (no release profile sets debug-assertions)
+        run: make check-release-gate
+      - name: wasm-runner calibration matches the pair's committed inputs
+        run: make check-calibration-inputs
+      - name: pair-inputs fingerprint self-test
+        run: make check-calibration-inputs-selftest
       - name: Rust sources are rustfmt-formatted
         run: make fmt-check
       - name: image scripts contract static check
         run: make image-check-test
+      # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.
+      - name: C4 model matches the source tree
+        run: make check-c4
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check
@@ -370,7 +394,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # restact-sdk, js-runner and py-runner are workspace-excluded, so the workspace clippy above skips them.
       # Native legs (no wasm target); the runners' cargo test steps are further down (restact#858).
-      - name: clippy + tests (restact-sdk with object,json) and clippy (js-runner, py-runner)
+      - name: clippy + tests (restact-sdk with object,json) and clippy (js-runner, py-runner, wasm-runner pair)
         run: make clippy-guests
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
       # default workspace clippy above does NOT compile it (ADR-0087 D2, review-
@@ -398,10 +422,19 @@ jobs:
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,object
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features event
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,event
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,object
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,compose
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,event
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,object,compose
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,compose,event
       # docs.rs builds the crate for wasm32-wasip2 with every feature; a broken intra-doc link or a
       # missing doc fails here, not on the first publish.
       - name: restact-sdk docs build clean (restact#497)
         run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml
+      # The restactd library's docs are its embedding API: a missing doc or a broken intra-doc link fails here.
+      - name: restactd library docs build clean
+        run: make host-doc
       # `cargo publish --dry-run` on the crate, then word-count-sdk and summarize-sdk built against the
       # unpacked package instead of the path dependency (restact#497). Uploads nothing.
       - name: restact-sdk packages and builds from the packed crate (restact#497)
@@ -437,7 +470,8 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # ~29 min of black-box suites (serial; ~13 at 3 lanes) + ~11 min of restactd tests, plus headroom.
+    # ~29 min of black-box suites (serial; ~13 at 3 lanes; plugins-e2e adds about ten seconds when it runs) + ~11 min of
+    # restactd tests, plus headroom.
     timeout-minutes: 75
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
@@ -489,6 +523,8 @@ jobs:
             examples/summarize-sdk -> target
             examples/clock-probe-sdk -> target
             examples/obj-probe-sdk -> target
+            examples/bytes-sdk -> target
+            examples/http-sdk -> target
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
@@ -508,13 +544,12 @@ jobs:
       - name: Python deps (live discovery schema check)
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
-      # with a clear message (the suites also build it, but RESTACT_REQUIRE_JS
-      # would otherwise surface it as a test failure).
+      # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       # The black-box suites below deploy the Rust example verbs (demo, obj-probe, word-count, ...),
       # and a host started with bootstrap_demo reads examples/demo. build-examples.sh builds all of
-      # them, netizen included, so spike-smoke's and conformance's own netizen build is a cargo no-op.
+      # them, netizen included; lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so no suite rebuilds one.
       - name: Build example verbs (for demo bootstrap) — required
         run: bash scripts/build-examples.sh
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
@@ -535,7 +570,9 @@ jobs:
       # variable RESTACT_CI_LANES is the switch and the kill switch (docs/development.md, CI). The
       # step has its own timeout, shorter than the job's, so the log upload below still runs; the
       # logs (not the data dirs) are uploaded on a failure, a cancel or that timeout.
-      # The mcp bridge suites are gated by classify's `mcp`; plugins-e2e keeps its own job for now.
+      # The mcp bridge suites are gated by classify's `mcp` and plugins-e2e by its `plugins_e2e` (restact#876: it
+      # was a job of its own with the same gate; it now uses the JS runner built above and the binaries the warmup
+      # builds).
       - name: black-box suites (scripts/ci/lanes.sh)
         timeout-minutes: 55
         env:
@@ -543,7 +580,7 @@ jobs:
           RESTACT_REQUIRE_JS: '1'
           RESTACT_REQUIRE_PY: '1'
           RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
-          RESTACT_GATE_PLUGINS_E2E: 'false'
+          RESTACT_GATE_PLUGINS_E2E: ${{ needs.classify.outputs.plugins_e2e }}
         run: bash scripts/ci/lanes.sh
       - name: upload suite lane logs
         if: ${{ failure() || cancelled() }}
@@ -554,6 +591,8 @@ jobs:
             ${{ runner.temp }}/lanes/*/*.log
             ${{ runner.temp }}/lanes/*/*.rc
             ${{ runner.temp }}/lanes/*/*.secs
+            ${{ runner.temp }}/lanes/*/*.mem
+            ${{ runner.temp }}/lanes/*/tmp/restact-*/*.log
           retention-days: 7
           if-no-files-found: ignore
       - name: cpu throttling probe (end)
@@ -562,11 +601,12 @@ jobs:
         run: scripts/ci/cpu-probe.sh end
 
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
-  # Two gates: a fast static lint (frontmatter, path references, shellcheck,
-  # vendored-copy + sources.lock drift sentinels), and an end-to-end job that
-  # drives the `restact` CLI and the remaining plugin scripts (verify-discovery.sh,
-  # preflight, the installer's lock semantics and the MCP bootstrap) against a locally built host —
-  # so a wire-surface change breaks CI before it breaks a user's agent.
+  # Two gates: this fast static lint (frontmatter, path references, shellcheck,
+  # vendored-copy + sources.lock drift sentinels), and plugins-e2e, a lane C entry of the
+  # suites job (scripts/ci/lanes.txt) that drives the `restact` CLI and the remaining plugin
+  # scripts (verify-discovery.sh, preflight, the installer's lock semantics and the MCP
+  # bootstrap) against a locally built host — so a wire-surface change breaks CI before it
+  # breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift
     # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
@@ -592,70 +632,14 @@ jobs:
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: shellcheck@0.11.0
-      - name: Install PyYAML
-        run: sudo apt-get update -q && sudo apt-get install -y -q python3-yaml
-      - name: plugins-check
-        run: make plugins-check
-
-  plugins-e2e:
-    name: agent plugins — e2e vs local host
-    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
-    needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.plugins_e2e != 'false' }}
-    timeout-minutes: 15
-    steps:
-      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
-      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
-      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
-      # public repository (docs/development.md, Pull requests). Fails closed.
-      - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
-        run: |
-          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
-          exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # persistent PR workdir: see lint-test's attach step
-      - name: persistent workdir (PR only)
-        id: ws
-        if: >-
-          github.event_name == 'pull_request'
-          && runner.environment == 'self-hosted'
-          && github.event.pull_request.user.login != 'dependabot[bot]'
-          && vars.RESTACT_CI_WORKDIR != 'off'
-        run: scripts/ci/workdir.sh attach
-      - name: cpu throttling probe (start)
-        continue-on-error: true
-        run: scripts/ci/cpu-probe.sh start
-      - uses: ./.github/actions/rust-toolchain
-      # main-only save: see lint-test's rust-cache step
-      # extra workspaces: see lint-test's rust-cache step
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: |
-            . -> target
-            examples/js-runner -> target
+      # The pinned PyYAML from PyPI (not a distro package), the way the static job gets it.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
-      # The deploy tests upload text/javascript, so the JS runner TCB is required.
-      - name: Install cargo-component
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
-        with:
-          tool: cargo-component@0.21.1
-      - name: Python deps (live discovery schema check)
+      - name: Install PyYAML
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
-      - name: Build JS runner (TCB) — required
-        run: bash scripts/build-js-runner.sh
-      - name: plugins e2e (client scripts + installer semantics)
-        run: make plugins-e2e
-      - name: cpu throttling probe (end)
-        if: always()
-        continue-on-error: true
-        run: scripts/ci/cpu-probe.sh end
+      - name: plugins-check
+        run: make plugins-check
 
   postgres:
     name: postgres backend — active-active (ADR-0050)
@@ -725,6 +709,9 @@ jobs:
           workspaces: |
             . -> target
             examples/js-runner -> target
+            examples/obj-probe -> target
+            examples/http-probe -> target
+            examples/demo -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
       # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites already
@@ -734,12 +721,19 @@ jobs:
       # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
       - name: DB-free unit tests that exist only under --features postgres
         run: 'cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
-      # ADR-0109 U1: the grants tests (host/src/grants_tests.rs) add a PostgreSQL leg when the
+      # ADR-0109 U1: the grants tests (host/src/tests/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
       # leaving the PG store of record untested. REQUIRE_PG turns a missing URL into a failure.
       # Scoped to the grants tests on purpose: a database URL in the environment is inherited by
       # process-isolation workers, which would then open the (empty) database instead of the
       # test's in-memory store. The tests use unique subjects/ids, so no truncation is needed.
+      - name: Install cargo-component
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-component@0.21.1
+      # The HTTP-frame cells of `pg::events::tests::pg_` in the next step install the http-probe verb.
+      - name: Build http-probe (for the HTTP-frame event tests)
+        run: cd examples/http-probe && cargo component build --release
       - name: grants tests against PostgreSQL (--features postgres)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
@@ -756,16 +750,44 @@ jobs:
         # commit and gap tests, and `gap_669` the SSE gap delivery tests; without the URL they SKIP
         # (restact#669).
         # `nul_863_` is the U+0000 refusal tests (restactd#863): every write surface on Mem, Fs and PostgreSQL.
+        # `nul_937_` is the read-side U+0000 tests (restactd#937): `filter=`, native/verb `query` and the exchange `subject_token` answer as on Mem and Fs.
+        # `pg_sf_` is the store-read-fault tests (restactd#1082): a FaultStore over PgStore, so the deploy gate and the bound snapshot answer 503, not absent.
         # `pg::shared::tests::pg_` is the shared operations table, e.g. a cancelled op's error shape (restactd#1025).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ pg::shared::tests::pg_
+        # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
+        # `the_store_lists_routes` is `Store::deployment_routes` (prefix + verb route listing) on each store (restactd#1167).
+        # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
+        # `pg::webhook_replay_tests` is the webhook replay guard on PostgreSQL; each test makes its own scratch database.
+        # `pg::blob_gc_tests` is the orphaned-blob reclaim on PostgreSQL (restactd#722); without the URL it SKIPs.
+        # `pg::test_support::tests` is the PG test connection budget itself; a filter ending in `::` would end the YAML scalar.
+        # `process_exec::tests::pg_` is the isolation republish's database check (stub worker, so the URL is not inherited by a real one).
+        # `store_children_` and `shape_cost_` run the parent-scoped children listing and shape's cost cells on PostgreSQL too.
+        # `claim_race_tests` is the subscription claim's deletion check under the cursor row lock (SKIPs without the URL).
+        # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_
+      # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
+      - name: Webhook verification boots on PostgreSQL
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: cargo test -p restactd --features postgres --test webhook_durable_store_boot
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
-      # must be built first (cargo-component, like the suites job).
-      - name: Install cargo-component
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
-        with:
-          tool: cargo-component@0.21.1
+      # must be built first (cargo-component, installed above).
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
+      # `binary_reaction_tests` needs the obj-probe verb and the JS runner; both are built in this job
+      # and required, so a missing artifact fails the step instead of skipping every test.
+      - name: Build obj-probe (for the binary reaction tests)
+        run: cd examples/obj-probe && cargo component build --release
+      # postgres-test.sh's compile-ceiling phase deploys the demo in its isolation compile row.
+      - name: Build demo (for the compile-ceiling isolation row)
+        run: cd examples/demo && cargo component build --release
+      - name: binary reaction tests against PostgreSQL (JS and obj-probe required)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_DEMO=1 cargo test -p restactd --features postgres --lib -- binary_reaction_tests
       # ADR-0109 U3 Task 7: the `prov_` tests loop `backends()`, which adds the PostgreSQL leg when
       # the URL is named; REQUIRE_PG turns a missing database into a failure. The process-isolation
       # tests run here too: their parent uses a data dir, so its worker ignores the URL. They are the
@@ -776,7 +798,8 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable
+        # hook_gate_carried: the onDelete hook gate decides on the carried read set (ADR-0159 D4).
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove
@@ -787,6 +810,13 @@ jobs:
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
         run: bash scripts/postgres-test.sh
+      # ADR-0158: the replay floor and late-delivery cases over the PostgreSQL backend, in-process and under
+      # isolation, each host start on a fresh database of the service container. The JS runner (built above) is required.
+      - name: replay floor against PostgreSQL (ADR-0158)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_REQUIRE_JS: "1"
+        run: bash scripts/replay-floor-test.sh
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true
@@ -854,6 +884,62 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
+  wasm-runner:
+    name: wasm-runner pair — tests (ADR-0162)
+    # The pair's native tests under both feature sets, then the harness against the built pair. Its own job, because a cold
+    # run (two LTO wasm32 Wasmtime builds, then a native Wasmtime + Cranelift harness) does not fit beside lint-test's 30 minutes.
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    needs: [classify, lint-test]
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.wasm_runner != 'false' }}
+    timeout-minutes: 40
+    steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
+      # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
+      # public repository (docs/development.md, Pull requests). Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && runner.environment == 'self-hosted'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          shared-key: wasm-runner
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            examples/wasm-runner -> target
+            examples/wasm-runner/harness -> target
+      # The harness builds its four fixture verbs, so it needs cargo-component.
+      - name: Install cargo-component
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-component@0.21.1
+      - uses: ./.github/actions/node-toolchain
+      - name: wasm-runner tests (both feature sets, harness against the built pair)
+        run: make test-wasm-runner
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
+
   supply-chain:
     name: cargo-deny (advisories / licenses / bans) + gitleaks
     # The shared light scale set, like plugins-static (restact#344): dependency-graph and history
@@ -909,6 +995,15 @@ jobs:
         run: |
           cargo deny --manifest-path examples/py-runner/Cargo.toml --target wasm32-wasip2 --config deny.toml check
           cargo deny --manifest-path examples/py-runner/Cargo.toml --target x86_64-unknown-linux-gnu --config deny.toml check
+      # The wasm-runner pair is the compiler and runner TCB that validates and runs uploaded
+      # components, and is workspace-excluded too. It ships on wasm32-wasip2 only;
+      # its native tree is covered by the harness leg below.
+      - name: deny — wasm-runner TCB
+        run: cargo deny --manifest-path examples/wasm-runner/Cargo.toml --target wasm32-wasip2 --config deny.toml check
+      # The harness ships nothing, but CI compiles and runs it on the native host (Wasmtime + Cranelift). It
+      # takes no --target: with none, cargo-deny checks every platform, a superset of the host.
+      - name: deny — wasm-runner harness
+        run: cargo deny --manifest-path examples/wasm-runner/harness/Cargo.toml --config deny.toml check
       # The restact-sdk (ADR-0036) is workspace-excluded too; audit its wit-bindgen
       # build-time tree against the same config so a future advisory ships flagged.
       - name: deny — restact-sdk

@@ -110,6 +110,8 @@ fn secrets_mount(no_secrets: bool) -> Result<Option<String>, Failure> {
 struct Opened {
     store: Arc<dyn Store>,
     coordinator: Arc<dyn Coordinator>,
+    /// The cluster's event sequence on PostgreSQL, which supplies the replay-floor mark (ADR-0158 D3).
+    sequence: Option<Arc<crate::replay_floor::SequenceMark>>,
     _lock: Option<crate::datadir_lock::DataDirLock>,
 }
 
@@ -142,10 +144,10 @@ fn open_store(dry_run: bool) -> Result<Opened, Failure> {
         Some(lock)
     };
     let store: Arc<dyn Store> = Arc::new(
-        FsStore::open(&dir).map_err(|e| fail(1, format!("cannot open the store at {}: {}", shown(&dir), one_line(&e.to_string()))))?,
+        FsStore::open(crate::store::fs_store_root(&dir)).map_err(|e| fail(1, format!("cannot open the store at {}: {}", shown(&dir), one_line(&e.to_string()))))?,
     );
-    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
-    Ok(Opened { store, coordinator, _lock: lock })
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).map_err(|e| fail(1, e.to_string()))?);
+    Ok(Opened { store, coordinator, sequence: None, _lock: lock })
 }
 
 #[cfg(feature = "postgres")]
@@ -153,7 +155,7 @@ fn open_pg() -> Result<Opened, Failure> {
     use crate::pg::ReownConnectError as E;
     let url = crate::env_opt("RESTACT_DATABASE_URL").unwrap_or_default();
     match crate::pg::connect_reown(&url) {
-        Ok(b) => Ok(Opened { store: b.store, coordinator: b.coordinator, _lock: None }),
+        Ok(b) => Ok(Opened { store: b.store, coordinator: b.coordinator, sequence: Some(b.sequence), _lock: None }),
         Err(E::Config(m) | E::Schema(m)) => Err(fail(2, one_line(&m))),
         Err(E::Io(m)) => Err(fail(1, format!("cannot use the database: {}", one_line(&m)))),
     }
@@ -219,6 +221,14 @@ fn execute(args: &Args) -> Result<(), Failure> {
         verbs: &verbs,
         secrets_mount: mount.as_deref(),
         updated_by: ACTOR,
+        // Locks only when nodes can differ (PostgreSQL): the CLI cannot know the servers' binding. On Fs the data-dir lock excludes servers.
+        lock_anchors: opened.coordinator.spans_nodes(),
+        // No bus runs here: PostgreSQL reads the cluster sequence, the filesystem the durable log's epoch and
+        // newest seq (none without a log, so nothing is recorded).
+        mark: match &opened.sequence {
+            Some(f) => crate::replay_floor::MarkSource::Sequence(f.as_ref()),
+            None => crate::replay_floor::MarkSource::Durable(opened.store.as_ref()),
+        },
     };
 
     // A real move asks first, after selecting (the lock is held through the prompt).
@@ -301,3 +311,6 @@ pub(super) fn run(args: Args) -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod pg_tests;

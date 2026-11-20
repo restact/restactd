@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0120 — Event and hook integrity (restact#311, restact#307, restact#310)
 
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): the `onDelete` hook gate (D8) admits the registrant against the read set carried with the delete, not a live walk of the anchors after unlock.
+
 Driven by restact#311 and restact#307 (ADR-0110 residuals 5 and 4) and by restact#310 (residual 7).
 The direction: options (b) and (c) of #311, the hook skip of #307, and #310's single draft-wide
 rule. Accepted 2026-10-18, with the five rulings recorded under Rulings. Amends ADR-0039 (hooks
@@ -78,7 +80,7 @@ sentence that quotes nothing the guest supplied. It applies to every verb tier, 
 native alike, because they all reach the one `publish` implementation.
 
 The first three names are the ruling. `gap` is added because it is the other name the host puts on
-the wire (the lagging-subscriber signal of §event-sse) and the presentation client treats it as an
+the wire (the lagging-subscriber signal of Events draft §event-sse) and the presentation client treats it as an
 invalidation. A forged `gap` costs a client a needless resync at most, but the point of the
 reservation is that a name the server speaks is never spoken by a verb, and no known verb publishes
 `gap`. This extends the ruling (Rulings, item 1).
@@ -312,12 +314,12 @@ which is what an SSE subscription on those objects would give it.
 
 ### D9 — Attenuation never escapes a `deny` rule, everywhere
 
-The clause ADR-0110 D2 put into §Verb subscriptions moves to §Authorization as one rule for every
+The clause ADR-0110 D2 put into Events draft §Verb subscriptions moves to §Authorization as one rule for every
 authority the draft synthesizes by dropping a principal's roles, groups, scopes and claims:
 server-initiated invocation under a registrant (subscriptions, schedules), lifecycle hooks,
 runs-as-owner verbs and path-scoped sub-tokens. On a server that accepts `deny` rules, a `deny`
 whose matcher depends on a role, group, scope or claim matches every such attenuated principal,
-wherever it is evaluated, including the read gates of §Verb subscriptions and D8. §Verb
+wherever it is evaluated, including the read gates of Events draft §Verb subscriptions and D8. §Verb
 subscriptions keeps a one-sentence cross-reference. Delegated tokens are not in the list: their
 bounds are added denials, not stripped attributes. The reference host is deny-free, so this changes
 no code and has no test; restact#221 tracks deny support.
@@ -590,8 +592,8 @@ The byte bounds on published events (restact#645) settled these points in D3's l
 
 restact#311, restact#307, restact#310, restact#408, restact#308, restact#292, restact#221.
 ADR-0011, ADR-0039, ADR-0045, ADR-0066, ADR-0083, ADR-0100, ADR-0108, ADR-0109, ADR-0110, ADR-0111,
-ADR-0116, ADR-0118. Draft §Events, §Publishing events, §Delivering events to clients (SSE), §Verb
-subscriptions, §Authorization, §Execution identity, §Path-scoped sub-tokens, §Security
+ADR-0116, ADR-0118. Events draft §Events, Triggers, and Scheduling, §Publishing events, §Delivering events to clients (SSE), §Verb
+subscriptions; Delegation draft §Path-scoped sub-tokens; draft §Authorization, §Execution identity; Events draft §Security
 Considerations; the presentation draft §Relationship to other REST:ACT features;
 `registries/feature-tokens.md`; `registries/ui-catalog-nodes.md` (`page`). WHATWG HTML
 §Server-sent events (the `EventSource` field rules).

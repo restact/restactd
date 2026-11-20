@@ -26,6 +26,7 @@ RESTACT_BASE_URL=https://your-server.example \
 RESTACT_FIX_DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm \
 RESTACT_FIX_WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm \
 RESTACT_FIX_NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm \
+RESTACT_FIX_HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm \
 ./target/debug/restact-conformance
 ```
 
@@ -35,13 +36,18 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 
 | Variable | Purpose |
 |---|---|
-| `RESTACT_BASE_URL` | The server to test. Default `http://127.0.0.1:8080`. |
+| `RESTACT_BASE_URL` | The server to test; the base URL may carry a path prefix. Paths the runner writes are joined to the base as text; `Location` and `service.openapi` are resolved as RFC 3986 references against the request that returned them, so a server behind a prefix must write them with the prefix. Default `http://127.0.0.1:8080`. |
 | `RESTACT_CONFORMANCE_TOKEN` | A bearer token for the default client, which deploys the fixtures and drives most checks. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | Set to `1` to skip fixture deployment and use verbs already deployed. |
 | `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the layout of the release tarball); a variable that is set always wins. A check that needs one is skipped, with the reason, if the variable is unset (with no such directory) or the file is unreadable. |
+| `RESTACT_FIX_HTTP` | The HTTP-verb probe component (`examples/http-probe`, built by `scripts/build-examples.sh`; the tarball carries it as `http_probe.wasm`), with the same fallback. The `HTTPV-*` checks need it; they are skipped when neither is available. |
 | `RESTACT_FIX_COUNTER` | A JavaScript fixture, with the same fallback to `counter.js`. Checks that need it are skipped when neither is available. |
 | `RESTACT_CONFORMANCE_ONLY` | A comma-separated list of check-id prefixes. Only checks whose id starts with one of them run. |
+| `RESTACT_CONFORMANCE_TIMING` | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
+| `RESTACT_CONFORMANCE_NORMALIZED_PATHS` | Set to `1` or `true` when the server's platform normalizes dot segments before the host sees the path. `CORE/ADDR-03` and `CORE/ADDR-04` then probe the deployed `conf:wc` (SKIP if it is not deployed or does not answer 2xx) and accept a dotted path that answers what the clean path answers, or `400 invalid-input`; `CORE/ADDR-05` (a dot name that remains, literal or percent-encoded) still needs `400 invalid-input`. |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | A comma-separated list of feature tokens. A listed feature that the server does not advertise fails instead of being skipped. |
+
+The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
 
 The authorization checks need one token per subject, signed so the server accepts them. Without a token, the checks that use it are skipped.
 
@@ -51,6 +57,7 @@ The authorization checks need one token per subject, signed so the server accept
 | `RESTACT_TOKEN_OPERATOR` | The operator named for the re-own checks. |
 | `RESTACT_TOKEN_GROUPS` | Subject `gina` with a `groups` claim that includes `builders`. |
 | `RESTACT_TOKEN_CLIENT` | A subject that starts with `client:`, for the delegated client-actor checks. |
+| `RESTACT_TOKEN_DELEGATED_AUD` | Alice's subject with `aud: ["restact-delegated"]`, validly signed and unexpired. `CORE/RESERVED-DELEG-AUD-01` expects a server that does not advertise `delegated-tokens` to refuse it with `401`; it skips on a server that advertises the feature, or when the variable is unset. |
 | `RESTACT_TOKEN_DELEG_REG`, `RESTACT_TOKEN_DELEG_DOOR` | Optional separate owner tokens for the two delegated registration checks. Without them those checks reuse the shared token and wait 61 seconds first, to stay under the grant routes' rate limit of 30 writes per subject per minute. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check. |
 
@@ -87,7 +94,20 @@ The runner prints the target and the advertised features to stderr, then one lin
 
 The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start: the server was unreachable, a fixture deploy failed, or two checks shared an id. A skipped or warned check does not change the exit status.
 
+The result words are coloured only when stdout is a terminal and `NO_COLOR` is unset or empty, so output piped to a file or another program has no escape codes.
+
+For a harness, `--format json` prints one JSON object per line for each check instead of the table, and nothing else on stdout:
+
+```text
+{"id":"CORE/METH-03","result":"PASS","detail":null}
+{"id":"OPT/ASYNC-02","result":"SKIP","detail":"feature 'async-operations' not advertised"}
+```
+
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`, and `detail` is the reason, or `null` for a `PASS`. The exit status and stderr are the same as for the table. Treat exit 2 as an error: the list may be empty or the run may be unusable.
+
 The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `DISCOVERY/`, `IDENT/`, `OPENAPI/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
+
+When the base URL carries a path prefix, four more core checks run: `CORE/BASE-01` to `CORE/BASE-04` (discovery at the base, the async `Location`, `service.openapi`, `$links` and `$verbs` references resolving to the base's origin and prefix, no route carrying the prefix, a strict Content-Security-Policy on verb output: `default-src` and `form-action` exactly `'none'`, and any script, worker, object or frame directive `'none'`). `CORE/BASE-03` reads discovery after setup and cannot tell a route that carries the prefix from an object that happens to be named like it. At a root base URL they are not recorded.
 
 ## Limits
 

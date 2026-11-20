@@ -9,7 +9,7 @@
 //! Cases 10 and 11 (a pin mismatch withdraws the tier, a stored runner included) are restact#516
 //! and already live in `oss2_discovery_truthfulness.rs`; this file does not repeat them. Case 12
 //! (no pin, default file absent, stored runner kept) is pinned here because #516's file has no
-//! such cell. Case 14 is the unit test in `host/src/install_layout_tests.rs`; case 15 is the
+//! such cell. Case 14 is the unit test in `host/src/tests/install_layout_tests.rs`; case 15 is the
 //! print allowlist (`adr0100_b6_c7b_print_allowlist.rs`).
 //!
 //! The runner cases need the built components (`scripts/build-js-runner.sh`,
@@ -297,6 +297,10 @@ impl Drop for Host {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failing test shows why the host misbehaved, e.g. why a runner did not register (#1485).
+        if std::thread::panicking() {
+            eprintln!("--- host stderr ---\n{}", self.stderr_text());
+        }
     }
 }
 

@@ -29,7 +29,7 @@
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
-#[path = "../src/require_artifact.rs"]
+#[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 use std::collections::BTreeMap;
@@ -447,6 +447,23 @@ fn scrubbed(t: &Tree) -> BTreeMap<String, Option<String>> {
     t.iter()
         .map(|(k, v)| (k.clone(), v.as_ref().map(|b| scrub_updated(&String::from_utf8_lossy(b)))))
         .collect()
+}
+
+/// Blank the replay-floor mark's value. The two doors take it from different sources by design (ADR-0158
+/// D2 bus epoch, D3 no mark without a durable log), so only its presence is compared, separately.
+fn scrub_floor(s: &str) -> String {
+    const K: &str = "\"$replay-floor\":\"";
+    let Some(i) = s.find(K) else { return s.to_string() };
+    let v = i + K.len();
+    let Some(q) = s[v..].find('"') else { return s.to_string() };
+    let mut end = v + q + 1;
+    let mut start = i;
+    if s[end..].starts_with(',') {
+        end += 1;
+    } else if s[..start].ends_with(',') {
+        start -= 1;
+    }
+    format!("{}{}", &s[..start], &s[end..])
 }
 
 /// Hold the data directory's lock from this process, with `text` as the holder text.
@@ -1147,19 +1164,23 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     let empty = parent.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     let nofmt = parent.path().join("no-format");
-    std::fs::create_dir(&nofmt).unwrap();
-    std::fs::write(nofmt.join("objects.json"), "[]").unwrap();
+    std::fs::create_dir_all(nofmt.join("store")).unwrap();
+    std::fs::write(nofmt.join("store").join("objects.json"), "[]").unwrap();
     let foreign = parent.path().join("foreign-format");
-    std::fs::create_dir(&foreign).unwrap();
-    std::fs::write(foreign.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    std::fs::create_dir_all(foreign.join("store")).unwrap();
+    std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    // A format.json at the data dir's top level, not under store/, is refused.
+    let old_layout = parent.path().join("old-layout");
+    std::fs::create_dir(&old_layout).unwrap();
+    std::fs::write(old_layout.join("format.json"), r#"{"format":"restact-fsstore/1","createdAt":1}"#).unwrap();
     let afile = parent.path().join("a-file");
     std::fs::write(&afile, "x").unwrap();
     // A stamped root without `blobs/` and `state/`: opening the store would create them, and a
     // dry run only reads (D3), so both doors refuse and create nothing.
     let stamped = parent.path().join("stamped-incomplete");
-    std::fs::create_dir(&stamped).unwrap();
-    std::fs::copy(ok.path().join("format.json"), stamped.join("format.json")).unwrap();
-    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("a file", &afile), ("no blobs/state", &stamped)] {
+    std::fs::create_dir_all(stamped.join("store")).unwrap();
+    std::fs::copy(ok.path().join("store").join("format.json"), stamped.join("store").join("format.json")).unwrap();
+    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("old layout", &old_layout), ("a file", &afile), ("no blobs/state", &stamped)] {
         for extra in [&[][..], &["--dry-run"][..]] {
             let before = if dir.is_dir() { Some(tree(dir, false)) } else { None };
             let o = gogo(dir, "bob", "alice", "ws/acme", extra);
@@ -1177,8 +1198,8 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
         }
     }
     assert!(!missing.exists(), "the missing directory was created");
-    assert!(!empty.join("format.json").exists(), "a store was stamped into the empty directory");
-    assert!(!stamped.join("blobs").exists() && !stamped.join("state").exists(), "the store was completed");
+    assert!(!empty.join("store").exists() && !empty.join("format.json").exists(), "a store was stamped into the empty directory");
+    assert!(!stamped.join("store").join("blobs").exists() && !stamped.join("store").join("state").exists(), "the store was completed");
 }
 
 /// ADR-0131 D3 step 1 / D8: no `RESTACT_DATA_DIR` and no database URL is exit 2.
@@ -1253,7 +1274,7 @@ fn d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line()
         return;
     }
     let ro = |d: &Path, on: bool| {
-        std::fs::set_permissions(d.join("state"), std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+        std::fs::set_permissions(d.join("store").join("state"), std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
     };
     for json in [false, true] {
         let d = fresh(&plain_base());
@@ -1439,7 +1460,12 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
                 sel["objects"].as_u64().unwrap() + sel["verbs"].as_array().unwrap().len() as u64 > 0,
                 "{tag}: the request selected nothing, so the parity is vacuous: {http_body}"
             );
-            let (sa, sb) = (scrubbed(&tree(a.path(), true)), scrubbed(&tree(b.path(), true)));
+            let floor = |t: &Tree| t.values().flatten().any(|b| String::from_utf8_lossy(b).contains("$replay-floor"));
+            let (ta, tb) = (tree(a.path(), true), tree(b.path(), true));
+            let unfloor = |m: BTreeMap<String, Option<String>>| -> BTreeMap<String, Option<String>> {
+                m.into_iter().map(|(k, v)| (k, v.map(|x| scrub_floor(&x)))).collect()
+            };
+            let (sa, sb) = (unfloor(scrubbed(&ta)), unfloor(scrubbed(&tb)));
             if *dry {
                 assert_eq!(sa, booted, "{tag}: the HTTP dry run changed the store");
                 assert_eq!(sb, booted, "{tag}: the command's dry run changed the store");
@@ -1451,6 +1477,11 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
             for (k, v) in &sa {
                 // Page-token keys and blobs are copies; every file must match once the stamp is blanked.
                 assert_eq!(v, &sb[k], "{tag}: {k} differs between the two doors");
+            }
+            // Both cases here are filesystem stores without durable events, so the doors differ by design.
+            if !*dry && sel["objects"].as_u64().unwrap() > 0 {
+                assert!(floor(&ta), "{tag}: the HTTP door recorded no replay floor (ADR-0158 D2: marks are recorded whether or not events are enabled)");
+                assert!(!floor(&tb), "{tag}: the command recorded a replay floor on a filesystem store without a durable log (ADR-0158 D3)");
             }
             // The stamp's subject is the one legitimate difference.
             if !*dry && sel["objects"].as_u64().unwrap() > 0 {
@@ -1489,8 +1520,9 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
         let o = go(moved.path(), "bob", "alice", "ws/acme", &["--subtree", "--yes", "--no-secrets", "--json"], CAP);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         assert!(o.stdout.contains(&format!("\"objects\":{SUBTREE_OBJECTS}")), "{tag} {}", o.dump());
-        let counts: BTreeMap<String, u64> =
-            serde_json::from_slice(&std::fs::read(moved.path().join("object-counts.json")).unwrap()).unwrap();
+        let tallies: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(moved.path().join("store").join("object-counts.json")).unwrap()).unwrap();
+        let counts: BTreeMap<&str, u64> = tallies.iter().filter_map(|(o, t)| Some((o.as_str(), t["n"].as_u64()?))).collect();
         assert_eq!((counts.get("alice"), counts.get("bob")), (Some(&4), Some(&1)), "{tag} counts after the move: {counts:?}");
         let h = boot(moved.path(), &auth_env(be, CAP));
         assert_eq!(h.put(Some(&mint("alice")), "ws/new-alice"), 429, "{tag} alice is over the cap after the move");

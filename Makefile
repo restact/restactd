@@ -19,10 +19,12 @@ DATA_VOL   ?= restact-data
 CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
+WR_MANIFEST := examples/wasm-runner/Cargo.toml
+WR_HARNESS_MANIFEST := examples/wasm-runner/harness/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -54,6 +56,26 @@ build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-
 build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)
 	./scripts/build-py-runner.sh
 
+.PHONY: build-wasm-runner
+build-wasm-runner: ## Build the wasm-runner pair (compiler + runtime components, ADR-0162) into examples/wasm-runner/target/wasm-runner/
+	./scripts/build-wasm-runner.sh
+
+.PHONY: test-wasm-runner
+test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both feature sets, then the harness against the built pair
+	EXAMPLES="demo word-count netizen http-probe" ./scripts/build-examples.sh
+	cargo test --locked --manifest-path $(WR_MANIFEST)
+	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
+	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)
+	node --test examples/wasm-runner/calibration/inputs.test.mjs examples/wasm-runner/calibration/trapped.test.mjs examples/wasm-runner/calibration/assemble.test.mjs examples/wasm-runner/calibration/node/envelope.test.mjs
+
+.PHONY: clippy-wasm-runner
+clippy-wasm-runner: ## Clippy (warnings are errors) on the wasm-runner, native and wasm32-wasip2, both feature sets
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --all-targets -- -D warnings
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --all-targets --no-default-features -- -D warnings
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --lib --target wasm32-wasip2 -- -D warnings
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --lib --target wasm32-wasip2 --no-default-features -- -D warnings
+	cargo clippy --locked --manifest-path $(WR_HARNESS_MANIFEST) --all-targets -- -D warnings
+
 .PHONY: build-runners
 build-runners: build-js-runner build-py-runner ## Build both scripting-tier runners
 
@@ -70,8 +92,8 @@ run-release: ## Run the host (release) on :8080, with the built-in site and the 
 	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
-kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
-	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
+kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
+	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"; test_host_kill_locked "$$p"
 
 ##@ Test / lint / CI gates
 .PHONY: test
@@ -143,13 +165,15 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 	node --test site/play.test.mjs
 
 .PHONY: deny
-deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
+deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny --locked check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
 	cargo deny --manifest-path $(JS_MANIFEST) --config deny.toml check
 	cargo deny --manifest-path $(PY_MANIFEST) --target wasm32-wasip2 --config deny.toml check
 	cargo deny --manifest-path $(PY_MANIFEST) --target x86_64-unknown-linux-gnu --config deny.toml check
 	cargo deny --manifest-path $(SDK_MANIFEST) --config deny.toml check
+	cargo deny --manifest-path $(WR_MANIFEST) --target wasm32-wasip2 --config deny.toml check
+	cargo deny --manifest-path $(WR_HARNESS_MANIFEST) --config deny.toml check
 
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
@@ -165,7 +189,7 @@ check-version: ## Guard: the lockstep version is consistent across manifests, lo
 	./scripts/release/bump-version.sh --check
 
 .PHONY: check-unsafe
-check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
+check-unsafe: ## Guard: two allow(unsafe_code) sites, counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
 
@@ -184,16 +208,9 @@ check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
 
 .PHONY: check-old-name
-check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --set crate --set specpaths --set bridge --check
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/check-old-name.sh, scripts/rebrand)
+	./scripts/check-old-name.sh
 	@env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null python3 scripts/rebrand/test_rebrand.py
-	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
-	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in tracked content: /'; exit 1; fi
-	@out=$$(git grep -nIP 'restact-mcp(?!:|-blackbox)' -- '*.sh' '*.json' ':!scripts/rebrand' ':!scripts/check-old-name-selftest.sh' ':!spec/decisions'; [ $$? -le 1 ]) || exit 2; \
-	  out=$$(printf '%s\n' "$$out" | grep -v 'serverInfo'; true); out=$$(printf '%s' "$$out" | sed '/^$$/d'); \
-	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/retired restact-mcp binary name (use: restact mcp): /'; exit 1; fi
 
 .PHONY: check-old-name-selftest
 check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not
@@ -239,6 +256,35 @@ fmt-check: ## Fail if any Rust source is not rustfmt-formatted: the workspace, s
 	cargo fmt --all --check
 	@for m in $(FMT_MANIFESTS); do cargo fmt --check --manifest-path "$$m" || exit 1; done
 
+.PHONY: check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
+	./scripts/ci/check-suite-run-dirs.sh
+
+check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
+	./scripts/ci/test-suite-run-dirs.sh
+
+run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, a signal (a second one during cleanup too) and timeout keep it
+	./scripts/ci/test-run-dir.sh
+
+.PHONY: check-confinement-default check-confinement-default-selftest
+check-confinement-default: ## Fail when a script boots a host under RESTACT_ISOLATION=process without the shared RESTACT_WORKER_CONFINEMENT rule (macOS has no Landlock)
+	./scripts/ci/check-confinement-default.sh
+
+check-confinement-default-selftest: ## Selftest of the confinement rule (Darwin and Linux, explicit wins) and of its guard against a failing fixture
+	./scripts/ci/test-confinement-default.sh
+
+.PHONY: check-release-gate
+check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions (self-test first)
+	./scripts/check-release-gate-selftest.sh
+	./scripts/check-release-gate.sh
+
+.PHONY: check-calibration-inputs check-calibration-inputs-selftest
+check-calibration-inputs: ## Guard: results.json's recorded fingerprint of the wasm-runner pair's inputs matches the committed tree
+	node examples/wasm-runner/calibration/inputs.mjs --check
+
+check-calibration-inputs-selftest: ## Self-test of the pair-inputs fingerprint (scratch git repos)
+	node --test examples/wasm-runner/calibration/inputs.test.mjs
+
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
 	@for p in wit/*.wit; do \
@@ -262,6 +308,10 @@ check-rust-snippets: ## Compile the verb-templates and the whole-crate blocks in
 .PHONY: sdk-doc
 sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warnings are errors (what docs.rs builds)
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
+
+.PHONY: host-doc
+host-doc: ## cargo doc for the restactd library with every optional feature, warnings and missing docs are errors
+	RUSTDOCFLAGS='-D warnings' cargo doc -p restactd --no-deps --features postgres,otel,openbao
 
 .PHONY: check-wit-contract
 check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need a maintainer's approval); re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update
@@ -309,7 +359,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest fmt-check
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest fmt-check
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -319,16 +369,37 @@ workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck o
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
+STATIC_GATES += check-deny-legs
+.PHONY: check-deny-legs
+check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
+	bash scripts/ci/test-deny-legs.sh
+	python3 -I scripts/ci/check-deny-legs.py
+
 check-static-gates: ## Self-test of the drift guard, then the guard: every STATIC_GATES entry has a step in ci.yml's static job, bar the two run as raw commands
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test package-check-verify crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
-check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest
+sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest Dependabot tracks (after a Dependabot image PR), then check
+	bash scripts/ci/check-image-pins.sh --fix
+
+check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh
+
+check-image-pins-resolve-test: ## Offline self-test of the image-pin resolve check and `check-image-pins.sh --list` (recorded registry answers, no network)
+	bash scripts/ci/test-image-pins-resolve.sh
+
+check-image-pins-resolve: ## Ask each registry whether every digest-pinned image is still served (network; the nightly workflow runs it, it is not a static gate)
+	bash scripts/ci/check-image-pins-resolve.sh
+
+check-no-apt-test: ## Self-test of the no-apt guard, then the guard on this tree: no workflow step installs from the distro mirrors at run time
+	bash scripts/ci/test-no-apt.sh
+
+check-playwright-image-test: ## Self-test of the Playwright image guard, then the guard on this tree: PLAYWRIGHT_IMAGE carries the playwright version docs-site/pnpm-lock.yaml locks, by digest
+	bash scripts/ci/test-playwright-image.sh
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
 	bash scripts/check-toolchain-pin-selftest.sh
@@ -342,13 +413,16 @@ check-host-wit-selftest: ## Self-test of check-host-wit.sh (edited, missing and 
 package-check: ## Package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
 	bash scripts/release/package-check.sh
 
+package-check-verify: ## package-check, but cargo also builds each .crate and resolves against crates.io (network; the weekly workflow runs it)
+	bash scripts/release/package-check.sh --verify
+
 package-check-test: ## Fixture tests of scripts/release/package-check.sh (file lists and .crate sizes)
 	bash scripts/release/package-check-test.sh
 
 crate-metadata-test: ## crates.io publish metadata on every publishable crate (repository, readme, keywords, categories, include)
 	bash scripts/release/crate-metadata-test.sh
 
-release-runners: ## Build the JS + Python runner components from the pinned inputs in release/versions.env (Docker); OUT=dist/runners
+release-runners: ## Build the JS + Python runners and the wasm-runner pair from the pinned inputs in release/versions.env (Docker); OUT=dist/runners
 	bash scripts/release/build-runners.sh $(OUT)
 
 package-test: ## package.sh (names, layout, modes, determinism, fail-closed), check-glibc-floor.sh and smoke.sh contract tests; stub inputs, no build
@@ -367,6 +441,9 @@ release-images: ## Build the slim and -full release images (linux/amd64, Docker,
 	@test -n "$(VERSION)" || { echo "usage: make release-images VERSION=x.y.z"; exit 2; }
 	bash scripts/release/images-local.sh "$(VERSION)"
 
+js-runner-repro: ## SLOW (two cold QuickJS builds): js_runner.wasm is byte-identical from two checkout paths (different lengths, one through a symlink) with hostile host CFLAGS; KEEP=1 keeps the copies
+	bash scripts/js-runner-repro-test.sh
+
 release-runners-test: ## Pinned runner build inputs (versions.env, build.Dockerfile runners stage, build-runners.sh, dev-script pin warning); no Docker
 	bash scripts/release/build-runners-test.sh
 
@@ -383,8 +460,19 @@ quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security
 quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories
 	./scripts/quickjs-watch-selftest.sh
 
+# A static gate added apart from the STATIC_GATES list, so this line and a pull request that
+# extends the list do not conflict.
+STATIC_GATES += check-c4
+
+# Compiles restactd, so it is a lint-test gate, not a static one.
+ci: host-doc
+
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
+
+# Separate prerequisite lines keep the long `ci:` and `clippy-guests` recipes untouched.
+clippy-guests: clippy-wasm-runner
+ci: test-wasm-runner
 
 .PHONY: ci
 ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
@@ -442,13 +530,33 @@ quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 quota-deploy-test: ## A deploy refused after validation work is debited like an accepted one
 	./scripts/quota-deploy-test.sh
 
+.PHONY: component-limits-test
+component-limits-test: ## Deploy refuses a component over the function cap before compiling, and GC types (externref), both backends
+	./scripts/component-limits-test.sh
+
+.PHONY: compile-ceiling-test
+compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and CPU limit: scheduler, charge, deadline, abandoned requests, boot probe, both backends
+	./scripts/compile-ceiling-test.sh
+
 .PHONY: isolation-test
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
 
+.PHONY: worker-env-test
+worker-env-test: ## The isolation worker's environment is rebuilt from an allowlist
+	./scripts/worker-env-test.sh
+
 .PHONY: object-binding-test
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
+
+.PHONY: http-verbs-test
+http-verbs-test: ## HTTP verbs in composition, registrations and accessors, both backends (ADR-0161; needs the py runner)
+	./scripts/http-verbs-test.sh
+
+.PHONY: webhook-test
+webhook-test: ## Webhook verification (ADR-0161): signed deliveries, replay, claims, refusals, limits, key rotation, both backends; needs the JS runner
+	./scripts/webhook-test.sh
 
 .PHONY: accessor-test
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
@@ -494,9 +602,25 @@ transport-test: build ## Host allowlist + cross-origin checks + non-loopback bin
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
 
+.PHONY: identity-scrub-test
+identity-scrub-test: build ## Refusal details a verb can read name no principal: JS and Python probes plus the data-plane bodies, both backends
+	./scripts/identity-scrub-test.sh
+
+.PHONY: replay-floor-test
+replay-floor-test: build ## Event replay stops at an authorization change: policy, ancestor policy (changed or deleted) and reown (online and offline), the gap rule, durable restart, both backends (ADR-0158)
+	./scripts/replay-floor-test.sh
+
 .PHONY: remove-test
 remove-test: build ## Removing an object property: a null PUT member and the verb tier remove/remove-at (Wasm, JS, Python) (authority, final, $policy, restart), both backends (ADR-0127)
 	./scripts/remove-test.sh
+
+.PHONY: path-cap-test
+path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on the data plane, bound verb routes and the verb tier; exactly 1024 lives a full life, both backends
+	./scripts/path-cap-test.sh
+
+.PHONY: attested-codes-test
+attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
+	./scripts/attested-codes-test.sh
 
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
@@ -509,9 +633,29 @@ py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + 
 body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends
 	./scripts/body-deadline-test.sh
 
+.PHONY: connection-limit-test
+connection-limit-test: build ## Connection bounds: open-connection cap (reset at accept), header-read and send-stall deadlines, head limit, open-file raise, loopback probe listener, boot refusals; both backends
+	./scripts/connection-limit-test.sh
+
+.PHONY: body-budget-test
+body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
+	./scripts/body-budget-test.sh
+
+.PHONY: read-limit-test
+read-limit-test: build ## Blocking-read limiter (RESTACT_MAX_BLOCKING_READS): 503 when full, the permit outlives a dropped client, the anonymous share (429), off switch, boot lines and refusals, both backends
+	./scripts/read-limit-test.sh
+
+.PHONY: response-budget-test
+response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIGHT_RESPONSE_BYTES): 503 for a safe response that does not fit, unsafe waits, SSE replay charged, off switch, boot refusal, both backends
+	./scripts/response-budget-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
+
+.PHONY: pairwise-identity-test
+pairwise-identity-test: ## Pairwise caller identity: key lifecycle, refusals, identity-key create, restore, set-subject, both backends (ADR-0173)
+	./scripts/pairwise-identity-test.sh
 
 .PHONY: checkpoint-test
 checkpoint-test: ## Durable checkpoints (POST /admin/checkpoint): gating, @host events, restore drill, both backends (ADR-0048)
@@ -526,7 +670,7 @@ bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes) + the mcp bridge suites
+suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
 	scripts/ci/lanes.sh
 
@@ -543,7 +687,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m15-bearer-per-host.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 
@@ -656,12 +800,20 @@ help: ## Show this help
 # docs-site/scripts/sync-content.mjs; the C4 diagrams are generated from the source and the
 # module references gen-c4.mjs counts. None of these targets is part of `make ci`: they need Docker
 # and a Chromium for Playwright, which the CI image does not carry (.github/workflows/docs-site.yml
-# runs them).
+# runs them, with DOCS_SITE_IN_IMAGE=1).
 # Gotcha: an inline `#` comment on a `?=` line bakes trailing whitespace into the value, so every
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
 STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+# The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
+# libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
+# version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+# Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
+# Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
+# which differs from the Node 24 mise pins; a Playwright bump can change it.
+DOCS_SITE_IN_IMAGE ?=
 C4_DIR := docs-site/build/c4
 # The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
 C4_DSL := docs/architecture/c4/workspace.dsl
@@ -678,19 +830,23 @@ export DOCS_SITE DOCS_BASE
 # is the prerequisite because --frozen-lockfile treats it as the contract.
 docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
 	cd docs-site && pnpm install --frozen-lockfile
-	@# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip.
-	cd docs-site && pnpm exec playwright install chromium
 	touch docs-site/node_modules/.make-stamp
 
+# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip. A no-op in image mode, which
+# carries its own; otherwise it needs the installed playwright, and exits 0 offline once the browser is cached.
+.PHONY: docs-site-browser
+docs-site-browser: docs-site/node_modules/.make-stamp
+	$(if $(strip $(DOCS_SITE_IN_IMAGE)),@:,cd docs-site && pnpm exec playwright install chromium)
+
 .PHONY: docs-site-install
-docs-site-install: docs-site/node_modules/.make-stamp ## Install the docs site's dependencies (pnpm, frozen lockfile)
+docs-site-install: docs-site/node_modules/.make-stamp docs-site-browser ## Install the docs site's dependencies (pnpm, frozen lockfile) and, on the host, Chromium
 
 .PHONY: c4-gen
 c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/workspace.dsl) from the source tree; commit the result
 	node docs-site/scripts/gen-c4.mjs --out $(C4_DSL)
 
 .PHONY: check-c4
-check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (no Docker; not in make ci)
+check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (Node only, no Docker; one of the static gates)
 	node docs-site/scripts/gen-c4.mjs --check
 
 .PHONY: c4-validate
@@ -716,11 +872,13 @@ docs-site-sync: docs-site/node_modules/.make-stamp $(if $(filter run,$(strip $(C
 	cd docs-site && pnpm run sync $(if $(filter skip,$(strip $(C4_EXPORT))),--c4-missing placeholder)
 
 .PHONY: docs-site
-docs-site: docs-site-sync ## Build the docs site into docs-site/dist, logging to docs-site/build.log
-	set -o pipefail; cd docs-site && pnpm run build 2>&1 | tee build.log
+docs-site: docs-site-sync docs-site-browser ## Build the docs site into docs-site/dist, logging to docs-site/build.log
+	@# The image runs as the caller with the workspace at the same path, so the host's node_modules resolve unchanged.
+	@# Only the variables the build reads cross into the container, by name.
+	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false -e DOCS_SITE -e DOCS_BASE -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) npm run build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
 
 .PHONY: docs-site-dev
-docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
+docs-site-dev: docs-site-sync docs-site-browser ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
 .PHONY: docs-site-check

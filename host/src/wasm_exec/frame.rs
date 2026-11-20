@@ -8,9 +8,21 @@
 
 use super::types::Limits;
 
-/// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs.
+/// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs and
+/// examples/py-runner/src/lib.rs.
 pub(crate) const FRAME_RUN: u8 = 0x01;
 pub(crate) const FRAME_VALIDATE: u8 = 0x02;
+/// A run of a verb deployed with `http=true` (ADR-0161 D16).
+pub(crate) const FRAME_HTTP: u8 = 0x03;
+
+/// The mode a script verb's run frame carries.
+pub(crate) fn run_mode(dv: &crate::registry::DeployedVerb) -> u8 {
+    if dv.http.is_some() {
+        FRAME_HTTP
+    } else {
+        FRAME_RUN
+    }
+}
 
 /// The heap both script runners give a verb's interpreter (ADR-0126 D5). The runners pin the
 /// same value in their own `SCRIPT_HEAP_BYTES`; a host unit test fails if either drifts.
@@ -20,6 +32,10 @@ pub(crate) const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// writes it, followed by `code`, U+0001 and the detail, as the content type of a refused
 /// script-frame `get-bytes`.
 pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
+
+/// Codes the script runners mint themselves and refuse a script's hand-built tag for; the host
+/// trusts them from a script frame. Both runners declare the same list; a unit test pins them.
+pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 /// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
 /// `source_sha256`), `None` for a compiled or native verb.
@@ -198,10 +214,42 @@ mod tests {
             "{ticks} ticks x {fuel} fuel/tick is below DEFAULT_MAX_VERB_FUEL ({DEFAULT_MAX_VERB_FUEL}): \
              the runner's cap would preempt the host fuel ceiling"
         );
+        // The embedder's value can only lower the cap: the unset and empty arm yields the pinned
+        // constant, and the parsed value is bounded above by it. Together with the empty guest
+        // environment pin, restactd's effective cap is always `MAX_INTERRUPT_TICKS`.
+        let seam = JS
+            .split_once("fn tick_cap(")
+            .unwrap_or_else(|| panic!("the js-runner must define the `tick_cap` seam"))
+            .1;
+        let seam = seam.split("\n}\n").next().unwrap_or(seam);
         assert!(
-            JS.lines().any(|l| l.trim() == "run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)"),
-            "js-runner `run` must pass MAX_INTERRUPT_TICKS, the constant the host pins"
+            seam.lines().any(|l| l.trim() == "let Some(raw) = raw else { return Ok(MAX_INTERRUPT_TICKS) };"),
+            "`tick_cap` must yield MAX_INTERRUPT_TICKS when the variable is unset"
         );
+        assert!(
+            seam.contains("min(MAX_INTERRUPT_TICKS"),
+            "`tick_cap` must bound the parsed value above by MAX_INTERRUPT_TICKS so it can only lower the cap"
+        );
+        // Every run arm of `invoke` takes the cap from `tick_cap`; an HTTP verb's `handle` is no
+        // exception. Scoped to `invoke`'s body, so a guard arm, an extra arm or a shadowed `cap` shows.
+        let body = JS
+            .split_once("fn invoke(payload")
+            .unwrap_or_else(|| panic!("the js-runner must define `Guest::invoke`"))
+            .1;
+        let body = body.split("\n    }\n").next().unwrap_or(body);
+        assert_eq!(body.matches("let cap").count(), 1, "`invoke` must bind `cap` once");
+        assert!(body.contains("let cap = tick_cap("), "`invoke` must read `cap` from `tick_cap`");
+        assert!(!body.contains("MAX_INTERRUPT_TICKS"), "`invoke` must not run a frame under the constant");
+        let arms: Vec<&str> = body.lines().map(str::trim).filter(|l| l.contains("=> run")).collect();
+        for arm in &arms {
+            assert!(arm.contains("input, cap"), "js-runner `invoke` must run every frame under `cap`: {arm}");
+        }
+        for arm in [
+            "FRAME_RUN => run_with_limits(f.script, f.input, cap, heap),",
+            "FRAME_HTTP => run_mode(f.script, f.input, cap, heap, true),",
+        ] {
+            assert!(arms.contains(&arm), "js-runner `invoke` must keep the arm {arm}");
+        }
     }
 
     /// ADR-0126 D5: the script heap is decided in one place (the host), and both runners must
@@ -238,10 +286,37 @@ mod tests {
         let has_line = |src: &str, want: &str| src.lines().any(|l| l.trim() == want);
         assert!(has_line(JS, &decl), "js-runner must declare the host-error tag as the host spells it");
         assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
-        assert!(
-            JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(SCRIPT_HEAP_BYTES);")),
-            "js-runner must size the QuickJS heap with SCRIPT_HEAP_BYTES"
+        // By value: the copies can agree on a list that has lost a code, and a lost code turns a
+        // runner's own fault into a 422.
+        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal", "invalid-verb-response"]);
+        let codes = format!(
+            "const RUNNER_CODES: &[&str] = &[{}];",
+            RUNNER_CODES.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")
         );
+        assert!(has_line(JS, &codes), "js-runner RUNNER_CODES drifted from the host's");
+        assert!(has_line(PY, &codes), "py-runner RUNNER_CODES drifted from the host's");
+        // The sentence a forged host code is answered with is spelled once in each of the three places
+        // that write it (`gate_guest_codes` and both runners); the shape is pinned here.
+        let forged = "format!(\"the verb raised '{code}', a code only the host may raise: {message}\"";
+        for (who, src) in [("js-runner", JS), ("py-runner", PY), ("gate_guest_codes", include_str!("../wasm_exec.rs"))] {
+            assert!(src.contains(forged), "{who} must word a forged host code as the other two do");
+        }
+        // The counting allocator owns the cap; QuickJS's own limit would refuse first, unrecorded.
+        let code_lines = || JS.lines().map(str::trim).filter(|l| !l.starts_with("//"));
+        assert!(
+            code_lines().any(|l| l.contains("Runtime::new_with_alloc(") && l.contains("heap")),
+            "js-runner must build the QuickJS runtime on an allocator sized from new_runtime's heap argument"
+        );
+        assert!(
+            !code_lines().any(|l| l.contains("set_memory_limit(")),
+            "js-runner must not set QuickJS's own memory limit: a refusal there leaves no record"
+        );
+        for call in [
+            "run_with_limits(script, input, max_ticks, SCRIPT_HEAP_BYTES)",
+            "validate_with_heap(script, SCRIPT_HEAP_BYTES)",
+        ] {
+            assert!(has_line(JS, call), "js-runner production paths must pass SCRIPT_HEAP_BYTES: `{call}`");
+        }
         assert!(
             PY.contains("ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES)"),
             "py-runner must size the monty heap with SCRIPT_HEAP_BYTES"

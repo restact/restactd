@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Host allowlist + cross-origin checks + non-loopback bind interlock (ADR-0117;
 # restact#324 DNS rebinding, restact#215 part b CSRF).
 #
@@ -11,6 +12,10 @@
 #   (3) /mcp refuses a forged Host and a foreign Origin, and answers a plain initialize;
 #   (4) the #215(b) exploit: a cross-site unsafe request carrying the identity header a
 #       cookie-session proxy would forward is refused, same-origin passes.
+# A request the host answers without reading its body (a 405, a 404) leaves the connection reusable
+# or says `Connection: close` (RFC 9112 9.6), the body arriving after the response head.
+# Each backend also asserts a verb's stored source (GET :verb/code, JavaScript, Python and Wasm)
+# carries X-Content-Type-Options: nosniff and the strict Content-Security-Policy, as verb output does.
 # Then the boot cells (one backend): a non-loopback bind without RESTACT_ALLOWED_HOSTS is
 # fatal within 15 s and never listens, and so is one with the list but no authentication
 # (restactd#998); with the list and a JWT secret it boots, and with the list and
@@ -25,9 +30,11 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 
 PORT=$RESTACT_TEST_PORT
 B=localhost:$PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-transport.log"
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init transport; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -37,14 +44,14 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; test_host_kill_port "$PORT"; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-transport.XXXXXX")"
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -67,6 +74,96 @@ csrf_matrix() {  # $1 label, $2... extra curl args (identity header etc.)
   code "[$p] the witness exists" 200 "$@" "$B/v1/witness/good"
 }
 
+# source_headers <desc> <url> [curl args]: the response is served, and carries nosniff and the strict
+# Content-Security-Policy. The 200 is asserted first so a renamed route cannot pass vacuously.
+source_headers() {
+  local d="$1" url="$2"; shift 2
+  local out st csp
+  out="$(curl -gs -o /dev/null -D - "$@" "$url" | tr -d '\r')"
+  st="$(printf '%s\n' "$out" | head -1 | awk '{print $2}')"
+  if [ "$st" = 200 ]; then ok "$d is served (HTTP 200)"; else bad "$d — wanted HTTP 200, got '$st'"; return; fi
+  if printf '%s\n' "$out" | grep -qi '^x-content-type-options: *nosniff *$'; then ok "$d carries X-Content-Type-Options: nosniff"; else bad "$d — no X-Content-Type-Options: nosniff"; fi
+  csp="$(printf '%s\n' "$out" | awk 'tolower(substr($0, 1, index($0, ":") - 1))=="content-security-policy"{sub(/^[^:]*: /, ""); print}')"
+  case "$csp" in
+    *"default-src 'none'"*"form-action 'none'"*"frame-ancestors 'self'"*) ok "$d carries the strict Content-Security-Policy" ;;
+    *) bad "$d — Content-Security-Policy is not the strict one: '$csp'" ;;
+  esac
+}
+
+# A verb's stored source is client-supplied content on the server's origin (JavaScript, Python and Wasm).
+source_matrix() {
+  local p="$1"
+  say "[$p] verb source (GET :verb/code) is hardened like verb output"
+  code "[$p] deploy src:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' "$B/v1/modules?verb=src:js&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy src:py" 201 -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return "x"' "$B/v1/modules?verb=src:py&kind=function&lang=text/x-python&$WALL"
+  code "[$p] deploy src:wasm" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/modules?verb=src:wasm&kind=function&$WALL"
+  source_headers "[$p] JavaScript source" "$B/v1/src:js/code"
+  source_headers "[$p] JavaScript, executable form (Accept: application/wasm)" "$B/v1/src:js/code" -H 'Accept: application/wasm'
+  source_headers "[$p] Python source" "$B/v1/src:py/code"
+  source_headers "[$p] Wasm component" "$B/v1/src:wasm/code"
+}
+
+# unread_body <desc> <method> <path> <want status>: the body follows the response head, so the host
+# has already answered; the connection must then serve a second request or have announced its close.
+unread_body() {
+  local d="$1" m="$2" path="$3" want="$4" out
+  out="$(python3 -I - "$PORT" "$m" "$path" <<'PY'
+import socket, sys, time
+port, method, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+body = b'{"a":1}'
+s = socket.create_connection(("127.0.0.1", port)); s.settimeout(5)
+head = "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (method, path, len(body))
+s.sendall(head.encode())
+first = b""
+while b"\r\n\r\n" not in first:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    first += chunk
+time.sleep(0.1)
+status = first.split(b"\r\n")[0].decode(errors="replace")
+announced = b"connection: close" in first.lower().split(b"\r\n\r\n")[0]
+reusable = False
+try:
+    s.sendall(body)
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    reusable = s.recv(100).startswith(b"HTTP/1.1 200")
+except OSError:
+    pass
+print(status.split(" ")[1] if " " in status else status, "reusable" if reusable else ("announced" if announced else "dropped"))
+PY
+)"
+  case "$out" in
+    "$want reusable"|"$want announced") ok "$d (HTTP ${out%% *}, connection ${out##* })" ;;
+    "$want dropped") bad "$d: the connection was dropped after the response without Connection: close" ;;
+    *) bad "$d: wanted HTTP $want, got '$out'" ;;
+  esac
+}
+
+# preflight <declared body bytes> [Host]: prints the response head of a CORS preflight (or, with a forged
+# Host, a plain POST) that declares that many body bytes (never sent), lower-cased.
+preflight() {
+  python3 -I - "$PORT" "$1" "${2:-localhost}" <<'PY'
+import socket, sys
+port, n, host = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+s = socket.create_connection(("127.0.0.1", port)); s.settimeout(5)
+if host == "localhost":
+    h = "OPTIONS /v1/x HTTP/1.1\r\nHost: localhost\r\nOrigin: http://a.example\r\nAccess-Control-Request-Method: PUT\r\n"
+else:  # a forged Host is refused by the guard inside CORS, so it is a plain request
+    h = "POST /v1/x:act HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n" % host
+if n:
+    h += "Content-Length: %d\r\n" % n
+s.sendall((h + "\r\n").encode())
+buf = b""
+while b"\r\n\r\n" not in buf:
+    c = s.recv(65536)
+    if not c:
+        break
+    buf += c
+print(buf.split(b"\r\n\r\n")[0].decode(errors="replace").lower())
+PY
+}
+
 matrix() {
   local p="$1"
   say "[$p] Host guard"
@@ -75,12 +172,19 @@ matrix() {
   nbody "[$p] refusal does not echo the Host" 'evil.example' -H 'Host: evil.example' "$B/v1"
   code "[$p] /healthz exempt for a forged Host" 200 -H 'Host: evil.example' "$B/healthz"
   code "[$p] Host 127.0.0.1:1 admitted" 200 -H 'Host: 127.0.0.1:1' "$B/v1"
+  say "[$p] a request answered without reading its body keeps the connection honest"
+  unread_body "[$p] PUT to a schedule item (405)" PUT /v1/schedules/abc 405
+  unread_body "[$p] PATCH to a subscription item (405)" PATCH /v1/subscriptions/abc 405
+  unread_body "[$p] POST to an unrouted path (404)" POST /nonexistent/x 404
   csrf_matrix "$p"
+  source_matrix "$p"
 }
 
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-[ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+[ -f "$JS_RUNNER" ] || { [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && { echo "RESTACT_REQUIRE_JS=1 but the JS runner is unavailable ($JS_RUNNER)"; exit 2; }; echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+[ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
 
 say "In-process backend"
 start_host || exit 1
@@ -91,6 +195,19 @@ say "Process-isolation backend"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
 stop_host
+
+for BE in inproc isolation; do
+  say "[$BE] a CORS preflight that declares a body announces the close"
+  if [ "$BE" = isolation ]; then start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example RESTACT_ISOLATION=process || exit 1; else start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example || exit 1; fi
+  h="$(preflight 7)"
+  case "$h" in *"connection: close"*) ok "[$BE] preflight with a 7-byte body carries Connection: close" ;; *) bad "[$BE] preflight with a body lacks Connection: close: $h" ;; esac
+  h="$(preflight 0)"
+  case "$h" in *"access-control-allow-origin"*) ok "[$BE] the control preflight is answered by CORS" ;; *) bad "[$BE] the control preflight was not answered by CORS: $h" ;; esac
+  case "$h" in *"connection: close"*) bad "[$BE] a bodiless preflight carries Connection: close" ;; *) ok "[$BE] a bodiless preflight keeps its connection" ;; esac
+  h="$(preflight 7 evil.example)"
+  case "$h" in "http/1.1 403"*"connection: close"*) ok "[$BE] a forged Host with a 7-byte body is refused 403 and announces the close" ;; *) bad "[$BE] forged Host with a body: wanted 403 + Connection: close, got: $h" ;; esac
+  stop_host
+done
 
 for BE in inproc isolation; do
   say "[$BE] /mcp (RESTACT_MCP=1)"
@@ -112,16 +229,16 @@ boot_fail() {  # $1 desc, $2 stderr needle, env assignments...
   local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-transport-boot.XXXXXX")"
   env -u RESTACT_ALLOWED_HOSTS -u RESTACT_CORS_ALLOW_ORIGIN -u RESTACT_JWT_SECRET -u RESTACT_OIDC_ISSUER \
     -u RESTACT_TRUSTED_IDENTITY_HEADER -u RESTACT_ALLOW_UNAUTHENTICATED_BIND RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$out" 2>&1 &
-  local pid=$! t=0 listened=
-  while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 150 ]; do
-    [ -n "$(test_host_listeners "$PORT")" ] && listened=1
-    sleep 0.1; t=$((t+1))
-  done
-  if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; test_host_kill_port "$PORT"; bad "$d — still running after 15 s"; rm -f "$out"; return; fi
-  wait "$pid"; local rc=$?
+  local pid=$!
+  if ! test_host_wait_exit "$pid" 60 test_host_port_in_use "$PORT"; then
+    test_host_kill_port "$PORT"
+    if [ "$TEST_HOST_SERVED" = 1 ]; then bad "$d — listened on :$PORT"; else bad "$d — $(test_host_not_refused "$out")"; fi
+    rm -f "$out"; return
+  fi
+  local rc=$TEST_HOST_EXIT
   [ "$rc" != 0 ] && ok "$d — exited $rc" || bad "$d — exited 0"
   grep -q -- "$needle" "$out" && ok "$d — stderr names $needle" || bad "$d — stderr lacks $needle: $(tail -3 "$out")"
-  [ -z "$listened" ] && ok "$d — never listened" || bad "$d — listened on :$PORT"
+  ok "$d — never listened"
   rm -f "$out"
 }
 

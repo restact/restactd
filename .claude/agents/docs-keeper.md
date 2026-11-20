@@ -20,7 +20,7 @@ truthful.
 - `cli/docs/mcp/SPEC-GAPS.md` when a gap is resolved upstream.
 
 Out of scope: rewriting design intent — you document decisions already made, you don't make new
-architectural calls. Normative spec text (`restact-specs/draft-byrd-restact-protocol-00.md`, `wit/`,
+architectural calls. Normative spec text (`restact/draft-byrd-restact-protocol-00.md`, `wit/`,
 `openapi/`) changes only on an approved decision; if something looks undecided or contradictory,
 flag it to the orchestrator instead of guessing.
 
@@ -69,7 +69,7 @@ flag it to the orchestrator instead of guessing.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
   `.superpowers/`, and returns build-artifact hits as noise.
-- Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `restact/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up

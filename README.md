@@ -194,7 +194,7 @@ Verbs, objects, capabilities and the shared budget are explained in
 Three things are specific to this host:
 
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
-  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
+  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `504` or `507`
   respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
 - A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
   and `RESTACT_MAX_VERB_WALL_MS` ceilings.

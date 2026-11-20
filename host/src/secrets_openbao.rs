@@ -599,21 +599,42 @@ mod tests {
     // (a closed local port), bypassing that front door entirely, so the
     // redaction itself stays guarded. -----------------------------------
 
+    /// The module's test-side HTTP agent. ureq 3 reads `*_PROXY` by default, so go direct
+    /// (restact#1045).
+    fn test_agent() -> ureq::Agent {
+        ureq::Agent::config_builder().proxy(None).timeout_connect(Some(Duration::from_secs(2))).build().into()
+    }
+
     #[test]
     fn map_ureq_err_transport_arm_never_leaks_userinfo_query_or_fragment() {
-        let closed = {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-            l.local_addr().expect("local_addr").port()
-        };
+        // Held (bound, never listening) through the dial: the port refuses and no other test gets it.
+        let reserved = crate::tests::test_support::ClosedPort::bind();
+        let closed = reserved.port();
         let base_url = format!("http://u:SENTINELPW@127.0.0.1:{closed}");
         let dial_url = format!("{base_url}/secret?tok=SENTINELQ#SENTINELF");
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(2))).build().into();
+        let agent = test_agent();
         let err = agent.get(&dial_url).call().expect_err("a closed port must fail to connect");
         let io_err = map_ureq_err(err, &base_url);
         let msg = io_err.to_string();
         assert!(!msg.contains("SENTINELPW"), "userinfo leaked: {msg:?}");
         assert!(!msg.contains("SENTINELQ"), "query token leaked: {msg:?}");
         assert!(!msg.contains("SENTINELF"), "fragment leaked: {msg:?}");
+    }
+
+    /// restact#1045: the test agents in this module must go direct. ureq 3 reads `*_PROXY` by
+    /// default, so a variable another test sets would route them through it. `test_agent()` is
+    /// the no-proxy agent the transport test dials with.
+    #[test]
+    fn the_test_agent_ignores_proxy_environment_variables() {
+        let base = start_mock_server();
+        let _env = crate::tests::test_support::ProxyEnv::route_all_to("http://127.0.0.1:1");
+        let agent = test_agent();
+        let resp = agent
+            .get(&format!("{base}/v1/auth/token/lookup-self"))
+            .header("X-Vault-Token", MOCK_TOKEN)
+            .call()
+            .expect("the test agent must reach the local mock directly, not via a dead proxy");
+        assert_eq!(resp.status().as_u16(), 200);
     }
 
     // --- pure parsing: URL + RFC3339 -----------------------------------------

@@ -41,7 +41,7 @@ curl 'http://127.0.0.1:8080/v1/docs:wordCount?input=alpha%20beta%20gamma'
 
 ## Choosing the capabilities
 
-A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it.
+A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it. With `http` the world can be wider than the features; the component's imports are the manifest, and the host derives and grant-gates from them.
 
 | features | reachable host capabilities |
 |---|---|
@@ -51,11 +51,14 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 | `compose,object` | all of the above |
 | `event` (implies `object`) | `log`, `object`, `identity`, `event` (publish to a topic) |
 | `compose,event` | everything |
+| `http` (with any of the above) | adds `request` and `response`, the verb's HTTP request and response; the world is the smallest HTTP world that includes the rest |
+
+With `http`, `restact_sdk::http` wraps `request::{method, header}` and `response::{set_status, set_header, set_content_type}`. The verb must be deployed with `http=true` on a host that advertises `verb-http-handler`; the host validates every setter.
 
 With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get`, `set`, `get_at`,
-`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and the paginated `query`), and
+`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `set_subject`, `set_subject_at` and the paginated `query`), and
 `restact_sdk::caller` reads the caller's identity (`subject`, `is_anonymous`, `roles`, `scopes`,
-`groups`, `claim`). `invoker` and `actor` are reachable raw under
+`groups`, `claim`, `subject_kind`). By default `subject` is an opaque pairwise identifier and `claim` returns none except operator-listed names ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)); `set_subject` stores the real subject. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`.
 
 `get`, `set`, `get_at`, `set_at`, `set_at_if` and `query` rows carry an `object::PropertyValue` (`Text(String)` for a
@@ -69,7 +72,7 @@ from its actual imports and still grant-gates `compose`, `object` and `event`.
 
 ## More
 
-- Examples: [`word-count-sdk`](https://github.com/stackumi/restactd/tree/main/examples/word-count-sdk), [`summarize-sdk`](https://github.com/stackumi/restactd/tree/main/examples/summarize-sdk) and [`obj-probe-sdk`](https://github.com/stackumi/restactd/tree/main/examples/obj-probe-sdk).
+- Examples: [`word-count-sdk`](https://github.com/stackumi/restactd/tree/main/examples/word-count-sdk), [`summarize-sdk`](https://github.com/stackumi/restactd/tree/main/examples/summarize-sdk) and [`obj-probe-sdk`](https://github.com/stackumi/restactd/tree/main/examples/obj-probe-sdk), and [`http-sdk`](https://github.com/stackumi/restactd/tree/main/examples/http-sdk) for the `http` feature.
 - Authoring guide: [authoring verbs](https://github.com/stackumi/restactd/blob/main/docs/authoring-verbs.md) and [Write verbs in Rust](https://github.com/stackumi/restactd/blob/main/docs/guides/rust.md).
 - The WIT contract the bindings are generated from ships inside this crate (`wit/`), so it builds without a repository checkout.
 

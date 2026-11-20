@@ -1,0 +1,558 @@
+//! The JavaScript runner's HTTP surface through the whole host (ADR-0161 D16): `handle(input)` in
+//! frame mode 0x03, the returned `{status, headers, body}`, and the `request` and `response`
+//! globals in both modes.
+//!
+//! Cells the runner alone decides are `examples/js-runner`'s `http_mode_tests`. These run a real
+//! verb over HTTP on each storage backend with the handler switch on. The process-isolation leg
+//! belongs to the black-box suite, which owns the worker binary.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::http_verb::HttpVerbsConfig;
+use crate::store::Store;
+use crate::tests::grants_tests::{backends, token, uniq};
+use crate::tests::sec_principal_tests::{build, Cfg};
+
+const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
+
+struct Out {
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    text: String,
+}
+
+impl Out {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+/// The runner's path; a missing build fails under `RESTACT_REQUIRE_JS=1` and skips otherwise.
+fn runner() -> Option<String> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(RUNNER_REL);
+    if p.exists() {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}", p.display());
+    eprintln!("  (skip) runner unavailable: {}", p.display());
+    None
+}
+
+fn open(store: Arc<dyn Store>, js: &str) -> Arc<AppState> {
+    open_at(store, js, false)
+}
+
+fn open_at(store: Arc<dyn Store>, js: &str, atomic: bool) -> Arc<AppState> {
+    let st = build(store, Cfg { mcp: true, atomic, ..Default::default() });
+    crate::bootstrap::bootstrap_js_runner(&st, js);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.http_verbs = Some(HttpVerbsConfig::for_test(&["x-a", "x-b"], &[], false));
+    let st = Arc::new(st);
+    crate::discovery::refresh_advertised_features(&st);
+    st
+}
+
+async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, body: Vec<u8>, extra: &[(&str, &str)]) -> Out {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    for (k, v) in extra {
+        b = b.header(*k, *v);
+    }
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let status = resp.status();
+    let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    Out { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
+}
+
+/// Deploy `src` as `<fresh ns>:run` and return the route. `query` is the rest of the deploy query.
+async fn deploy(st: &Arc<AppState>, tok: &str, kind: &str, query: &str, src: &str, who: &str) -> String {
+    let route = format!("{}:run", uniq(who).replace('-', ""));
+    let q = format!("verb={route}&kind={kind}&lang=text/javascript{query}");
+    let r = send(st, "POST", &format!("/v1/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "deploy {q}: {}", r.text);
+    route
+}
+
+async fn http_action(st: &Arc<AppState>, tok: &str, query: &str, src: &str) -> String {
+    deploy(st, tok, "action", &format!("&http=true{query}"), src, "t12a").await
+}
+
+async fn http_function(st: &Arc<AppState>, tok: &str, query: &str, src: &str) -> String {
+    deploy(st, tok, "function", &format!("&http=true{query}"), src, "t12f").await
+}
+
+async fn post(st: &Arc<AppState>, tok: &str, route: &str, extra: &[(&str, &str)]) -> Out {
+    send(st, "POST", &format!("/v1/{route}"), tok, "application/json", b"{}".to_vec(), extra).await
+}
+
+async fn get(st: &Arc<AppState>, tok: &str, route: &str, extra: &[(&str, &str)]) -> Out {
+    send(st, "GET", &format!("/v1/{route}"), tok, "application/json", Vec::new(), extra).await
+}
+
+/// A call of `request` or `response` in a verb that is not an HTTP verb ends the invocation as `500 trap`.
+fn assert_trap(o: &Out, label: &str) {
+    assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "{label}: {}", o.text);
+    assert!(o.text.contains("\"trap\"") || o.text.contains("/trap"), "{label}: the problem code is trap: {}", o.text);
+    assert!(!o.text.contains("RAN_OK"), "{label}: the verb must not complete: {}", o.text);
+}
+
+fn assert_refused(o: &Out, label: &str) {
+    assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "{label}: {}", o.text);
+    assert!(o.text.contains("invalid-verb-response"), "{label}: {}", o.text);
+}
+
+/// Each cell runs on every storage backend, with the runner built or the cell failing/skipping.
+macro_rules! cell {
+    ($name:ident, |$st:ident, $tok:ident, $be:ident| $body:block) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            let Some(js) = runner() else { return };
+            for $be in backends() {
+                let $st = open($be.store.clone(), &js);
+                let $tok = token("alice");
+                let $be = $be.name;
+                $body
+            }
+        }
+    };
+}
+
+cell!(a_handle_return_sets_the_status_a_header_and_the_body, |st, tok, be| {
+    let route = http_action(&st, &tok, "", r#"function handle(i){ return {status: 201, headers: {Location: "/x"}, body: "ok"}; }"#).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::CREATED, "[{be}] {}", o.text);
+    assert_eq!(o.header("location"), Some("/x"), "[{be}] {:?}", o.headers);
+    assert!(o.text.contains("ok"), "[{be}] {}", o.text);
+});
+
+cell!(an_http_verb_with_no_handle_runs_invoke_and_its_return_is_a_body, |st, tok, be| {
+    let route = http_action(&st, &tok, "", r#"function invoke(i){ return {status: 201, note: "body"}; }"#).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] invoke's return is never read as a response: {}", o.text);
+    assert!(o.text.contains(r#""status":201"#) && o.text.contains("note"), "[{be}] {}", o.text);
+    // The setters still work from `invoke`.
+    let route = http_action(&st, &tok, "", r#"function invoke(i){ response.setStatus(202); return "kept"; }"#).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::ACCEPTED, "[{be}] {}", o.text);
+    assert!(o.text.contains("kept"), "[{be}] {}", o.text);
+});
+
+cell!(a_non_http_verb_with_a_function_named_handle_still_runs_invoke, |st, tok, be| {
+    // `handle` would be refused in frame mode 0x03; a verb deployed without `http=true` never reaches it.
+    let src = "function handle(i){ return {statusCode: 201}; } function invoke(i){ return 'from-invoke'; }";
+    let route = deploy(&st, &tok, "action", "", src, "t12n").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("from-invoke"), "[{be}] {}", o.text);
+    // A non-HTTP verb that only defines `handle` has no entry point.
+    let route = deploy(&st, &tok, "action", "", "function handle(i){ return {body: 'x'}; }", "t12n").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert!(!o.status.is_success(), "[{be}] handle is not an entry point without http=true: {}", o.text);
+    assert!(!o.text.contains("\"x\"") && !o.text.contains(">x<"), "[{be}] {}", o.text);
+});
+
+cell!(a_refused_set_status_answers_500_and_names_the_call, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ response.setStatus(401); return {body: 'unreached'}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] uncaught"));
+    assert!(o.text.contains("response.setStatus"), "[{be}] the detail names the JavaScript setter: {}", o.text);
+    assert!(!o.text.contains("unreached"), "[{be}] {}", o.text);
+    // A script that catches the refusal and carries on is still refused: the refusal is sticky.
+    let src = "function handle(i){ try { response.setStatus(401); } catch (e) {} return {status: 200, body: 'carried-on'}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] caught"));
+    // An integer outside the status range still reaches the host, so its refusal is sticky too.
+    let src = "function handle(i){ try { response.setStatus(600); } catch (e) {} return {body: 'carried-on'}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] caught 600"));
+    // The same call from `invoke`, the fallback entry.
+    let route = http_action(&st, &tok, "", "function invoke(i){ response.setStatus(401); return 'x'; }").await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] invoke"));
+    // The control: a status the kind admits is applied.
+    let route = http_action(&st, &tok, "", "function handle(i){ response.setStatus(404); return {body: 'gone'}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::NOT_FOUND, "[{be}] control: {}", o.text);
+});
+
+cell!(a_refused_header_setter_names_its_call, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ response.setHeader('X-Evil', '1'); }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] setHeader"));
+    assert!(o.text.contains("response.setHeader"), "[{be}] {}", o.text);
+    let route = http_action(&st, &tok, "", "function handle(i){ response.setContentType('text/html'); }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] setContentType (undeclared type)"));
+    assert!(o.text.contains("response.setContentType"), "[{be}] {}", o.text);
+    // A refused call that the script catches is still the answer, with the call named.
+    let src = "function handle(i){ try { response.setHeader('Set-Cookie', 'a=b'); } catch (e) {} return {body: 'x'}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] caught setHeader"));
+    assert!(o.header("set-cookie").is_none(), "[{be}] the refused cookie is never sent: {:?}", o.headers);
+});
+
+cell!(a_global_call_in_a_non_http_verb_traps, |st, tok, be| {
+    let calls = [
+        "request.method()",
+        "request.header('x-a')",
+        "response.setStatus(200)",
+        "response.setHeader('Location', '/x')",
+        "response.setContentType('text/plain')",
+    ];
+    for call in calls {
+        // A call, and a call the script catches: either way the invocation ends.
+        let plain = format!("function invoke(i){{ {call}; return 'RAN_OK'; }}");
+        let caught = format!("function invoke(i){{ try {{ {call}; }} catch (e) {{ return 'RAN_OK'; }} return 'RAN_OK'; }}");
+        for (label, src) in [("plain", plain), ("caught", caught)] {
+            let route = deploy(&st, &tok, "action", "", &src, "t12s").await;
+            let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+            assert_trap(&o, &format!("[{be}] {call} ({label}, action)"));
+            let name = call.split('(').next().unwrap_or(call);
+            assert!(o.text.contains(name) && o.text.contains("http=true") && !o.text.contains("backtrace"), "[{be}] {call}: the detail names the call and http=true: {}", o.text);
+            let route = deploy(&st, &tok, "function", "", &src, "t12s").await;
+            let o = get(&st, &tok, &route, &[("x-a", "alpha")]).await;
+            assert_trap(&o, &format!("[{be}] {call} ({label}, function)"));
+            assert!(!o.text.contains("alpha"), "[{be}] {call}: no request header value leaks: {}", o.text);
+        }
+    }
+});
+
+// The control: a plain verb that never touches either global is unaffected.
+cell!(a_non_http_verb_that_touches_neither_global_still_answers_200, |st, tok, be| {
+    let route = deploy(&st, &tok, "action", "", "function invoke(i){ return 'RAN_OK'; }", "t12u").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("RAN_OK"), "[{be}] {}", o.text);
+});
+
+cell!(a_returned_key_outside_the_three_is_refused_naming_it, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return {statusCode: 201}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] statusCode"));
+    assert!(o.text.contains("handle returned 'statusCode'; its keys are status, headers, body"), "[{be}] {}", o.text);
+});
+
+cell!(an_oversized_returned_key_gets_a_bounded_detail, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return { ['k'.repeat(1000000)]: 1 }; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] 1 MB key"));
+    assert!(o.text.len() < 1000, "[{be}] {} bytes", o.text.len());
+    assert!(o.text.contains("(unprintable key)"), "[{be}] {}", o.text);
+});
+
+cell!(a_returned_undefined_status_leaves_the_setters_status, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ response.setStatus(202); return {status: undefined, body: 'x'}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::ACCEPTED, "[{be}] {}", o.text);
+});
+
+cell!(the_key_check_runs_before_any_member_is_applied, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return {status: 401, statusCode: 1}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] stray key"));
+    assert!(o.text.contains("handle returned 'statusCode'"), "[{be}] {}", o.text);
+    assert!(!o.text.contains("response.setStatus(401)"), "[{be}] no setter ran before the key check: {}", o.text);
+});
+
+cell!(a_returned_value_that_is_not_an_object_is_refused_naming_its_type, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return 'just text'; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] string"));
+    assert!(o.text.contains("handle returned a string; return {status, headers, body}"), "[{be}] {}", o.text);
+    assert!(!o.text.contains("just text"), "[{be}] the verb's value is not echoed: {}", o.text);
+});
+
+cell!(a_handle_that_returns_undefined_keeps_what_the_setters_set, |st, tok, be| {
+    let src = "function handle(i){ response.setStatus(201); response.setHeader('Content-Language', 'en'); }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::CREATED, "[{be}] {}", o.text);
+    assert_eq!(o.header("content-language"), Some("en"), "[{be}] {:?}", o.headers);
+});
+
+cell!(a_returned_member_replaces_the_setter_value_and_an_absent_one_leaves_it, |st, tok, be| {
+    let src = "function handle(i){ response.setStatus(202); response.setHeader('Content-Language', 'en'); \
+               return {status: 201, headers: {'content-language': 'fr'}, body: 'b'}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::CREATED, "[{be}] a returned status replaces setStatus: {}", o.text);
+    assert_eq!(o.header("content-language"), Some("fr"), "[{be}] a returned header replaces setHeader: {:?}", o.headers);
+
+    let src = "function handle(i){ response.setStatus(202); response.setHeader('Content-Language', 'en'); return {body: 'only-body'}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::ACCEPTED, "[{be}] an absent status leaves setStatus: {}", o.text);
+    assert_eq!(o.header("content-language"), Some("en"), "[{be}] an absent headers member leaves setHeader: {:?}", o.headers);
+    assert!(o.text.contains("only-body"), "[{be}] {}", o.text);
+
+    // A returned headers object that omits a field the script set leaves that field.
+    let src = "function handle(i){ response.setHeader('Content-Language', 'en'); return {headers: {Location: '/z'}, status: 201}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.header("content-language"), Some("en"), "[{be}] {:?}", o.headers);
+    assert_eq!(o.header("location"), Some("/z"), "[{be}] {:?}", o.headers);
+});
+
+cell!(returned_header_names_match_case_insensitively, |st, tok, be| {
+    let src = "function handle(i){ return {status: 201, headers: {'LOCATION': '/up', 'content-LANGUAGE': 'de'}}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::CREATED, "[{be}] {}", o.text);
+    assert_eq!(o.header("location"), Some("/up"), "[{be}] {:?}", o.headers);
+    assert_eq!(o.header("content-language"), Some("de"), "[{be}] {:?}", o.headers);
+
+    // `content-type` in any case goes to the content-type setter: it must be a declared type.
+    let src = "function handle(i){ return {headers: {'Content-Type': 'text/plain'}, body: 'hello'}; }";
+    let route = http_action(&st, &tok, "&http_produces=text/plain", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.header("content-type").is_some_and(|c| c.starts_with("text/plain")), "[{be}] {:?}", o.headers);
+    let route = http_action(&st, &tok, "", src).await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] an undeclared returned content type"));
+});
+
+cell!(a_returned_header_a_setter_would_refuse_is_refused_the_same_way, |st, tok, be| {
+    for (label, status, name, value) in [
+        ("a field outside the allowlist", 200, "X-Evil", "1"),
+        ("a cookie", 200, "Set-Cookie", "a=b"),
+        ("a Location with a status that takes none", 200, "Location", "/x"),
+        ("a network-path Location", 201, "Location", "//evil.example/x"),
+        ("a control character in a value", 200, "Content-Language", "en\\r\\nX: y"),
+    ] {
+        let src = format!("function handle(i){{ return {{status: {status}, headers: {{'{name}': '{value}'}}, body: 'x'}}; }}");
+        let route = http_action(&st, &tok, "", &src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_refused(&o, &format!("[{be}] {label}"));
+        assert!(o.header("set-cookie").is_none() && o.header("x-evil").is_none(), "[{be}] {label}: {:?}", o.headers);
+    }
+    // The refused call's own field name is echoed (a short token), the value never is.
+    let route = http_action(&st, &tok, "", "function handle(i){ return {headers: {'X-Evil': 'secret-value'}}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert!(o.text.contains("X-Evil") && !o.text.contains("secret-value"), "[{be}] {}", o.text);
+});
+
+cell!(body_follows_the_return_rules_of_invoke, |st, tok, be| {
+    for (expr, want) in [("'plain text'", "plain text"), ("{a: 1}", r#"{"a":1}"#)] {
+        let route = http_action(&st, &tok, "", &format!("function handle(i){{ return {{body: {expr}}}; }}")).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_eq!(o.status, StatusCode::OK, "[{be}] {expr}: {}", o.text);
+        assert!(o.text.contains(want), "[{be}] {expr}: {}", o.text);
+    }
+    let route = http_action(&st, &tok, "", "function handle(i){ return {status: 204}; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::NO_CONTENT, "[{be}] no body member is an empty body: {}", o.text);
+    // The assembled response is checked as a whole: a 204 with a body is refused.
+    let route = http_action(&st, &tok, "", "function handle(i){ return {status: 204, body: 'x'}; }").await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] 204 with a body"));
+});
+
+cell!(a_top_level_binding_shadows_the_global_in_both_modes, |st, tok, be| {
+    // The control proves the globals exist, so a shadow that "works" is not just an absent global.
+    let probe = "function handle(i){ return {body: [typeof request.method, typeof response.setStatus].join(',')}; }";
+    let route = http_action(&st, &tok, "", probe).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert!(o.text.contains("function,function"), "[{be}] control: {}", o.text);
+
+    let src = "const response = {setStatus: 'mine'}; let request = 5; \
+               function handle(i){ return {body: typeof response.setStatus + ':' + request}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] mode 0x03: {}", o.text);
+    assert!(o.text.contains("string:5"), "[{be}] mode 0x03: {}", o.text);
+
+    let src = "const response = {setStatus: 'mine'}; let request = 5; function invoke(i){ return typeof response.setStatus + ':' + request; }";
+    let route = deploy(&st, &tok, "action", "", src, "t12n").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] mode 0x01: {}", o.text);
+    assert!(o.text.contains("string:5"), "[{be}] mode 0x01: {}", o.text);
+});
+
+cell!(request_method_is_the_root_frames_method_in_an_http_verb, |st, tok, be| {
+    let handle = "function handle(i){ return {body: 'm=' + request.method()}; }";
+    let invoke = "function invoke(i){ return 'm=' + request.method(); }";
+    for (label, src) in [("handle", handle), ("invoke", invoke)] {
+        let route = http_action(&st, &tok, "", src).await;
+        let o = post(&st, &tok, &route, &[]).await;
+        assert_eq!(o.status, StatusCode::OK, "[{be}] {label}: {}", o.text);
+        assert!(o.text.contains("m=POST"), "[{be}] {label}: {}", o.text);
+    }
+    let route = http_function(&st, &tok, "", "function handle(i){ return {body: 'm=' + request.method()}; }").await;
+    let o = get(&st, &tok, &route, &[]).await;
+    assert!(o.text.contains("m=GET"), "[{be}] function: {}", o.text);
+});
+
+cell!(request_method_and_header_work_in_an_http_verb, |st, tok, be| {
+    let q = "&request_headers=x-a";
+    let handle = "function handle(i){ return {body: request.method() + '|' + request.header('X-A')}; }";
+    let invoke = "function invoke(i){ return request.method() + '|' + request.header('x-a'); }";
+    for (label, src) in [("handle", handle), ("invoke", invoke)] {
+        let route = http_action(&st, &tok, q, src).await;
+        let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+        assert_eq!(o.status, StatusCode::OK, "[{be}] {label}: {}", o.text);
+        assert!(o.text.contains("POST|alpha"), "[{be}] {label}: {}", o.text);
+    }
+    let route = http_function(&st, &tok, q, "function handle(i){ return {body: request.method() + '|' + request.header('x-a')}; }").await;
+    let o = get(&st, &tok, &route, &[("x-a", "beta")]).await;
+    assert!(o.text.contains("GET|beta"), "[{be}] function: {}", o.text);
+
+    // A declared header the request does not carry is none, not an error.
+    let src = "function handle(i){ return {body: 'v=' + String(request.header('x-a') == null)}; }";
+    let route = http_action(&st, &tok, q, src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert!(o.text.contains("v=true"), "[{be}] {}", o.text);
+
+    // An undeclared name is an error that names the declaration.
+    let src = "function handle(i){ try { request.header('x-b'); return {body: 'leaked'}; } catch (e) { return {body: String(e.message)}; } }";
+    let route = http_action(&st, &tok, q, src).await;
+    let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
+    assert!(o.text.contains("request_headers") && !o.text.contains("leaked") && !o.text.contains("nope"), "[{be}] {}", o.text);
+});
+
+// An error the script lets escape is a guest-raised `invalid-input`, which the host answers 422.
+cell!(an_escaped_request_header_error_answers_422_naming_the_declaration, |st, tok, be| {
+    let route = http_action(&st, &tok, "&request_headers=x-a", "function handle(i){ request.header('x-b'); return {body: 'unreached'}; }").await;
+    let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
+    assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", o.text);
+    assert!(o.text.contains("request_headers") && !o.text.contains("unreached") && !o.text.contains("nope"), "[{be}] {}", o.text);
+});
+
+// The callee frame's own declaration decides: a plain function composed from an HTTP verb traps on its own
+// `request.method()`, and a plain verb composing an HTTP function traps on its own call while the callee's work.
+cell!(the_callee_frames_own_declaration_decides_the_trap, |st, tok, be| {
+    let plain_kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t12k").await;
+    let root_src = format!("function handle(i){{ return {{body: 'c=' + compose('{plain_kid}', '')}}; }}");
+    let root = http_action(&st, &tok, &format!("&calls={plain_kid}"), &root_src).await;
+    let o = post(&st, &tok, &root, &[]).await;
+    assert_trap(&o, &format!("[{be}] a plain callee's method()"));
+    assert!(!o.text.contains("c=GET") && !o.text.contains("c=POST"), "[{be}] the callee did not answer a method: {}", o.text);
+
+    let http_kid = http_function(&st, &tok, "", "function handle(i){ return {body: request.method()}; }").await;
+    let ok_root = deploy(&st, &tok, "action", &format!("&calls={http_kid}"), &format!("function invoke(i){{ return 'c=' + compose('{http_kid}', ''); }}"), "t12r").await;
+    let o = post(&st, &tok, &ok_root, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] control: a plain root composing an HTTP function that reads its own method: {}", o.text);
+    assert!(o.text.contains("c=GET"), "[{be}] control: {}", o.text);
+    let bad_root = deploy(&st, &tok, "action", &format!("&calls={http_kid}"), &format!("function invoke(i){{ var c = compose('{http_kid}', ''); return 'RAN_OK ' + request.method(); }}"), "t12q").await;
+    let o = post(&st, &tok, &bad_root, &[]).await;
+    assert_trap(&o, &format!("[{be}] the plain root's own call"));
+});
+
+// The control for the composition and hook cells: the root frame of the route entry reads the value.
+cell!(a_composed_child_declaring_the_same_name_reads_none_in_javascript, |st, tok, be| {
+    let q = "&request_headers=x-a";
+    let child_src = "function handle(i){ return {body: String(request.header('x-a'))}; } function invoke(i){ return String(request.header('x-a')); }";
+    let child = http_function(&st, &tok, q, child_src).await;
+    let parent_src = format!("function handle(i){{ return {{body: 'p=' + request.header('x-a') + ';c=' + compose('{child}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("{q}&calls={child}"), &parent_src).await;
+    let o = post(&st, &tok, &parent, &[("x-a", "alpha")]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("p=alpha"), "[{be}] control: the root frame reads the value: {}", o.text);
+    let tail = o.text.split(";c=").nth(1).unwrap_or_else(|| panic!("[{be}] the child answered: {}", o.text));
+    assert!(tail.contains("null") && !tail.contains("alpha"), "[{be}] the composed child reads none: {}", o.text);
+});
+
+// A hook that a write in an HTTP verb fires sees the synthetic request, never the triggering one.
+cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
+    let root = uniq("t15h").replace('-', "");
+    let log = format!("{root}log");
+    let q = "&request_headers=x-a&object=allow&exec=public";
+    let hook = format!(
+        "function invoke(i){{ var v; try {{ v = String(request.header('x-a')); }} catch (e) {{ v = 'ERR'; }} obj.setAt('{log}', 'seen', v); return 'ok'; }}"
+    );
+    // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
+    let wq = format!("{q}&wall_ms=30000");
+    let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{wq}");
+    let r = send(&st, "POST", &format!("/v1/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the hook: {}", r.text);
+    let src = format!("function handle(i){{ obj.setAt('{root}/w1', 'k', 'v'); return {{body: 'self=' + request.header('x-a')}}; }}");
+    let route = http_action(&st, &tok, &wq, &src).await;
+    let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("self=alpha"), "[{be}] control: the verb itself reads the value: {}", o.text);
+    let l = send(&st, "GET", &format!("/v1/{log}"), &tok, "application/json", Vec::new(), &[]).await;
+    assert_eq!(l.status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired): {}", l.text);
+    assert!(l.text.contains("null") && !l.text.contains("alpha") && !l.text.contains("ERR"), "[{be}] the hook read none: {}", l.text);
+});
+
+// ---- a trap ends only the trapping verb's invocation -----------------------------------------------------
+
+// The callee's own `request.method()` traps it, and the trap reaches the caller as a `trap` it can catch.
+cell!(a_calling_verb_catches_a_callees_trap, |st, tok, be| {
+    let kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t17k").await;
+    let src = format!(
+        "function invoke(i){{ var c; try {{ compose('{kid}', ''); c = 'returned'; }} catch (e) {{ c = String(e.message); }} return 'CAUGHT:' + c; }}"
+    );
+    let caller = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "t17a").await;
+    let o = post(&st, &tok, &caller, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] a caller that catches the callee's trap answers: {}", o.text);
+    assert!(o.text.contains("CAUGHT:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+    // The intercept: the same callee, run as the root, is the trap the caller caught.
+    let kid_route = deploy(&st, &tok, "action", "", "function invoke(i){ return request.method(); }", "t17r").await;
+    assert_trap(&post(&st, &tok, &kid_route, &[]).await, &format!("[{be}] the callee alone traps"));
+    // A caller that does not catch is the trap, so the catch above is what saved the invocation.
+    let src = format!("function invoke(i){{ return 'RAN_OK ' + compose('{kid}', ''); }}");
+    let bare = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "t17b").await;
+    assert_trap(&post(&st, &tok, &bare, &[]).await, &format!("[{be}] an uncaught callee trap"));
+});
+
+cell!(an_http_verb_catches_a_callees_trap, |st, tok, be| {
+    let kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t17k").await;
+    let src = format!("function handle(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return {{body: 'caught:' + String(e.message)}}; }} return {{body: 'returned'}}; }}");
+    let route = http_action(&st, &tok, &format!("&calls={kid}"), &src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("caught:") && o.text.contains("trap") && !o.text.contains("returned"), "[{be}] the caught code is trap: {}", o.text);
+});
+
+// The trap discards the callee's frame, never the caller's. The control callee makes the same write without the
+// call, so the missing `k` is the trap's discard and not a callee that never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_callee_trap_keeps_the_callers_writes() {
+    let Some(js) = runner() else { return };
+    for b in backends() {
+        for atomic in [false, true] {
+            let st = open_at(b.store.clone(), &js, atomic);
+            let tok = token("alice");
+            for (label, kid_src, want_k) in [
+                ("trapping callee", "function invoke(i){ obj.set('k', 'v'); return request.method(); }", false),
+                ("control callee", "function invoke(i){ obj.set('k', 'v'); return 'ok'; }", true),
+            ] {
+                let be = format!("{}/{}/{label}", b.name, if atomic { "atomic" } else { "default" });
+                let ns = uniq("t17w").replace('-', "");
+                let q = format!("verb={ns}/%7Bid%7D:kid&kind=action&lang=text/javascript&object=allow");
+                let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", kid_src.as_bytes().to_vec(), &[]).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the child: {}", r.text);
+                // The edge is the concrete object: `{id}` in a declared edge names a literal object.
+                let caller_src = format!(
+                    "function invoke(i){{ obj.set('mark', '1'); try {{ compose('{ns}/o1:kid', ''); }} catch (e) {{ return 'caught:' + String(e.message); }} return 'returned'; }}"
+                );
+                let q = format!("verb={ns}/%7Bid%7D:run&kind=action&lang=text/javascript&object=allow&calls={ns}/o1:kid");
+                let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", caller_src.into_bytes(), &[]).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the caller: {}", r.text);
+
+                let o = post(&st, &tok, &format!("{ns}/o1:run"), &[]).await;
+                assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+                if want_k {
+                    assert!(o.text.contains("returned"), "[{be}] control: the callee ran to completion: {}", o.text);
+                } else {
+                    assert!(o.text.contains("caught:") && o.text.contains("trap"), "[{be}] the callee trapped and the caller caught trap: {}", o.text);
+                }
+                let d = get(&st, &tok, &format!("{ns}/o1"), &[]).await;
+                assert_eq!(d.status, StatusCode::OK, "[{be}] the object exists: {}", d.text);
+                assert!(d.text.contains("mark"), "[{be}] the caller's write survived: {}", d.text);
+                assert_eq!(d.text.contains("\"k\""), want_k, "[{be}] the callee's write: {}", d.text);
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! `restactd healthcheck` (restact#505): one GET against the address in `RESTACT_BIND`, with an
+//! `restactd healthcheck` (restact#505): one GET against the address in `RESTACT_PROBE_BIND` when it names one, else `RESTACT_BIND`, with an
 //! unspecified address mapped to loopback.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -17,21 +17,21 @@ fn usage(msg: String) -> Failure {
     Failure { code: 2, msg }
 }
 
-/// The addresses to probe for a `RESTACT_BIND` value, in the order the server's own bind tries
+/// The addresses to probe for a `var` (`RESTACT_PROBE_BIND` or `RESTACT_BIND`) value, in the order the server's own bind tries
 /// them: the value is resolved with `ToSocketAddrs`, like `TcpListener::bind` does, so a host name
 /// such as `localhost` yields every address it resolves to. An unspecified address maps to the
 /// loopback of its family, an IP literal is kept as given, port 0 (the OS picks a port, so none is
 /// knowable) is refused, and so is a value that does not resolve.
-fn targets(bind: &str) -> Result<Vec<SocketAddr>, Failure> {
+fn targets(var: &str, bind: &str) -> Result<Vec<SocketAddr>, Failure> {
     let resolved: Vec<SocketAddr> = bind
         .to_socket_addrs()
-        .map_err(|e| usage(format!("RESTACT_BIND {bind:?} does not resolve to an address and port: {e}")))?
+        .map_err(|e| usage(format!("{var} {bind:?} does not resolve to an address and port: {e}")))?
         .collect();
     if resolved.is_empty() {
-        return Err(usage(format!("RESTACT_BIND {bind:?} resolves to no address")));
+        return Err(usage(format!("{var} {bind:?} resolves to no address")));
     }
     if resolved.iter().any(|a| a.port() == 0) {
-        return Err(usage("RESTACT_BIND has port 0, so the port to probe is not known".into()));
+        return Err(usage(format!("{var} has port 0, so the port to probe is not known")));
     }
     Ok(resolved
         .into_iter()
@@ -139,8 +139,8 @@ fn first_connection_by(
 }
 
 /// Probe `/healthz`, or `/readyz` when `ready`, at the addresses `bind` names.
-pub(super) fn run(bind: &str, ready: bool, timeout: Duration) -> Result<(), Failure> {
-    run_with(bind, timeout, targets, |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left))
+pub(super) fn run(var: &'static str, bind: &str, ready: bool, timeout: Duration) -> Result<(), Failure> {
+    run_with(var, bind, timeout, move |b| targets(var, b), |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left))
 }
 
 /// `run` with the resolver and the probe injected. The deadline starts before resolution, and the
@@ -148,6 +148,7 @@ pub(super) fn run(bind: &str, ready: bool, timeout: Duration) -> Result<(), Fail
 /// finish in time is exit 1 (the host cannot be told apart from a dead one), a resolver error
 /// stays exit 2.
 fn run_with(
+    var: &str,
     bind: &str,
     timeout: Duration,
     resolve: impl FnOnce(&str) -> Result<Vec<SocketAddr>, Failure> + Send + 'static,
@@ -166,10 +167,10 @@ fn run_with(
     let addrs = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(r) => r?,
         Err(RecvTimeoutError::Timeout) => {
-            return Err(Failure { code: 1, msg: format!("timed out resolving RESTACT_BIND {bind:?}") })
+            return Err(Failure { code: 1, msg: format!("timed out resolving {var} {bind:?}") })
         }
         Err(RecvTimeoutError::Disconnected) => {
-            return Err(Failure { code: 1, msg: format!("the resolver thread for RESTACT_BIND {bind:?} ended without an answer") })
+            return Err(Failure { code: 1, msg: format!("the resolver thread for {var} {bind:?} ended without an answer") })
         }
     };
     first_connection_by(deadline, addrs, try_addr)
@@ -181,7 +182,7 @@ mod tests {
     use std::net::SocketAddr;
 
     fn strs(bind: &str) -> Vec<String> {
-        targets(bind).unwrap().iter().map(ToString::to_string).collect()
+        targets("RESTACT_BIND", bind).unwrap().iter().map(ToString::to_string).collect()
     }
 
     #[test]
@@ -189,14 +190,14 @@ mod tests {
         assert_eq!(strs("0.0.0.0:8080"), ["127.0.0.1:8080"]);
         assert_eq!(strs("[::]:8080"), ["[::1]:8080"]);
         assert_eq!(strs("10.1.2.3:9"), ["10.1.2.3:9"]);
-        assert_eq!(targets("127.0.0.1:0").err().unwrap().code, 2);
-        assert_eq!(targets("not-an-address").err().unwrap().code, 2);
-        assert_eq!(targets("host.invalid:80").err().unwrap().code, 2);
+        assert_eq!(targets("RESTACT_BIND", "127.0.0.1:0").err().unwrap().code, 2);
+        assert_eq!(targets("RESTACT_BIND", "not-an-address").err().unwrap().code, 2);
+        assert_eq!(targets("RESTACT_BIND", "host.invalid:80").err().unwrap().code, 2);
     }
 
     #[test]
     fn localhost_yields_every_loopback_address_it_resolves_to() {
-        let got = targets("localhost:8080").unwrap();
+        let got = targets("RESTACT_BIND", "localhost:8080").unwrap();
         assert!(!got.is_empty());
         let want: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs("localhost:8080").unwrap().collect();
         assert_eq!(got, want, "every address localhost resolves to, in resolver order");
@@ -263,6 +264,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
         let r = run_with(
+            "RESTACT_BIND",
             "slow:1",
             Duration::from_millis(200),
             |_| {
@@ -278,6 +280,7 @@ mod tests {
     #[test]
     fn a_resolver_error_is_exit_2() {
         let r = run_with(
+            "RESTACT_BIND",
             "bad",
             T,
             |_| Err(Failure { code: 2, msg: "no".into() }),

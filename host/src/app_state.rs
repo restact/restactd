@@ -3,7 +3,7 @@
 //! `AppState` is the axum shared state: the execution backend (behind the
 //! `Executor` seam), the optional JWT secret, and the `SharedState` handle behind
 //! which the idempotency cache + async-operations table live (ADR-0050).
-//! `BoundedMap` is the FIFO-evicting map that backs the in-process `SharedState`,
+//! `BoundedMap` is the size-bounded map (largest-holder eviction, ADR-0022 #6) that backs the in-process `SharedState`,
 //! keeping those two attacker-influenced tables from growing without bound
 //! (SEC-M1). Fields/methods are `pub(crate)` so the sibling HTTP handler modules
 //! (`discovery`, `management`, `invoke`, `data_plane`) and the dispatcher can
@@ -17,9 +17,9 @@ use crate::coordinator::Coordinator;
 use crate::executors::Executor;
 use crate::shared_state::SharedState;
 
-/// A size-bounded map with FIFO eviction: inserting a new key past `cap` evicts
-/// the oldest. Keeps the idempotency cache and operations table from growing
-/// without limit. Updating an existing key does not change its eviction order.
+/// A size-bounded map: inserting a new key at `cap` evicts an entry the caller allows, from the
+/// owner holding the most (`insert_evicting_fair`). Keeps the idempotency cache and operations
+/// table from growing without limit. Updating an existing key does not change its eviction order.
 pub(crate) struct BoundedMap<V> {
     cap: usize,
     map: HashMap<String, V>,
@@ -40,49 +40,58 @@ impl<V> BoundedMap<V> {
     pub(crate) fn get_mut(&mut self, k: &str) -> Option<&mut V> {
         self.map.get_mut(k)
     }
-    pub(crate) fn insert(&mut self, k: String, v: V) {
+    /// Insert `k`; at `cap` evict the oldest evictable entry of the owner holding the most of
+    /// them (ADR-0022 #6). `owner` reads an entry's owner. Nothing evictable drops the insert, so
+    /// the map never exceeds `cap`; callers gate on `count_non_evictable` to refuse new work.
+    /// Counted by a scan under the caller's lock, not a second structure kept in step.
+    pub(crate) fn insert_evicting_fair(
+        &mut self,
+        k: String,
+        v: V,
+        can_evict: impl Fn(&V) -> bool,
+        owner: for<'a> fn(&'a str) -> &'a str,
+    ) {
+        self.insert_evicting_fair_by(k, v, can_evict, |kk, _| owner(kk));
+    }
+    /// `insert_evicting_fair` for an owner stored in the value rather than the key.
+    pub(crate) fn insert_evicting_fair_by(
+        &mut self,
+        k: String,
+        v: V,
+        can_evict: impl Fn(&V) -> bool,
+        owner: impl for<'a> Fn(&'a str, &'a V) -> &'a str,
+    ) {
         if !self.map.contains_key(&k) {
-            self.order.push_back(k.clone());
-            while self.order.len() > self.cap {
-                if let Some(old) = self.order.pop_front() {
+            // A key left in `order` without a map entry would skew the length check.
+            if self.order.len() != self.map.len() {
+                self.order.retain(|kk| self.map.contains_key(kk));
+            }
+            if self.order.len() >= self.cap {
+                // owner -> (evictable count, position of its oldest evictable entry)
+                let mut held: HashMap<&str, (usize, usize)> = HashMap::new();
+                for (pos, kk) in self.order.iter().enumerate() {
+                    let Some(v0) = self.map.get(kk) else { continue };
+                    if can_evict(v0) {
+                        held.entry(owner(kk, v0)).or_insert((0, pos)).0 += 1;
+                    }
+                }
+                let Some(pos) = held
+                    .values()
+                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+                    .map(|&(_, pos)| pos)
+                else {
+                    return;
+                };
+                if let Some(old) = self.order.remove(pos) {
                     self.map.remove(&old);
                 }
             }
-        }
-        self.map.insert(k, v);
-    }
-    /// Like `insert`, but when over `cap` evicts the oldest entry for which
-    /// `can_evict` is true rather than the oldest outright (MOD-C5: never evict a
-    /// still-RUNNING async operation, whose result would then be lost when the
-    /// worker later finds its entry gone). If nothing is evictable the map briefly
-    /// exceeds `cap`; callers that can produce unboundedly many non-evictable
-    /// entries (e.g. `start_async`) MUST gate on `count_non_evictable` first so the
-    /// over-cap window stays bounded.
-    pub(crate) fn insert_evicting(&mut self, k: String, v: V, can_evict: impl Fn(&V) -> bool) {
-        if !self.map.contains_key(&k) {
             self.order.push_back(k.clone());
-            while self.order.len() > self.cap {
-                let victim = self
-                    .order
-                    .iter()
-                    .position(|kk| self.map.get(kk).map(&can_evict).unwrap_or(true));
-                match victim {
-                    Some(pos) => {
-                        if let Some(old) = self.order.remove(pos) {
-                            self.map.remove(&old);
-                        }
-                    }
-                    None => break, // all in-flight — keep over cap rather than drop a running op
-                }
-            }
         }
         self.map.insert(k, v);
     }
-    /// Count the entries `insert_evicting` may NOT drop (i.e. `can_evict` is false).
-    /// `start_async` consults this to refuse new work once the table is already
-    /// saturated with non-evictable (in-flight) operations, so a flood of slow async
-    /// actions can't grow the table without bound (MOD-C5) — the case where
-    /// `insert_evicting` would otherwise keep the map over `cap`.
+    /// Count the entries eviction may NOT drop (`can_evict` false). `start_async` refuses new
+    /// work once the table is saturated with in-flight operations (MOD-C5).
     pub(crate) fn count_non_evictable(&self, can_evict: impl Fn(&V) -> bool) -> usize {
         self.map.values().filter(|v| !can_evict(v)).count()
     }
@@ -119,6 +128,8 @@ pub(crate) struct AppState {
     pub(crate) exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
     pub(crate) jwt_secret: Option<Vec<u8>>,
+    /// `RESTACT_JWT_MAX_TTL_SECS`: the longest remaining lifetime an HS256 token may carry; `None` is no cap.
+    pub(crate) jwt_max_ttl: Option<u64>,
     /// Names of the trusted forwarded-identity headers a perimeter proxy sets;
     /// consulted ahead of the bearer path. Off unless `subject_header` is set
     /// (ADR-0026 Phase 1).
@@ -277,14 +288,36 @@ pub(crate) struct AppState {
     /// (`egress::egress_from_env`, whose interlock is fatal at boot rather than
     /// discovered on first use), so a parallel test can't flip it mid-flight.
     pub(crate) egress: Option<std::sync::Arc<crate::egress::EgressConfig>>,
+    /// The HTTP-verb switches, present exactly when `RESTACT_VERB_HTTP_HANDLERS` is on (ADR-0161 D1).
+    pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
     /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
     /// is configured. The SAME handle `serve()` wired into the engine, held here
-    /// so ADR-0094's splice — `resolve()`'s first and only caller — can reach it
+    /// so ADR-0094's splice, the deploy-time verify check and the webhook key cache — `resolve()`'s callers — can reach it
     /// from the server process WITHOUT a value-returning method on the
     /// `Executor` seam. Present only in the parent: an `AppState` exists only
     /// where the HTTP plane is served, which is exactly D2.2's "one execution
     /// locus" for a credentialed call.
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
+    /// The webhook verify-key cache over `secrets_backend` (ADR-0161 D17); `None` with no backend.
+    pub(crate) webhook_keys: Option<std::sync::Arc<crate::http_verb::webhook::keys::KeyCache>>,
+    /// restact#1026: the per-principal in-flight wasm cap.
+    pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
+    /// ADR-0175: the bound on concurrent blocking store reads (listings, `?meta`, discovery, `/openapi.json`,
+    /// `:verb` property reads, event subscribes, a webhook delivery's pre-signature reads, the facet's list tools).
+    pub(crate) read_limiter: std::sync::Arc<crate::read_limiter::ReadLimiter>,
+    /// The per-node byte budget for buffered request bodies (ADR-0165); `None` is off.
+    pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
+    /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
+    pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
+    /// The store ping `/readyz` probes share while one runs (ADR-0170 D6).
+    pub(crate) ready_ping: std::sync::Mutex<Option<ReadyPing>>,
+}
+
+/// One store ping, awaited by every concurrent readiness probe until `done`. `Err(None)` is a ping task
+/// that failed to run.
+pub(crate) struct ReadyPing {
+    pub(crate) done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) result: futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
 }
 
 impl AppState {
@@ -314,6 +347,18 @@ impl AppState {
     pub(crate) fn is_anonymous_under_auth(&self, principal: &crate::Principal) -> bool {
         principal.is_anonymous() && self.auth_configured()
     }
+
+    /// Take a blocking-read permit for the authenticated `principal` (ADR-0175). The anonymous class comes
+    /// from `is_anonymous_under_auth` (an open stream takes it once at its subscribe), from the principal and
+    /// never from a header.
+    #[allow(clippy::result_large_err)] // the refusal is the response the handler returns as is
+    pub(crate) async fn acquire_read(
+        &self,
+        principal: &crate::Principal,
+        instance: &str,
+    ) -> Result<crate::read_limiter::ReadPermit, axum::response::Response> {
+        self.read_limiter.acquire(self.is_anonymous_under_auth(principal), instance).await
+    }
 }
 
 #[cfg(test)]
@@ -325,9 +370,9 @@ mod tests {
         // SEC-M1/PERF-H1: the cache is bounded; past `cap` the oldest entry is
         // evicted so an attacker can't grow it without limit.
         let mut m: BoundedMap<i32> = BoundedMap::new(2);
-        m.insert("a".into(), 1);
-        m.insert("b".into(), 2);
-        m.insert("c".into(), 3); // evicts "a" (first inserted)
+        m.insert_evicting_fair("a".into(), 1, |_| true, one);
+        m.insert_evicting_fair("b".into(), 2, |_| true, one);
+        m.insert_evicting_fair("c".into(), 3, |_| true, one); // evicts "a" (first inserted)
         assert!(m.get("a").is_none());
         assert_eq!(m.get("b"), Some(&2));
         assert_eq!(m.get("c"), Some(&3));
@@ -336,9 +381,9 @@ mod tests {
     #[test]
     fn bounded_map_updates_in_place_without_growing() {
         let mut m: BoundedMap<i32> = BoundedMap::new(2);
-        m.insert("a".into(), 1);
-        m.insert("b".into(), 2);
-        m.insert("a".into(), 10); // update existing key: no new slot consumed
+        m.insert_evicting_fair("a".into(), 1, |_| true, one);
+        m.insert_evicting_fair("b".into(), 2, |_| true, one);
+        m.insert_evicting_fair("a".into(), 10, |_| true, one); // update existing key: no new slot consumed
         assert_eq!(m.get("a"), Some(&10));
         assert_eq!(m.get("b"), Some(&2));
         // get_mut mutates in place (the operations table path)
@@ -347,13 +392,13 @@ mod tests {
     }
 
     #[test]
-    fn insert_evicting_never_drops_a_non_evictable_entry() {
+    fn fair_eviction_never_drops_a_non_evictable_entry() {
         // MOD-C5: at cap, evict the oldest EVICTABLE entry (here `true` = a settled
         // op), never a still-running one — even when the running one is older.
         let mut m: BoundedMap<bool> = BoundedMap::new(2);
-        m.insert_evicting("running".into(), false, |&done| done); // oldest, NOT evictable
-        m.insert_evicting("done1".into(), true, |&done| done);
-        m.insert_evicting("done2".into(), true, |&done| done); // over cap → evict done1, not running
+        m.insert_evicting_fair("running".into(), false, |&done| done, one); // oldest, NOT evictable
+        m.insert_evicting_fair("done1".into(), true, |&done| done, one);
+        m.insert_evicting_fair("done2".into(), true, |&done| done, one); // over cap → evict done1, not running
         assert_eq!(
             m.get("running"),
             Some(&false),
@@ -366,15 +411,68 @@ mod tests {
         assert_eq!(m.get("done2"), Some(&true));
     }
 
+    fn one(_: &str) -> &str {
+        ""
+    }
+
+    fn prefix(k: &str) -> &str {
+        k.split(':').next().unwrap_or(k)
+    }
+
+    #[test]
+    fn fair_eviction_keeps_a_non_evictable_entry_even_as_its_largest_owners_oldest() {
+        // `a` holds the most entries and `a1` is its oldest, but `a1` is in flight: the victim
+        // is `a`'s oldest EVICTABLE entry.
+        let mut m: BoundedMap<bool> = BoundedMap::new(4);
+        m.insert_evicting_fair("a:1".into(), false, |&done| done, prefix);
+        m.insert_evicting_fair("a:2".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("a:3".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("b:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("b:2".into(), true, |&done| done, prefix);
+        assert_eq!(m.get("a:1"), Some(&false), "an in-flight entry is never evicted");
+        assert!(m.get("a:2").is_none(), "the largest owner's oldest evictable entry goes");
+        assert_eq!(m.get("a:3"), Some(&true));
+        assert_eq!(m.get("b:1"), Some(&true));
+        assert_eq!(m.get("b:2"), Some(&true));
+    }
+
+    #[test]
+    fn fair_eviction_breaks_a_tie_by_the_older_oldest_entry() {
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting_fair("b:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("a:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("c:1".into(), true, |&done| done, prefix);
+        assert!(m.get("b:1").is_none(), "equal counts: the owner with the older entry pays");
+        assert_eq!(m.get("a:1"), Some(&true));
+        assert_eq!(m.get("c:1"), Some(&true));
+        // The same with the insertion order swapped, so the answer is not a fixed owner name.
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting_fair("a:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("b:1".into(), true, |&done| done, prefix);
+        m.insert_evicting_fair("c:1".into(), true, |&done| done, prefix);
+        assert!(m.get("a:1").is_none());
+        assert_eq!(m.get("b:1"), Some(&true));
+    }
+
+    #[test]
+    fn fair_eviction_with_nothing_evictable_drops_the_insert() {
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting_fair("a:1".into(), false, |&done| done, prefix);
+        m.insert_evicting_fair("b:1".into(), false, |&done| done, prefix);
+        m.insert_evicting_fair("c:1".into(), true, |&done| done, prefix);
+        assert!(m.get("c:1").is_none(), "the insert is dropped, not traded for an in-flight entry");
+        assert_eq!(m.get("a:1"), Some(&false));
+        assert_eq!(m.get("b:1"), Some(&false));
+    }
+
     #[test]
     fn count_non_evictable_tracks_in_flight_entries() {
         // MOD-C5: `start_async` gates on this so a flood of in-flight (non-evictable)
-        // ops can't grow the table past `cap` — the over-cap window `insert_evicting`
-        // would otherwise allow.
+        // ops can't grow the table past `cap` — the over-cap window.
         let mut m: BoundedMap<bool> = BoundedMap::new(8);
-        m.insert_evicting("a".into(), false, |&done| done); // in-flight
-        m.insert_evicting("b".into(), false, |&done| done); // in-flight
-        m.insert_evicting("c".into(), true, |&done| done); // settled
+        m.insert_evicting_fair("a".into(), false, |&done| done, one); // in-flight
+        m.insert_evicting_fair("b".into(), false, |&done| done, one); // in-flight
+        m.insert_evicting_fair("c".into(), true, |&done| done, one); // settled
         assert_eq!(
             m.count_non_evictable(|&done| done),
             2,
@@ -388,12 +486,25 @@ mod tests {
     #[test]
     fn bounded_map_eviction_is_by_first_insertion_order() {
         let mut m: BoundedMap<i32> = BoundedMap::new(2);
-        m.insert("a".into(), 1);
-        m.insert("b".into(), 2);
-        m.insert("a".into(), 10); // update does not refresh insertion order
-        m.insert("c".into(), 3); // evicts "a" (oldest by first insertion)
+        m.insert_evicting_fair("a".into(), 1, |_| true, one);
+        m.insert_evicting_fair("b".into(), 2, |_| true, one);
+        m.insert_evicting_fair("a".into(), 10, |_| true, one); // update does not refresh insertion order
+        m.insert_evicting_fair("c".into(), 3, |_| true, one); // evicts "a" (oldest by first insertion)
         assert!(m.get("a").is_none());
         assert_eq!(m.get("c"), Some(&3));
+    }
+
+    /// The key being inserted is never its own eviction victim: with every other entry held,
+    /// the map and its order list must stay the same size and within the cap.
+    #[test]
+    fn fair_eviction_never_evicts_the_key_it_inserts() {
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting_fair("held-1".into(), false, |settled| *settled, one);
+        m.insert_evicting_fair("held-2".into(), false, |settled| *settled, one);
+        m.insert_evicting_fair("new".into(), true, |settled| *settled, one);
+        assert_eq!(m.map.len(), m.order.len(), "a map entry is missing from the eviction order");
+        assert!(m.map.len() <= 2, "the map grew past its cap: {}", m.map.len());
+        assert!(m.get("held-1").is_some() && m.get("held-2").is_some(), "a held entry was evicted");
     }
 }
 

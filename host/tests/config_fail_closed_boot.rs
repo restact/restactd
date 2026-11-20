@@ -313,7 +313,8 @@ fn a_falsy_egress_loopback_switch_does_not_acknowledge() {
 fn a_loose_page_token_key_file_refuses_boot() {
     use std::os::unix::fs::PermissionsExt;
     let data = private_tempdir::private_tempdir();
-    let key = data.path().join("page-token.key");
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    let key = data.path().join("store").join("page-token.key");
     std::fs::write(&key, [0x42u8; 32]).expect("write key");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
 
@@ -361,7 +362,7 @@ fn a_clean_boot_creates_the_page_token_key_and_never_logs_it() {
     let _ = r1.join();
     let _ = r2.join();
 
-    let path = data.path().join("page-token.key");
+    let path = data.path().join("store").join("page-token.key");
     let md = std::fs::metadata(&path).expect("the server creates page-token.key at first boot");
     assert_eq!(md.len(), 32, "exactly 32 bytes");
     assert_eq!(md.mode() & 0o777, 0o600, "mode 0600");

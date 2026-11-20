@@ -7,12 +7,25 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
+/// without them refuses to start.
+const WASI_CAP_ENV: [(&str, &str); 6] = [
+    ("RESTACT_WASI_MAX_RANDOM_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_HANDLES", "10000"),
+    ("RESTACT_WASI_MAX_POLL_LIST", "10000"),
+    ("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
+    ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
+];
+
 fn worker(guard: Option<&str>) -> std::process::Output {
     let dir = std::env::temp_dir().join(format!("restact-anc-worker-{}-{}", std::process::id(), guard.unwrap_or("none")));
     std::fs::create_dir_all(&dir).expect("data dir");
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
+        .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", &dir)
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_ANCESTRY_GUARD");

@@ -1,6 +1,6 @@
 # Errors and status codes
 
-restactd reports errors as RFC 9457 problem documents with two extension members, `restact_code` and `restact_verb`. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on.
+restactd reports errors as RFC 9457 problem documents with two extension members, `restact_code` and `restact_verb`. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/stackumi/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
 
 ## Response shape
 
@@ -26,36 +26,72 @@ content-type: application/problem+json
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
 
-Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408` or a compute-budget `429` carries `Retry-After: 1`, an advisory number of seconds. A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap or the storage quota).
+Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408`, a compute-budget `429`, a `429` for a full anonymous share, a `429` for a caller's own schedule or subscription writes in progress or a `503` for a full request-body or response budget carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry (a first use of a stored component still compiling at the request deadline is one). A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
 
-A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document.
+A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document. A body over a size limit is the exception: on the REST routes it is always a `413` problem document.
+
+A `414` or `431` has no body at all, and a node at its connection cap resets a new connection before it answers, so a client sees a connection error and no status. See [Request line and header limits](../http-api.md#request-line-and-header-limits).
 
 ## Status codes
 
 | Status | When | Typical `restact_code` |
 |---|---|---|
-| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
+| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export, or one that uses a refused WebAssembly feature, or one that compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows, or declares a component-typed import), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `Idempotency-Key` header over 255 bytes, not printable ASCII, or sent more than once, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
 | `401` | The request needs authentication and has none, or the bearer token is invalid. Once any authentication is configured, an anonymous caller cannot deploy or write. | `unauthorized` |
-| `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused, the verb did not declare the call it made, an upload imports a capability that is not granted or that the host does not provide, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. | `forbidden`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
+| `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused (the detail never names the caller, so a verb cannot learn a subject from a refusal; `set-subject` for an anonymous caller is "the anonymous caller has no subject to write"; on a host with pairwise subjects it is also refused when the caller's credential lacks the `identity:disclose` scope), the verb did not declare the call it made, a call goes over an edge recorded as a function call to a verb that is now an action (until the caller is deployed again), an upload imports a capability that is not granted or that the host does not provide, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. A delivery to a verb that verifies webhook signatures (`verify`) is also `403` `signature-invalid` when a header field is missing, malformed or outside the time window, or the signature does not match; the detail ends in one reason and the response has no `WWW-Authenticate`. | `forbidden`, `signature-invalid`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
 | `404` | No verb, object, property, operation or route matches. A route that resolves to no verb is `verb-not-deployed`. | `not-found`, `verb-not-deployed` |
 | `405` | The method does not fit the verb: `POST` to a function, `GET` to an action, or any other method on a verb route. | `method-not-allowed` |
-| `408` | The call ran past its wall-clock limit, or the request timed out. | `timeout` |
-| `409` | A conflict with current state: an `Idempotency-Key` that is still in progress, a write to a `final` property that is already set, a verb deployed on an object that does not exist under strict object binding, a write that would create an object above one another principal owns, or a clash with the verb already deployed. | `conflict`, `property-final`, `object-binding`, `ancestor-claim` |
+| `408` | The request body did not arrive before the body deadline. | `timeout` |
+| `409` | A conflict with current state: an `Idempotency-Key` that is still in progress, a write to a `final` property that is already set, a verb deployed on an object that does not exist under strict object binding, a write that would create an object above one another principal owns, or a clash with the verb already deployed. A signed webhook delivery whose first copy is still running is `409` `conflict` too. | `conflict`, `property-final`, `object-binding`, `ancestor-claim` |
 | `412` | A precondition failed: the `ETag` in `If-Match` is stale, or `If-None-Match: *` found the resource already exists. | `precondition-failed` |
-| `413` | The input is over a size limit: a module over 10 MiB, an object or value over the per-object cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `module-too-large`, `object-too-large` |
+| `413` | The input is over a size limit: a request body or module over its size cap (a module is over 10 MiB), an object or value over the per-object cap, the set of objects one invocation writes over its cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `payload-too-large`, `object-too-large` |
+| `414` | The request target (path and query) is over 64 KiB. The response has no body, and a proxy in front can answer it at a lower limit. A verb deploy sends its metadata in the query, so large schemas, a description or `calls` can reach it; `?input=` on a function call counts too. | none |
 | `415` | The upload names a source language the host has no runtime for, or, on a path no `:update` accessor serves, a non-empty data-plane `PUT` body carries no usable `Content-Type` (none, blank, or not a single `type/subtype`, or has a comma anywhere in it); more than one `Content-Type` line is refused whatever the body. | `unsupported-language`, `invalid-input` |
 | `422` | The input is understood but refused: uploaded source that fails its syntax check, or an error a verb returns for bad input. A guest error with an unrecognised code also maps here. | `invalid-source`, `invalid-input`, `script-error` |
-| `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or the concurrency cap of a mediated outbound call. | `cpu-budget`, `quota`, `quota-exceeded`, `egress-busy` |
-| `500` | The host or the verb failed in a way the caller did not cause: a trap, a script runtime fault, a store write error, a host-side failure while serving the request, or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `script-runtime`, `script-frame`, `store-error`, `host-error`, `internal`, `verb-unlinkable` |
-| `501` | The host does not support something the request needs, such as a feature that is switched off. | `unsupported-feature`, `unsupported-consistency` |
+| `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, a registration cap, an owner's webhook account (the detail names it), more than eight of one caller's component compiles already waiting for a slot (anonymous callers share one queue), or, under authentication, the share of request slots or request-body bytes that unauthenticated callers may hold. | `cpu-budget`, `quota` |
+| `431` | The request line plus headers are over 128 KiB, or there are more than 100 header fields. The response has no body and the connection closes. A proxy in front can answer it at a lower limit. | none |
+| `500` | The host or the verb failed in a way the caller did not cause: a trap, a binary value whose stored bytes are missing or corrupt, a host-side failure that is not the store while serving the request (a failed task, no source of randomness), a script runner that fails (including while validating an upload, for a reason other than a syntax error or the parse exhausting its limits), a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed; the verb stays listed, so redeploy it against this host or delete it), or a stored component whose first use could not be compiled within this host's compile limits (detail "the stored component could not be compiled within this host's compile limits"; the limits were lowered or the host was upgraded since the deploy, and a repeat answers the same for ten minutes without compiling again). An HTTP verb whose response breaks a rule (a refused status, header field, `Location` or content type, or a `handle` return that is not `{status, headers, body}`) also answers `500`; the detail names the rule, never the value, and no guest can raise the code. | `trap`, `internal`, `verb-unlinkable`, `invalid-verb-response` |
+| `501` | The host does not support something the request needs, such as a feature that is switched off, or a token issuer that is not configured. | `unsupported-feature`, `unsupported-consistency` |
 | `502` | An outbound call or model completion reached an upstream that failed or redirected. | `egress-upstream-error`, `egress-redirect-refused`, `llm-upstream-error` |
-| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), or a feature needs configuration that is missing, such as a token issuer. | `unavailable` |
+| `503` | The host cannot serve the request now: the store is unreachable (including on an ancestor read for an inherited value or a governing policy) or refuses a write, too many asynchronous operations or event subscriptions are open, a server-wide capacity such as the outbound-call concurrency cap, the request-body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES`) is full (a body-bearing request, refused before anything was done; `Retry-After: 1`), the blocking-read limit (`RESTACT_MAX_BLOCKING_READS`) stays full for 1 s (a listing, `?meta`, `:verb` property read, discovery, `/openapi.json`, event-subscribe read, schedule or subscription list or item read, or schedule or subscription create, refused before the read; `Retry-After: 1`), or the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`) cannot hold a `GET` or `OPTIONS` reply over 64 KiB (nothing was done; `Retry-After: 1`; any other method waits for room, and a wait past the request deadline is a `504`), an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), a component deploy that found no compile slot free in time or whose compile child was killed by the system (`Retry-After: 1`, detail "the host is busy compiling; retry later"), a code replace, rollback or policy write that found the verb changed between its compile and its commit (`Retry-After: 1`, detail "the verb changed while this write was being prepared; retry"; the write changed nothing), an operator reset that found no compile slot free within one compile backstop (`Retry-After: 1`, detail "the host is busy compiling; the reset changed nothing; run it again"), a stored component whose first use needs more CPU time than this host allows or finds no compile slot free in time (`Retry-After`: the seconds a remembered refusal has left, else 1), or a stored object's governing policy cannot be resolved (a non-string `$owner`, an unparseable own `$policy`); a verb's bound write gets code `unavailable`. A signed webhook delivery answers it, with `Retry-After: 1`, when the host could not confirm the key, its binding or the owner's read right (one answer for every cause). A full replay guard is `503` `unavailable` too, with no `Retry-After` and a detail naming the variable to raise. A verb write on PostgreSQL also answers it when the stored verb cannot be loaded on this node, in which case the detail says an operator must repair it and no retry will help. | `unavailable` |
+| `504` | The call ran past its wall-clock limit, or the request ran past the request deadline. | `timeout` |
 | `507` | The call exceeded its memory limit. | `memory-limit` |
 | `508` | A composed call formed a cycle, or went deeper or wider than the host allows. | `composition-cycle` |
 
 Success and cache responses are not errors, but you will see them next to these: `200`, `201`, `202` (an action `POST` with `Prefer: respond-async`; poll the `Location: /operations/{id}`), `204`, and `304` for a matching `If-None-Match`.
 
-An operation that ends in an error carries the same problem document in its `error` member. A cancelled operation's `error` has `restact_code` `cancelled` and `status` `200`, because the cancellation itself succeeded.
+An operation that ends in an error carries the same problem document in its `error` member. A cancelled operation's `error` has `restact_code` `cancelled` and `status` `200`, because the cancellation itself succeeded. `cancelled` is never the code of a response.
+
+## An invalid component
+
+A `400` `invalid-component` on a deploy (`POST /v1/modules` or `PUT /v1/<verb>/code`) carries the reason in `detail`: the engine's own explanation of a refused feature, or the host's own count when the component is over the size cap (below):
+
+```json
+{"detail":"not a valid WebAssembly component: failed to parse WebAssembly module: exceptions proposal not enabled (at offset 0x1b)","restact_code":"invalid-component","restact_verb":":summarize","status":400,"title":"Bad Request","type":"about:blank"}
+```
+
+The host pins the WebAssembly features it accepts, and a newer proposal does not turn on by itself when a dependency is upgraded. An upload that uses a proposal outside the accepted set is refused. These are the ones a toolchain is most likely to emit:
+
+| Refused feature | Typical source |
+|---|---|
+| exception handling | C++ built with `-fwasm-exceptions`; Rust built with `-C panic=unwind` and `-C target-feature=+exception-handling` (needs a rebuilt standard library) |
+| garbage collection (GC) and typed function references | Kotlin/Wasm, Dart and other wasm-gc toolchains |
+| GC reference types (`externref`; the detail says `gc types are disallowed`) | a guest built with reference types that holds host references, such as `wasm-bindgen` output |
+| wide arithmetic | Rust built with `-C target-feature=+wide-arithmetic` |
+| threads (shared memory and atomics) | Rust built for `wasm32-wasip1-threads` or with `-C target-feature=+atomics`; C built with `-pthread` |
+| component-model async | a component that lifts or lowers with the `async` canonical option |
+| compact imports | a core module that groups imports under one module name |
+| newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
+
+The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters turned into spaces and invisible formatting characters removed. The whole `detail` is held to 512 characters, with a trailing `…` when it was cut. It never names a path on the host. The `disallowed-import` detail quotes the import name cleaned and capped the same way. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
+
+A component is also refused when compiling it would build more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows. The count covers the defined functions of every core module, every function type (including those in component type declarations), and for each canonical lift or lower two functions plus an eighth of its function type's size, which counts once for each time the component holding it is instantiated, nested components included; a component whose instantiation graph flattens to more than 2048 instances is refused on that count instead. A component-typed import, or an alias of a component out of an instance, is refused too, because what it instantiates cannot be costed before compiling; define nested components inside the component. All of these are checked before anything is compiled, and the detail names which limit fired and both numbers (`component instantiates 4096 nested component instances; the limit is 2048` for the instance limit) or the construct:
+
+```json
+{"detail":"not a valid WebAssembly component: component compiles 61234 functions, types and trampolines; the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)","restact_code":"invalid-component","restact_verb":":v","status":400,"title":"Bad Request","type":"about:blank"}
+```
+
+A component is refused, after it compiles, when the memory the host would need to keep it loaded is over 128 MiB (twice the compiled-artifact cap), however small the upload. The charge counts the compiled image plus what the engine builds from the component's functions, types, exports and instantiations, so a few kilobytes that declare very many exports or types can reach it; no real component is near it. The `detail` is `not a valid WebAssembly component: the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)`. Split the component, or remove exports and types it does not need.
 
 ## Resource limits
 
@@ -63,7 +99,7 @@ A verb runs under three limits. Each has its own status so a client can tell whi
 
 | Limit | Status | `restact_code` |
 |---|---|---|
-| Wall-clock time | `408` | `timeout` |
+| Wall-clock time | `504` | `timeout` |
 | Fuel (compute) | `429` | `cpu-budget` |
 | Memory | `507` | `memory-limit` |
 
@@ -74,15 +110,26 @@ Composed calls share one budget, so a callee can exhaust the caller's fuel. The 
 The mediated outbound call and the `llm` interface add their own codes. They fall into four groups.
 
 - A `403` means the call was refused by policy: the destination is not on the allowlist (`egress-not-allowed`), resolves to a blocked address (`egress-blocked-address`), or a connector or secret is not governed or not readable by the caller (`egress-denied`, `egress-connector-ungoverned`, `secret-denied`, `llm-model-not-allowed`).
-- A `422` means the connector or request is invalid (`egress-connector-invalid`, `egress-method-refused`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`).
-- A `413`, `429` or `502` means a bound was hit or the upstream failed (`egress-bounds-exceeded`, `egress-busy`, `llm-request-too-large`, `llm-calls-exceeded`, `budget-exhausted`, `egress-upstream-error`).
-- A `503` means the secret could not be resolved or the call is not available in a worker (`secret-unresolvable`, `egress-unavailable-in-worker`, `typed-call-unavailable-under-isolation`).
+- A `422` means the connector or request is invalid (`egress-connector-invalid`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`, `secret-not-utf8`, and `invalid-input` for a method or header the call does not admit).
+- A `413`, `429` or `502` means a bound was hit or the upstream failed (`egress-bounds-exceeded`, `llm-request-too-large`, `llm-calls-exceeded`, `budget-exhausted`, `egress-upstream-error`, `egress-redirect-refused`).
+- A `503` means the secret backend or the object store could not be read (the connector, the budget or its ledger), or the call is refused for capacity: every mediated-call slot is in use or the budget ledger is contended (`secret-unresolvable`, `unavailable`). Retry later.
+- A `501` means the call needs something this host does not provide: the mediated call is switched off (`unsupported-feature`), or a typed connector is called from a verb under process isolation (`typed-call-unavailable-under-isolation`).
 
 See [Outbound calls and secrets](../guides/egress.md).
 
 ## Errors from your own verbs
 
-A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). If the code is one of the reserved codes above, the host uses that code's status. Any other code becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
+A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). Only four reserved codes are the verb's to raise: `invalid-input`, `forbidden`, `not-found` and `conflict`. They take the status above. Any other reserved code, such as `unauthorized`, `quota`, `cpu-budget`, `timeout` or an `egress-*` code, answers `422` `invalid-input` with the attempted code named in `detail`, and carries no `WWW-Authenticate` or `Retry-After`: only the host attests those. A reserved code the host itself raised somewhere in the same request, including one a verb passes up from a call it made, keeps its status and headers. Any code the host does not reserve becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
+
+## Codes outside the registry
+
+One code belongs to restactd alone. A client should act on its status and not rely on the spelling.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `route-error` | the status the embedder's route chose | A route an embedding application mounted failed. See [Building applications](../building-applications.md). |
+
+`script-error` is not a host code. It is the code a script runner gives an uncaught exception in a verb, so it is the verb's own and answers `422`.
 
 ## Related
 

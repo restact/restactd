@@ -67,7 +67,7 @@ fn text(log: &Log) -> String {
 
 fn mint_hs256(sub: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": 9_999_999_999u64}).to_string());
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400}).to_string());
     let signing_input = format!("{header}.{payload}");
     let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET.as_bytes()).expect("hmac key");
     mac.update(signing_input.as_bytes());
@@ -201,7 +201,7 @@ fn assert_header_refused(h: &Host, value: &str, what: &str) {
 fn assert_header_served(h: &Host, value: &str, what: &str) {
     let path = format!("/v1/rxs/ok-{}", what.replace(|c: char| !c.is_ascii_alphanumeric(), "-"));
     let (s, b) = h.put(&path, None, &[(HDR, value)]);
-    assert_eq!(s, 204, "{what}: header {value:?} must be served, got {s}: {b}");
+    assert_eq!(s, 201, "{what}: header {value:?} must be served, got {s}: {b}");
     let (g, body) = h.req("GET", &format!("{path}?meta=provenance"), Some(&mint_hs256("reader")), &[], None);
     assert_eq!(g, 200, "{what}: {body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
@@ -231,7 +231,7 @@ fn rxs_trusted_header_external_rules_and_hs256_exemption() {
         for (sub, name) in [("agent:ws:slug", "agent"), ("repo:o/r:x", "colon"), ("alice smith", "space"), ("agent\u{FF1A}x", "fullwidth")] {
             let tok = mint_hs256(sub);
             let (s, b) = h.put(&format!("/v1/rxs/hs-{name}"), Some(&tok), &[]);
-            assert_eq!(s, 204, "[{m}] HS256 {sub:?} must be served: {b}");
+            assert_eq!(s, 201, "[{m}] HS256 {sub:?} must be served: {b}");
             let (g, body) = h.req("GET", &format!("/v1/rxs/hs-{name}?meta=provenance"), Some(&tok), &[], None);
             assert_eq!(g, 200, "[{m}] {body}");
             assert!(body.contains(&serde_json::to_string(sub).unwrap()), "[{m}] provenance names {sub:?}: {body}");
@@ -247,9 +247,9 @@ fn rxs_hs256_refuses_a_control_character_subject() {
         let m = label(iso);
         let h = Host::start(iso, &[("RESTACT_JWT_SECRET", SECRET)]);
         let (s, b) = h.put("/v1/rxs/ctl-ok", Some(&mint_hs256("alice")), &[]);
-        assert_eq!(s, 204, "[{m}] control: {b}");
+        assert_eq!(s, 201, "[{m}] control: {b}");
         let forged = h.put("/v1/rxs/ctl-forged", Some(&mint_hs256("bad-signature")), &[]).0;
-        assert_eq!(forged, 204, "[{m}] control: a well-formed subject is served");
+        assert_eq!(forged, 201, "[{m}] control: a well-formed subject is served");
         let reference = {
             let mut t = mint_hs256("alice");
             let last = t.pop().unwrap();
@@ -268,7 +268,7 @@ fn rxs_hs256_refuses_a_control_character_subject() {
         // Not control characters: still ordinary on HS256.
         for (i, sub) in ["al\u{200B}ice", "alice smith", "a:b"].into_iter().enumerate() {
             let (s, b) = h.put(&format!("/v1/rxs/ctl-other{i}"), Some(&mint_hs256(sub)), &[]);
-            assert_eq!(s, 204, "[{m}] HS256 {sub:?} stays served: {b}");
+            assert_eq!(s, 201, "[{m}] HS256 {sub:?} stays served: {b}");
         }
     }
 }
@@ -496,7 +496,7 @@ fn rxs_oidc_external_rules() {
         };
         let serve = |h: &Host, sub: &str, what: &str| {
             let (s, b) = h.put(&format!("/v1/rxs/oidc-ok-{}", what.len()), Some(&oidc_token(&j, sub)), &[]);
-            assert_eq!(s, 204, "[{m}] {what}: OIDC {sub:?} must be served: {b}");
+            assert_eq!(s, 201, "[{m}] {what}: OIDC {sub:?} must be served: {b}");
         };
         let h = Host::start(iso, &oidc_env(&j, &[pre, ("RESTACT_JWT_SECRET", SECRET)]));
         serve(&h, "alice@example.com", "control");
@@ -512,7 +512,7 @@ fn rxs_oidc_external_rules() {
         }
         // HS256 on the same header (an HS256 token falls through OIDC) mints the namespace.
         let (s, b) = h.put("/v1/rxs/oidc-hs", Some(&mint_hs256("agent:ws:slug")), &[]);
-        assert_eq!(s, 204, "[{m}] HS256 agent: beside OIDC must be served: {b}");
+        assert_eq!(s, 201, "[{m}] HS256 agent: beside OIDC must be served: {b}");
         drop(h);
 
         let h = Host::start(iso, &oidc_env(&j, &[pre, ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon"), ("RESTACT_JWT_SECRET", SECRET)]));
