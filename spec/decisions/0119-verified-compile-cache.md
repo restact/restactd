@@ -9,8 +9,18 @@ summary: >-
 ---
 # ADR-0119 — Verified compile cache
 
+**Amended by [ADR-0164](0164-compile-child-process-ceiling.md) (2026-11-11):** D4's per-entry cap is 64 MiB, the fingerprint includes the dense-image setting, D5's recompile runs in the compile child and never in the host process, and process isolation with the cache off refuses to start.
+
+**Amended by [ADR-0172](0172-runtime-bound-on-the-disk-compile-cache.md) (2026-11-12):** D4's write goes through a locked protocol with its temporary file in `inflight/`, and a skipped write warns once per path in the server rather than logging at debug; D6's boot sweep becomes a boot pass that runs after the bootstrap and every writer keeps the bound while the host runs; D8's workers also delete entries and temporary files; and the residual bullet on growth between boots no longer holds.
+
+**Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18):** under process isolation D3's key goes to the server only, workers receive a per-boot key K_b and never K or the root; D4's entries are written only by the server; D5's recompile runs in the server on a worker's ask; D7's trust note names K holders and K_b holders; D8's cache is read and written by the server alone; and the residual bullet on a worker planting entries closes except under `RESTACT_WORKER_CONFINEMENT=off` or without Landlock.
+
+**Amended 2026-11-18 (restactd#1638):** D7 allows a second reviewed `unsafe` site in `restact-cwasm`, the syscall wrapper that marks inherited descriptors close-on-exec at startup (see the D7 amendment below).
+
 Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change accepted on
 2026-10-17. It closes the known gap ADR-0016 records about wasmtime's cache.
+
+**Amended by [ADR-0168](0168-loaded-component-cache-byte-bound.md) (2026-11-17):** D4's entry carries the component's census as length-prefixed data behind a new header (`RACWCC2`), under the tag, and the label is `restact-compile-cache-v2`; an entry in the old format is a rejected entry and recompiles (D5). `deserialize_verified` is unchanged.
 
 ## Context
 
@@ -86,6 +96,8 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   writes to the worker's stdin. It is never put in the environment, and the worker never reads the key
   file, so a worker cannot diverge from the checks the parent made.
 
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation the parent no longer gives a worker K or the cache root; the request carries the per-boot key K_b instead (D3 there).
+
 **D4 — Entry format and verification.**
 
 - An entry is a magic-and-version header, a 32-byte tag, then the artifact from `Component::serialize`.
@@ -106,11 +118,15 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   write, since a worker is the same binary holding the same key. A failed write is logged at debug
   level and otherwise ignored.
 
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation only the server writes entries; a worker never does.
+
 **D5 — A failed check recompiles.**
 
 - An entry that fails any check (header, size, tag, or a deserialize error after a good tag) is never
   loaded. The host compiles from the content-store bytes, which `get_blob` has already checked against
   their SHA-256, overwrites the entry, and logs one `warn` per entry path per process. Never fatal.
+
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation a failed check recompiles in the server, on the worker's `artifact` query, and the server sends the worker a K_b copy.
 
 **D6 — Bounds.**
 
@@ -129,10 +145,41 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   fingerprint. Open reaches the `unsafe` block only after the tag check passes. The crate does no file
   I/O; the host does all file handling.
 - The crate copies the workspace lints except `unsafe_code`, which it sets to `deny`, and carries
-  exactly one `#[allow(unsafe_code)]` with a `SAFETY:` comment. A lint step counts the allows and fails
-  on any number but one, so a second `unsafe` needs another visible allow and a review.
+  one `#[allow(unsafe_code)]` with a `SAFETY:` comment per site. A lint step counts the allows and fails
+  on any number but the reviewed one (one when this was decided, two since the amendment below), so another
+  `unsafe` needs a visible allow and a review.
 - The crate's own tests: a tampered artifact, header or tag, a wrong key, a wrong fingerprint and a wrong
   component digest each fail without deserializing; a sealed entry opens.
+
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* the holders of K are the server and the per-compile child; the holders of K_b are workers, whose bytes feed only the process that holds them. The `SAFETY:` comment of `deserialize_verified` carries the same wording.
+
+**D7 amendment (2026-11-18, restactd#1638): a second reviewed `unsafe` site.**
+
+A worker, the compile child and the boot probe child re-execute the server binary and inherited every descriptor the server
+held without `FD_CLOEXEC`; Landlock does not revoke an open descriptor, so one survived confinement (ADR-0177). A maintainer
+ruled on 2026-11-18 that the fix is option 1, in this crate:
+
+- `host/cwasm/src/inherited_fds.rs` runs first thing at startup, before the CLI parses anything and before any thread exists
+  (`main`, and `run` for an embedder that does not use our `main`). It calls `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`.
+  It only marks descriptors close-on-exec and never closes one, so the server's own use of a descriptor is unchanged.
+- On `ENOSYS` or `EINVAL` (kernels before 5.9 and 5.11), or `EPERM` (a seccomp profile that denies the syscall), it walks
+  `/proc/self/fd` and sets `FD_CLOEXEC` on every descriptor from 3 up. On macOS it walks `/dev/fd` instead; any other
+  platform refuses to start. Any other errno from `close_range` is an error.
+  The `EPERM` fallback goes beyond the ruling above, which names only `ENOSYS` and `EINVAL`. Ruling (Christopher Byrd,
+  2026-11-18): approved. Every other errno, and a walk that fails, still refuses to start.
+- When both methods fail (for example `/proc` is not mounted) the server refuses to start in every executor mode, because
+  the compile child runs untrusted modules with or without process isolation.
+- No new crate. The `close_fds` crate was rejected: it carries about 50 `unsafe` uses, has had no release since 2021-06-05,
+  and would add a dependency to audit that is larger than the few lines it replaces. `libc` is the one new normal
+  dependency of `restact-cwasm`.
+- The crate now holds two `#[allow(unsafe_code)]` sites, each with a `SAFETY:` comment: `Component::deserialize` in
+  `lib.rs` and one `sys` function in `inherited_fds.rs`. The `close_range` syscall and `fcntl(F_GETFD/F_SETFD)` are
+  integer-only, so they share that one site.
+- `scripts/check-unsafe.sh` counts exactly two allows and two `unsafe` tokens in the crate's source (everything but its
+  own `target/`), requires a `SAFETY:` comment in the `//` block directly above each `unsafe`, and still fails on any
+  `unsafe` in the host crate. Its compiler count is pinned per file, one site each in `lib.rs` and `inherited_fds.rs`,
+  so moving a site is a reviewed change to the guard.
+  A third site, or one without a `SAFETY:` comment, fails the guard.
 
 **D8 — Both executor backends and every store.**
 
@@ -141,6 +188,8 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
   reads and writes the same cache.
 - Mem, Fs and PostgreSQL stores are unaffected. The cache is keyed by component content, lives on the
   node's local disk, and holds nothing but compiled code.
+
+*Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md):* under process isolation the server alone reads and writes the cache; a worker builds its engine from the same `Config`, so the fingerprint matches, and takes its entries from the server.
 
 ## Alternatives considered
 
@@ -169,8 +218,8 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change ac
 ## Consequences
 
 - ADR-0016's known gap closes: the host meets the draft's precompiled-artifact MUST.
-- ADR-0022's "zero `unsafe`" becomes "zero `unsafe` in the host crate, and one reviewed `unsafe` call in
-  `restact-cwasm`".
+- ADR-0022's "zero `unsafe`" becomes "zero `unsafe` in the host crate, and reviewed `unsafe` in `restact-cwasm`" (one
+  call at first; two sites since the D7 amendment of 2026-11-18).
 - The cache moves from `~/.cache/wasmtime` to `~/.cache/restactd`. The first boot after the upgrade
   compiles everything once. The old directory is left alone for the operator to delete.
 - `$HOME/.config/wasmtime/config.toml` no longer affects restactd.
@@ -197,8 +246,7 @@ response. The HTTP API, the restact-mcp bridge and the plugins see only boot and
 - `unsafe` code that arrives through a new dependency (`[dependencies]`, target dependencies,
   `[patch]` or `[replace]`) is outside this per-crate guard. Dependency review governs it; the
   supply-chain `cargo deny` job limits where a dependency may come from.
-- A sandbox escape in a worker holds the key and could plant entries the parent loads later. Such an
-  escape already has code execution as the restactd user.
+- A sandbox escape in a worker cannot plant entries the server loads, except under `RESTACT_WORKER_CONFINEMENT=off` or `best-effort` on a kernel without Landlock, where the worker can read `<root>/key` ([ADR-0180](0180-workers-hold-no-compile-cache-key.md)).
 - Between boots, growth is bounded only by the distinct components compiled, which tracks deployed
   blobs; there is no storage quota yet (restact#183).
 - The fingerprint relies on wasmtime's compatibility hash covering every setting that matters.

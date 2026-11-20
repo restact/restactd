@@ -117,8 +117,9 @@ question.
 ### D2 — Who may call it: the authorizing identity is the frame's principal, which must own the governing anchor
 
 Admission is the **existing manage-authority decision**, made necessary (conjunct (d)):
-`ExecCtx::authorize_governed_policy_write(path, principal)` must return
-`Ok(true)` — a marked anchor governs `path` **and** the frame's principal matches that anchor's
+`ExecCtx::authorize_policy_write(path, &empty, principal)` must return
+`Ok(true)` with a marked anchor governing `path` (`nearest_marked_anchor` is `Some`; the helper alone also admits an
+ungoverned creator, so the function checks the anchor first) — a marked anchor governs `path` **and** the frame's principal matches that anchor's
 `$owner` (through `Subject::Owner`, so the anonymous-owner case behaves as everywhere else).
 
 - `Ok(false)` — no marked anchor governs the path — **refuses** `forbidden`, message
@@ -184,7 +185,7 @@ critical section, against the freshly reloaded attrs — the same place
    test pins that, not merely the 403.
 
 **Never a rewrite.** There is no path by which the function touches an existing `$policy`;
-`authorize_marked_self_policy_rewrite` (ADR-0064) is never consulted.
+the marked-self rewrite rule (ADR-0064, in `may_set_policy`) is never consulted.
 
 **The window, stated rather than implied.** The lock serializes only the *target* path. The
 prefix read in test 2 is therefore point-in-time: a child created by another writer between the
@@ -278,7 +279,7 @@ object's own policy wins forever (`effective_object_policy`'s first branch,
 a member — reaches **no** object the capability already created for them; each such record must
 be rewritten or deleted one by one through the data plane by the owner. The template is marked despite (ii) and (iii).
 
-**The anchor read is point-in-time.** `authorize_governed_policy_write` and
+**The anchor read is point-in-time.** `authorize_policy_write` and
 `nearest_marked_anchor` read the *anchor's* attrs with `store.get_attrs` while the lock held is
 the *target's*. The B0 evaluation at that site therefore races a concurrent anchor `$policy`
 rewrite — the same pre-existing window the data-plane manage gate has today (the host's own
@@ -377,7 +378,7 @@ Nothing in this repo enforces it.
 - **No relaxation of `set`/`set-at`/`set-at-if`'s reserved-name refusal**, at any tier, in any
   frame (D9).
 - **No rewrite path.** The function never touches an existing object or an existing `$policy`;
-  `authorize_marked_self_policy_rewrite` is out of scope.
+  the marked-self rewrite rule (ADR-0064) is out of scope.
 - **No change to manage-tightening** (ADR-0062 Q3, ADR-0064): the writer *is* the anchor's owner,
   so the function is an instance of the manage rule, not an exception to it — Appendix A adds one
   clarifying sentence to the draft saying exactly that.
@@ -492,7 +493,7 @@ Nothing in this repo enforces it.
   text*; one host-templated creation function exists." On acceptance ADR-0062 R2 and ADR-0085 D3
   are amended to say exactly that (see "On acceptance").
 - **Implementation surface:** the WIT function; `ExecCtx::object_create_private` composing
-  `authorize_governed_policy_write`, the two D3 tests, `check_creation_gate` and
+  `authorize_policy_write`, the two D3 tests, `check_creation_gate` and
   `write_object_props_pre` under the existing lock, with the D2 `Ok(false)` refusal **in the
   function itself, ahead of the write core** (handing the record to `write_object_props_pre` would
   admit an ungoverned path as an ADR-0085 branch-2 self-anchoring create); a js-runner global and a
@@ -573,7 +574,7 @@ change."* ADR-0099 is that change, so the opening is amended to read:
 The sentence that carries D3's weight is unchanged and is made true by the function's own gate:
 a verb *"cannot create an object at an ungoverned path: the self-anchoring branch is structurally
 unavailable to it, so branch 3 refuses."* `create-private` refuses whenever no marked anchor
-governs the path (`authorize_governed_policy_write` returns `Ok(false)`) **before**
+governs the path (`nearest_marked_anchor` is `None`) **before**
 `check_creation_gate` runs, so it never reaches branch 2. The six call sites enumerated in D3 keep
 their `incoming_has_policy` values: the function adds no site. It is another caller of site 1's
 shared write core (`write_object_props_pre`), passing a host-built record exactly as
@@ -588,7 +589,7 @@ is untouched: on such a host the function is not advertised and refuses `unsuppo
 The implementing PR carries these alongside the code. Each is additive; no existing sentence is
 removed or altered except where a list is extended.
 
-**A.1 `spec/draft-byrd-restact-protocol-00.md` §Object Data Access** — a new bullet, placed after
+**A.1 Objects draft §Object Data Access** — a new bullet, placed after
 the `set-at-if`/`query` material and before the closing "Access is evaluated against the
 **runs-as-caller** principal" paragraph:
 
@@ -619,7 +620,7 @@ the `set-at-if`/`query` material and before the closing "Access is evaluated aga
 >   object or an existing `$policy`; `set`/`set-at`/`set-at-if` continue to refuse the reserved
 >   namespaces unchanged.
 
-**A.2 same draft, §Prefix-inherited object policy** — one clarifying sentence appended at the
+**A.2 Objects draft, §Prefix-inherited object policy** — one clarifying sentence appended at the
 end of the paragraph that begins "Under a governing anchor the effective policy governs
 descendants **absolutely**" (after its closing "…including an `inherit` marker if present)."),
 so the paragraph boundary is preserved:

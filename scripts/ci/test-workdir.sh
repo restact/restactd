@@ -26,19 +26,21 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/workdir-test.XXXXXX")"
 VBASE="$T"
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then VBASE="$(mktemp -d /dev/shm/workdir-test.XXXXXX)"; fi
 
-kill_holders() { # kill by PID every process of ours holding $1 open (no fuser/psmisc: not in the runner image)
-  local lk l pid; lk="$(readlink -f "$1")"
-  while IFS= read -r l; do
-    [ -n "$l" ] || continue
-    pid="${l#/proc/}"; pid="${pid%%/*}"
+kill_holders() { # kill by PID every process of ours holding a fake-volume lock under $1 (no fuser/psmisc in the runner image)
+  # One ls pass for all locks, not find: GNU find aborts with a core dump when a process exits while it walks its /proc/<pid>/fd.
+  local base pid; base="$(readlink -f "$1")"
+  # shellcheck disable=SC2012  # fd names are numbers and the lock paths have no spaces
+  while IFS= read -r pid; do
     kill "$pid" 2>/dev/null || true
-  done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$lk" 2>/dev/null)
+  done < <(ls -l /proc/[0-9]*/fd 2>/dev/null | awk -v b="$base/" '
+    /^\/proc\/[0-9]+\/fd:$/ { split($0, p, "/"); pid = p[3] }
+    NF > 2 && $(NF-1) == "->" && index($NF, b) == 1 && $NF ~ /\/\.lock$/ && !seen[pid]++ { print pid }')
 }
 release_locks() { # free every fake-volume lock (the attach step leaves a background holder) and assert it is free
   local f i
+  kill_holders "$VBASE"
   for f in "$VBASE"/*/.lock; do
     [ -e "$f" ] || continue
-    kill_holders "$f"
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       flock -n "$f" true 2>/dev/null && break
       sleep 0.1
@@ -263,6 +265,10 @@ OUTSIDE="$RUN/outside"; mkdir -p "$OUTSIDE"; echo keep > "$OUTSIDE/sentinel"
   : > examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
   : > examples/js-runner/target/wasm32-wasip2/release/deps/z.rlib
   : > examples/js-runner/target/CACHEDIR.TAG
+  # the wasm-runner harness's nested target roots (two and three levels down)
+  for n in examples/wasm-runner/harness examples/wasm-runner/harness/fixtures/probe examples/wasm-runner/harness/fixtures/object-get; do
+    mkdir -p "$n/target/debug/.fingerprint/h" "$n/target/debug/deps"; : > "$n/target/debug/deps/h.rlib"; : > "$n/target/CACHEDIR.TAG"
+  done
   # sdk target root that is a symlink to somewhere else: must be removed, never followed
   ln -s "$OUTSIDE" sdk/rust/target
 )
@@ -275,7 +281,10 @@ for f in junk.txt ignored.txt .data node_modules default.profraw host/stray.cwas
 done
 for f in target target/debug/deps/libprobe.rlib target/debug/.fingerprint/probe-1/dep-bin-probe target/debug/incremental/probe-1/state \
          target/debug/build/b/out target/release/deps/y.rlib target/CACHEDIR.TAG target/.rustc_info.json target/check-unsafe-selftest/CACHEDIR.TAG \
-         examples/js-runner/target/wasm32-wasip2/release/deps/z.rlib examples/js-runner/target/CACHEDIR.TAG; do
+         examples/js-runner/target/wasm32-wasip2/release/deps/z.rlib examples/js-runner/target/CACHEDIR.TAG \
+         examples/wasm-runner/harness/target/debug/deps/h.rlib examples/wasm-runner/harness/target/CACHEDIR.TAG \
+         examples/wasm-runner/harness/fixtures/probe/target/debug/deps/h.rlib \
+         examples/wasm-runner/harness/fixtures/object-get/target/debug/deps/h.rlib; do
   kept "$f" && ok "kept build state: $f" || bad "kept build state: $f"
 done
 for f in target/debug/restactd target/debug/restactd.d target/debug/.cargo-lock target/debug/libx.rlib target/release/restactd \
@@ -428,7 +437,7 @@ wf = yaml.safe_load((repo / ".github/workflows/ci.yml").read_text())
 errs = []
 def norm(s): return re.sub(r"\s+", " ", str(s).replace("${{", "").replace("}}", "")).strip()
 heavy = {n: j for n, j in wf["jobs"].items() if "arc-restact" in str(j.get("runs-on"))}
-want = {"lint-test", "suites", "plugins-e2e", "postgres", "otel"}
+want = {"lint-test", "suites", "postgres", "otel", "wasm-runner"}
 if set(heavy) != want:
     errs.append(f"arc-restact jobs are {sorted(heavy)}, expected {sorted(want)}")
 for n, j in wf["jobs"].items():

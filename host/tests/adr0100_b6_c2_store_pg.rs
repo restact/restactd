@@ -159,7 +159,7 @@ struct HostProc {
 
 impl HostProc {
     /// Spawn against a CALLER-PREPARED data dir — the store.rs pins below
-    /// pre-populate `objects.json`/`format.json` before boot, since
+    /// pre-populate `store/objects.json`/`store/format.json` before boot, since
     /// `read_object_index` and the pre-stamp-adoption check both run inside
     /// `FsStore::open`, which happens at process startup (`lib.rs`'s
     /// `data_dir` branch), not lazily.
@@ -213,6 +213,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -280,9 +284,11 @@ fn is_root() -> bool {
 /// skips `FsStore::open`'s pre-stamp-adoption branch entirely, isolating the
 /// corrupt/unreadable-`objects.json` pins from the adoption-notice pin.
 fn write_valid_format_stamp(dir: &std::path::Path) {
+    let root = dir.join("store");
+    std::fs::create_dir_all(&root).expect("mkdir store");
     std::fs::write(
-        dir.join("format.json"),
-        serde_json::json!({ "format": "restact-fsstore/1", "createdAt": 0 }).to_string(),
+        root.join("format.json"),
+        serde_json::json!({ "format": "restact-fsstore/2", "createdAt": 0 }).to_string(),
     )
     .expect("write format.json");
 }
@@ -348,7 +354,7 @@ fn run_to_exit(
 fn seed_corrupt_index() -> (tempfile::TempDir, PathBuf) {
     let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
+    let objects_path = data.path().join("store").join("objects.json");
     std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
     (data, objects_path)
 }
@@ -359,7 +365,7 @@ fn seed_unreadable_index() -> (tempfile::TempDir, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
+    let objects_path = data.path().join("store").join("objects.json");
     std::fs::write(&objects_path, b"[]").expect("write objects.json");
     std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o000))
         .expect("chmod objects.json unreadable");
@@ -461,8 +467,9 @@ fn b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal() {
 fn b6c2_store_adopting_prestamp_stderr_byte_identical() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
-    std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
-    let root_display = data.path().display().to_string();
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    let root_display = data.path().join("store").display().to_string();
     let expected =
         format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -575,8 +582,9 @@ fn b6c2_json_format_unreadable_objects_index_is_an_error_event_on_restact_boot()
 fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
-    std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
-    let root_display = data.path().display().to_string();
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    let root_display = data.path().join("store").display().to_string();
     let expected_msg =
         format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -596,8 +604,9 @@ fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
 fn b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
-    std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
-    let root_display = data.path().display().to_string();
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    let root_display = data.path().join("store").display().to_string();
     let expected =
         format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -716,7 +725,7 @@ const PG_SITES: &[(&str, &str, &str)] = &[
         "notify_failed err={e}",
         "WARN by meaning (no `warning:` prefix, but same best-effort NOTIFY-loss reasoning as the site above)",
     ),
-    // ---- pg/events.rs (12) ----
+    // ---- pg/events.rs (13) ----
     (
         "src/pg/events.rs",
         "event listener connect failed: {e}; retrying",
@@ -771,6 +780,11 @@ const PG_SITES: &[(&str, &str, &str)] = &[
         "src/pg/events.rs",
         "event publish failed: {e}",
         "WARN by meaning (the doc comment's own \"best-effort (events are push notifications)\" framing — lost work, not a hard failure of the publish caller)",
+    ),
+    (
+        "src/pg/events.rs",
+        "worker event republish failed: {e}",
+        "WARN by meaning (the republish append failed and the run's events on that topic are lost; the verb's response is unaffected)",
     ),
     (
         "src/pg/events.rs",
@@ -905,10 +919,10 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
             m
         });
     assert_eq!(counts.get("src/pg/coordinator.rs").copied().unwrap_or(0), 3);
-    assert_eq!(counts.get("src/pg/events.rs").copied().unwrap_or(0), 12);
+    assert_eq!(counts.get("src/pg/events.rs").copied().unwrap_or(0), 13);
     assert_eq!(counts.get("src/pg/shared.rs").copied().unwrap_or(0), 13);
     assert_eq!(counts.get("src/pg/mod.rs").copied().unwrap_or(0), 5);
-    assert_eq!(PG_SITES.len(), 33);
+    assert_eq!(PG_SITES.len(), 34);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -979,7 +993,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_REGISTRATIONS",
         args: "crate::telemetry::facade::LOG_PG_REGISTRATIONS",
     },
-    // ---- pg/events.rs (12) ----
+    // ---- pg/events.rs (13) ----
     site_pin::SitePin {
         file: "src/pg/events.rs",
         fragment: "event listener connect failed: {e}; retrying",
@@ -1053,6 +1067,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/pg/events.rs",
         fragment: "event publish failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "worker event republish failed: {e}",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "",
@@ -1196,7 +1217,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 
 #[test]
 fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 36, "the brief names 36 sites for cluster 2 (3 + 33)");
+    assert_eq!(SITE_TABLE.len(), 37, "cluster 2 has 37 sites (3 + 34)");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),

@@ -39,11 +39,12 @@ pub(crate) fn is_reserved_property(name: &str) -> bool {
 /// public-read (backward compatible). Reserved (`$`-prefixed) names read as None.
 ///
 /// PROPERTY-VALUE INHERITANCE (ADR-0031, feature `property-inheritance`): when a
-/// DECLARED property has no stored value on this object, fall back to the
-/// declaration's `default`. Because the declaration is resolved up the ancestry,
+/// DECLARED `inherit` instance property has no stored value on this object, fall
+/// back to the declaration's `default` (a non-`inherit` or `shared` member reads
+/// absent; ADR-0040 amendment). Because the declaration is resolved up the ancestry,
 /// a default set on a prototype is inherited by every descendant until one stores
 /// its own value — the MOO "$thing has a default, a specific thing overrides it"
-/// idea. The fallback applies only to declared properties (an undeclared property
+/// idea. The fallback applies only to such properties (an undeclared property
 /// has no declaration to carry a default).
 pub(crate) fn prop_read(
     props: &HashMap<String, PropertyDef>,
@@ -65,7 +66,10 @@ pub(crate) fn prop_read(
                 return None;
             }
             let map = if p.scope == PropScope::Shared { shared } else { instance };
-            map.get(name).cloned().or_else(|| p.default.clone())
+            map.get(name).cloned().or_else(|| {
+                // Only an `inherit` instance member carries its default to readers.
+                (p.inherit && p.scope != PropScope::Shared).then(|| p.default.clone()).flatten()
+            })
         }
         None => instance.get(name).cloned(),
     }
@@ -89,10 +93,7 @@ pub(crate) fn prop_write_check(
     match props.get(name) {
         Some(p) => {
             if !p.acl.allows_write_ctx(principal, owner, Some(instance)) {
-                return Err(Deny::Forbidden(format!(
-                    "'{}' may not write property '{name}'",
-                    principal.label()
-                )));
+                return Err(Deny::Forbidden(format!("may not write property '{name}'")));
             }
             let is_shared = p.scope == PropScope::Shared;
             let present = if is_shared {
@@ -167,29 +168,43 @@ mod tests {
 
     #[test]
     fn prop_read_falls_back_to_declared_default() {
-        // ADR-0031: a declared property with no stored value reads its default;
-        // a stored value (an override) shadows it; an undeclared property has none.
+        // A declared default is read only for an `inherit` instance member with no
+        // stored value; every other unset member reads absent (ADR-0040).
         let instance: crate::store::Attrs = crate::store::Attrs::new();
         let shared: crate::store::Attrs = crate::store::Attrs::new();
         let anon = Principal::anonymous();
-        let mut withdef = pdef("aura", PropScope::Instance, false, Subject::Public, Subject::Public);
-        withdef.default = Some(serde_json::json!("an unremarkable aura"));
-        let p = pmap(withdef);
-        // absent value -> the inherited default
-        assert_eq!(
-            prop_read(&p, &anon, "anonymous", &instance, &shared, "aura").as_ref().and_then(|v| v.as_str()),
-            Some("an unremarkable aura")
-        );
-        // a stored value overrides the default
+        let with = |scope, inherit: bool| {
+            let mut d = pdef("aura", scope, false, Subject::Public, Subject::Public);
+            d.default = Some(serde_json::json!("dflt"));
+            d.inherit = inherit;
+            pmap(d)
+        };
+        let read = |p: &HashMap<String, PropertyDef>, i: &crate::store::Attrs, s: &crate::store::Attrs| {
+            prop_read(p, &anon, "anonymous", i, s, "aura")
+        };
+        // inherit instance member, no value -> the default
+        assert_eq!(read(&with(PropScope::Instance, true), &instance, &shared), Some(serde_json::json!("dflt")));
+        // non-inherit instance member, no value -> absent
+        assert_eq!(read(&with(PropScope::Instance, false), &instance, &shared), None);
+        // shared member, no value -> absent
+        assert_eq!(read(&with(PropScope::Shared, false), &instance, &shared), None);
+        // shared + inherit: still no default (inherit is instance-only)
+        let mut sh_inh = pdef("aura", PropScope::Shared, false, Subject::Public, Subject::Public);
+        sh_inh.default = Some(serde_json::json!("dflt"));
+        sh_inh.inherit = true;
+        assert_eq!(read(&pmap(sh_inh), &instance, &shared), None);
+        // a stored value still wins, for each shape
         let mut over = instance.clone();
-        over.insert("aura".to_string(), serde_json::Value::from("a rosy glow".to_string()));
-        assert_eq!(
-            prop_read(&p, &anon, "anonymous", &over, &shared, "aura").as_ref().and_then(|v| v.as_str()),
-            Some("a rosy glow")
-        );
+        over.insert("aura".to_string(), serde_json::Value::from("rosy".to_string()));
+        assert_eq!(read(&with(PropScope::Instance, false), &over, &shared).as_ref().and_then(|v| v.as_str()), Some("rosy"));
+        assert_eq!(read(&with(PropScope::Instance, true), &over, &shared).as_ref().and_then(|v| v.as_str()), Some("rosy"));
+        let mut sh = shared.clone();
+        sh.insert("aura".to_string(), serde_json::Value::from("rosy".to_string()));
+        assert_eq!(read(&with(PropScope::Shared, false), &instance, &sh).as_ref().and_then(|v| v.as_str()), Some("rosy"));
         // read-denied still returns None, never the default
         let mut secret = pdef("aura", PropScope::Instance, false, Subject::Owner, Subject::Owner);
         secret.default = Some(serde_json::json!("hidden"));
+        secret.inherit = true;
         assert_eq!(prop_read(&pmap(secret), &anon, "alice", &instance, &shared, "aura"), None);
         // undeclared property: no declaration, so no default
         let empty: HashMap<String, PropertyDef> = HashMap::new();

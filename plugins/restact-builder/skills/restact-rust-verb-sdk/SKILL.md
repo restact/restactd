@@ -81,7 +81,7 @@ export_verb!(WordCount);   // call EXACTLY once, at the crate root
 - Helpers by feature: `log(level, msg)` always; `compose(verb, input: &[u8]) ->
   Result<Payload, Error>` (feature `compose`); `publish(topic, name, data) ->
   Result<(), Error>` (feature `event`); the `object::{path,get,set,get_at,set_at,set_at_if,remove,remove_at,shape,
-  shape_at,get_bytes,get_bytes_at,query}` and `caller::{subject,is_anonymous,roles,scopes,groups,claim}`
+  shape_at,get_bytes,get_bytes_at,set_bytes,set_bytes_at,set_subject,set_subject_at,query}` and `caller::{subject,is_anonymous,roles,scopes,groups,claim,subject_kind}` (`subject` is pairwise by default, ADR-0173)
   modules (feature `object`).
 
 See `references/sdk-cheatsheet.md` for the full helper list and the three
@@ -118,7 +118,8 @@ A new verb is born owner-only (feature `verb-private-default`, ADR-0108); `&exec
 anyone invoke it, so add it for any verb other users must call.
 
 A composing verb must declare every call edge at deploy (`&calls=docs:wordCount`); an
-undeclared edge is `403` at invoke. The `restact-publish-verbs` skill (restact-client
+undeclared edge is `403` at invoke, and each edge's kind is recorded at deploy (redeploy a
+caller after a callee changes kind). The `restact-publish-verbs` skill (restact-client
 plugin, if installed) has a deploy helper; otherwise use raw curl as above.
 
 ## Failure modes

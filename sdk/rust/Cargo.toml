@@ -36,6 +36,8 @@ object = []
 # The `event` (publish) capability lives only in worlds that also include `object`
 # (`plugin-object-event` / `plugin-object-compose-event`), so it implies `object`.
 event = ["object"]
+# The `request`/`response` HTTP interfaces (feature `verb-http-handler`, ADR-0161); build.rs picks the smallest curated HTTP world for the other features.
+http = []
 # `PropertyValue` <-> `serde_json::Value` conversions (canonical RFC 8785 text); takes effect with `object`; no SDK validation (the host refuses with `invalid-input`).
 json = ["dep:serde_json", "dep:ryu"]
 

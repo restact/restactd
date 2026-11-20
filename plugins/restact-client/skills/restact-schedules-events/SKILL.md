@@ -25,6 +25,11 @@ description: Automate a REST:ACT (restact) server — async operations, timers, 
 > (SSE streams). A host may omit any; registration against a disabled feature
 > is `501`.
 
+> **The URL you are given is a base URL** and may carry a path. Append paths to
+> it as text, follow `Location` and other URI references by resolving them
+> against the request URL, and never try the origin's root
+> (`restact-http-basics` has the rule).
+
 > **Then read the OpenAPI document before wiring a target verb in.**
 > `service.openapi` → `GET /openapi.json` (over MCP, a resource) — the verb a
 > schedule or subscription is about to fire names its `x-restact-verb`
@@ -34,10 +39,12 @@ description: Automate a REST:ACT (restact) server — async operations, timers, 
 
 ## Async operations (a `202` came back)
 
-The `Location` header is your handle:
+The `Location` header is your handle. It is a reference: on a server with a path prefix it
+reads `/restact/operations/<id>`, and the script resolves it against the base URL (a bare
+id works too). The token goes only to the base URL's own origin.
 
 ```sh
-scripts/watch-operation.sh <base-url> /operations/<id> --token "$TOKEN"
+scripts/watch-operation.sh <base-url> <Location-as-received> --token "$TOKEN"
 ```
 
 Polls until `done: true`, prints the final `{result}` or `{error}`, exits

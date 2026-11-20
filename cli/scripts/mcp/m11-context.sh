@@ -56,9 +56,9 @@ cleanup_m11() {
 }
 trap 'cleanup_m11; mcp_stop; stop_host' EXIT
 
-ALICE=$(mint '{"sub":"alice","exp":9999999999}')
-BOB=$(mint '{"sub":"bob","exp":9999999999}')
-ROOT_JWT=$(mint '{"sub":"root","exp":9999999999}')
+ALICE=$(mint_sub alice)
+BOB=$(mint_sub bob)
+ROOT_JWT=$(mint_sub root)
 
 # Variables a developer shell may carry; every bridge launch below drops them first.
 CLEAN=(-u RESTACT_MCP_HOST_URL -u RESTACT_MCP_HOSTS -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN)
@@ -111,7 +111,8 @@ whoami_subject() {
 
 say "M11 — restact mcp: host and bearer from the selected context"
 
-start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
+# Which token was sent is proved by the name the verb reads, so verbs see real identities (ADR-0173 D1).
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
 # exec=public: the verb must run for any caller (anonymous included) so the subject it reports is the
 # only thing that differs between the rows.
 out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $ROOT_JWT" \

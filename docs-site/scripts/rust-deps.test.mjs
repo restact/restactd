@@ -353,6 +353,31 @@ test('a crate-root item defined in lib.rs resolves to the root', () => {
   assert.deepEqual(edges.filter((e) => e.from === 'b'), [edge('b', 'lib', 1, true)]);
 });
 
+// 8a. Root glob scope
+
+// A module under the crate root that does `use crate::*;` sees the root's modules by bare name
+// (`auth::f()`), as the crate root's own children do. The scanner must resolve those from the root.
+test('a bare module path after `use crate::*;` resolves from the crate root', () => {
+  const lib = 'mod auth;\nmod server;\n';
+  const dispatch = 'use crate::*;\nfn f() { auth::check(); }\n';
+  const edges = scan({ 'lib.rs': lib, 'auth.rs': stub, 'server/mod.rs': 'mod dispatch;\n', 'server/dispatch.rs': dispatch });
+  assert.deepEqual(edges.filter((e) => e.from === 'server'), [edge('server', 'auth', 1, false), edge('server', 'lib', 1, true)]);
+});
+
+test('the same bare path without `use crate::*;` still makes no edge', () => {
+  const lib = 'mod auth;\nmod server;\n';
+  const dispatch = 'fn f() { auth::check(); }\n';
+  const edges = scan({ 'lib.rs': lib, 'auth.rs': stub, 'server/mod.rs': 'mod dispatch;\n', 'server/dispatch.rs': dispatch });
+  assert.deepEqual(edges.filter((e) => e.from === 'server'), []);
+});
+
+test('a `use crate::*;` inside an inline mod gives that mod the root scope', () => {
+  const lib = 'mod auth;\nmod server;\n';
+  const dispatch = 'mod inner {\n    use crate::*;\n    fn f() { auth::check(); }\n}\n';
+  const edges = scan({ 'lib.rs': lib, 'auth.rs': stub, 'server/mod.rs': 'mod dispatch;\n', 'server/dispatch.rs': dispatch });
+  assert.deepEqual(edges.filter((e) => e.from === 'server'), [edge('server', 'auth', 1, false), edge('server', 'lib', 1, true)]);
+});
+
 // 8. Ignored paths
 
 test('std, core, ::crate and external crates make no edge; self-references are dropped', () => {

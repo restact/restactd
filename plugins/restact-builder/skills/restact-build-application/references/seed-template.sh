@@ -50,7 +50,7 @@ put_obj() {
 		-H 'Content-Type: application/json' -H "Authorization: Bearer $tok" \
 		--data-binary "$json" "$B/v1/$path")"
 	case "$code" in
-	200 | 204) : ;;
+	200 | 201 | 204) : ;;
 	*) printf '    WARN PUT /v1/%s -> %s\n' "$path" "$code" >&2 ;;
 	esac
 }

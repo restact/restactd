@@ -69,21 +69,21 @@ fn fixture() -> Fixture {
     let key = key(7);
     let comp = component(&engine, "alpha");
     let artifact = comp.serialize().expect("serialize");
-    let entry = seal(&key, &fp, &DIGEST_A, &comp).expect("seal");
+    let entry = seal(&key, &fp, &DIGEST_A, &comp, |_| Ok::<_, String>(Vec::new())).expect("seal");
     Fixture { engine, fp, key, comp, artifact, entry }
 }
 
 #[test]
 fn a_sealed_entry_opens_to_the_component_that_was_sealed() {
     let f = fixture();
-    let c = open(&f.engine, &f.key, &f.fp, &DIGEST_A, &f.entry).expect("sealed entry opens");
+    let (c, _) = open(&f.engine, &f.key, &f.fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).expect("sealed entry opens");
     assert_eq!(export_names(&c, &f.engine), vec!["alpha".to_string()]);
 }
 
 #[test]
 fn sealing_is_deterministic_and_the_entry_is_larger_than_the_artifact() {
     let f = fixture();
-    assert_eq!(f.entry, seal(&f.key, &f.fp, &DIGEST_A, &f.comp).expect("seal"));
+    assert_eq!(f.entry, seal(&f.key, &f.fp, &DIGEST_A, &f.comp, |_| Ok::<_, String>(Vec::new())).expect("seal"));
     // header + 32-byte tag + artifact (D4)
     assert!(f.entry.len() >= f.artifact.len() + 32, "entry carries a 32-byte tag plus a header");
 }
@@ -96,7 +96,7 @@ fn flipping_any_single_byte_of_the_entry_is_refused() {
         let mut bad = f.entry.clone();
         bad[i] ^= 0x01;
         assert!(
-            open(&f.engine, &f.key, &f.fp, &DIGEST_A, &bad).is_err(),
+            open(&f.engine, &f.key, &f.fp, &DIGEST_A, &bad, |_, _| Ok::<_, String>(())).is_err(),
             "flipping byte {i} of {} must be refused",
             f.entry.len()
         );
@@ -108,21 +108,21 @@ fn a_truncated_or_extended_entry_is_refused() {
     let f = fixture();
     for len in 0..f.entry.len() {
         assert!(
-            open(&f.engine, &f.key, &f.fp, &DIGEST_A, &f.entry[..len]).is_err(),
+            open(&f.engine, &f.key, &f.fp, &DIGEST_A, &f.entry[..len], |_, _| Ok::<_, String>(())).is_err(),
             "an entry truncated to {len} bytes must be refused"
         );
     }
     let mut longer = f.entry.clone();
     longer.push(0);
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &longer).is_err(), "a trailing byte is refused");
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &[]).is_err(), "an empty entry is refused");
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &longer, |_, _| Ok::<_, String>(())).is_err(), "a trailing byte is refused");
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &[], |_, _| Ok::<_, String>(())).is_err(), "an empty entry is refused");
 }
 
 #[test]
 fn the_wrong_key_is_refused() {
     let f = fixture();
     let other = key(8);
-    assert!(open(&f.engine, &other, &f.fp, &DIGEST_A, &f.entry).is_err());
+    assert!(open(&f.engine, &other, &f.fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).is_err());
 }
 
 #[test]
@@ -132,20 +132,20 @@ fn an_entry_sealed_by_a_different_key_for_a_different_component_is_not_loaded() 
     let f = fixture();
     let attacker = key(99);
     let beta = component(&f.engine, "beta");
-    let planted = seal(&attacker, &f.fp, &DIGEST_A, &beta).expect("seal");
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &planted).is_err());
+    let planted = seal(&attacker, &f.fp, &DIGEST_A, &beta, |_| Ok::<_, String>(Vec::new())).expect("seal");
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &planted, |_, _| Ok::<_, String>(())).is_err());
 }
 
 #[test]
 fn the_wrong_component_digest_is_refused() {
     // A valid entry for component A must not stand in for component B (D4: the digest is inside the tag).
     let f = fixture();
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_B, &f.entry).is_err());
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_B, &f.entry, |_, _| Ok::<_, String>(())).is_err());
     // And the substitution direction: B's artifact sealed (correctly) for B, offered for A.
     let beta = component(&f.engine, "beta");
-    let for_b = seal(&f.key, &f.fp, &DIGEST_B, &beta).expect("seal");
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &for_b).is_err());
-    let c = open(&f.engine, &f.key, &f.fp, &DIGEST_B, &for_b).expect("B opens as B");
+    let for_b = seal(&f.key, &f.fp, &DIGEST_B, &beta, |_| Ok::<_, String>(Vec::new())).expect("seal");
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &for_b, |_, _| Ok::<_, String>(())).is_err());
+    let (c, _) = open(&f.engine, &f.key, &f.fp, &DIGEST_B, &for_b, |_, _| Ok::<_, String>(())).expect("B opens as B");
     assert_eq!(export_names(&c, &f.engine), vec!["beta".to_string()]);
 }
 
@@ -155,10 +155,10 @@ fn the_wrong_fingerprint_is_refused() {
     let f = fixture();
     let other_engine = engine(false);
     let other_fp = Fingerprint::of(&other_engine);
-    let planted = seal(&f.key, &other_fp, &DIGEST_A, &f.comp).expect("seal");
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &planted).is_err());
+    let planted = seal(&f.key, &other_fp, &DIGEST_A, &f.comp, |_| Ok::<_, String>(Vec::new())).expect("seal");
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &planted, |_, _| Ok::<_, String>(())).is_err());
     // The fingerprint distinguishes engine settings at all.
-    assert!(open(&f.engine, &f.key, &other_fp, &DIGEST_A, &f.entry).is_err());
+    assert!(open(&f.engine, &f.key, &other_fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).is_err());
 }
 
 #[test]
@@ -169,8 +169,8 @@ fn a_correctly_sealed_artifact_built_under_other_settings_is_still_refused() {
     let f = fixture();
     let no_fuel = engine(false);
     let foreign = component(&no_fuel, "alpha");
-    let lying = seal(&f.key, &f.fp, &DIGEST_A, &foreign).expect("seal");
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &lying).is_err());
+    let lying = seal(&f.key, &f.fp, &DIGEST_A, &foreign, |_| Ok::<_, String>(Vec::new())).expect("seal");
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &lying, |_, _| Ok::<_, String>(())).is_err());
 }
 
 /// restact#385. `seal` takes the `Component` and serializes it itself, so the only bytes that can
@@ -180,8 +180,8 @@ fn a_correctly_sealed_artifact_built_under_other_settings_is_still_refused() {
 /// exact signature: a `&[u8]` parameter fails to compile here.
 #[test]
 fn seal_takes_a_component_not_raw_bytes() {
-    type SealFn = fn(&CacheKey, &Fingerprint, &[u8; 32], &Component) -> Result<Vec<u8>, restact_cwasm::Error>;
-    let _seal: SealFn = seal;
+    type SealFn = fn(&CacheKey, &Fingerprint, &[u8; 32], &Component, fn(&[u8]) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, restact_cwasm::Error>;
+    let _seal: SealFn = seal::<String>;
 }
 
 #[test]
@@ -197,9 +197,9 @@ fn key_length_is_32_to_4096_bytes() {
 fn a_longer_operator_key_works_and_differs_from_a_shorter_one() {
     let f = fixture();
     let long = CacheKey::from_bytes(&key_bytes(7, 64)).expect("64-byte key");
-    let entry = seal(&long, &f.fp, &DIGEST_A, &f.comp).expect("seal");
-    assert!(open(&f.engine, &long, &f.fp, &DIGEST_A, &entry).is_ok());
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &entry).is_err());
+    let entry = seal(&long, &f.fp, &DIGEST_A, &f.comp, |_| Ok::<_, String>(Vec::new())).expect("seal");
+    assert!(open(&f.engine, &long, &f.fp, &DIGEST_A, &entry, |_, _| Ok::<_, String>(())).is_ok());
+    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &entry, |_, _| Ok::<_, String>(())).is_err());
 }
 
 #[test]

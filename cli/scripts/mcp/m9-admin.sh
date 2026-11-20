@@ -230,7 +230,7 @@ run_options_round() {
 run_timeout_round() {
   say "M9 — RESTACT_MCP_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
   start_host "$HOSTENV" || exit 1
-  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 408,
+  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 504,
   # and fuel=100000000000 (the default RESTACT_MAX_VERB_FUEL ceiling) does the same for the 429
   # cpu-budget, whose default 200M a fast CPU burns in under 1 s. The only deadline that can
   # fire inside the 1 s window is then the bridge's.
@@ -380,6 +380,37 @@ run_deploy_round() {
     ok "calls:[] on an options redeploy clears the call edges"
   else
     bad "calls:[] should clear the edges: $BODY / $(meta_of demo:pol | jq -c .callGraph)"
+  fi
+
+  # --- `requires`: feature tokens the verb needs, forwarded to the host's `requires` parameter ---
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:6}; }","requires":["object-data-access"]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e '.requiresFeatures == ["object-data-access"]' >/dev/null 2>&1; then
+    ok "requires:[object-data-access] on an options redeploy: the host's meta shows requiresFeatures"
+  else
+    bad "requires should reach the host and show as requiresFeatures: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:7}; }","wall_ms":1700}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e '.requiresFeatures == ["object-data-access"]' >/dev/null 2>&1; then
+    ok "another option's redeploy carries requiresFeatures over (a POST that omits it would clear it)"
+  else
+    bad "requiresFeatures should survive an unrelated options redeploy: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:8}; }","requires":[]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e 'has("requiresFeatures") | not' >/dev/null 2>&1; then
+    ok "requires:[] on a redeploy clears requiresFeatures"
+  else
+    bad "requires:[] should clear the list: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:9}; }","requires":["no-such-feature"]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and (.result.structuredContent.status? == 501) and (tostring | contains("no-such-feature"))' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e 'has("requiresFeatures") | not' >/dev/null 2>&1 \
+     && [ "$(code_of demo:pol)" = 'function invoke(i){ return {ok:true,v:8}; }' ]; then
+    ok "an unadvertised token: 501 naming it, and the verb is untouched"
+  else
+    bad "an unadvertised token should be 501 naming it with nothing deployed: $BODY / $(code_of demo:pol)"
   fi
 
   # --- an ALIAS spelling of the existing route ("demo/") is the existing route (review R1) ---
@@ -616,8 +647,8 @@ run_etag_round() {
 run_deploy_auth_round() {
   say "M9 task 2 — a non-owner write-grantee passing exec on an existing verb is refused"
   local WIZ BOB
-  WIZ=$(mint '{"sub":"wiz","exp":9999999999}')
-  BOB=$(mint '{"sub":"bob","exp":9999999999}')
+  WIZ=$(mint_sub wiz)
+  BOB=$(mint_sub bob)
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
   req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ"
@@ -671,6 +702,9 @@ run_verb_admin_round() {
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.type] == ["array"])
+      and ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.items
+            | (.additionalProperties == false) and (.properties | keys == ["acl","default","final","inherit","name","scope","type"])
+              and (.properties.default | has("type") | not) and (.properties.acl.additionalProperties == false)] == [true])
       and ([.result.tools[] | select(.name=="rollback_verb") | .inputSchema.properties | has("sourceSha256") and has("sourceMediaType")] == [true])
       and ([.result.tools[] | select(.name=="set_verb_policy" or .name=="set_verb_props" or .name=="rollback_verb") | .inputSchema.properties | has("if_match")] | all)
     ' >/dev/null 2>&1; then
@@ -796,10 +830,17 @@ run_verb_admin_round() {
   else
     bad "an object dataProperties should be refused: $BODY"
   fi
+  # #1220: the schema's acl and non-string default reach the host as declared
+  call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"},{"name":"hp","default":{"max":10},"acl":{"read":["role:editor"],"write":["owner"]}}]}'
+  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '.dataProperties[] | select(.name=="hp") | .default == {"max":10} and .acl.read == ["role:editor"] and .acl.write == ["owner"]' >/dev/null 2>&1; then
+    ok "set_verb_props sets a declaration with an acl and an object default"
+  else
+    bad "set_verb_props should store hp's acl and object default: $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
+  fi
 
   # --- get_policy reads ?meta=policy, raw adds raw=1 ---
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"title":"Dune"}' "$BASE/v1/library/book/1")
-  [ "$RC" = "204" ] || bad "seed object library/book/1 failed (RC=$RC)"
+  [ "$RC" = "201" ] || bad "seed object library/book/1 failed (RC=$RC)"
   call get_policy '{"path":"library/book/1"}'
   if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/v1/library/book/1?meta=policy" | jq -cS '.')" ]; then
     ok "get_policy returns the host's ?meta=policy body"

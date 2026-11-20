@@ -139,11 +139,12 @@ pub fn wait_for_bound_port(
     loop {
         let text = String::from_utf8_lossy(&stdout_log.lock().expect("stdout mutex")).into_owned();
         if let Some(line) = text.lines().find(|l| l.starts_with("REST:ACT host on http://")) {
-            return line
-                .rsplit(':')
-                .next()
-                .and_then(|tail| tail.parse::<u16>().ok())
-                .unwrap_or_else(|| panic!("boot line carried no parseable port: {line:?}"));
+            if let Some(port) = line.rsplit(':').next().and_then(|tail| tail.parse::<u16>().ok()) {
+                return port;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("boot line carried no parseable port: {line:?}");
         }
         if let Ok(Some(st)) = child.try_wait() {
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
@@ -152,6 +153,11 @@ pub fn wait_for_bound_port(
             );
         }
         if Instant::now() > deadline {
+            // Kill and reap this child (by its own pid, never by name) before panicking, so a
+            // caller that has not yet wrapped it in a kill-on-drop guard leaves no orphan
+            // behind (restact#544).
+            let _ = child.kill();
+            let _ = child.wait();
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
             panic!(
                 "restactd never printed its boot line within {timeout:?}; stdout so far:\n{text}\nstderr so far:\n{err}"

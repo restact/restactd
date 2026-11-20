@@ -8,7 +8,7 @@ How to build, run, test and extend restactd. If you are new to the code, read
 Rust is pinned to an exact version (currently 1.99.1). [`mise.toml`](../mise.toml) is the source
 of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
 target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
-in `Cargo.toml` is its major.minor; the Dockerfile builder stage's `rust:` tag and digest is the fourth site.
+in `Cargo.toml` is its major.minor; the `rust:` tag and digest of the Dockerfile's builder and runners stages (and `release/build.Dockerfile`'s) is the fourth site.
 `make check-toolchain-pin` fails if they disagree. To bump Rust, edit all four together and fix what the new clippy reports. CI installs the
 pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time setup:
 
@@ -82,6 +82,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
+| `make host-doc` | `cargo doc` for the restactd library with `postgres`, `otel` and `openbao`: a missing doc comment on a public item or a broken doc link fails, as in CI's lint-test job |
 | `make smoke` / `make conformance` | the headline black-box suites |
 | `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
@@ -124,8 +125,9 @@ running instance first.
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
-| `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408. |
-| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
+| `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
+| `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
+| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`, whose database the suite empties between phases: point it only at a disposable one). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
@@ -159,7 +161,7 @@ percentage would conflate code that is verifiable in two different ways:
 | `make coverage-functional` | Functional line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary and its worker subprocesses. |
 
 The optional PostgreSQL backend (`host/src/pg/*.rs`) and the cross-node
-wiring in `lib.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
+wiring in `boot.rs`, `server/` and `worker.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
 are not unit-testable in-process, because they need a real database or a separate worker process. A
 real-database "unit" test would exercise Postgres, not the type under test. So the PostgreSQL backend is
 excluded from the unit number (`make coverage` builds default features, so `pg/*.rs` isn't compiled)
@@ -174,7 +176,10 @@ black-box suite rather than reaching for a unit test that can't exist.
 ## Docker
 
 The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The builder compiles the
-host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
+host plus the example verbs. Both scripting-tier runners come from a stage that runs
+[`scripts/release/runners-inner.sh`](../scripts/release/runners-inner.sh), the same script and pins
+(`release/versions.env`, with a checksum-verified WASI SDK) as the release, so the image carries the
+release's runner bytes. The runtime image is a slim,
 non-root Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
 override it with the names clients use.
@@ -194,8 +199,9 @@ curl localhost:8080/healthz          # -> ok
 - The first (cold) build is slow: the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
-- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The maintainer steps for cutting a release are in [Releasing](project/releasing.md).
-- The `Dockerfile` build above is for development, and it targets `linux/amd64`.
+- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them (on a kernel without Landlock, set `RESTACT_WORKER_CONFINEMENT=best-effort` so the process-isolation boot can start) and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The steps a maintainer follows to cut a release are in [Releasing](project/releasing.md).
+- The `Dockerfile` build above is for development, and it targets `linux/amd64`. Its runners stage always builds as
+  amd64, so on an arm64 Linux host register amd64 emulation (binfmt with QEMU) first.
   [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs it on demand as a build and boot check; it publishes nothing.
   Released images are assembled from the release tarballs by [`release/image.Dockerfile`](../release/image.Dockerfile); see [Releasing](project/releasing.md).
 
@@ -222,6 +228,12 @@ keeps the expression and that step in place. The hosted runners are smaller than
 ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
 before treating it as a regression.
 
+Once a week, [`weekly-package.yml`](../.github/workflows/weekly-package.yml) checks that every crate
+we publish would still publish: `make package-check-verify` builds each workspace crate from its own
+`.crate` against the live crates.io index, and `make sdk-package-check` dry-runs `restact-sdk`.
+Nothing is uploaded. It runs only in the public repository, on a GitHub-hosted runner, and a red run
+is the signal. The heavy CI jobs keep the fast offline form, `make package-check`.
+
 A workflow run from a fork waits for a maintainer to approve it, for every outside collaborator.
 Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
 executes that code on a GitHub-hosted runner with a read-only token and no secrets.
@@ -233,7 +245,7 @@ top-level Markdown and licence files. Test hosts seed fixture pages rather than 
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.
 
-The otel, PostgreSQL and plugin end-to-end jobs, and the MCP bridge suites inside the `suites` job,
+The otel, PostgreSQL and wasm-runner jobs, and the MCP bridge and plugin end-to-end suites inside the `suites` job,
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
@@ -269,18 +281,55 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 | `RESTACT_LANES=3` | the `warmup` entries first (the cargo builds, spike-smoke, the `restact` build variants; a failure stops the run), then lanes A, B and C concurrently on port blocks 9181, 9191 and 9201, each with its own `TMPDIR` under `<base>/<lane>/tmp`; `<base>` is `$RUNNER_TEMP/lanes` in CI and a fresh `mktemp -d "$TMPDIR/lanes.XXXXXX"` (printed) locally. |
 | repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
-| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry. MCP runs unless `false` (CI passes the classifier's result). The plugins-e2e entry runs only when its gate is `true` (default off, so `make suites` does not start it; CI runs `plugins-e2e` as a job of its own). |
+| `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry; both run unless `false`, so `make suites` runs them, and CI passes the classifier's `mcp` and `plugins_e2e` results. |
+| `RESTACT_GUESTS_PREBUILT=1` | exported by `lanes.sh` to every suite: they skip their example (`cargo component build` and SDK) and runner builds and exit 2 if a `.wasm` is missing, so no lane rewrites a file another lane reads. Unset (a standalone run), suites build their own guests. |
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
-lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
-adds a warning (a likely sign that the host was starved of CPU). The lane logs
-(`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
+lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408 or 504
+adds a warning (a likely sign that the host was starved of CPU). A failed or timed-out suite's line also carries
+the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
+the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and
+end CPU probes print the same counters. The lane logs (`*.log`, `*.rc`, `*.secs`, `*.mem`, and the logs in a
+failed suite's kept run directory; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
 
 To try lanes on CI without changing the variable, run `ci.yml` by hand with its `lanes` input
 (`gh workflow run ci.yml -f lanes=3`); the input wins over the variable for that run only.
+
+### Dependabot image bumps
+
+Every container image is pinned by tag and digest, and Dependabot bumps the pins it can read: the
+`FROM` lines of the Dockerfiles, the compose files' `image:` lines, and
+[`scripts/ci/image-pins/Dockerfile`](../scripts/ci/image-pins/Dockerfile), a never-built list of the images
+pinned only in scripts, the Makefile and workflows. The same pins are copied into those places and
+into these docs, and `check-image-pins` (in the static job) requires every copy to match a tracked
+pin, tag and digest. A Dependabot image PR therefore goes red until you run `make sync-image-pins`
+on its branch and push. The target rewrites every stale copy to the tracked pin, then runs the check.
+A new image pinned outside a Dockerfile or compose file needs a `FROM` line in the tracker first.
+
+The tracker is not under `.github/`: GitHub refuses a Dependabot `docker` or `docker-compose` pull request
+that writes under that directory, and one such entry blocks the whole docker group. `check-image-pins`
+fails on a `dependabot.yml` entry for either ecosystem whose directory lies under `/.github`.
+
+A registry that rebuilds its version tags also drops the old digest, which breaks every pull of the pin.
+Pin such an image by an immutable tag where the project offers one: the skopeo image is
+`quay.io/skopeo/stable:v<version>-immutable`, a tag the skopeo project does not overwrite, and
+`scripts/release/image-contract-test.sh` holds the release scripts to that shape. The nightly workflow's
+`image pins still resolve` job runs `scripts/ci/check-image-pins-resolve.sh` (also `make check-image-pins-resolve`),
+which asks each registry whether every pinned digest is still served. It goes red on a digest the registry
+says is gone and on a registry it could not check. `make check-image-pins-resolve-test` is its offline
+self-test, and `scripts/ci/check-image-pins.sh --list` prints the pinned refs it checks.
+
+The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` line) and the
+`playwright` version in `docs-site/pnpm-lock.yaml` move together, in one PR: after `make sync-image-pins`,
+`check-playwright-image-test` stays red until the lockfile locks the same version (and an npm playwright
+bump needs the tracker's `FROM` line moved to it first, then the sync).
+
+No workflow step may install packages with apt or `playwright install-deps`; the static job enforces it
+(`check-no-apt-test`). The Dockerfile builds still run `apt-get` inside `docker build`, so an image build can still
+depend on a Debian mirror.
 
 ## Conventions & constraints
 
@@ -308,7 +357,7 @@ To try lanes on CI without changing the variable, run `ci.yml` by hand with its 
 
 | You want to… | Start in… |
 |---|---|
-| Add or change a route | `host/src/lib.rs` (the axum router + `handle_v1` dispatch). |
+| Add or change a route | `host/src/server/router.rs` (the axum router) and `host/src/server/dispatch.rs` (`handle_v1` dispatch). |
 | Change how verbs resolve/bind | `host/src/registry.rs`. |
 | Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
 | Add an executor backend | implement the `Executor` trait in `host/src/executors.rs`. |
@@ -336,5 +385,5 @@ To try lanes on CI without changing the variable, run `ci.yml` by hand with its 
 ## Where things live
 
 - Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
-- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
+- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md), its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/stackumi/restact#specification-documents)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)

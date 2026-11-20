@@ -1,9 +1,9 @@
 //! The CLI's HTTP layer: one client that never follows a redirect, caps every body while it is
 //! being read, and maps every failure to a [`CliError`] with the documented exit code.
 //!
-//! This is separate from `restact::host::HostClient`, which follows up to five redirects and
-//! reads whole bodies; the MCP bridge keeps that behaviour. Redirects stay off here so a bearer
-//! can never reach a second origin (cli.md 3.3).
+//! This is separate from `restact::host::HostClient`, which reads bodies to a per-call cap and follows
+//! redirects only on a discovery request that carries no bearer. Redirects stay off here so a
+//! bearer can never reach a second origin (cli.md 3.3).
 
 use restact::exit;
 use restact::output::{sanitize_line, sanitize_text};
@@ -21,6 +21,24 @@ pub struct CliError {
     /// The command already wrote this failure to stdout (`events tail --json` ends its stream
     /// with one error line), so `main` prints nothing more in `--json` mode.
     pub reported: bool,
+    /// The content type and body of a non-2xx answer, for a caller that decides whose error it is.
+    pub answer: Option<(Option<String>, Vec<u8>)>,
+}
+
+/// The one-line error for a problem answer. The title is one line; the detail may span lines but
+/// is cleaned of bidi and format characters, as every server-supplied string is.
+pub fn problem_message(problem: &Problem) -> String {
+    let head = problem
+        .restact_code
+        .as_deref()
+        .or(problem.title.as_deref())
+        .unwrap_or("unknown");
+    format!(
+        "{} (HTTP {}): {}",
+        sanitize_line(head),
+        problem.status.unwrap_or(0),
+        sanitize_text(problem.detail.as_deref().unwrap_or(""))
+    )
 }
 
 impl CliError {
@@ -31,6 +49,7 @@ impl CliError {
             problem: None,
             message: message.into(),
             reported: false,
+            answer: None,
         }
     }
 
@@ -57,6 +76,19 @@ impl CliError {
     }
 }
 
+/// The failure for a 3xx answer the command does not follow.
+pub fn redirect_error(status: u16, location: Option<&str>) -> CliError {
+    let to = location
+        .map(|l| format!(" to {}", sanitize_line(l)))
+        .unwrap_or_default();
+    let mut e = CliError::new(
+        exit::for_http_status(status),
+        format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
+    );
+    e.status = Some(status);
+    e
+}
+
 impl From<anyhow::Error> for CliError {
     fn from(e: anyhow::Error) -> CliError {
         CliError::usage(format!("{e:#}"))
@@ -68,6 +100,8 @@ pub struct Reply {
     pub status: u16,
     pub content_type: Option<String>,
     pub etag: Option<String>,
+    pub location: Option<String>,
+    pub warnings: Vec<restact::warning::AccessorReadBoundary>,
     pub body: Vec<u8>,
 }
 
@@ -75,7 +109,12 @@ pub struct Reply {
 #[derive(Default)]
 pub struct Opts {
     pub headers: Vec<(&'static str, String)>,
+    /// Caller-named headers (`call --header`), applied after the fixed ones.
+    pub extra_headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Hand back a 302 or 303 that carries a `Location` as a reply, so the caller can decide
+    /// whether the verb that sent it may redirect (an HTTP verb's reply, else an error).
+    pub redirect_ok: bool,
 }
 
 pub struct Client {
@@ -144,9 +183,13 @@ impl Client {
         }
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| CliError::usage("invalid HTTP method"))?;
+        let redirect_ok = opts.redirect_ok;
         let mut req = self.http.request(method, &url);
         for (k, v) in &opts.headers {
             req = req.header(*k, v);
+        }
+        for (k, v) in &opts.extra_headers {
+            req = req.header(k.as_str(), v);
         }
         if let Some(b) = opts.body {
             req = req.body(b);
@@ -155,7 +198,7 @@ impl Client {
             req = req.bearer_auth(t);
         }
         let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
-        self.finish(resp).await
+        self.finish(resp, redirect_ok).await
     }
 
     /// `OPTIONS {base}{path}` with NO credential: whether the route is deployed and, from `Allow`,
@@ -245,7 +288,7 @@ impl Client {
             return Err(e);
         }
         // Not a stream: the error path reads a capped body and builds the usual error.
-        match tokio::time::timeout(idle, self.finish(resp)).await {
+        match tokio::time::timeout(idle, self.finish(resp, false)).await {
             Ok(Err(e)) => Err(e),
             Ok(Ok(_)) => Err(CliError::new(exit::FAILED, "unexpected answer")),
             Err(_) => Err(CliError::transport(format!(
@@ -256,7 +299,7 @@ impl Client {
     }
 
     /// Read the answer to a request: a 2xx is a [`Reply`], anything else the matching [`CliError`].
-    async fn finish(&self, mut resp: reqwest::Response) -> Result<Reply, CliError> {
+    async fn finish(&self, mut resp: reqwest::Response, redirect_ok: bool) -> Result<Reply, CliError> {
         let status = resp.status().as_u16();
         if self.verbose {
             eprintln!("< {status}");
@@ -264,8 +307,7 @@ impl Client {
         let location = resp
             .headers()
             .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -276,6 +318,12 @@ impl Client {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let warnings = restact::warning::parse_restact_warnings(
+            resp.headers()
+                .get_all("restact-warning")
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
             return Err(self.too_large());
         }
@@ -286,41 +334,26 @@ impl Client {
             }
             body.extend_from_slice(&chunk);
         }
-        if (200..300).contains(&status) {
+        let located = redirect_ok && matches!(status, 302 | 303) && location.is_some();
+        if (200..300).contains(&status) || located {
             return Ok(Reply {
                 status,
                 content_type,
                 etag,
+                location,
+                warnings,
                 body,
             });
         }
         if (300..400).contains(&status) {
-            let to = location
-                .map(|l| format!(" to {}", sanitize_line(&l)))
-                .unwrap_or_default();
-            let mut e = CliError::new(
-                exit::for_http_status(status),
-                format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
-            );
-            e.status = Some(status);
-            return Err(e);
+            return Err(redirect_error(status, location.as_deref()));
         }
         let problem = Problem::from_http(status, content_type.as_deref(), &body);
-        // The title is one line; the detail may span lines but is cleaned of bidi and format characters.
-        let head = problem
-            .restact_code
-            .as_deref()
-            .or(problem.title.as_deref())
-            .unwrap_or("unknown");
-        let message = format!(
-            "{} (HTTP {}): {}",
-            sanitize_line(head),
-            problem.status.unwrap_or(0),
-            sanitize_text(problem.detail.as_deref().unwrap_or(""))
-        );
+        let message = problem_message(&problem);
         let mut e = CliError::new(exit::for_http_status(status), message);
         e.status = Some(status);
         e.problem = Some(problem.raw);
+        e.answer = Some((content_type, body));
         Err(e)
     }
 
@@ -346,5 +379,49 @@ impl Client {
             msg.push_str("; no server is named, so the default was used. Name one with --url, or run `restact context add NAME --url URL --use`");
         }
         CliError::transport(msg)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod prefixed_base_tests {
+    use super::*;
+    use restact::testing::mock_router;
+
+    fn client(base: &str) -> Client {
+        Client::new(base, None, Duration::from_secs(10), 1 << 20, false).unwrap()
+    }
+
+    // A base URL may carry a path prefix: paths are joined to it as text, and a URI reference
+    // the server returns (a `statusUrl` in the 202 body) is handed on as received, for the
+    // caller to resolve against the URL of the request that returned it.
+
+    #[test]
+    fn the_base_keeps_its_path_and_loses_only_trailing_slashes() {
+        assert_eq!(client("http://h/restact/").base(), "http://h/restact");
+        assert_eq!(client("http://h/restact").base(), "http://h/restact");
+        assert_eq!(client("http://h/").base(), "http://h");
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_to_the_prefixed_path_exactly_once() {
+        let host = mock_router(|_| (200, String::new(), b"{}".to_vec())).await;
+        let c = client(&format!("{}/restact/", host.url));
+        c.get("/v1/a").await.unwrap();
+        c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        let seen: Vec<String> = host.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(seen, vec!["/restact/v1/a", "/restact/v1/a:act"]);
+    }
+
+    #[tokio::test]
+    async fn a_202_body_with_a_prefixed_status_url_is_printed_as_received() {
+        let body = br#"{"callId":"1","statusUrl":"/restact/operations/1"}"#.to_vec();
+        let host = mock_router(move |_| (202, "content-type: application/json\r\n".into(), body.clone())).await;
+        let c = client(&format!("{}/restact", host.url));
+        let reply = c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        assert_eq!(reply.status, 202);
+        let v: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(v["statusUrl"], "/restact/operations/1");
+        assert_eq!(host.requests().len(), 1, "the client must not follow the status URL itself");
     }
 }

@@ -51,7 +51,7 @@ path = "../../wit"
 # script gains a new global — this only widens the SET of capabilities a
 # future py-runner binding could reach, exactly like the js-runner's world
 # bump on its own (before its `llm.complete` global) would have been.
-world = "plugin-object-compose-event-llm"
+world = "plugin-object-compose-event-llm-http-handler"
 
 [profile.release]
 # Size-first: the monty VM + Ruff parser is heavier than QuickJS (~5.5 MB unopt).

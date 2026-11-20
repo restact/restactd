@@ -1,0 +1,19 @@
+package rest-act:plugin@0.1.0;
+
+/// Composition capability: lets a verb invoke ANOTHER verb.
+///
+/// GATED. The host links this import only for verbs that target the
+/// `plugin-compose` world AND declare their call edges in their deployment
+/// manifest. At runtime the host enforces the declared call graph,
+/// depth/fan-out/cycle limits, a single shared per-request resource budget, and
+/// capability attenuation (the callee receives a SUBSET of the caller's
+/// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the core draft §Composition.
+interface compose {
+    use types.{payload, invocation-error};
+
+    /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
+    /// Returns the callee's output payload, or an `invocation-error`: the
+    /// callee's own error, passed up, or one the host raises for the call itself
+    /// (a limit, a refused or undeclared edge, a missing route).
+    invoke: func(verb: string, input: payload) -> result<payload, invocation-error>;
+}

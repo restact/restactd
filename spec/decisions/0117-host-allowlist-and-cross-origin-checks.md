@@ -107,7 +107,7 @@ send no `Origin`.
 
 - Scope: every request whose method is not `GET`, `HEAD` or `OPTIONS`, on every route (data plane,
   management, deploy, actions, grants, admin, routes an embedder registers through `HostBuilder`), and
-  every request to `/mcp` or under it, whatever the method (the MCP transport spec requires Origin
+  every request to `/mcp` or under it while the facet is mounted (ADR-0093 D5), whatever the method (the MCP transport spec requires Origin
   validation on all incoming connections).
 - Classification, the algorithm of Go's `CrossOriginProtection` and tower-http's `CsrfLayer`:
   1. An `Origin` byte-equal to an entry of the `RESTACT_CORS_ALLOW_ORIGIN` list: allowed. The opaque origin `null` is never listed, even if the operator writes it (every sandbox shares it); the host logs a boot warning for it.

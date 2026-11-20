@@ -73,7 +73,7 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
   that path's next write.
 - The frozen WIT contract is untouched — an HTTP/storage feature, not a guest capability.
 - Advertised in discovery (`object-listing`), enumerated in `featureToken`
-  (`openapi/x-restact-extension.schema.json`), specified in the draft (§Object collection listing),
+  (`openapi/x-restact-extension.schema.json`), specified in the Objects draft (§Object collection listing),
   gated in conformance (`OPT/OBJLIST-01`, `AUTHZ/OBJLIST-FILTER`).
 
 ## Access log
@@ -396,6 +396,6 @@ diagnostics (L6). JS and Python runners: unchanged.
 ### References
 
 ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
-ADR-0092; draft §Object collection listing, §Collections, Security Considerations; restact#291,
+ADR-0092; Objects draft §Object collection listing; draft §Collections, Security Considerations; restact#291,
 restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j);
 research memo A (`spec/decisions/board/research-memo-A.md`).
