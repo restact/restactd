@@ -2718,7 +2718,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let got = c.send("GET", "/v1/dp-shape:op/props", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
-        if v.as_object().map(|o| o.keys().collect::<Vec<_>>()) != Some(vec!["dataProperties"]) {
+        if v.as_object().map(|o| o.keys().map(String::as_str).collect::<Vec<_>>()) != Some(vec!["dataProperties"]) {
             return Err(format!("props is not an object whose only member is dataProperties: {}", truncate(&got.body)));
         }
         let names: Vec<&str> = v["dataProperties"].as_array().ok_or("dataProperties is not an array")?.iter().filter_map(|d| d["name"].as_str()).collect();
