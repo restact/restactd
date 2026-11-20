@@ -284,7 +284,7 @@ The default for a verb that requests no memory is 32 MiB (H13). The ceiling a ho
 
 ## Calibration
 
-The sha256s in the figures below are those of the pair that was measured. The current pair, whose runtime build takes the HTTP handler world and whose compiler's typed check moves to it, has not been re-measured. The change adds no cost dimension: VALIDATE's compile cost does not depend on the two interfaces, and a `0x03` RUN adds only two interfaces to link and a host crossing per setter call.
+Every figure below was measured on the pair named under [What was measured](#what-was-measured). Mode `0x03` adds no cost dimension: VALIDATE's compile cost does not depend on the `request` and `response` interfaces, and a `0x03` RUN adds only those two interfaces to link and a host crossing per setter call.
 
 H6 and H12 depend on measured figures. They are in `examples/wasm-runner/calibration/results.json`, rendered here by `examples/wasm-runner/calibration/render.mjs`: every table, figure and list between the marker comments below is generated, and a hand edit there is overwritten. The key each figure comes from is in brackets.
 
