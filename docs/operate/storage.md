@@ -340,7 +340,7 @@ To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#reco
 
 ## The identity key
 
-Verbs see a pairwise caller identifier derived from a per-store key ([Identity key](../configuration.md#identity-key)). A host over an empty store creates the key at first boot. For a store that already holds data from a build before the feature, create it with the server stopped:
+Verbs see a pairwise caller identifier derived from a per-store key ([Identity key](../configuration.md#identity-key)). A host over an empty store creates the key at first boot. A store that holds data but has no key refuses to start unless `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set; create the key with the server stopped:
 
 ```sh
 restactd identity-key create             # filesystem: RESTACT_DATA_DIR; PostgreSQL: RESTACT_DATABASE_URL
