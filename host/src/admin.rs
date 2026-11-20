@@ -22,7 +22,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 
 use crate::app_state::AppState;
-use crate::http_util::{json_response, options_response, problem};
+use crate::http_util::{json_response, problem};
 use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reset";
@@ -32,20 +32,20 @@ const ROUTE: &str = "/admin/reset";
 /// records the residual races).
 const QUIESCE_TIMEOUT_SECS: u64 = 10;
 
-fn not_configured() -> Response {
-    problem(
-        StatusCode::NOT_FOUND,
-        "not-found",
-        "no such endpoint".into(),
-        ROUTE,
-    )
-}
-
-pub(crate) async fn options_admin_reset(State(state): State<Arc<AppState>>) -> Response {
+/// Route-level off-gate: off -> 404 for every method, so a stray verb never reveals the route.
+pub(crate) async fn off_gate(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     if state.reset_policy.is_none() {
         return not_configured();
     }
-    options_response(&["POST", "OPTIONS"])
+    next.run(req).await
+}
+
+fn not_configured() -> Response {
+    crate::site::not_found_response(ROUTE)
 }
 
 pub(crate) async fn admin_reset(
@@ -116,6 +116,25 @@ pub(crate) async fn admin_reset(
         } else {
             None
         };
+        // ADR-0164 D4: a priority lease on the compile scheduler, taken after the quiesce and before the
+        // first wipe, so a refusal changes nothing. It waits for a running compile, at most one backstop;
+        // on timeout the permits and the lock are released and nothing was wiped.
+        let lease = match st.exec.compile_scheduler() {
+            Some(sched) => match sched.acquire_priority().await {
+                Some(l) => Some(l),
+                None => {
+                    let mut resp = problem(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        "the host is busy compiling; the reset changed nothing; run it again".into(),
+                        ROUTE,
+                    );
+                    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
+                    return Err(resp);
+                }
+            },
+            None => None,
+        };
         // The wipe + reseed do synchronous store I/O — run them off the reactor.
         let st2 = st.clone();
         let wiped = tokio::task::spawn_blocking(move || {
@@ -133,7 +152,7 @@ pub(crate) async fn admin_reset(
             Ok(Err(e)) => {
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("reset failed: {e:?}"),
                     ROUTE,
                 ))
@@ -141,7 +160,7 @@ pub(crate) async fn admin_reset(
             Err(join) => {
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("reset task failed: {join}"),
                     ROUTE,
                 ))
@@ -153,11 +172,22 @@ pub(crate) async fn admin_reset(
         // their consumers). The op COUNTER survives so async op ids stay unique.
         st.shared.reset();
         // Reseed: the exact startup sequence (idempotent, best-effort).
+        // The lease and the quiesce permits stay held until the reseed returns: the builtins compile
+        // outside the scheduler's queue, so the lease is what keeps a request's compile from sharing the
+        // box with them, and the permits keep a verb from running against a half-seeded registry.
         let st3 = st.clone();
-        tokio::task::spawn_blocking(move || crate::bootstrap::bootstrap_all(&st3)).await.map_err(|join| {
+        tokio::task::spawn_blocking(move || {
+            let turn = match lease {
+                Some(l) => crate::bootstrap::CompileTurn::Reseed(l),
+                None => crate::bootstrap::CompileTurn::Boot,
+            };
+            crate::bootstrap::bootstrap_all(&st3, turn)
+        })
+        .await
+        .map_err(|join| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("post-reset bootstrap task failed: {join}"),
                 ROUTE,
             )
@@ -169,7 +199,7 @@ pub(crate) async fn admin_reset(
         Err(join) => {
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("reset task failed: {join}"),
                 ROUTE,
             )

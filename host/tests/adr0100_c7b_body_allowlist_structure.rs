@@ -75,7 +75,7 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
     (
         "TARGET_SSE",
         &[SitePin {
-            file: "src/lib.rs",
+            file: "src/sse.rs",
             fragment: "sse subscribe",
             level: "debug",
             target: "TARGET_SSE",
@@ -85,12 +85,40 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
     (
         "TARGET_LIFECYCLE",
         &[SitePin {
-            file: "src/lib.rs",
+            file: "src/server/serve.rs",
             fragment: "shutdown signal received; draining in-flight requests",
             level: "info",
             target: "TARGET_LIFECYCLE",
             args: "",
         }],
+    ),
+    // Host-computed numbers, hyper's own error text and the OS error from a socket option; no peer address, path
+    // or caller value.
+    (
+        "TARGET_CONNECTIONS",
+        &[
+            SitePin {
+                file: "src/server/listen.rs",
+                fragment: "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connection(s) since the last report, {open} open",
+                level: "warn",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/listen.rs",
+                fragment: "warning: could not set {SEND_BUFFER_VAR} on an accepted connection ({e}): refused {n} connection(s) since the last report",
+                level: "warn",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/listen.rs",
+                fragment: "connection ended: {e}",
+                level: "debug",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
+        ],
     ),
 ];
 

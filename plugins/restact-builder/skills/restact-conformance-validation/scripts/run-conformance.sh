@@ -14,7 +14,8 @@
 #      (offered interactively; in a non-interactive shell it prints the clone command and exits)
 #
 # Env passed through to the suite:
-#   RESTACT_BASE_URL            server under test (default http://127.0.0.1:8080)
+#   RESTACT_BASE_URL            server under test (default http://127.0.0.1:8080); the base
+#                               URL may carry a path prefix
 #   RESTACT_CONFORMANCE_TOKEN   bearer the runner deploys fixtures with (required if the
 #                               target host has auth configured)
 #   RESTACT_TOKEN_ALICE / RESTACT_TOKEN_BOB   two distinct-subject bearers enabling the

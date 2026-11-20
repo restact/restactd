@@ -60,7 +60,7 @@ const FORGED_PATH_ESC: &str = "things/x\\x0afatal\\x20c7sforged";
 
 fn mint_hs256(sub: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": 9_999_999_999u64}).to_string());
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"sub": sub, "exp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400}).to_string());
     let signing_input = format!("{header}.{payload}");
     let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET.as_bytes()).expect("hmac key");
     mac.update(signing_input.as_bytes());
@@ -177,6 +177,10 @@ impl HostProc {
                 panic!("restactd exited ({status}) before becoming healthy; stderr:\n{so_far}");
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -369,7 +373,7 @@ fn paused_skip_line_is_one_escaped_record() {
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("\"paused\":true"), "precondition: the hook was moved and paused: {text}");
     // A data-plane create under the pattern resolves the paused hook.
-    assert_eq!(host.put_json(&alice, FORGED_PATH_WIRE, r#"{"a":"b"}"#), 204);
+    assert_eq!(host.put_json(&alice, FORGED_PATH_WIRE, r#"{"a":"b"}"#), 201);
     let stderr = host.stderr_when(|s| s.contains("not fired: paused by an operator reown") && s.contains(MARK));
     assert_one_escaped_record(
         &stderr,

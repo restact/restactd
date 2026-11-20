@@ -10,7 +10,7 @@ See also [Stability and versioning](stability.md), [Limits, and when not to use 
 
 ## What is checked
 
-The HTTP core follows the draft specification and is checked by the conformance suite: the `/v1/<object>:<verb>` addressing grammar, the function and action methods (`GET` and `POST`), the data plane for objects, problem-document errors, and the discovery document at `/.well-known/restact`. No release before 1.0 promises it.
+The HTTP core follows the core draft and is checked by the conformance suite: the `/v1/<object>:<verb>` addressing grammar, the function and action methods (`GET` and `POST`), the data plane for objects, problem-document errors, and the discovery document at `/.well-known/restact`. No release before 1.0 promises it.
 
 ## What can still change
 
@@ -20,7 +20,7 @@ The HTTP core follows the draft specification and is checked by the conformance 
 
 ## The specification
 
-REST:ACT is specified in `draft-byrd-restact-protocol-00`, written as an Internet-Draft and not yet submitted to the IETF, in the [Specification repository](https://github.com/stackumi/restact) together with the registries (feature tokens, verb property names, capability interfaces, source languages). The draft is not an adopted standard and can change. restactd is the reference implementation, and the conformance suite is the executable form of the draft's requirements.
+REST:ACT is specified in a core draft, `draft-byrd-restact-protocol-00`, four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft. They are written as Internet-Drafts and not yet submitted to the IETF, and live in the [Specification repository](https://github.com/stackumi/restact) together with the registries (feature tokens, verb property names, capability interfaces, source languages). None is an adopted standard, and they can change. restactd is the reference implementation, and the conformance suite is the executable form of the drafts' requirements.
 
 ## Releases and versioning
 

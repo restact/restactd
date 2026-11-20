@@ -10,7 +10,7 @@ package rest-act:plugin@0.1.0;
 //
 // Added as a NEW, separately-gated interface in the SAME package: the existing
 // `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
-// in world.wit keep their contract, so already-compiled components keep linking (their
+// keep their contract, so already-compiled components keep linking (their
 // imports are untouched). Deny-by-default falls out for free: only a verb whose
 // world IMPORTS `object` can reach it, exactly as for `compose`.
 
@@ -121,9 +121,9 @@ interface object {
     /// size caps — so it never writes what the caller could not. Rejects the reserved
     /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
     /// Authority is decided before the comparison, so a caller who may read the target
-    /// but not write it never learns whether the stored value matched. A caller who may
-    /// not read an existing target gets the answer the same call gets when nothing is
-    /// stored at the target, including the outcome of its comparison.
+    /// but not write it never learns whether the stored value matched. A principal who
+    /// may write but not read the property gets `precondition-failed`, and `expected` is
+    /// never compared.
     ///
     /// REFUSED under the `atomic-invocation` consistency level: while an
     /// invocation executes at that level, this call fails with
@@ -164,6 +164,19 @@ interface object {
     /// `shared`-scoped properties.
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
 
+    /// Set data property `name` of `this` to the text of the runs-as principal's
+    /// REAL subject (feature `object-set-subject`). It is a `set` of that value
+    /// by the same code: the same grant, purity (`forbidden-side-effect`), ACL,
+    /// `final`, size and quota checks apply. Nothing of the subject is returned,
+    /// but the property then holds it for every reader of it, this verb included.
+    /// An anonymous principal has no subject: the call answers the first refusal
+    /// a `set` of an empty text would, else `forbidden`, and writes nothing.
+    set-subject: func(name: string) -> result<_, invocation-error>;
+
+    /// `set-subject` for ANOTHER object by path, under the same cross-object
+    /// write-policy intersection as `set-at`.
+    set-subject-at: func(path: string, name: string) -> result<_, invocation-error>;
+
     /// The shape of an object as visible to this verb: the data property names it
     /// may read, the direct child object paths it may read, and the verb names
     /// invokable on it. See `shape`/`shape-at` (`list` is a reserved WIT keyword).
@@ -203,6 +216,41 @@ interface object {
     /// Read the binary representation of ANOTHER object by path, ACL-gated against the
     /// runs-as-caller principal exactly as `get-at` / `shape-at` are.
     get-bytes-at: func(path: string) -> option<tuple<string, list<u8>>>;
+
+    /// Write the BINARY representation of the bound object `this` (feature
+    /// `object-binary-write`), the write counterpart of `get-bytes`: `data` becomes
+    /// the object's content-addressed `$blob` with media type `content-type`. The
+    /// host derives the reference (`$blob`/`$blob-type`/`$blob-size`) from the bytes,
+    /// so a verb never names a blob and cannot point an object at bytes it did not
+    /// supply. The object's JSON properties are left as they are.
+    ///
+    /// `content-type` must be a single media type (`type/subtype` with optional
+    /// parameters, no comma, no control character) and not a JSON type
+    /// (`application/json`, `application/<x>+json`, the property form), else
+    /// `invalid-input`; `""` stores `application/octet-stream`. `data` over the
+    /// host's per-value limit fails with `object-too-large`; a storage or object-count
+    /// quota with `quota`.
+    ///
+    /// Authorized as a binary `PUT /v1/<this>` by the runs-as-caller principal would
+    /// be: the object-level write policy (`$policy.write`, first-writer-owns, the
+    /// governed-creation gate), not a property ACL. Fails with `forbidden` on a
+    /// denial or without the `object` grant, `forbidden-side-effect` in a `function`,
+    /// and `invalid-input` on a secrets-mount path. When the object exists and the
+    /// caller may not read it, the answer is the one the same call gets with nothing
+    /// stored there (a creation refusal, else `not-found`), and nothing is written.
+    /// Like `set`, the host persists the write only if the whole invocation
+    /// succeeds; `get-bytes` later in the same invocation reads it back.
+    set-bytes: func(content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    /// Write the binary representation of ANOTHER object by path (feature
+    /// `object-binary-write`), under the cross-object write-policy intersection of
+    /// `set-at`: permitted only if the caller could have made the same binary
+    /// `PUT /v1/<path>`, so a verb is never a confused deputy. Same content-type,
+    /// size, quota and error rules as `set-bytes`. Like `set-at`, it commits
+    /// synchronously at the call (buffered at the `atomic-invocation` level), and a
+    /// `set-bytes-at` of the verb's OWN bound object is equivalent to `set-bytes`.
+    /// Rejects the reserved `@` namespace.
+    set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
 
     /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
     /// threads the `cursor` it received back into the next `query` unmodified and never

@@ -36,7 +36,6 @@ substrate for *user-programmable products*.
 ```toml
 [dependencies]
 restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
-anyhow = "1"
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,
@@ -60,14 +59,18 @@ route) and `references/hostbuilder.md` for the full distilled API.
 use std::sync::Arc;
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let builder = HostBuilder::new()
         .register_native_verb(
             "feed:candidates",
             NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
             Arc::new(|ctx: &mut NativeCtx| Ok(b"[]".to_vec())),
         );
-    restactd::run(builder)
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // The host already logged a refusal; mapping the error keeps the exit status and prints nothing more.
+        Err(e) => e.into(),
+    }
 }
 ```
 
@@ -84,7 +87,7 @@ per-tenant quota.
   `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
 - **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`,
   `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
-  `subject`/`is_anonymous`/`roles`/`scopes`/`groups`/`claim` (run-as-caller identity),
+  `subject()`/`invoker()` (`Result`; the caller as an uploaded verb of the same owner reads it: pairwise by default)/`claim`/`actor`/`subject_kind`/`is_anonymous`/`roles`/`scopes`/`groups`, `set_subject`/`set_subject_at`, and the `real_*` accessors (`real_subject`, `real_invoker`, `real_claim`, `real_actor`, `real_principal`) for server-side use only: a real value must never reach a verb an untrusted party wrote, since whatever a native verb returns reaches every verb that composes it (ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),
   `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
 - **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
@@ -104,9 +107,12 @@ The host rejects a presented-but-invalid credential with `401` before the handle
 
 - **Build the `HostBuilder` deterministically.** Under `RESTACT_ISOLATION=process` the
   per-request worker **re-execs your binary**, re-runs `main`, and rebuilds the same builder.
-  Native verbs must resolve identically in parent and worker. Reading env vars to decide what
-  to register is fine (the worker inherits them); registering on a random seed or wall-clock
-  is **not** — it would make the worker diverge.
+  Native verbs must resolve identically in parent and worker. The worker receives only an allowlisted
+  environment, so decide what to register from code or from allowlisted variables, and never
+  from a random seed or the wall-clock — either would make the worker diverge.
+- **Call `restactd::run` before `main` writes to stdout.** Compiles of uploaded Wasm run in your binary re-executed with
+  `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
+  `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.
 - **A colliding custom-route `(path, method)` panics at startup** (an operator error, surfaced
   loudly). Custom routes are mounted only in the parent's router; native verbs, in both. A
   default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are

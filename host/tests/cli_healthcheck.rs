@@ -406,10 +406,9 @@ fn unspecified_ipv6_bind_maps_to_ipv6_loopback() {
         eprintln!("skipping: no IPv6 loopback on this machine");
         return;
     };
+    // Keep the probe listener: dropping it and binding the port again races parallel tests.
     let port = l.local_addr().unwrap().port();
-    drop(l);
     let heads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let l = TcpListener::bind(format!("[::1]:{port}")).unwrap();
     let h2 = heads.clone();
     std::thread::spawn(move || {
         if let Ok((mut s, _)) = l.accept() {

@@ -192,6 +192,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -290,7 +294,7 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
 
     let token = mint_hs256(
         r#"{"alg":"HS256","typ":"JWT"}"#,
-        r#"{"sub":"logbridge-tester","exp":9999999999}"#,
+        &format!(r#"{{"sub":"logbridge-tester","exp":{}}}"#, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400),
         jwt_secret.as_bytes(),
     );
 
@@ -307,7 +311,7 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
         "secretRefs": secret_refs,
         "splice": splice,
     });
-    assert_eq!(host.put_json("ws/1/connectors/api", &token, &connector_body), 204);
+    assert_eq!(host.put_json("ws/1/connectors/api", &token, &connector_body), 201);
 
     // The secret reference: bound back to the connector (ADR-0094 D4.1's
     // two-sided binding).
@@ -316,7 +320,7 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
         "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]},
         "connectors": connectors_back,
     });
-    assert_eq!(host.put_json("ws/1/secrets/key", &token, &secret_ref_body), 204);
+    assert_eq!(host.put_json("ws/1/secrets/key", &token, &secret_ref_body), 201);
 
     // The mediated write (ADR-0087 D4): rotates the CANARY into the file
     // secrets backend. Never persisted as a plain object property.

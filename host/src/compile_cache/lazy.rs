@@ -1,0 +1,465 @@
+//! A stored component's first use compiles in the compile child, once per sha (ADR-0164 D3, D4).
+//!
+//! The executor calls [`Flights::join`] with no lock held: one caller per sha leads and compiles through
+//! [`LazyCompiler`], the rest wait for it up to their own deadline. Only outcomes that are true of the bytes pass
+//! to followers; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower
+//! takes the lead.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use wasmtime::component::Component;
+use wasmtime::Engine;
+
+use super::sched::{Joined, LazyNegativeCache, Lease, Remembered, Run, Scheduler};
+use super::{CompileCache, PendingEntry};
+use crate::compile_child::{ChildConfig, Class, CompileFailure, Refusal};
+use crate::wasm_exec::component_charge::{Census, CensusPolicy};
+use crate::sync::LockExt;
+
+/// The detail a refused or memory-capped stored component answers with.
+pub(crate) const STORED_DETAIL: &str = "the stored component could not be compiled within this host's compile limits";
+const BUSY_DETAIL: &str = "the host is busy compiling; retry later";
+
+/// A lazy compile that produced no component.
+#[derive(Debug, Clone)]
+pub(crate) struct LazyFailure {
+    pub class: Class,
+    pub detail: String,
+    /// Seconds a retry should wait (503 only).
+    pub retry_after: u64,
+    /// Refused for its compiled form's charge, not for a compile limit (ADR-0168): the invoker is answered as an
+    /// in-process load answers, and the refusal is remembered by the executor, not by the lazy negative cache.
+    pub charge: bool,
+}
+
+impl LazyFailure {
+    pub(crate) fn charged(detail: String) -> Self {
+        LazyFailure { class: Class::Refused, detail, retry_after: 0, charge: true }
+    }
+
+    pub(super) fn busy() -> Self {
+        LazyFailure { class: Class::Busy, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false }
+    }
+
+    /// The outcomes that describe the bytes and the limits, not this caller's moment.
+    fn shareable(&self) -> bool {
+        matches!(self.class, Class::Refused | Class::Memory | Class::Cpu)
+    }
+}
+
+pub(crate) fn class_name(c: Class) -> &'static str {
+    match c {
+        Class::Ok => "ok",
+        Class::Refused => "refused",
+        Class::Memory => "memory",
+        Class::Cpu => "cpu",
+        Class::Deadline => "deadline",
+        Class::Busy => "busy",
+        Class::OomKilled => "oom-killed",
+        Class::Crash => "crash",
+    }
+}
+
+/// The inverse of [`class_name`], for a parent's `failed` answer.
+pub(crate) fn class_of(name: &str) -> Option<Class> {
+    Some(match name {
+        "ok" => Class::Ok,
+        "refused" => Class::Refused,
+        "memory" => Class::Memory,
+        "cpu" => Class::Cpu,
+        "deadline" => Class::Deadline,
+        "busy" => Class::Busy,
+        "oom-killed" => Class::OomKilled,
+        "crash" => Class::Crash,
+        _ => return None,
+    })
+}
+
+fn cpu_detail(cpu_s: u32) -> String {
+    format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
+}
+
+/// A compiled component, its census, the disk entry a child produced (unwritten), whether a disk entry was
+/// opened and nothing compiled, and the compile slot. The caller holds the slot until the entry is stored: freed
+/// earlier, a caller waiting on it misses the entry and compiles the sha again.
+pub(crate) type Built = (Component, Census, Option<PendingEntry>, bool, Option<Lease>);
+
+/// What [`LazyCompiler::compile_reload`] came to.
+pub(crate) enum Reloaded {
+    Built(Box<Built>),
+    Failed(LazyFailure),
+    /// Another waiter's run ended with an outcome true of the bytes.
+    Shared(Shared),
+}
+
+struct Probe {
+    digest: [u8; 32],
+    hex: String,
+    entry_path: Option<std::path::PathBuf>,
+    seen: super::Seen,
+}
+
+enum Prepared {
+    Opened(Built),
+    Compile(Probe),
+}
+
+/// Where a host remembers refusals of stored components: in its own memory.
+#[derive(Clone)]
+pub(crate) struct Negative(pub(crate) Arc<Mutex<LazyNegativeCache>>);
+
+impl Negative {
+    fn get(&self, tuple: [u8; 32]) -> Option<Remembered> {
+        self.0.lock_safe().get(tuple, Instant::now())
+    }
+
+    fn record_ok(&self, tuple: [u8; 32]) {
+        self.0.lock_safe().record_ok(tuple);
+    }
+
+    /// Note a refusal and return what is now remembered for the tuple.
+    fn record(&self, tuple: [u8; 32], class: Class) -> Option<Remembered> {
+        let mut neg = self.0.lock_safe();
+        let now = Instant::now();
+        neg.record(tuple, class, now);
+        neg.get(tuple, now)
+    }
+}
+
+/// Everything a lazy compile needs, shared by every caller of one executor.
+#[derive(Clone)]
+pub(crate) struct LazyCompiler {
+    pub(crate) cfg: ChildConfig,
+    /// The charge ceiling a first use is held to, as every other compile and cache open is (ADR-0168).
+    pub(crate) policy: CensusPolicy,
+    pub(crate) engine: Engine,
+    pub(crate) cache: Option<Arc<CompileCache>>,
+    pub(crate) sched: Arc<Scheduler>,
+    pub(crate) negative: Negative,
+    #[cfg(test)]
+    pub(crate) seams: Option<Arc<super::TestSeams>>,
+}
+
+/// Runs `fut` from a blocking thread. A thread with no runtime gets a private one; `None` if it cannot be built.
+fn block_on<F: std::future::Future>(fut: F) -> Option<F::Output> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => Some(h.block_on(fut)),
+        Err(_) => tokio::runtime::Builder::new_current_thread().enable_time().build().ok().map(|rt| rt.block_on(fut)),
+    }
+}
+
+impl LazyCompiler {
+    /// The negative-cache tuple: the bytes, the limits and engine they were judged under, and the origin.
+    fn tuple(&self, digest: &[u8; 32]) -> [u8; 32] {
+        let (mem, cpu, cap) = self.cfg.limits();
+        let mut h = Sha256::new();
+        h.update(digest);
+        h.update(mem.to_le_bytes());
+        h.update(cpu.to_le_bytes());
+        h.update(cap.to_le_bytes());
+        h.update(0u64.to_le_bytes());
+        match &self.cache {
+            Some(c) => h.update(c.fp.as_bytes()),
+            None => h.update(restact_cwasm::Fingerprint::of(&self.engine).as_bytes()),
+        }
+        h.update(b"lazy");
+        h.finalize().into()
+    }
+
+    /// The refusal this host remembers for the bytes with this digest, if any. Asked before the blob is read, so
+    /// a remembered refusal costs no store read and no hashing.
+    pub(crate) fn remembered(&self, digest: &[u8; 32]) -> Option<LazyFailure> {
+        let (_, cpu_s, _) = self.cfg.limits();
+        let r = self.negative.get(self.tuple(digest))?;
+        let detail = if r.class == Class::Cpu { cpu_detail(cpu_s) } else { STORED_DETAIL.to_string() };
+        Some(LazyFailure { class: r.class, detail, retry_after: r.retry_after, charge: false })
+    }
+
+    /// The cheap steps of a compile: a verified cache entry opens, a remembered refusal answers, a spent deadline
+    /// ends it. Otherwise what the slot-holding step needs.
+    fn prepare(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Prepared, LazyFailure> {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let mut seen = super::Seen::Miss;
+        let mut entry_path = None;
+        if let Some(cache) = &self.cache {
+            let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
+            match super::lookup_entry(&self.policy, cache, &self.engine, &digest, &path) {
+                Ok((c, census)) => return Ok(Prepared::Opened((c, census, None, true, None))),
+                Err(s) => seen = s,
+            }
+            entry_path = Some(path);
+        }
+        if let Some(f) = self.remembered(&digest) {
+            return Err(f);
+        }
+        if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()).is_zero()) {
+            return Err(LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false });
+        }
+        Ok(Prepared::Compile(Probe { digest, hex, entry_path, seen }))
+    }
+
+    /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
+    /// child produced comes back unwritten so the caller stores it after dropping its own locks, then drops the
+    /// returned lease. The flag is true when a disk entry was opened and nothing compiled.
+    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
+        let probe = match self.prepare(bytes, deadline)? {
+            Prepared::Opened(b) => return Ok(b),
+            Prepared::Compile(p) => p,
+        };
+        let started = Instant::now();
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
+            return Err(self.no_slot(&probe, bytes.len(), started, deadline));
+        };
+        self.compile_under(probe, bytes, deadline, lease, started)
+    }
+
+    /// A reload's disk open alone (the caller holds the sha's flight): `None` when the entry must be compiled.
+    pub(crate) fn open_reload(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Option<Built>, LazyFailure> {
+        Ok(match self.prepare(bytes, deadline)? {
+            Prepared::Opened(b) => Some(b),
+            Prepared::Compile(_) => None,
+        })
+    }
+
+    /// A reload (ADR-0168 D6): a verified cache entry opens, else the compile is the shared ring item for `sha`,
+    /// run in `key`'s turn. The run, when this caller had it, comes back to be finished once the entry is cached.
+    pub(crate) fn compile_reload(
+        &self,
+        bytes: &[u8],
+        deadline: Option<Instant>,
+        sha: &str,
+        key: &str,
+        cached: &dyn Fn() -> bool,
+    ) -> (Reloaded, Option<Run>) {
+        let probe = match self.prepare(bytes, deadline) {
+            Ok(Prepared::Opened(b)) => return (Reloaded::Built(Box::new(b)), None),
+            Ok(Prepared::Compile(p)) => p,
+            Err(f) => return (Reloaded::Failed(f), None),
+        };
+        let started = Instant::now();
+        match block_on(self.sched.join_reload(sha, key, deadline)) {
+            Some(Joined::Run(lease, run)) => {
+                // A run that ended while this caller classified or queued has built it.
+                if cached() {
+                    drop(lease);
+                    return (Reloaded::Shared(Shared::Built), Some(run));
+                }
+                let out = match self.compile_under(probe, bytes, deadline, lease, started) {
+                    Ok(b) => Reloaded::Built(Box::new(b)),
+                    Err(f) => Reloaded::Failed(f),
+                };
+                (out, Some(run))
+            }
+            Some(Joined::Shared(s)) => (Reloaded::Shared(s), None),
+            Some(Joined::Busy) | None => (Reloaded::Failed(self.no_slot(&probe, bytes.len(), started, deadline)), None),
+        }
+    }
+
+    /// No slot in time: the request's deadline if it has passed, else busy.
+    fn no_slot(&self, probe: &Probe, bytes: usize, started: Instant, deadline: Option<Instant>) -> LazyFailure {
+        self.log(Class::Busy, &probe.hex, bytes, started, None);
+        if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()).is_zero()) {
+            LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false }
+        } else {
+            LazyFailure::busy()
+        }
+    }
+
+    /// The compile itself, under the slot `lease`.
+    fn compile_under(&self, probe: Probe, bytes: &[u8], deadline: Option<Instant>, lease: Lease, started: Instant) -> Result<Built, LazyFailure> {
+        let Probe { digest, hex, entry_path, mut seen } = probe;
+        let tuple = self.tuple(&digest);
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        // A deploy or another request may have stored the entry while this one waited for the slot.
+        if let (Some(path), Some(cache)) = (&entry_path, &self.cache) {
+            match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
+                Ok((c, census)) => return Ok((c, census, None, true, None)),
+                Err(s) => seen = s,
+            }
+        }
+        let mut opts = self.cfg.drive_options();
+        if let Some(d) = deadline {
+            opts.deadline = opts.deadline.min(left(d));
+        }
+        // A test parks the compile with its child spawned and its request unsent (debug builds only).
+        opts.on_spawn = Some(Box::new(super::deploy_handoff_pause));
+        #[cfg(test)]
+        {
+            opts.seams = self.seams.clone();
+        }
+        let fp_owned;
+        let fp = match &self.cache {
+            Some(c) => &c.fp,
+            None => {
+                fp_owned = restact_cwasm::Fingerprint::of(&self.engine);
+                &fp_owned
+            }
+        };
+        let mut pending = None;
+        let cache_entry = self.cache.as_ref().zip(entry_path.as_ref()).map(|(c, p)| (&**c, p.as_path(), hex.as_str(), seen));
+        let out = super::child_compile(&self.policy, &self.cfg, cache_entry, fp, &self.engine, &digest, bytes, opts, None, Some(&mut pending));
+        match out {
+            Ok((c, census)) => {
+                self.negative.record_ok(tuple);
+                // The caller holds the lease past the entry write, so a follower's lookup finds the entry.
+                Ok((c, census, pending, false, Some(lease)))
+            }
+            // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor
+            // remembers it under the ceiling-keyed tuple, so it stays out of the limit-keyed cache.
+            Err(f) if f.reason == Some(Refusal::Charge) => {
+                // The charge line is this refusal's one line, as a deploy's is; the child's measured charge is
+                // still on `f` here and the `LazyFailure` below drops it.
+                super::log_charge_refusal("load", self.policy.ceiling, || hex.clone(), &f);
+                Err(LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: true })
+            }
+            Err(f) => {
+                let remembered = self.negative.record(tuple, f.class);
+                self.log(f.class, &hex, bytes.len(), started, f.status.as_deref());
+                let mut failure = self.failure_of(f);
+                // The refusal that creates a stored entry tells the caller how long it will last.
+                if let (Class::Cpu, Some(r)) = (failure.class, remembered) {
+                    failure.retry_after = r.retry_after;
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    fn failure_of(&self, f: CompileFailure) -> LazyFailure {
+        let (_, cpu_s, _) = self.cfg.limits();
+        match f.class {
+            Class::Refused | Class::Memory => LazyFailure { class: f.class, detail: STORED_DETAIL.to_string(), retry_after: 0, charge: false },
+            Class::Cpu => LazyFailure { class: Class::Cpu, detail: cpu_detail(cpu_s), retry_after: 1, charge: false },
+            Class::Busy | Class::OomKilled => LazyFailure { class: f.class, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false },
+            Class::Deadline => LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0, charge: false },
+            _ => LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: false },
+        }
+    }
+
+    /// One warn line per outcome other than ok: no subject, route, stderr or engine text. `status` is the
+    /// child's own `sig:N` or `exit:N`.
+    fn log(&self, class: Class, hex: &str, bytes: usize, started: Instant, status: Option<&str>) {
+        let (mem, cpu, _) = self.cfg.limits();
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_WASM,
+            "compile refused: class={} origin=lazy sha256={} bytes={bytes} limit_mb={mem} cpu_s={cpu} elapsed_ms={} status={}",
+            class_name(class),
+            &hex[..12],
+            started.elapsed().as_millis(),
+            status.unwrap_or("none")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------- single-flight
+
+/// What a leader hands its followers.
+#[derive(Clone)]
+pub(crate) enum Shared {
+    /// The pre-instantiation is in the executor's cache.
+    Built,
+    /// The component does not link; the message names the import.
+    Link(String),
+    Failed(LazyFailure),
+}
+
+enum State {
+    Running,
+    Done(Option<Shared>),
+}
+
+struct Flight {
+    state: Mutex<State>,
+    cv: Condvar,
+}
+
+/// The in-flight lazy compiles, by sha.
+#[derive(Default)]
+pub(crate) struct Flights {
+    map: Mutex<HashMap<String, Arc<Flight>>>,
+}
+
+pub(crate) enum Role {
+    Leader(Lead),
+    /// The leader's shared outcome; `None` means it shared nothing and the caller should join again.
+    Follower(Option<Shared>),
+    /// The caller's own deadline ran out while it waited.
+    TimedOut,
+}
+
+/// The leader's duty to finish the flight; dropping it unfinished shares nothing, so a panic cannot strand followers.
+pub(crate) struct Lead {
+    flights: Arc<Flights>,
+    sha: String,
+    flight: Arc<Flight>,
+    done: bool,
+}
+
+impl Lead {
+    pub(crate) fn finish(mut self, outcome: Option<Shared>) {
+        self.end(outcome);
+    }
+
+    fn end(&mut self, outcome: Option<Shared>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        // Removed before waking, so a caller that arrives after the outcome starts a flight of its own.
+        self.flights.map.lock_safe().remove(&self.sha);
+        *self.flight.state.lock_safe() = State::Done(outcome);
+        self.flight.cv.notify_all();
+    }
+}
+
+impl Drop for Lead {
+    fn drop(&mut self) {
+        self.end(None);
+    }
+}
+
+impl Shared {
+    pub(crate) fn of_failure(f: &LazyFailure) -> Option<Shared> {
+        f.shareable().then(|| Shared::Failed(f.clone()))
+    }
+}
+
+impl Flights {
+    /// Lead the compile of `sha`, or wait for its leader until `deadline`.
+    pub(crate) fn join(self: &Arc<Self>, sha: &str, deadline: Option<Instant>) -> Role {
+        let flight = {
+            let mut map = self.map.lock_safe();
+            match map.get(sha) {
+                Some(f) => f.clone(),
+                None => {
+                    let flight = Arc::new(Flight { state: Mutex::new(State::Running), cv: Condvar::new() });
+                    map.insert(sha.to_string(), flight.clone());
+                    return Role::Leader(Lead { flights: self.clone(), sha: sha.to_string(), flight, done: false });
+                }
+            }
+        };
+        let mut st = flight.state.lock_safe();
+        loop {
+            match &*st {
+                State::Done(out) => return Role::Follower(out.clone()),
+                State::Running => {
+                    st = match deadline {
+                        None => flight.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+                        Some(d) => {
+                            let left = d.saturating_duration_since(Instant::now());
+                            if left == Duration::ZERO {
+                                return Role::TimedOut;
+                            }
+                            flight.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0
+                        }
+                    };
+                }
+            }
+        }
+    }
+}

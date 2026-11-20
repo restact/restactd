@@ -2,7 +2,7 @@
 //! `HostBuilder::reserve_subject_prefix` is enforced by the booted host, and a bad
 //! builder entry stops the host at boot. The test re-executes itself as the embedding
 //! host (the `adr0109_actor_native.rs` pattern): the child runs
-//! `restactd::run(HostBuilder::new().reserve_subject_prefix(<env>))`.
+//! `restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).reserve_subject_prefix(<env>))`.
 //!
 //! Run with `umask 022 && cargo test -p restactd --test adr0121_builder_seam`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -30,7 +30,7 @@ fn host_child() {
         return;
     }
     let prefix = std::env::var("SEAM_PREFIX").unwrap_or_default();
-    restactd::run(HostBuilder::new().reserve_subject_prefix(prefix)).expect("host run");
+    restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).reserve_subject_prefix(prefix)).expect("host run");
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -107,7 +107,7 @@ fn a_builder_reserved_prefix_is_enforced_by_the_booted_host() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(refused, 401, "the builder-reserved prefix must be refused; stderr:\n{}", text(&err));
-    assert_eq!(served, 204, "a colon subject outside the prefix is served; stderr:\n{}", text(&err));
+    assert_eq!(served, 201, "a colon subject outside the prefix is served; stderr:\n{}", text(&err));
 }
 
 /// An empty builder prefix would reserve every subject; it stops the host at boot with

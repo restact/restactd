@@ -66,6 +66,7 @@ fn pol(owner: &str, read: &[&str], execute: &[&str]) -> Policy {
 
 fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits::default(),
         allowed_calls: calls.iter().map(|c| c.to_string()).collect::<HashSet<_>>(),
@@ -77,6 +78,7 @@ fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
         grant_llm: false,
         produces: None,
         description: None,
+        requires: Vec::new(),
         schemas: Default::default(),
         runs_as_owner: false,
         invoker_grant: false,
@@ -90,7 +92,7 @@ fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
 const CORE: [&str; 7] = ["vis:public", "vis:private", "vis:emptied", "vis:execonly", "vis:readonly", "vis:readers", "vis:edge"];
 
 fn deploy_fixtures(exec: &dyn Executor, owner: &str, open: bool) {
-    let comp = crate::link_at_deploy_tests::verb_component("");
+    let comp = crate::tests::link_at_deploy_tests::verb_component("");
     let put = |route: &str, p: Policy, calls: &[&str], paused: bool| {
         exec.deploy(route, &comp, opts(p, calls, paused)).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
     };
@@ -131,7 +133,7 @@ type Keep = Option<tempfile::TempDir>;
 fn make_exec(process: bool, native: bool) -> (Arc<dyn Executor>, Keep) {
     let (inner, dir): (WasmtimeExecutor, Keep) = if process {
         let dir = tempfile::tempdir().expect("tempdir");
-        let fs = Arc::new(FsStore::open(dir.path()).expect("fs store"));
+        let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("fs store"));
         fs.page_token_key(&[7u8; 32]).expect("page-token key");
         let store: Arc<dyn Store> = fs;
         (WasmtimeExecutor::new(store).expect("executor"), Some(dir))
@@ -156,7 +158,9 @@ fn make_exec(process: bool, native: bool) -> (Arc<dyn Executor>, Keep) {
     }
     if let Some(d) = &dir {
         let mut pe = ProcessExecutor::new(inner, Some(d.path().to_str().unwrap().to_string())).expect("process executor");
-        pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
+        pe.set_confinement(None);
+        pe.with_test_compile_child();
+        pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
         (Arc::new(pe), dir)
     } else {
         (Arc::new(inner), None)
@@ -193,7 +197,7 @@ fn world(process: bool, cfg: Cfg) -> World {
     let owner = if cfg.open { "anonymous" } else { "alice" };
     deploy_fixtures(exec.as_ref(), owner, cfg.open);
     let jwt = if cfg.jwt && !cfg.open { Some(SECRET.to_vec()) } else { None };
-    let mut st = Arc::try_unwrap(crate::http_tests::mk_state(exec, jwt, cfg.trusted)).unwrap_or_else(|_| panic!("state already shared"));
+    let mut st = Arc::try_unwrap(crate::tests::http_tests::mk_state(exec, jwt, cfg.trusted)).unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = cfg.mcp;
     st.openapi_base = cfg.base;
     if let Some((jwks, header)) = &cfg.oidc {
@@ -266,7 +270,7 @@ impl World {
         r.extend(read);
         let body = json!({"k": "v", "$policy": {"read": r, "write": ["owner"], "delete": ["owner"]}});
         let (s, _, b) = self.call("PUT", &format!("/v1/{path}"), Some(&tok(who)), &[], body.to_string().as_bytes()).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "{}: PUT {path}: {}", self.backend, String::from_utf8_lossy(&b));
+        assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "{}: PUT {path}: {s} {}", self.backend, String::from_utf8_lossy(&b));
     }
 }
 
@@ -490,7 +494,7 @@ async fn responses_vary_on_the_identity_headers_and_are_private_for_a_caller() {
 /// both endpoints, never a degraded anonymous listing; a good one still lists.
 #[tokio::test]
 async fn an_invalid_oidc_token_is_refused_on_discovery_and_openapi() {
-    use crate::sec_principal_tests::OidcKey;
+    use crate::tests::sec_principal_tests::OidcKey;
     let trusted = OidcKey::generate();
     let stranger = OidcKey::generate();
     let w = world(false, Cfg { oidc: Some((trusted.jwks.clone(), "authorization")), ..Default::default() });
@@ -508,7 +512,7 @@ async fn an_invalid_oidc_token_is_refused_on_discovery_and_openapi() {
 /// When the OIDC token comes from its own header, `Vary` names that header as well as `Authorization`.
 #[tokio::test]
 async fn vary_names_a_separate_oidc_header() {
-    use crate::sec_principal_tests::OidcKey;
+    use crate::tests::sec_principal_tests::OidcKey;
     let key = OidcKey::generate();
     let w = world(false, Cfg { oidc: Some((key.jwks.clone(), "x-vis-oidc")), ..Default::default() });
     let tk = key.token("alice");
@@ -706,8 +710,8 @@ async fn the_process_executor_descriptors_carry_the_parents_policy() {
 /// narrows it, and the actor sees no more than the subject can reach.
 #[tokio::test]
 async fn a_delegated_token_lists_what_its_subject_lists() {
-    use crate::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
-    use crate::grants_tests::create;
+    use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
+    use crate::tests::grants_tests::create;
     for process in backends() {
         let w = world(process, Cfg::default());
         let b = w.backend;

@@ -19,6 +19,8 @@ sources:
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
+  - path: host/src/identity.rs
+  - path: spec/decisions/0173-pairwise-caller-identity.md
 ---
 
 # Capability confinement: a verb never exceeds its caller
@@ -30,11 +32,11 @@ capabilities and the object/verb policy. The one deliberate exception is `?runs_
 `host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller.
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
-`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read` / `buffered_prop_write_check` / `object_get_at` in
+`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
 `host/src/wasm_exec/data.rs`. They apply the SAME whole-object `$policy` gate
-(`object_read_allowed` in `host/src/wasm_exec/data.rs`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
+(`object_read_allowed_checked` in `host/src/wasm_exec/data.rs`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's
-`read_object` / `write_object_props_as`. The write-authorization core is factored once:
+`read_object_checked` / `write_object_props_as`. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 A change to authorization belongs in that shared core, never in one caller of it.
@@ -42,7 +44,8 @@ Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
 state: `object.set`/`set-at`/`remove`/`remove-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
-`compose.invoke` refuses a function→action edge. Deploy-time, `validate_function_call_edges`
+`compose.invoke` refuses a function→action edge, judged by the kind recorded for the edge when the caller was written
+(`DeploymentRecord.action_calls`, ADR-0043). Deploy-time, `validate_function_call_edges`
 (`wasm_exec/deploy.rs`) rejects a function whose declared call list names a deployed action, and
 `call_allowed` (`wasm_exec/types.rs`) evaluates declared calls including `*:<verb>` patterns
 (ADR-0043; actions only).
@@ -51,3 +54,12 @@ The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:
 plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
 property ACLs and `$policy`. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
+
+**Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the
+frame's runs-as subject and the verb OWNER: `identity::Host` (in `host/src/wasm_exec.rs`; `host/src/identity.rs` holds the derivation, key id and settings) returns an HMAC-SHA-256 name, the
+same for every verb of one owner, unless the operator discloses (`RESTACT_IDENTITY_DISCLOSE_REAL`, feature
+`identity-real`). `actor()` needs no key and reads the fixed string `delegated`. `claim()` is withheld except operator-listed names; roles, scopes and groups stay real. The
+authorization matchers above still compare the real subject, and `set-subject`/`set-subject-at` (feature
+`object-set-subject`, `object` capability) are how a verb stores the real subject for `prop:` matchers. On a pairwise host they are refused unless the caller's credential carries the `identity:disclose` scope and the frame has no delegation actor; a frame on a chain rooted in its verb's owner (`runs_as=owner`, hooks, a registrant's own verb, and the owner's own verbs composed below those) is exempt, delegated or not, while a third party's verb composing the owner's verb is not. No refusal text
+built in the engine names a principal. The llm budget keys its per-caller entries by the same rule, through
+`IdentityConfig::visible_subject` for the budget's owner (ADR-0174).

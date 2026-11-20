@@ -26,7 +26,7 @@ The host comes in two flavours. `restactd` is the default: it keeps data in memo
 | `restactd-full-vVERSION-TARGET.tar.gz` | The host with PostgreSQL, OpenBao and OpenTelemetry. |
 | `restact-vVERSION-TARGET.tar.gz` | The `restact` client and its MCP bridge. |
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
-| `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components alone. The host archives already contain them. |
+| `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components, which the host archives also contain, and the wasm-runner pair, which they do not. |
 | `restactd-docs-vVERSION.tar.gz` | These docs as static files, built for restact.org/docs. A `.sha256` file sits beside it. |
 | `checksums.txt` | SHA-256 of every file above. |
 
@@ -71,6 +71,20 @@ restactd-v0.1.0-x86_64-unknown-linux-gnu/
   share/restactd/runners/py_runner.wasm
   share/restactd/runners/SHA256SUMS
 ```
+
+The runners tarball unpacks to the same `share/restactd/runners/` layout, with one more directory for hosts that embed the wasm-runner (restactd itself does not load it):
+
+```text
+share/restactd/runners/js_runner.wasm
+share/restactd/runners/py_runner.wasm
+share/restactd/runners/SHA256SUMS
+share/restactd/runners/wasm-runner/wasm_compiler.wasm
+share/restactd/runners/wasm-runner/wasm_runner.wasm
+share/restactd/runners/wasm-runner/wasm-runner.json
+share/restactd/runners/wasm-runner/SHA256SUMS
+```
+
+The wasm-runner's files, their checksums and how a host pins them are in [The wasm-runner](../reference/wasm-runner.md).
 
 The host finds the runners by their place next to the binary: a `restactd` in `bin/` looks in the sibling `share/restactd/runners/`, so the JavaScript and Python tiers work from the unpacked directory without any setting. If you copy the binary somewhere else, copy `share/` with it and keep the two side by side, for example `/usr/local/bin/restactd` and `/usr/local/share/restactd/`. The runner variables are in [Configuration](../configuration.md).
 

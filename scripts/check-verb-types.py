@@ -25,9 +25,10 @@ import os
 import re
 import sys
 
-NAMESPACES = ("obj", "caller", "llm", "console")  # globals that are objects, not functions
-JS_RECEIVERS = {"g": "", "obj": "obj", "caller": "caller", "llm_obj": "llm", "console": "console"}
-JS_ENTRY = {"invoke"}  # the entry point the author defines
+NAMESPACES = ("obj", "caller", "llm", "console", "request", "response")  # globals that are objects, not functions
+JS_RECEIVERS = {"g": "", "obj": "obj", "caller": "caller", "llm_obj": "llm", "console": "console",
+                "request_obj": "request", "response_obj": "response"}
+JS_ENTRY = {"invoke", "handle"}  # the entry point the author defines
 TYPING_MODULES = {"typing", "typing_extensions", "__future__"}
 
 
@@ -392,6 +393,8 @@ def run(root):
     dts = need("sdk/js/restact.d.ts", "JavaScript types")
     if dts is not None:
         got, probs = js_declared(dts)
+        if not re.search(r"\bhandle\s*\(", dts):
+            fail("restact.d.ts does not document handle(input), the entry point of an HTTP verb (ADR-0161 D16)")
         for pr in probs:
             fail(f"restact.d.ts: {pr}")
         for n in sorted(want["js"] - got):

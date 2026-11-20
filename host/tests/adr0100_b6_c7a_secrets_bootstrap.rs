@@ -118,7 +118,7 @@
 //! | `secrets.rs:511` `"fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s error via `map_ureq_err` -- Findings 1 and 2 above. `#[cfg(feature = "openbao")]`. |
 //! | `secrets.rs:658-660` `"secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}"` (arg: `crate::store::now_unix()`) | INFO | **`TARGET_GUEST_AUDIT_SECRETS`** = `"restact.guest.audit.secrets"` (new; rule 8 -- see "Ruling" below) | NO | D8's metadata-only audit record -- "everything else" (rule 2: neither a `fatal:`/`error:` failure report nor a `warning:` degraded-condition line; it fires on EVERY outcome, `ok` included). `object_path`/`principal` are traced next; `path={object_path}` is the concrete object path the caller asked to mount, which is why this rides a `restact.guest.`-prefixed target rather than a plain host one. |
 //! | `bootstrap.rs:125-126` `"warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"` | WARN | `TARGET_BOOT` (reused) | NO | Degraded (refuses, tier stays off), not itself the failure report of an operation that was attempted; `{path}` operator env; `{actual}`/`{expected}` are host-computed sha256 hex digests. |
-//! | `bootstrap.rs:133` `"warning: could not register JS runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{path}` operator env; `{e}` is `register_script_runtime`'s `DeployError` -- traced to `compile_code`'s wasmtime COMPONENT-validation error only (`check_imports`/`put_blob` are the only other `?`-propagated calls in that function, both host text) -- `register_script_runtime` never calls `run_runtime`, so `InvokeError::Guest` can NEVER reach this site (confirmed live below: `"invalid component: failed to parse WebAssembly module"`, wasmtime's own fixed message). **Not "always fixed", corrected per the review m-6**: `compile_code`'s `DeployError::DisallowedImport(name)` arm Displays `"disallowed import: {name}"`, where `name` is the WASM COMPONENT's OWN import name (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`) -- still ruled a HOST target (these are operator-configured artifacts and the mechanism is host validation, not guest output, matching cluster 6's `TARGET_AUTH`/`Jwks` precedent), and the name itself can never carry a raw newline: wasmparser's extern-name grammar rejects one outright with its own fixed `"invalid component: failed to parse WebAssembly module"` text, so no line can be forged this way. |
+//! | `bootstrap.rs:133` `"warning: could not register JS runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{path}` operator env; `{e}` is `register_script_runtime`'s `DeployError` -- traced to `compile_code`'s wasmtime COMPONENT-validation error only (`check_imports`/`put_blob` are the only other `?`-propagated calls in that function, both host text) -- `register_script_runtime` never calls `run_runtime`, so `InvokeError::Guest` can NEVER reach this site (confirmed live below: `"invalid component: failed to parse WebAssembly module: <wasmparser cause>"`, the engine's error chain, control characters made spaces and format characters dropped, capped at 512 characters; for a non-wasm file it quotes that file's first four bytes, and the file is the operator's own artifact, so it stays a HOST target). **Not "always fixed", corrected per the review m-6**: `compile_code`'s `DeployError::DisallowedImport(name)` arm Displays `"disallowed import: {name}"`, where `name` is the WASM COMPONENT's OWN import name (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`) -- still ruled a HOST target (these are operator-configured artifacts and the mechanism is host validation, not guest output, matching cluster 6's `TARGET_AUTH`/`Jwks` precedent), and `Display` cleans the name (control and format characters dropped), so no line can be forged this way. |
 //! | `bootstrap.rs:155-156` `"warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"` | WARN | `TARGET_BOOT` | NO | Same shape as `:125`. |
 //! | `bootstrap.rs:163` `"warning: could not register Python runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | Same trace as `:133` (identical call shape, same `register_script_runtime`) -- including the `DisallowedImport` correction above. |
 //! | `bootstrap.rs:209` `"warning: could not bootstrap JS example '{route}': {e}"` | WARN | **`TARGET_GUEST_BOOT`** (new; rule 8) | NO | `{route}` is one of this file's OWN hardcoded example routes (`hello:greet`/`whoami:me`/`counters/{id}:increment`), never guest-chosen. **But `{e}` comes from `state.exec.deploy_source(...)`, whose compile-time syntax-check arm is `Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message))` (`deploy.rs:462`) -- the SAME `Guest`-tagged variant a genuine untrusted verb-deploy failure produces.** `RESTACT_SITE_DIR` is operator-configurable, so the FILE this reads is not guaranteed to be the shipped repo's own `site/examples/hello.js` at runtime; more importantly, the MECHANISM is identical to what a hostile verb upload would produce, and it carries MORE than a source-derived line/column (corrected per the review m-5, live-confirmed below): the JS interpreter echoes the source's own guest-chosen identifiers and string literals VERBATIM, raw newlines included -- `"Error: expecting ';'\n    at verb:1:9\n"` for a broken-syntax fixture, and, for a source whose string literal itself contains a raw `\n`, that byte reaches stderr unescaped too (`"Error: could not load module 'x\nfatal: forged'\n"`). Per rule 8 this is guest-authored text and must ride `restact.guest.boot`, not `restact.boot`. |
@@ -346,6 +346,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -1572,7 +1576,7 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
     ]);
 
-    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-1"}"#), 204, "create");
+    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-1"}"#), 201, "create");
     assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-2"}"#), 204, "rotate");
     assert_eq!(host.delete("ws/w1/secrets/c7a-never-created"), 404, "delete of an absent key");
     assert_eq!(host.delete("ws/w1/secrets/c7a-stripe-key"), 204, "delete of the existing key");
@@ -1606,7 +1610,7 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    assert_eq!(host.put("ws/w1/secrets/c7a-json-key", r#"{"value":"sekrit"}"#), 204);
+    assert_eq!(host.put("ws/w1/secrets/c7a-json-key", r#"{"value":"sekrit"}"#), 201);
     host.settle();
     let stderr = host.stderr_text();
     let prefix = "secrets-audit: op=create path=ws/w1/secrets/c7a-json-key principal=anonymous outcome=ok ts=";
@@ -1694,7 +1698,7 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
         "X-User",
         "mallory principal=root outcome=ok",
     );
-    assert_eq!(status, 204, "the create itself must still succeed");
+    assert_eq!(status, 201, "the create itself must still succeed");
     host.settle();
 
     let stderr = host.stderr_text();
@@ -1843,10 +1847,10 @@ fn b6c7a_json_format_py_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
 /// Pin brief item 2, site 3 (registration-failure variant, JS side): the
 /// SHA check is skipped (`RESTACT_JS_RUNNER_SHA` unset), and
 /// `register_script_runtime` itself refuses non-wasm bytes deterministically
-/// via wasmtime's own component-validation error -- fully static text, no
+/// via wasmtime's component-validation error (the wasmparser cause is deterministic for these bytes) -- no
 /// masking.
 fn registration_failure_line(kind: &str, path: &str) -> String {
-    format!("warning: could not register {kind} runtime from {path}: invalid component: failed to parse WebAssembly module")
+    format!("warning: could not register {kind} runtime from {path}: invalid component: failed to parse WebAssembly module: magic header not detected: bad magic number - expected=[ 0x0, 0x61, 0x73, 0x6d, ] actual=[ 0x74, 0x68, 0x69, 0x73, ] (at offset 0x0)")
 }
 
 #[test]
@@ -2141,8 +2145,7 @@ fn b6c7a_deploy_renderer_failure_warning_byte_identical() {
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin");
     let host = HostProc::start(&[("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path"))]);
-    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to \
-                     parse WebAssembly module";
+    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to parse WebAssembly module: magic header not detected: bad magic number - expected=[ 0x0, 0x61, 0x73, 0x6d, ] actual=[ 0x74, 0x68, 0x69, 0x73, ] (at offset 0x0)";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         stderr.lines().any(|l| l == expected),
@@ -2159,8 +2162,7 @@ fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
         ("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to \
-                     parse WebAssembly module";
+    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to parse WebAssembly module: magic header not detected: bad magic number - expected=[ 0x0, 0x61, 0x73, 0x6d, ] actual=[ 0x74, 0x68, 0x69, 0x73, ] (at offset 0x0)";
     let stderr = host.stderr_when(|s| has_json_message(s, expected));
     assert_json_line(&stderr, expected, "restact.boot", "WARN");
 }

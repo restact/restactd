@@ -8,7 +8,10 @@
 #   top dir = asset name minus .tar.gz; bin/<binary> (0755); data 0644; entries sorted; owner 0/0 (numeric);
 #   every mtime = --mtime; gzip header carries no name/time; byte-identical under any umask / input modes.
 #   --runners DIR holds js_runner.wasm py_runner.wasm SHA256SUMS -> share/restactd/runners/ (server flavours + runners tarball)
-#   --fixtures DIR holds demo.wasm word_count.wasm netizen.wasm counter.js -> share/restact-conformance/fixtures/
+#   --fixtures DIR holds demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js -> share/restact-conformance/fixtures/
+#   --runners DIR also holds wasm-runner/{wasm-runner.json,wasm_compiler.wasm,wasm_runner.wasm,SHA256SUMS}; the runners tarball
+#       carries those four under share/restactd/runners/wasm-runner/ and the server flavours do not. Its SHA256SUMS must be exactly
+#       three bare-name lines in that order that match the files, else the run fails closed with nothing left in --out.
 #   --docs DIR holds README.md CHANGELOG.md [LICENSE*] -> top dir (README+CHANGELOG required, LICENSE* copied if present)
 #   Must run on macOS: do not rely on GNU tar flags or sha256sum (pack e.g. with python3 tarfile); this test inspects CONTENTS only.
 #   Missing input => non-zero exit and nothing (no partial/temp file) left in --out.
@@ -31,9 +34,15 @@ in="$tmp/in"; mkdir -p "$in/runners" "$in/fix" "$in/docs"
 printf '#!/bin/sh\necho restactd\n' >"$in/restactd";   printf 'full\n' >"$in/restactd-full"
 printf 'cli\n' >"$in/restact"; printf 'conf\n' >"$in/restact-conformance"
 printf 'js\n' >"$in/runners/js_runner.wasm"; printf 'py\n' >"$in/runners/py_runner.wasm"; printf 'sums\n' >"$in/runners/SHA256SUMS"
-for f in demo.wasm word_count.wasm netizen.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
+for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
 printf 'readme\n' >"$in/docs/README.md"; printf 'log\n' >"$in/docs/CHANGELOG.md"; printf 'lic\n' >"$in/docs/LICENSE"
-chmod 0700 "$in/restactd" "$in/restactd-full" "$in/restact" "$in/restact-conformance"; chmod 0600 "$in/runners/"* "$in/fix/"* "$in/docs/"*
+# The WebAssembly runner pair: sums written from inside the directory, bare names, C-locale byte order.
+mkwasm() { # DIR: a valid wasm-runner directory
+  mkdir -p "$1"; printf '{"wasmtime":"0"}\n' >"$1/wasm-runner.json"; printf 'compiler\n' >"$1/wasm_compiler.wasm"; printf 'runner\n' >"$1/wasm_runner.wasm"
+  ( cd "$1" && sha wasm-runner.json wasm_compiler.wasm wasm_runner.wasm >SHA256SUMS )
+}
+mkwasm "$in/runners/wasm-runner"
+chmod 0700 "$in/restactd" "$in/restactd-full" "$in/restact" "$in/restact-conformance"; chmod 0600 "$in/runners/"*.wasm "$in/runners/SHA256SUMS" "$in/fix/"* "$in/docs/"* "$in/runners/wasm-runner/"*
 
 run() { # product out [umask] [extra args...]
   local p="$1" o="$2" um="${3:-022}"; shift 3 || shift 2
@@ -86,10 +95,16 @@ PY
       printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/share/' && bad "$p: has a share/ tree" || ok "$p: nothing under share/" ;;
     restact-conformance)
       has bin/restact-conformance && ok "$p: bin/restact-conformance" || bad "$p: binary missing"
-      for f in demo.wasm word_count.wasm netizen.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done ;;
+      for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done ;;
     restactd-runners)
       printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/bin/' && bad "$p: has bin/" || ok "$p: no bin/"
-      has share/restactd/runners/js_runner.wasm && ok "$p: runners/js_runner.wasm" || bad "$p: runner missing" ;;
+      has share/restactd/runners/js_runner.wasm && ok "$p: runners/js_runner.wasm" || bad "$p: runner missing"
+      for r in wasm-runner.json wasm_compiler.wasm wasm_runner.wasm SHA256SUMS; do has "share/restactd/runners/wasm-runner/$r" && ok "$p: runners/wasm-runner/$r" || bad "$p: runners/wasm-runner/$r missing"; done
+      n_wr="$(printf '%s\n' "$L" | cut -d' ' -f1 | grep -c "^$name/share/restactd/runners/wasm-runner/[^/]" || true)"
+      [ "$n_wr" = 4 ] && ok "$p: exactly four files under wasm-runner/" || bad "$p: $n_wr files under wasm-runner/, want 4" ;;
+  esac
+  case "$p" in restactd|restactd-full|restact|restact-conformance)
+    if printf '%s\n' "$L" | cut -d' ' -f1 | grep -qE 'wasm[-_]'; then bad "$p: carries wasm-runner files"; else ok "$p: no wasm-runner files"; fi ;;
   esac
   if [ "$p" != restactd-runners ]; then
     for d in README.md CHANGELOG.md LICENSE; do has "$d" && ok "$p: $d" || bad "$p: $d missing"; done
@@ -110,6 +125,65 @@ run restactd "$tmp/d1" 022 >/dev/null 2>&1 || true
 run restactd "$tmp/d2" 077 >/dev/null 2>&1 || true
 a="$(sha "$tmp/d1/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"; b="$(sha "$tmp/d2/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"
 [ -n "$a" ] && [ "$a" = "$b" ] && ok "tarball sha256 identical under umask 022 and 077" || bad "tarball sha256 differs/absent across umasks ($a vs $b)"
+
+# the runners tarball is deterministic too, and carries the wasm bytes verbatim
+rm -rf "$tmp/r1" "$tmp/r2"
+run restactd-runners "$tmp/r1" 022 >/dev/null 2>&1 || true
+run restactd-runners "$tmp/r2" 077 >/dev/null 2>&1 || true
+a="$(sha "$tmp/r1/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"; b="$(sha "$tmp/r2/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"
+[ -n "$a" ] && [ "$a" = "$b" ] && ok "runners tarball sha256 identical under umask 022 and 077" || bad "runners tarball sha256 differs/absent across umasks ($a vs $b)"
+if [ -f "$tmp/o-restactd-runners/restactd-runners-$V.tar.gz" ]; then
+  mkdir -p "$tmp/xr"; tar -xzf "$tmp/o-restactd-runners/restactd-runners-$V.tar.gz" -C "$tmp/xr"
+  for f in wasm-runner.json wasm_compiler.wasm wasm_runner.wasm SHA256SUMS; do
+    chk "runners tarball: wasm-runner/$f is the input, byte for byte" cmp "$in/runners/wasm-runner/$f" "$tmp/xr/restactd-runners-$V/share/restactd/runners/wasm-runner/$f"
+  done
+fi
+
+# fail closed on a wasm-runner SHA256SUMS that is not exactly the three bare, ordered, matching lines
+wr_closed() { # label mutator-function: build a bad wasm-runner dir, package it, expect refusal and an empty --out
+  local l="$1" fn="$2" d="$in/runners/wasm-runner" save="$tmp/wr-save" o="$tmp/wrc"
+  rm -rf "$save"; cp -R "$d" "$save"
+  "$fn" "$d"
+  rm -rf "$o"
+  if run restactd-runners "$o" 022 >"$tmp/wrc.log" 2>&1; then bad "$l must exit non-zero"
+  else grep -qiE 'wasm-runner|SHA256SUMS' "$tmp/wrc.log" && ok "$l: refused, naming the wasm-runner sums" || bad "$l: refused without naming wasm-runner or SHA256SUMS: $(tail -2 "$tmp/wrc.log")"; fi
+  [ -z "$(ls -A "$o" 2>/dev/null)" ] && ok "$l: nothing left in --out" || bad "$l: left output behind"
+  rm -rf "$d"; cp -R "$save" "$d"
+}
+# shellcheck disable=SC2329  # called through wr_closed
+m_content() { printf 'tampered\n' >"$1/wasm_runner.wasm"; }
+m_path_dotslash() { ( cd "$1" && sha ./wasm-runner.json ./wasm_compiler.wasm ./wasm_runner.wasm >SHA256SUMS ); }
+m_path_dir() { ( cd "$1/.." && sha wasm-runner/wasm-runner.json wasm-runner/wasm_compiler.wasm wasm-runner/wasm_runner.wasm >"$1/SHA256SUMS" ); }
+m_no_json() { ( cd "$1" && sha wasm_compiler.wasm wasm_runner.wasm >SHA256SUMS ); }
+m_no_runner() { ( cd "$1" && sha wasm-runner.json wasm_compiler.wasm >SHA256SUMS ); }
+m_order() { ( cd "$1" && sha wasm_compiler.wasm wasm_runner.wasm wasm-runner.json >SHA256SUMS ); }
+m_order2() { ( cd "$1" && sha wasm-runner.json wasm_runner.wasm wasm_compiler.wasm >SHA256SUMS ); }
+m_fourth() { printf 'x\n' >"$1/extra.wasm"; ( cd "$1" && sha wasm-runner.json wasm_compiler.wasm wasm_runner.wasm extra.wasm >SHA256SUMS ); }
+m_self() { ( cd "$1" && sha wasm-runner.json wasm_compiler.wasm wasm_runner.wasm SHA256SUMS >SHA256SUMS.new 2>/dev/null; mv SHA256SUMS.new SHA256SUMS ); }
+m_renamed() { mv "$1/wasm_runner.wasm" "$1/runtime.wasm"; ( cd "$1" && sha wasm-runner.json wasm_compiler.wasm runtime.wasm >SHA256SUMS ); }
+m_missing_file() { rm -f "$1/wasm_compiler.wasm"; }
+m_no_dir() { rm -rf "$1"; }
+m_empty_sums() { : >"$1/SHA256SUMS"; }
+wr_closed "a wasm file changed after the sums were written" m_content
+wr_closed "sums with a ./ in each name" m_path_dotslash
+wr_closed "sums with a directory in each name" m_path_dir
+wr_closed "sums without the wasm-runner.json line" m_no_json
+wr_closed "sums without the wasm_runner.wasm line" m_no_runner
+wr_closed "sums with wasm-runner.json last" m_order
+wr_closed "sums with the two wasm files swapped" m_order2
+wr_closed "sums with a fourth file" m_fourth
+wr_closed "sums that list SHA256SUMS itself" m_self
+wr_closed "a renamed runtime component" m_renamed
+wr_closed "a missing compiler component" m_missing_file
+wr_closed "no wasm-runner directory at all" m_no_dir
+wr_closed "an empty wasm-runner SHA256SUMS" m_empty_sums
+# a stray file beside the four is never packed
+printf 'stray\n' >"$in/runners/wasm-runner/notes.txt"
+o="$tmp/stray"; rm -rf "$o"
+if run restactd-runners "$o" 022 >/dev/null 2>&1; then
+  tar -tzf "$o"/*.tar.gz | grep -q 'notes.txt' && bad "a stray file beside the wasm-runner four was packed" || ok "a stray file beside the wasm-runner four is not packed"
+else ok "a stray file beside the wasm-runner four is refused"; fi
+rm -f "$in/runners/wasm-runner/notes.txt"
 
 # fail closed: each missing input => non-zero, nothing left behind
 for miss in "runners/py_runner.wasm" "restactd" "docs/README.md"; do

@@ -85,9 +85,11 @@ curl -gX POST -H 'Content-Type: text/javascript' \
 
 An action may declare calls to both kinds. This is what keeps `GET` safe: a function's whole tree is free of side effects.
 
+The kind of each edge is recorded when the caller is written (a deploy, a code replacement or a rollback). An edge to a function stays a function call even if that verb is later redeployed as an action, and a call over it is refused `403` `forbidden-side-effect` until the caller is written again. A policy, properties, owner or restore write leaves the recorded kinds as they are. So when a callee changes kind, redeploy the verbs that call it. When both an exact edge and a `*:<verb>` pattern match a call, the exact edge decides.
+
 ## One budget for the whole tree
 
-Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. Wall-clock time and memory are different: each verb instance has its own time limit and memory cap, and `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
+Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. Wall-clock time is shared the same way: the whole tree must finish within the root verb's time limit (a tree that overruns ends with `504`), and a composed verb runs in what remains of it, within its own limit if that is smaller. Memory is different: each verb instance has its own cap. In addition, `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
 
 This pair makes the point. `bud:burn` loops `input` times, and `bud:tree` calls it four times:
 
@@ -179,12 +181,12 @@ curl -g                                    localhost:8080/v1/api:outer
 ```
 
 ```json
-{"outer":"alice","inner":{"subject":"alice","saw":"launch codes"}}
-{"outer":"bob","inner":{"subject":"bob","saw":null}}
+{"outer":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","inner":{"subject":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","saw":"launch codes"}}
+{"outer":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","inner":{"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","saw":null}}
 {"inner":{"saw":null}}
 ```
 
-The innermost verb reports the same subject as the outermost, and it reads the vault only for the person who could read it. The permission check happens at each hop, so composing verbs never widens what a caller can do.
+Subjects are pairwise by default (the values above are illustrative: opaque, and different on every server), computed per frame from the frame's verb owner and runs-as principal: here all three verbs belong to Alice, so every frame reports the same value for the same caller. A child owned by someone else sees a different value for that caller, and a `runs_as=owner` frame sees the owner's. The innermost verb reports the same subject as the outermost, and it reads the vault only for the person who could read it. The permission check happens at each hop, so composing verbs never widens what a caller can do.
 
 ## What happens when a callee fails
 

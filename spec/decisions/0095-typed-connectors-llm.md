@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0095 — Typed connectors: `rest-act:plugin/egress` re-dispositioned as a framework, `rest-act:plugin/llm` as its first interface, and the budget spend plane (feature `llm-connector`)
 
+Amended by [ADR-0180](0180-workers-hold-no-compile-cache-key.md) (2026-11-18): D7's worker channel is a framed exchange with no query kind for a call, not one request and one reply.
+
 - Builds on: [ADR-0094](0094-mediated-outbound-call.md) (the connector record, the SSRF/affinity/bounds rules, and the host-side credential splice are defined there and reused here unchanged)
 - Env flags: none new. The `llm` interface needs a mediated credential, so it is in service only on a host where `RESTACT_EGRESS_ALLOW` and the [ADR-0087] mount are both configured, but it is advertised on its own terms (D8), never as a consequence of another token.
 - Feature token: `llm-connector` (Specification Required registry addition)
@@ -89,6 +91,11 @@ The registry row for `rest-act:plugin/egress` carries this disposition. The sche
 enum description for `outbound` still reads "allow-listed outbound HTTP only"; amending it to
 "mediated, typed, allow-listed outbound through connector objects only" (the value's name stays, per
 the registry's permanence rule) is part of the pending schema change.
+
+**Amendment (Chris, 2026-11-10): D1 is the chosen shape.** Typed interfaces per kind of outside thing,
+`webhook.post` first, are the way a verb reaches an outside service. The general `outbound` interface
+that the open ADR-0104 proposal describes is not the chosen shape. The rule that verbs have no raw HTTP
+holds at release; the `webhook` interface is implemented after the release, behind its own feature token.
 
 ### D2 — The connector record, extended
 
@@ -385,7 +392,7 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    ledger so the owner cannot create rows there) is `budget-ungoverned`, and the host **releases the
    reservation with a compensating conditional write before refusing**, so a misgoverned ledger
    cannot leak headroom. A reserve that cannot win its CAS within the call's wall budget is
-   `egress-busy` ([ADR-0094] D9): under the object write lock the two writers serialize, so this is
+   `unavailable` ([ADR-0094] D9, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): under the object write lock the two writers serialize, so this is
    starvation, not a new failure class.
 2. **Perform** (§8 item 2) the call ([ADR-0094] D5/D6/D7 machinery; the D3 adapter).
 3. **Reconcile** (§8 item 3). Before touching totals, read the row; if it is already terminal, return
@@ -453,6 +460,8 @@ plus the creation or update of one `<b>/ledger/<seq>` row. A `412` re-reads and 
    the credential to, and re-reads the list before adding an `llm` import to an existing elevated
    verb. Host behavior is the [ADR-0044] idiom working as designed.
 
+   *Amended by ADR-0174: the per-caller keys in the budget object are the subject the budget's owner reads, not the real caller's label.*
+
 #### Rollover (amendment item 3)
 
 Rollover is a property of the object, so **every writer applies it**: the host on a reserve, and the
@@ -502,8 +511,7 @@ policy read, budget reserve or I/O. The worker never opens a secrets backend, ne
 allowlist, and never holds a spliced value; [ADR-0087] D3's fatal boot interlocks stay in
 `serve()`, server process only.
 
-Why refuse rather than marshal: the worker-to-parent channel is one-shot (a `WireRequest` on stdin,
-closed before the worker runs; a `WireResponse` on stdout at exit, in `process_exec.rs`), so a
+Why refuse rather than marshal: the worker-to-parent channel has no query kind for a call (a request frame on stdin, which stays open only for the artifact queries of [ADR-0180](0180-workers-hold-no-compile-cache-key.md), and a reply frame on stdout, in `process_exec.rs` and `frames.rs`), so a
 running worker cannot ask the parent to perform a call and wait. The **stronger** design, in which
 the parent performs the call and returns the bounded, scrubbed response over a bidirectional worker
 channel, is the same prerequisite [ADR-0094] D2.2 names for `NativeCtx` access, and one such channel
@@ -545,11 +553,17 @@ ledger row is the durable accounting record and likewise carries no content.
 A source-language verb deployed by `POST /v1/modules` while the host does not offer `llm-connector` is
 not granted `llm`. This is the script counterpart of the upload gate, since the shared runner gives no
 per-verb import signal. Its descriptor therefore lists no `llm` and reports `networkAccess: "none"`, and
-its `llm.complete` is refused `forbidden` (not granted) rather than `mediated-egress-unavailable`. A
+its `llm.complete` is refused `forbidden` (not granted) rather than `unsupported-feature`. A
 connector configured later grants `llm` only to a verb deployed again with `POST /v1/modules` (without
 `llm=deny`), never silently; code and policy writes keep the stored grant. A wasm verb deployed with `llm`
 keeps reporting it after a restart without the connector, and so does a script verb deployed while the
 connector was present; both are refused at call time.
+
+**Amendment (2026-11-09, [ADR-0150](0150-host-error-codes-registered-or-mapped.md)): the budget plane's faults.**
+A budget-plane fault answers `internal` (500), or `unavailable` (503) when the store failed or the ledger is
+contended, in place of `budget-internal-error`. An `llm.complete` that runs after egress was switched off answers
+`501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
+answers `501`.
 
 ## What is NOT asked
 

@@ -13,7 +13,7 @@ use restact::cmdargs::{
 };
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
-use restact::output::{json_text, sanitize, sanitize_line};
+use restact::output::{json_text, sanitize, sanitize_line, sanitize_text};
 use restact::host::RouteProbe;
 use restact::route::{drop_empty_segments, resolve_route_kind, CatalogEntry, RouteKind};
 use serde_json::{json, Value};
@@ -47,6 +47,14 @@ pub enum DenyArg {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum RunsAsArg {
     Owner,
+    Caller,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum RedirectsArg {
+    None,
+    SameOrigin,
+    ListedOrigins,
 }
 
 #[derive(Args)]
@@ -62,6 +70,9 @@ pub struct DeployArgs {
     /// Verbs this one composes (repeat, or comma-separated)
     #[arg(long, value_name = "ROUTE:VERB", value_delimiter = ',')]
     pub calls: Vec<String>,
+    /// Feature tokens the verb needs (repeat, or comma-separated); an empty value clears the list
+    #[arg(long, value_name = "TOKEN,...", value_delimiter = ',')]
+    pub requires: Option<Vec<String>>,
     /// The media type of the verb's output
     #[arg(long, value_name = "TYPE")]
     pub produces: Option<String>,
@@ -89,9 +100,21 @@ pub struct DeployArgs {
     /// Wall-clock limit in milliseconds
     #[arg(long, value_name = "N")]
     pub wall_ms: Option<u64>,
-    /// Run with the owner's authority
+    /// Run with the owner's authority, or (the default) the caller's
     #[arg(long, value_enum)]
     pub runs_as: Option<RunsAsArg>,
+    /// Declare an HTTP-shaped verb: it answers an HTTP request as one (needs verb-http-handler)
+    #[arg(long)]
+    pub http: bool,
+    /// A request header the HTTP verb reads (repeatable; needs --http)
+    #[arg(long, value_name = "NAME")]
+    pub request_header: Vec<String>,
+    /// A media type the HTTP verb answers in (repeatable, one per flag; needs --http)
+    #[arg(long, value_name = "TYPE")]
+    pub http_produces: Vec<String>,
+    /// Where the HTTP verb may redirect: none, same-origin or listed-origins (needs --http)
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub redirects: Option<RedirectsArg>,
     /// Prepend a library file to a .js or .py source (repeatable; each is followed by a newline)
     #[arg(long, value_name = "FILE")]
     pub lib: Vec<String>,
@@ -131,6 +154,9 @@ pub struct CallArgs {
     /// The Idempotency-Key header
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
+    /// A request header, NAME=VALUE (repeatable); a verb that declares its headers refuses others
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub header: Vec<String>,
     /// Write the response body to a file
     #[arg(short = 'o', value_name = "FILE")]
     pub output: Option<String>,
@@ -292,6 +318,18 @@ pub(crate) fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
 
 // ---- deploy ------------------------------------------------------------------------------
 
+/// A bare `414` to a deploy POST says the query string is the long part, not the URL.
+fn deploy_414(mut e: CliError) -> CliError {
+    let Some(raw) = e.problem.clone().filter(|_| e.status == Some(414)) else { return e };
+    let before = restact::problem::Problem::from_raw(414, raw);
+    let after = before.clone().for_deploy();
+    if after.detail != before.detail {
+        e.message = crate::client::problem_message(&after);
+        e.problem = Some(after.raw);
+    }
+    e
+}
+
 pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     let route_path = route_url_path(&a.verb).map_err(CliError::usage)?;
     let lang = language_for_path(&a.file).ok_or_else(|| {
@@ -300,8 +338,13 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             sanitize_line(&a.file)
         ))
     })?;
+    let has_http_flags = a.http
+        || !a.request_header.is_empty()
+        || !a.http_produces.is_empty()
+        || a.redirects.is_some();
     let has_options = a.kind.is_some()
         || !a.calls.is_empty()
+        || a.requires.is_some()
         || a.produces.is_some()
         || a.description.is_some()
         || a.input_schema.is_some()
@@ -311,7 +354,8 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         || a.fuel.is_some()
         || a.mem_mb.is_some()
         || a.wall_ms.is_some()
-        || a.runs_as.is_some();
+        || a.runs_as.is_some()
+        || has_http_flags;
     if a.update && has_options {
         return Err(CliError::usage(
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
@@ -328,6 +372,22 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     let input_schema = schema(&a.input_schema)?;
     let output_schema = schema(&a.output_schema)?;
     let has_schema = input_schema.is_some() || output_schema.is_some();
+    for h in &a.request_header {
+        if !is_field_name(h) {
+            return Err(CliError::usage(format!(
+                "--request-header takes one header field name, got {}",
+                sanitize_line(h)
+            )));
+        }
+    }
+    for t in &a.http_produces {
+        if !is_one_media_type(t) {
+            return Err(CliError::usage(format!(
+                "--http-produces takes one media type per flag, got {}",
+                sanitize_line(t)
+            )));
+        }
+    }
     if !a.lib.is_empty() && lang == "application/wasm" {
         return Err(CliError::usage(
             "--lib is for script tiers only (.js or .py); a .wasm component has no libraries",
@@ -364,10 +424,10 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     if body.len() as u64 > cx.max_bytes {
         return Err(too_big(&a.file, body.len()));
     }
-    // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
+    // application/wasm is REQUIRED of every server (stackumi/restact registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
-    if source || a.create_only || has_schema {
+    if source || a.create_only || has_schema || has_http_flags {
         let doc = read_discovery(cx.client).await?;
         if source
             && !doc
@@ -394,12 +454,25 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 "this server does not advertise verb-schemas, so --input-schema/--output-schema are not available",
             ));
         }
+        if has_http_flags && !doc.service.has_feature("verb-http-handler") {
+            return Err(CliError::new(
+                exit::UNSUPPORTED,
+                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects are not available",
+            ));
+        }
         if a.create_only && !doc.service.has_feature("verb-conditional-requests") {
             return Err(CliError::new(
                 exit::UNSUPPORTED,
                 "this server does not advertise verb-conditional-requests, so --create-only is not available",
             ));
         }
+    }
+    if !a.http
+        && (!a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some())
+    {
+        return Err(CliError::usage(
+            "--request-header, --http-produces and --redirects declare an HTTP verb; add --http",
+        ));
     }
     let mut headers = vec![("Content-Type", lang.to_string())];
     let (method, path) = if a.update {
@@ -412,8 +485,10 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if source {
             q.push(("lang".into(), lang.into()));
         }
-        if !a.calls.is_empty() {
-            q.push(("calls".into(), a.calls.join(",")));
+        if let Some(r) = &a.requires {
+            // Sent as given: `--requires ''` is the explicit clear (`requires=`), and an empty
+            // token among others reaches the host, which refuses the list.
+            q.push(("requires".into(), r.join(",")));
         }
         if let Some(p) = &a.produces {
             q.push(("produces".into(), p.clone()));
@@ -441,14 +516,33 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 q.push((k.into(), v.to_string()));
             }
         }
-        if a.runs_as.is_some() {
-            q.push(("runs_as".into(), "owner".into()));
+        if let Some(r) = a.runs_as {
+            q.push(("runs_as".into(), value_name(&r)));
+        }
+        if a.http {
+            q.push(("http".into(), "true".into()));
+            if !a.request_header.is_empty() {
+                q.push(("request_headers".into(), a.request_header.join(",")));
+            }
+            if !a.http_produces.is_empty() {
+                q.push(("http_produces".into(), a.http_produces.join(",")));
+            }
+            if let Some(r) = a.redirects {
+                q.push(("redirects".into(), value_name(&r)));
+            }
         }
         if a.create_only {
             headers.push(("If-None-Match", "*".to_string()));
         }
-        ("POST", with_query("/v1/modules", &q))
+        let mut target = with_query("/v1/modules", &q);
+        if !a.calls.is_empty() {
+            // Appended by hand: the entries are encoded one by one and joined by a raw comma (ADR-0043).
+            target.push_str(&format!("&calls={}", restact::host::encode_calls(&a.calls)));
+        }
+        ("POST", target)
     };
+    restact::cmdargs::check_request_url(cx.client.base(), &path)
+        .map_err(|e| CliError::new(exit::USAGE, e.to_string()))?;
     let reply = cx
         .client
         .request(
@@ -457,9 +551,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             Opts {
                 headers,
                 body: Some(body),
+                ..Default::default()
             },
         )
         .await
+        .map_err(|e| if a.update { e } else { deploy_414(e) })
         .map_err(|e| {
             unsupported_on_absent(
                 e,
@@ -470,13 +566,19 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 },
             )
         })?;
+    print_warnings(&reply);
+    if !cx.json {
+        print_deploy_warnings(&reply);
+    }
     if cx.json {
-        print_json(&json!({
+        let mut doc = json!({
             "route": a.verb,
             "action": if a.update { "updated" } else { "deployed" },
             "status": reply.status,
             "result": serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null),
-        }));
+        });
+        add_warnings(&mut doc, &reply);
+        print_json(&doc);
     } else {
         out(&format!(
             "{} {}\n",
@@ -526,12 +628,16 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         std::fs::write(file, &r.body)
             .map_err(|e| CliError::usage(format!("cannot write {}: {e}", sanitize_line(file))))?;
         if cx.json {
-            print_json(&json!({
+            let mut doc = json!({
                 "status": r.status,
                 "contentType": r.content_type,
                 "bytes": r.body.len(),
                 "file": file,
-            }));
+            });
+            if let Some(l) = &r.location {
+                doc["location"] = json!(sanitize_line(l));
+            }
+            print_json(&doc);
         }
         return Ok(());
     }
@@ -539,6 +645,9 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         let (key, value) = body_fields(r);
         let mut doc = json!({ "status": r.status, "contentType": r.content_type });
         doc[key] = value;
+        if let Some(l) = &r.location {
+            doc["location"] = json!(sanitize_line(l));
+        }
         print_json(&doc);
         return Ok(());
     }
@@ -590,10 +699,64 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         header_ok("--idempotency-key", v)?;
         headers.push(("Idempotency-Key", v.clone()));
     }
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    for h in &a.header {
+        let (name, value) = h
+            .split_once('=')
+            .filter(|(n, _)| is_field_name(n))
+            .ok_or_else(|| {
+                CliError::usage(format!(
+                    "--header takes NAME=VALUE, got {}",
+                    sanitize_line(h)
+                ))
+            })?;
+        header_ok("--header", value)?;
+        // The CLI owns the credential: its token is the only one sent.
+        if ["authorization", "proxy-authorization", "cookie"]
+            .contains(&name.to_ascii_lowercase().as_str())
+        {
+            return Err(CliError::usage(format!(
+                "--header cannot set {}; restact sends its own token",
+                sanitize_line(name)
+            )));
+        }
+        let lower = name.to_ascii_lowercase();
+        if [
+            "content-length", "transfer-encoding", "host", "connection", "te", "upgrade", "expect",
+            "trailer",
+        ]
+        .contains(&lower.as_str())
+        {
+            return Err(CliError::usage(format!(
+                "--header cannot set {}; the request framing is restact's",
+                sanitize_line(name)
+            )));
+        }
+        for (flag, set) in [("--accept", &a.accept), ("--idempotency-key", &a.idempotency_key)] {
+            if set.is_some() && lower == flag.trim_start_matches("--") {
+                return Err(CliError::usage(format!(
+                    "--header {} conflicts with {flag}; give it once",
+                    sanitize_line(name)
+                )));
+            }
+        }
+        if extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Err(CliError::usage(format!(
+                "--header names {} twice; each field goes out once",
+                sanitize_line(name)
+            )));
+        }
+        extra_headers.push((name.to_string(), value.to_string()));
+    }
+    let mut doc: Option<DiscoveryDoc> = None;
     let kind = if a.get || a.post {
+        if !extra_headers.is_empty() {
+            doc = Some(read_discovery(cx.client).await?);
+        }
         None
     } else {
-        let doc = read_discovery(cx.client).await?;
+        let d = read_discovery(cx.client).await?;
+        let doc = doc.insert(d);
         let entries: Vec<CatalogEntry> = doc
             .verbs
             .iter()
@@ -634,6 +797,33 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         }
     };
     let method = call_method(kind, a.get, a.post).map_err(CliError::usage)?;
+    let route_key = drop_empty_segments(&a.route);
+    if let Some(v) = doc
+        .as_ref()
+        .and_then(|d| restact::http_verb::find_verb(d, &route_key))
+    {
+        if !extra_headers.is_empty() {
+            let declared: &[String] = v
+                .http_verb
+                .as_ref()
+                .map(|h| h.request_headers.as_slice())
+                .unwrap_or(&[]);
+            if let Some((bad, _)) = extra_headers
+                .iter()
+                .find(|(n, _)| !declared.iter().any(|d| d.eq_ignore_ascii_case(n)))
+            {
+                let list = if declared.is_empty() {
+                    "none".to_string()
+                } else {
+                    sanitize_line(&declared.join(", "))
+                };
+                return Err(CliError::usage(format!(
+                    "the verb does not declare the request header {} (declared: {list}); nothing was sent",
+                    sanitize_line(bad)
+                )));
+            }
+        }
+    }
     let have_input = a.input.is_some() || a.input_file.is_some() || a.dash.is_some();
     let body = if let Some(t) = &a.input {
         Some((t.clone().into_bytes(), None))
@@ -655,14 +845,103 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             None if is_json(&b) => "application/json".to_string(),
             None => "text/plain".to_string(),
         };
-        headers.push(("Content-Type", ct));
+        // A --header content-type replaces the one the input implies; a field goes out once.
+        if !extra_headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("Content-Type", ct));
+        }
         b
     });
-    let reply = cx
+    let reply = match cx
         .client
-        .request(method, &with_query(&path, &q), Opts { headers, body })
-        .await?;
+        .request(
+            method,
+            &with_query(&path, &q),
+            Opts {
+                headers,
+                extra_headers,
+                body,
+                redirect_ok: true,
+            },
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(attribute_answer(cx, doc.as_ref(), &route_key, e).await),
+    };
+    if matches!(reply.status, 302 | 303) {
+        // A redirect is the verb's answer only when its entry admits it; from a proxy or a plain
+        // route it is the same refusal as any other 3xx. The entry is read here, not up front, so
+        // the outcome never depends on which flags were given.
+        let fetched;
+        let doc = match doc.as_ref() {
+            Some(d) => Some(d),
+            None => {
+                fetched = read_discovery(cx.client).await.ok();
+                fetched.as_ref()
+            }
+        };
+        let admitted = doc
+            .and_then(|d| restact::http_verb::find_verb(d, &route_key))
+            .is_some_and(|v| restact::http_verb::redirect_admitted(v, reply.status));
+        if !admitted {
+            return Err(crate::client::redirect_error(
+                reply.status,
+                reply.location.as_deref(),
+            ));
+        }
+    }
+    if let Some(l) = &reply.location {
+        eprintln!("Location: {}", sanitize_line(l));
+    }
     emit_reply(cx, &reply, a.output.as_deref())
+}
+
+/// An error answer that is the verb's own (three-part test) names itself and shows its body;
+/// anything else keeps the host's "HTTP NNN" text.
+async fn attribute_answer(
+    cx: &Ctx<'_>,
+    doc: Option<&DiscoveryDoc>,
+    route: &str,
+    mut e: CliError,
+) -> CliError {
+    let (Some(status), Some((ct, body))) = (e.status, e.answer.take()) else {
+        return e;
+    };
+    // A status no verb can answer is never its own, so no discovery read is needed to say so.
+    if !restact::http_verb::is_verb_status(status) {
+        e.answer = None;
+        return e;
+    }
+    let fetched;
+    let doc = match doc {
+        Some(d) => Some(d),
+        None => {
+            fetched = read_discovery(cx.client).await.ok();
+            fetched.as_ref()
+        }
+    };
+    let verb = doc.and_then(|d| restact::http_verb::find_verb(d, route));
+    if restact::http_verb::is_verbs_own_error(verb, status, ct.as_deref()) {
+        // Capped like a synthesized problem detail: a verb's body must not flood the terminal.
+        let full = String::from_utf8_lossy(&body);
+        let full = full.trim_end();
+        let mut text: String = full
+            .chars()
+            .take(restact::problem::SYNTHESIZED_DETAIL_LIMIT)
+            .collect();
+        let cut = text.len() < full.len();
+        text = sanitize_text(&text);
+        if cut {
+            text.push_str("... (truncated)");
+        }
+        e.message = format!("the verb answered {status}: {text}");
+        e.problem = None;
+        e.exit = exit::FAILED;
+    }
+    e
 }
 
 // ---- ls ----------------------------------------------------------------------------------
@@ -886,6 +1165,7 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
             Opts {
                 headers,
                 body: Some(body),
+                ..Default::default()
             },
         )
         .await
@@ -896,10 +1176,55 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
                 e
             }
         })?;
+    print_warnings(&reply);
     if cx.json {
-        print_json(&json!({ "path": a.path, "status": reply.status }));
+        let mut doc = json!({ "path": a.path, "status": reply.status });
+        add_warnings(&mut doc, &reply);
+        print_json(&doc);
     }
     Ok(())
+}
+
+/// The host's own deploy `warnings` (a JSON array of strings in the reply body), one line each.
+fn print_deploy_warnings(reply: &Reply) {
+    let Ok(v) = serde_json::from_slice::<Value>(&reply.body) else { return };
+    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(w) = w.as_str() {
+            eprintln!("warning: {}", sanitize_line(w));
+        }
+    }
+}
+
+/// A header field name: an RFC 9110 token.
+fn is_field_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b"!#$%&'+-.^_`|~".contains(&b)
+        })
+}
+
+/// One media type: printable ASCII, a single `type/subtype`, no list.
+fn is_one_media_type(s: &str) -> bool {
+    let base = s.split(';').next().unwrap_or("");
+    s.bytes().all(|b| (0x20..0x7f).contains(&b))
+        && !s.contains(',')
+        && base.trim().matches('/').count() == 1
+        && !base.trim().starts_with('/')
+        && !base.trim().ends_with('/')
+}
+
+/// One `warning:` line per known `Restact-Warning` member; stdout and the exit status are untouched.
+fn print_warnings(reply: &Reply) {
+    for w in &reply.warnings {
+        eprintln!("warning: {}", w.text());
+    }
+}
+
+fn add_warnings(doc: &mut Value, reply: &Reply) {
+    if !reply.warnings.is_empty() {
+        doc["warnings"] = Value::Array(reply.warnings.iter().map(|w| w.json()).collect());
+    }
 }
 
 /// Refuse early when a confirmation could not be asked: the prompt goes to stderr and the answer

@@ -186,7 +186,7 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
         ("RESTACT_ISOLATION", "process"),
     ]);
     let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = URL_SAFE_NO_PAD.encode(r#"{"sub":"alice","exp":9999999999}"#);
+    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"alice","exp":{}}}"#, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400));
     let mut mac = <Hmac<Sha256>>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     let token = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
@@ -196,7 +196,7 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
         .query("verb", "wk:echo")
         .query("kind", "action")
         .query("lang", "text/javascript")
-        // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+        // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
         .query("wall_ms", "30000")
         .send(r#"function invoke(i){ return "hi"; }"#);
     assert_eq!(c7a_host::status_of(dep), 201);

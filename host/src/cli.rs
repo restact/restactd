@@ -11,11 +11,13 @@ mod audit;
 mod checkpoint;
 mod duration;
 mod healthcheck;
+mod identity_key;
 mod reown;
 mod restore;
 mod token;
 
 /// The build line printed by `--version` and as the first stdout line of a serving host.
+#[doc(hidden)]
 pub const VERSION_LINE: &str = concat!("restactd ", env!("RESTACTD_BUILD_INFO"));
 
 /// restactd serves the REST:ACT API.
@@ -39,7 +41,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Probe the running host's /healthz (or /readyz) on the RESTACT_BIND address
+    /// Probe the running host's /healthz (or /readyz) on the RESTACT_PROBE_BIND address when set, else RESTACT_BIND
     ///
     /// Silent and exit 0 on a 200; exit 1 with one line on stderr otherwise; exit 2 when
     /// RESTACT_BIND or an option is unusable. An unspecified bind address is probed on loopback; any
@@ -80,7 +82,7 @@ enum Cmd {
     /// Replace a stopped host's store with a snapshot
     ///
     /// The snapshot is verified before anything is replaced. The previous artifacts are moved to
-    /// pre-restore-<time> in the data directory, whose path is printed alone on stdout; restoring
+    /// pre-restore-TIME in the data directory, whose path is printed alone on stdout; restoring
     /// from that path undoes the restore. Exit 6 while a server or another command holds the
     /// directory.
     Restore {
@@ -133,6 +135,11 @@ enum Cmd {
         #[command(subcommand)]
         command: AuditCmd,
     },
+    /// Identity key commands
+    IdentityKey {
+        #[command(subcommand)]
+        command: IdentityKeyCmd,
+    },
     /// Token commands
     Token {
         #[command(subcommand)]
@@ -152,6 +159,41 @@ enum AuditCmd {
     /// data directory that holds an interrupted restore; 2 usage, or a data directory that is not
     /// a store root.
     Ancestry,
+}
+
+#[derive(Subcommand)]
+enum IdentityKeyCmd {
+    /// Create the store's identity key, the secret behind pairwise caller identities
+    ///
+    /// Run it with the server stopped: a filesystem store takes the data directory lock, and on
+    /// PostgreSQL stop every node first. It never prints the key. Exit codes: 0 created or replaced;
+    /// 1 refused, a key id is recorded but the key is gone (restore it, or pass --replace); 2 usage,
+    /// or an in-memory host; 3 a key is already present and nothing changed; 6 busy, a server holds
+    /// the data directory.
+    Create {
+        /// Write a new key whatever is there; every identifier verbs have stored changes
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Switch the identity mode the store's data is read under, pairwise or real
+    ///
+    /// A host whose RESTACT_IDENTITY_DISCLOSE_REAL disagrees with the recorded mode refuses to start;
+    /// this changes the record. Every identifier verbs read changes with it. Run it with the server
+    /// stopped: a filesystem store takes the data directory lock, and on PostgreSQL stop every node
+    /// first. It never prints the key. Exit codes: 0 switched; 1 refused, pairwise needs a key (run
+    /// `identity-key create` first); 2 usage, or an in-memory host; 3 the store is already that mode
+    /// and nothing changed; 6 busy, a server holds the data directory.
+    Mode {
+        /// pairwise gives verbs per-owner identifiers (needs a key); real gives them the real identity
+        #[arg(value_enum)]
+        mode: ModeArg,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ModeArg {
+    Pairwise,
+    Real,
 }
 
 #[derive(Subcommand)]
@@ -176,20 +218,30 @@ enum TokenCmd {
         /// An extra claim, K=V, readable as claim:K=V in a policy; repeatable
         #[arg(long = "claim", value_name = "K=V")]
         claims: Vec<String>,
-        /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d
+        /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d or RESTACT_JWT_MAX_TTL_SECS if shorter (default 7d)
         #[arg(long, value_name = "D", allow_hyphen_values = true)]
         ttl: Option<String>,
-        /// Print {"token": ..., "expiresAt": <unix seconds>} instead of the bare token
+        /// Print {"token": ..., "expiresAt": UNIX_SECONDS} instead of the bare token
         #[arg(long)]
         json: bool,
     },
+}
+
+/// The address to probe: `RESTACT_PROBE_BIND` when it names one, else `RESTACT_BIND`. The probe
+/// listener sits outside the connection cap, so a full main listener cannot fail the check.
+fn healthcheck_target() -> (&'static str, String) {
+    match std::env::var("RESTACT_PROBE_BIND") {
+        Ok(v) if !v.trim().is_empty() && v.trim() != "off" => ("RESTACT_PROBE_BIND", v.trim().to_string()),
+        _ => ("RESTACT_BIND", crate::bind_setting()),
+    }
 }
 
 /// Run `healthcheck`. Prints only on failure.
 fn run_healthcheck(ready: bool, timeout: Option<String>) -> std::process::ExitCode {
     let result = match timeout.as_deref().map(|t| duration::parse("--timeout", t)).transpose() {
         Ok(t) => {
-            healthcheck::run(&crate::bind_setting(), ready, t.unwrap_or(std::time::Duration::from_secs(3)))
+            let (var, bind) = healthcheck_target();
+            healthcheck::run(var, &bind, ready, t.unwrap_or(std::time::Duration::from_secs(3)))
         }
         Err(msg) => Err(healthcheck::Failure { code: 2, msg }),
     };
@@ -265,6 +317,44 @@ fn run_audit_ancestry() -> std::process::ExitCode {
     }
 }
 
+/// The one stderr line every `identity-key` subcommand ends with; it never carries key bytes.
+fn identity_key_exit(code: u8, msg: &str) -> std::process::ExitCode {
+    eprintln!("restactd identity-key: {msg}");
+    std::process::ExitCode::from(code)
+}
+
+/// Run `identity-key create`: one stderr line, never the key.
+fn run_identity_key_create(replace: bool) -> std::process::ExitCode {
+    let (code, msg) = match identity_key::run(replace) {
+        Ok(identity_key::Done::Created) => (0, "created the identity key".to_string()),
+        Ok(identity_key::Done::Replaced) => (0, "replaced the identity key; every identifier verbs have stored has changed".to_string()),
+        Ok(identity_key::Done::Present) => (3, "an identity key is already present; nothing changed".to_string()),
+        Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
+    };
+    identity_key_exit(code, &msg)
+}
+
+/// Run `identity-key mode`: one stderr line, never the key.
+fn run_identity_key_mode(mode: ModeArg) -> std::process::ExitCode {
+    let mode = match mode {
+        ModeArg::Pairwise => crate::identity::IdentityMode::Pairwise,
+        ModeArg::Real => crate::identity::IdentityMode::Real,
+    };
+    let name = mode.as_str();
+    let (code, msg) = match identity_key::run_mode(mode) {
+        Ok(identity_key::ModeDone::Switched) => {
+            let setting = match mode {
+                crate::identity::IdentityMode::Real => "RESTACT_IDENTITY_DISCLOSE_REAL=1",
+                crate::identity::IdentityMode::Pairwise => "RESTACT_IDENTITY_DISCLOSE_REAL unset or 0",
+            };
+            (0, format!("switched the identity mode to {name}; every identifier verbs read has changed. Start the server with {setting}"))
+        }
+        Ok(identity_key::ModeDone::Already) => (3, format!("the identity mode is already {name}; nothing changed")),
+        Err(f) => (f.code, crate::datadir_lock::one_line(&f.msg)),
+    };
+    identity_key_exit(code, &msg)
+}
+
 /// Run `token mint`: the token (or the JSON object) alone on stdout, a refusal as one stderr line.
 fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
     match token::mint(args) {
@@ -290,9 +380,13 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 /// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
 /// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
+#[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
-        Ok(Cli { command: None, .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
+        Ok(Cli { command: None, .. }) => Ok(match crate::run_default() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => e.into(),
+        }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
@@ -302,6 +396,8 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
             Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
         }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => Ok(run_identity_key_create(replace)),
+        Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => Ok(run_identity_key_mode(mode)),
         Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
             Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
         }

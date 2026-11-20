@@ -302,5 +302,25 @@ has "1000-char Next line is marked as cut" "$OUT" "[…line cut]"
 hasnt "1000-char Next line: its end is gone, not silently kept" "$OUT" "END1000"
 check "1000-char Next: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
 
+# The same cut under a sed that refuses a repeat count over 255, as the BSD, macOS and musl regex
+# libraries do (RE_DUP_MAX). GNU sed accepts larger counts, so without this shim the selftest passes on
+# Linux while the hook prints an empty handoff on a Mac. Expressions given inline are checked, not -f files.
+SHIM="$TMPROOT/bsd-sed"
+mkdir -p "$SHIM"
+cat >"$SHIM/sed" <<EOF
+#!/bin/bash
+for a in "\$@"; do
+  for n in \$(printf '%s' "\$a" | grep -oE '\\{[0-9]+(,[0-9]*)?\\}' | tr -c '0-9\\n' ' '); do
+    [ "\$n" -le 255 ] || { echo "sed: RE error: invalid repetition count(s)" >&2; exit 1; }
+  done
+done
+exec $(command -v sed) "\$@"
+EOF
+chmod +x "$SHIM/sed"
+PATH="$SHIM:$PATH" run session-start.sh "$P" "$SS"
+has "capped sed: the handoff is printed" "$OUT" "history 1:"
+has "capped sed: a 1000-char Next line is marked as cut" "$OUT" "[…line cut]"
+hasnt "capped sed: its end is gone" "$OUT" "END1000"
+
 echo "# $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

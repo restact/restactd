@@ -144,7 +144,7 @@ bl="$(grep -oE '^buildx build --builder [^ ]+' "$TMP/log" | awk '{print $4}' | s
 cr="$(grep -E '^buildx create' "$TMP/log" | grep -oE -- '--name [^ ]+' | sort -u | wc -l)"
 [ "$bl" -eq 4 ] && [ "$cr" -eq 4 ] && ok "four distinct fresh builders (a created, used and removed per build)" || bad "four distinct fresh builders" "builders used=$bl created=$cr"
 sk="$(grep -E '^run ' "$TMP/log" | grep -oE '[a-z./-]*skopeo[^ ]*' | sort -u)"
-if [ -n "$sk" ] && ! printf '%s\n' "$sk" | grep -vqE '^quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}$'; then ok "skopeo runs from a digest-pinned quay.io/skopeo/stable container"; else bad "skopeo runs from a digest-pinned quay.io/skopeo/stable container" "[$sk]"; fi
+if [ -n "$sk" ] && ! printf '%s\n' "$sk" | grep -vqE '^quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}$'; then ok "skopeo runs from a digest-pinned quay.io/skopeo/stable -immutable container"; else bad "skopeo runs from a digest-pinned quay.io/skopeo/stable -immutable container" "[$sk]"; fi
 grep -qE '^(image )?inspect ' "$TMP/log" && ok "the loaded image's id is read back (docker image inspect)" || bad "the loaded image's id is read back (docker image inspect)" "no inspect call was made"
 # the smoke tested THE ARCHIVE's image: a loaded image whose config digest differs is refused
 stage "$S" FAKE_IMAGE_ID="sha256:$(printf 'x%.0s' {1..64} | tr x 0)"
@@ -192,7 +192,7 @@ push 0.1.0 false   # the refusal loop above left the log empty: re-run the good 
 t="$(tags)"; want="0.1 0.1-full 0.1.0 0.1.0-full full latest "
 [ "$t" = "$want" ] && ok "final release tags: X.Y.Z, X.Y, latest; X.Y.Z-full, X.Y-full, full" || bad "final release tags" "got [$t]"
 [ "$(grep -E '^run ' "$TMP/plog" | grep -c -- 'copy --all --preserve-digests')" -eq 6 ] && ok "every push is skopeo copy --all --preserve-digests" || bad "every push is skopeo copy --all --preserve-digests"
-grep -E '^run ' "$TMP/plog" | grep -qE 'quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}' && ! grep -E '^run ' "$TMP/plog" | grep -vqE 'quay\.io/skopeo/stable:[^@ ]+@sha256:[0-9a-f]{64}' && ok "skopeo runs from a digest-pinned container" || bad "skopeo runs from a digest-pinned container"
+grep -E '^run ' "$TMP/plog" | grep -qE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ! grep -E '^run ' "$TMP/plog" | grep -vqE 'quay\.io/skopeo/stable:v[0-9]+\.[0-9]+\.[0-9]+-immutable@sha256:[0-9a-f]{64}' && ok "skopeo runs from a digest-pinned -immutable container" || bad "skopeo runs from a digest-pinned -immutable container"
 grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-slim.tar docker://ghcr.io/stackumi/restactd:latest' && grep -E '^run ' "$TMP/plog" | grep -q 'oci-archive:/w/a-full.tar docker://ghcr.io/stackumi/restactd:full' && ok "slim tags come from a-slim.tar, full tags from a-full.tar" || bad "slim tags come from a-slim.tar, full tags from a-full.tar"
 push 0.1.0-rc.1 true
 t="$(tags)"
