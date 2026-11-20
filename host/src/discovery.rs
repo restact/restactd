@@ -24,10 +24,29 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     };
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
-    let verbs: Vec<serde_json::Value> = visible_descriptors(&state, &principal)
-        .iter()
-        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&state, vi) }))
-        .collect();
+    // ADR-0175: the read permit is taken here and moves into the blocking task.
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
+    let (st, pr) = (state.clone(), principal.clone());
+    let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
+        visible_descriptors(&st, &pr)
+            .iter()
+            .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(vi) }))
+            .collect()
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(j) => {
+            return with_identity_headers(
+                &state,
+                problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("discovery task failed: {j}"), ""),
+                false,
+            )
+        }
+    };
     let body = Json(serde_json::json!({
         "service": service_config_json(&state),
         "verbs": verbs,
@@ -61,11 +80,19 @@ impl crate::policy::ReadersResolver for RequestReaders<'_> {
 }
 
 /// The deployed verbs `principal` may see (ADR-0139 D1): the one filter behind discovery,
-/// `/openapi.json` and the `/mcp` facet's `list_verbs`.
+/// `/openapi.json` and the `/mcp` facet's `list_verbs`. A verb that requires a token this server
+/// does not advertise is left out, the same predicate that answers it `501` (ADR-0161 D3).
 pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
-    state.exec.descriptors().into_iter().filter(|vi| vi.policy.visible_to(principal, &readers)).collect()
+    let advertised = state.exec.advertised_features();
+    state
+        .exec
+        .descriptors()
+        .into_iter()
+        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
+        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .collect()
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
@@ -107,6 +134,21 @@ pub(crate) fn with_identity_headers(state: &AppState, mut resp: Response, authen
 /// reach the parent, so the read-set would always be empty).
 pub(crate) fn targeted_invalidation_advertised(state: &AppState) -> bool {
     state.events_enabled && !state.process_isolation
+}
+
+/// The feature tokens `service.features` carries.
+pub(crate) fn advertised_features(state: &AppState) -> std::collections::BTreeSet<String> {
+    service_config_json(state)["features"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Give the executor the set discovery advertises now, so its invocation refusal and the
+/// document cannot disagree. Called after boot and after a reset.
+pub(crate) fn refresh_advertised_features(state: &AppState) {
+    let features = advertised_features(state);
+    state.exec.set_advertised_features(std::sync::Arc::new(features));
 }
 
 /// The `service` object of the discovery document — the machine-readable
@@ -173,6 +215,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // and SDK's bindings of them). Its own token for the same reason as `object-self-path`:
         // a component importing `remove` cannot LINK on an older host.
         "object-remove",
+        // `set-subject` / `set-subject-at` (ADR-0173 D7): a component importing them cannot LINK on an older host.
+        "object-set-subject",
         // Data-plane property removal: a `null` member in a `PUT /v1/<obj>` body removes
         // that property (the JSON merge-patch meaning of null), under exactly the
         // authority that sets it. Unconditional, like the other data-plane rules.
@@ -190,6 +234,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // verb may READ a stored binary object value (e.g. a read-time media transform).
         // A separate token because a component importing it can't link on an older host.
         "object-binary",
+        // The `object.set-bytes`/`set-bytes-at` verb capability (#227): an uploaded verb may WRITE a
+        // binary object value, authorized as a binary `PUT` by the runs-as-caller. A separate token
+        // for the same reason; advertised at every consistency level, since the write joins the
+        // atomic write set.
+        "object-binary-write",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
         // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
@@ -209,6 +258,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `invoker: true`) separately says THIS verb may read a value through
         // it. Unconditional, like `caller-groups` and `runs-as-owner`.
         "identity-invoker",
+        // `identity.subject-kind()` (ADR-0173 D1): present on every host, since the host always knows its form.
+        "identity-subject-kind",
         // Per-instance `prop:<name>` subject matcher in property ACLs and object
         // `$policy` (ADR-0042) — admits the subject named by the instance's own
         // property value (e.g. a letter readable only by its `for` addressee).
@@ -319,6 +370,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.regs.schedules_enabled {
         features.push("schedules");
     }
+    // Firing outcomes on a registration (ADR-0146 D7): with schedules, subscriptions, or both.
+    if state.regs.schedules_enabled || state.events_enabled {
+        features.push("registration-outcomes");
+    }
     // Operator clean-reset (ADR-0047): `POST /admin/reset`, advertised only when
     // `RESTACT_ADMIN_RESET` configures it (the route 404s otherwise).
     if state.reset_policy.is_some() {
@@ -408,6 +463,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if sub_tokens_available {
         features.push("path-scoped-tokens");
     }
+    // ADR-0173 D1: a verb sees real identities only on a host that discloses them.
+    if state.exec.identity_disclosed() {
+        features.push("identity-real");
+    }
     // Delegated tokens (ADR-0109 D12): advertised ONLY when the host can sign
     // and the operator has not switched delegation off. The SAME predicate
     // (`grants::delegation_live`) decides the stock router's mounting and
@@ -444,6 +503,15 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // nothing and boots unchanged; the allowlist without the mount never boots.
     if state.egress.is_some() {
         features.push("mediated-egress");
+    }
+    // HTTP-shaped verbs (ADR-0161 D1): advertised exactly when the switch is on, from the field
+    // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
+    if state.http_verbs.is_some() {
+        features.push(crate::http_verb::TOKEN_HANDLERS);
+    }
+    // Webhook verification (ADR-0161 D17): on exactly when the verifier is wired, the field the entry gate reads.
+    if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
+        features.push(crate::http_verb::TOKEN_WEBHOOK);
     }
     // Typed `llm` connector (ADR-0095 D8): advertised on its OWN condition,
     // independent of `mediated-egress` — a host that links `llm` but
@@ -506,6 +574,20 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
             );
         }
     }
+    // The header ceiling (ADR-0161 D24), sorted, with any denied name filtered so a header
+    // authentication reads is never advertised.
+    if let Some(cfg) = &state.http_verbs {
+        let mut ceiling: Vec<&String> = cfg.ceiling.iter().filter(|n| !cfg.deny.contains(n.as_str())).collect();
+        ceiling.sort();
+        ceiling.dedup();
+        if let Some(obj) = doc.as_object_mut() {
+            let mut http = serde_json::json!({ "requestHeaders": ceiling });
+            if cfg.webhooks.is_some() {
+                http["webhookSchemes"] = serde_json::json!(crate::http_verb::webhook::schemes::Scheme::NAMES);
+            }
+            obj.insert("httpVerbs".to_string(), http);
+        }
+    }
     // ADR-0109 D12: `serviceConfig.delegation`, present only with the token.
     // The values are the constants the grants and exchange handlers clamp
     // against, so the advertisement cannot drift from the behavior.
@@ -558,8 +640,8 @@ fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> ser
 }
 
 /// Render a deployed verb as an x-restact-verb descriptor.
-pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(state, vi, false)
+pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
+    verb_descriptor_json_inner(vi, false)
 }
 
 /// Like [`verb_descriptor_json`] but **redacts owner-sensitive fields** (M16): each
@@ -567,11 +649,11 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
 /// read/write `acl` tokens (cross-tenant authorization reconnaissance) are omitted.
 /// Used for the UNAUTHENTICATED discovery document; the read-gated `:meta` channel
 /// uses the full descriptor.
-pub(crate) fn verb_descriptor_redacted(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(state, vi, true)
+pub(crate) fn verb_descriptor_redacted(vi: &VerbInfo) -> serde_json::Value {
+    verb_descriptor_json_inner(vi, true)
 }
 
-fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> serde_json::Value {
+fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value {
     // Capability manifest. For a hand-written wasm verb the component's imports
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
@@ -612,6 +694,7 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // `identity` is ambient, not part of the gated world taxonomy — like `host`
     // it does not appear in the object/compose world names. It only distinguishes
     // a leaf verb that imports nothing else (`plugin-identity` vs bare `plugin`).
+    let mut interfaces = interfaces;
     let has_identity = interfaces.iter().any(|i| i == "rest-act:plugin/identity");
     // MIN-11: the `event` worlds were never reported. A verb granted `event` targets
     // a `…-event` world; in the taxonomy (and the x-restact schema enum) the event
@@ -632,21 +715,31 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             (false, false) => "plugin",
         }
     };
-    // Declared call graph with each edge's kind (M11). A FUNCTION caller may only
-    // call functions — enforced at deploy + runtime (C2) — so its edges are always
-    // `function`, even for a not-yet-deployed callee whose kind can't be resolved
-    // (the prior default-`action` produced a schema-invalid descriptor for a
-    // function). An ACTION's edge kind is the callee's current kind (default action).
-    let caller_is_function = vi.kind.as_str() == "function";
+    // An HTTP verb (ADR-0161 D24) lists `request`/`response` and reports the `-http-handler` world
+    // extending its base when one exists; any other base is reported unchanged. The stored `http`
+    // is the only authority, so a non-HTTP verb's world and interfaces are untouched.
+    let world = if vi.http.is_some() {
+        for i in ["rest-act:plugin/request", "rest-act:plugin/response"] {
+            if !interfaces.iter().any(|x| x == i) {
+                interfaces.push(i.to_string());
+            }
+        }
+        match world {
+            "plugin" => "plugin-http-handler",
+            "plugin-object" => "plugin-object-http-handler",
+            "plugin-object-compose-event" => "plugin-object-compose-event-http-handler",
+            other => other,
+        }
+    } else {
+        world
+    };
+    // Declared call graph with each edge's kind (M11): the kind recorded when the caller was written, which
+    // is what the host enforces (ADR-0043). A function's edges are all function calls.
     let call_graph: Vec<serde_json::Value> = vi
         .allowed_calls
         .iter()
         .map(|c| {
-            let kind = if caller_is_function {
-                "function"
-            } else {
-                state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action")
-            };
+            let kind = if vi.action_calls.contains(c) { "action" } else { "function" };
             serde_json::json!({ "verb": c, "kind": kind })
         })
         .collect();
@@ -694,12 +787,36 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     if let Some(produces) = &vi.produces {
         desc["produces"] = serde_json::Value::String(produces.clone());
     }
+    // HTTP shape (ADR-0161 D24): public like `produces`, so in both renderings. The verb's own
+    // `produces` type leads the list.
+    if let Some(h) = &vi.http {
+        let mut produces: Vec<String> = Vec::new();
+        for m in vi.produces.iter().chain(h.produces.iter()) {
+            if !produces.contains(m) {
+                produces.push(m.clone());
+            }
+        }
+        desc["httpVerb"] = serde_json::json!({
+            "requestHeaders": h.request_headers,
+            "produces": produces,
+            "redirects": h.redirects.as_str(),
+        });
+        // A verify gate shows its scheme only: the secret reference and its acceptor stay
+        // private, in both renderings (ADR-0161 D24).
+        if let Some(v) = &h.verify {
+            desc["httpVerb"]["verify"] = serde_json::json!({ "scheme": v.scheme });
+        }
+    }
     // Deployer-authored description (ADR-0102), if declared — emitted in BOTH
     // the full and the redacted descriptor (never gated on `redact`): unlike a
     // data-property `default`/`acl`, a description is public documentation of
     // a route discovery already discloses, not a secret.
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
+    }
+    // Feature tokens the verb requires: public like `description`, omitted when none.
+    if !vi.requires.is_empty() {
+        desc["requiresFeatures"] = serde_json::json!(vi.requires);
     }
     // Declared schemas (ADR-0137): public documentation like `description`, so
     // emitted in BOTH the full and the redacted form, never gated on `redact`.
@@ -738,14 +855,14 @@ mod visibility_tests;
 
 #[cfg(test)]
 mod tests {
-    use crate::http_tests::fresh_state;
+    use crate::tests::http_tests::fresh_state;
 
     /// A state with an HS256 secret configured — the ONLY condition under which
     /// `path-scoped-tokens` (and with it `subTokenTtl`) is advertised.
     fn jwt_state() -> std::sync::Arc<crate::app_state::AppState> {
         let store = std::sync::Arc::new(crate::store::MemStore::new());
         let exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
-        crate::http_tests::mk_state(
+        crate::tests::http_tests::mk_state(
             std::sync::Arc::new(exec),
             Some(b"discovery-schema-test-secret".to_vec()),
             Default::default(),
@@ -790,7 +907,7 @@ mod tests {
             ("HS256 secret (path-scoped-tokens)", jwt_state()),
             (
                 "mediated egress configured",
-                crate::http_tests::fresh_state_egress_configured(),
+                crate::tests::http_tests::fresh_state_egress_configured(),
             ),
         ];
         let mut undeclared: Vec<String> = Vec::new();
@@ -834,12 +951,14 @@ mod tests {
         );
 
         let vi = crate::registry::VerbInfo {
+            http: None,
             route: "t8:probe".to_string(),
             name: "probe".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
             binding: crate::registry::Binding::Entity,
             imports: vec!["rest-act:plugin/object@0.1.0".to_string()],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "application/wasm".to_string(),
             granted_compose: false,
@@ -859,6 +978,7 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            requires: Vec::new(),
             schemas: crate::registry::VerbSchemas {
                 input: Some(std::sync::Arc::new(serde_json::json!({"type": "object"}))),
                 output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
@@ -866,8 +986,7 @@ mod tests {
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
         };
-        let state = fresh_state();
-        let desc = super::verb_descriptor_json(&state, &vi);
+        let desc = super::verb_descriptor_json(&vi);
         let keys: Vec<&str> = desc.as_object().expect("descriptor is an object").keys().map(String::as_str).collect();
         let undeclared: Vec<&str> = keys.iter().filter(|k| !declared.contains_key(**k)).copied().collect();
         assert!(
@@ -914,12 +1033,12 @@ mod tests {
             .method("POST")
             .uri("/v1/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
             .header(header::CONTENT_TYPE, "application/wasm")
-            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
             .unwrap();
         let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.unwrap();
         let status = resp.status();
         assert_eq!(status, 201, "deploy with schemas");
-        let desc = super::verb_descriptor_json(&state, &state.exec.verb_info("t9:probe").expect("deployed"));
+        let desc = super::verb_descriptor_json(&state.exec.verb_info("t9:probe").expect("deployed"));
         assert_eq!(desc["inputSchema"], serde_json::json!({"type": "object"}), "{desc}");
         assert_eq!(desc["outputSchema"], serde_json::json!({"type": "string"}), "{desc}");
         for k in desc.as_object().unwrap().keys() {
@@ -958,7 +1077,7 @@ mod tests {
             crate::egress::EgressBoot::On { config, .. } => config,
             other => panic!("expected the feature to configure, got {other:?}"),
         };
-        let state = crate::http_tests::with_egress(fresh_state(), cfg);
+        let state = crate::tests::http_tests::with_egress(fresh_state(), cfg);
         assert!(
             features(&state).contains(&"mediated-egress".to_string()),
             "a configured host must advertise the token"
@@ -967,6 +1086,7 @@ mod tests {
 
     fn llm_deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: crate::wasm_exec::VerbKind::Action,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: Default::default(),
@@ -978,6 +1098,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -1008,7 +1129,7 @@ mod tests {
     /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
     fn llm_connector_token_advertised_iff_the_feature_exists() {
-        let wasm = crate::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
+        let wasm = crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
 
         // Unconfigured: no token, AND a component declaring `llm` is refused
         // at upload (D8's last sentence) — the same predicate that withholds
@@ -1040,9 +1161,9 @@ mod tests {
 
         // Configured (BOTH halves — AppState.egress discovery reads, and the
         // underlying executor's ExecCtx.egress the upload gate reads;
-        // production wires the same Arc into both, `lib.rs`'s `serve()`):
+        // production wires the same Arc into both, `server/serve.rs`'s `serve()`):
         // the token appears with NO verb deployed yet.
-        let configured = crate::http_tests::fresh_state_egress_configured();
+        let configured = crate::tests::http_tests::fresh_state_egress_configured();
         assert!(
             features(&configured).contains(&"llm-connector".to_string()),
             "a configured host must advertise the token even with no llm-granted verb deployed"
@@ -1068,12 +1189,14 @@ mod tests {
     /// record).
     fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
         crate::registry::VerbInfo {
+            http: None,
             route: "ws:summarize".to_string(),
             name: "summarize".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
             binding: crate::registry::Binding::Unbound,
             imports: vec![],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "text/javascript".to_string(),
             granted_compose: false,
@@ -1082,6 +1205,7 @@ mod tests {
             granted_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
@@ -1109,20 +1233,19 @@ mod tests {
     #[test]
     fn descriptor_lists_llm_iff_the_stored_grant_on_any_host() {
         let llm = "rest-act:plugin/llm".to_string();
-        for (host, state) in [
-            ("no egress", fresh_state()),
-            ("egress configured", crate::http_tests::fresh_state_egress_configured()),
-        ] {
+        // The descriptor takes no host state, so one rendering stands for every host.
+        {
+            let host = "any host";
             for (rendering, granted_d, ungranted_d) in [
                 (
                     "verb_descriptor_json",
-                    super::verb_descriptor_json(&state, &source_verb_info(true)),
-                    super::verb_descriptor_json(&state, &source_verb_info(false)),
+                    super::verb_descriptor_json(&source_verb_info(true)),
+                    super::verb_descriptor_json(&source_verb_info(false)),
                 ),
                 (
                     "verb_descriptor_redacted",
-                    super::verb_descriptor_redacted(&state, &source_verb_info(true)),
-                    super::verb_descriptor_redacted(&state, &source_verb_info(false)),
+                    super::verb_descriptor_redacted(&source_verb_info(true)),
+                    super::verb_descriptor_redacted(&source_verb_info(false)),
                 ),
             ] {
                 let (ifaces, net) = descriptor_facts(&granted_d);

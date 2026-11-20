@@ -36,7 +36,7 @@ If a required source is missing, the generator exits with an error that names th
 
 ## Build the site locally
 
-You need the tools in `mise.toml` (`mise install` gives Node 24 and pnpm) and Docker for real diagrams. `make docs-site-install` installs the site's dependencies and also downloads the headless Chromium that draws the diagrams; it draws them even when `C4_EXPORT=skip` replaces the C4 views with placeholders.
+You need the tools in `mise.toml` (`mise install` gives Node 24 and pnpm) and Docker for real diagrams. `make docs-site-install` installs the site's dependencies and also downloads the headless Chromium that draws the diagrams; it draws them even when `C4_EXPORT=skip` replaces the C4 views with placeholders. With `DOCS_SITE_IN_IMAGE=1` (what CI sets) the build runs in the pinned Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile) instead, and nothing downloads a browser.
 
 ```sh
 make docs-site-install                 # dependencies and the diagram browser

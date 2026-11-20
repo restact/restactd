@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Native verbs (ADR-0052) end-to-end over HTTP, on BOTH executor backends.
 #
 # Starts the host with RESTACT_DEMO_NATIVE=1, which registers the demo native verb
@@ -17,7 +18,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 SECRET="native-secret-$$-padding-to-32-bytes"
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-native.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init native; LOG="$RUN_DIR/host.log"
 
 # HS256 JWT minting (same secret the host validates), for the run-as-caller scoping run.
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -39,7 +40,7 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {  # start_host [extra KEY=VAL env...]
@@ -151,6 +152,10 @@ run_auth_scoping() {
   # native verb scopes to the authenticated caller, end-to-end through the auth chain.
   body "[auth] alice's native query sees her object" '"items/alice"' \
        -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
+  # The native reads what a guest reads (ADR-0173 D9): the response names alice by an identifier, never as `alice`.
+  body "[auth] the native's subject field is present for alice" '"subject":"' \
+       -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
+  miss "[auth] sys:objects does not name alice" '"subject":"alice"' -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
   if curl -gs -H "Authorization: Bearer $BOB" "$B/v1/sys:objects" | grep -q '"items/alice"'; then
     bad "[auth] bob's native query must NOT see alice's restricted object"
   else

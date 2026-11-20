@@ -97,7 +97,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   lock on a filesystem store (exit 6 while a server holds it; a dry run takes none) and runs as one more node on PostgreSQL.
   Set `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets`; neither is exit 2.
 - **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
-- **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend).
+- **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend). Workers are Landlock-confined by default, so the host refuses to start on a kernel or container without Landlock; `RESTACT_WORKER_CONFINEMENT=best-effort` or `off` runs them unconfined.
 - **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;
   per-verb ceilings `RESTACT_MAX_VERB_FUEL` / `_MEMORY_MB` / `_WALL_MS`.
 - **Exposure:** `RESTACT_BIND` (default `127.0.0.1:8080`; `0.0.0.0:8080` to expose) ·
@@ -106,7 +106,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   name behind a proxy — ADR-0117) ·
   `RESTACT_CORS_ALLOW_ORIGIN` (unset → same-origin only; set an origin or `*` for browser clients —
   no credentials reflected, so `*` grants no new authority; the same list gates browser cross-origin
-  `POST`/`PUT`/`PATCH`/`DELETE` and `/mcp`, and a cross-site form or `text/plain` POST is refused
+  `POST`/`PUT`/`PATCH`/`DELETE` and, while the facet is mounted, `/mcp`; a cross-site form or `text/plain` POST is refused
   even under `*`).
 - **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict — also what authorizes
   *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
@@ -130,7 +130,8 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
 - [ ] `RESTACT_ISOLATION=process` for cross-tenant memory isolation.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set.
-- [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_MAX_INFLIGHT_BODY_BYTES` / `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` / `RESTACT_MAX_BLOCKING_READS` / `RESTACT_SEND_BUFFER_BYTES` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_MAX_CONNECTIONS` sized for SSE streams + in-flight requests + idle proxy connections; `RESTACT_HEADER_READ_TIMEOUT_MS` above any fronting proxy's idle timeout; liveness through `RESTACT_PROBE_BIND`.
 - [ ] `RESTACT_BIND` set deliberately, behind TLS termination.
 - [ ] `RESTACT_ALLOWED_HOSTS` lists exactly the names clients use (avoid `*` unless the proxy pins `Host`).
 - [ ] Management plane reachable only by trusted principals (policy review).

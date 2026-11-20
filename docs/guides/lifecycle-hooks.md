@@ -80,7 +80,9 @@ After each data-plane write, the host looked up a verb with the reserved name on
 | `object` | the concrete path of the object that changed |
 | `subject` | the caller who made the write, for information only |
 
-Hooks also fire when a verb changes object data with `obj.set`, `obj.setAt`, `obj.remove` or `obj.removeAt`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
+A binary `PUT` fires the same hooks as a JSON `PUT`, with the same payload, and a refused write fires none. Hooks also fire when a verb changes object data with `obj.set`, `obj.setAt`, `obj.remove` or `obj.removeAt`, and when a compiled verb writes bytes with `set-bytes` or `set-bytes-at`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
+
+A hook fired by a verb's write runs only within what is left of that request's wall-clock limit, even when the hook declares a longer one. If the request's time runs out, the hook stops with a timeout and the host logs it like any other failed hook; the write still stands. A writer who controls the triggering verb can therefore leave a hook little or no time, so do not rely on a hook running to completion. A hook fired by a data-plane write has its own full wall-clock limit, unless an accessor verb such as `:update` or `:set` handles that write, which makes it a verb's write.
 
 The discovery document advertises the behaviour as `service.lifecycleHooks: true`, the `lifecycle-hooks` feature, and `"role": "lifecycle-hook"` on each hook verb.
 
@@ -116,7 +118,7 @@ A hook runs the definition its authority was checked against. The host looks the
 
 ## Objects the hook's owner cannot read
 
-A hook fires only if its owner could read the object it fired for. If the object's `$policy` leaves the owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`.
+A hook fires only if its owner could read the object it fired for. If the object's `$policy` leaves the owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`. A subscription skips an event published before its topic's last deletion with `reason=pre-delete`, whatever the owner can read.
 
 ## Failure behaviour
 

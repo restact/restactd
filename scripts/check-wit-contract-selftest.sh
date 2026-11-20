@@ -46,7 +46,9 @@ run --update;  [ $rc -eq 0 ] && ok "bless a baseline" || bad "bless a baseline: 
 run;           [ $rc -eq 0 ] && ok "unchanged wit/ passes" || bad "unchanged wit/ passes: $out"
 
 printf '\n// a new comment line\n\n' >> "$tmp/wit/world.wit"
-awk '!d && /^ *[a-z]/ {print $0 "  // trailing note"; d=1; next} {print}' "$tmp/wit/world.wit" > "$tmp/w.tmp" && mv "$tmp/w.tmp" "$tmp/wit/world.wit"
+# perl, not sed: GNU's `sed -i '0,/re/...'` is a usage error on macOS, which left this case untested there.
+perl -0pi -e 's{^( *[a-z].*)$}{$1  // trailing note}m' "$tmp/wit/world.wit"
+grep -q '// trailing note' "$tmp/wit/world.wit" || bad "the trailing comment was not added"
 run;           [ $rc -eq 0 ] && ok "comment and blank-line edits pass" || bad "comment edits pass: $out"
 
 printf 'interface sneaky { f: func(); }\n' >> "$tmp/wit/world.wit"

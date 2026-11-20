@@ -171,6 +171,18 @@ pub const D5: &[Row] = &[
         keys: &["restact.guest.log.reason"],
         required: &["restact.guest.log.reason"],
     },
+    Row {
+        name: "restact.store.blob.reclaimed",
+        d5_type: "counter",
+        keys: &["restact.store.backend", "restact.store.blob.path"],
+        required: &["restact.store.backend", "restact.store.blob.path"],
+    },
+    Row {
+        name: "restact.store.blob.reclaimed_bytes",
+        d5_type: "counter",
+        keys: &["restact.store.backend", "restact.store.blob.path"],
+        required: &["restact.store.backend", "restact.store.blob.path"],
+    },
 ];
 
 pub fn row(name: &str) -> Option<&'static Row> {

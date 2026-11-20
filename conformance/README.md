@@ -26,10 +26,17 @@ the prefix are `AUTHZ/DELEG-*`, `REG/*` and `DISCOVERY/SUBTOKEN-EMPTY`. Checks t
 extension and carry `OPT/` include `OPT/EVENT-PURE-PUBLISH`, `OPT/OBJBIND-TOKEN` and
 `OPT/OBJBIND-IMPLICIT-DELETE`.
 
+## Base URL with a path prefix
+
+When `RESTACT_BASE_URL` has a non-empty path (a server mounted under a prefix such as `/restact`), four core
+checks run: `CORE/BASE-01` (discovery at the base is a discovery document), `CORE/BASE-02` (the `Location` of an async 202, `service.openapi`, and the `$links` and `$verbs` of an object the run writes each resolve, per RFC 3986, to a URL with the base's origin and path prefix),
+`CORE/BASE-03` (no discovery `route` carries the prefix) and `CORE/BASE-04` (verb output carries a strict
+Content-Security-Policy). At a root base URL they are not recorded, so the report is unchanged.
+
 ## Profiles
 
 `restact-conformance --profile core` runs only the checks whose defining document is `core`, which
-is the definition of passing the core. The profile differs from a full run in three ways:
+is the definition of passing the core. The profile differs from a full run in these ways:
 
 - Checks defined by an extension document (`objects`, `events`, `delegation`, ...) are not run and
   not listed.
@@ -38,13 +45,33 @@ is the definition of passing the core. The profile differs from a full run in th
   when the token is missing, so it fails instead of skipping.
 - Every other token still gates its checks as before.
 - A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
-- `CORE/LIM-02` expects `429 cpu-budget` and is still a MUST check. The core now makes a compute
-  limit in a deterministic unit a SHOULD (wall-clock and memory limits stay MUST), so a server
-  without one fails this check until it moves to SHOULD.
 
-The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
-or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
+Two core checks (`CORE/RESERVED-READSET-01`, `CORE/RESERVED-DELEG-AUD-01`) assert the reserved names:
+a server that does not advertise `targeted-invalidation` emits neither `Restact-Read-Set` header, and
+one that does not advertise `delegated-tokens` refuses with `401` a bearer whose `aud` contains
+`restact-delegated` (token in `RESTACT_TOKEN_DELEGATED_AUD`). Each skips on a server that advertises
+the feature. `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and
+delegation off (a core-minimal host), on both executor backends, and requires both to PASS there.
+
+The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile,
+format or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
 `--profile` every check runs, each gated on discovery.
+
+## Output
+
+The default output is a table, one line per check, then a summary line. It is coloured only when
+stdout is a terminal and `NO_COLOR` is unset or empty.
+
+`--format json` prints one JSON object per line for each check, and nothing else on stdout:
+
+```json
+{"id":"CORE/DISC-03","result":"PASS","detail":null}
+{"id":"OPT/VND-01","result":"SKIP","detail":"feature 'verb-not-deployed' not advertised"}
+```
+
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`. The
+exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING` applies only to the
+table.
 
 ## Coverage
 
@@ -52,14 +79,18 @@ or flag is a usage error: the runner exits 2, naming the text, before it sends a
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
   deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
-  on mismatch); RFC 9457 Problem Details shape; the resource-limit triad (wall-clock `408`, compute
-  `429`, memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
+  on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `504`,
+  memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
-- **`SHOULD`:** Idempotency-Key replays the original result.
+- **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
+  (or refuses the changed payload with `422`); one that re-executes is skipped, since honouring it is optional.
+- **`SHOULD`:** a compute limit in a deterministic
+  unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`).
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
-  cycle / depth / fan-out → `508`, shared budget, wildcard targets, runs-as-owner); capability
+  cycle / depth / fan-out → `508`, a shared budget that ends a runaway callee at the compute or the
+  wall-clock limit, wildcard targets, runs-as-owner); capability
   denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
   replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
   DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
@@ -88,7 +119,7 @@ builds the host + runner + fixtures and runs the suite against **both** Executor
 in-process executor and the process-isolation worker ([ADR-0019](https://github.com/stackumi/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
 — proving identical observable behavior.
 
-Against an arbitrary server: set `RESTACT_BASE_URL`, optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
+Against an arbitrary server: set `RESTACT_BASE_URL` (it may carry a path prefix, such as `https://h.example/restact`; the runner joins its own paths to it as text and resolves `Location` and `service.openapi` as RFC 3986 references, so a prefixed server must write those with the prefix), optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
 and either let the runner deploy fixtures via the management plane or pre-deploy the `conf:*` verbs
 and pass `RESTACT_CONFORMANCE_NO_SETUP=1`. `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns a
 skipped feature into a failure when the server does not advertise it. The authorization checks need
@@ -96,13 +127,22 @@ the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delega
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
 checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
-checks); without them they SKIP.
+checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
+`CORE/RESERVED-DELEG-AUD-01`.
+With no `RESTACT_CONFORMANCE_TOKEN`, ASYNC-01..03 skip when the server declines
+`Prefer: respond-async` for the anonymous principal.
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
 `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
 that is set always wins.
 A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) that is unset or unreadable
 makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
-discovery is compliant. `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
+discovery is compliant.
+`RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
+checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
+shows 0 ms. The output is unchanged when the variable is unset or has any other value.
+Dot-segment checks (`CORE/ADDR-03` to `-05`) send `.` and `..` segments, literal and percent-encoded, unnormalized, and expect `400 invalid-input`. Set `RESTACT_CONFORMANCE_NORMALIZED_PATHS=1` for a server whose platform normalizes the path first: `ADDR-03` and `-04` then probe the deployed `conf:wc` (they SKIP when it is not deployed or does not answer 2xx) and pass when each dotted path answers what the clean path answers, or `400 invalid-input`. `ADDR-05` sends a dot name that remains, literal or percent-encoded (`..:noise`, `%2E%2E:noise`, `%2e:noise`), and needs `400 invalid-input` in both modes.
+The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size every quiet window as that interval plus 6 s. A stock host (floor 10 s) therefore sees 10 s schedules and 16 s windows; `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. There is no variable for it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
+`RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
 `AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb

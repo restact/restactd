@@ -26,6 +26,9 @@
 #       an ECHOING origin's laundering attempt is caught live by the D7.1 scrub
 #       (I2) — the positive-control pair, `$MARKER` absent + `[redacted:secret]`
 #       present, so the assertion dies with the mechanism;
+#   (4b) a verb's own writes meet the same rules inside a worker: a create under the connector prefix is
+#       refused born-governed and the secrets mount's `value` is refused, on both backends (the parent
+#       hands a worker the resolved prefix and mount pattern, never the settings);
 #   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
 #       the origin itself answers with (reachable, under `pathPrefixes`, M1), a
 #       path outside `pathPrefixes`, an unreadable connector.
@@ -66,7 +69,7 @@ reHas(){ if printf '%s\n' "$2" | grep -Eq "$3"; then ok "$1"; else bad "$1 (no l
 b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 jwt() {
   h=$(printf '{"alg":"HS256","typ":"JWT"}' | b64)
-  p=$(printf '{"sub":"%s","exp":9999999999}' "$1" | b64)
+  p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 86400 ))" | b64)
   s=$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64)
   printf '%s.%s.%s' "$h" "$p" "$s"
 }
@@ -74,9 +77,19 @@ ALICE=$(jwt alice); BOB=$(jwt bob)
 
 MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+# The isolation legs boot under RESTACT_ISOLATION=process; macOS has no Landlock, so the shared rule passes `off` there.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/confinement-default.sh"
+confinement_apply
+run_dir_init egress
+HOST_PID=""
+stop_host() { [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; HOST_PID=""; }
+cleanup() { local rc=$?; stop_host; kill "${ORIGIN_PID:-}" 2>/dev/null; wait "${ORIGIN_PID:-}" 2>/dev/null; run_dir_finish "$rc"; }
+trap cleanup EXIT
+
 # ---- the loopback origin stub ----------------------------------------------
-ORIGIN_LOG=$(mktemp "${TMPDIR:-/tmp}/egress-test.XXXXXX"); ORIGIN_PORT=""
-cat > /tmp/egress-origin-$$.py <<'PYEOF'
+ORIGIN_LOG="$RUN_DIR/origin.log"; ORIGIN_PORT=""
+cat > "$RUN_DIR/origin.py" <<'PYEOF'
 import http.server, socketserver, sys, threading
 LOG = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
@@ -126,7 +139,7 @@ with Server((info[4][0], 0), H) as httpd:
     print(httpd.server_address[1], flush=True)
     httpd.serve_forever()
 PYEOF
-python3 /tmp/egress-origin-$$.py "$ORIGIN_LOG" > "$ORIGIN_LOG.port" 2>/dev/null &
+python3 "$RUN_DIR/origin.py" "$ORIGIN_LOG" > "$ORIGIN_LOG.port" 2>/dev/null &
 ORIGIN_PID=$!
 for _ in $(seq 1 40); do
   ORIGIN_PORT=$(head -1 "$ORIGIN_LOG.port" 2>/dev/null | tr -d '\n')
@@ -141,12 +154,12 @@ HOST_BIN="$ROOT/target/debug/restactd"
 
 DATA=""; SECRETS=""; HOST_PID=""; HOST_LOG=""
 start_host() { # $1 = extra env assignments (as a string), $2 = isolation
-  DATA=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX"); SECRETS=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX")/secrets.json
-  mkdir -p "$(dirname "$SECRETS")"; chmod 700 "$(dirname "$SECRETS")"
+  HDIR=$(mktemp -d "$RUN_DIR/host.XXXXXX"); DATA="$HDIR/data"; SECRETS="$HDIR/sec/secrets.json"
+  mkdir -p "$DATA" "$(dirname "$SECRETS")"; chmod 700 "$(dirname "$SECRETS")"
   printf '{}' > "$SECRETS"; chmod 600 "$SECRETS"
-  HOST_LOG=$(mktemp "${TMPDIR:-/tmp}/egress-test.XXXXXX")
+  HOST_LOG="$HDIR/host.log"
   env RESTACT_BIND="127.0.0.1:$PORT" RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
-      RESTACT_DEMO_NATIVE=1 RESTACT_POLICY_INHERITANCE=1 \
+      RESTACT_DEMO_NATIVE=1 RESTACT_POLICY_INHERITANCE=1 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
       RESTACT_SECRETS_URL="file:$SECRETS" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       $1 ${2:+RESTACT_ISOLATION=process} \
       "$HOST_BIN" >"$HOST_LOG" 2>&1 &
@@ -157,10 +170,8 @@ start_host() { # $1 = extra env assignments (as a string), $2 = isolation
   done
   return 1
 }
-stop_host() { [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; HOST_PID=""; }
-cleanup() { stop_host; kill "$ORIGIN_PID" 2>/dev/null; rm -f /tmp/egress-origin-$$.py; }
-trap cleanup EXIT
 
+JS_RUNNER="$ROOT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
 EGRESS_ENV="RESTACT_EGRESS_ALLOW=localhost:$ORIGIN_PORT RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX=ws/{ws}/connectors"
 
 # ---- (2) the D8 interlock: both halves are FATAL ----------------------------
@@ -178,7 +189,7 @@ out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="examp
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: allowlist without a secrets mount refuses to boot" "$rc" "1"
 has "interlock: and names the mount" "$out" "RESTACT_SECRETS_MOUNT"
-SEC2=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX")/s.json; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
+SEC2="$(mktemp -d "$RUN_DIR/sec2.XXXXXX")/s.json"; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
 printf '{}' > "$SEC2"; chmod 600 "$SEC2"
 out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
       RESTACT_SECRETS_URL="file:$SEC2" \
@@ -201,6 +212,20 @@ for ISO in "" "process"; do
   disc=$(curl -s "http://$B/.well-known/restact")
   hasnt "$LABEL: the mount alone advertises no mediated-egress" "$disc" '"mediated-egress"'
   has   "$LABEL: ... while the mount itself is advertised" "$disc" '"secrets-management"'
+  # With the egress feature off the demo route is one the server does not serve, so it answers the
+  # core's 404 `not-found`; `mediated-egress-unavailable` is not a code any host mints.
+  # The handler's own 404 equals the site fallback's, so the positive control is a request the
+  # handler answers differently: no `connector=` is its own 400 `route-error`, which proves the
+  # route is mounted (RESTACT_DEMO_NATIVE=1) and reached.
+  ctl_body=$(curl -s -X POST "http://$B/demo/egress")
+  ctl_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/demo/egress")
+  chk   "$LABEL: positive control: /demo/egress without connector= is 400" "$ctl_code" "400"
+  has   "$LABEL: ... named route-error" "$ctl_body" "route-error"
+  off_body=$(curl -s -X POST "http://$B/demo/egress?connector=x&target=%2F")
+  off_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/demo/egress?connector=x&target=%2F")
+  chk   "$LABEL: /demo/egress with egress off is 404" "$off_code" "404"
+  has   "$LABEL: ... named not-found" "$off_body" "not-found"
+  hasnt "$LABEL: ... never mediated-egress-unavailable" "$off_body" "mediated-egress-unavailable"
   stop_host
 
   # M6 (fix round 2): the egress feature configured but WITHOUT
@@ -248,6 +273,32 @@ JSON
   code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/api" \
     -H "$JA" -H "Authorization: Bearer $ALICE" -d "$conn")
   chk "$LABEL: a born-governed connector is created" "$code" "201"
+
+  # ---- (4b) a verb's writes under the same rules, in a worker too -----------
+  # The worker has neither RESTACT_EGRESS_* nor RESTACT_SECRETS_*: it is handed the resolved connector prefix
+  # and mount pattern, so a verb's create under the prefix is still refused and the mount's value stays
+  # unwritable. A hand-over that is dropped makes both writes succeed on the isolation leg only.
+  if [ -f "$JS_RUNNER" ]; then
+    curl -s -o /dev/null -X PUT "http://$B/v1/ws/1/vp" -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"k":"v"}'
+    for v in birth:'obj.setAt("ws/1/connectors/evil","k","v")' mount:'obj.setAt("ws/1/secrets/key","value","planted")'; do
+      curl -gs -o /dev/null -X POST "http://$B/v1/modules?verb=ws/1/vp:${v%%:*}&kind=action&lang=text/javascript&wall_ms=30000" \
+        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
+    done
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:birth" -H "Authorization: Bearer $ALICE")
+    has "$LABEL: a verb's create under the connector prefix is refused born-governed" "$resp" "connector-birth-ungoverned"
+    has "$LABEL: ... with status 422" "$resp" "HTTP:422"
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/v1/ws/1/connectors/evil" -H "Authorization: Bearer $ALICE")
+    chk "$LABEL: ... and the object stays absent" "$code" "404"
+    resp=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/v1/ws/1/vp:mount" -H "Authorization: Bearer $ALICE")
+    has "$LABEL: a verb's write of the mount's value is refused" "$resp" "HTTP:403"
+    has "$LABEL: ... naming the secrets mount" "$resp" "reserved on the secrets mount"
+    resp=$(curl -s "http://$B/v1/ws/1/secrets/key" -H "Authorization: Bearer $ALICE")
+    hasnt "$LABEL: ... and the planted value is not stored" "$resp" "planted"
+  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
+    bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
+  else
+    echo "  (skip) $LABEL: the JavaScript runner is not built"
+  fi
 
   # ---- (4) the credentialed round trip -------------------------------------
   : > "$ORIGIN_LOG"
@@ -311,6 +362,37 @@ JSON
   has "$LABEL: a principal who cannot read the connector is denied" "$resp" "egress-denied"
   resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings")
   has "$LABEL: an anonymous caller is denied" "$resp" "egress-denied"
+  # The route's own 413 (a body over the connector's request bound, under the host's body ceiling)
+  # keeps its JSON body: the host's text-413 rewrite must not reach an embedder route's answer.
+  big="$RUN_DIR/big.txt"; head -c 1300000 /dev/zero | tr '\0' x > "$big"
+  resp=$(curl -s -w ' HTTP:%{http_code} CT:%{content_type}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=POST" \
+    -H "Authorization: Bearer $ALICE" --data-binary @"$big")
+  rm -f "$big"
+  has "$LABEL: a body over the connector bound keeps the route's own code" "$resp" '"restact_code":"egress-bounds-exceeded"'
+  has "$LABEL: ... with status 413" "$resp" "HTTP:413"
+  hasnt "$LABEL: ... not rewritten to payload-too-large" "$resp" "payload-too-large"
+
+  # The mediated-call refusals that answer a registered code, read off the wire.
+  # A method outside the six the surface admits is `invalid-input` (422).
+  resp=$(curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=TRACE" \
+    -H "Authorization: Bearer $ALICE")
+  has   "$LABEL: a method outside the six is invalid-input" "$resp" '"restact_code":"invalid-input"'
+  has   "$LABEL: ... with status 422" "$resp" "HTTP:422"
+  hasnt "$LABEL: ... never egress-method-refused" "$resp" "egress-method-refused"
+  # A typed connector reached through the untyped surface is a kind mismatch (422).
+  typed=$(cat <<JSON
+{"\$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},
+ "kind":"llm",
+ "destination":"{\"host\":\"localhost\",\"port\":\"$ORIGIN_PORT\",\"tls\":\"required\"}"}
+JSON
+)
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/v1/ws/1/connectors/typed" \
+    -H "$JA" -H "Authorization: Bearer $ALICE" -d "$typed")
+  chk   "$LABEL: the typed connector is created (control for the cell below)" "$code" "201"
+  resp=$(curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Ftyped&target=%2Fv1%2Fthings" \
+    -H "Authorization: Bearer $ALICE")
+  has   "$LABEL: a typed connector on the untyped surface is connector-kind-mismatch" "$resp" '"restact_code":"connector-kind-mismatch"'
+  hasnt "$LABEL: ... never connector-typed-not-http" "$resp" "connector-typed-not-http"
   stop_host
 done
 

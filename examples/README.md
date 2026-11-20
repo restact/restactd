@@ -26,6 +26,11 @@ bindings` does it without compiling.
 - **[`obj-probe-sdk/`](obj-probe-sdk)** — a test fixture on the SDK's `object` and `event` features (the
   `plugin-object-event` world): bound and foreign reads and writes, the caller's identity, the object's own path and
   `event::publish`. `scripts/spike-smoke.sh` and `scripts/isolation-test.sh` drive it.
+- **[`bytes-sdk/`](bytes-sdk)** — a test fixture on the SDK's `object` feature that reads and writes binary
+  values through `object::get_bytes_at`, `set_bytes` and `set_bytes_at`. `scripts/binary-test.sh` drives it.
+- **[`http-sdk/`](http-sdk)** — a verb on the SDK's `http` feature (the `plugin-http-handler` world): it imports
+  `request` and `response` and nothing else, and answers `201` with a plain-text body. Deploy it with
+  `http=true&produces=text/plain`; `scripts/http-sdk-test.sh` drives it.
 
 ## Object-data capability
 
@@ -54,6 +59,11 @@ bindings` does it without compiling.
 ## Language runners
 
 - **`js-runner/`** — the trusted QuickJS component that interprets uploaded JavaScript
-  ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`.
+  ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`; hosting notes are in [`js-runner/README.md`](js-runner/README.md).
 - **`py-runner/`** — the trusted monty component that interprets uploaded Python
   ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)); build it with `scripts/build-py-runner.sh`.
+- **`wasm-runner/`** — a pair of trusted components, a compiler and a runner, that let a host without
+  native Wasmtime run an uploaded Wasm verb on Pulley
+  ([ADR-0162](../spec/decisions/0162-wasm-runner-pulley-artifacts.md)); build it with
+  `make build-wasm-runner`. It ships in the runners tarball and restactd does not load it. The
+  contract is [the reference page](../docs/reference/wasm-runner.md).

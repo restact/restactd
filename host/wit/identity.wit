@@ -15,17 +15,20 @@ package rest-act:plugin@0.1.0;
 //
 // AMBIENT, unlike the gated `compose`/`object`: identity reveals no new
 // authority (the verb already executes AS this caller) and the sandbox has no
-// egress, so the value cannot leave except back to the same caller. The host
-// therefore links it with NO deploy-time grant, NO attenuation, and NO
-// per-property ACL — the same posture as `host.log`. A verb still IMPORTS the
-// interface to call it (unavoidable for a component), so it remains visible in
-// the verb's capability manifest.
+// egress. The subjects it returns are, by default, pairwise (stable per verb
+// owner, never the caller's real identifier), so they carry no usable identity
+// even if a verb stores them. The host therefore links it with NO deploy-time
+// grant, NO attenuation, and NO per-property ACL — the same posture as
+// `host.log`. A verb still IMPORTS the interface to call it (unavoidable for a
+// component), so it remains visible in the verb's capability manifest.
 
 /// Read-only view of the authenticated caller. Anonymous callers have no
 /// subject and empty roles/scopes/claims.
 interface identity {
-    /// The authenticated subject (e.g. a user id or email), or none when the
-    /// caller is anonymous.
+    /// The caller's subject, or none when the caller is anonymous. In the
+    /// `pairwise` form (see `subject-kind`) an opaque identifier, stable for one
+    /// verb owner and one caller and different across owners; in the `real` form
+    /// the authenticated identifier (e.g. a user id or email).
     subject: func() -> option<string>;
 
     /// True when the caller is unauthenticated (no subject). Equivalent to
@@ -47,7 +50,8 @@ interface identity {
 
     /// Look up a single scalar token claim by name (string/number/bool,
     /// stringified to match the `claim:<k>=<v>` matcher), or none if absent.
-    /// Array/object claims are not exposed here.
+    /// Array/object claims are not exposed here. In the `pairwise` form only
+    /// operator-allow-listed claims are returned, and never `sub`.
     claim: func(name: string) -> option<string>;
 
     /// The frame originator: the subject on whose behalf this whole
@@ -55,7 +59,8 @@ interface identity {
     /// authority-switched frame's execute policy was checked (`runs-as-owner`,
     /// or the synthesized registrant for a server-initiated tree), threaded
     /// unchanged through every descendant frame including a nested switch. In a
-    /// tree with no authority switch, equals `subject()`.
+    /// tree with no authority switch, equals `subject()`. Returned in the same
+    /// form as `subject()`.
     ///
     /// UNLIKE every other method on this interface, this one is NOT ambient: it
     /// is deny-by-default and returns none unless the READING verb was deployed
@@ -75,8 +80,18 @@ interface identity {
     /// delegation, whoever triggered it. None under the actor's own bearer
     /// elsewhere. Discloses the actor id only (a principal actor's subject, or
     /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
-    /// grant. Advertised as the `identity-actor` feature.
+    /// grant. On a host that does not disclose real identifiers the value is the
+    /// string `delegated` and identifies no actor; on an `identity-real` host it
+    /// is the actor's identifier. Advertised as the `identity-actor` feature.
     actor: func() -> option<string>;
+
+    /// The form of every subject this interface returns on this host: `real`
+    /// (the authenticated identifier) or `pairwise` (an opaque identifier per
+    /// verb owner and caller). Anonymous callers have no subject and the form
+    /// does not change. Added additively after `actor`; advertised as the
+    /// `identity-subject-kind` feature.
+    enum subject-form { real, pairwise }
+    subject-kind: func() -> subject-form;
 }
 
 /// The minimal `plugin` world plus the read-only caller identity. A leaf verb

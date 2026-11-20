@@ -13,16 +13,33 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 
 - `test_host_kill_port [port [comm-glob [signal]]]` stops **only** a `restactd*` process (command basename)
   listening on that port; anything else is reported and left alone. Suites never kill by binary
-  path (it takes out every host on the machine, other sessions' included).
+  path (it takes out every host on the machine, other sessions' included). A host under
+  `RESTACT_ISOLATION=process` is non-dumpable, so lsof cannot see it: a suite kills the pid it
+  started, and `test_host_adopt PID [port]` records it so this function stops it too. A hidden host
+  with no registered pid is reported and left alone, never guessed at from its parentage.
+  `test_host_kill_locked` stops one through `$RESTACT_DATA_DIR/locks/data-dir.lock`, only when
+  `/proc/locks` shows the recorded pid holding that file's flock; that is what `make kill` falls back
+  to; it prints a `note:` for every path that returns without signalling. The port is read with `ss`, else
+  `/proc/net/tcp{,6}` (lsof cannot see a non-dumpable listener, and the CI runner image has no `ss`), and the
+  lock's `/proc/locks` key comes from `findmnt`, else a flock probe beside the lock file.
+  `test_host_lock_held PID LOCK [ROWS]` takes a rows file for synthetic `/proc/locks` input in a suite.
+  `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills
+  any `restactd` left in that group.
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
   that is not a restactd, instead of the suite waiting out its healthz timeout against it.
+- On macOS the helper defaults `RESTACT_WORKER_CONFINEMENT=off` (there is no Landlock; the isolation default `required` would refuse to start). An explicit value wins. The rule lives in `scripts/lib/confinement-default.sh`, which a script that must not source the whole helper (the release smoke) sources alone; `make check-confinement-default` fails a script that sets `RESTACT_ISOLATION=process` without one of the two.
 - `postgres-test.sh` starts its throwaway PostgreSQL on host port `RESTACT_PG_TEST_PORT` (default 5433) when `RESTACT_DATABASE_URL` is unset.
+- `postgres-test.sh` empties the database `RESTACT_DATABASE_URL` names between phases, so point it only at a disposable one.
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
   `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
   `spike-smoke.sh`'s delegation host = `RESTACT_TEST_PORT+1` (override `RESTACT_SPIKE_DELEG_PORT`);
   `egress-test.sh` (OS-chosen),
   `checkpoint-test.sh` (8085), `reset-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9*`/`m10` suites keep their dedicated ports.
-- `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`.
+- Per-run files (host log, capture files, the origin stub) live in one private directory from
+  [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap
+  calls `run_dir_finish "$rc"` after the host stops. It is removed on success and kept, with its path printed,
+  on failure, an interrupt or a timeout. `make check-suite-run-dirs` rejects a fixed `/tmp` path.
+- `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`. For an isolating host, which lsof cannot see, also pass `RESTACT_DATA_DIR`: the pid comes from the directory's lock, and is signalled only when the port is still bound and the process is a restactd.
 - `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and `m12-listen.sh` needs `HTTP_PORT` (18081); each reaps a stale `restact mcp` bridge there.
 
 ## Setup & build
@@ -38,6 +55,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 
 | Script | Covers |
 |---|---|
+| `js-runner-repro-test.sh` | Builds the JS runner from two checkout paths (different lengths, one reached through a symlink) with hostile host `CFLAGS` set, and fails unless the sha256 sums match (`make js-runner-repro`; `KEEP=1` keeps the copies). Needs `cargo-component` and network for the WASI SDK. |
 | `spike-smoke.sh` | The security spine end-to-end (~77 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, and the declared data-properties. |
 | `conformance-test.sh` | The full black-box [conformance suite](../conformance/) (47 checks) run against **both** the in-process and process-isolation backends. |
 | `cli-test.sh` | The `restact` command line ([#486](https://github.com/stackumi/restactd/issues/486)): contexts, discover, exit codes, `--version`, and a hostile-server fixture (no redirect, no ambient proxy for `http://`, escapes and line injection cleaned, body capped, trickled body cut, credentials checked on the open handle), both backends. Uses `RESTACT_TEST_PORT` and the three ports after it (default run: pick a free base such as 9300). |

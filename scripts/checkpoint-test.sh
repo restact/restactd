@@ -23,10 +23,11 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 8080 is undisturbed
 . ./scripts/lib/test-host.sh   # cwd is the repo root (cd above); RESTACT_TEST_PORT knob + port-scoped cleanup (restact#300)
+. ./scripts/lib/run-dir.sh
 unset RESTACT_EXAMPLES   # test-host.sh turns example content on; this suite's hosts boot without it, as before
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-checkpoint.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init checkpoint; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -36,7 +37,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh data dir.
@@ -90,7 +91,7 @@ ckpt_matrix() {
     --data-binary '{"v":"before"}' "$B/v1/ck/probe"
 
   # SSE listener on the host topic (background), then checkpoint.
-  local sse="${TMPDIR:-/tmp}/ckpt-sse.$label.txt"
+  local sse="$RUN_DIR/ckpt-sse.$label.txt"
   curl -gsN -m 8 -H 'Accept: text/event-stream' -H "Authorization: Bearer $WIZ" \
     "$B/v1/@host/checkpoint" >"$sse" 2>/dev/null &
   local SSE_PID=$!
@@ -104,11 +105,14 @@ ckpt_matrix() {
   [ -n "$SNAP" ] && ok "[$label] snapshot named ($SNAP)" || bad "[$label] no snapshot name in $resp"
   [ -d "$DATA/snapshots/$SNAP" ] && ok "[$label] snapshot dir exists under snapshots/" || bad "[$label] missing $DATA/snapshots/$SNAP"
   [ -f "$DATA/snapshots/$SNAP/CHECKPOINT.json" ] && ok "[$label] CHECKPOINT.json stamped" || bad "[$label] CHECKPOINT.json missing"
-  [ -f "$DATA/snapshots/$SNAP/format.json" ] && ok "[$label] store format stamp copied" || bad "[$label] format.json missing in snapshot"
-  [ -d "$DATA/snapshots/$SNAP/state" ] && ok "[$label] state/ copied" || bad "[$label] state/ missing in snapshot"
+  [ -f "$DATA/snapshots/$SNAP/store/format.json" ] && ok "[$label] store format stamp copied" || bad "[$label] store/format.json missing in snapshot"
+  [ -d "$DATA/snapshots/$SNAP/store/state" ] && ok "[$label] store/state/ copied" || bad "[$label] store/state/ missing in snapshot"
+  [ ! -e "$DATA/snapshots/$SNAP/format.json" ] && ok "[$label] the snapshot top level carries no format.json (it is under store/)" || bad "[$label] a format.json sits at the snapshot top level"
 
-  # The events arrived on the stream.
-  sleep 0.5; kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
+  # The events arrived on the stream. The finished event is published before the POST answers, but a loaded
+  # box can delay its frame, so poll for its data line (8 s at most).
+  for _ in $(seq 1 80); do grep -q '^data: .*"ok":' "$sse" && break; sleep 0.1; done
+  kill "$SSE_PID" 2>/dev/null; wait "$SSE_PID" 2>/dev/null
   grep -q 'checkpoint-started'  "$sse" && ok "[$label] SSE saw checkpoint-started"  || bad "[$label] no checkpoint-started in SSE ($(cat "$sse"))"
   grep -q 'checkpoint-finished' "$sse" && ok "[$label] SSE saw checkpoint-finished" || bad "[$label] no checkpoint-finished in SSE"
   grep -q '"ok":true' "$sse" && ok "[$label] finished event reports ok:true" || bad "[$label] finished event not ok"
@@ -119,6 +123,8 @@ start_host || exit 1
 nbody "discovery omits admin-checkpoint when unconfigured" 'admin-checkpoint' "$B/.well-known/restact"
 code "POST /admin/checkpoint is 404 when unconfigured" 404 -X POST "$B/admin/checkpoint"
 code "OPTIONS /admin/checkpoint is 404 when unconfigured" 404 -X OPTIONS "$B/admin/checkpoint"
+code "GET /admin/checkpoint is 404 when unconfigured (route not revealed)" 404 "$B/admin/checkpoint"
+code "PUT /admin/checkpoint is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/checkpoint"
 
 say "(2)+(3) auth gating + lifecycle events (in-process backend)"
 start_host RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_JWT_SECRET="$SECRET" || exit 1
@@ -129,29 +135,29 @@ code "mutate AFTER the snapshot" 204 -X PUT -H "$JA" -H "Authorization: Bearer $
   --data-binary '{"v":"after"}' "$B/v1/ck/probe"
 body "the live value is the mutation" '"after"' -H "Authorization: Bearer $WIZ" "$B/v1/ck/probe"
 stop_host
-# Restore: wipe the live artifacts, copy the snapshot over the root.
-rm -rf "$DATA/blobs" "$DATA/state" "$DATA/deployments.json" "$DATA/objects.json" "$DATA/registrations.json" "$DATA/format.json"
+# Restore: wipe the live store, copy the snapshot (store/ + the root-level files) over the data dir.
+rm -rf "$DATA/store"
 cp -R "$DATA/snapshots/$SNAP/." "$DATA/"
 rm -f "$DATA/CHECKPOINT.json"
 start_host_same RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_JWT_SECRET="$SECRET" || exit 1
 body "the pre-mutation value is restored" '"before"' -H "Authorization: Bearer $WIZ" "$B/v1/ck/probe"
 
-say "(5) the format stamp guards the root"
-[ -f "$DATA/format.json" ] && ok "restored root carries format.json" || bad "format.json missing after restore"
+say "(5) the format stamp guards the store root"
+[ -f "$DATA/store/format.json" ] && ok "restored store/ carries format.json" || bad "store/format.json missing after restore"
 stop_host
-printf '%s' '{"format":"something-else/9"}' > "$DATA/format.json"
+printf '%s' '{"format":"something-else/9"}' > "$DATA/store/format.json"
 env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT ./target/debug/restactd >"$LOG" 2>&1 &
-FOREIGN=$!; sleep 1
+FOREIGN=$!
 # ADR-0100's F-2 amendment (2026-09-24): open_backends no longer falls back to an
 # ephemeral MemStore on ANY FsStore::open failure (including this foreign
 # format.json stamp) — it is now a fatal boot refusal (std::process::exit(1)),
 # matching a bad RESTACT_DATABASE_URL. The old "still alive, warned" branch is
 # unreachable now; require the exit plus the fatal line naming RESTACT_DATA_DIR.
-if kill -0 "$FOREIGN" 2>/dev/null; then
-  bad "foreign-format store must be a fatal boot refusal, but the host is still running"
-  kill "$FOREIGN" 2>/dev/null; wait "$FOREIGN" 2>/dev/null
+if ! test_host_wait_exit "$FOREIGN" 60 curl -sf -m 2 "$B/healthz"; then
+  bad "foreign-format store must be a fatal boot refusal: $(test_host_not_refused "$LOG")"
+elif [ "$TEST_HOST_EXIT" = 0 ]; then
+  bad "foreign-format store must be a fatal boot refusal, but the host exited 0"
 else
-  wait "$FOREIGN" 2>/dev/null
   if grep -q "fatal: cannot open RESTACT_DATA_DIR=$DATA:" "$LOG" && grep -q 'refusing to load' "$LOG"; then
     ok "foreign format refused at startup (fatal boot refusal)"
   else
@@ -159,6 +165,20 @@ else
   fi
 fi
 HOST=
+
+say "(5b) a format.json at the data dir top level (not under store/) is refused, never migrated (#1512)"
+cp "$DATA/snapshots/$SNAP/store/format.json" "$DATA/store/format.json"
+printf '%s' '{"format":"restact-fsstore/1","createdAt":1}' > "$DATA/format.json"
+env RESTACT_DATA_DIR="$DATA" RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT" ./target/debug/restactd >"$LOG" 2>&1 &
+TOPL=$!
+if ! test_host_wait_exit "$TOPL" 60 curl -sf -m 2 "$B/healthz"; then
+  bad "a top-level format.json must be a fatal boot refusal: $(test_host_not_refused "$LOG")"
+elif [ "$TEST_HOST_EXIT" = 0 ]; then
+  bad "a top-level format.json must be a fatal boot refusal, but the host exited 0"
+else
+  if grep -qi 'layout' "$LOG" && grep -qi 'migrat' "$LOG"; then ok "top-level format.json refused at startup, naming the layout and that nothing migrates it"
+  else bad "host exited but not with the layout refusal ($(cat "$LOG"))"; fi
+fi
 
 say "(6) the matrix under process isolation (ADR-0019)"
 start_host RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process || exit 1

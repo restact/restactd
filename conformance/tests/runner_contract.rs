@@ -15,7 +15,7 @@ mod stub;
 
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use stub::{dummy_fixture, run_conformance, run_conformance_args, serve, Reply, Req};
+use stub::{dummy_fixture, run_conformance, run_conformance_args, run_conformance_raw, serve, Reply, Req};
 
 fn discovery_doc(verbs: Value) -> Value {
     json!({
@@ -33,6 +33,16 @@ fn bare_server(doc: Value) -> stub::Stub {
     serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             Reply::json(200, doc.clone())
+        } else if req.path().split('/').any(|seg| {
+            matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some(".."))
+        }) {
+            Reply {
+                status: 400,
+                content_type: "application/problem+json",
+                body: json!({"title": "bad request", "restact_code": "invalid-input"}).to_string(),
+                location: None,
+                headers: Vec::new(),
+            }
         } else if req.path() == "/v1/nocolon" {
             Reply::json(400, json!({"title": "bad request"}))
         } else if req.path().starts_with("/v1/") && req.path().contains(':') {
@@ -40,6 +50,8 @@ fn bare_server(doc: Value) -> stub::Stub {
                 status: 404,
                 content_type: "application/problem+json",
                 body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
+                location: None,
+                headers: Vec::new(),
             }
         } else {
             Reply::json(404, json!({"title": "not found"}))
@@ -132,7 +144,7 @@ fn an_unset_fixture_skips_its_checks_instead_of_exiting_2() {
     );
     assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "the rest of the suite still runs: {}", rep.dump());
     assert_no_fail(&rep);
-    for id in ["CORE/ADDR-01", "CORE/ADDR-02", "CORE/ERR-01"] {
+    for id in ["CORE/ADDR-01", "CORE/ADDR-02", "CORE/ADDR-03", "CORE/ADDR-04", "CORE/ADDR-05", "CORE/ERR-01"] {
         assert_eq!(rep.tag(id), "PASS", "{id} needs no fixture and must still run: {}", rep.dump());
     }
 }
@@ -347,6 +359,8 @@ fn schema_server(mode: SchemaMode) -> stub::Stub {
                         status: 400,
                         content_type: "application/problem+json",
                         body: json!({"title": "bad", "restact_code": "invalid-input"}).to_string(),
+                        location: None,
+                        headers: Vec::new(),
                     };
                 };
                 let cleared = i.is_none() && o.is_none() && verbs.iter().any(|(r, ..)| *r == route);
@@ -478,6 +492,143 @@ fn t7_without_variables_or_installed_fixtures_the_checks_still_skip() {
     assert_eq!(rep.tag("CORE/METH-05"), "SKIP", "{}", rep.dump());
 }
 
+// ---- restact#879: per-check elapsed time and a slowest-10 footer, opt in -----------------------
+//
+// The default report is parsed by other tools, so it must not change. `RESTACT_CONFORMANCE_TIMING=1`
+// is the opt-in:
+//
+// * every check line gets ` [<N> ms]` appended at the very end (after any `— reason` / `(reason)`);
+// * after the `N passed, ...` summary line, a blank line then `slowest 10 checks:` then up to ten
+//   rows `{N:>6} ms  {id}`, slowest first (ties by the order the checks ran).
+//
+// Exit code and the summary line are identical either way.
+
+/// Fast everywhere except the one path `CORE/ADDR-01` alone posts to.
+fn slow_addr_server() -> stub::Stub {
+    let doc = discovery_doc(json!([]));
+    serve(move |req: &Req| {
+        if req.path() == "/v1/nocolon" {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            return Reply::json(400, json!({"title": "bad request"}));
+        }
+        match req.path() {
+            "/.well-known/restact" => Reply::json(200, doc.clone()),
+            p if p.starts_with("/v1/") && p.contains(':') => Reply {
+                status: 404,
+                content_type: "application/problem+json",
+                body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
+                location: None,
+                headers: Vec::new(),
+            },
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    })
+}
+
+fn verdict_lines(rep: &stub::Report) -> Vec<&str> {
+    rep.stdout.lines().filter(|l| ["  PASS ", "  FAIL ", "  SKIP ", "  WARN "].iter().any(|p| l.starts_with(p))).collect()
+}
+
+fn summary_line(rep: &stub::Report) -> &str {
+    rep.stdout.lines().find(|l| l.contains(" passed, ") && l.ends_with(" skipped")).unwrap_or("")
+}
+
+/// `Some(n)` when the line ends with ` [<n> ms]`.
+fn trailing_ms(line: &str) -> Option<u64> {
+    let inner = line.strip_suffix(" ms]")?;
+    let (_, n) = inner.rsplit_once(" [")?;
+    n.parse().ok()
+}
+
+fn timed_pair(dir: &std::path::Path) -> (stub::Report, stub::Report) {
+    let srv = slow_addr_server();
+    let env = with_all_fixtures(dir);
+    let plain = run_conformance(&srv.base, &as_env(&env));
+    let mut timed_env = as_env(&env);
+    timed_env.push(("RESTACT_CONFORMANCE_TIMING", "1"));
+    let timed = run_conformance(&srv.base, &timed_env);
+    (plain, timed)
+}
+
+#[test]
+fn timing_default_output_has_no_timing_text_and_pins_the_line_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, _) = timed_pair(dir.path());
+    assert!(!plain.stdout.contains(" ms]") && !plain.stdout.to_lowercase().contains("slowest"), "{}", plain.dump());
+    assert!(!plain.stderr.to_lowercase().contains("slowest"), "{}", plain.dump());
+    let lines = verdict_lines(&plain);
+    // PASS: tag, id padded to 13, draft padded to 22, nothing after.
+    let pass = lines.iter().find(|l| l.starts_with("  PASS CORE/ADDR-01")).copied().unwrap_or("MISSING");
+    assert_eq!(pass, format!("  PASS {:<13} {:<22}", "CORE/ADDR-01", "core §Addressing"), "{}", plain.dump());
+    // FAIL: ` — <reason>` after the padded draft (the stub has no verbs array to match here).
+    let fail = lines.iter().find(|l| l.starts_with("  FAIL ")).copied().expect("the stub fails at least one check");
+    let (head, reason) = fail.split_once(" — ").expect("a FAIL line carries ` — reason`");
+    assert!(head.len() >= "  FAIL ".len() + 13 + 1 + 22 && !reason.is_empty(), "{fail:?}");
+    // SKIP: ` (<reason>)` after the padded draft.
+    let skip = lines.iter().find(|l| l.starts_with("  SKIP AUTHZ/CASCADE-FAILCLOSED")).copied().unwrap_or("MISSING");
+    assert_eq!(
+        skip,
+        format!("  SKIP {:<13} {:<22} (no auth tokens (set RESTACT_TOKEN_ALICE/BOB))", "AUTHZ/CASCADE-FAILCLOSED", "objects §Object Binding"),
+        "{}",
+        plain.dump()
+    );
+    // The summary is the exact shape consumers see.
+    let sum = summary_line(&plain);
+    let shape = ["passed", "failed", "warned", "skipped"];
+    let words: Vec<&str> = sum.split(", ").collect();
+    let ok = words.len() == 4
+        && words.iter().zip(shape).all(|(w, name)| {
+            w.strip_suffix(name).and_then(|n| n.strip_suffix(' ')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+    assert!(ok, "summary must match `^\\d+ passed, \\d+ failed, \\d+ warned, \\d+ skipped$`: {sum:?}\n{}", plain.dump());
+}
+
+#[test]
+fn timing_opt_in_appends_elapsed_to_every_check_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, timed) = timed_pair(dir.path());
+    let (pl, tl) = (verdict_lines(&plain), verdict_lines(&timed));
+    assert_eq!(pl.len(), tl.len(), "same checks run: {}", timed.dump());
+    assert!(!tl.is_empty());
+    for (p, t) in pl.iter().zip(tl.iter()) {
+        let ms = trailing_ms(t).unwrap_or_else(|| panic!("no trailing ` [N ms]` on {t:?}\n{}", timed.dump()));
+        let stem = t.strip_suffix(&format!(" [{ms} ms]")).unwrap();
+        assert_eq!(stem, *p, "the timed line is the default line plus the suffix");
+    }
+    let addr = tl.iter().find(|l| l.contains("CORE/ADDR-01")).unwrap();
+    assert!(trailing_ms(addr).unwrap() >= 400, "CORE/ADDR-01 waited 400 ms on the stub: {addr:?}");
+}
+
+#[test]
+fn timing_opt_in_prints_a_slowest_ten_footer_after_the_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, timed) = timed_pair(dir.path());
+    let lines: Vec<&str> = timed.stdout.lines().collect();
+    let sum = lines.iter().position(|l| l.contains(" passed, ") && l.ends_with(" skipped")).expect("summary line");
+    let hdr = lines.iter().position(|l| *l == "slowest 10 checks:").unwrap_or_else(|| panic!("no `slowest 10 checks:` footer\n{}", timed.dump()));
+    assert!(hdr > sum, "the footer follows the summary line");
+    let rows: Vec<(u64, &str)> = lines[hdr + 1..]
+        .iter()
+        .map(|l| {
+            let (n, id) = l.trim_start().split_once(" ms  ").unwrap_or_else(|| panic!("bad footer row {l:?}"));
+            (n.parse().unwrap(), id)
+        })
+        .collect();
+    assert!(!rows.is_empty() && rows.len() <= 10, "{rows:?}");
+    assert_eq!(rows[0].1, "CORE/ADDR-01", "the deliberately slow check heads the list: {rows:?}");
+    assert!(rows[0].0 >= 400, "{rows:?}");
+    assert!(rows.windows(2).all(|w| w[0].0 >= w[1].0), "slowest first: {rows:?}");
+}
+
+#[test]
+fn timing_changes_neither_the_exit_code_nor_the_summary_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, timed) = timed_pair(dir.path());
+    assert_eq!(plain.code, timed.code, "{}", timed.dump());
+    assert_ne!(summary_line(&plain), "", "{}", plain.dump());
+    assert_eq!(summary_line(&plain), summary_line(&timed));
+}
+
 // ---- RD2: `--profile core` (restactd#811, Refs restact#40) -----------------------------------
 
 /// Without the flag every check runs, each gated on discovery as before: the extension checks
@@ -561,4 +712,106 @@ fn profile_core_fails_a_server_that_omits_a_core_token() {
         core.dump()
     );
     assert_eq!(core.code, Some(1), "{}", core.dump());
+}
+
+// ---- base URL with a path prefix --------------------------------------------------------------
+
+/// A server mounted under `/restact` that writes its references with the prefix. The runner must
+/// join the paths it writes to the base once, and follow `Location` and `service.openapi` as
+/// references, so no request leaves the prefix or doubles it.
+#[test]
+fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_checks() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let srv = serve(move |req: &Req| {
+        log.lock().unwrap().push(format!("{} {}", req.method, req.target));
+        match (req.method.as_str(), req.path()) {
+            ("GET", "/restact/.well-known/restact") => Reply::json(
+                200,
+                json!({
+                    "service": {
+                        "version": "0.1",
+                        "consistency": "conditional",
+                        "defaultCapabilities": {},
+                        "features": ["async-operations", "openapi-document"],
+                        "openapi": "/restact/openapi.json"
+                    },
+                    "verbs": []
+                }),
+            ),
+            ("POST", "/restact/v1/conf:run") => Reply::located(202, "/restact/operations/1", json!({"name": "operations/1", "done": false})),
+            ("GET", "/restact/operations/1") => Reply::json(200, json!({"done": true, "output": "polled"})),
+            ("DELETE", "/restact/operations/1") => Reply::json(200, json!({})),
+            ("GET", "/restact/openapi.json") => Reply::json(200, json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {}})),
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = with_all_fixtures(dir.path());
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_CONFORMANCE_ONLY", "OPT/ASYNC-02,OPT/ASYNC-03,OPT/OPENAPI-01"));
+    let rep = run_conformance(&format!("{}/restact/", srv.base), &env);
+    for id in ["OPT/ASYNC-02", "OPT/ASYNC-03", "OPT/OPENAPI-01"] {
+        assert_eq!(rep.tag(id), "PASS", "{id}: {}", rep.dump());
+    }
+    let seen = seen.lock().unwrap();
+    for want in ["GET /restact/operations/1", "DELETE /restact/operations/1", "GET /restact/openapi.json"] {
+        assert!(seen.iter().any(|t| t == want), "no request {want:?}: {seen:?}");
+    }
+    for t in seen.iter() {
+        let target = t.split_once(' ').unwrap().1;
+        assert!(target.starts_with("/restact/") && !target.starts_with("/restact/restact"), "request left or doubled the prefix: {t}");
+    }
+}
+
+// ---- #1447: machine-readable results, no colour off a terminal ---------------------------------
+
+/// Text output to a pipe carries no ANSI escapes, so a harness can read the table as written.
+#[test]
+fn text_output_off_a_terminal_has_no_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let out = run_conformance_raw(&srv.base, &as_env(&with_all_fixtures(dir.path())), &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("  PASS CORE/DISC-03 "), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "stdout is a pipe, so no colour escapes: {stdout:?}");
+}
+
+/// `--format json` prints one JSON object per check and nothing else on stdout; each object agrees
+/// with the text run's verdict, and the exit code is the same.
+#[test]
+fn format_json_prints_one_object_per_check_matching_the_text_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let env = with_all_fixtures(dir.path());
+    let text = run_conformance(&srv.base, &as_env(&env));
+    // Timing is on so a footer leaking into the JSON stream would fail the parse below.
+    let mut json_env = as_env(&env);
+    json_env.push(("RESTACT_CONFORMANCE_TIMING", "1"));
+    let out = run_conformance_raw(&srv.base, &json_env, &["--format", "json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut seen = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let v: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("not a JSON line ({e}): {line:?}\n{stdout}"));
+        let id = v["id"].as_str().unwrap_or_else(|| panic!("no string id: {line}")).to_string();
+        let result = v["result"].as_str().unwrap_or_else(|| panic!("no string result: {line}")).to_string();
+        assert!(["PASS", "FAIL", "WARN", "SKIP"].contains(&result.as_str()), "{line}");
+        // The detail is the bare reason: the table line ends ` — <reason>` or ` (<reason>)` around it.
+        let table = text.detail(&id);
+        match v["detail"].as_str() {
+            None => assert!(result == "PASS" && v["detail"].is_null(), "only a PASS has no detail: {line}"),
+            Some(d) => assert!(
+                !d.is_empty() && (table.ends_with(&format!(" — {d}")) || table.ends_with(&format!(" ({d})"))),
+                "{id}: JSON detail {d:?} is not the table's reason in {table:?}"
+            ),
+        }
+        assert!(seen.insert(id.clone(), result).is_none(), "{id} listed twice");
+    }
+    assert_eq!(seen.len(), text.verdicts.len(), "the same checks as the text run:\n{stdout}\n{}", text.dump());
+    for (id, (tag, _)) in &text.verdicts {
+        assert_eq!(seen.get(id), Some(tag), "{id}");
+    }
+    assert_eq!(seen.get("CORE/DISC-03").map(String::as_str), Some("PASS"), "{stdout}");
+    assert!(seen.values().any(|r| r == "FAIL"), "the stub fails at least one check");
+    assert_eq!(out.status.code(), text.code, "the exit code does not depend on the format");
 }

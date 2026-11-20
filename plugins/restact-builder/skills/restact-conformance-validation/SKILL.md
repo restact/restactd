@@ -12,6 +12,10 @@ Conformance is defined **black-box**: a runner drives any REST:ACT server over H
 asserts the mandatory core plus each advertised feature. It is the executable definition of
 "compliant." Validate in two steps, cheapest first.
 
+The target is a base URL and may carry a path (`https://h.example/restact`). The scripts append paths to
+it as text, and the runner resolves `Location` and `service.openapi` against the request URL, so a prefix
+survives. Never point either at the origin's root when the server has a prefix.
+
 ## Step 1 — discovery vs schema (cheap, seconds)
 
 Before spinning up the full suite, check the server's discovery document is structurally valid
@@ -54,6 +58,9 @@ A check ends in one of four outcomes:
 | **SKIP** | An optional feature the server **does not advertise**, so it wasn't tested. | expected — not a gap |
 
 The exit code is non-zero on any **FAIL**. WARN and SKIP do not fail the run.
+
+For a script, `--format json` prints one `{"id","result","detail"}` object per line instead of the
+table (`detail` is `null` on a PASS). The table has no colour codes off a terminal or with `NO_COLOR` set.
 
 ## The advertised-features gating model — the key idea
 

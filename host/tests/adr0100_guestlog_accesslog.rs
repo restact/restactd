@@ -281,7 +281,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         for (k, v) in extra_qs {
             req = req.query(k, v);
@@ -1307,6 +1307,45 @@ fn adr0100_fix_t_i5_respond_async_invocation_still_logs_one_access_line() {
         "the one access line for an async-accepted invocation should carry the RESPONSE the \
          caller received, status=202; full stderr:\n{stderr}"
     );
+}
+
+// An over-long Idempotency-Key is refused 400 before any run, and each refusal still emits exactly
+// one `access ` line carrying that 400 (POST arm and accessor arm).
+#[test]
+fn an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")],
+    );
+    let key256 = "k".repeat(256);
+    assert_eq!(host.deploy_js("idemcap:t", "action", LOG_PASSTHROUGH, &[], None), 201);
+    assert_eq!(host.deploy_js("idemacc/1:update", "action", LOG_PASSTHROUGH, &[], None), 201);
+
+    // POST arm.
+    let before = host.stderr_len();
+    let status = host.post_route_headers("idemcap:t", "hi", &[("Idempotency-Key", &key256)], None);
+    assert_eq!(status, 400, "an over-long key is refused");
+    host.settle();
+    let after = host.stderr_text();
+    let slice = &after[before.min(after.len())..];
+    let lines: Vec<&str> = slice.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(lines.len(), 1, "the POST-arm refusal must log exactly one access line:\n{slice}");
+    assert!(lines[0].contains("status=400"), "the line carries the 400: {}", lines[0]);
+
+    // Accessor arm.
+    let before = host.stderr_len();
+    let url = format!("{}/v1/idemacc/1", host.base);
+    let st = status_of(
+        http().put(&url).header("Content-Type", "application/json").header("Idempotency-Key", &key256).send(r#"{"v":"1"}"#),
+    );
+    assert_eq!(st, 400, "an over-long key is refused on the accessor arm");
+    host.settle();
+    let after = host.stderr_text();
+    let slice = &after[before.min(after.len())..];
+    let lines: Vec<&str> = slice.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(lines.len(), 1, "the accessor-arm refusal must log exactly one access line:\n{slice}");
+    assert!(lines[0].contains("status=400") && lines[0].contains("path=/v1/idemacc/1"), "the line carries the 400: {}", lines[0]);
 }
 
 // ── T-M1 (Minor 1) — the conflated reason: a size-drop and several ─────────

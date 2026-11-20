@@ -336,7 +336,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }
@@ -359,7 +359,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }
@@ -500,7 +500,7 @@ fn b6c1_quota_exceeded_stderr_byte_identical() {
 /// `registrations.rs:613` — a schedule firing whose target invoke() returns
 /// an error. Driven by redeploying the SAME route as `kind=function` AFTER
 /// the schedule is created (creation itself validates the target exists and
-/// is an action, `validate_target`, `registrations.rs:181`) — the fire loop
+/// is an action, `validate_target_shape` in `registrations.rs`) — the fire loop
 /// calls `exec.invoke(route, Some(VerbKind::Action), ..)` directly, with no
 /// re-validation, so it now hits `InvokeError::MethodMismatch(Function)`,
 /// Display `"method does not match verb kind Function"`
@@ -624,7 +624,7 @@ fn b6c1_durable_persist_failure_stderr_byte_identical() {
         "the baseline publish (state/ still writable) must not fail; stderr:\n{before}"
     );
 
-    let state_dir = host.data.path().join("state");
+    let state_dir = host.data.path().join("store").join("state");
     assert!(
         state_dir.is_dir(),
         "FsStore must have created state/ at {}",
@@ -830,7 +830,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
     );
     assert_eq!(host.post_route("b6c1dj:pub", ""), 200);
     host.settle();
-    let state_dir = host.data.path().join("state");
+    let state_dir = host.data.path().join("store").join("state");
     assert!(state_dir.is_dir());
     let _guard = ChmodRestoreGuard::lock_down(&state_dir);
     assert_eq!(host.post_route("b6c1dj:pub", ""), 200);
@@ -1008,7 +1008,7 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
     );
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
     host.settle();
-    let state_dir = host.data.path().join("state");
+    let state_dir = host.data.path().join("store").join("state");
     let _guard = ChmodRestoreGuard::lock_down(&state_dir);
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
     std::thread::sleep(Duration::from_millis(500));
@@ -1186,7 +1186,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "[{} {} -> {}] firing failed: {e}",
+        fragment: "[{} {} -> {}] firing failed: {e}{registrant}",
         level: "error",
         // Rule 8: guest-authored text (a verb's own thrown error, via
         // `InvokeError`'s Display) — targets the guest-text literal,
@@ -1365,7 +1365,8 @@ fn mint_hs256(secret: &str, sub: &str) -> String {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#));
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#));
     let mut mac = <Hmac<Sha256>>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Python-tier parity with the JavaScript tier: the object capability methods and the
 # caller identity accessors a JavaScript verb has, a Python verb has too, with the same
 # semantics.
@@ -31,6 +32,8 @@
 #       `set_at_if`'s `expected` still means absent, while a `str` expected never matches a number;
 #   (5) the path, query, set_at_if and identity cells on both executor backends (in-process and
 #       `RESTACT_ISOLATION=process`); the cap leg and the HS256 leg run in-process only.
+#   (6) request/response: the globals in a plain verb (synthetic method; setters refused naming the
+#       Python spelling and http=true, sticky when caught; request.header refused; shadowing), both backends;
 # Needs the Python runner (scripts/build-py-runner.sh); RESTACT_PY_RUNNER_WASM overrides its path.
 set -u
 
@@ -40,8 +43,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-py-parity.log"
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init py-parity; LOG="$RUN_DIR/host.log"
 PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
 PY='Content-Type: text/x-python'
 CAP=1000   # MAX_VERB_QUERY_LIMIT (host/src/wasm_exec/data.rs), as in query-test.sh
@@ -53,9 +56,14 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 exact() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
+# A verb reads a principal as a pairwise identifier, never the real name (ADR-0173 D4): relations, not literals.
+jf() { python3 -c 'import sys,json; v=json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$1"; }
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
+same() { [ "$2" = "$3" ] && ok "$1" || bad "$1 — '$2' vs '$3'"; }
+differ() { [ "$2" != "$3" ] && ok "$1" || bad "$1 — both are '$2'"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -193,7 +201,7 @@ orderval_of() { sed -n 's/.*"order_value":"\([^"]*\)".*/\1/p'; }
 
 concurrent_posts() {
   local route="$1" n="$2" tag="$3" i pids="" pid out
-  out="${TMPDIR:-/tmp}/py-parity-conc.$$"
+  out="$RUN_DIR/py-parity-conc.$$"
   rm -f "$out".*
   for i in $(seq 1 "$n"); do
     curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
@@ -515,7 +523,7 @@ cas_matrix() {
   for i in $(seq 1 "$n"); do case "$got" in *"c$i"*) ;; *) missing="$missing c$i";; esac; done
   [ -z "$missing" ] && ok "[$p] all $n concurrent appends survived" || bad "[$p] lost appends:$missing"
   local s1 s2 sp1 sp2 sc1 sc2 spair
-  s1="${TMPDIR:-/tmp}/py-parity-sw1.$$"; s2="${TMPDIR:-/tmp}/py-parity-sw2.$$"
+  s1="$RUN_DIR/py-parity-sw1.$$"; s2="$RUN_DIR/py-parity-sw2.$$"
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
   wait "$sp1"; wait "$sp2"
@@ -553,8 +561,35 @@ sandbox_matrix() {
 def invoke(i):
     return hashlib.pbkdf2_hmac("sha256", b"p", b"s", 2**31-1).hex()' "$B/v1/modules?verb=sbx:burn&kind=action&lang=text/x-python&exec=public"
   c="$(curl -gs -o /dev/null -m 60 -w '%{http_code}' -X POST --data x "$B/v1/sbx:burn")"
-  case "$c" in 429|408) ok "[$p] pbkdf2 with 2**31-1 rounds (the largest count 1.4.0 accepts; more is a catchable OverflowError) ends in the host budget error (HTTP $c)";; *) bad "[$p] pbkdf2 burn wanted 429 or 408, got HTTP $c";; esac
+  case "$c" in 429|504) ok "[$p] pbkdf2 with 2**31-1 rounds (the largest count 1.4.0 accepts; more is a catchable OverflowError) ends in the host budget error (HTTP $c)";; *) bad "[$p] pbkdf2 burn wanted 429 or 504, got HTTP $c";; esac
   code "[$p] the host is still healthy" 200 "$B/healthz"
+}
+
+# An absent object (none of its own data) yields no inherited value and no declared default on the bound
+# get, get_at and the data plane; the verb's own set makes it exist for the rest of the invocation (restact#539).
+absent_matrix() {
+  local p="$1" props='[{"name":"pub","inherit":true},{"name":"dflt","inherit":true,"default":"DEF"}]' g
+  say "[$p] absent object: no inherited value, no declared default (bound get, get_at, data plane)"
+  dep "[$p] deploy ab:decl" 'ab:decl' action 'def invoke(i):
+    return "d"'
+  code "[$p] declare ab props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/v1/ab:decl/props"
+  code "[$p] seed the holder ab" 201 -X PUT -H 'Content-Type: application/json' --data '{"pub":"OPEN"}' "$B/v1/ab"
+  dep "[$p] deploy ab/{id}:r" 'ab/%7Bid%7D:r' action 'def invoke(i):
+    return {"g": obj.get("pub"), "d": obj.get("dflt"), "ga": obj.get_at("ab/9", "pub"), "gd": obj.get_at("ab/9", "dflt")}'
+  code "[$p] declare ab/{id}:r props" 204 -X PUT -H 'Content-Type: application/json' --data "$props" "$B/v1/ab/%7Bid%7D:r/props"
+  code "[$p] control: the holder's own data plane read" 200 "$B/v1/ab"
+  g="$(curl -gs -X POST "$B/v1/ab/9:r")"
+  case "$g" in *'"g"'*) ok "[$p] vacuity: the verb ran and answered ($g)";; *) bad "[$p] the verb did not answer as expected: '$g'";; esac
+  for k in g d ga gd; do
+    case "$g" in *"\"$k\":null"*) ok "[$p] $k reads None on the absent ab/9";; *) bad "[$p] $k did not read None on absent ab/9: '$g'";; esac
+  done
+  code "[$p] the data plane reads absent ab/9 as 404" 404 "$B/v1/ab/9"
+  dep "[$p] deploy ab/{id}:w" 'ab/%7Bid%7D:w' action 'def invoke(i):
+    obj.set("wnote", "x")
+    return {"g": obj.get("pub"), "d": obj.get("dflt")}'
+  code "[$p] declare ab/{id}:w props" 204 -X PUT -H 'Content-Type: application/json' --data '[{"name":"wnote"}]' "$B/v1/ab/%7Bid%7D:w/props"
+  exact "[$p] after its own set, bound get inherits and reads the default" '{"g":"OPEN","d":"DEF"}' -X POST "$B/v1/ab/10:w"
+  body "[$p] the committed ab/10 shows the inherited value" '"pub":"OPEN"' "$B/v1/ab/10"
 }
 
 identity_matrix() {
@@ -563,9 +598,121 @@ identity_matrix() {
   dep "[$p] deploy idn:both" 'idn:both' action 'def invoke(i):
     return {"actor": caller.actor(), "invoker": caller.invoker()}'
   exact "[$p] with no delegation and no grant both read None" '{"actor":null,"invoker":null}' -X POST --data x "$B/v1/idn:both"
+  say "[$p] caller.subject_kind() and obj.set_subject* link (ADR-0173 D6/D7)"
+  dep "[$p] deploy idn:kind" 'idn:kind' action 'def invoke(i):
+    r = {"kind": caller.subject_kind()}
+    for n, f in (("set", lambda: obj.set_subject("who")), ("setat", lambda: obj.set_subject_at("other/1", "who"))):
+        try:
+            f()
+            r[n] = "ok"
+        except Exception as e:
+            r[n] = "nosubject" if "no subject to write" in str(e) else "ERR:" + str(e)
+    return r'
+  body "[$p] subject_kind reads pairwise on a host that does not disclose (ADR-0173 D1)" '"kind":"pairwise"' -X POST --data x "$B/v1/idn:kind"
+  body "[$p] set_subject by the anonymous caller passes the write checks, then refuses: no subject (ADR-0173 D7)" '"set":"nosubject"' -X POST --data x "$B/v1/idn:kind"
+  body "[$p] set_subject_at by the anonymous caller refuses the same way" '"setat":"nosubject"' -X POST --data x "$B/v1/idn:kind"
 }
 
 [ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
+
+# set-at-if for a principal who may write a property and may not read it: `expected` is never compared, so
+# the stored value, a wrong value and none are all precondition-failed and the value stays. Controls: the
+# owner (who reads) swaps on a match and fails on a mismatch; at a path with no object none creates it.
+# Needs HS256 (a drop box is `read: [owner]`); runs on both executor backends.
+CAS_NR='import json
+def invoke(i):
+    p = json.loads(i)
+    try:
+        if "exp" in p:
+            obj.set_at_if(p["path"], p["k"], p["v"], p["exp"])
+        else:
+            obj.set_at_if(p["path"], p["k"], p["v"])
+        return "ok"
+    except Exception as e:
+        return "precondition-failed" if "precondition-failed" in str(e) else "other:" + str(e)'
+nr_leg() {
+  local p="$1"; shift
+  if ! command -v openssl >/dev/null 2>&1; then echo "skip: the writer-who-may-not-read leg needs openssl to mint JWTs"; return; fi
+  SECRET="py-nr-secret-$$-padding-to-32-bytes"
+  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  mint() { local sub="$1" exp h pl sig; exp=$(( $(date +%s) + 3600 ));
+    h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+    pl=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+    sig=$(printf '%s' "$h.$pl" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+    printf '%s.%s.%s' "$h" "$pl" "$sig"; }
+  start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)") J=(-H 'Content-Type: application/json')
+  AUTH=("${A[@]}")
+  say "[$p] set_at_if for a writer who may not read (Python tier)"
+  dep "[$p] alice deploys nr:cas" 'nr:cas' action "$CAS_NR" '&exec=public'
+  code "[$p] alice creates the drop box nr/1" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/nr/1"
+  code "[$p] control: bob cannot read it" 404 "${BOB[@]}" "$B/v1/nr/1"
+  exact "[$p] control: bob can run the verb (a free path create)" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"first"}' "$B/v1/nr:cas"
+  body "[$p] a second create-if-absent at that path fails" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"second"}' "$B/v1/nr:cas"
+  body "[$p] drop box: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"x"}' "$B/v1/nr:cas"
+  body "[$p] drop box: a wrong value" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"zzz"}' "$B/v1/nr:cas"
+  body "[$p] drop box: none (omitted)" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob"}' "$B/v1/nr:cas"
+  body  "[$p] the stored value never changed" '"k":"x"' "${A[@]}" "$B/v1/nr/1"
+  # Controls on their own object, so a host that wrongly lets bob's `none` overwrite nr/1 cannot break them.
+  code "[$p] alice creates nr/2" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/nr/2"
+  body "[$p] control: the owner's stale expected fails" 'precondition-failed' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"zzz"}' "$B/v1/nr:cas"
+  exact "[$p] control: the owner's matching swap lands" 'ok' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"x"}' "$B/v1/nr:cas"
+  body "[$p] control: and it was stored" '"k":"alice"' "${A[@]}" "$B/v1/nr/2"
+
+  dep "[$p] alice deploys nrm:decl (member acl write, no read)" 'nrm:decl' action 'def invoke(i):
+    return "d"' '&exec=public'
+  code "[$p] alice declares m" 204 "${A[@]}" -X PUT "${J[@]}" --data '[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]' "$B/v1/nrm:decl/props"
+  code "[$p] alice creates nrm" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"m":"x","open":"o","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/nrm"
+  code "[$p] control: bob reads the object" 200 "${BOB[@]}" "$B/v1/nrm"
+  body "[$p] member: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob","exp":"x"}' "$B/v1/nr:cas"
+  body "[$p] member: none" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob"}' "$B/v1/nr:cas"
+  body  "[$p] the member never changed" '"m":"x"' "${A[@]}" "$B/v1/nrm"
+  exact "[$p] control: a member bob may read swaps on a match" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"open","v":"o2","exp":"o"}' "$B/v1/nr:cas"
+  AUTH=()
+}
+
+# ---- request / response globals (ADR-0161 D16) --------------------------------------------------
+# A verb that is not an HTTP verb holds neither global: a call of any function of either, `method()` and
+# `header()` included, ends the invocation as 500 `trap`, and catching the error changes nothing.
+http_globals_matrix() {
+  local p="$1"
+  local c v
+  for c in "m:request.method()" "h:request.header('x-a')" "ss:response.set_status(201)" "sh:response.set_header('content-language', 'en')" "sc:response.set_content_type('text/csv')"; do
+    v="${c%%:*}"; c="${c#*:}"
+    dep "[$p] deploys hg:$v calling $c without http=true" "hg:$v" action "def invoke(i):
+    $c
+    return 'RAN_OK'" '&exec=public'
+    code "[$p] $c in a plain verb is 500" 500 -X POST --data x "$B/v1/hg:$v"
+    body "[$p] $c names the code trap" 'trap' -X POST --data x "$B/v1/hg:$v"
+    nbody "[$p] $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/v1/hg:$v"
+    dep "[$p] deploys hg:${v}c catching the call" "hg:${v}c" action "def invoke(i):
+    try:
+        $c
+    except Exception:
+        return 'RAN_OK'
+    return 'RAN_OK'" '&exec=public'
+    code "[$p] a caught $c is still 500" 500 -X POST --data x "$B/v1/hg:${v}c"
+    body "[$p] a caught $c names the code trap" 'trap' -X POST --data x "$B/v1/hg:${v}c"
+    nbody "[$p] a caught $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/v1/hg:${v}c"
+  done
+
+  dep "[$p] deploys hg:ok touching neither global" 'hg:ok' action 'def invoke(i):
+    return "RAN_OK"' '&exec=public'
+  exact "[$p] control: a plain verb that touches neither global answers" 'RAN_OK' -X POST --data x "$B/v1/hg:ok"
+
+  dep "[$p] deploys hg:shadow assigning both globals" 'hg:shadow' action 'response = "mine"
+request = "also"
+def invoke(i):
+    return response + "/" + request' '&exec=public'
+  exact "[$p] a module-level assignment shadows the globals" 'mine/also' -X POST --data x "$B/v1/hg:shadow"
+
+  dep "[$p] deploys hg:recv calling a setter on the wrong receiver" 'hg:recv' action 'def invoke(i):
+    return obj.set_status(201)' '&exec=public'
+  code "[$p] obj.set_status is an error, not a setter" 422 -X POST --data x "$B/v1/hg:recv"
+  dep "[$p] deploys hg:recv2 calling request.set_status" 'hg:recv2' action 'def invoke(i):
+    return request.set_status(201)' '&exec=public'
+  code "[$p] request.set_status is an error, not a setter" 422 -X POST --data x "$B/v1/hg:recv2"
+}
 
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -581,9 +728,11 @@ validation_matrix "inproc"
 path_matrix "inproc"
 query_matrix "inproc"
 typed_matrix "inproc"
+absent_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
 sandbox_matrix "inproc"
+http_globals_matrix "inproc"
 
 say "runs_as=owner, invoker and ACL parity under HS256 auth"
 if ! command -v openssl >/dev/null 2>&1; then
@@ -604,21 +753,39 @@ else
   # path: the principal switches under runs_as=owner, the bound object does not.
   dep "alice deploys rao/{id}:where runs_as=owner" 'rao/%7Bid%7D:where' function 'def invoke(i):
     return {"p": obj.path(), "as": caller.subject()}' '&runs_as=owner&exec=public'
-  exact "bob's invoke runs as alice but reads rao/x1" '{"p":"rao/x1","as":"alice"}' "${BOB[@]}" "$B/v1/rao/x1:where"
-  exact "alice's own invoke reads rao/x2"             '{"p":"rao/x2","as":"alice"}' "${A[@]}"  "$B/v1/rao/x2:where"
+  dep "alice deploys rao/{id}:plain (no switch)" 'rao/%7Bid%7D:plain' function 'def invoke(i):
+    return {"p": obj.path(), "as": caller.subject()}' '&exec=public'
+  r1=$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:where"); r2=$(curl -gs "${A[@]}" "$B/v1/rao/x2:where"); rp=$(curl -gs "${BOB[@]}" "$B/v1/rao/x1:plain")
+  same "bob's invoke reads rao/x1" 'rao/x1' "$(jf p <<<"$r1")"
+  same "alice's own invoke reads rao/x2" 'rao/x2' "$(jf p <<<"$r2")"
+  is_pw "bob's switched frame reads a pairwise identifier" "$(jf as <<<"$r1")"
+  same "bob's switched frame reads what alice reads" "$(jf as <<<"$r2")" "$(jf as <<<"$r1")"
+  is_pw "bob's unswitched call reads a pairwise identifier" "$(jf as <<<"$rp")"
+  differ "control: bob unswitched reads other than the owner's frame" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
 
   # invoker: the real caller under a switched frame, only with the grant.
   INV='def invoke(i):
     return {"subj": caller.subject(), "inv": caller.invoker()}'
   dep "alice deploys inv:who (runs_as=owner, invoker=1)" 'inv:who' action "$INV" '&exec=public&runs_as=owner&invoker=1'
   dep "alice deploys inv:whoUngranted (runs_as=owner)"   'inv:whoUngranted' action "$INV" '&exec=public&runs_as=owner'
-  exact "bob triggers alice's granted verb: subject alice, invoker bob" '{"subj":"alice","inv":"bob"}' "${BOB[@]}" -X POST --data x "$B/v1/inv:who"
-  exact "the SAME script without the grant reads invoker None"         '{"subj":"alice","inv":null}'  "${BOB[@]}" -X POST --data x "$B/v1/inv:whoUngranted"
-  # actor: no delegation anywhere, so None, whoever calls.
   dep "alice deploys act:who" 'act:who' action 'def invoke(i):
     return {"s": caller.subject(), "a": caller.actor()}' '&exec=public'
-  exact "alice's own call: actor None" '{"s":"alice","a":null}' "${A[@]}"   -X POST --data x "$B/v1/act:who"
-  exact "bob's own bearer: actor None" '{"s":"bob","a":null}'   "${BOB[@]}" -X POST --data x "$B/v1/act:who"
+  g=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/inv:who"); ga=$(curl -gs "${A[@]}" -X POST --data x "$B/v1/inv:who")
+  u=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/inv:whoUngranted"); pb=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/act:who")
+  is_pw "bob triggers alice's granted verb: subject is pairwise" "$(jf subj <<<"$g")"
+  is_pw "...and the invoker is pairwise" "$(jf inv <<<"$g")"
+  same "...the subject is what alice reads of her own verb" "$(jf subj <<<"$ga")" "$(jf subj <<<"$g")"
+  differ "...the invoker is not the switched subject" "$(jf inv <<<"$g")" "$(jf subj <<<"$g")"
+  same "...the invoker is what bob reads of an alice-owned verb" "$(jf s <<<"$pb")" "$(jf inv <<<"$g")"
+  same "the SAME script without the grant reads the same subject" "$(jf subj <<<"$g")" "$(jf subj <<<"$u")"
+  same "...and invoker None" '' "$(jf inv <<<"$u")"
+  # actor: no delegation anywhere, so None, whoever calls.
+  aw=$(curl -gs "${A[@]}" -X POST --data x "$B/v1/act:who"); bw=$(curl -gs "${BOB[@]}" -X POST --data x "$B/v1/act:who")
+  is_pw "alice's own call reads a pairwise subject" "$(jf s <<<"$aw")"
+  same "alice's own call: actor None" '' "$(jf a <<<"$aw")"
+  is_pw "bob's own bearer reads a pairwise subject" "$(jf s <<<"$bw")"
+  same "bob's own bearer: actor None" '' "$(jf a <<<"$bw")"
+  differ "alice and bob read different identifiers of one owner's verb" "$(jf s <<<"$aw")" "$(jf s <<<"$bw")"
 
   # query ACL parity: a non-owner neither sees the row nor gets an oracle through a predicate.
   dep "alice deploys q:one" 'q:one' function "$Q_ONE" '&exec=public'
@@ -643,8 +810,13 @@ validation_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"
 typed_matrix "isolation"
+absent_matrix "isolation"
 identity_matrix "isolation"
 sandbox_matrix "isolation"
+http_globals_matrix "isolation"
+
+nr_leg "inproc"
+nr_leg "isolation" RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

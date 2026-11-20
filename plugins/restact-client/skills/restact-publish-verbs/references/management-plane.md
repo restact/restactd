@@ -31,6 +31,8 @@ nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
 the others ignore it, so never rely on it there. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.
 
+An HTTP verb's declaration (`http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /v1/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
+
 **Prototype overrides:** `PUT /v1/docs/42:noise/code` defines `noise` *on that
 entity* — an override; `GET` returns the *effective* code, resolving up the
 inheritance chain.
@@ -51,10 +53,17 @@ current value. `GET` returns an `ETag`† and `PUT` accepts `If-Match`†. Bad
 matcher → `400` (fail-closed). See the `restact-auth-tokens` skill for matcher
 semantics.
 
+For a `get` or `list` accessor, the `201` of `POST /v1/modules` and the `204` of
+`PUT …/policy` can carry `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`
+when `execute` is narrower than the object read it fronts. An accessor's policy
+does not guard the object's other read paths; set the object's `$policy`.
+`restact` prints a `warning:` line and the bridge adds a `Warning:` block. Ignore
+unknown members.
+
 ## `…/meta` — read-only descriptor
 
 `GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits
-(after server clamping), declared capabilities, and call graph. The first place
+(after server clamping), declared capabilities, and call graph, plus `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) for an HTTP verb. The first place
 to look when a verb behaves unexpectedly ("did my `?fuel=` request survive the
 clamp?"). The owner is in `…/policy`, not `…/meta`.
 
@@ -62,7 +71,7 @@ clamp?"). The owner is in `…/policy`, not `…/meta`.
 
 `GET …/props` reads the verb's data-property profile; `PUT …/props` declares
 properties (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`); `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
+`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`; an unknown member is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; wrapper: `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
 ## Idempotent redeploys

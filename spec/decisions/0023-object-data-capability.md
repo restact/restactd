@@ -115,6 +115,11 @@ cover verbs that render or transform their object's data and read inherited or s
   `default-src`. Only a page on the host's own origin (such as the built-in docs page) may frame a verb
   response or a blob; every other origin is refused. A cross-origin client shows rendered HTML
   through a `srcdoc` or `blob:` frame (ADR-0091), which response headers do not reach.
+  Amended 2026-11-09 (#1016): the CSP ends in a bare `sandbox`. The response gets an opaque origin (no
+  same-origin storage or cookies) and a `<meta http-equiv="refresh">` can no longer navigate the reader.
+  The sandbox also blocks popups (`target="_blank"`), page-started downloads and media autoplay.
+  Remote `img-src` and CSS `url()` stay open, so a separate origin for verb HTML remains the full answer
+  to exfiltration. Same-context links, and the docs page's sandboxed frame, are unaffected.
 
 ### Object ownership + reserved fields
 

@@ -37,9 +37,12 @@ impl HostMonotonicClock for CoarseMonotonicClock {
     }
 }
 
-/// The `WasiCtx` every untrusted verb runs with: empty authority, coarse clocks.
-pub(crate) fn verb_wasi_ctx() -> WasiCtx {
+/// The `WasiCtx` every untrusted verb runs with: empty authority, coarse clocks, bounded random reads.
+/// The host builds a whole random list before it reaches guest memory, so the per-store memory limiter
+/// never sees it; a request past the cap traps before anything is allocated.
+pub(crate) fn verb_wasi_ctx(limits: &crate::wasi_limits::WasiLimits) -> WasiCtx {
     WasiCtxBuilder::new()
+        .max_random_size(limits.random_bytes)
         .wall_clock(CoarseWallClock(wasmtime_wasi::clocks::WallClock::new()))
         .monotonic_clock(CoarseMonotonicClock(wasmtime_wasi::clocks::MonotonicClock::new()))
         .build()

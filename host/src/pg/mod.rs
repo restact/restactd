@@ -16,11 +16,12 @@
 //! than thread async through the whole executor, the backend owns a DEDICATED
 //! multi-threaded Tokio runtime and bridges via [`run_blocking`]: the calling
 //! thread blocks on a sync channel while the dedicated runtime's own worker threads
-//! drive the query. This is safe from EVERY context the host calls a store from —
-//! the async reactor (startup: `load_from_store` / bootstrap / `RegState`), a
-//! `spawn_blocking` hot-path thread, and (Phase 8) the isolation worker's plain OS
-//! thread — because it never calls `block_on` on the current thread, which would
-//! panic inside an async context.
+//! drive the query. It never calls `block_on` on the current thread, so it does not panic
+//! in any context the host calls a store from: startup (`load_from_store` / bootstrap /
+//! `RegState`), a `spawn_blocking` hot-path thread, and the isolation worker's plain OS
+//! thread. It does park the calling thread, so a runtime worker must not call it: the
+//! registration writes (create, delete, the schedule claim, outcomes, the subscription
+//! claim and the change notifies) run on the blocking pool.
 
 /// The SQL expression for the event log's head: the newest retained seq, or the ledger's `trimmed_to` when that
 /// is higher (an empty log after a reset or a full trim). Every place that starts at the head uses this one text.
@@ -30,10 +31,16 @@ macro_rules! log_head_sql {
     };
 }
 
+#[cfg(test)]
+mod blob_gc_tests;
+#[cfg(test)]
+mod blob_bounded_tests;
 mod coordinator;
 mod events;
 mod shared;
 mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use coordinator::PgCoordinator;
 pub use events::PgEventTransport;
@@ -95,6 +102,33 @@ pub(crate) struct PgBackend {
     /// for a query (review SEC-H2/P-H5): even with a server `statement_timeout`, a wedged
     /// dedicated runtime could otherwise pin a blocking-pool thread forever.
     op_timeout: Duration,
+    /// The test connection budget this backend holds until it drops (restact#1166).
+    #[cfg(test)]
+    budget: std::sync::OnceLock<test_support::Budget>,
+}
+
+/// The per-pool connection caps of one backend.
+#[derive(Clone, Copy)]
+struct PoolSizes {
+    query: u32,
+    lock: u32,
+    listener: u32,
+}
+
+impl PoolSizes {
+    /// What a server uses: the env-tunable query and lock pools and a small listener pool.
+    fn from_env() -> Self {
+        Self {
+            query: env_u64("RESTACT_PG_POOL_SIZE", 16).max(1) as u32,
+            lock: env_u64("RESTACT_PG_LOCK_POOL_SIZE", 16).max(1) as u32,
+            listener: 4,
+        }
+    }
+
+    /// The isolation worker's: one lazy connection each for queries and locks.
+    fn worker() -> Self {
+        Self { query: 1, lock: 1, listener: 4 }
+    }
 }
 
 impl Drop for PgBackend {
@@ -111,16 +145,14 @@ impl PgBackend {
     /// Connect to `url`, build the dedicated runtime, and run migrations. Safe to
     /// call from an async context: it bridges via [`run_blocking`] (never `block_on`
     /// on the caller), and on failure shuts the runtime down non-blocking.
-    pub(crate) fn connect(url: &str) -> io::Result<Arc<Self>> {
+    fn connect_sized(url: &str, sizes: PoolSizes) -> io::Result<Arc<Self>> {
         // Headroom for the concurrent load the parent drives: each object write runs
         // an advisory-lock holder + its query tasks, and every publish adds an
         // INSERT/NOTIFY + the LISTEN loop's catch-up SELECT (ADR-0050). Pool sizes are
         // env-tunable (review P-C2/SEC-M5: the lock pool bounds concurrent object
         // writes, so a low fixed cap is a silent write-throughput ceiling).
         let threads = env_u64("RESTACT_PG_RUNTIME_THREADS", 4).max(1) as usize;
-        let query_conns = env_u64("RESTACT_PG_POOL_SIZE", 16).max(1) as u32;
-        let lock_conns = env_u64("RESTACT_PG_LOCK_POOL_SIZE", 16).max(1) as u32;
-        Self::connect_inner(url, threads, query_conns, lock_conns, true, false)
+        Self::connect_inner(url, threads, sizes, true, false)
     }
 
     /// Connect a MINIMAL backend for the process-isolation worker (ADR-0050 Phase 8):
@@ -132,7 +164,7 @@ impl PgBackend {
     /// opens none. (The worker sets no event transport — it captures events and the
     /// parent republishes — so [`connect_worker`] builds only the store + coordinator.)
     pub(crate) fn connect_worker(url: &str) -> io::Result<Arc<Self>> {
-        Self::connect_inner(url, 1, 1, 1, false, true)
+        Self::connect_inner(url, 1, PoolSizes::worker(), false, true)
     }
 
     /// Shared connect path: build the dedicated runtime, connect the query + lock pools,
@@ -144,8 +176,7 @@ impl PgBackend {
     fn connect_inner(
         url: &str,
         worker_threads: usize,
-        query_conns: u32,
-        lock_conns: u32,
+        sizes: PoolSizes,
         migrate: bool,
         lazy: bool,
     ) -> io::Result<Arc<Self>> {
@@ -154,8 +185,7 @@ impl PgBackend {
         let opts = connect_options(url)?;
         let acquire = Duration::from_millis(env_u64("RESTACT_PG_ACQUIRE_TIMEOUT_MS", 10_000).max(1));
         let op_timeout = Duration::from_millis(
-            env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000) + 5_000)
-                .max(1),
+            crate::pg_op_timeout_ms_from_env().max(1),
         );
         // The eager connect retries a TRANSIENT failure (review 4B-H4: a slow/restarting/
         // failing-over DB would otherwise crash-loop the pod), so give run_blocking a
@@ -180,27 +210,36 @@ impl PgBackend {
                 PgPoolOptions::new().max_connections(conns).acquire_timeout(acquire)
             };
             let pool = if lazy {
-                mk(query_conns).connect_lazy_with(opts.clone())
+                mk(sizes.query).connect_lazy_with(opts.clone())
             } else {
-                connect_pool_with_retry(mk(query_conns), opts.clone(), "query").await?
+                connect_pool_with_retry(mk(sizes.query), opts.clone(), "query").await?
             };
             if migrate {
                 MIGRATOR.run(&pool).await.map_err(to_io)?;
             }
             let lock_pool = if lazy {
-                mk(lock_conns).connect_lazy_with(opts.clone())
+                mk(sizes.lock).connect_lazy_with(opts.clone())
             } else {
-                connect_pool_with_retry(mk(lock_conns), opts.clone(), "lock").await?
+                connect_pool_with_retry(mk(sizes.lock), opts.clone(), "lock").await?
             };
             // LISTEN connections live on their own LAZY pool (review P-M2): a slot opens
             // only when a listener connects, never pinning a query slot. Lazy even on the
             // parent so it can't fail the eager connect; the LISTEN loops retry anyway.
-            let listener_pool = mk(4).connect_lazy_with(opts);
+            let listener_pool = mk(sizes.listener).connect_lazy_with(opts);
             Ok((pool, lock_pool, listener_pool))
         });
         match result {
             Ok((pool, lock_pool, listener_pool)) => {
-                Ok(Arc::new(Self { rt: Some(rt), handle, pool, lock_pool, listener_pool, op_timeout }))
+                Ok(Arc::new(Self {
+                    rt: Some(rt),
+                    handle,
+                    pool,
+                    lock_pool,
+                    listener_pool,
+                    op_timeout,
+                    #[cfg(test)]
+                    budget: std::sync::OnceLock::new(),
+                }))
             }
             Err(e) => {
                 // Don't block-drop `rt` in this async context (it would panic).
@@ -208,6 +247,18 @@ impl PgBackend {
                 Err(e)
             }
         }
+    }
+
+    /// Hold `budget` for this backend's life; the first call wins.
+    #[cfg(test)]
+    pub(crate) fn attach_budget(&self, budget: test_support::Budget) {
+        let _ = self.budget.set(budget);
+    }
+
+    /// Units this backend holds.
+    #[cfg(test)]
+    pub(crate) fn budget_units(&self) -> u32 {
+        self.budget.get().map_or(0, |b| b.units())
     }
 
     /// A cloneable handle to the query pool (cheap — `PgPool` is an `Arc` inside).
@@ -270,27 +321,23 @@ pub struct PgBackends {
 }
 
 /// Connect the PostgreSQL backend (running migrations once) and build all the backends
-/// over the shared connection backend. Also starts the background prune loop.
-#[cfg(test)]
-pub fn connect(url: &str) -> io::Result<PgBackends> {
-    connect_with_object_cap(url, None)
+/// over the shared connection backend, with the per-owner object and stored-bytes caps the store
+/// enforces (`None`: no cap). Also starts the background prune loop. The event log's bounds come
+/// from the environment; a bad value is an error, so the host does not start.
+pub fn connect_with_caps(url: &str, object_cap: Option<u64>, storage_cap: Option<u64>) -> io::Result<PgBackends> {
+    connect_inner(url, object_cap, storage_cap, event_log_bounds_from_env()?, PoolSizes::from_env())
 }
 
-/// [`connect`], with the per-owner object cap the store enforces (`None`: no cap). The event log's
-/// bounds come from the environment; a bad value is an error, so the host does not start.
-pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result<PgBackends> {
-    connect_inner(url, object_cap, event_log_bounds_from_env()?)
-}
-
-/// [`connect`] with explicit event-log bounds (the test seam: several calls on one URL are several nodes).
-#[cfg(test)]
-pub(crate) fn connect_with_event_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
-    connect_inner(url, None, bounds)
-}
-
-fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> io::Result<PgBackends> {
+fn connect_inner(
+    url: &str,
+    object_cap: Option<u64>,
+    storage_cap: Option<u64>,
+    bounds: EventLogBounds,
+    sizes: PoolSizes,
+) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
-    let backend = PgBackend::connect(url)?;
+    let replay = crate::webhook_replay::ReplayConfig::from_env().map_err(io::Error::other)?;
+    let backend = PgBackend::connect_sized(url, sizes)?;
     spawn_prune_loop(&backend);
     // The log head at connect: this node's listener starts here, so it attempts only events committed after it
     // connected. A failed read fails the connect.
@@ -304,9 +351,9 @@ fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> 
         })?
     };
     Ok(PgBackends {
-        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
-        coordinator: Arc::new(PgCoordinator::new(backend.clone())),
-        shared: Arc::new(PgSharedState::new(backend.clone())),
+        store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
+        coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
+        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
         )))),
@@ -392,11 +439,11 @@ pub struct PgWorkerBackends {
 /// cluster-wide against the parent's data-plane writes through the same advisory locks
 /// — strictly better than the FsStore worker's per-process locks. Skips migrations
 /// (the parent applied them) and starts no prune loop / LISTEN loop.
-pub fn connect_worker(url: &str, object_cap: Option<u64>) -> io::Result<PgWorkerBackends> {
+pub fn connect_worker(url: &str, object_cap: Option<u64>, storage_cap: Option<u64>) -> io::Result<PgWorkerBackends> {
     let backend = PgBackend::connect_worker(url)?;
     Ok(PgWorkerBackends {
-        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
-        coordinator: Arc::new(PgCoordinator::new(backend)),
+        store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
+        coordinator: Arc::new(PgCoordinator::new(backend)?),
     })
 }
 
@@ -409,18 +456,30 @@ pub enum ReownConnectError {
     Io(String),
 }
 
+/// What `restactd reown` runs on: the worker backends, and the cluster's event sequence for the
+/// authorization mark an owner move records (ADR-0158 D3).
+pub struct PgReownBackends {
+    pub store: Arc<dyn crate::store::Store>,
+    pub coordinator: Arc<dyn crate::coordinator::Coordinator>,
+    /// Reads the cluster's `(epoch, high-water)`; `None` when the sequence cannot be read.
+    pub sequence: Arc<crate::replay_floor::SequenceMark>,
+}
+
 /// Connect as one more node for `restactd reown` (ADR-0131 D4): the worker connection (no
 /// migrations, small lazy pools, no prune loop and no listener), after the schema check. The
 /// command never migrates.
-pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
+pub fn connect_reown(url: &str) -> Result<PgReownBackends, ReownConnectError> {
     let clean = |e: &dyn std::fmt::Display| crate::telemetry::redact_url_in(&e.to_string(), url).into_owned();
     // The server's TLS rule and URL parsing, before anything connects.
     connect_options(url).map_err(|e| ReownConnectError::Config(clean(&e)))?;
     let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
     check_schema(&backend, url)?;
-    Ok(PgWorkerBackends {
-        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
-        coordinator: Arc::new(PgCoordinator::new(backend)),
+    let seq_backend = backend.clone();
+    let coordinator = PgCoordinator::new(backend.clone()).map_err(|e| ReownConnectError::Io(e.to_string()))?;
+    Ok(PgReownBackends {
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend, None)),
+        coordinator: Arc::new(coordinator),
+        sequence: Arc::new(move || events::sequence_mark(&seq_backend)),
     })
 }
 
@@ -447,7 +506,7 @@ pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
     }
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
-        coordinator: Arc::new(PgCoordinator::new(backend)),
+        coordinator: Arc::new(PgCoordinator::new(backend)?),
     })
 }
 
@@ -500,8 +559,9 @@ const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 ///
 /// Bounds (env-tunable): `RESTACT_PG_PRUNE_INTERVAL_SECS` (default 300); idempotency
 /// keys + SETTLED operations older than `RESTACT_PG_RETENTION_SECS` (default 3600) are
-/// dropped. The event_log is not pruned here: every publish bounds it by bytes and rows
-/// (`restact_event_append`). A subscription's claim cursor is one row that lives as long as the subscription.
+/// dropped, and an `onDelete` row's read set is cleared once that old (ADR-0159). The event_log's rows are not pruned
+/// here: every publish bounds them by bytes and rows (`restact_event_append`). A subscription's claim cursor is
+/// one row that lives as long as the subscription.
 fn spawn_prune_loop(backend: &PgBackend) {
     let interval = Duration::from_secs(env_u64("RESTACT_PG_PRUNE_INTERVAL_SECS", 300).max(1));
     let retention = env_u64("RESTACT_PG_RETENTION_SECS", 3600) as i64;
@@ -548,34 +608,148 @@ fn spawn_prune_loop(backend: &PgBackend) {
     });
 }
 
-/// One leader prune tick on the held connection: idempotency keys and settled operations older than
-/// `cutoff`. The event log itself is bounded on every insert, never here, and the subscription cursors are
-/// never pruned: a cursor lives as long as its subscription.
+/// One leader prune tick on the held connection: idempotency keys, settled operations and blob pins older than
+/// `cutoff`, and the read set of every `onDelete` row that old. The event log's rows are bounded on every insert,
+/// never here, and the subscription cursors are never pruned: a cursor lives as long as its subscription.
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
-    prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
-    prune(conn, "DELETE FROM operations WHERE done AND created_at < $1", Some(cutoff)).await;
+    prune(
+        conn,
+        "DELETE FROM idempotency WHERE ck = ANY(ARRAY(\
+         SELECT ck FROM idempotency WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
+    // SKIP LOCKED: `op_create`'s eviction deletes settled rows of the same table, and the two must
+    // neither wait on nor deadlock with each other; it skips only rows an eviction is deleting.
+    prune(
+        conn,
+        "DELETE FROM operations WHERE id = ANY(ARRAY(\
+         SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
+    // The replay guard ages out on its own `retain_until` against the database's now(), so the leader's
+    // cutoff, a different quantity, never decides it. A pending row goes only once its lease has lapsed too:
+    // it is kept until its outcome, as on Mem and Fs.
+    prune(
+        conn,
+        "DELETE FROM webhook_replay WHERE id = ANY(ARRAY(\
+         SELECT id FROM webhook_replay WHERE retain_until < extract(epoch FROM now())::bigint \
+         AND (state = 'accepted' OR COALESCE(lapse_at < now(), true)) \
+         AND $1::bigint IS NOT NULL LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
+    // The set is needed only until every node has drained its row; a row past the window keeps its place
+    // in the log and loses the set (a late reader withholds it). SKIP LOCKED, so a tick never waits on an
+    // append or a reader.
+    prune(
+        conn,
+        "UPDATE event_log SET pre_delete_read = NULL WHERE seq = ANY(ARRAY(\
+         SELECT seq FROM event_log WHERE pre_delete_read IS NOT NULL AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
+    // A pin outlives its holder when the node died or the release failed. An expired pin goes, and the blob it kept is
+    // reclaimed if nothing else holds it; a commit that arrives later is refused (blob gone), never
+    // left dangling.
+    // The pins and the reclaim are one transaction, so a leader that dies or errs between them leaves the pins
+    // for the next tick rather than an unpinned blob.
+    match prune_expired_pins(conn, cutoff).await {
+        Ok(Some(freed)) => crate::telemetry::facade::record_blob_reclaimed(
+            "pg",
+            crate::telemetry::facade::BlobReclaimPath::PinExpiry,
+            &freed,
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            target: crate::telemetry::facade::TARGET_STORE_PG,
+            "{} expire_failed sql=\"expire blob pins\" err={e}",
+            crate::telemetry::facade::LOG_PG_PRUNE
+        ),
+    }
 }
 
-/// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
-/// failure rather than aborting the loop.
+/// Delete the expired pins and reclaim what they kept in one transaction. `None` is a test kill point
+/// ending the tick with the transaction open.
+async fn prune_expired_pins(
+    conn: &mut sqlx::PgConnection,
+    cutoff: i64,
+) -> Result<Option<crate::store::Reclaimed>, sqlx::Error> {
+    let sel = store::PinSelector::Expired { cutoff };
+    let seen = store::pinned_shas(&mut *conn, &sel).await?;
+    if seen.is_empty() {
+        return Ok(Some(crate::store::Reclaimed::default()));
+    }
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let shas = store::delete_pins_in(&mut tx, &sel, &seen).await?;
+    #[cfg(test)]
+    if prune_kill_point(&mut tx).await {
+        return Ok(None);
+    }
+    let freed = store::reclaim_unheld_blobs_in(&mut tx, shas).await?;
+    tx.commit().await?;
+    Ok(Some(freed))
+}
+
+/// The next `prune_tick` run on the connection with this backend pid ends after its expired pins are
+/// deleted, as a SIGKILL would, once the closure has run (test-only). Keyed by pid so another test's
+/// tick never takes it.
+#[cfg(test)]
+pub(crate) static PRUNE_KILL: PruneKillSlot = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+type PruneKillSlot = std::sync::Mutex<Option<(i32, Box<dyn FnOnce() + Send>)>>;
+
+#[cfg(test)]
+async fn prune_kill_point(conn: &mut sqlx::PgConnection) -> bool {
+    let Ok(pid) = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *conn).await else {
+        return false;
+    };
+    let armed = {
+        let mut g = PRUNE_KILL.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(p, _)| *p == pid) { g.take() } else { None }
+    };
+    match armed {
+        Some((_, kill)) => {
+            kill();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Rows per prune statement: each batch is its own transaction, so it stays far under
+/// `statement_timeout` and holds its rows only briefly.
+pub(crate) const PRUNE_BATCH: i64 = 1000;
+
+/// Batches per table per tick, so one tick is bounded (1000 x PRUNE_BATCH = 1M rows); a larger
+/// backlog drains over the following ticks.
+const PRUNE_MAX_BATCHES: usize = 1000;
+
+/// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size) on the leader's held connection
+/// until a batch comes up short, the per-tick cap is hit, or one fails; a failure is logged, not
+/// propagated. A short batch can mean rows another statement holds were skipped; the next tick takes them.
 ///
 /// `sql` is `&'static str` deliberately, not `&str`: sqlx 0.9's `SqlSafeStr` bound
 /// admits only literal SQL unless the caller wraps the string in `AssertSqlSafe`.
 /// Every call site above passes a literal, so taking `&'static str` here satisfies
-/// the bound WITHOUT asserting anything — and it keeps a future caller from
-/// handing this helper a runtime-built string without noticing.
-async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: Option<i64>) {
-    let q = sqlx::query(sql);
-    let q = match bound {
-        Some(b) => q.bind(b),
-        None => q,
-    };
-    if let Err(e) = q.execute(&mut *conn).await {
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_STORE_PG,
-            "{} delete_failed sql={sql:?} err={e}",
-            crate::telemetry::facade::LOG_PG_PRUNE
-        );
+/// the bound WITHOUT asserting anything, and keeps a future caller from handing this
+/// helper a runtime-built string without noticing.
+async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, cutoff: i64) {
+    for _ in 0..PRUNE_MAX_BATCHES {
+        match sqlx::query(sql).bind(cutoff).bind(PRUNE_BATCH).execute(&mut *conn).await {
+            Ok(done) if (done.rows_affected() as i64) < PRUNE_BATCH => return,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "{} delete_failed sql={sql:?} err={e}",
+                    crate::telemetry::facade::LOG_PG_PRUNE
+                );
+                return;
+            }
+        }
     }
 }
 
@@ -694,7 +868,7 @@ fn plaintext_optout() -> io::Result<bool> {
 }
 
 /// Parse the DSN and apply the host connection policy (ADR-0050): fail-safe TLS — no
-/// SILENT plaintext downgrade — plus a server-side `statement_timeout`.
+/// SILENT plaintext downgrade — plus a server-side `statement_timeout` and a `READ COMMITTED` pin.
 ///
 /// TLS (review SEC-H1): cluster state (object data, the `$owner`/`$policy` ACL fields,
 /// idempotency results) crosses this link, so we never transmit it in plaintext by
@@ -708,6 +882,12 @@ fn plaintext_optout() -> io::Result<bool> {
 /// `statement_timeout` (review SEC-H2/P-H5) bounds any single statement — a stuck body
 /// write OR an advisory-lock acquire waiting too long on a contended key — so a wedged
 /// operation can't pin a connection or stall a hot key cluster-wide forever.
+///
+/// Every connection runs `READ COMMITTED`, whatever the database or role defaults to: a
+/// transaction that waited on an advisory lock must see the rows committed while it waited
+/// (the per-owner operation cap, the grants paths), and a snapshot taken at the first
+/// statement would hide them. The pin is a startup parameter, so it holds for every pool
+/// and for the isolation worker, and `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` drops only the timeout.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     let allow_plaintext = plaintext_optout()?;
     let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
@@ -729,12 +909,27 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
              certificate; use sslmode=verify-full with a CA for MITM protection"
         );
     }
+    opts = opts.options([("default_transaction_isolation", "read committed".to_string())]);
     let stmt_ms = env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000);
     if stmt_ms > 0 {
         opts = opts.options([("statement_timeout", stmt_ms.to_string())]);
     }
     Ok(opts)
 }
+
+// The contract compares the budget's constants, which clippy reads as constant assertions.
+#[cfg(test)]
+#[allow(clippy::assertions_on_constants)]
+mod budget_tests;
+
+#[cfg(test)]
+mod webhook_replay_tests;
+
+#[cfg(test)]
+mod webhook_account_tests;
+
+#[cfg(test)]
+pub(crate) mod identity_key_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -772,13 +967,6 @@ pub(crate) mod tests {
                 None => std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT"),
             }
         }
-    }
-
-    /// Connect a test backend under `ENV_LOCK`, so the connect never reads
-    /// `RESTACT_PG_ALLOW_PLAINTEXT` while a `connect_options` test is editing it.
-    pub(crate) fn connect_serialized(url: &str) -> io::Result<super::PgBackends> {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        super::connect(url)
     }
 
     /// SEC-H1 regression guard: without the opt-out, the downgradeable TLS modes are
@@ -869,6 +1057,35 @@ pub(crate) mod tests {
         let o = connect_options("postgres://u:p@h/db").expect("opt-out permits");
         assert!(matches!(o.get_ssl_mode(), PgSslMode::Prefer));
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+    }
+
+    /// #1110: every connection carries `default_transaction_isolation=read committed` in its startup
+    /// options next to `statement_timeout`, and the pin survives `RESTACT_PG_STATEMENT_TIMEOUT_MS=0`
+    /// (which drops only the timeout). Kills: an options set that leaves the isolation to the server.
+    #[test]
+    fn connect_options_pin_read_committed_beside_statement_timeout() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        let saved = std::env::var_os("RESTACT_PG_STATEMENT_TIMEOUT_MS");
+        std::env::remove_var("RESTACT_PG_STATEMENT_TIMEOUT_MS");
+        let both = connect_options("postgres://u:p@h/db").expect("options").get_options().map(str::to_string);
+        std::env::set_var("RESTACT_PG_STATEMENT_TIMEOUT_MS", "0");
+        let pin_only = connect_options("postgres://u:p@h/db").expect("options").get_options().map(str::to_string);
+        match saved {
+            Some(v) => std::env::set_var("RESTACT_PG_STATEMENT_TIMEOUT_MS", v),
+            None => std::env::remove_var("RESTACT_PG_STATEMENT_TIMEOUT_MS"),
+        }
+        // Release the env lock before asserting, so a red assertion cannot poison it for the other tests.
+        drop(_restore);
+        drop(_g);
+        let both = both.expect("startup options are set");
+        assert!(both.contains("statement_timeout=30000"), "{both}");
+        // sqlx backslash-escapes the space in the value.
+        let pin = r"default_transaction_isolation=read\ committed";
+        assert!(both.contains(pin), "{both}");
+        let pin_only = pin_only.expect("the pin is set even with no statement timeout");
+        assert!(pin_only.contains(pin) && !pin_only.contains("statement_timeout"), "{pin_only}");
     }
 
     /// restact#416: `RESTACT_PG_ALLOW_PLAINTEXT` is parsed, not merely present.

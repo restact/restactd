@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0120 — Event and hook integrity (restact#311, restact#307, restact#310)
 
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): the `onDelete` hook gate (D8) admits the registrant against the read set carried with the delete, not a live walk of the anchors after unlock.
+
 Driven by restact#311 and restact#307 (ADR-0110 residuals 5 and 4) and by restact#310 (residual 7).
 The direction: options (b) and (c) of #311, the hook skip of #307, and #310's single draft-wide
 rule. Accepted 2026-10-18, with the five rulings recorded under Rulings. Amends ADR-0039 (hooks

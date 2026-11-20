@@ -34,8 +34,8 @@ orchestrator does Fable-grade design judgment itself rather than by model overri
   never exceeds the caller's authority. A design that weakens an invariant in `CLAUDE.md` must say
   so explicitly and justify it — never weaken one silently.
 - **The standard is not changed silently.** A change to normative behaviour — the Internet-Draft
-  (`restact-specs/draft-byrd-restact-protocol-00.md`), the WIT package (`wit/`), the x-restact schema
-  (`openapi/`) or a registry (`restact-specs/registries/`) — is called out as a spec change requiring
+  (`restact/draft-byrd-restact-protocol-00.md`), the WIT package (`wit/`), the x-restact schema
+  (`openapi/`) or a registry (`restact/registries/`) — is called out as a spec change requiring
   a maintainer's approval. The WIT package is frozen (ADR-0116): `wit/world.wit` is not edited, any change to `wit/` needs a maintainer's approval, and a breaking change needs a new package version; new capabilities are additive in the same package behind their own feature token, as one coordinated change set.
 - **New features are optional and discovery-gated** — a `service.features` token, a `501` when
   absent, conformance checks gated on the token. Design the off-switch and the absent-host
@@ -70,7 +70,7 @@ orchestrator does Fable-grade design judgment itself rather than by model overri
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
   `.superpowers/`, and returns build-artifact hits as noise.
-- Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `restact/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up

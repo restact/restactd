@@ -11,10 +11,14 @@
 #   a tampered runner: `javascript: off` and a JavaScript deploy gets 415;
 #   RESTACT_DATABASE_URL: slim refuses naming restactd-full, full tries to connect (the driver is in);
 #   slim on Linux: ldd lists no libpq or ssl; the conformance tarball passes in-process and under
-#   RESTACT_ISOLATION=process.
-# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`.
+#   RESTACT_ISOLATION=process, where RESTACT_WORKER_CONFINEMENT is the caller's value if set, else `off` on macOS (no Landlock)
+#   and the host default (`required`) on Linux (lib/confinement-default.sh).
+# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`; a `X.Y.Z-nightly.D[.N]` one
+# reports X.Y.Z, the crate version it was stamped with.
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
 set -u
+# Every $0 lookup stays above the first cd: build-target.sh runs this by a relative path.
+. "$(dirname "$0")/../lib/confinement-default.sh" || { echo "smoke: cannot source lib/confinement-default.sh" >&2; exit 2; }
 
 usage() { echo "usage: smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [<conformance tarball>]" >&2; exit 2; }
 tarball=""; conf=""; flavour=""; want_commit=""
@@ -34,6 +38,9 @@ command -v python3 >/dev/null 2>&1 || { echo "smoke: python3 is required" >&2; e
 
 # The suite's own environment must not leak into the host under test.
 PORT="${RESTACT_TEST_PORT:-9351}"
+# Only the process-isolation boot gets a confinement value (an explicit one wins, else the shared per-OS rule), so every other
+# boot stays pristine; macOS has no Landlock and `required` would refuse to start there.
+iso_conf="$(confinement_value "$(uname -s)" "${RESTACT_WORKER_CONFINEMENT:-}")"
 for v in $(env | sed -n 's/^\(RESTACT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 BASE="http://127.0.0.1:$PORT"
 
@@ -75,7 +82,9 @@ vline="$("$bin" --version 2>&1)"
 echo "version line: $vline"
 vtok="$(printf '%s\n' "$vline" | awk '{print $2}')"
 want_tok="$version"
+nightly_re='^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
 case "$version" in *-dev) want_tok=dev ;; esac
+if [[ "$version" =~ $nightly_re ]]; then want_tok="${version%%-nightly.*}"; fi
 if [ "$vtok" = "$want_tok" ]; then ok "version token is $want_tok"; else bad "version token '$vtok' differs from the tarball's $version (want $want_tok)"; fi
 got_commit="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^commit=//p')"
 case "$version" in
@@ -207,7 +216,9 @@ if [ -n "$conf" ]; then
         stop_host
       }
       run_conf in-process
-      run_conf process-isolation RESTACT_ISOLATION=process RESTACT_POLICY_INHERITANCE=1
+      echo "smoke: process-isolation leg: RESTACT_WORKER_CONFINEMENT=${iso_conf:-(unset: the host default, required)}"
+      # shellcheck disable=SC2086 # iso_conf is empty or one VAR=value word
+      run_conf process-isolation RESTACT_ISOLATION=process RESTACT_POLICY_INHERITANCE=1 ${iso_conf:+RESTACT_WORKER_CONFINEMENT=$iso_conf}
     else
       bad "$ctop has no executable bin/restact-conformance"
     fi

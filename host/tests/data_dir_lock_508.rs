@@ -2,8 +2,8 @@
 //! real `restactd` binary (the `support/bound_port.rs` way, `RESTACT_BIND=127.0.0.1:0`, port read
 //! off the boot line) and watches `<data-dir>/locks/data-dir.lock`.
 //!
-//! Cases are numbered 1 to 8. Case 4: a process-isolation worker outlives a SIGKILLed parent
-//! and keeps the directory locked. Case 8 (the injected lock probe) is `src/datadir_lock/tests.rs`.
+//! Cases are numbered 1 to 8. Case 4: a process-isolation worker holds no descriptor for the lock and dies
+//! with its parent, so a SIGKILLed parent frees the directory within seconds. Case 8 (the injected lock probe) is `src/datadir_lock/tests.rs`.
 //!
 //! Needs the JS runner for cases 3 and 4 (`RESTACT_REQUIRE_JS=1` turns a missing runner into a
 //! failure). Run: `cargo test -p restactd --test data_dir_lock_508`.
@@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
+// Workers are confined by default under isolation; these cases test the lock, not Landlock, so a kernel without it
+// must still run them.
+const CONFINE_BEST_EFFORT: (&str, &str) = ("RESTACT_WORKER_CONFINEMENT", "best-effort");
 const INPROC: &[(&str, &str)] = &[];
 
 fn js_runner_path() -> Option<PathBuf> {
@@ -442,8 +445,7 @@ fn case2_stale_text_after_a_crash_does_not_block_and_is_rewritten() {
 
 // ---- case 3 ---------------------------------------------------------------------------------
 
-/// No self-deadlock: under process isolation the worker inherits the lock, never contends for
-/// it, and a verb that writes an object succeeds. The workers do not rewrite the holder text.
+/// No self-deadlock: under process isolation the worker never holds or contends for the lock, and a verb that writes an object succeeds. The workers do not rewrite the holder text.
 #[test]
 fn case3_process_isolation_verb_writes_object_and_workers_leave_holder_alone() {
     let runner = require_js_runner!();
@@ -505,12 +507,12 @@ fn fd_holders(path: &Path) -> Vec<String> {
     out
 }
 
-/// Whether any thread of `pid` is running or runnable (state R).
-fn has_running_thread(pid: u32) -> bool {
+/// Whether a thread of `pid` other than its main one is running or runnable (state R).
+fn has_running_extra_thread(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return false;
     };
-    tasks.flatten().any(|t| {
+    tasks.flatten().filter(|t| t.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) != Some(pid)).any(|t| {
         std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| {
             s.rsplit_once(')')
                 .and_then(|(_, rest)| rest.trim_start().chars().next())
@@ -523,117 +525,84 @@ fn is_alive(pid: u32) -> bool {
     matches!(ppid_and_state(pid), Some((_, st)) if st != 'Z')
 }
 
-/// Every worker child of `parent`. A host can have more than one (the spinning call's worker,
-/// and any other that has not exited yet), and each inherits the data-directory lock.
-fn workers_of(parent: u32) -> Vec<u32> {
-    let mut out = Vec::new();
+/// Workers are children of the host: every child is a worker here (compile children are grandchildren), and
+/// `stat` stays readable whatever a worker does to its dumpable bit.
+fn children_of(parent: u32) -> Vec<u32> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
-        return out;
+        return Vec::new();
     };
-    for e in dir.flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if ppid_and_state(pid).is_some_and(|(pp, _)| pp == parent) {
-            let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-            if env.windows(15).any(|w| w == b"RESTACT_WORKER=") {
-                out.push(pid);
-            }
-        }
-    }
-    out
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()))
+        .filter(|&pid| ppid_and_state(pid).is_some_and(|(pp, _)| pp == parent))
+        .collect()
 }
 
-/// A worker keeps the lock past its parent. A verb spins until its wall budget; the parent is
-/// SIGKILLed mid-call; a second host is refused while the worker lives and boots once it has
-/// exited. Timing comes from the worker's pid, not sleeps.
+/// Boots a host with a verb that spins to its wall budget and waits until a worker is running it. `dumpable` opts
+/// the server and its workers out of non-dumpability, which a test needs to read their `/proc/<pid>/fd`; the
+/// `stat` files this helper waits on stay readable either way.
+fn host_with_a_spinning_worker(d: &Path, runner: &Path, dumpable: bool) -> (Host, Vec<u32>) {
+    let mut env = vec![("RESTACT_ISOLATION", "process"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()), CONFINE_BEST_EFFORT];
+    if dumpable {
+        env.push(("RESTACT_PARENT_DUMPABLE", "1"));
+    }
+    let a = boot(d, &env);
+    assert_eq!(a.deploy_js_with_fuel("spin/1:burn", 15000, 100_000_000_000, "function invoke(i){ while(true){} }"), 201);
+    let url = format!("{}/v1/spin/1:burn", a.base);
+    std::thread::spawn(move || {
+        let _ = http().post(&url).config().timeout_global(Some(Duration::from_secs(60))).build().send("x");
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let w = children_of(a.pid());
+        if w.iter().any(|&p| has_running_extra_thread(p)) {
+            return (a, w);
+        }
+        assert!(Instant::now() < deadline, "no worker child of {} appeared; stderr:\n{}", a.pid(), a.stderr());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A worker holds no descriptor for the lock: Landlock does not mediate an open descriptor, so an escaped worker
+/// holding one could `flock(LOCK_UN)` it or rewrite the holder text. The parent still holds it (the control).
 #[test]
-fn case4_worker_keeps_the_lock_past_a_killed_parent() {
+fn case4_a_worker_holds_no_descriptor_for_the_data_dir_lock() {
+    let runner = require_js_runner!();
+    let d = private_tempdir::private_tempdir();
+    let (a, workers) = host_with_a_spinning_worker(d.path(), &runner, true);
+    let lock = std::fs::canonicalize(lock_path(d.path())).unwrap();
+    let holders_of = |pid: u32| -> Vec<std::path::PathBuf> {
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap_or_else(|e| panic!("cannot inspect the descriptors of {pid}: {e}"));
+        fds.flatten().filter_map(|fd| std::fs::read_link(fd.path()).ok()).filter(|t| *t == lock).collect()
+    };
+    assert!(!holders_of(a.pid()).is_empty(), "control: the server holds the lock descriptor");
+    for w in workers {
+        assert!(is_alive(w), "worker {w} vanished before it could be inspected");
+        assert!(holders_of(w).is_empty(), "worker {w} holds a descriptor for {}: {:?}", lock.display(), fd_holders(&lock));
+    }
+}
+
+/// Every worker dies with its parent, so a crashed server frees the data directory within seconds instead of
+/// after the verb's wall budget (15 s here), and a new host takes it.
+#[test]
+fn case4_workers_die_with_a_killed_parent_and_a_new_host_takes_the_directory() {
     let runner = require_js_runner!();
     let d = private_tempdir::private_tempdir();
     let env = [
         ("RESTACT_ISOLATION", "process"),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
+        CONFINE_BEST_EFFORT,
     ];
-    let mut a = boot(d.path(), &env);
-    assert_eq!(
-        a.deploy_js_with_fuel(
-            "spin/1:burn",
-            15000,
-            100_000_000_000,
-            "function invoke(i){ while(true){} }"
-        ),
-        201
-    );
-
-    let url = format!("{}/v1/spin/1:burn", a.base);
-    std::thread::spawn(move || {
-        let _ = http()
-            .post(&url)
-            .config()
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build()
-            .send("x");
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    // Wait for the spinning worker (one of its threads running, state R; the guest may spin on a
-    // thread other than the main one), then take every worker the parent has, so the wait below
-    // covers whichever of them still holds the lock.
-    let workers = loop {
-        let w = workers_of(a.pid());
-        if w.iter().any(|&p| has_running_thread(p)) {
-            break w;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no worker child of {} appeared; stderr:\n{}",
-            a.pid(),
-            a.stderr()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let (mut a, workers) = host_with_a_spinning_worker(d.path(), &runner, false);
     a.crash_and_wait();
-    assert!(
-        workers.iter().any(|&w| is_alive(w)),
-        "precondition: a worker of {workers:?} must outlive the SIGKILLed parent"
-    );
-
-    expect_refused(
-        d.path(),
-        &env,
-        "second host while a worker of the dead parent still runs",
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let killed = Instant::now();
+    let deadline = killed + Duration::from_secs(5);
     while workers.iter().any(|&w| is_alive(w)) {
         assert!(
             Instant::now() < deadline,
-            "a worker of {workers:?} never exited (wall budget is 15 s)"
+            "workers {:?} outlived the SIGKILLed parent by more than 5 s: a worker must die with its parent",
+            workers.iter().filter(|&&w| is_alive(w)).collect::<Vec<_>>()
         );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // The workers are gone; wait for the flock itself to come free (an fd scan can see a holder the
-    // kernel has already released), and name the descriptor holders if it never does.
-    let lock = lock_path(d.path());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let f = std::fs::File::open(&lock).expect("open the lock file");
-        match f.try_lock() {
-            Ok(()) => {
-                drop(f);
-                break;
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(e) => panic!("probing the data-dir flock: {e}"),
-        }
-        drop(f);
-        assert!(
-            Instant::now() < deadline,
-            "the flock is still held 30 s after the workers {workers:?} exited: {:?}",
-            fd_holders(&lock)
-        );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
     let b = boot(d.path(), &env);
     assert_server_holder(d.path(), b.pid());
@@ -819,13 +788,13 @@ fn is_root() -> bool {
 /// `datadir_lock/tests.rs` pins the host's text to this literal.
 const CANNOT_LOCK_PREFIX: &str = "cannot lock data directory";
 
-/// Deploy a JS verb, retrying a 408 (a loaded machine can trip the short request timeout the
-/// test sets for the later invoke). Any other status is returned at once.
+/// Deploy a JS verb, retrying a 408 or 504 (a loaded machine can trip the short request timeout the
+/// test sets for the later invoke, as the body cut or the outer deadline). Any other status is returned at once.
 fn deploy_js_retry(h: &Host, verb: &str, wall_ms: u32, fuel: u64, src: &str) -> u16 {
     let mut code = 0;
     for _ in 0..6 {
         code = h.deploy_js_with_fuel(verb, wall_ms, fuel, src);
-        if code != 408 {
+        if code != 408 && code != 504 {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -855,7 +824,7 @@ fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
         201
     );
     let (code, _) = a.post("/v1/spin/1:burn", "x");
-    assert_eq!(code, 408, "precondition: the request must time out while the verb keeps running");
+    assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
     a.sigterm();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -919,7 +888,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         201
     );
     let (code, _) = a.post("/v1/spin/1:burn", "x");
-    assert_eq!(code, 408, "precondition: the request must time out while the verb keeps running");
+    assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
     drop(out); // the reader is gone: the host's next println! panics
     a.sigterm();

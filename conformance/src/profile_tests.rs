@@ -19,16 +19,18 @@
 //! * `fn skips_for_token(profile: Profile, token: &str, advertised: &HashSet<String>) -> bool`:
 //!   whether a check gated on `token` is skipped as unadvertised (today: `!advertised.contains`).
 //! * `enum Profile { Full, Core }` (`Copy`, `PartialEq`, `Debug`), `Profile::includes(self, id)`,
-//!   and `fn parse_args(args: &[String]) -> Result<Profile, String>` (argv without the program
-//!   name): no args is `Full`; `--profile core` is `Core`; an unknown profile value, a missing
-//!   value or an unknown flag is an `Err` that names the offending text.
+//!   and `fn parse_args(args: &[String]) -> Result<(Profile, Format), String>` (argv without the
+//!   program name): no args is `(Full, Text)`; `--profile core` is `Core`; `--format json` is
+//!   `Json` (#1447); an unknown profile or format value, a missing value or an unknown flag is an
+//!   `Err` that names the offending text.
 //!
-//! The headings below were generated once from the split drafts at stackumi/restact-specs commit
-//! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
+//! The headings below were generated once from the split drafts at stackumi/restact commit
+//! 255a0e9: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
-//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document.
+//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
+//! later is added here with the check that maps to it.
 
-use crate::{check_doc, check_label, missing_core_tokens, parse_args, skips_for_token, Doc, Profile, CHECK_DOCS, CORE_TOKENS};
+use crate::{check_doc, check_label, colour, missing_core_tokens, parse_args, skips_for_token, Doc, Format, Profile, CHECK_DOCS, CORE_TOKENS};
 use std::collections::HashSet;
 
 const SPEC_HEADINGS: &[(&str, &[&str])] = &[
@@ -40,6 +42,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Protocol Overview",
         "Conformance and Feature Discovery",
         "Extension specifications",
+        "Base URL",
         "Addressing",
         "Grammar",
         "The three addressing forms",
@@ -88,6 +91,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Refusing a caller who may not read",
         "Active Properties (Accessor Verbs)",
         "Declared Data Properties",
+        "Binary values",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -99,6 +103,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "The read set of an invocation",
         "Delivering events to clients (SSE)",
         "Verb subscriptions",
+        "Registration resources",
+        "Firing outcomes",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -138,6 +144,30 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Security Considerations",
         "IANA Considerations",
     ]),
+    ("http-verbs", &[
+        "Introduction",
+        "Relationship to REST:ACT",
+        "Terminology",
+        "Feature tokens and absent servers",
+        "The guest contract",
+        "Deployment parameters",
+        "Request access",
+        "Response control",
+        "Status",
+        "Response header fields",
+        "The Location field",
+        "Content type and body",
+        "Caching and validators",
+        "The commit predicate",
+        "Other entries",
+        "Which rules are fixed",
+        "Discovery",
+        "Codes",
+        "Scheme rules",
+        "Security Considerations",
+        "IANA Considerations",
+        "Reference-host defaults (informative)",
+    ]),
 ];
 
 /// Every check id the runner registered before RD2 (the `r.run`/`r.run_cond`/`r.skip`/`r.fail`
@@ -152,6 +182,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/ASYNC-OWNER",
     "AUTHZ/BADTOKEN-401",
     "AUTHZ/BORN-PRIVATE",
+    "AUTHZ/CAS-NONREADER",
     "AUTHZ/CASCADE-FAILCLOSED",
     "AUTHZ/COND-VERB-AUTHZ-FIRST",
     "AUTHZ/COND-VERB-CODE",
@@ -198,6 +229,7 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/KEEP-ON-REPLACE",
     "AUTHZ/OBJLIST-FILTER",
     "AUTHZ/OBJLIST-PREFIX",
+    "AUTHZ/NONREADER-PRECONDITION",
     "AUTHZ/OBJPOL-ENFORCE",
     "AUTHZ/OTHER-403",
     "AUTHZ/OWNER-01",
@@ -205,6 +237,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/OWNER-FIXED-OBJ",
     "AUTHZ/OWNER-FIXED-VERB",
     "AUTHZ/OWNER-GIVER-CODE",
+    "AUTHZ/POLICY-OWNER-ONLY",
+    "AUTHZ/POLICY-READBACK-OWNER",
     "AUTHZ/PY-COMPOSE-CALLER",
     "AUTHZ/PY-OTHER-403",
     "AUTHZ/READERS-COMPOSE",
@@ -225,19 +259,30 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/VND-EXEC",
     "AUTHZ/VND-EXEC-COMPOSE",
     "AUTHZ/VND-HIDDEN",
+    "COMPOSE/CALLS-COMMA",
+    "COMPOSE/EDGE-KIND",
     "COMPOSE/PATTERN-RAO",
     "CONS/ATOMIC-DISCARD",
     "CORE/ADDR-01",
     "CORE/ADDR-02",
+    "CORE/ADDR-03",
+    "CORE/ADDR-04",
+    "CORE/ADDR-05",
+    "CORE/BASE-01",
+    "CORE/BASE-02",
+    "CORE/BASE-03",
+    "CORE/BASE-04",
     "CORE/CONS-01",
     "CORE/DISC-01",
     "CORE/DISC-02",
     "CORE/DISC-03",
     "CORE/DISC-04",
     "CORE/ERR-01",
+    "CORE/FNCOND-01",
     "CORE/LIM-01",
     "CORE/LIM-02",
     "CORE/LIM-04",
+    "CORE/LIM-05",
     "CORE/METH-01",
     "CORE/METH-02",
     "CORE/METH-03",
@@ -255,6 +300,9 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/RES-03",
     "CORE/RES-04",
     "CORE/RES-05",
+    "CORE/RESERVED-DELEG-AUD-01",
+    "CORE/RESERVED-READSET-01",
+    "DISC/IDENTITY-CONSISTENCY",
     "DISC/REFERENCE-DEPLOYMENT",
     "DISC/VERB-SUB-READ-GATE",
     "DISCOVERY/BADTOKEN-401",
@@ -267,6 +315,20 @@ const LEGACY_IDS: &[&str] = &[
     "IDENT/GROUPS",
     "IDENT/INVOKER",
     "IDENT/INVOKER-PY",
+    "IDENT/CLAIM-SUB",
+    "IDENT/CLAIM-SUB-PY",
+    "IDENT/INVOKER-PAIRWISE",
+    "IDENT/INVOKER-PAIRWISE-PY",
+    "IDENT/PAIRWISE",
+    "IDENT/PAIRWISE-PY",
+    "IDENT/REAL",
+    "IDENT/REAL-PY",
+    "IDENT/REQUIRES-REAL",
+    "IDENT/REQUIRES-REAL-PY",
+    "IDENT/SUBJECT-KIND",
+    "IDENT/SUBJECT-KIND-PY",
+    "OBJ/SET-SUBJECT",
+    "OBJ/SET-SUBJECT-PY",
     "OPENAPI/FILTERED",
     "OPT/ACCESSOR-CREATE",
     "OPT/ACCESSOR-FALLBACK",
@@ -298,6 +360,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/COND-01",
     "OPT/COND-02",
     "OPT/COND-03",
+    "OPT/ETAG-POLICY-01",
+    "OPT/ETAG-POLICY-02",
+    "OPT/ETAG-POLICY-03",
+    "OPT/ETAG-POLICY-BIN",
     "OPT/BINARY-01",
     "OPT/BINARY-02",
     "OPT/BINARY-03",
@@ -318,20 +384,52 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DATAPROP-NARROW-01",
     "OPT/DATAPROP-NARROW-02",
     "OPT/DATAPROP-NARROW-03",
+    "OPT/EVENT-BINARY",
     "OPT/EVENT-GAP-FRAME",
     "OPT/EVENT-GAP-SIGNAL",
     "OPT/EVENT-NAME-RULE",
+    "OPT/EVENT-ONDELETE-SUBTREE-GATE",
+    "OPT/EVENT-ONDELETE-TOPIC-GATE",
     "OPT/EVENT-PAYLOAD-OBJECT",
     "OPT/EVENT-PUBLISH",
     "OPT/EVENT-PUBLISHER-ESCAPE",
     "OPT/EVENT-PUBLISHER-SSE",
     "OPT/EVENT-PUBLISHER-VERB-SSE",
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
+    "OPT/FNCOND-ACCESSOR-01",
+    "OPT/HOOK-BINARY",
     "OPT/HOOK-NO-FAIL-TRIGGER",
     "OPT/HOOK-ONCREATE",
     "OPT/HOOK-READ-GATE",
     "OPT/HOOKNAME-01",
+    "OPT/HTTPV-ABSENT",
+    "OPT/HTTPV-ASYNC",
+    "OPT/HTTPV-CACHING",
+    "OPT/HTTPV-COMMIT",
+    "OPT/HTTPV-COMPOSE",
+    "OPT/HTTPV-CONTENT-TYPE",
+    "OPT/HTTPV-DEPLOY-PARAMS",
+    "OPT/HTTPV-DISCOVERY-SERVICE",
+    "OPT/HTTPV-DISCOVERY-VERB",
+    "OPT/HTTPV-GUEST-DECL",
+    "OPT/HTTPV-HEADERS",
+    "OPT/HTTPV-IDEMPOTENCY",
+    "OPT/HTTPV-LOCATION",
+    "OPT/HTTPV-LOCATION-GRANT",
+    "OPT/HTTPV-MCP-BINARY",
+    "OPT/HTTPV-MCP-RESPONSE",
+    "OPT/HTTPV-REQUEST-ACCESS",
+    "OPT/HTTPV-REQUEST-FRAMES",
+    "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS",
+    "OPT/HTTPV-SETTER-STICKY",
+    "OPT/HTTPV-STATUS-BASELINE",
+    "OPT/HTTPV-STATUS-REFUSED",
+    "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-SLACK",
+    "OPT/WEBHOOK-STANDARD",
+    "OPT/WEBHOOK-STRIPE",
     "OPT/JS-COMPOSE-DENY",
     "OPT/JS-OBJECT-DENY",
     "OPT/LIM-03",
@@ -357,6 +455,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PRODUCES-01",
     "OPT/PROPDEF-01",
     "OPT/PROPDEF-02",
+    "OPT/PROPDEF-03",
     "OPT/PUTNULL-01",
     "OPT/PUTNULL-02",
     "OPT/PUTNULL-03",
@@ -366,6 +465,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PY-COMPOSE-DENY",
     "OPT/PY-OBJECT-DENY",
     "OPT/QINPUT-ACCESSOR-01",
+    "OPT/REQUIRES-01",
     "OPT/TYPED-01",
     "OPT/TYPED-02",
     "OPT/TYPED-03",
@@ -381,7 +481,9 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/VND-07",
     "OPT/VND-08",
     "REC/IDEM-01",
+    "REG/OUTCOMES",
     "REG/SCHEDULE-CRUD",
+    "REG/SCHEDULE-STRICT",
     "REG/SUBSCRIPTION-FIRES",
     "REG/SUBSCRIPTION-PUBLISHER",
     "REG/SUBSCRIPTION-PUBLISHER-HOST",
@@ -572,6 +674,9 @@ fn sections_that_moved_follow_their_new_document() {
     for (id, doc, section) in [
         ("CORE/DISC-01", Doc::Core, "Discovery"),
         ("CORE/ADDR-01", Doc::Core, "Addressing"),
+        ("CORE/ADDR-03", Doc::Core, "Grammar"),
+        ("CORE/ADDR-04", Doc::Core, "Grammar"),
+        ("CORE/ADDR-05", Doc::Core, "Grammar"),
         ("CORE/CONS-01", Doc::Core, "Consistency"),
         ("CORE/ERR-01", Doc::Core, "Errors"),
         ("OPT/OBJLIST-01", Doc::Objects, "Object collection listing"),
@@ -582,6 +687,21 @@ fn sections_that_moved_follow_their_new_document() {
     ] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (doc, section), "{id}");
+    }
+}
+
+/// The checks a base URL with a path prefix turns on are the core's, so `--profile core` runs them.
+#[test]
+fn the_base_url_checks_are_core_rows() {
+    for (id, section) in [
+        ("CORE/BASE-01", "Base URL"),
+        ("CORE/BASE-02", "Base URL"),
+        ("CORE/BASE-03", "Base URL"),
+        ("CORE/BASE-04", "Security Considerations"),
+    ] {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, section), "{id}");
+        assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
 }
 
@@ -608,19 +728,19 @@ fn the_core_profile_selects_exactly_the_core_rows() {
 /// Every document is used, so the table is not a single-document stub.
 #[test]
 fn the_table_spans_the_documents_the_checks_cover() {
-    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation] {
+    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation, Doc::HttpVerbs] {
         assert!(CHECK_DOCS.iter().any(|r| r.doc == doc), "no check is defined by {}", doc.slug());
     }
 }
 
 #[test]
 fn no_arguments_is_the_full_run() {
-    assert_eq!(parse_args(&[]), Ok(Profile::Full));
+    assert_eq!(parse_args(&[]), Ok((Profile::Full, Format::Text)));
 }
 
 #[test]
 fn profile_core_is_accepted() {
-    assert_eq!(parse_args(&args(&["--profile", "core"])), Ok(Profile::Core));
+    assert_eq!(parse_args(&args(&["--profile", "core"])), Ok((Profile::Core, Format::Text)));
 }
 
 #[test]
@@ -640,10 +760,33 @@ fn an_unknown_flag_is_rejected_and_named() {
     assert!(e.contains("--no-such-flag"), "{e}");
 }
 
+#[test]
+fn format_json_is_accepted_with_or_without_a_profile() {
+    assert_eq!(parse_args(&args(&["--format", "json"])), Ok((Profile::Full, Format::Json)));
+    assert_eq!(parse_args(&args(&["--format", "text"])), Ok((Profile::Full, Format::Text)));
+    assert_eq!(parse_args(&args(&["--format", "json", "--profile", "core"])), Ok((Profile::Core, Format::Json)));
+}
+
+#[test]
+fn an_unknown_or_missing_format_is_rejected() {
+    let e = parse_args(&args(&["--format", "xml"])).expect_err("an unknown format is a usage error");
+    assert!(e.contains("xml"), "the error names the bad format: {e}");
+    assert!(parse_args(&args(&["--format"])).is_err());
+}
+
+#[test]
+fn the_table_is_coloured_only_on_a_terminal_without_no_color() {
+    use std::ffi::OsStr;
+    assert!(!colour(false, None), "a pipe gets no colour");
+    assert!(colour(true, None), "a terminal gets colour");
+    assert!(colour(true, Some(OsStr::new(""))), "an empty NO_COLOR is unset (no-color.org)");
+    assert!(!colour(true, Some(OsStr::new("1"))), "a set NO_COLOR turns colour off");
+}
+
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// stackumi/restact-specs commit 255a0e9. `code-management` and `verb-reference-deployment` await a
+/// stackumi/restact commit 255a0e9. `code-management` and `verb-reference-deployment` await a
 /// maintainer's ruling; `data-plane` and `composition` are unruled. Update with that table.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 
@@ -693,12 +836,22 @@ fn the_query_input_checks_are_core() {
     }
 }
 
+/// The reserved Read-Set headers and delegated `aud` value are core rules (Extension specifications).
+#[test]
+fn the_reserved_name_checks_are_core() {
+    for id in ["CORE/RESERVED-READSET-01", "CORE/RESERVED-DELEG-AUD-01"] {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, "Extension specifications"), "{id}");
+        assert!(Profile::Core.includes(id), "{id}");
+    }
+}
+
 /// The compute/fuel/memory/time checks are core and labelled Limits. (CORE/LIM-02 asserts a
-/// compute budget, `429 cpu-budget`; whether a wall-clock bound may satisfy it is a maintainer's
-/// ruling, so it is not pinned here.)
+/// compute budget, `429 cpu-budget`, at SHOULD: the core requires the wall-clock and memory limits
+/// and recommends a compute limit in a deterministic unit.)
 #[test]
 fn the_limit_checks_are_core_limits() {
-    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04"] {
+    for id in ["CORE/LIM-01", "CORE/LIM-02", "CORE/LIM-04", "CORE/LIM-05"] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Core, "Resource Limits"), "{id}");
     }
@@ -708,7 +861,12 @@ fn the_limit_checks_are_core_limits() {
 
 /// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
 /// The section is the feature token the check is gated on in `main.rs`.
-const RESTACTD_ROWS: [(&str, &str); 2] = [("OPT/ADMIN-RESET-01", "admin-reset"), ("OPT/OPS-LIST-01", "operations-listing")];
+const RESTACTD_ROWS: [(&str, &str); 4] = [
+    ("OPT/ADMIN-RESET-01", "admin-reset"),
+    ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
+    ("OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions"),
+    ("OPT/OPS-LIST-01", "operations-listing"),
+];
 
 #[test]
 fn the_restactd_document_has_the_slug_restactd() {
@@ -744,4 +902,121 @@ fn only_restactd_rows_are_exempt_from_the_heading_rule() {
         let heads = SPEC_HEADINGS.iter().find(|(slug, _)| *slug == r.doc.slug()).map(|(_, h)| *h).unwrap_or(&[]);
         assert!(heads.contains(&r.section), "{} / {:?} needs an exact heading of {}", r.id, r.section, r.doc.slug());
     }
+}
+
+/// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00` that
+/// states the rule it asserts.
+const HTTP_VERB_ROWS: [(&str, &str); 22] = [
+    ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
+    ("OPT/HTTPV-ASYNC", "Other entries"),
+    ("OPT/HTTPV-CACHING", "Caching and validators"),
+    ("OPT/HTTPV-COMMIT", "The commit predicate"),
+    ("OPT/HTTPV-COMPOSE", "Other entries"),
+    ("OPT/HTTPV-CONTENT-TYPE", "Content type and body"),
+    ("OPT/HTTPV-DEPLOY-PARAMS", "Deployment parameters"),
+    ("OPT/HTTPV-DISCOVERY-SERVICE", "Discovery"),
+    ("OPT/HTTPV-DISCOVERY-VERB", "Discovery"),
+    ("OPT/HTTPV-GUEST-DECL", "The guest contract"),
+    ("OPT/HTTPV-HEADERS", "Response header fields"),
+    ("OPT/HTTPV-IDEMPOTENCY", "Other entries"),
+    ("OPT/HTTPV-LOCATION", "The Location field"),
+    ("OPT/HTTPV-LOCATION-GRANT", "The Location field"),
+    ("OPT/HTTPV-MCP-BINARY", "Other entries"),
+    ("OPT/HTTPV-MCP-RESPONSE", "Other entries"),
+    ("OPT/HTTPV-REQUEST-ACCESS", "Request access"),
+    ("OPT/HTTPV-REQUEST-FRAMES", "Request access"),
+    ("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "The guest contract"),
+    ("OPT/HTTPV-SETTER-STICKY", "The guest contract"),
+    ("OPT/HTTPV-STATUS-BASELINE", "Status"),
+    ("OPT/HTTPV-STATUS-REFUSED", "Status"),
+];
+
+#[test]
+fn the_http_verb_checks_map_to_the_http_verbs_draft() {
+    assert_eq!(Doc::HttpVerbs.slug(), "http-verbs");
+    for (id, section) in HTTP_VERB_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
+        assert_eq!(check_label(id), format!("http-verbs §{section}"));
+    }
+}
+
+/// A check for an extension is registered, mapped to its document, and left out of the core profile, so a
+/// core-only server is never judged on it.
+#[test]
+fn the_http_verb_checks_are_registered_and_outside_the_core_profile() {
+    let registered = registered_ids();
+    for (id, _) in HTTP_VERB_ROWS {
+        assert!(registered.contains(id), "{id} is in the table but no check registers it");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+        assert!(Profile::Full.includes(id), "the default run runs {id}");
+    }
+    let rows: Vec<_> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::HttpVerbs).map(|r| r.id).collect();
+    for id in &rows {
+        assert!(
+            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id) || WEBHOOK_ROWS.iter().any(|(i, _)| i == id),
+            "{id} is a Doc::HttpVerbs row that this list does not pin"
+        );
+    }
+}
+
+/// Each check but the absent-token one runs under the token (`Optional("verb-http-handler")`): the run site
+/// names the token, so a server that does not advertise it skips the check with the reason. The absent-token
+/// check runs while the token is NOT advertised and skips once it is.
+#[test]
+fn the_http_verb_checks_are_gated_on_the_token() {
+    let src = runner_source();
+    for (id, _) in HTTP_VERB_ROWS {
+        let at = src.find(&format!("r.run(\"{id}\"")).or_else(|| src.find(&format!("r.run_cond(\"{id}\"")));
+        let at = at.unwrap_or_else(|| panic!("no run site for {id}"));
+        let site = &src[at..at + 160];
+        if id == "OPT/HTTPV-ABSENT" {
+            assert!(site.contains("run_cond"), "{id} runs only while the token is absent: {site}");
+            let body = &src[at..at + 600];
+            assert!(body.contains("has_token") && body.contains("is advertised"), "{id} must skip when the token is advertised");
+        } else {
+            assert!(site.contains("tok,") || site.contains("Optional(\"verb-http-handler\")"), "{id} is not gated on verb-http-handler: {site}");
+        }
+    }
+}
+
+/// The skip carries the token's name, as every gated check's does.
+#[test]
+fn a_gated_http_verb_check_skips_when_the_token_is_not_advertised() {
+    let none: HashSet<String> = HashSet::new();
+    assert!(skips_for_token(Profile::Full, "verb-http-handler", &none));
+    assert!(!skips_for_token(Profile::Full, "verb-http-handler", &feats(&["verb-http-handler"])));
+}
+
+/// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
+const WEBHOOK_ROWS: [(&str, &str); 4] = [
+    ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
+    ("OPT/WEBHOOK-SLACK", "Scheme rules"),
+    ("OPT/WEBHOOK-STANDARD", "Scheme rules"),
+    ("OPT/WEBHOOK-STRIPE", "Scheme rules"),
+];
+
+#[test]
+fn the_webhook_checks_map_to_the_http_verbs_draft_and_stay_outside_the_core_profile() {
+    let registered = registered_ids();
+    for (id, section) in WEBHOOK_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
+        assert!(registered.contains(id), "{id} is in the table but no check registers it");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+    }
+}
+
+/// Each webhook check runs under `webhook-verification`, never under the HTTP-verb token alone, so a server
+/// without webhook support skips it (or fails it when the harness requires the token).
+#[test]
+fn the_webhook_checks_are_gated_on_the_webhook_token() {
+    let src = runner_source();
+    assert!(src.contains("const WEBHOOK_TOKEN: &str = \"webhook-verification\";"));
+    for (id, _) in WEBHOOK_ROWS {
+        let at = src.find(&format!("r.run(\"{id}\"")).unwrap_or_else(|| panic!("no run site for {id}"));
+        let site = &src[at..at + 120];
+        assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
+    }
+    assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
 }

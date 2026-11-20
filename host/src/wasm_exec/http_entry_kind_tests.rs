@@ -1,0 +1,226 @@
+//! The entry kind each dispatch site hands the executor (ADR-0161 D8, D12): a `:verb` route request is
+//! a route entry, and an accessor a data-plane request dispatched to is an accessor entry whose request
+//! holds none of the request's header fields. A recording executor sees what `invoke_http` receives, so
+//! reverting a dispatch site to the route entry fails here and not only in the black-box suites.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use tower::ServiceExt;
+
+use crate::executors::{ExactRegistration, Executor, ObjectRepr, ReownVerbOutcome};
+use crate::http_verb::frame::EntryKind;
+use crate::http_verb::{HttpDecl, HttpVerbsConfig, Redirects};
+use crate::registry::DeployedVerb;
+use crate::store::MemStore;
+use crate::tests::grants_tests::{token, uniq, SECRET};
+use super::{DeployError, DeployInfo, DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
+use crate::policy::Policy;
+
+struct Seen {
+    route: String,
+    kind: EntryKind,
+    fields: usize,
+    ctx_header: Option<String>,
+}
+
+struct RecordExec {
+    inner: WasmtimeExecutor,
+    seen: Mutex<Vec<Seen>>,
+}
+
+impl Executor for RecordExec {
+    fn identity_disclosed(&self) -> bool { self.inner.identity_disclosed() }
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> { self.inner.verb_creation_gate(route, owner) }
+    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
+    fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
+    fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
+    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, DeployError> { self.inner.register_script_runtime(mt, wasm) }
+    fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> { self.inner.prepare_deploy(route, bytes, want_wasm, opts) }
+    fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.commit_deploy(route, bytes, prepared, opts) }
+    fn object_create_held(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_create_held(p, who) }
+    fn object_fire_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_fire_created(p, who) }
+    fn object_publish_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_publish_created(p, who) }
+    fn object_discard_created(&self, p: &str) { self.inner.object_discard_created(p) }
+    fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> { self.inner.replay_floor(topic) }
+    fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
+        self.inner.invoke(route, required, principal, input)
+    }
+    fn invoke_http(&self, route: &str, _required: Option<VerbKind>, _principal: &crate::auth::Principal, _input: Vec<u8>, entry: crate::http_verb::frame::HttpEntry) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        let ctx_header = crate::request::current().and_then(|c| c.header("x-github-event").map(str::to_string));
+        self.seen.lock().unwrap().push(Seen { route: route.to_string(), kind: entry.kind(), fields: entry.fields().len(), ctx_header });
+        Err(InvokeError::Internal("recorded".into()))
+    }
+    fn descriptors(&self) -> Vec<crate::registry::VerbInfo> { self.inner.descriptors() }
+    fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }
+    fn resolve_kind(&self, route: &str) -> Option<VerbKind> { self.inner.resolve_kind(route) }
+    fn resolve_defining_route(&self, route: &str) -> Option<String> { self.inner.resolve_defining_route(route) }
+    fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> { self.inner.verb_policy(route) }
+    fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> { self.inner.verb_registration_at(route) }
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
+    fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) { self.inner.set_advertised_features(features) }
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> { self.inner.advertised_features() }
+    fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
+    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via, hint) }
+    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_source(route, source, mt, by, via, hint)
+    }
+    fn prepare_replace(&self, route: &str, bytes: &[u8], mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_replace(route, bytes, mt) }
+    fn prepare_rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_rollback(route, sha, src, mt) }
+    fn set_policy(&self, route: &str, policy: crate::policy::Policy, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> {
+        self.inner.set_policy(route, policy, by, via)
+    }
+    fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> { self.inner.verb_props(route) }
+    fn set_properties(&self, route: &str, props: Vec<crate::store::PropertyDefRecord>, writer: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> { self.inner.set_properties(route, props, writer, via) }
+    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> { self.inner.reown(route, from, to) }
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> { self.inner.verb_history(route) }
+    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.rollback(route, sha, src, mt, by, via, hint)
+    }
+    fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
+    fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_held(route) }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_definitions(route) }
+    fn reload_all(&self) { self.inner.reload_all() }
+    fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> { self.inner.object_get(p, who) }
+    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
+        self.inner.object_put(p, who, incoming, pre)
+    }
+    fn object_put_origin(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, removals: std::collections::BTreeSet<String>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
+        self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
+    }
+    fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
+        -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
+        self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
+    }
+    fn object_put_blob_origin(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> { self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin) }
+    fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<serde_json::Value>, InvokeError> { self.inner.object_provenance(p, who) }
+    fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
+    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
+    fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_directly_readable_checked(p, who) }
+    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
+    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
+    fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }
+    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+        self.inner.object_policy(p, who, raw)
+    }
+    fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
+    fn accessor_read_advisory(&self, r: &str, who: &crate::auth::Principal, anon: bool) -> Option<crate::executors::AccessorAdvisory> { self.inner.accessor_read_advisory(r, who, anon) }
+    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, pre: Option<&crate::Preconditions>) -> Result<(), InvokeError> {
+        self.inner.object_delete(p, who, cascade, pre)
+    }
+    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
+    fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }
+    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: crate::store::Attrs, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
+        self.inner.secret_mount_put(p, who, value, other, pre)
+    }
+    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre, cascade) }
+}
+
+fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
+    exec.ctx.registry.insert(
+        object,
+        verb,
+        DeployedVerb {
+            sha256: "entry-kind-test".to_string(),
+            kind,
+            limits: Limits::default(),
+            imports: Vec::new(),
+            allowed_calls: Default::default(),
+            action_calls: Default::default(),
+            policy: Policy::default_for("alice"),
+            granted_compose: false,
+            granted_data: false,
+            granted_event: false,
+            granted_llm: false,
+            source_media_type: "application/wasm".into(),
+            source_sha256: None,
+            produces: None,
+            description: None,
+            requires: Vec::new(),
+            http: Some(HttpDecl { request_headers: vec!["x-github-event".to_string()], produces: Vec::new(), redirects: Redirects::None, verify: None }),
+            schemas: Default::default(),
+            data_properties: vec![],
+            runs_as_owner: false,
+            invoker_grant: false,
+            elevated: None,
+            paused: false,
+            native: None,
+        },
+    );
+}
+
+async fn send(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .header("x-github-event", "push")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    // The recording executor answers every run with an error; only what it saw matters.
+    assert_ne!(resp.status(), StatusCode::OK);
+}
+
+fn rig() -> (Arc<crate::app_state::AppState>, Arc<RecordExec>, String) {
+    let inner = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+    let u = uniq("t15k");
+    let object = format!("{u}/m");
+    plant(&inner, &object, "update", VerbKind::Action);
+    plant(&inner, &object, "probe", VerbKind::Action);
+    plant(&inner, &object, "get", VerbKind::Function);
+    let exec = Arc::new(RecordExec { inner, seen: Mutex::new(Vec::new()) });
+    let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.http_verbs = Some(HttpVerbsConfig::for_test(&["x-github-event"], &[], false));
+    let st = Arc::new(st);
+    crate::discovery::refresh_advertised_features(&st);
+    (st, exec, object)
+}
+
+/// An HTTP accessor reached by `PUT /v1/<obj>` gets an accessor entry whose request context holds none of
+/// the request's header fields, even though the request carried a declared one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_accessor_is_dispatched_with_an_accessor_entry_and_none_of_the_headers() {
+    let (st, exec, object) = rig();
+    send(&st, "PUT", &format!("/v1/{object}")).await;
+    let seen = exec.seen.lock().unwrap();
+    let s = seen.iter().find(|s| s.route.ends_with(":update")).unwrap_or_else(|| panic!("the accessor was not dispatched: {:?}", seen.iter().map(|s| &s.route).collect::<Vec<_>>()));
+    assert_eq!(s.kind, EntryKind::Accessor);
+    assert_eq!(s.fields, 0);
+    assert_eq!(s.ctx_header, None, "the accessor's request context holds no x-github-event");
+}
+
+/// Control: the `:verb` route entry for the same verb family is a route entry and its request context does
+/// hold the field, so the accessor cell above shows absence by kind and not a blanket drop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verb_route_request_is_a_route_entry_carrying_its_headers() {
+    let (st, exec, object) = rig();
+    send(&st, "POST", &format!("/v1/{object}:probe")).await;
+    let seen = exec.seen.lock().unwrap();
+    let s = seen.iter().find(|s| s.route.ends_with(":probe")).expect("the verb was dispatched");
+    assert_eq!(s.kind, EntryKind::Route);
+    assert_eq!(s.ctx_header.as_deref(), Some("push"));
+}
+
+/// The GET accessor site: a `:get` function serving `GET /v1/<obj>` is also an accessor entry with none
+/// of the request's header fields.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_get_accessor_is_dispatched_with_an_accessor_entry_and_none_of_the_headers() {
+    let (st, exec, object) = rig();
+    send(&st, "GET", &format!("/v1/{object}")).await;
+    let seen = exec.seen.lock().unwrap();
+    let s = seen.iter().find(|s| s.route.ends_with(":get")).unwrap_or_else(|| panic!("the accessor was not dispatched: {:?}", seen.iter().map(|s| &s.route).collect::<Vec<_>>()));
+    assert_eq!(s.kind, EntryKind::Accessor);
+    assert_eq!(s.fields, 0);
+    assert_eq!(s.ctx_header, None, "the GET accessor's request context holds no x-github-event");
+}

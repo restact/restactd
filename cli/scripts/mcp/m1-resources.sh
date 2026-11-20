@@ -21,7 +21,7 @@ require_host_bin
 test_host_kill_port
 test_host_preflight
 
-WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
+WIZ_JWT=$(mint_sub wiz)
 
 run_anonymous_round() {
   say "M1 — anonymous host: object-listing, paging, data-plane read, \$-field pass-through, errors"

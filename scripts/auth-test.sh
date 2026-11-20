@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone D — authentication & authorization test (ADR-0017, ADR-0026).
 #
 # Runs the host with an HS256 bearer secret + a durable data dir, mints test
@@ -23,13 +24,16 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 IDENT=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
 SECRET="test-secret-$$-padding-to-32-bytes"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-auth.log"
+run_dir_init auth
+LOG="$RUN_DIR/host.log"
 PASS=0; FAIL=0; HOST=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+# A verb reads a principal as a pairwise identifier, not the real subject (ADR-0173 D4): relations, not literals.
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -92,13 +96,13 @@ body() {
 }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 start_host || { echo "host did not start; see $LOG"; exit 2; }
 
 ALICE="$(mint alice)"
@@ -166,7 +170,10 @@ code "PUT policy empty list -> 400"  400 "${AH[@]}" -X PUT \
 
 say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
 code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
-body "alice sees her subject"       "alice"     "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+WA="$(curl -gs "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"; WB="$(curl -gs "${BH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+is_pw "alice sees a pairwise subject" "$WA"
+is_pw "bob sees a pairwise subject" "$WB"
+[ "$WA" != "$WB" ] && ok "alice and bob read different identifiers" || bad "alice and bob read the same identifier '$WA'"
 body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
 body "anonymous is anonymous"       "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
@@ -324,7 +331,12 @@ code "no identity header -> 401"             401 -X POST --data-binary 'echo hi'
 code "forwarded alice + bearer bob -> 200"   200 "${FU[@]}"  "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "forwarded bob + bearer alice -> 403"   403 "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 # The forwarded-header principal also flows into the ambient caller identity.
-body "forwarded alice sees subject"          "alice" "${FU[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+F1="$(curl -gs "${FU[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+F2="$(curl -gs "${FU[@]}" "${BH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+F3="$(curl -gs "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me")"
+is_pw "forwarded alice sees a pairwise subject" "$F1"
+[ "$F1" = "$F2" ] && ok "the forwarded subject wins over a bearer for another: the same identifier" || bad "forwarded alice + bearer bob read '$F2', not '$F1'"
+[ "$F1" != "$F3" ] && ok "forwarded bob + bearer alice reads another identifier" || bad "forwarded bob + bearer alice read forwarded alice's '$F1'"
 stop_host
 
 # ---- Reserved external subjects (restact#325) -----------------------------------
@@ -400,9 +412,9 @@ OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PYR=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 DISC_DATA=
-DISC_BASE="${TMPDIR:-/tmp}/restact-auth-base.$$.json"
+DISC_BASE="$RUN_DIR/auth-base.json"
 disc_data_rm() { [ -n "$DISC_DATA" ] && rm -rf "$DISC_DATA"; DISC_DATA=; }
-disc_cleanup() { disc_data_rm; rm -f "$DISC_BASE"; }
+disc_cleanup() { disc_data_rm; }
 trap 'cleanup; disc_cleanup' EXIT
 
 # The operator base documents alice's private verb and a route nothing ever deploys, with the same
@@ -645,7 +657,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
   local l; l="$(curl -gs "$B/operations" | tr -d ' \n')"
   [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous GET /operations is empty" || bad "[$lbl] anonymous GET /operations wanted empty, got '$l'"
   # alice's real operation is the realistic leak target.
-  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)"
+  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)"
   [ -n "$opid" ] && ok "[$lbl] alice's respond-async still yields an operation ($opid)" || bad "[$lbl] alice's respond-async yielded no operation id"
   code "[$lbl] alice polls her op" 200 "${AH[@]}" "$B/operations/$opid"
   body "[$lbl] alice lists her op" "$opid" "${AH[@]}" "$B/operations"
@@ -676,6 +688,48 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
 }
 anonops_block "in-process"
 anonops_block "process isolation" RESTACT_ISOLATION=process
+
+# An HS256 token must carry `exp`, and its remaining lifetime is capped by
+# RESTACT_JWT_MAX_TTL_SECS (default 7 days, `off` lifts the cap but never the `exp` requirement).
+mint_exp() { # mint_exp <sub> <exp-claim-json-or-empty> -> HS256 JWT; an empty <exp> omits the claim
+  local sub="$1" exp="$2" h p sig
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\"${exp:+,\"exp\":$exp}}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+exp_block() { # exp_block <label> <extra VAR=val ...>
+  local lbl="$1"; shift
+  local now week good over none
+  now=$(date +%s); week=604800
+  good="$(mint_exp expalice $((now + week)))"
+  over="$(mint_exp expalice $((now + week + 3600)))"
+  none="$(mint_exp expalice '')"
+  unset RESTACT_JWT_MAX_TTL_SECS  # the first host must see the default, whatever the caller exported
+  say "HS256 exp is required and the lifetime is capped ($lbl)"
+  start_host_env "$@" || { echo "host did not start for the exp block; see $LOG"; exit 2; }
+  code "[$lbl] a token with exp = now + 7d writes" 201 -X PUT -H "Authorization: Bearer $good" -H 'Content-Type: application/json' -d '{"v":1}' "$B/v1/expblock/doc"
+  code "[$lbl] a token with exp = now + 7d reads" 200 -H "Authorization: Bearer $good" "$B/v1/expblock/doc"
+  code "[$lbl] a token with no exp is refused" 401 -H "Authorization: Bearer $none" "$B/v1/expblock/doc"
+  body "[$lbl] the exp-less refusal names the reason" "missing exp" -H "Authorization: Bearer $none" "$B/v1/expblock/doc"
+  code "[$lbl] a token over the 7d default cap is refused" 401 -H "Authorization: Bearer $over" "$B/v1/expblock/doc"
+  body "[$lbl] the over-cap refusal names the reason" "lifetime" -H "Authorization: Bearer $over" "$B/v1/expblock/doc"
+  code "[$lbl] an exp-less token cannot mint a sub-token" 401 -X POST -H "Authorization: Bearer $none" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/v1/tokens/sub"
+  code "[$lbl] an over-cap token cannot mint a sub-token" 401 -X POST -H "Authorization: Bearer $over" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/v1/tokens/sub"
+  body "[$lbl] a within-cap token mints a sub-token (control)" "token" -X POST -H "Authorization: Bearer $good" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/v1/tokens/sub"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+
+  say "RESTACT_JWT_MAX_TTL_SECS=off lifts the cap, not the exp requirement ($lbl)"
+  start_host_env RESTACT_JWT_MAX_TTL_SECS=off "$@" || { echo "host did not start for the exp block with the cap off; see $LOG"; exit 2; }
+  code "[$lbl] cap off: an over-cap token writes" 201 -X PUT -H "Authorization: Bearer $over" -H 'Content-Type: application/json' -d '{"v":1}' "$B/v1/expblock/doc"
+  code "[$lbl] cap off: a far-future exp reads" 200 -H "Authorization: Bearer $(mint_exp expalice 9999999999)" "$B/v1/expblock/doc"
+  code "[$lbl] cap off: a token with no exp is still refused" 401 -H "Authorization: Bearer $none" "$B/v1/expblock/doc"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+}
+exp_block "in-process"
+exp_block "process isolation" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

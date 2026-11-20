@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Governed creation (ADR-0085): a first write at a path NO marked anchor governs
 # is refused unless the creating write itself establishes an explicit `$policy`
 # (self-anchoring, marked OR unmarked) — closing the ADR-0062 "Retroactivity"
@@ -40,7 +41,7 @@ command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JW
 SECRET="test-secret-$$-padding-to-32-bytes"
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-governed-creation.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init governed-creation; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -62,7 +63,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh durable data dir per start.
@@ -143,22 +144,12 @@ stop_host
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-governed-creation.XXXXXX")"
 env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_GOVERNED_CREATION=1 ./target/debug/restactd >"$LOG" 2>&1 &
 BOOT_PID=$!
-# Give it a moment to either bind :8080 or exit; a misconfigured process must
-# exit non-zero WITHOUT ever answering /healthz.
-booted=0
-for _ in $(seq 1 30); do
-  if ! kill -0 "$BOOT_PID" 2>/dev/null; then break; fi
-  if curl -sf "$B/healthz" >/dev/null 2>&1; then booted=1; break; fi
-  sleep 0.1
-done
-if kill -0 "$BOOT_PID" 2>/dev/null; then
-  kill "$BOOT_PID" 2>/dev/null; wait "$BOOT_PID" 2>/dev/null
-fi
-if [ "$booted" = "1" ]; then
-  bad "D2: RESTACT_GOVERNED_CREATION=1 without RESTACT_POLICY_INHERITANCE=1 must refuse to boot, but it served /healthz"
+# A misconfigured process must exit non-zero by itself, WITHOUT ever answering /healthz; a host still
+# booting at the bound is killed and fails, never counted as refused.
+if ! test_host_wait_exit "$BOOT_PID" 60 curl -sf -m 2 "$B/healthz"; then
+  bad "D2: RESTACT_GOVERNED_CREATION=1 without RESTACT_POLICY_INHERITANCE=1 must refuse to boot: $(test_host_not_refused "$LOG")"
 else
-  wait "$BOOT_PID" 2>/dev/null
-  ec=$?
+  ec=$TEST_HOST_EXIT
   if [ "$ec" != "0" ]; then
     ok "D2: misconfigured boot refused (exit $ec)"
   else

@@ -38,11 +38,18 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 
 - **Read-gated** exactly like a data-plane `GET`.
 - Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
-  (or `?after=<id>`) to replay what you missed (replay never includes events from before the object was last deleted); a `gap` event means you fell
-  behind the replay window — its data is `{"$publisher":{"kind":"host"},"missed":<n>}`; reconcile with a full `GET`, then resume.
+  (or `?after=<id>`) to replay what you missed (neither replay nor a live stream includes events from before the object was last deleted); a `gap` event means you fell
+  behind the replay window, or behind the host's live delivery window (a node-wide event flood can do this on any topic) — its data is `{"$publisher":{"kind":"host"}}` and never carries a count; reconcile with a full `GET`, then resume.
+- Replay also stops at an authorization change: events published before the latest edit of the object's
+  `$policy`, a change to a property its own `$policy.read` names with `prop:`, a reown of it, any of these on
+  an ancestor whose `$policy` governs it, or the deletion of such an ancestor are never
+  replayed, even if you can read the
+  object now. A resume the edit cut starts with a `gap`; refetch, then continue. A `gap`
+  can also arrive mid-stream, when the stream reaches an event only after an edit that
+  followed it (you paused reading, the server was busy, or it came through a multi-node log).
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.
-- Streams are capped in number (`503` past the cap) and in lifetime (the server
+- Streams are capped in number (`503` past the cap, or when the server cannot read its event log; retry) and in lifetime (the server
   ends them periodically; clients are expected to auto-reconnect —
   `EventSource` does).
 - With eventing disabled server-side, the same request just returns the normal

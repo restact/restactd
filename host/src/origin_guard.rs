@@ -310,10 +310,11 @@ pub(crate) async fn host_guard(State(state): State<Arc<AppState>>, req: Request,
     next.run(req).await
 }
 
-fn in_cross_origin_scope(req: &Request) -> bool {
+/// `/mcp` and `/mcp/...` are in scope on every method only while the facet is mounted
+/// (`mcp_enabled`); with it off they are ordinary paths, so unsafe methods are still in scope.
+fn in_cross_origin_scope(req: &Request, mcp_enabled: bool) -> bool {
     let p = req.uri().path();
-    p == "/mcp"
-        || p.starts_with("/mcp/")
+    (mcp_enabled && (p == "/mcp" || p.starts_with("/mcp/")))
         || !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
@@ -378,9 +379,9 @@ fn preflight_proven(req: &Request) -> bool {
         )
 }
 
-/// D3: refuse a browser cross-origin unsafe request (and any cross-origin `/mcp` request).
+/// D3: refuse a browser cross-origin unsafe request (and any cross-origin `/mcp` request while the facet is mounted, ADR-0093 D5).
 pub(crate) async fn cross_origin_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    if !in_cross_origin_scope(&req) || is_same_origin(&req, &state.cors_origins) {
+    if !in_cross_origin_scope(&req, state.mcp_enabled) || is_same_origin(&req, &state.cors_origins) {
         return next.run(req).await;
     }
     let any = matches!(state.cors_origins, CorsOrigins::Any);

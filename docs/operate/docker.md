@@ -62,6 +62,7 @@ The image sets these variables:
 |---|---|---|
 | `RESTACT_BIND` | `0.0.0.0:8080` | A container must listen on all interfaces to be reachable. Which machines can reach it is set by where you publish the port. |
 | `RESTACT_DATA_DIR` | `/data` | The [filesystem store](storage.md#filesystem) lives on the `/data` volume. |
+| `RESTACT_PROBE_BIND` | `127.0.0.1:8081` | A loopback-only listener for `/healthz` and `/readyz`, outside the connection cap, so the health check still answers during a flood on the main port. It is not published. Set `RESTACT_PROBE_BIND=off`, or another port, when 8081 is taken (`--network host`, or a `RESTACT_BIND` on port 8081, which refuses to start). |
 | `RESTACT_ALLOWED_HOSTS` | `localhost` | The host answers only to these `Host` names. This is not access control; see below. |
 
 It sets no authentication and does not set `RESTACT_ALLOW_UNAUTHENTICATED_BIND`, so a run with neither refuses to start.
@@ -79,7 +80,13 @@ docker run --rm -v restact-data:/data restactd:dev checkpoint
 docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshots/<name>
 ```
 
-The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
+A volume that holds data from before pairwise caller identity needs its key once, before the first start of this version, or `RESTACT_IDENTITY_DISCLOSE_REAL=1`; the host refuses to boot otherwise. Run it as a one-off container, or as a Job on Kubernetes (exit `3` means a key already exists, so it can run on every deploy). Back up `identity.key` from the volume's root apart from checkpoints, which carry only its id. See [The identity key](storage.md#the-identity-key).
+
+```sh
+docker run --rm -v restact-data:/data restactd:dev identity-key create
+```
+
+The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_PROBE_BIND` when it names one, else on `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
 
 > [!WARNING]
 > A host with no authentication configured is open: any caller can deploy, replace and delete verbs, and read and write every object. The commands on this page that pass `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` publish on `127.0.0.1`, which is fine on your machine. Before you publish the port anywhere else, drop that variable and set `RESTACT_JWT_SECRET` (or OIDC) as in the example below.
@@ -210,6 +217,8 @@ docker compose up -d --build
 ```
 
 Clients send `Authorization: Bearer <HS256 JWT>` signed with that secret; see [Authentication](../configuration.md#authentication--authorization) for the claims. With authentication on, anonymous callers can read and invoke public verbs but cannot deploy or write data (`401`).
+
+`RESTACT_ISOLATION=process` confines each worker with Landlock and a seccomp filter, and the default mode refuses to start without them. Docker's default seccomp profile admits the Landlock system calls on current releases, and the image needs no extra capability or option, so the Compose file above boots on a Linux host whose kernel has Landlock (5.13 or newer). On a runtime that blocks the calls, such as gVisor, the container exits at boot with a line naming `RESTACT_WORKER_CONFINEMENT`; set it to `best-effort` or `off` to run the workers unconfined, which leaves an escaped worker able to read everything the `restactd` user can. See [what process isolation buys](../project/limits.md#what-process-isolation-buys).
 
 Quota values are in fuel units and calls per tenant per window; see [Storage and scaling](storage.md) and the [production checklist](production.md) for how to size them.
 

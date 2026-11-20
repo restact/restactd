@@ -25,10 +25,15 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 > deployment config and is NOT in discovery — probe for it
 > (`references/auth-modes.md`).
 
+> **The URL you are given is a base URL** and may carry a path. Append paths to
+> it as text, follow `Location` and other URI references by resolving them
+> against the request URL, and never try the origin's root
+> (`restact-http-basics` has the rule).
+
 > **Then read the OpenAPI document, before any manual probing.**
 > `service.openapi` → `GET /openapi.json` (over MCP, a resource) — a verb's
-> `x-restact-verb` descriptor there may declare `requiresFeatures` or a policy
-> shape the discovery listing doesn't spell out. Auth *mode* itself still isn't
+> `x-restact-verb` descriptor there may carry a policy shape the discovery
+> listing doesn't spell out. Auth *mode* itself still isn't
 > in either document; keep probing per `references/auth-modes.md`.
 
 ## When you need a token
@@ -53,7 +58,7 @@ export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
 restactd token mint --sub alice                       # plain user
 restactd token mint --sub wizard --role admin         # role:admin
 restactd token mint --sub b1 --group builders --scope write:docs \
-    --claim dept=eng --ttl 1d                         # --ttl: a number and s, m, h or d (default 1h, max 30d)
+    --claim dept=eng --ttl 1d                         # --ttl: a number and s, m, h or d (default 1h, max 7d unless the server raises it)
 export RESTACT_TOKEN="$(restactd token mint --sub alice)"   # the restact CLI sends it to a server you chose (RESTACT_URL, --url or a context), never to the built-in 127.0.0.1:8080
 ```
 

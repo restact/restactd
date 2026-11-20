@@ -6,7 +6,8 @@
 
 use std::collections::HashSet;
 
-/// A document of the specification. No check yet is defined by Connectors or Presentation.
+/// A document of the specification. No check yet is defined by Connectors or Presentation. `HttpVerbs` is the HTTP Verbs extension
+/// (`draft-byrd-restact-http-verbs-00`).
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Doc {
@@ -16,6 +17,7 @@ pub enum Doc {
     Delegation,
     Connectors,
     Presentation,
+    HttpVerbs,
     /// Behavior of the reference host that no draft defines yet; the section is the feature token.
     Restactd,
 }
@@ -29,6 +31,7 @@ impl Doc {
             Doc::Delegation => "delegation",
             Doc::Connectors => "connectors",
             Doc::Presentation => "presentation",
+            Doc::HttpVerbs => "http-verbs",
             Doc::Restactd => "restactd",
         }
     }
@@ -81,9 +84,24 @@ pub fn skips_for_token(profile: Profile, token: &str, advertised: &HashSet<Strin
     !advertised.contains(token)
 }
 
+/// How the report is printed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    /// The human table and summary line.
+    Text,
+    /// One JSON object per check, one per line (`id`, `result`, `detail`).
+    Json,
+}
+
+/// Whether the table is coloured: only on a terminal, and not when `NO_COLOR` is set and non-empty
+/// (<https://no-color.org>).
+pub fn colour(stdout_is_terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+    stdout_is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
 /// Parse the command line (argv without the program name). The error names the offending text.
-pub fn parse_args(args: &[String]) -> Result<Profile, String> {
-    let mut profile = Profile::Full;
+pub fn parse_args(args: &[String]) -> Result<(Profile, Format), String> {
+    let (mut profile, mut format) = (Profile::Full, Format::Text);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -92,10 +110,18 @@ pub fn parse_args(args: &[String]) -> Result<Profile, String> {
                 Some(other) => return Err(format!("unknown profile '{other}' (the only profile is 'core')")),
                 None => return Err("--profile needs a value (the only profile is 'core')".to_string()),
             },
-            other => return Err(format!("unknown argument '{other}' (usage: restact-conformance [--profile core])")),
+            "--format" => match it.next().map(String::as_str) {
+                Some("text") => format = Format::Text,
+                Some("json") => format = Format::Json,
+                Some(other) => return Err(format!("unknown format '{other}' (the formats are 'text' and 'json')")),
+                None => return Err("--format needs a value ('text' or 'json')".to_string()),
+            },
+            other => {
+                return Err(format!("unknown argument '{other}' (usage: restact-conformance [--profile core] [--format text|json])"))
+            }
         }
     }
-    Ok(profile)
+    Ok((profile, format))
 }
 
 pub fn check_doc(id: &str) -> Option<&'static CheckDoc> {
@@ -124,6 +150,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/ASYNC-OWNER" Core "Asynchronous Operations";
     "AUTHZ/BADTOKEN-401" Core "Authentication";
     "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
@@ -170,6 +197,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
+    "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
     "AUTHZ/OBJPOL-ENFORCE" Core "Authorization policy";
     "AUTHZ/OTHER-403" Core "Authorization and Identity";
     "AUTHZ/OWNER-01" Core "Authorization and Identity";
@@ -177,6 +205,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/OWNER-FIXED-OBJ" Core "Ownership is fixed";
     "AUTHZ/OWNER-FIXED-VERB" Core "Ownership is fixed";
     "AUTHZ/OWNER-GIVER-CODE" Core "Ownership is fixed";
+    "AUTHZ/POLICY-OWNER-ONLY" Core "Authorization policy";
+    "AUTHZ/POLICY-READBACK-OWNER" Core "Authorization policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/PY-OTHER-403" Core "Execution identity";
     "AUTHZ/READERS-COMPOSE" Core "Execution identity";
@@ -197,19 +227,30 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/VND-EXEC" Core "Errors";
     "AUTHZ/VND-EXEC-COMPOSE" Core "Errors";
     "AUTHZ/VND-HIDDEN" Core "Errors";
+    "COMPOSE/CALLS-COMMA" Core "Verb declaration (deployment profile)";
+    "COMPOSE/EDGE-KIND" Core "Composition";
     "COMPOSE/PATTERN-RAO" Core "Composition";
     "CONS/ATOMIC-DISCARD" Core "Consistency";
     "CORE/ADDR-01" Core "Addressing";
     "CORE/ADDR-02" Core "Verb Resolution and Inheritance";
+    "CORE/ADDR-03" Core "Grammar";
+    "CORE/ADDR-04" Core "Grammar";
+    "CORE/ADDR-05" Core "Grammar";
+    "CORE/BASE-01" Core "Base URL";
+    "CORE/BASE-02" Core "Base URL";
+    "CORE/BASE-03" Core "Base URL";
+    "CORE/BASE-04" Core "Security Considerations";
     "CORE/CONS-01" Core "Consistency";
     "CORE/DISC-01" Core "Discovery";
     "CORE/DISC-02" Core "Discovery";
     "CORE/DISC-03" Core "Discovery";
     "CORE/DISC-04" Core "Discovery";
     "CORE/ERR-01" Core "Errors";
+    "CORE/FNCOND-01" Core "Verb invocation (the bare verb)";
     "CORE/LIM-01" Core "Resource Limits";
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";
+    "CORE/LIM-05" Core "Resource Limits";
     "CORE/METH-01" Core "HTTP Method Semantics";
     "CORE/METH-02" Core "HTTP Method Semantics";
     "CORE/METH-03" Core "HTTP Method Semantics";
@@ -224,6 +265,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
     "CORE/RES-04" Core "Verb Resolution and Inheritance";
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
+    "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
+    "CORE/RESERVED-READSET-01" Core "Extension specifications";
+    "DISC/IDENTITY-CONSISTENCY" Core "Caller Identity";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
     "DISCOVERY/BADTOKEN-401" Core "Discovery";
@@ -236,6 +280,20 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "IDENT/GROUPS" Core "Caller Identity";
     "IDENT/INVOKER" Core "Caller Identity";
     "IDENT/INVOKER-PY" Core "Caller Identity";
+    "IDENT/CLAIM-SUB" Core "Caller Identity";
+    "IDENT/CLAIM-SUB-PY" Core "Caller Identity";
+    "IDENT/INVOKER-PAIRWISE" Core "Caller Identity";
+    "IDENT/INVOKER-PAIRWISE-PY" Core "Caller Identity";
+    "IDENT/PAIRWISE" Core "Caller Identity";
+    "IDENT/PAIRWISE-PY" Core "Caller Identity";
+    "IDENT/REAL" Core "Caller Identity";
+    "IDENT/REAL-PY" Core "Caller Identity";
+    "IDENT/REQUIRES-REAL" Core "Caller Identity";
+    "IDENT/REQUIRES-REAL-PY" Core "Caller Identity";
+    "IDENT/SUBJECT-KIND" Core "Caller Identity";
+    "IDENT/SUBJECT-KIND-PY" Core "Caller Identity";
+    "OBJ/SET-SUBJECT" Objects "Object Data Access";
+    "OBJ/SET-SUBJECT-PY" Objects "Object Data Access";
     "OPENAPI/FILTERED" Core "Discovery";
     "OPT/ACCESSOR-CREATE" Objects "Active Properties (Accessor Verbs)";
     "OPT/ACCESSOR-FALLBACK" Objects "Active Properties (Accessor Verbs)";
@@ -267,6 +325,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/COND-01" Core "Consistency";
     "OPT/COND-02" Core "Consistency";
     "OPT/COND-03" Core "Consistency";
+    "OPT/ETAG-POLICY-01" Core "Consistency";
+    "OPT/ETAG-POLICY-02" Core "Consistency";
+    "OPT/ETAG-POLICY-03" Core "Consistency";
+    "OPT/ETAG-POLICY-BIN" Core "Consistency";
     "OPT/DATAPLANE-01" Core "Object data (the noun)";
     "OPT/BINARY-01" Objects "Relationship to REST:ACT";
     "OPT/BINARY-02" Objects "Relationship to REST:ACT";
@@ -287,22 +349,54 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
+    "OPT/EVENT-BINARY" Objects "Binary values";
     "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-NAME-RULE" Events "Publishing events";
+    "OPT/EVENT-ONDELETE-SUBTREE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-ONDELETE-TOPIC-GATE" Restactd "event-subscriptions";
     "OPT/EVENT-PAYLOAD-OBJECT" Events "Publishing events";
     "OPT/EVENT-PUBLISH" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/HOOKNAME-01" Core "Addressing";
+    "OPT/HOOK-BINARY" Objects "Binary values";
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
+    "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
+    "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
+    "OPT/HTTPV-CACHING" HttpVerbs "Caching and validators";
+    "OPT/HTTPV-COMMIT" HttpVerbs "The commit predicate";
+    "OPT/HTTPV-COMPOSE" HttpVerbs "Other entries";
+    "OPT/HTTPV-CONTENT-TYPE" HttpVerbs "Content type and body";
+    "OPT/HTTPV-DEPLOY-PARAMS" HttpVerbs "Deployment parameters";
+    "OPT/HTTPV-DISCOVERY-SERVICE" HttpVerbs "Discovery";
+    "OPT/HTTPV-DISCOVERY-VERB" HttpVerbs "Discovery";
+    "OPT/HTTPV-GUEST-DECL" HttpVerbs "The guest contract";
+    "OPT/HTTPV-HEADERS" HttpVerbs "Response header fields";
+    "OPT/HTTPV-IDEMPOTENCY" HttpVerbs "Other entries";
+    "OPT/HTTPV-LOCATION" HttpVerbs "The Location field";
+    "OPT/HTTPV-LOCATION-GRANT" HttpVerbs "The Location field";
+    "OPT/HTTPV-MCP-BINARY" HttpVerbs "Other entries";
+    "OPT/HTTPV-MCP-RESPONSE" HttpVerbs "Other entries";
+    "OPT/HTTPV-REQUEST-ACCESS" HttpVerbs "Request access";
+    "OPT/HTTPV-REQUEST-FRAMES" HttpVerbs "Request access";
+    "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS" HttpVerbs "The guest contract";
+    "OPT/HTTPV-SETTER-STICKY" HttpVerbs "The guest contract";
+    "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
+    "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
     "OPT/JS-OBJECT-DENY" Core "Capability Model";
     "OPT/LIM-03" Core "Resource Limits";
     "OPT/OBJBIND-01" Objects "Object Binding";
@@ -329,6 +423,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PRODUCES-01" Core "Verb declaration (deployment profile)";
     "OPT/PROPDEF-01" Objects "Declared Data Properties";
     "OPT/PROPDEF-02" Objects "Declared Data Properties";
+    "OPT/PROPDEF-03" Objects "Declared Data Properties";
     "OPT/PUTNULL-01" Objects "Declared Data Properties";
     "OPT/PUTNULL-02" Objects "Declared Data Properties";
     "OPT/PUTNULL-03" Objects "Declared Data Properties";
@@ -338,6 +433,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PY-COMPOSE-DENY" Core "Composition";
     "OPT/PY-OBJECT-DENY" Core "Capability Model";
     "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/REQUIRES-01" Core "Verb declaration (deployment profile)";
     "OPT/TYPED-01" Core "Native representation";
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";
@@ -353,7 +449,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/VND-07" Objects "Active Properties (Accessor Verbs)";
     "OPT/VND-08" Core "Errors";
     "REC/IDEM-01" Core "HTTP Method Semantics";
+    "REG/OUTCOMES" Events "Firing outcomes";
     "REG/SCHEDULE-CRUD" Events "Events, Triggers, and Scheduling";
+    "REG/SCHEDULE-STRICT" Events "Registration resources";
     "REG/SUBSCRIPTION-FIRES" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER-HOST" Events "Verb subscriptions";

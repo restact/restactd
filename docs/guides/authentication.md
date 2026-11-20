@@ -65,19 +65,19 @@ BOB=$(cargo run -q -p restactd -- token mint --sub bob --role viewer)
 
 Inside the container image, `restactd` is on the path: `docker exec <container> restactd token mint --sub alice`. The container needs `RESTACT_JWT_SECRET` in its environment, which it has when you passed it to the host.
 
-`--role`, `--group`, `--scope` and `--claim K=V` repeat. The token lasts one hour unless you pass `--ttl` (`90s`, `5m`, `12h`, `7d`; the longest is `30d`). `--json` prints `{"token": ..., "expiresAt": ...}`, with `expiresAt` in Unix seconds. The command refuses a blank subject, one with leading or trailing whitespace, one with control or format characters (zero-width and bidirectional marks included), `anonymous`, a subject starting `client:`, and claim names the token already uses (`sub`, `exp`, `aud` and the like).
+`--role`, `--group`, `--scope` and `--claim K=V` repeat. The token lasts one hour unless you pass `--ttl` (`90s`, `5m`, `12h`, `7d`; the longest is `7d` unless the server sets a higher `RESTACT_JWT_MAX_TTL_SECS` (or `off`), and never more than `30d`; set the same value in the shell that mints, or the command refuses a `--ttl` over the cap). `--json` prints `{"token": ..., "expiresAt": ...}`, with `expiresAt` in Unix seconds. The command refuses a blank subject, one with leading or trailing whitespace, one with control or format characters (zero-width and bidirectional marks included), `anonymous`, a subject starting `client:`, and claim names the token already uses (`sub`, `exp`, `aud` and the like).
 
 The claims restactd reads:
 
 | Claim | Becomes |
 |---|---|
-| `sub` | the caller's subject |
+| `sub` | the caller's subject (a verb reads it as an opaque per-owner identifier by default) |
 | `roles` | an array of roles |
 | `scope` | a space-separated list of scopes |
 | `groups` | an array of groups |
-| any other scalar | available by name through `caller.claim` |
+| any other scalar | available by name through `caller.claim`, only for names the operator lists in `RESTACT_IDENTITY_CLAIMS` |
 
-A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
+`exp` is required: a token without it is refused, as is one already expired or whose `exp` lies further ahead than `RESTACT_JWT_MAX_TTL_SECS` allows (seven days by default). `nbf`, when present, is honoured. A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
 
 ## 2. Show who is calling
 
@@ -91,7 +91,7 @@ function invoke(input) {
     roles: caller.roles(),
     scopes: caller.scopes(),
     groups: caller.groups(),
-    dept: caller.claim("dept"),
+    kind: caller.subjectKind(),
   });
 }
 ```
@@ -112,7 +112,7 @@ curl -H "Authorization: Bearer $ALICE" 'http://localhost:8080/v1/me:whoami'
 ```
 
 ```json
-{"subject":"alice","anon":false,"roles":["editor"],"scopes":["notes:read","notes:write"],"groups":["eng"],"dept":"platform"}
+{"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","anon":false,"roles":["editor"],"scopes":["notes:read","notes:write"],"groups":["eng"],"kind":"pairwise"}
 ```
 
 ## 3. See two users get different answers
@@ -124,7 +124,7 @@ curl -i -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
 ```
 
 ```json
-{"detail":"'bob' may not execute 'me:whoami'","restact_code":"forbidden","status":403,…}
+{"detail":"may not execute 'me:whoami'","restact_code":"forbidden","status":403,…}
 ```
 
 Anonymous callers get `401 authentication required` instead, since there is no identity to refuse.
@@ -137,14 +137,14 @@ curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json
   'http://localhost:8080/v1/me:whoami/policy'
 ```
 
-Bob has the `viewer` role in his token, so his request now succeeds and reports his own identity:
+Bob has the `viewer` role in his token, so his request now succeeds and reports his own identity. The `subject` values are illustrative: they differ on every server (see the next section).
 
 ```sh
 curl -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
 ```
 
 ```json
-{"subject":"bob","anon":false,"roles":["viewer"],"scopes":[],"groups":[]}
+{"subject":"ntlc-cHPrJ85kOESNUaA_v5L62pgP7Ai0000h2Vy3N4","anon":false,"roles":["viewer"],"scopes":[],"groups":[],"kind":"pairwise"}
 ```
 
 Carol has a token with no roles (mint one with `CAROL=$(cargo run -q -p restactd -- token mint --sub carol)`), so she still gets `403`. To open a verb to everyone, deploy it with `exec=public` or use `{"execute":"public"}`.
@@ -158,6 +158,31 @@ curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json
 ```
 
 When Bob reads `/v1/notes/a1` he gets `404`, the same answer as for an object that does not exist.
+
+## What a verb sees of the caller
+
+By default `caller.subject()` is a **pairwise** identifier: an opaque 43-character value that is stable for one user towards one verb owner and differs between owners, so the `identity` interface does not tell a verb's author who the caller is, and does not let two owners link a caller across their verbs by it. `caller.subjectKind()` returns `"pairwise"`; `caller.claim()` returns nothing except names listed in `RESTACT_IDENTITY_CLAIMS`; roles, scopes and groups are unchanged. An operator can switch to real identities with `RESTACT_IDENTITY_DISCLOSE_REAL` (`subjectKind()` is then `"real"`, and discovery advertises `identity-real`). The operator side is in [Configuration](../configuration.md).
+
+A verb that must record the real subject (to grant the caller later through a `prop:` matcher, say) calls `obj.setSubject(name)` or `obj.setSubjectAt(path, name)`, which store it in a property without returning it. An anonymous caller is refused: "the anonymous caller has no subject to write". Refusal messages say "may not …" and never name a principal.
+
+Because that writes the caller's real name where the verb's owner can read it back, the caller has to consent first. While the host gives verbs pairwise subjects, `setSubject` and `setSubjectAt` in a frame that runs as the caller are refused with `403` `forbidden` unless the caller's credential carries the `identity:disclose` scope. Mint one with `restactd token mint --sub alice --scope identity:disclose`; with OIDC, the identity provider must issue `identity:disclose` in the token's scopes. The message names no principal, and the check comes before any look at the target object, so the refusal tells a caller nothing about it. Four cases differ:
+
+- A delegated credential never consents, whatever scopes it holds, because its scopes are a snapshot of what the grantor held, not a choice to disclose to that client.
+- A frame on a chain rooted in its verb's owner needs no scope, because the owner already has that subject: a `runs_as=owner` verb and the owner's own verbs it calls, a lifecycle hook, a schedule or subscription firing its registrant's own verb, and a caller invoking a verb they own. A schedule or subscription that fires someone else's verb is refused. So is a verb of yours that a third party's verb calls: the chain starts at the root, so someone else cannot use your ownership to pick where your subject is stored.
+- Delegation does not change the owner case. A delegated caller who runs a `runs_as=owner` verb, or its grantor's own verb, stores the owner's subject. The scope never counts for a delegated credential.
+- With `RESTACT_IDENTITY_DISCLOSE_REAL` set, `caller.subject()` already is the real subject and the call needs no scope.
+
+Nothing is stored when the call is refused. There is no setting that turns the check off.
+
+**Limits.** This is the `identity` interface only, not anonymity. A caller can still be revealed by:
+
+- an action verb granted `object`, which can `setSubject` and then `get` the property (a caller who holds `identity:disclose`, or who calls a verb they own, unless creation is governed);
+- hook input and event payloads, which carry real subjects;
+- values clients stored in properties the verb can read;
+- roles, scopes and groups, which are not withheld;
+- a native verb whose embedder passes on what `real_subject()` returns; a native verb's own `subject()` is pairwise like an uploaded verb's.
+
+A caller can check a verb's `interfaces` in discovery before using it. The `object` caveat is spelled out in [Object data](object-data.md).
 
 ## What just happened
 
@@ -228,7 +253,7 @@ Tokens pass through the same checks as HS256 ones. A token with a damaged signat
 
 A sub-token lets you give someone, or a browser page, read access to one part of the object tree without handing over your own credential. It is signed with the HS256 secret, so it exists only on a host that has `RESTACT_JWT_SECRET` set; an OIDC-only or trusted-header host has none. Discovery lists the feature as `path-scoped-tokens`, and `RESTACT_SUB_TOKENS=off` removes the route.
 
-Any authenticated caller can mint one, with their own token or one from `restactd token mint`. An anonymous caller gets `401`. A sub-token cannot mint another, and neither can a principal acting through a delegated grant or the actor of a live grant it has exchanged, even with its own bearer token (`403`). On a host without `RESTACT_JWT_SECRET`, the route is mounted but an authenticated OIDC or trusted-header caller gets `503`.
+Any authenticated caller can mint one, with their own token or one from `restactd token mint`. An anonymous caller gets `401`. A sub-token cannot mint another, and neither can a principal acting through a delegated grant or the actor of a live grant it has exchanged, even with its own bearer token (`403`). On a host without `RESTACT_JWT_SECRET`, the route is mounted but an authenticated OIDC or trusted-header caller gets `501` `unsupported-feature`.
 
 The prefix has to be an object that exists, so create it first if it does not:
 
@@ -253,7 +278,7 @@ curl -s -X POST http://localhost:8080/v1/tokens/sub \
 | `prefix` | Required, a non-empty object path. The token covers that object and everything below it, matched on whole path segments: `notes/shared` covers `notes/shared/a` but not `notes/shared-old`. |
 | `ttl_seconds` | Optional. Defaults to 300 and is clamped to between 1 and 900. |
 
-You can mint a token only for a prefix that exists and that you can read yourself. A prefix that is absent and one you cannot read both answer `403`. A caller may make 30 mint requests a minute, counted in a fixed 60-second window per host process. A request counts once it passes body and prefix validation, so the read-check `403` and the no-secret `503` count, while a `401`, `400` or delegation `403` does not; past that the host answers `429` with `Retry-After: 60`.
+You can mint a token only for a prefix that exists and that you can read yourself. A prefix that is absent and one you cannot read both answer `403`; a store fault while reading it answers `503`. A caller may make 30 mint requests a minute, counted in a fixed 60-second window per host process. A request counts once it passes body and prefix validation, so the read-check `403` and `503` and the no-secret `501` count, while a `401`, `400` or delegation `403` does not; past that the host answers `429` with `Retry-After: 60`.
 
 The token does one thing: a `GET` or `HEAD` of the stored value of an object under the prefix. It cannot invoke a verb, read `?meta=` or a verb's management pages, subscribe to events, list collections, write, deploy, or reach any route an embedding application adds. Outside the prefix the answer is `403`.
 
@@ -284,7 +309,7 @@ curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \
 ```
 
 ```json
-{"subject":"alice","anon":false,"roles":["viewer"],"scopes":[],"groups":["eng","oncall"]}
+{"subject":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","anon":false,"roles":["viewer"],"scopes":[],"groups":["eng","oncall"]}
 ```
 
 > [!WARNING]
@@ -323,7 +348,7 @@ With oauth2-proxy or a similar proxy, the proxy owns the login and the session c
 
 - restactd must be reachable only through the proxy, and the proxy must remove the client's copy of every header restactd trusts: the identity header and any roles, groups or scopes header you configure, including one the proxy never sets. restactd checks no signature on them, and when a header appears twice it reads the first copy, so a proxy that adds its own value after the client's is not enough.
 - Serve the app from the proxy's own origin. restactd's CORS responses never allow credentials, so a page on another origin cannot use the proxy's cookie to call restactd and read the answer.
-- A page on another site can still make the browser send a request that carries the cookie, a form post for instance. restactd refuses a browser request from another origin when its method is not `GET`, `HEAD` or `OPTIONS`, and refuses any such request to `/mcp`, unless the origin is listed in `RESTACT_CORS_ALLOW_ORIGIN`. A listed origin passes that check on every request, form posts included, so with the app on the proxy's origin leave the variable unset.
+- A page on another site can still make the browser send a request that carries the cookie, a form post for instance. restactd refuses a browser request from another origin when its method is not `GET`, `HEAD` or `OPTIONS`, and, while the MCP facet is mounted, any such request to `/mcp`, unless the origin is listed in `RESTACT_CORS_ALLOW_ORIGIN`. A listed origin passes that check on every request, form posts included, so with the app on the proxy's origin leave the variable unset.
 
 A lone `*` in `RESTACT_CORS_ALLOW_ORIGIN` does less here. It still refuses a cross-origin request that a browser sends without a preflight check, such as a form post, but it lets through, from any origin, a request that needed a preflight and a `GET` to `/mcp`. For those it relies on the browser, which neither sends cookies with a preflighted request nor shows the page the answer to a request that carried them, unless the response allows credentials. restactd's responses never do, but a proxy that adds CORS headers of its own can. Leave the variable unset behind a cookie-session proxy.
 
@@ -341,7 +366,7 @@ How you cut off a signed-in user depends on the token:
 | Credential | How access ends |
 |---|---|
 | OIDC token | Revoke the session at the provider and keep token lifetimes short. restactd checks `exp` and the signature, not the provider's session, so a token already issued works until it expires. |
-| HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation. |
+| HS256 token | Rotate `RESTACT_JWT_SECRET`. That invalidates every token signed with the old secret, sub-tokens and delegated tokens included, for every user. There is no per-token revocation, but unless `RESTACT_JWT_MAX_TTL_SECS` is `off`, a token never outlives it (seven days by default). |
 | Delegated token | The user who made the grant ends it with `DELETE /v1/tokens/grants/{id}`, which answers `204`. restactd looks the grant up on every request, so tokens exchanged from it stop working at once. See the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). |
 | Path-scoped sub-token | There is no revoke call. It lasts at most 15 minutes, and rotating `RESTACT_JWT_SECRET` also ends it. |
 | Trusted header | The proxy's session ends the access; restactd keeps nothing. |

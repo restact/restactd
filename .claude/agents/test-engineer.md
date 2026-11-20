@@ -10,7 +10,7 @@ exists, so every feature and bugfix starts from a failing test.
 
 ## Scope
 
-- Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules and `*_tests.rs`) and
+- Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules, and the `*_tests.rs` files under `host/src/tests/`) and
   integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_*` for the bridge.
 - Black-box suites: `scripts/spike-smoke.sh` (the fast security spine), the per-feature
   `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`.
@@ -38,6 +38,9 @@ make tests pass.
   `RESTACT_TEST_PORT` (default 8080; on pathfinder the k3d load balancer owns `:8080`, so run with
   9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
   helper's port-scoped `test_host_kill_port`.
+  Keep every per-run file (host log, captures) in `$RUN_DIR` from `scripts/lib/run-dir.sh`
+  (`run_dir_init <suite>`, then `run_dir_finish "$rc"` in the EXIT cleanup), never a fixed `/tmp` path;
+  `make check-suite-run-dirs` enforces it.
 - **Never implement production code**, even trivially. If making a test pass requires a one-line
   production change, note it in your report for the implementer instead — this is the structural
   TDD boundary the orchestrator relies on.
@@ -66,7 +69,7 @@ make tests pass.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
   `.superpowers/`, and returns build-artifact hits as noise.
-- Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `restact/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up

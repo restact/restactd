@@ -35,7 +35,7 @@ moves to its own proposed ADR.
 tests the owner of a route's deepest concrete ancestor only when that ancestor exists. Measured:
 alice `PUT /v1/ws/1` (204); bob `PUT /v1/ws` (204), so bob owns the ancestor; bob deploys `ws:get`
 with `exec=public` (201); alice's `GET /v1/ws/1` returns bob's output. Accessor dispatch
-(`lib.rs` ~3640, `accessor_for_method` ~3918; ADR-0031/0037) walks the ancestry and invokes the
+(`server/dispatch.rs`, `accessor_for_method`; ADR-0031/0037) walks the ancestry and invokes the
 resolved verb as the caller, so alice's own PUT/PATCH/DELETE on `ws/1` runs bob's code with alice's
 authority.
 
@@ -276,7 +276,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     principal with K or more own descendants under an absent X needs the operator to create X
     (Consequences). Another principal cannot make P's probe more expensive, because only P's own
     rows are walked before the first foreign one. P can make its own probe slower, up to K, and the
-    timing of that walk is residual H4b. The depth concern raised on #292 (`/a/r/e/a/l/l/y/...`)
+    timing of that walk is residual H4b. The walk also ends by the writing caller's deadline (a verb
+    frame's wall, the tree's, a worker's or the request's): a read that runs past it refuses the write as
+    `timeout` (504), not as a store error or a claim, and a verb's guest cannot catch it. The depth concern raised on #292 (`/a/r/e/a/l/l/y/...`)
     applies to option (b) below, not to this probe.
   - **No ancestor locking.** A race in which P's probe of `X` passes while Q creates `X/d` lets
     Q's object land under P's new `X`. The result is the same as if P had created X a moment
@@ -341,13 +343,13 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     silently skip. The in-process leg keeps the baseline posture. There is no third conformance
     leg.
   - **Worker switch.** A process-isolation worker refuses to start without `RESTACT_ANCESTRY_GUARD`.
-  - **Boot posture line.** One line beside `object binding:` (`lib.rs:1339`), in one of these forms:
+  - **Boot posture line.** One line beside `object binding:` (`server/serve.rs`), in one of these forms:
     - `ancestor-creation guard: on (strict binding, policy inheritance on); operator exemption: [sub:ops-1] (RESTACT_ADMIN_REOWN)`
     - `…; operator exemption: none (RESTACT_ADMIN_REOWN unset)`
     - `ancestor-creation guard: off (no authentication configured)`
     - `ancestor-creation guard: off (implicit binding, policy inheritance off)`
 
-    The REOWN boot line (`lib.rs:1394`) and its `docs/configuration.md` row say that REOWN also
+    The REOWN boot line (`server/serve.rs`) and its `docs/configuration.md` row say that REOWN also
     carries this ADR's direct-create exemption. ADR-0113's `implicit` warning adds that the guard
     is off.
 
@@ -434,7 +436,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   read-only delegated grant (ADR-0109), which admits only function invocations, so a shadow it
   reaches can return false output but cannot change state or spend from a typed connector. On the
   reference host a path-scoped sub-token runs no verb at all, accessors included, and reads only
-  the stored representation (`sub_tokens.rs:11-40`, `lib.rs:3651`). So for a reader it bypasses a
+  the stored representation (`sub_tokens.rs:11-40`, `server/dispatch.rs`). So for a reader it bypasses a
   shadow accessor entirely.
 
 ### Phase 2: sealing (not accepted by this ADR)
@@ -955,7 +957,7 @@ that touches storage runs Mem, Fs and PostgreSQL.
    restart and on PG, with the left-to-right winner; CORE/RES-05; a hook parity cell.
 2. **Step 1b-i, the probe** (`store.rs`, `pg/`). `probe_foreign_descendant` with the Mem and Fs
    overrides and the PG override, and the bench that sets K. No behaviour change.
-3. **Step 1b-ii, the guard** (`wasm_exec/data.rs`, `wasm_exec.rs`, `management.rs`, `lib.rs`,
+3. **Step 1b-ii, the guard** (`wasm_exec/data.rs`, `wasm_exec.rs`, `management.rs`, `server/dispatch.rs`,
    `discovery.rs`, `openapi_doc.rs`, `http_util.rs`, `process_exec.rs`). The switch, the admission
    function, the guard at every site, the call-time pre-check and the 409, the token and its
    conformance check, the exemption and its request signal (after restact#285), the auto-create

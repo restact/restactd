@@ -22,6 +22,9 @@ use std::sync::Mutex;
 
 use crate::app_state::BoundedMap;
 use crate::sync::LockExt;
+use crate::webhook_replay::{
+    HolderToken, OwnerTag, ReplayClock, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
+};
 
 /// Caps on the idempotency cache and operations table. Both hold attacker-
 /// influenced entries (distinct Idempotency-Keys / async POSTs), so without a
@@ -30,6 +33,9 @@ use crate::sync::LockExt;
 /// job drops idempotency keys and settled operations by age, and `op_create` also
 /// bounds each owner's operations as [`MAX_OPERATIONS`] says — ADR-0050.)
 pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
+
+/// The most in-flight (`Pending`) claims one principal may hold in the in-process cache.
+pub(crate) const MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL: usize = MAX_IDEMPOTENCY_ENTRIES / 4;
 /// The operations bound. In-process [`InProcessSharedState`] applies it to the WHOLE
 /// operations table (evicting the oldest settled entry, refusing once full of in-flight
 /// ones). The PostgreSQL [`PgSharedState`] applies it per owner: `op_create` refuses at
@@ -48,6 +54,12 @@ pub(crate) enum IdemOutcome {
     Replay(Vec<u8>),
     /// Another request holds the claim (still in flight) — refuse with `409`.
     InProgress,
+    /// The in-process table is full of in-flight claims (none can be evicted without
+    /// losing single-flight) — refuse with `503`; the client retries.
+    Saturated,
+    /// This principal already holds its share of the in-flight claims — refuse with
+    /// `429` `quota`; the client retries once one of its own requests ends.
+    PrincipalSaturated,
 }
 
 /// Result of registering a new async operation.
@@ -81,9 +93,8 @@ pub(crate) trait SharedState: Send + Sync {
     /// Record the successful `result` under `ck`, replacing the `Pending` claim with
     /// a replayable `Done` entry.
     fn idem_commit(&self, ck: &str, result: Vec<u8>);
-    /// Release a still-`Pending` claim under `ck` (the side effect failed or the
-    /// request future was dropped). A `Done` result a racing path already committed
-    /// is left untouched.
+    /// Release a still-`Pending` claim under `ck` (the verb failed, or never started).
+    /// A `Done` result a racing path already committed is left untouched.
     fn idem_release(&self, ck: &str);
 
     // --- Async operations (AIP-151), owner-scoped ---
@@ -112,6 +123,21 @@ pub(crate) trait SharedState: Send + Sync {
     /// table, exactly as a restart would. Any monotonic id counter SURVIVES so
     /// async-operation ids stay unique across the reset.
     fn reset(&self);
+
+    // --- Webhook replay guard (ADR-0161 D21) ---
+
+    /// Claim the identity: `Claimed` with the holder's token, `Accepted` or `InFlight` for an identity
+    /// already present (answered before either cap is tested), or `Full`.
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim;
+    /// The holder's start re-stamp. Anything but `Run` means the claim was lost and the verb must not run.
+    fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart;
+    /// Accept for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool;
+    /// Release for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool;
+    /// Fill of the guard for `owner` and for the host (node-local on Mem and Fs).
+    #[allow(dead_code)]
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill;
 }
 
 /// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` before
@@ -143,6 +169,12 @@ impl Operation {
     }
 }
 
+/// The in-memory claim table and, on a filesystem store, the log that makes accepted identities survive a restart.
+struct ReplayGuard {
+    table: crate::webhook_replay::ReplayTable,
+    log: Option<crate::webhook_replay_fs::ReplayLog>,
+}
+
 /// The default single-node shared state: the process-local `BoundedMap`s that used
 /// to live directly on `AppState`. Selecting it keeps the host byte-identical to
 /// its pre-ADR-0050 self.
@@ -150,6 +182,8 @@ pub(crate) struct InProcessSharedState {
     idempotency: Mutex<BoundedMap<IdemEntry>>,
     operations: Mutex<BoundedMap<Operation>>,
     op_counter: AtomicU64,
+    replay: Mutex<ReplayGuard>,
+    replay_clock: std::sync::Arc<dyn ReplayClock>,
 }
 
 impl Default for InProcessSharedState {
@@ -160,12 +194,57 @@ impl Default for InProcessSharedState {
 
 impl InProcessSharedState {
     pub(crate) fn new() -> Self {
+        let caps = crate::webhook_replay::ReplayCaps {
+            host: crate::webhook_replay::DEFAULT_HOST_CAP,
+            per_owner: Some(crate::webhook_replay::DEFAULT_HOST_CAP / 4),
+        };
+        let cfg = ReplayConfig { caps, lease_secs: 0, count_refresh_secs: 0 };
+        Self::with_replay(cfg, std::sync::Arc::new(crate::webhook_replay::SystemClock))
+    }
+
+    /// A state whose replay guard is in memory, aged by `clock`.
+    pub(crate) fn with_replay(cfg: ReplayConfig, clock: std::sync::Arc<dyn ReplayClock>) -> Self {
         Self {
             idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
             operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
             op_counter: AtomicU64::new(0),
+            replay: Mutex::new(ReplayGuard { table: crate::webhook_replay::ReplayTable::new(cfg.caps), log: None }),
+            replay_clock: clock,
         }
     }
+
+    /// The switch that makes the Fs log's writes fail, for a test.
+    #[cfg(test)]
+    pub(crate) fn replay_fault(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.replay.lock_safe().log.as_ref().map(|l| l.fault.clone()).unwrap_or_default()
+    }
+
+    /// A state whose replay guard is the file `webhook-replay.log` in the data directory `root` (beside
+    /// `store/`, not in it): loaded and compacted here, never in `FsStore::open`.
+    pub(crate) fn with_replay_fs(
+        root: &std::path::Path,
+        cfg: ReplayConfig,
+        clock: std::sync::Arc<dyn ReplayClock>,
+    ) -> std::io::Result<Self> {
+        let state = Self::with_replay(cfg, clock);
+        {
+            let mut g = state.replay.lock_safe();
+            let now = state.replay_clock.now_secs();
+            let log = crate::webhook_replay_fs::ReplayLog::open(root, &mut g.table, now)?;
+            g.log = Some(log);
+        }
+        Ok(state)
+    }
+}
+
+/// The principal label of an idempotency cache key: its first NUL-delimited field. A label
+/// never holds a control character (auth.rs `classify` refuses one), so the split is exact.
+fn idem_principal(ck: &str) -> &str {
+    ck.split('\0').next().unwrap_or_default()
+}
+
+fn is_done(e: &IdemEntry) -> bool {
+    matches!(e, IdemEntry::Done(_))
 }
 
 impl SharedState for InProcessSharedState {
@@ -177,16 +256,33 @@ impl SharedState for InProcessSharedState {
             Some(IdemEntry::Done(bytes)) => IdemOutcome::Replay(bytes.clone()),
             Some(IdemEntry::Pending) => IdemOutcome::InProgress,
             None => {
-                cache.insert(ck.to_string(), IdemEntry::Pending);
+                // Like the operations table: evict only settled entries, never
+                // an in-flight claim, whose eviction would let a second run start.
+                if cache.count_non_evictable(is_done) >= MAX_IDEMPOTENCY_ENTRIES {
+                    return IdemOutcome::Saturated;
+                }
+                // One principal may hold only a share of the in-flight claims, so it
+                // cannot fill the table and refuse everyone else's keyed requests.
+                let principal = idem_principal(ck);
+                let held = cache
+                    .entries()
+                    .filter(|(k, e)| !is_done(e) && idem_principal(k) == principal)
+                    .count();
+                if held >= MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL {
+                    return IdemOutcome::PrincipalSaturated;
+                }
+                cache.insert_evicting_fair(ck.to_string(), IdemEntry::Pending, is_done, idem_principal);
                 IdemOutcome::Claimed
             }
         }
     }
 
     fn idem_commit(&self, ck: &str, result: Vec<u8>) {
+        // The key is the run's own Pending claim; it is missing only after an admin reset,
+        // when dropping a full table's insert loses nothing a retry needs.
         self.idempotency
             .lock_safe()
-            .insert(ck.to_string(), IdemEntry::Done(result));
+            .insert_evicting_fair(ck.to_string(), IdemEntry::Done(result), is_done, idem_principal);
     }
 
     fn idem_release(&self, ck: &str) {
@@ -215,13 +311,14 @@ impl SharedState for InProcessSharedState {
             self.op_counter.fetch_add(1, Ordering::Relaxed),
             crate::invoke::random_op_suffix()
         );
-        ops.insert_evicting(
+        ops.insert_evicting_fair_by(
             id.clone(),
             Operation {
                 owner: owner.to_string(),
                 ..Operation::default()
             },
             |op| op.done,
+            |_, op| op.owner.as_str(),
         );
         OpCreate::Created(id)
     }
@@ -283,12 +380,140 @@ impl SharedState for InProcessSharedState {
         // async op ids stay unique (the admin-reset contract, ADR-0047).
         *self.idempotency.lock_safe() = BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES);
         *self.operations.lock_safe() = BoundedMap::new(MAX_OPERATIONS);
+        // The replay guard is deliberately kept: forgetting accepted identities would reopen replay.
+    }
+
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
+        let now = self.replay_clock.now_secs();
+        let (claim, warn) = {
+            let mut guard = self.replay.lock_safe();
+            let g = &mut *guard;
+            // A log that cannot be written admits no new identity: a restart would forget it and run it again.
+            // An identity already present still answers, since that refuses the replay.
+            let writable = g.log.as_mut().is_none_or(|log| log.recover(&mut g.table, now));
+            if writable {
+                g.table.claim(now, id, owner, retention)
+            } else {
+                let c = g.table.peek(now, id).unwrap_or(WebhookClaim::Full(crate::webhook_replay::FullScope::Host));
+                (c, None)
+            }
+        };
+        if let Some(w) = warn {
+            crate::webhook_replay::audit_near_full(&w);
+        }
+        claim
+    }
+
+    fn webhook_start(&self, _id: &ReplayId, _token: &HolderToken) -> WebhookStart {
+        // A pending claim never lapses here, so the holder always still holds it.
+        WebhookStart::Run
+    }
+
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let ok = {
+            let mut g = self.replay.lock_safe();
+            let g = &mut *g;
+            let now = self.replay_clock.now_secs();
+            let ok = g.table.accept(now, id, token);
+            if ok {
+                if let Some(log) = g.log.as_mut() {
+                    // The identity stays accepted in memory; the log then blocks new claims until it is writable again.
+                    if let Err(e) = log.append_accepted(&mut g.table, now, id) {
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "webhook replay guard: cannot persist an accepted identity: {e}; new deliveries are refused until the log can be written"
+                        );
+                    }
+                }
+            }
+            ok
+        };
+        if !ok {
+            crate::webhook_replay::audit_claim_lost("accept");
+        }
+        ok
+    }
+
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
+        let ok = self.replay.lock_safe().table.release(id, token);
+        if !ok {
+            crate::webhook_replay::audit_claim_lost("release");
+        }
+        ok
+    }
+
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
+        self.replay.lock_safe().table.fill(self.replay_clock.now_secs(), owner)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // ---- the in-process operations table: one owner's churn cannot evict another's ----
+
+    fn new_op(s: &InProcessSharedState, owner: &str) -> String {
+        match s.op_create(owner) {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!("{owner}: the table refused a new operation"),
+        }
+    }
+
+    fn settled_op(s: &InProcessSharedState, owner: &str) -> String {
+        let id = new_op(s, owner);
+        s.op_settle(&id, Ok(b"r".to_vec()));
+        id
+    }
+
+    #[test]
+    fn one_owners_flood_does_not_evict_another_owners_settled_operations() {
+        let s = InProcessSharedState::new();
+        let bob: Vec<String> = (0..64).map(|_| settled_op(&s, "bob")).collect();
+        for _ in 0..MAX_OPERATIONS * 3 {
+            settled_op(&s, "alice");
+        }
+        let lost = bob.iter().filter(|id| s.op_get(id, "bob").is_none()).count();
+        assert_eq!(lost, 0, "alice evicted {lost} of bob's settled operations");
+        assert!(s.op_get(&bob[0], "bob").map(|v| v.done).unwrap_or(false), "bob's operation must still be settled");
+    }
+
+    #[test]
+    fn the_flooding_owners_own_oldest_operations_are_evicted_first() {
+        let s = InProcessSharedState::new();
+        for _ in 0..64 {
+            settled_op(&s, "bob");
+        }
+        let n = MAX_OPERATIONS * 2;
+        let ids: Vec<String> = (0..n).map(|_| settled_op(&s, "alice")).collect();
+        let kept: Vec<usize> = (0..n).filter(|&i| s.op_get(&ids[i], "alice").is_some()).collect();
+        assert!(!kept.is_empty() && kept.len() < n, "alice keeps some but not all: kept {}", kept.len());
+        let first = kept[0];
+        assert!(kept.len() == n - first && kept.iter().all(|&i| i >= first), "alice keeps her newest contiguous run");
+        assert!(s.op_get(&ids[0], "alice").is_none(), "alice's oldest operation must be evicted");
+        assert!(s.op_get(&ids[n - 1], "alice").is_some());
+    }
+
+    #[test]
+    fn an_unsettled_operation_is_never_evicted() {
+        let s = InProcessSharedState::new();
+        let running = new_op(&s, "alice");
+        for _ in 0..MAX_OPERATIONS * 2 {
+            settled_op(&s, "alice");
+        }
+        let v = s.op_get(&running, "alice").expect("alice's running operation was evicted");
+        assert!(!v.done);
+        s.op_settle(&running, Ok(b"late".to_vec()));
+        assert_eq!(s.op_get(&running, "alice").and_then(|v| v.result), Some(b"late".to_vec()), "its result must land");
+    }
+
+    #[test]
+    fn a_lone_owner_keeps_a_full_table_of_settled_operations() {
+        let s = InProcessSharedState::new();
+        let ids: Vec<String> = (0..MAX_OPERATIONS).map(|_| settled_op(&s, "alice")).collect();
+        let lost = ids.iter().filter(|id| s.op_get(id, "alice").is_none()).count();
+        assert_eq!(lost, 0, "a lone owner lost {lost} of a full table of its own operations");
+    }
 
     #[test]
     fn idem_claim_is_single_flight_then_replays_and_releases() {

@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0046 — The `atomic-invocation` consistency level (opt-in)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's frame is always atomic, whatever the consistency level.
+
 ## Context
 
 [ADR-0013] defines the advertised consistency-level vocabulary. The default level is **`conditional`**: per-key last-writer-wins under per-key locks, with ETag/If-Match optimistic concurrency. One invocation's multi-key writes could therefore be observed, and on a mid-flight failure left, half-done: a two-party trade (give gold, take sword) had no home. Two mechanics fell short of the level's "commit on return, discard on trap" contract:

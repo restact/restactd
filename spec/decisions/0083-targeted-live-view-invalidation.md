@@ -9,6 +9,9 @@ summary: >-
 ---
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
+Amended by [ADR-0157](0157-binary-writes-fire-hooks-and-events.md): binary writes reach subtree subscribers. Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a subtree delivery decided after an authorization change that followed the event's publish is suppressed (Chris, 2026-11-18).
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): an `onDelete` carries its pre-delete read set for the subtree gate, and the ring no longer keeps its attributes.
+
 ## Context
 
 A client rendering a live view needs **block-scoped repaint**: when object X changes, repaint only
@@ -124,7 +127,7 @@ deepest first), forwarding the RAW event to any ancestor with a subtree subscrib
 hash miss per ancestor while nothing has opted in and has no silent-loss mode. The alternative, the
 lossy bounded global `tap` of ADR-0045, was rejected: a lagging receiver silently misses events with
 no gap signal, the exact staleness this feature removes. `EventBus` stays principal-agnostic; the
-per-connection read gate runs in `sse_subscribe` (`lib.rs`) at render time:
+per-connection read gate runs in `sse_subscribe` (`sse.rs`) at render time:
 `object_directly_readable` for `onCreate`/`onChange` and `object_readable_from_snapshot` for
 `onDelete`. The pre-delete snapshot is captured by `object_delete` inside the delete's own per-key
 lock and rides the internal `Event` as `delete_pre_attrs: Option<Arc<BTreeMap<..>>>`, which is

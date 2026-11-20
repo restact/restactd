@@ -18,7 +18,7 @@
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
-#[path = "../src/require_artifact.rs"]
+#[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 use std::io::Read;
@@ -128,6 +128,10 @@ impl Drop for Host {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failing test shows why the host misbehaved, e.g. why a runner did not register (#1485).
+        if std::thread::panicking() {
+            eprintln!("--- host output ---\n{}", self.output());
+        }
     }
 }
 

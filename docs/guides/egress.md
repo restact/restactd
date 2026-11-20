@@ -62,7 +62,7 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 | `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` | The secrets backend, and the object-path pattern where secrets are written, for example `ws/{ws}/secrets/{name}`. Both must be set together. |
 | `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. |
 
-An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`.
+An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`. On the in-memory store that host also logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`, because [webhook verification](webhooks.md) is on by default and keeps its replay guard in the store; the line is harmless here and goes away with `RESTACT_DATA_DIR` (as in section 3) or `RESTACT_WEBHOOK_VERIFICATION=off`.
 
 Each of these refusals is easy to reproduce. Create an empty secrets file the host can use, then start the host three ways:
 
@@ -245,13 +245,25 @@ These answers are the host working as intended:
 | A connector whose destination is not in `RESTACT_EGRESS_ALLOW` | `egress-not-allowed`: `the destination example.org:9999 is not in RESTACT_EGRESS_ALLOW` |
 | A connector the secret does not list in its `connectors` member | `secret-not-bound`: a secret travels only where both its owners point |
 
+## Who a budget bills
+
+An `llm` call spends from a budget the connector's owner holds, and the budget keeps a tally for each caller. Those entries (`totals.bySubject`, each open reservation's `principal` and each ledger row's `principal`) are named by the caller id a verb owned by the budget's owner reads from `identity.subject()`: the pairwise id by default, or the real subject when the host runs with `RESTACT_IDENTITY_DISCLOSE_REAL`. An anonymous caller shows as `anonymous`. The id is the same in every budget that owner holds, on every node and across restarts.
+
+To cap one caller, wait for its first spend, copy its key from `totals.bySubject`, and put that key in `subCeilings`. A verb of yours can also read the id from `identity.subject()`. There is no way to cap a caller by name before it has spent. A `subCeilings` key that is a real subject binds nobody on a host that does not disclose real identities.
+
+Replacing the identity key (`restactd identity-key create --replace`), changing `RESTACT_IDENTITY_DISCLOSE_REAL`, or reassigning the budget to another owner (an admin reown) changes every pairwise id, so each `subCeilings` entry keyed by one stops binding until you set it again from the new `bySubject` keys. The root ceiling keeps binding throughout.
+
+A verb owned by someone else that spends through your connector, and can read the budget's `state`, can see which entry its call changed and so match your id for its caller with its own. Keep `read` on the budget's `state` to yourself if that matters.
+
+The real caller is in the host's log. The `llm-audit:` line carries `principal=` (the verb's runs-as principal) and `invoker=` (the caller the call is billed to), then the connector's provider, model, budget and ledger sequence number.
+
 ## Limits and quotas
 
 Hard ceilings apply to every call. A connector can only lower them.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_EGRESS_MAX_INFLIGHT` | `8` | Concurrent calls in the process. Beyond it a call is refused with `egress-busy`. |
+| `RESTACT_EGRESS_MAX_INFLIGHT` | `8` | Concurrent calls in the process. Beyond it a call is refused with `503` `unavailable`. |
 | `RESTACT_EGRESS_MAX_REQUEST_BYTES` | 1 MiB | Request body ceiling. |
 | `RESTACT_EGRESS_MAX_RESPONSE_BYTES` | 2 MiB | Response body ceiling. |
 | `RESTACT_EGRESS_MAX_WALL_MS` | `30000` | Wall-clock ceiling for one call. |

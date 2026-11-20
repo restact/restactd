@@ -37,7 +37,12 @@ updates:
   # Where jsonwebtoken/ureq/wasmtime/axum etc. live. Full version + security
   # updates; minor/patch grouped into a single PR to cut noise.
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      # The wasm-runner pair pins the host's Wasmtime in lockstep; group-by gives one PR per
+      # dependency across these directories.
+      - "/examples/wasm-runner"
+      - "/examples/wasm-runner/harness"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -45,12 +50,21 @@ updates:
     commit-message:
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"
+    # wasmparser stays on the version wasmtime pulls in, so the runner validates with
+    # wasmtime's parser; it moves with a wasmtime bump.
+    ignore:
+      - dependency-name: "wasmparser"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     cooldown:
       default-days: 3
       semver-patch-days: 3
       semver-minor-days: 5
       semver-major-days: 7
     groups:
+      wasmtime:
+        patterns: ["wasmtime", "wasmtime-*"]
+        update-types: ["major", "minor", "patch"]
+        group-by: dependency-name
       cargo-minor-patch:
         update-types: ["minor", "patch"]
 
@@ -105,8 +119,11 @@ updates:
     multi-ecosystem-group: "weekly-tooling"
     patterns: ["*"]
     directories:
+      - "/examples/bytes-sdk"
       - "/examples/clock-probe-sdk"
       - "/examples/demo"
+      - "/examples/http-sdk"
+      - "/examples/http-probe"
       - "/examples/netizen"
       - "/examples/obj-probe-sdk"
       - "/examples/summarize"
@@ -151,12 +168,13 @@ updates:
 
   # --- Docker: the host image (/Dockerfile), the release build container (/release/build.Dockerfile)
   # and the tracker of images pinned only in scripts, the Makefile and workflows
-  # (/.github/image-pins/Dockerfile, never built; check-image-pins.sh holds every copy to it) -----
+  # (/scripts/ci/image-pins/Dockerfile, never built; check-image-pins.sh holds every copy to it). The tracker
+  # is outside .github/ because GitHub refuses a docker-ecosystem PR that writes under it -----
   - package-ecosystem: "docker"
     directories:
       - "/"
       - "/release"
-      - "/.github/image-pins"
+      - "/scripts/ci/image-pins"
     multi-ecosystem-group: "weekly-tooling"
     patterns: ["*"]
     # Docker tags are not semver, so the docker ecosystem accepts only

@@ -1,16 +1,17 @@
 //! ADR-0100 — the `tracing` foundation and the OTLP exporter. It installs
 //! the process's one `tracing` subscriber (an `EnvFilter` plus a
 //! hand-written stderr layer) and prints the one boot line. On a build with
-//! the `otel` Cargo feature (stage C, C.7a) it also builds the OTLP trace
+//! the `otel` Cargo feature it also builds the OTLP trace
 //! and meter providers and the trace layer — only when D2's presence check
 //! admits an exporter (an endpoint set, not `OTEL_SDK_DISABLED`, not a
 //! `RESTACT_WORKER` child); a build without `otel` never exports.
 //!
 //! This is, and will remain, **the ONE module that ever knows OpenTelemetry
 //! exists** (D1). No other file in this crate may spell an `OTEL_`-prefixed
-//! name (T6ii's structural pin), except `process_exec.rs`'s worker-spawn
-//! `env_remove` block, which is defence in depth, not the mechanism — the
-//! mechanism is [`is_worker`] below, D9's single accessor.
+//! name (pinned by a structural test); `process_exec.rs` names them in test-only
+//! code alone, because a worker starts from `env_clear` plus an allowlist
+//! (D9), which is defence in depth, not the mechanism — the mechanism is
+//! `is_worker()` below, D9's single accessor.
 
 use std::sync::Mutex;
 
@@ -362,7 +363,7 @@ use tracing_subscriber::Layer;
 pub enum LogFormat {
     /// The default: exactly the event's `message` field, plus `\n`. Nothing
     /// else — no span-context prefix, no target, no level, no other fields,
-    /// even inside an entered span carrying its own fields (D3, RA6).
+    /// even inside an entered span carrying its own fields (ADR-0100 D3).
     Text,
     /// `RESTACT_LOG_FORMAT=json`: one JSON object per line carrying `ts`,
     /// `level`, `target`, `trace_id`, `span_id` (`trace_id` is the current
@@ -377,15 +378,13 @@ pub enum LogFormat {
 /// *inside this module* — this struct — never re-read elsewhere in
 /// `telemetry.rs` (D1's structural pin). `is_worker` is the one field whose
 /// underlying `RESTACT_WORKER` variable IS re-read outside this module, at
-/// the four pre-existing call sites D1's pin names as unchanged
-/// (`lib.rs` ×2, `wasm_exec.rs` ×1, `egress.rs` ×1) — those predate this
-/// struct and are untouched by it.
+/// four call sites (`lib.rs`, `boot.rs`, `wasm_exec.rs`, `egress.rs`; ADR-0100 D1).
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
     /// `RESTACT_LOG`, default [`DEFAULT_LOG_FILTER`] — an `EnvFilter`
     /// directive string. An explicit `RESTACT_LOG` is taken verbatim; only
-    /// the *unset* case falls back to the crate-scoped default (D3
-    /// amendment, B.6 step 0).
+    /// the *unset* case falls back to the crate-scoped default
+    /// (ADR-0100 D3).
     pub log_filter: String,
     /// `RESTACT_LOG_FORMAT`, default [`LogFormat::Text`].
     pub format: LogFormat,
@@ -406,14 +405,14 @@ pub struct TelemetryConfig {
 
 /// The single accessor for the `RESTACT_WORKER` env var inside this module
 /// (D1's structural pin (i) — this file names that variable exactly once).
-/// The four pre-existing reads elsewhere (`lib.rs` ×2, `wasm_exec.rs` ×1,
+/// The four pre-existing reads elsewhere (`lib.rs` ×1, `boot.rs` ×1, `wasm_exec.rs` ×1,
 /// `egress.rs` ×1) are untouched by this increment.
 pub(crate) fn is_worker() -> bool {
     std::env::var_os("RESTACT_WORKER").is_some()
 }
 
 /// ADR-0100 C.8 (D9) — entered once, at the start of the `RESTACT_WORKER`
-/// child's request handling (`lib.rs::run_worker`), so every span the
+/// child's request handling (`worker.rs::run_worker`), so every span the
 /// worker's own execution creates gets a real (locally-assigned) trace id
 /// for stderr correlation — even though the worker builds no exporter and
 /// joins no trace (D9: "inert as a trace hop in phase 1"). If the parent set
@@ -427,6 +426,7 @@ pub(crate) fn is_worker() -> bool {
 ///
 /// Held for the lifetime of the worker's request handling; dropping it exits
 /// the span.
+#[doc(hidden)]
 pub struct WorkerRootGuard {
     #[cfg(feature = "otel")]
     _entered: Option<tracing::span::EnteredSpan>,
@@ -434,6 +434,7 @@ pub struct WorkerRootGuard {
     _noop: (),
 }
 
+#[doc(hidden)]
 pub fn enter_worker_root() -> WorkerRootGuard {
     #[cfg(feature = "otel")]
     {
@@ -449,24 +450,20 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// ADR-0100 D3 (2026-09-22 amendment, B.6 step 0; corrected in the same
-/// step's fix round): the DEFAULT `RESTACT_LOG` directive, used ONLY when
+/// ADR-0100 D3: the DEFAULT `RESTACT_LOG` directive, used ONLY when
 /// `RESTACT_LOG` is unset — an explicit value is always taken verbatim
 /// ([`TelemetryConfig::from_env`] below).
 ///
-/// Since B.4 installed the process's one `tracing` subscriber, a bare
-/// `"info"` default admitted EVERY target at INFO, including third-party
-/// crates' own instrumentation — e.g. `rmcp` (3.1.4, `service.rs:1342`)
-/// unconditionally logs `tracing::info!(?peer_info, "Service initialized as
-/// server")` on target `rmcp::service` whenever a Streamable HTTP session is
-/// created. Before B.4, with no subscriber installed at all, that line went
-/// nowhere — so the bare `"info"` default was itself a D3 byte-identical
-/// regression the moment the subscriber existed. This default instead admits
+/// A bare `"info"` default would admit EVERY target at INFO, including third-party
+/// crates' own instrumentation — e.g. `rmcp`
+/// logs `tracing::info!(?peer_info, "Service initialized as server")` on target
+/// `rmcp::service` whenever a Streamable HTTP session is created, which would
+/// break D3's byte-identical output. This default instead admits
 /// this crate's own targets at `info` and every other target at `warn` —
 /// **but stays byte-identical only for third-party INFO/DEBUG/TRACE events.
 /// Third-party `tracing` WARN and ERROR events are STILL VISIBLE on the
 /// default**, deliberately (`warn`, not `off`, so an operator keeps seeing a
-/// dependency's own warnings) — see the ADR-0100 D3 amendment for the
+/// dependency's own warnings) — see ADR-0100 D3 for the
 /// residual this leaves. `log`-crate records never reach this subscriber at
 /// all: `tracing-subscriber` is built without `tracing-log` (the log-bridge
 /// credential-leak fix recorded in ADR-0100), so no `LogTracer` is installed.
@@ -475,7 +472,7 @@ fn env_nonempty(key: &str) -> Option<String> {
 /// event's `target` — no separator boundary check
 /// (`tracing_subscriber::filter::directive::StaticDirective::cares_about`,
 /// `Directive::cares_about_target`, both just `to_check.starts_with(target)`)
-/// — so this default mirrors [`export_filter`]'s own two admission shapes
+/// — so this default mirrors `export_filter`'s own two admission shapes
 /// rather than a single bare `restact` prefix (which would ALSO admit any
 /// future `restact`-*named* third-party dependency, e.g. a hypothetical
 /// `restactor`/`restact_x` crate, with no boundary check at all):
@@ -530,7 +527,7 @@ impl TelemetryConfig {
     }
 }
 
-/// Returned by [`init`]. Owns the OTLP trace, meter and (since C.7b) logger
+/// Returned by [`init`]. Owns the OTLP trace, meter and logger
 /// providers when (and only when) the call that returned it built them — the
 /// FIRST successful call in a process with an exporter admitted by D2; every
 /// other guard (an idempotent second call, a worker, a build without the
@@ -543,8 +540,8 @@ impl TelemetryConfig {
 /// waits on a 2 s `recv_timeout`, and every export already runs on the
 /// SDK's own threads (no tokio feature of the otlp/sdk crates is compiled
 /// in), so nothing it does needs the host's runtime — dropping it inside
-/// `rt.block_on(..)` would be equivalent (plan F6's deadlock is unreachable
-/// by construction; review-C7a §1). [`crate::run`] drops its guard after
+/// `rt.block_on(..)` would be equivalent (so no runtime deadlock is possible).
+/// [`crate::run`] drops its guard after
 /// `block_on` returns anyway, and after `run_worker` returns on the worker
 /// branch — so a worker that ever built an exporter would flush it, which
 /// is what lets D2's worker pin catch a regression. An embedder that calls
@@ -584,7 +581,7 @@ impl Drop for TelemetryGuard {
     }
 }
 
-/// Why [`init`] refused to install the subscriber. Both variants are
+/// Why [`init`] refused to install the subscriber. Every variant is
 /// boot-fatal to the caller (the `secrets.rs` precedent: print a `fatal:`
 /// line to stderr and refuse to start rather than run un-instrumented and
 /// un-warned).
@@ -602,23 +599,22 @@ pub enum TelemetryError {
     /// to stop it, so "never read by this host" holds only by refusing to
     /// boot. Carries the variable's NAME — never its value.
     HeadersSet(&'static str),
-    /// ADR-0100 C.7a: an endpoint variable carries URL userinfo
+    /// ADR-0100: an endpoint variable carries URL userinfo
     /// (`user[:password]@`). Carries the variable's NAME — never its value.
     EndpointUserinfo(&'static str),
-    /// ADR-0100 C.7a (review M-2): an endpoint variable carries a query
+    /// ADR-0100: an endpoint variable carries a query
     /// string or fragment. Carries the variable's NAME — never its value.
     EndpointQuery(&'static str),
-    /// ADR-0100 follow-up (2026-09-29, amended 2026-09-30): an endpoint
-    /// variable's scheme is neither `http` nor `https`. (`https://` used to
-    /// be refused too, while the exporter had no TLS; D12's 2026-09-30
-    /// amendment made it an accepted option.) Carries the variable's NAME —
-    /// never its value.
+    /// ADR-0100 D2: an endpoint variable's scheme is neither `http` nor `https`.
+    /// Carries the variable's NAME — never its value.
     EndpointScheme(&'static str),
-    /// ADR-0100 C.7a: the OTLP exporter for `signal` could not be built from
+    /// ADR-0100: the OTLP exporter for `signal` could not be built from
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
     /// carried: it quotes the endpoint value back.
     Exporter {
+        /// Which OTLP signal failed (traces, metrics or logs).
         signal: &'static str,
+        /// The environment variable that supplied the endpoint.
         var: &'static str,
     },
     /// The exporter for an `https://` endpoint could not be built: in
@@ -626,7 +622,9 @@ pub enum TelemetryError {
     /// without `ca-certificates`, or an empty/unreadable `SSL_CERT_FILE`).
     /// Carries no endpoint value.
     TrustStore {
+        /// Which OTLP signal failed (traces, metrics or logs).
         signal: &'static str,
+        /// The environment variable that supplied the endpoint.
         var: &'static str,
     },
     /// One of the OTLP client-TLS variables is set. The exporter never reads
@@ -708,7 +706,7 @@ impl std::fmt::Display for TelemetryError {
 
 impl std::error::Error for TelemetryError {}
 
-/// `false` until an install has actually SUCCEEDED (R-B4-2 / review I3).
+/// `false` until an install has actually SUCCEEDED.
 /// Held as a `Mutex`, not a `OnceLock<()>`, so the WHOLE install — filter
 /// parse through `try_init()` — runs under the lock: two concurrent first
 /// callers serialize on it, the loser blocks until the winner has either
@@ -730,11 +728,11 @@ static INIT_CLAIMED: Mutex<bool> = Mutex::new(false);
 /// which runs the same `main` — returns `Ok` with a guard that owns
 /// nothing. One subscriber, ever, per process.
 ///
-/// **Claims only on success** (R-B4-2 / review I3): a failed call — e.g. an
+/// **Claims only on success**: a failed call — e.g. an
 /// invalid `RESTACT_LOG` filter — never marks the latch, so the NEXT call
 /// (typically `run()`'s own) gets a real install attempt instead of a
 /// silent `Ok` with nothing installed. Two threads racing the first call
-/// are fully serialized (see [`INIT_CLAIMED`]), so the loser can never
+/// are fully serialized (see `INIT_CLAIMED`), so the loser can never
 /// return `Ok` before the winner's install has completed.
 ///
 /// No `unwrap`/`expect`: a failure is returned, never panicked, matching
@@ -744,8 +742,8 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
 }
 
 /// ADR-0100 D7/D9: the graft-aware W3C `traceparent` an
-/// embedder may put on its OWN trusted hop (D.11) — in a server, the current
-/// request's context AFTER the R2 graft decision (the inbound trace id for an
+/// embedder may put on its OWN trusted hop — in a server, the current
+/// request's context AFTER the graft decision (ADR-0100 D8) (the inbound trace id for an
 /// adopted parent, else the local one); in a `RESTACT_WORKER` child, the
 /// strictly-parsed `TRACEPARENT` it inherited. `None` when there is no
 /// context.
@@ -763,7 +761,7 @@ pub fn outbound_traceparent() -> Option<String> {
 /// ADR-0100 D7/D8 — a strictly-parsed W3C `traceparent` header value: exactly
 /// `00-<32 lowercase hex>-<16 lowercase hex>-<2 hex>`, neither id all-zero,
 /// no trailing data. Feature-independent (plain string grammar, no
-/// OpenTelemetry type touched) so every call site in `lib.rs` can validate a
+/// OpenTelemetry type touched) so every call site (`server/dispatch.rs`, `custom_routes.rs`) can validate a
 /// header without itself naming an OTel type (D1).
 #[cfg_attr(not(feature = "otel"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -971,8 +969,8 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// simply the module path of its call site, `concat!(module_path!(),
 /// "::facade")` evaluated here in the PARENT module, `restactd::telemetry`
 /// — and (2) any event explicitly targeted at `restact.<area>` (today
-/// `restact.access`, `lib.rs`'s `TARGET_ACCESS`, and `restact.sse`,
-/// `lib.rs`'s `TARGET_SSE`; stage C will add more under the same prefix) —
+/// `restact.access`, `server/access_log.rs`'s `TARGET_ACCESS`, and `restact.sse`,
+/// `sse.rs`'s `TARGET_SSE`; stage C will add more under the same prefix) —
 /// EXCEPT the reserved guest-log target (`facade::TARGET_GUEST`), excluded
 /// BY NAME even though it is `restact.`-prefixed (D6: the guest-log target
 /// must be excluded structurally ahead of stage C ever minting it, never
@@ -3755,10 +3753,10 @@ mod otlp {
 /// crate (D1). It never touches the global provider and nothing in the host
 /// constructs it.
 ///
-/// A pin mints an instrument by NAME through [`MetricsProbe::record`] — views
+/// A pin mints an instrument by NAME through `MetricsProbe::record` — views
 /// match by instrument name, so this is exactly what a view sees from a
 /// facade-minted instrument of the same name and kind — and reads back every
-/// exported data point's attribute set through [`MetricsProbe::collect`].
+/// exported data point's attribute set through `MetricsProbe::collect`.
 #[cfg(feature = "otel")]
 #[doc(hidden)]
 pub mod metrics_probe {
@@ -4252,7 +4250,7 @@ fn now_rfc3339() -> String {
 
 /// ADR-0100 B.5 — the in-memory capture `Layer` router-level span-tree tests
 /// compose alongside a real subscriber (`tracing_subscriber::registry().with(...)`).
-/// `#[cfg(test)]`-gated at this declaration, exactly like `lib.rs`'s own
+/// `#[cfg(test)]`-gated at this declaration, exactly like `tests.rs`'s own
 /// `#[cfg(test)] mod http_tests;` — never compiled into a non-test build.
 /// `allow(dead_code)` at the module boundary (not inside the pinned file
 /// itself, which this task's brief holds unedited): `parent`/`parent_name`
@@ -4616,7 +4614,7 @@ mod tests {
             "restact.worker at warn must be admitted (restact.=info admits every level AT and \
              above info, and warn > info): {text:?}"
         );
-        // restact.sse is emitted at DEBUG in production (`lib.rs`'s
+        // restact.sse is emitted at DEBUG in production (`sse.rs`'s
         // `TARGET_SSE` read), below the `restact.=info` floor — included
         // here only to show the floor is real, not a rubber-stamp target
         // match with no level component.
