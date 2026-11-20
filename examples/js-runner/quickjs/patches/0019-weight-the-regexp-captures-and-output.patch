@@ -20,11 +20,11 @@ and its property of groups, about 2,500). With the d flag a capture also
 builds its [start, end] array, 6 more units, and a named one its
 property of indices.groups, 10 more. The capture loops of replace and
 split poll every 32 captures at 3 units each and debit the rest. Each
-result of the output loop is charged 12 units (4,000 to 11,000 fuel: the
-substitution array it makes and releases, the copy, and for a function
-replacer the call). The results are released once the output is built,
-as before (a WeakRef to one can tell when), but polled every 32 at 4
-units each, not in one run that no poll covered.
+result of the output loop is charged 8 units (the substitution array it
+makes and releases, the copy, and for a function replacer the call). The
+results are released once the output is built, as before (a WeakRef to
+one can tell when), but polled every 32 at 4 units each, not in one run
+that no poll covered.
 
 The longest stretch of the cases measured, from a plain replace to 40
 groups with a function replacer and 30,000 captures from a custom exec,
@@ -38,14 +38,14 @@ License: MIT
  1 file changed, 30 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b5b901b..68a2b1c 100644
+index b5b901b..2a9b854 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8809,6 +8809,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
  #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
  #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
-+#define JS_POLL_REPLACE_UNITS     12 /* global replace: one result of the loop that builds the output (4,000 to 11,000 fuel: a function replacer is the dearest) */
++#define JS_POLL_REPLACE_UNITS      8 /* global replace: one result of the loop that builds the output, its release apart (a function replacer is the dearest) */
 +#define JS_POLL_CAPTURE_UNITS      3 /* one capture of a regexp result: built by exec (about 1,200 fuel), then read and stored by replace or split (600 to 2,000) */
 +#define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
 +#define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
