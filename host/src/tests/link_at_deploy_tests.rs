@@ -534,3 +534,69 @@ async fn http_deploy_still_accepts_well_formed_components_of_every_world() {
         }
     }
 }
+
+// ---- a function the host's world lacks, inside an interface it does define --------------------
+// The refusal text a host without a component parser can reproduce from the function list: the import as
+// declared (with its `@version`), then the first function of that instance type the host does not provide.
+
+const MISSING_ONE: &str = r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "no-such-fn" (func)))))"#;
+/// Two missing functions; the instance type declares `zz-late` before `aa-early`.
+const MISSING_TWO_LATE_FIRST: &str =
+    r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "zz-late" (func)) (export "aa-early" (func)))))"#;
+/// The same two, declared the other way round.
+const MISSING_TWO_EARLY_FIRST: &str =
+    r#"(component (import "rest-act:plugin/object@0.1.0" (instance (export "aa-early" (func)) (export "zz-late" (func)))))"#;
+
+/// (fixture name, bytes, the `DeployError::DisallowedImport` text, the HTTP `detail`)
+fn missing_function_cases() -> Vec<(&'static str, Vec<u8>, &'static str, &'static str)> {
+    vec![
+        (
+            "one missing function",
+            wasm(MISSING_ONE),
+            "rest-act:plugin/object@0.1.0 (function 'no-such-fn')",
+            "module imports forbidden interface 'rest-act:plugin/object@0.1.0 (function 'no-such-fn')'",
+        ),
+        (
+            "two missing, the later-sorted declared first",
+            wasm(MISSING_TWO_LATE_FIRST),
+            "rest-act:plugin/object@0.1.0 (function 'zz-late')",
+            "module imports forbidden interface 'rest-act:plugin/object@0.1.0 (function 'zz-late')'",
+        ),
+        (
+            "two missing, the earlier-sorted declared first",
+            wasm(MISSING_TWO_EARLY_FIRST),
+            "rest-act:plugin/object@0.1.0 (function 'aa-early')",
+            "module imports forbidden interface 'rest-act:plugin/object@0.1.0 (function 'aa-early')'",
+        ),
+    ]
+}
+
+#[test]
+fn a_missing_function_is_named_with_its_import_and_the_first_one_declared_wins() {
+    for (backend, exec, _keep) in executors(Arc::new(MemStore::new())) {
+        for (case, bytes, want, _) in missing_function_cases() {
+            match exec.deploy("link:fn", &bytes, opts(VerbKind::Function, false, false)) {
+                Err(DeployError::DisallowedImport(m)) => assert_eq!(m, want, "{backend}/{case}"),
+                Err(other) => panic!("{backend}/{case}: expected DisallowedImport, got {other:?}"),
+                Ok(_) => panic!("{backend}/{case}: must be refused"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_deploy_of_a_missing_function_answers_403_disallowed_import_with_the_function_form() {
+    let alice = token("alice");
+    for (ctx0, st, store, _keep) in states() {
+        for (case, bytes, _, detail) in missing_function_cases() {
+            let ctx = format!("{ctx0}/{case}");
+            let route = format!("{}:probe", tag());
+            let (s, body, text) =
+                req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
+            assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
+            assert_eq!(body["detail"], detail, "{ctx}: {text}");
+            assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
+        }
+    }
+}
