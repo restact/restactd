@@ -196,6 +196,15 @@ fn stored(r: &Resp) -> Result<(), String> {
         Err(format!("status {} (wanted 200, 201 or 204); body={}", r.status, truncate(&r.body)))
     }
 }
+/// A deploy on a route that already holds a verb replaces it (core draft, deployment profile). The draft
+/// names no status for a replacement, so `200` and `201` both pass; a first deploy still wants `201`.
+fn deploy_replaced(r: &Resp) -> Result<(), String> {
+    if [200, 201].contains(&r.status) {
+        Ok(())
+    } else {
+        Err(format!("status {} (wanted 200 or 201); body={}", r.status, truncate(&r.body)))
+    }
+}
 /// A `PUT :verb/policy` that replaced the policy: the draft names no status, and RFC 9110 9.3.4
 /// allows `200` with a body as well as `204`.
 fn policy_written(r: &Resp) -> Result<(), String> {
@@ -3313,7 +3322,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
             return Err("a code-only replacement must preserve requiresFeatures".into());
         }
-        status(&c.send("POST", "/v1/modules?verb=confreq:v&kind=function&requires=", &ct, Some(&wc))?, 201)
+        deploy_replaced(&c.send("POST", "/v1/modules?verb=confreq:v&kind=function&requires=", &ct, Some(&wc))?)
             .map_err(|e| format!("an empty `requires` declares none: {e}"))?;
         if let Some(got) = declared(c, "confreq:v")? {
             return Err(format!("requiresFeatures must be omitted when none is declared, got {got:?}"));
@@ -3547,7 +3556,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             ("crossb", "conf/%7Bid%7D/p:crossb", &wc),
         ] {
             let q = format!("/v1/modules?verb={route_q}&kind=function");
-            status(&c.send("POST", &q, wasm, Some(bytes))?, 201)?;
+            deploy_replaced(&c.send("POST", &q, wasm, Some(bytes))?)?;
             left_wins(c, name, &format!("(after redeploying {route_q})"))?;
         }
         // Each pattern still answers where only it matches.
@@ -10133,6 +10142,15 @@ mod tests {
             body: body.to_string(),
             headers: Vec::new(),
             body_bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_replacing_deploy_may_answer_200_or_201_and_nothing_else() {
+        for (code, ok) in [(200, true), (201, true), (204, false), (202, false), (400, false), (409, false)] {
+            let mut r = problem("{}");
+            r.status = code;
+            assert_eq!(super::deploy_replaced(&r).is_ok(), ok, "{code}");
         }
     }
 
