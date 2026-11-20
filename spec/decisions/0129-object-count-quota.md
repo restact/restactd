@@ -9,15 +9,17 @@ summary: >-
 ---
 # ADR-0129 — Per-principal object-count quota (restact#391)
 
-Accepted 2026-10-27 on Chris's rulings of that day. Driven by restact#391. The scope ruling: an
+Amended by [ADR-0152](0152-residency-storage-quota.md): the per-owner tally gains a bytes dimension.
+
+Accepted 2026-10-27. Driven by restact#391. The scope: an
 object count, one environment variable, checked when an object is created, shipped before the
-open-source release; the byte ledger (restact#183) comes after the release. The design rulings:
+open-source release; the byte ledger (restact#183) comes after the release. The design decisions:
 the count follows `$owner`, in `runs_as=owner` frames too (D1), and the cap is off by default
 (D6). Not implemented.
 
 Amends [ADR-0044](0044-runs-as-owner.md) §4 ("billing does not switch"): fuel and calls stay the
 real caller's, but an object created in a `runs_as=owner` frame counts against the verb's owner
-(D1). Chris approved this change to an accepted ADR's rule on 2026-10-27. Also amends [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md) (the admission function runs the
+(D1). Also amends [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md) (the admission function runs the
 count check before the ancestry probe, D4) and [ADR-0028](0028-object-collection-listing.md) (the
 filesystem index is rewritten under a cross-process lock, D2).
 
@@ -75,8 +77,7 @@ the caller can never delete, and would need a second, hidden attribution on ever
 therefore follows `$owner`, the way hooks already charge their registrant
 ([ADR-0039](0039-lifecycle-hooks-and-events.md)). The cost is that callers of a public
 runs-as-owner verb that creates objects can fill its owner's count. The owner chose the flag, the
-execute policy and code that creates per call, and can delete what it created. Chris approved
-this amendment of ADR-0044 on 2026-10-27.
+execute policy and code that creates per call, and can delete what it created.
 
 **Anonymous.** Every anonymous creator shares one count, keyed `anonymous` as the other quotas key
 it. That bounds anonymous growth across the host, H3's anonymous planting included. One anonymous
@@ -215,7 +216,7 @@ an `invocation-error` with the code `quota`.
 - anything else, a negative number or a unit suffix included: the host refuses to start and names
   the variable.
 
-Off by default, by Chris's ruling of 2026-10-27, like every other quota variable: an operator opts
+Off by default, like every other quota variable: an operator opts
 in to each quota. The counts are kept either way (D2), so turning the cap on later needs no rebuild
 and takes effect at the next start. A host that serves untrusted callers should set it; the
 documentation suggests 10000 as a starting point. That is K, the ancestry probe's bound, so one
@@ -276,8 +277,8 @@ on a host without one, object creation stays unbounded (R8).
   quota. Rejected.
 - **Advertise the cap.** A registry and schema change for no client behaviour (D7). Rejected.
 - **On by default at 10,000 (K).** It would bound every unconfigured host, the open development
-  host included, with no operator action. Chris ruled for off on 2026-10-27, to match the other
-  quotas, where the operator opts in. The cost is R8.
+  host included, with no operator action. Rejected: off
+  matches the other quotas, where the operator opts in. The cost is R8.
 - **Suggesting 1,000 as the starting value.** Tight for an ordinary application that keeps a row
   per item per user, and with no link to K. Rejected.
 - **Filesystem: recount only after an unclean shutdown.** Every crash and kill path would have to

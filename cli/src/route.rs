@@ -301,7 +301,7 @@ pub fn resolve_route_kind<'a>(
 /// Whether template `a` outranks template `b` (both already known to match one concrete
 /// route, so same length): at the first segment where exactly one is a literal, that one
 /// wins. Identical shapes do not outrank each other.
-fn template_outranks(a: &str, b: &str) -> bool {
+pub(crate) fn template_outranks(a: &str, b: &str) -> bool {
     let (a_segs, _) = route_segments(a);
     let (b_segs, _) = route_segments(b);
     for (x, y) in a_segs.iter().zip(b_segs.iter()) {

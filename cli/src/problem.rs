@@ -8,10 +8,18 @@ use serde_json::{json, Value};
 
 /// Truncate non-JSON error bodies before embedding them in a synthesized problem, so a
 /// misbehaving upstream returning megabytes of HTML doesn't get relayed whole to the
-/// caller. `pub(crate)` — `host::discover`'s own failure message
-/// reuses this exact limit for the same reason (a discovery fetch that fails with a
-/// huge non-JSON body shouldn't get embedded whole into an `anyhow::Error` either).
-pub(crate) const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
+/// caller. `host::discover`'s failure message and the command line's own-verb error
+/// reuse this exact limit for the same reason (a failing fetch or a verb's error
+/// body shouldn't get embedded whole into an error either).
+pub const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
+
+// hyper's bodyless 414/431: each line is true of any hop, since a proxy answers them too (ADR-0166).
+const BARE_414_URL: &str = "the URL is longer than the server or a proxy in front of it accepts \
+(restactd: 64 KiB); send large input in the request body";
+const BARE_414_DEPLOY: &str = "the deploy's query string (schemas, description, `calls`) is longer \
+than the server or a proxy in front of it accepts (restactd's limit is 64 KiB)";
+const BARE_431: &str = "the request line and headers are larger than the server or a proxy in \
+front of it accepts (restactd: 128 KiB in all, at most 100 header fields)";
 
 #[derive(Debug, Clone)]
 pub struct Problem {
@@ -21,6 +29,15 @@ pub struct Problem {
     pub detail: Option<String>,
     pub restact_code: Option<String>,
     pub restact_verb: Option<String>,
+    /// `Location` of a 3xx answer (never followed).
+    pub location: Option<String>,
+    /// `Content-Type` of the error or redirect answer, when it had one.
+    pub content_type: Option<String>,
+    /// The error answer's body bytes as received (capped by the caller), set by `from_http`. A
+    /// verb's own error is not a problem document, so its body rides here for the bridge.
+    pub body: Vec<u8>,
+    /// `body` was cut at the caller's cap.
+    pub body_truncated: bool,
     /// The full Problem Details JSON object — either what the host sent, or (for a
     /// non-problem+json error) the synthesized equivalent. Kept around so a caller can
     /// hand it back verbatim (a front end can return it as structured content).
@@ -32,6 +49,13 @@ impl Problem {
     /// (ignoring any `; charset=...` parameter) against `application/problem+json`; a
     /// match parses `body` as RFC 9457 JSON, anything else synthesizes one.
     pub fn from_http(status: u16, content_type: Option<&str>, body: &[u8]) -> Problem {
+        let mut p = Problem::classify_http(status, content_type, body);
+        p.content_type = content_type.map(str::to_string);
+        p.body = body.to_vec();
+        p
+    }
+
+    fn classify_http(status: u16, content_type: Option<&str>, body: &[u8]) -> Problem {
         let is_problem_json = content_type
             .map(media_type)
             .is_some_and(|mt| mt == "application/problem+json");
@@ -49,12 +73,28 @@ impl Problem {
 
     fn synthesize(status: u16, body: &[u8]) -> Problem {
         let text = String::from_utf8_lossy(body);
-        let detail: String = text.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
+        let body_detail: String = text.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
+        let detail = match status {
+            414 | 431 => {
+                let line = if status == 414 { BARE_414_URL } else { BARE_431 };
+                if body_detail.trim().is_empty() {
+                    line.to_string()
+                } else {
+                    format!("{line}: {body_detail}")
+                }
+            }
+            _ => body_detail,
+        };
         let raw = json!({
             "status": status,
             "title": format!("HTTP {status}"),
             "detail": detail,
         });
+        Problem::from_value(status, raw)
+    }
+
+    /// A problem rebuilt from the raw object an earlier `Problem` carried.
+    pub fn from_raw(status: u16, raw: Value) -> Problem {
         Problem::from_value(status, raw)
     }
 
@@ -72,8 +112,48 @@ impl Problem {
             detail: str_field("detail"),
             restact_code: str_field("restact_code"),
             restact_verb: str_field("restact_verb"),
+            location: None,
+            content_type: None,
+            body: Vec::new(),
+            body_truncated: false,
             raw,
         }
+    }
+
+    /// This problem as the answer to a deploy: a synthesized `414` names the deploy's query string
+    /// rather than the URL. A host-sent problem keeps its own detail.
+    pub fn for_deploy(mut self) -> Problem {
+        let rest = (self.status == Some(414))
+            .then(|| self.detail.as_deref().and_then(|d| d.strip_prefix(BARE_414_URL)))
+            .flatten();
+        if let Some(rest) = rest {
+            let detail = format!("{BARE_414_DEPLOY}{rest}");
+            if let Some(obj) = self.raw.as_object_mut() {
+                obj.insert("detail".into(), Value::String(detail.clone()));
+            }
+            self.detail = Some(detail);
+        }
+        self
+    }
+
+    /// A 3xx answer that was not followed, kept as a problem so every caller that only knows
+    /// problems reports it; `location` rides along for the one caller that renders 302/303 as
+    /// success.
+    pub fn redirect(status: u16, location: Option<&str>, content_type: Option<&str>) -> Problem {
+        let detail = match location {
+            Some(l) => {
+                let l: String = l.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
+                format!("the host redirected to Location: {l}; the redirect was not followed")
+            }
+            None => "the host sent a redirect without a Location; it was not followed".into(),
+        };
+        let mut p = Problem::from_value(
+            status,
+            json!({"status": status, "title": format!("HTTP {status}"), "detail": detail}),
+        );
+        p.location = location.map(str::to_string);
+        p.content_type = content_type.map(str::to_string);
+        p
     }
 
     /// The `{code_or_title} (HTTP {status}): {detail}` core of a human-readable problem
@@ -151,5 +231,40 @@ mod tests {
             problem.detail.as_deref().unwrap().len(),
             SYNTHESIZED_DETAIL_LIMIT
         );
+    }
+
+    #[test]
+    fn a_bare_414_and_431_explain_themselves_naming_a_proxy() {
+        let p = Problem::from_http(414, None, b"");
+        let d = p.detail.unwrap();
+        assert!(d.contains("server or a proxy in front of it") && d.contains("64 KiB"), "{d}");
+        let p = Problem::from_http(431, None, b"");
+        let d = p.detail.unwrap();
+        assert!(d.contains("server or a proxy in front of it") && d.contains("100 header fields"), "{d}");
+    }
+
+    #[test]
+    fn a_deploy_431_keeps_the_header_line() {
+        let d = Problem::from_http(431, None, b"").for_deploy().detail.unwrap();
+        assert!(d.contains("100 header fields") && d.contains("server or a proxy in front of it"), "{d}");
+    }
+
+    #[test]
+    fn for_deploy_rewrites_only_a_414() {
+        let raw = json!({"status": 500, "detail": BARE_414_URL});
+        assert_eq!(Problem::from_raw(500, raw).for_deploy().detail.as_deref(), Some(BARE_414_URL));
+    }
+
+    #[test]
+    fn a_deploy_414_names_the_query_string() {
+        let d = Problem::from_http(414, None, b"").for_deploy().detail.unwrap();
+        assert!(d.contains("query string") && d.contains("server or a proxy in front of it"), "{d}");
+    }
+
+    #[test]
+    fn a_problem_json_414_keeps_the_hosts_own_detail() {
+        let body = br#"{"status": 414, "detail": "host words"}"#;
+        let p = Problem::from_http(414, Some("application/problem+json"), body).for_deploy();
+        assert_eq!(p.detail.as_deref(), Some("host words"));
     }
 }

@@ -10,6 +10,7 @@ sources:
   - path: cli/src/route.rs
   - path: cli/src/mcp/route.rs
   - path: cli/src/mcp/resources.rs
+  - path: cli/src/mcp/strict_json.rs
   - path: cli/src/mcp/forge.rs
   - path: cli/CLAUDE.md
   - path: cli/docs/mcp/SPEC-GAPS.md
@@ -18,22 +19,31 @@ sources:
 # restact mcp: the MCP bridge
 
 `cli/src/mcp/` (`restact mcp`, the `mcp` feature of the `restact` crate) is an MCP server that is a **pure HTTP client** of any REST:ACT host:
-it embeds nothing and grants nothing; its whole authority is the bearer it forwards
-(runs-as-caller end to end). There are NO in-process references between `cli/src/mcp` and
+it embeds nothing and grants nothing; its whole authority is the bearer it forwards and, when
+configured, its file root (runs-as-caller end to end; a listener shares both with every local
+process, so it refuses to start with either unless acknowledged). There are NO in-process references between `cli/src/mcp` and
 `host/src`: every hop is HTTP, so no module arrow joins them.
 
 The HTTP client itself is the `restact` library core in `cli/src/`: `HostClient`
 (`cli/src/host.rs`), the discovery model (`cli/src/discovery.rs`), RFC 9457 parsing
-(`cli/src/problem.rs`), the route rules and `resolve_route_kind` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
+(`cli/src/problem.rs`), whose error an HTTP verb's answer is and the discovery lookup behind it (`cli/src/http_verb.rs`), the route rules and `resolve_route_kind` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
 rmcp half, in the same crate.
 
 The mapping: MCP `tools/list` ← the host's discovery document (`cli/src/host.rs` `discover`,
-`cli/src/discovery.rs`, encoded into tool names by `cli/src/mcp/tools.rs`); `tools/call` ←
+`cli/src/discovery.rs`, encoded into tool names by `cli/src/mcp/tools.rs`); the bridge builds the catalog per request from the calling
+credential's own discovery, never shared across callers; `tools/call` ←
 `GET /v1/<obj>:<fn>` / `POST /v1/<obj>:<action>` (`bridge.rs` `call_tool`); `resources/*` ← the
 object data plane (`resources.rs`); `deploy_verb`/`delete_verb` ← `PUT`/`DELETE
 /v1/<obj>:<verb>/code` (`forge.rs`). Every tool that puts a route or object path into a URL goes
 through the one safe route builder: the rules in `cli/src/route.rs`, the MCP error wrappers in
 `cli/src/mcp/route.rs`.
+
+A successful host body reaches the caller byte-exact up to the cap (`RESTACT_MCP_MAX_BLOB_BYTES` on the inline object and verb paths, 25 MiB elsewhere), shaped by its media type (ADR-0153): one classifier,
+`tools::classify_body`, decides JSON, text or binary for every verb tool, `get_object` and `resources/read`.
+It parses JSON with `strict_json.rs`, which refuses a repeated member name, so a tool's text block and its
+`structuredContent` never disagree.
+
+A verb whose discovery entry carries `httpVerb` is rendered as a `{status, location?, body?}` result envelope with its own error provenance, not by this classifier alone (D32 in `cli/docs/mcp/DESIGN.md`); one gated by `httpVerb.verify` is no tool and has no recipe (D33).
 
 Rules live in `cli/CLAUDE.md`: the draft wins over host behavior, unadvertised
 features are absent, config is the `RESTACT_MCP_*` environment with the selected context as the default target, and a gap in the standard is recorded in

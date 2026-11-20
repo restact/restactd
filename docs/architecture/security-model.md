@@ -31,19 +31,19 @@ A verb executes with the caller's authority, never more. Verbs that call verbs p
 
 ### Anonymous mutation
 
-Once any authentication is configured, anonymous callers can read and invoke public actions but cannot mutate. Deploys, management writes and data-plane writes return `401`. With no authentication configured, the server is open by design and meant for loopback only.
+Once any authentication is configured, anonymous callers can read and invoke public actions but cannot mutate. Deploys, management writes and data-plane writes return `401`. With no authentication configured, the server is open by design and meant for loopback only. A non-loopback bind with no authentication refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set.
 
 ### Request admission
 
-Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching the server. `/healthz` and `/readyz` are exempt, so probes that address the container by IP work. A non-loopback bind without that list refuses to start. Browser-origin writes and every `/mcp` request from another origin are refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits the origin. Global limits cap in-flight requests and concurrently executing verbs, and requests have a timeout that also covers the body transfer.
+Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching the server. `/healthz` and `/readyz` are exempt, so probes that address the container by IP work. A non-loopback bind without that list refuses to start. Browser-origin writes and, while the MCP facet is mounted, every `/mcp` request from another origin are refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits the origin. Global limits cap in-flight requests and concurrently executing verbs, and requests have a timeout that also covers the body transfer.
 
 ### Authentication
 
-Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. All three OIDC variables (issuer, JWKS URL and audience) are required: setting only some of them, or any to an empty value, refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address), and the boot line `auth: OIDC/JWKS verification enabled …` confirms it. A set-but-unusable JWT secret or trusted-header setting refuses boot too, so a host never starts with auth silently off. The trusted header is unsigned, so it is safe only when the server is reachable solely through the proxy that sets it.
+Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token (which must carry `exp` and may not live longer than `RESTACT_JWT_MAX_TTL_SECS`, seven days by default), or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. All three OIDC variables (issuer, JWKS URL and audience) are required: setting only some of them, or any to an empty value, refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address), and the boot line `auth: OIDC/JWKS verification enabled …` confirms it. A set-but-unusable JWT secret or trusted-header setting refuses boot too, so a host never starts with auth silently off. The trusted identity, roles, groups and scopes headers are unsigned, so they are safe only when the server is reachable solely through a proxy that removes the client's copy of each one, including one the proxy does not set itself.
 
 ### Process isolation
 
-With `RESTACT_ISOLATION=process`, each request runs in a separate worker subprocess, so tenants do not share a process address space. The worker carries the full principal and applies the same limits, and the full conformance suite passes on both backends. The compile cache that workers share is sealed with an HMAC and checked before each load.
+With `RESTACT_ISOLATION=process`, each request runs in a separate worker subprocess, so tenants do not share a process address space. The worker carries the full principal and applies the same limits, and the full conformance suite passes on both backends. The compile cache is sealed with an HMAC and checked before each load, and only the server holds the key or touches the cache: a worker asks the server for each component and gets it re-sealed under a key made at boot, so an escaped, confined worker cannot plant an entry anyone else loads. On Linux each worker also starts from an empty environment, marks itself non-dumpable and confines itself with a Landlock domain and a seccomp socket filter before it reads a request, so an escaped worker reaches the store and little else: not the parent's environment, the signing secret, the secrets files, the identity key, the compile-cache key or cache, this binary (no rule grants execute, so no program file runs by path) or the server user's other files. What stays is the same operating-system user, the store and its credentials, and, where confinement is `best-effort` without Landlock or `off`, the key file. Under the default setting a host that cannot apply that refuses to start. [What process isolation buys](../project/limits.md#what-process-isolation-buys) lists what stays reachable.
 
 ### Egress mediation
 
@@ -63,6 +63,10 @@ Caller-, guest- and deployer-chosen values are escaped before they reach a log l
 
 PostgreSQL connections require TLS by default. Weaker modes are refused unless you set the explicit plaintext opt-out, which is intended for loopback development. A durable data directory that cannot be opened stops the server rather than silently falling back to memory.
 
+The compile cache is bounded while the host runs, so a flood of uploads cannot fill its disk.
+
+Memory for loaded components is bounded the same way. Each process keeps at most `RESTACT_LOADED_COMPONENTS_MAX_BYTES` of them, each charged twice its compiled image plus a term for every function, export, type and instantiation the engine builds from it, counted from the compiled form so a few kilobytes of upload cannot hide a large heap; a component charged over twice the artifact cap is refused at deploy. Eviction is by fair share: a principal's entries go first once it holds more than its share and someone else needs room, and the key that pays for a load is the caller whose request caused it (the writer, for a lifecycle hook), not the owner of a verb merely because someone else's request loaded it (a deploy is charged to the deployer, a schedule to its registrant). A reload that must compile takes a turn in the deploy queue, shared by every caller waiting on it, so rotating among many verbs cannot hold the compile slot ahead of other callers' deploys. Under process isolation a worker takes the host's bound in its request, and the host itself keeps loaded only the script runners and the hooks that data-plane writes fire.
+
 ## Trusted computing base
 
 These components must be correct for the guarantees above to hold:
@@ -72,13 +76,51 @@ These components must be correct for the guarantees above to hold:
 - The two runner components, QuickJS and monty, which interpret all script verbs. Every script verb shares a runner, so a runner defect would affect all of them. They are built once and the host loads them from files you choose.
 - Native verbs registered by an embedding program, which run as trusted host code.
 
+## Known limitations
+
+These are places where the guarantees above stop. Each is a property of the current design, not a configuration mistake.
+
+### Not independently audited
+
+No third party has audited restactd. The guarantees on this page are the intended design, backed by the project's own tests, and they still need outside review. See [Limits](../project/limits.md#what-the-sandbox-does-not-cover).
+
+### Side channels
+
+The default backend runs every verb inside the host process, so concurrent invocations share that process's address space and its CPU caches. The sandbox keeps a verb from reading another tenant's memory through the host's interfaces. It does not stop a microarchitectural side channel such as Spectre. Verb clocks are floored to 1 ms with no jitter, which removes the cheap timer. A verb that spins to a tick edge and counts iterations can still recover finer timing, so the floor raises the cost of a timing attack and does not remove it. Randomness is not withheld.
+
+`RESTACT_ISOLATION=process` runs each invocation in its own worker process, so tenants no longer share an address space with each other or with the host's secrets. The workers still run on the same machine: they share the CPU, its caches and the kernel, run as the same operating-system user and open the same store. On Linux each worker is confined by Landlock and a socket filter, which narrows what an escaped worker can reach but does not filter its other syscalls or change what it shares with its neighbours. Process isolation narrows a Spectre-class attack and does not close it. It is not a boundary against a co-resident attacker with a precise timer on the same cores. Operators who cannot accept that should keep mutually distrusting tenants on separate hosts. There is no microVM backend. The [process isolation](../project/limits.md#what-process-isolation-buys) note lists what else a worker shares with the host.
+
+### Shadowed verbs
+
+Resolution picks the most specific definition that matches the object's path. A literal segment beats an `{id}` wildcard, so `ws/bobws:pageView` replaces `ws/{id}:pageView` for that one object, and an uploaded verb replaces a native verb registered at the same route. This is how a user customizes their own object, and it also means the verb that runs is not always the one a caller expects. The same rule applies to the accessor verbs (`:get`, `:list`, `:update`, `:set`, `:create`, `:delete`) that serve the plain `GET` and `PUT` of an object, so a shadowing accessor can answer for the object's data.
+
+A caller who invokes a verb on someone else's object therefore runs code the object's owner chose, with the caller's own authority. If the owner deployed the shadow with `runs_as=owner`, it runs with the owner's authority instead, and the caller has still asked for something other than they expected. What limits this:
+
+- A new verb is private to its deployer. A shadow reaches other callers only after its owner grants them `execute`.
+- On a host with authentication, the default `strict` binding mode refuses a verb deployed on an object the deployer does not own. Under `implicit` binding, which is the default only without authentication, any caller can define a verb at a route nothing is registered at, including under another principal's objects.
+- A read-only delegated grant admits only function invocations, so a shadow it reaches can return false output but cannot change state. A path-scoped sub-token runs no verb and no accessor: it reads the stored representation of an object directly.
+
+What remains is left to the people on each side. The server does not stop an object's owner from shadowing a verb that the collection's owner deployed, and there is no way to seal a definition against shadowing. Clients should treat the output of a verb on an object they do not own as untrusted. Operators decide who may own the objects that shared verbs run against, which is the same decision as who may define verbs where.
+
+### Uploaded code is not scanned
+
+The host checks a component's imports against the offered set and nothing else. It does not sign modules and does not inspect their code, so it cannot tell whether an upload is malicious, including code written by a model. The sandbox and the budgets are the defence, not review of the code.
+
+### Route scan on PostgreSQL management writes
+
+On PostgreSQL, an instance-path management write whose exact key is absent scans the stored routes under its first path segment before the write is applied. Anonymous and out-of-scope callers are refused first, so the scan is paid only by an authenticated, in-scope caller for their own request, and its cost grows with the routes under that segment. Operators who want to bound it can rate limit management writes at the proxy.
+
+### Object ownership is first-writer-owns
+
+On a fresh authenticated host any caller can create a collection root and own everything hung under it, then define wildcard verbs there that run for every user of the collection. Seed the roots as the operator before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) and [Audit a store for ancestor claims](../operate/storage.md#audit-a-store-for-ancestor-claims) for finding claims already made.
+
 ## Operator responsibilities
 
 The server cannot enforce these for you:
 
 - Configure authentication before exposing the server beyond loopback.
 - Terminate TLS in front of the server and set `RESTACT_ALLOWED_HOSTS` to the names clients use.
-- Keep the trusted-header mode behind a proxy that sets the header and strips client copies, or use OIDC.
+- Keep the trusted-header mode behind a proxy that removes the client's copy of every trusted header (identity, roles, groups, scopes), or use OIDC.
 - Decide who may deploy verbs, and seed collection roots before users arrive. Object ownership is first-writer-owns.
 - Set quotas and request ceilings that fit your load, and use a durable store.
 - Protect the secrets mount, the JWT secret and the compile cache key.

@@ -5,6 +5,7 @@ Rewrites TRACKED text files (git ls-files) with an ordered rule table read from 
 Globs use fnmatch semantics (`*` also matches `/`). Rules are regexes applied in order; no rule's
 `to` may re-match its own `from`, which makes a second --apply a no-op.
   --check   exit 1 if any file would change (per-file counts printed)
+  PATH...   only these tracked paths (default: every tracked file)
   --apply   rewrite in place (per-file counts printed)
   --report  print residual lines still matching the sets' `near_miss` regexes in included files
   --triage OUT  after --apply: write the reviewer's pack (census, buckets, seeded sample, every
@@ -13,8 +14,8 @@ Globs use fnmatch semantics (`*` also matches `/`). Rules are regexes applied in
 import argparse, fnmatch, json, random, re, shutil, subprocess, sys, tomllib
 from pathlib import Path
 
-def tracked(root):
-    out = subprocess.run(["git", "-C", root, "ls-files", "-z"], check=True, capture_output=True).stdout
+def tracked(root, paths=()):
+    out = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", *paths], check=True, capture_output=True).stdout
     return [p for p in out.decode().split("\0") if p]
 
 def hit(path, globs):
@@ -162,13 +163,14 @@ def main():
     for m in ("--check", "--apply", "--report"):
         mode.add_argument(m, action="store_true")
     mode.add_argument("--triage", metavar="OUT")
+    ap.add_argument("paths", nargs="*", metavar="PATH")
     a = ap.parse_args()
     if a.triage:
         return triage(a.triage, a.root)
     sets = load(a.config, a.sets)
     root = Path(a.root)
     files = hits = residual = 0
-    for rel in tracked(a.root):
+    for rel in tracked(a.root, a.paths):
         p = root / rel
         if not p.is_file():
             continue

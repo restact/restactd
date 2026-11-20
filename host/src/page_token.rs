@@ -2,7 +2,8 @@
 //!
 //! The listing's `nextPageToken` and `object.query`'s cursor are an AEAD seal of the scan
 //! position, so a token discloses nothing about the row it resumes after and a client cannot
-//! forge one. ChaCha20-Poly1305 (RFC 8439) from `ring`; the 32-byte key lives in the store
+//! forge one. ChaCha20-Poly1305 (RFC 8439) from `ring`; the same host key also yields `k_tag`,
+//! the HMAC key behind object ETags (ADR-0148). The 32-byte key lives in the store
 //! (`Store::page_token_key`), created only by the server at boot (`server_key`) and only loaded
 //! by an isolation worker (`worker_key`).
 //!
@@ -67,6 +68,9 @@ pub enum PageTokenError {
     /// every query entry point already returns it, and a page with no rows and no token cannot
     /// be told apart from an empty one.
     StoreUnavailable,
+    /// The invocation's wall-clock limit passed while the query ran. Only a verb-tier call carries a
+    /// deadline; the host maps this to `timeout`.
+    DeadlinePassed,
 }
 
 impl std::fmt::Display for PageTokenError {
@@ -75,16 +79,19 @@ impl std::fmt::Display for PageTokenError {
             PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
             PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
+            PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
         }
     }
 }
 
 impl std::error::Error for PageTokenError {}
 
-/// The loaded AEAD key. Never printed.
+/// The loaded AEAD key and the derived object-tag MAC key `k_tag` (ADR-0148). Never printed.
 pub(crate) struct PageTokenKey {
     /// `None` only if `ring` rejected a 32-byte key, which it does not; then every call fails closed.
     key: Option<LessSafeKey>,
+    /// ADR-0148 D2: `HMAC-SHA256(k_host, "restact object-etag v1")`, the object-tag MAC key.
+    k_tag: ring::hmac::Key,
 }
 
 impl std::fmt::Debug for PageTokenKey {
@@ -136,7 +143,25 @@ fn padded_len(n: usize) -> usize {
 
 impl PageTokenKey {
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
-        Self { key: UnboundKey::new(&CHACHA20_POLY1305, bytes).ok().map(LessSafeKey::new) }
+        let host = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes);
+        let k_tag = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ring::hmac::sign(&host, b"restact object-etag v1").as_ref());
+        Self { key: UnboundKey::new(&CHACHA20_POLY1305, bytes).ok().map(LessSafeKey::new), k_tag }
+    }
+
+    /// ADR-0148 D2: the quoted object tag, `HMAC-SHA256(k_tag, be32(len(path)) || path || canonical)`
+    /// in lowercase hex, where `canonical` is the RFC 8785 form of the tag basis.
+    pub(crate) fn object_tag(&self, path: &str, canonical: &[u8]) -> String {
+        let mut ctx = ring::hmac::Context::with_key(&self.k_tag);
+        ctx.update(&(path.len() as u32).to_be_bytes());
+        ctx.update(path.as_bytes());
+        ctx.update(canonical);
+        let mut out = String::with_capacity(66);
+        out.push('"');
+        for b in ctx.sign().as_ref() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out.push('"');
+        out
     }
 
     /// Seal `pos` for `plane` and `id`. Under path order the order value is not carried.
@@ -231,5 +256,26 @@ pub(crate) fn worker_key(store: &dyn Store) -> anyhow::Result<PageTokenKey> {
     match store.load_page_token_key().map_err(|e| anyhow::anyhow!("page-token key: {e}"))? {
         Some(k) => Ok(PageTokenKey::from_bytes(&k)),
         None => Err(anyhow::anyhow!("page-token key absent; the server creates it at boot")),
+    }
+}
+
+#[cfg(test)]
+mod object_tag_kat {
+    use super::PageTokenKey;
+    use ring::hmac::{sign, Context, Key, HMAC_SHA256};
+
+    /// ADR-0148 D2 known answer: pins the k_tag derivation and the be32 path-length prefix.
+    #[test]
+    fn object_tag_matches_an_independent_hmac() {
+        let k = [7u8; 32];
+        let k_tag = sign(&Key::new(HMAC_SHA256, &k), b"restact object-etag v1");
+        let mut c = Context::with_key(&Key::new(HMAC_SHA256, k_tag.as_ref()));
+        c.update(&5u32.to_be_bytes());
+        c.update(b"a/b/c");
+        c.update(b"{\"x\":\"1\"}");
+        let want = format!("\"{}\"", c.sign().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let got = PageTokenKey::from_bytes(&k).object_tag("a/b/c", b"{\"x\":\"1\"}");
+        assert_eq!(got, want);
+        assert_ne!(got, PageTokenKey::from_bytes(&k).object_tag("a/b", b"/c{\"x\":\"1\"}"), "the length prefix separates path from body");
     }
 }

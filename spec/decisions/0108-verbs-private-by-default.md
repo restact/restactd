@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0108 — Verbs are born private; the `readers:<path>` matcher; conditional requests on verb management
 
+D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
+
 ## Context
 
 - **Before this ADR a verb was born public.** `POST /v1/modules` builds a fresh verb's policy with `Policy::default_for(uploader)`, which is `read: public`, `execute: public`, `write: owner`. The only narrowing is `exec=owner`, which sets `execute` to `owner` and leaves `read` public. Any other `exec` value, `exec=Owner` or `exec=private` included, was silently treated as public. `exec` is not in the draft's list of reference-profile parameters at all (§Verb declaration). A born-public verb is readable and runnable by every principal before anyone has chosen its audience.
@@ -206,6 +208,8 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   there is one canonical spelling per key. Only a differently named wildcard still arrives
   (`a/b/{x}:v` and `a/b/{id}:v`): the host treats any `{name}` segment as the one wildcard, and
   canonicalizes it identically for create-only and for replacement.
+  *Amended 2026-11-17 (restactd#1482):* the `/a/:x` spelling of `a:x` also arrives: it is rewritten to `a:x` first, ahead
+  of both comparisons, so it is not a second key. A trailing `/` or empty segment elsewhere (`a//:x`) stays refused.
 - **It is atomic.** Of two or more concurrent create-only requests for the same key, at most one
   succeeds, and the others receive `412`. The server decides existence and creates the verb in
   one step. That closes the `GET`-then-`POST` race between create-only callers. A *plain* `POST`
@@ -240,9 +244,51 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
   canonical (path pattern, verb name) of the request's own route (an instance path of a wildcard
   verb is its own key, because that is the key a write lands on), so it exists before any registration does, covers the check and the write for every
   facet, and covers **every** `POST /v1/modules` to the key: the replacement gate, the
-  create-only check and the deploy (`with_verb_key` in `management.rs`). The section is per process: on a multi-node PostgreSQL deployment, create-only and the section do
-  not span nodes (registrations propagate eventually, ADR-0050), so the draft's atomic create-only
-  requirement is not met across nodes. The token stays advertised; the gap is restact#204.
+  create-only check and the deploy (`verb_section` in `management.rs`). *Amended 2026-11-04
+  (restact#204, approved by Nathan):* on a coordinator that spans nodes (the PostgreSQL one) the
+  section is cluster-wide. It takes a `verb:`-namespaced advisory lock on the same canonical key,
+  in the same `with_locks` call as any anchor object lock, and re-reads the route from the store
+  before the gate, the precondition and the write, so every node decides on committed state and a
+  failed re-read, or a stored verb this node cannot load, refuses the write (`503`). Create-only is therefore atomic across nodes, as the
+  draft requires. The in-process and filesystem backends are unchanged (one process, no extra lock
+  or read). The token stays advertised.
+
+  *Amended 2026-11-07 (restact#1177, #1167, #1168, #1169, follow-ups of #204; approved by Nathan,
+  with the `props:` lock on every backend):*
+  - **The held key is re-read without the reconcile mutex.** Inside the section, a PostgreSQL write
+    re-reads its own `verb:` key with `refresh_held`: one indexed read, applied unconditionally (a
+    present row is indexed with no floor, an absent one removes the entry), taking no reconcile
+    mutex. A floored read would be unsafe: a reconcile that read before this write could insert the
+    stale record after the floor was taken. The section holds `verb:<key>`, so no writer can change
+    that row, and the value read is the newest any reconcile can read. The LISTEN reload and
+    `reload_all` keep the mutex. No management write waits on a resync while it holds a cluster lock.
+  - **The definition refresh runs before the section.** `refresh_definitions` (the wildcard
+    definitions a write could resolve against) runs outside every cluster lock, under the mutex, so a
+    wait behind a resync costs only that request's latency. A definition row is not held by the
+    section, so reading it before or after the locks gives the same guarantee.
+    Amended 2026-11-08 (Nathan): the store route scans run outside the registry reconcile mutex, so a
+    write that waits cannot stall resyncs (#1197). The per-record re-reads and applies, and the local
+    candidate list, run under it. A route a peer adds between the scan and the mutex is missed, like a
+    definition created during the lock wait (#1196).
+  - **An instance-path write resolves its definition from the store.** On PostgreSQL such a write
+    first reads its exact key. If the key is absent it refreshes every stored definition that could
+    resolve the path (`Store::deployment_routes`: an index-only range scan by first segment, `{id}`
+    and `:`), so a definition a peer deployed or removed decides the authorization. If the exact key
+    vanished while the write waited for the section, the answer is `503` and nothing is written. A
+    stored definition this node cannot load fails the write only if it could be the one that resolves
+    (at least as specific as the definition resolved after the refresh); then the `503` says an operator
+    must repair it, without "retry", since a retry cannot clear it. A blob read error keeps "retry". The
+    scan runs before the caller is authorized, so an authenticated caller can trigger it; its cost
+    grows with the routes under the first segment.
+  - **`PUT …:verb/props` takes a `props:<object pattern>` lock on every backend**, in the same
+    `with_locks` call as the verb key, so the declaration check and the insert are one step. On
+    PostgreSQL the declarations are checked against the stored sibling routes of that pattern
+    (`409` on a clash; `503` "declarations could not be read" when the store errors) plus the native
+    verbs of the registry; on the in-process and filesystem backends the registry check runs inside
+    the lock. The PostgreSQL check reads uploaded siblings from the store but native siblings from the
+    local registry, so it assumes every node registers the same native verbs. A peer's declaration or its removal is therefore seen, and two nodes declaring one name
+    on one object at once yield one `204` and one `409`.
+  - **Reown** takes the coupled anchor's lock; see ADR-0111 D3 and consequence 7.
 
 ### D12 — Feature token `verb-conditional-requests`
 
@@ -399,7 +445,7 @@ back to the simple profile.
   concurrent change. On a host without the token, nothing changes, and a client that needs these
   guarantees refuses rather than pretends.
 - **D7: every verb-policy enforcement site is handed a store-backed resolver.** A verb policy used to be decided from the policy and the principal alone; a `readers:` matcher needs one object-read check, through `ReadersResolver` (the primitive is `object_directly_readable`, plus the principal's path-scoped sub-token confinement, as a data-plane `GET` would apply). Two invariants:
-  - every verb-policy enforcement site evaluates `readers:` for exactly one principal, through a store-backed resolver: direct invoke and each compose hop (`invoke_core`), the `restact.policy` root pre-check (also under `RESTACT_ISOLATION=process`, where the worker's own executor evaluates it), schedule and subscription targets, a replacement's `write` gate, every verb-property read and write (`manage` stays owner-only and never consults a matcher), and the fail-closed `write` pre-check on object delete;
+  - every verb-policy enforcement site evaluates `readers:` for exactly one principal, through a store-backed resolver: direct invoke and each compose hop (`invoke_core`), the `restact.policy` root pre-check (also under `RESTACT_ISOLATION=process`, where the worker's own executor evaluates it), schedule and subscription targets, a replacement's `write` gate, every verb-property read and write (`manage` stays owner-only and never consults a matcher), and the fail-closed `manage` pre-check on object delete (owner-only; no matcher, see ADR-0030's 2026-11-11 amendment);
   - `readers:` in object `$policy` and in per-property ACLs loads as deny-all: the shared matcher parser stays ignorant of `readers:`, and a verb-policy-only parser (used by the verb-policy write path and the persisted-policy load, so a durable host keeps the audience across a restart) is the only one that produces the evaluable matcher. `parse_admin_matchers` treats it as unsupported, so `RESTACT_ADMIN_RESET=readers:x` stays off with its warning.
 - **Cost.** The reference host needs a per-key critical section over every deploy (D11), two new validators, `ETag` on four more responses, four more advertised tokens, and conformance checks on both executor backends gated on each token.
 - **Not decided here.**
@@ -416,4 +462,4 @@ back to the simple profile.
 
 ## Tests
 
-Pinned by the born-private, `exec`, owner-replacement, `readers:`, validator, `If-Match`, create-only, `verb-reference-deployment` and partial-policy cases in `host/src/http_tests.rs`, the born-private and conditional cells in `conformance/` (gated on each token, run on both backends), and `scripts/spike-smoke.sh`.
+Pinned by the born-private, `exec`, owner-replacement, `readers:`, validator, `If-Match`, create-only, `verb-reference-deployment` and partial-policy cases in `host/src/tests/http_tests.rs`, the born-private and conditional cells in `conformance/` (gated on each token, run on both backends), and `scripts/spike-smoke.sh`.

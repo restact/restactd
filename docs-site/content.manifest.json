@@ -133,6 +133,13 @@
     "label": "Outbound calls and secrets"
   },
   {
+    "src": "docs/guides/webhooks.md",
+    "slug": "guides/webhooks",
+    "group": "Guides",
+    "order": 95,
+    "label": "Signed webhooks"
+  },
+  {
     "src": "docs/guides/authentication.md",
     "slug": "guides/authentication",
     "group": "Guides",
@@ -236,6 +243,13 @@
     "group": "Reference",
     "order": 50,
     "label": "Errors and status codes"
+  },
+  {
+    "src": "docs/reference/wasm-runner.md",
+    "slug": "reference/wasm-runner",
+    "group": "Reference",
+    "order": 55,
+    "label": "The wasm-runner"
   },
   {
     "src": "docs/reference/conformance.md",

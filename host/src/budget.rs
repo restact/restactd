@@ -10,7 +10,7 @@
 //! sub-members amendment §8 enumerates, carries every other sub-member (and every
 //! other key inside a `bySubject` entry) through verbatim, and retries on
 //! `PreconditionFailed` until the caller's wall budget is exhausted
-//! (`egress-busy`, ADR-0094 D9's existing code, reused).
+//! (`unavailable`).
 //!
 //! This module is self-contained: it knows nothing about the `llm` typed
 //! interface, connector records, or pricing. `llm.rs` (its seam) calls
@@ -27,8 +27,6 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use crate::auth::Principal;
-use crate::data_plane::object_etag;
-use crate::egress::EGRESS_BUSY;
 use crate::store::ObjectPolicyRecord;
 use crate::wasm_exec::{registrant_principal, ExecCtx, InvokeError, WritePrecondition};
 
@@ -49,8 +47,16 @@ fn exhausted(detail: impl Into<String>) -> InvokeError {
     InvokeError::Refused { code: BUDGET_EXHAUSTED.to_string(), detail: detail.into() }
 }
 
+/// A store read fault is `unavailable` (503, retry), never "absent": the row or root may exist.
+fn read_fault(e: InvokeError) -> InvokeError {
+    match e {
+        InvokeError::Unavailable(m) => busy(m),
+        other => other,
+    }
+}
+
 fn busy(detail: impl Into<String>) -> InvokeError {
-    InvokeError::Refused { code: EGRESS_BUSY.to_string(), detail: detail.into() }
+    InvokeError::Refused { code: "unavailable".to_string(), detail: detail.into() }
 }
 
 /// D1 rule 3 / amendment item 1's literal check: the list is EXACTLY `["owner"]`.
@@ -190,6 +196,18 @@ fn put_obj(map: &mut Map<String, Value>, key: &str, value: Map<String, Value>) {
     map.insert(key.to_string(), Value::Object(value));
 }
 
+/// One operator-facing line for a budget refusal whose guest-visible detail names no
+/// principal; every value is escaped, the principals being caller- or owner-chosen labels.
+fn log_budget_refusal(path: &str, what: &str, who: &[(&str, &str)]) {
+    use crate::egress::escape_field;
+    let fields: String = who.iter().map(|(k, v)| format!(" {k}='{}'", escape_field(v))).collect();
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM,
+        "llm-budget: refused: {what} budget={}{fields}",
+        escape_field(path)
+    );
+}
+
 /// `<b>`'s per-principal sub-ceiling, from the top-level `subCeilings` property:
 /// `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. `Ok(None)` when the map, the
 /// caller's entry, or its `ceilingUsdMicros` is absent (bounded by the root ceiling
@@ -206,7 +224,9 @@ fn subject_ceiling(attrs: &crate::store::Attrs, path: &str, principal: &str) -> 
         .ok_or_else(|| unconfigured(format!("the budget at {path:?}: `subCeilings` is not a JSON object")))?;
     let Some(entry) = map.get(principal) else { return Ok(None) };
     let entry = entry.as_object().ok_or_else(|| {
-        unconfigured(format!("the budget at {path:?}: `subCeilings` entry for {principal:?} is not an object"))
+        // The detail reaches a guest, so the entry's principal is logged, not named there.
+        log_budget_refusal(path, "a `subCeilings` entry is not an object", &[("key", principal)]);
+        unconfigured(format!("the budget at {path:?}: a `subCeilings` entry is not an object"))
     })?;
     dec_member(entry.get("ceilingUsdMicros"))
         .map_err(|()| bad_dec(path, "subCeilings entry `ceilingUsdMicros`"))
@@ -298,7 +318,7 @@ pub(crate) struct BudgetRef {
 /// envelope: `budget_path` is the connector's own `budget` (`None` ⇒
 /// `budget-unconfigured`); `connector_owner` is the connector object's own
 /// stored `$owner`. Every refusal here is one of D8's three "no budget to spend
-/// against" codes; `budget-exhausted`/`egress-busy` are never returned here.
+/// against" codes, or `unavailable` on a store fault; `budget-exhausted` is never returned here.
 pub(crate) fn resolve_budget(
     exec: &ExecCtx,
     budget_path: Option<&str>,
@@ -313,8 +333,9 @@ pub(crate) fn resolve_budget(
     let ledger_prefix = format!("{root}/ledger");
 
     // Absent ⇒ `budget-unconfigured` (the host never creates `state`).
+    // A store fault is "unavailable" (503), not `budget-unconfigured`: the root may well exist.
     let owner = exec
-        .object_owner(&state_path)
+        .object_owner(&state_path)?
         .ok_or_else(|| unconfigured(format!("no budget root at {state_path:?} (`state` is absent)")))?;
 
     // Amendment item 1 (B1): owner-equality on the two records' OWN `$owner` —
@@ -325,8 +346,14 @@ pub(crate) fn resolve_budget(
         return Err(unconfigured(format!("the budget at {state_path:?} carries a non-string `$owner`")));
     }
     if owner != connector_owner {
+        // The detail reaches a guest, so the two owners are logged, not named there.
+        log_budget_refusal(
+            &state_path,
+            "the budget is not owned by the connector's owner",
+            &[("budget_owner", &owner), ("connector_owner", connector_owner)],
+        );
         return Err(unconfigured(format!(
-            "the budget at {state_path:?} is owned by {owner:?}, not the connector's own owner {connector_owner:?}"
+            "the budget at {state_path:?} is not owned by the connector's own owner"
         )));
     }
 
@@ -346,7 +373,7 @@ pub(crate) fn resolve_budget(
     // Read `state` AS its own owner (the setuid idiom) to see `totals` and the
     // rest of the top-level configuration.
     let owner_principal = registrant_principal(&owner);
-    let attrs = exec.read_object(&state_path, &owner_principal).ok_or_else(|| {
+    let attrs = exec.read_object_checked(&state_path, &owner_principal).map_err(read_fault)?.ok_or_else(|| {
         unconfigured(format!("the budget at {state_path:?} is unreadable even as its own owner"))
     })?;
 
@@ -381,8 +408,9 @@ pub(crate) fn resolve_budget(
 /// What a reserve bills, before the call is performed.
 #[derive(Clone, Debug)]
 pub(crate) struct ReserveRequest {
-    /// The billed principal — the REAL caller (D6.5: under `runs_as=owner` this
-    /// is the switched frame's originator, never the switched-to owner).
+    /// The key the billed principal is filed under: the caller's id as the budget's owner reads it
+    /// (ADR-0174), an opaque string here. The billed caller is the real one (D6.5: under `runs_as=owner`
+    /// the switched frame's originator, never the switched-to owner).
     pub(crate) principal: String,
     pub(crate) connector: String,
     /// The concrete route (D6's `verb`).
@@ -443,7 +471,7 @@ fn deadline(wall_budget: Duration) -> Instant {
 /// §8 step 1 (reserve), restated: fold expired reservations, roll the period if
 /// due, admit or refuse against the two independent ceilings, then apply this
 /// reserve's own deltas — all inside one `totals` CAS, retried on `412` until
-/// `wall_budget` is exhausted (`egress-busy`). On admission, births the ledger
+/// `wall_budget` is exhausted (`unavailable`). On admission, births the ledger
 /// row; a row-write refusal releases the reservation (a second, compensating
 /// CAS) and refuses `budget-ungoverned`.
 pub(crate) fn reserve(
@@ -464,10 +492,9 @@ pub(crate) fn reserve(
                 budget.state_path
             )));
         }
-        let attrs = exec.read_object(&budget.state_path, &owner_principal).ok_or_else(|| {
+        let (attrs, etag) = exec.read_object_tagged_checked(&budget.state_path, &owner_principal).map_err(read_fault)?.ok_or_else(|| {
             unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path))
         })?;
-        let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         // Validate every owner-written ceiling at every tier, before any write (#882).
         let period_seconds = attr_dec(&attrs, &budget.state_path, "periodSeconds")?;
@@ -477,7 +504,7 @@ pub(crate) fn reserve(
 
         // §8 step 4 (fold), inside this same read-modify-write, before rollover
         // and before this reserve's own deltas.
-        let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms);
+        let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms)?;
 
         // Amendment item 3 / §8's rollover, grid-aligned.
         apply_rollover_if_due(&budget.state_path, &mut env, now_ms, period_seconds)?;
@@ -513,9 +540,15 @@ pub(crate) fn reserve(
                     .map(|e| (json_dec0(e, "spentUsdMicros"), json_dec0(e, "reservedUsdMicros")))
                     .unwrap_or((0, 0));
                 if s_spent.saturating_add(s_reserved).saturating_add(req.estimate_usd_micros) > sc {
+                    // The detail reaches a guest, so the subject is logged, not named there.
+                    log_budget_refusal(
+                        &budget.state_path,
+                        "a sub-ceiling would be exceeded",
+                        &[("key", req.principal.as_str())],
+                    );
                     return Err(exhausted(format!(
-                        "subject {:?}'s sub-ceiling ({sc}) would be exceeded on {:?}",
-                        req.principal, budget.state_path
+                        "the caller's sub-ceiling ({sc}) would be exceeded on {:?}",
+                        budget.state_path
                     )));
                 }
             }
@@ -661,7 +694,7 @@ pub(crate) fn reconcile(
 
     // r-2: the upfront row check, read BEFORE touching totals at all.
     let row_path = format!("{}/{}", budget.ledger_prefix, reservation.seq);
-    if let Some(row_attrs) = exec.read_object(&row_path, &owner_principal) {
+    if let Some(row_attrs) = exec.read_object_checked(&row_path, &owner_principal).map_err(read_fault)? {
         if row_is_terminal(&row_attrs) {
             return Ok(());
         }
@@ -718,10 +751,10 @@ fn reconcile_totals(
         if Instant::now() >= dl {
             return Err(busy("reconcile could not win its compare-and-swap within the call's wall budget"));
         }
-        let attrs = exec
-            .read_object(&budget.state_path, owner_principal)
+        let (attrs, etag) = exec
+            .read_object_tagged_checked(&budget.state_path, owner_principal)
+            .map_err(read_fault)?
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-reconcile", budget.state_path)))?;
-        let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
 
@@ -855,7 +888,7 @@ fn fold_expired(
     env: &mut Map<String, Value>,
     now_ms: u128,
     fold_after_ms: u128,
-) -> Vec<(u128, String, u128)> {
+) -> Result<Vec<(u128, String, u128)>, InvokeError> {
     prune_folded_reservations(env, now_ms, fold_after_ms);
     let open = env.get("openReservations").and_then(Value::as_object).cloned().unwrap_or_default();
     // Each expired entry carries the ORIGINAL held amount (`held`, always the
@@ -877,7 +910,8 @@ fn fold_expired(
             let held = json_dec0(obj, "usdMicros");
             let row_path = format!("{}/{}", budget.ledger_prefix, seq_str);
             let usd = exec
-                .read_object(&row_path, owner_principal)
+                .read_object_checked(&row_path, owner_principal)
+                .map_err(read_fault)?
                 .filter(row_is_terminal)
                 .and_then(|row| row.str_of("usdMicros").and_then(parse_dec))
                 .unwrap_or(held);
@@ -885,7 +919,7 @@ fn fold_expired(
         }
     }
     if expired.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut root_reserved = json_dec0(env, "reservedUsdMicros");
@@ -934,10 +968,10 @@ fn fold_expired(
         put_obj(env, "foldedReservations", folded_map);
     }
 
-    expired
+    Ok(expired
         .into_iter()
         .filter_map(|(seq_str, principal, _held, usd)| seq_str.parse::<u128>().ok().map(|seq| (seq, principal, usd)))
-        .collect()
+        .collect())
 }
 
 /// Amendment item 3 / §8's rollover formula: grid-aligned (the boundary
@@ -1065,11 +1099,11 @@ fn release_reservation(
                 "releasing a refused reservation could not win its compare-and-swap within the call's wall budget",
             ));
         }
-        let attrs = exec
-            .read_object(&budget.state_path, owner_principal)
+        let (attrs, etag) = exec
+            .read_object_tagged_checked(&budget.state_path, owner_principal)
+            .map_err(read_fault)?
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared while releasing a reservation", budget.state_path)))?;
 
-        let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
         let seq_key = seq.to_string();
@@ -1215,13 +1249,12 @@ fn release_row(
                 "releasing a pre-send-failed reservation's row could not win its compare-and-swap within the call's wall budget",
             ));
         }
-        let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
+        let Some((attrs, etag)) = exec.read_object_tagged_checked(&row_path, owner_principal).map_err(read_fault)? else {
             return Ok(());
         };
         if row_is_terminal(&attrs) {
             return Ok(());
         }
-        let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
         incoming.insert("usdMicros".to_string(), serde_json::Value::from("0".to_string()));
         incoming.insert("calls".to_string(), serde_json::Value::from("0".to_string()));
@@ -1263,11 +1296,12 @@ fn stamp_folded_rows(
 ) {
     for (seq, _principal, usd) in folded {
         let row_path = format!("{}/{}", budget.ledger_prefix, seq);
-        let Some(attrs) = exec.read_object(&row_path, owner_principal) else { continue };
+        // Best-effort stamp: an unreadable row is skipped and stays non-terminal, so the later
+        // reconcile or release still writes its real figure.
+        let Ok(Some((attrs, etag))) = exec.read_object_tagged_checked(&row_path, owner_principal) else { continue };
         if row_is_terminal(&attrs) {
             continue;
         }
-        let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
         incoming.insert("usdMicros".to_string(), serde_json::Value::from(usd.to_string()));
         incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
@@ -1307,13 +1341,12 @@ fn update_row(
         if Instant::now() >= dl {
             return Err(busy("the ledger row update could not win its compare-and-swap within the call's wall budget"));
         }
-        let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
+        let Some((attrs, etag)) = exec.read_object_tagged_checked(&row_path, owner_principal).map_err(read_fault)? else {
             return Ok(());
         };
         if row_is_terminal(&attrs) {
             return Ok(());
         }
-        let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
         incoming.insert("usdMicros".to_string(), serde_json::Value::from(actual.to_string()));
         let (estimate_flag, cache_state) = match outcome {
@@ -1398,6 +1431,72 @@ mod tests {
             InvokeError::Refused { code, .. } => code.as_str(),
             other => panic!("expected InvokeError::Refused, got {other:?}"),
         }
+    }
+
+    // ---- refusal details name no principal -------------------------------
+    // `llm.complete` hands a budget refusal's detail to the calling verb verbatim, so a detail that
+    // named the caller or an owner would tell the verb whose call it is (restactd#1495).
+
+    fn refused_detail(e: &InvokeError) -> &str {
+        match e {
+            InvokeError::Refused { detail, .. } => detail.as_str(),
+            other => panic!("expected InvokeError::Refused, got {other:?}"),
+        }
+    }
+
+    const CALLER: &str = "zzcaller1495";
+    const BUDGET_OWNER: &str = "zzbudgetowner1495";
+    const CONNECTOR_OWNER: &str = "zzconnector1495";
+
+    fn assert_names_no_principal(case: &str, e: &InvokeError, code: &str) {
+        assert_eq!(refused_code(e), code, "{case}");
+        let d = refused_detail(e);
+        for who in [CALLER, BUDGET_OWNER, CONNECTOR_OWNER] {
+            assert!(!d.contains(who), "{case}: the detail names '{who}': {d}");
+        }
+    }
+
+    #[test]
+    fn a_sub_ceiling_refusal_names_no_principal() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("1000000".to_string()));
+        attrs.insert("subCeilings".to_string(), serde_json::Value::from(json!({ CALLER: {"ceilingUsdMicros": "100"} }).to_string()));
+        seed_state(&e, "ws/b", BUDGET_OWNER, attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), BUDGET_OWNER).expect("resolves");
+        let err = reserve(e.ctx(), &b, req(CALLER, 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over the sub-ceiling");
+        assert_names_no_principal("sub-ceiling", &err, BUDGET_EXHAUSTED);
+        assert!(refused_detail(&err).contains("sub-ceiling"), "the refusal is the sub-ceiling one: {}", refused_detail(&err));
+        assert!(refused_detail(&err).contains("ws/b"), "the refusal names the budget path: {}", refused_detail(&err));
+    }
+
+    #[test]
+    fn an_owner_mismatch_refusal_names_no_principal() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            BUDGET_OWNER,
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
+        );
+        let err = resolve_budget(e.ctx(), Some("ws/b"), CONNECTOR_OWNER).expect_err("owner mismatch");
+        assert_names_no_principal("owner mismatch", &err, BUDGET_UNCONFIGURED);
+        assert!(refused_detail(&err).contains("ws/b"), "the refusal names the budget path: {}", refused_detail(&err));
+    }
+
+    #[test]
+    fn a_malformed_caller_sub_ceiling_entry_names_no_principal() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("subCeilings".to_string(), serde_json::Value::from(json!({ CALLER: "100" }).to_string()));
+        seed_state(&e, "ws/b", BUDGET_OWNER, attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), BUDGET_OWNER).expect("resolves");
+        let err = reserve(e.ctx(), &b, req(CALLER, 1, 10), WALL, 1_000, FOLD_AFTER).expect_err("a caller entry that is not an object");
+        assert_names_no_principal("malformed entry", &err, BUDGET_UNCONFIGURED);
+        let d = refused_detail(&err);
+        assert!(d.contains("subCeilings") && d.contains("ws/b"), "the refusal names the field and the budget path: {d}");
     }
 
     // ---- resolve_budget --------------------------------------------------
@@ -1548,6 +1647,20 @@ mod tests {
 
     const WALL: Duration = Duration::from_millis(500);
     const FOLD_AFTER: u128 = 60_000;
+
+    /// ADR-0148 D1: a state object that also holds `$blob` keeps a tag covering its members, so
+    /// `reserve` commits its CAS (it does not end `busy`) and every call is counted.
+    #[test]
+    fn reserve_on_a_state_that_holds_a_blob_commits_and_counts_every_call() {
+        let e = exec();
+        e.object_put_blob("ws/b/state", &owner_p("alice"), "application/octet-stream", vec![1], None).expect("blob");
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r1 = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("first reserve commits");
+        let r2 = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("second reserve commits");
+        assert_eq!((r1.seq, r2.seq), (1, 2));
+        assert_eq!(json_dec0(&read_totals(&e, "ws/b", "alice"), "calls"), 2);
+    }
 
     #[test]
     fn reserve_then_reconcile_tier0_never_tracks_usd() {
@@ -1787,7 +1900,7 @@ mod tests {
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
 
-        let owner = e.ctx().object_owner("ws/b/ledger/1").expect("the row has an $owner");
+        let owner = e.ctx().object_owner("ws/b/ledger/1").unwrap().expect("the row has an $owner");
         assert_eq!(owner, "alice", "the row's $owner is state's own $owner (first-writer-owns)");
 
         let policy_raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("the row has its own $policy");
@@ -2497,19 +2610,20 @@ mod tests {
         assert_eq!(json_dec0(&after2, "reservedUsdMicros"), 0);
     }
 
-    // ---- egress-busy -------------------------------------------------------
+    // ---- ledger contention -------------------------------------------------
 
-    /// The retry bound is the call's wall budget: an already-exhausted deadline
-    /// refuses `egress-busy` on the loop's very first check, before any
-    /// read/write is even attempted — the deterministic half of the contract.
+    /// Contention on the ledger is a capacity refusal with the same fallback as every other
+    /// (retry later), so it answers the registered `unavailable`, not a code of its own. Spelled as
+    /// a literal so the test does not move with the constant it replaces.
     #[test]
-    fn reserve_refuses_egress_busy_once_the_wall_budget_is_exhausted() {
+    fn reserve_refuses_unavailable_once_the_wall_budget_is_exhausted() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let err = reserve(e.ctx(), &b, req("bob", 0, 0), Duration::ZERO, 1_000, FOLD_AFTER)
             .expect_err("a zero wall budget can never win a compare-and-swap");
-        assert_eq!(refused_code(&err), EGRESS_BUSY);
+        assert_eq!(refused_code(&err), "unavailable");
+        assert_ne!(refused_code(&err), "egress-busy", "the retired name must not come back");
     }
 
     /// The probabilistic half: under REAL sustained contention from many
@@ -2534,8 +2648,8 @@ mod tests {
             spammers.push(std::thread::spawn(move || {
                 let p = owner_p("alice");
                 while !stop2.load(Ordering::Relaxed) {
-                    if let Some(attrs) = e2.object_get("ws/b/state", &p) {
-                        let etag = object_etag(&attrs);
+                    // ADR-0148 D6: the attributes and the tag from ONE snapshot.
+                    if let Some((attrs, etag)) = e2.ctx().read_object_tagged_checked("ws/b/state", &p).ok().flatten() {
                         let mut env = parse_totals(&attrs, "t").expect("totals parses");
                         let spent = json_dec0(&env, "spentUsdMicros");
                         set_dec(&mut env, "spentUsdMicros", spent + 1);
@@ -3050,8 +3164,8 @@ mod tests {
     /// current representation's ETag, the same primitive an HTTP
     /// `PUT /v1/ws/b/state` with an `If-Match` header drives.
     fn if_match_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
-        let attrs = exec.object_get("ws/b/state", p).expect("state readable");
-        let etag = object_etag(&attrs);
+        // ADR-0148 D6: the attributes and the tag from ONE snapshot.
+        let (attrs, etag) = exec.ctx().read_object_tagged_checked("ws/b/state", p).expect("no fault").expect("state readable");
         let mut env = parse_totals(&attrs, "t").expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);

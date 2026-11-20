@@ -1,0 +1,494 @@
+//! Test-only fault-injecting [`Store`] (restact#205): delegates everything to an
+//! inner store, except that `get_attrs` returns `Err` for any path armed with
+//! [`FaultStore::fail_get_attrs`]. Models a transient PostgreSQL pool or
+//! connection error on one record (`pg/store.rs` `get_attrs` -> `to_io`) without
+//! corrupting anything on disk.
+//!
+//! [`FaultStore::fail_query`] additionally makes `Store::query` return `Err` (a failed
+//! page fetch inside the listing / `obj.query` loop), until `heal()`.
+//!
+//! `injected()` counts the errors actually returned, so a test asserts the fault
+//! FIRED (a later rename or reroute breaks it loudly instead of passing vacuously).
+
+use std::collections::HashSet;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::store::{
+    Cursor, DeploymentRecord, GrantPatch, GrantRecord, Query, QueryRow, RegistrationRecord,
+    SecretRotation, Store,
+};
+
+/// A one-shot rendezvous for [`FaultStore::park_next_put_deployment`]: the parked
+/// `put_deployment` flags `reached` and waits for `release`.
+pub(crate) struct Park {
+    state: Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl Park {
+    /// Block until the parked write has arrived (true) or `timeout` passed (false).
+    pub(crate) fn wait_reached(&self, timeout: std::time::Duration) -> bool {
+        let g = self.state.lock().unwrap();
+        let (g, _) = self.cv.wait_timeout_while(g, timeout, |s| !s.0).unwrap();
+        g.0
+    }
+    /// Let the parked write proceed to the inner store.
+    pub(crate) fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cv.notify_all();
+    }
+}
+
+type QueryHook = (usize, Box<dyn FnOnce() + Send>);
+
+type ReadRecord = (&'static str, String, std::thread::ThreadId);
+
+/// A one-shot hook for [`FaultStore::after_next_get_attrs`].
+type AfterGet = Box<dyn FnOnce() + Send>;
+
+pub(crate) struct FaultStore {
+    inner: Arc<dyn Store>,
+    park: Mutex<Option<Arc<Park>>>,
+    park_get: Mutex<Option<(String, Arc<Park>)>>,
+    fail: Mutex<HashSet<String>>,
+    /// `(path, n, seen)`: the `n`th (1-based) `get_attrs(path)` errors, every other read succeeds.
+    fail_nth: Mutex<Option<(String, usize, usize)>>,
+    injected: AtomicUsize,
+    fail_query: std::sync::atomic::AtomicBool,
+    fail_list: std::sync::atomic::AtomicBool,
+    blob_reads: AtomicUsize,
+    after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    snapshots_hooked: AtomicUsize,
+    after_blob: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_wipe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// `(skip, hook)`: the hook runs before the query after `skip` more queries have passed.
+    before_query: Mutex<Option<QueryHook>>,
+    fail_put_deployment: std::sync::atomic::AtomicBool,
+    fail_put_attrs: Mutex<HashSet<String>>,
+    force_probe_bound: std::sync::atomic::AtomicBool,
+    fail_blob: Mutex<HashSet<String>>,
+    hide_blob: Mutex<HashSet<String>>,
+    corrupt_blob: Mutex<HashSet<String>>,
+    fail_routes: std::sync::atomic::AtomicBool,
+    on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
+    route_scans: AtomicUsize,
+    deployment_reads: AtomicUsize,
+    park_routes: Mutex<Option<Arc<Park>>>,
+    fail_deployment_reads: Mutex<HashSet<String>>,
+    /// Every `get_attrs` path in call order, faulted reads included.
+    get_log: Mutex<Vec<String>>,
+    /// `(op, path, thread)` of every `get_attrs` and `query` while recording is on.
+    reads: Mutex<Option<Vec<ReadRecord>>>,
+    park_children: Mutex<Option<Arc<Park>>>,
+    list_calls: AtomicUsize,
+    children_calls: AtomicUsize,
+    query_calls: AtomicUsize,
+    /// The next `get_attrs(path)` panics (a read task that dies), once.
+    panic_get: Mutex<Option<String>>,
+    /// `(path, hook)`: the hook runs once, right after the next `get_attrs(path)` has read, before it returns.
+    after_get: Mutex<Option<(String, AfterGet)>>,
+}
+
+impl FaultStore {
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()), get_log: Mutex::new(Vec::new()), reads: Mutex::new(None), park_children: Mutex::new(None), list_calls: AtomicUsize::new(0), children_calls: AtomicUsize::new(0), query_calls: AtomicUsize::new(0), panic_get: Mutex::new(None), after_get: Mutex::new(None) })
+    }
+    /// Arm (restact#1167): the next `deployment(route)` read of exactly `route` signals the receiver
+    /// (after the read), proving a code path ran.
+    pub(crate) fn signal_on_deployment_read(&self, route: &str) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.on_deployment_read.lock().unwrap() = Some((route.to_string(), tx));
+        rx
+    }
+    /// Arm (restact#1168): `deployment_routes` now returns `Err` (counted by `injected()`).
+    pub(crate) fn fail_deployment_routes(&self) {
+        self.fail_routes.store(true, Ordering::SeqCst);
+    }
+    /// How many `deployment_routes` scans / `deployment` reads reached this store (restact#1197).
+    pub(crate) fn route_scans(&self) -> usize {
+        self.route_scans.load(Ordering::SeqCst)
+    }
+    pub(crate) fn deployment_reads(&self) -> usize {
+        self.deployment_reads.load(Ordering::SeqCst)
+    }
+    /// Arm (restact#1197): the NEXT `deployment_routes` call parks until the handle is released (30 s backstop).
+    pub(crate) fn park_next_deployment_routes(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_routes.lock().unwrap() = Some(p.clone());
+        p
+    }
+    /// Arm (restact#1202): `deployment(route)` now returns `Err` (counted by `injected()`).
+    pub(crate) fn fail_deployment_read(&self, route: &str) {
+        self.fail_deployment_reads.lock().unwrap().insert(route.to_string());
+    }
+    /// Arm: `get_attrs(path)` now returns `Err`.
+    pub(crate) fn fail_get_attrs(&self, path: &str) {
+        self.fail.lock().unwrap().insert(path.to_string());
+    }
+    /// Arm a ONE-SHOT hook that runs on the reading thread after the next `get_attrs(path)` has read its answer,
+    /// so a test can change the world between a caller's read and what it does next.
+    pub(crate) fn after_next_get_attrs(&self, path: &str, f: AfterGet) {
+        *self.after_get.lock().unwrap() = Some((path.to_string(), f));
+    }
+    /// Arm a ONE-SHOT panic: the next `get_attrs(path)` panics instead of answering.
+    pub(crate) fn panic_next_get_attrs(&self, path: &str) {
+        *self.panic_get.lock().unwrap() = Some(path.to_string());
+    }
+    /// Arm a ONE-SHOT fault: the `n`th (1-based, counted from now) `get_attrs(path)` returns `Err`;
+    /// the reads before and after it succeed (a flapping connection, not a dead one).
+    pub(crate) fn fail_get_attrs_nth(&self, path: &str, n: usize) {
+        *self.fail_nth.lock().unwrap() = Some((path.to_string(), n, 0));
+    }
+    /// Arm (restact#999): `get_blob(sha)` now returns `Err` (a transient read error on the bytes).
+    pub(crate) fn fail_get_blob(&self, sha: &str) {
+        self.fail_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm (restact#999): `get_blob(sha)` now returns `Ok(None)` although a `$blob` ref names it
+    /// (a dangling reference: damaged data, or a blob collected early).
+    pub(crate) fn hide_blob(&self, sha: &str) {
+        self.hide_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm: `get_blob(sha)` now returns the integrity error a blob whose stored bytes fail verification gets.
+    pub(crate) fn corrupt_get_blob(&self, sha: &str) {
+        self.corrupt_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm: `list_objects` and `object_children` now return `Err` (a failed key listing; counted by `injected()`).
+    pub(crate) fn fail_list_objects(&self) {
+        self.fail_list.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `Store::query` now returns `Err`.
+    pub(crate) fn fail_query(&self) {
+        self.fail_query.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `put_attrs` / `put_attrs_batch` touching `path` now return `Err` (counted by `injected()`).
+    pub(crate) fn fail_put_attrs(&self, path: &str) {
+        self.fail_put_attrs.lock().unwrap().insert(path.to_string());
+    }
+    /// Arm: `probe_foreign_descendant` now answers `BoundReached` (the check limit).
+    pub(crate) fn force_probe_bound(&self) {
+        self.force_probe_bound.store(true, Ordering::SeqCst);
+    }
+    /// Arm: `put_deployment` now returns `Err`.
+    pub(crate) fn fail_put_deployment(&self) {
+        self.fail_put_deployment.store(true, Ordering::SeqCst);
+    }
+    /// Arm: the NEXT `put_deployment` parks before it reaches the inner store, until the
+    /// returned handle is released (a 30 s backstop stops a broken test hanging). Models a
+    /// verb-property write that has resolved its verb and not yet saved it.
+    pub(crate) fn park_next_put_deployment(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park.lock().unwrap() = Some(p.clone());
+        p
+    }
+    /// Arm: the NEXT `get_attrs(path)` parks before it reads, until the returned handle is
+    /// released (30 s backstop). A verb that reads `path` mid-run is thereby held inside its
+    /// invocation, after its snapshot load and before its commit.
+    pub(crate) fn park_next_get_attrs(&self, path: &str) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
+    }
+    /// Arm: the NEXT `object_children` call parks before it reaches the inner store, until the returned
+    /// handle is released (30 s backstop).
+    pub(crate) fn park_next_object_children(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_children.lock().unwrap() = Some(p.clone());
+        p
+    }
+    /// Disarm every path, `query` and `put_deployment`.
+    pub(crate) fn heal(&self) {
+        self.fail.lock().unwrap().clear();
+        *self.fail_nth.lock().unwrap() = None;
+        self.fail_query.store(false, Ordering::SeqCst);
+        self.fail_list.store(false, Ordering::SeqCst);
+        self.fail_put_deployment.store(false, Ordering::SeqCst);
+        self.fail_routes.store(false, Ordering::SeqCst);
+        self.fail_deployment_reads.lock().unwrap().clear();
+        self.fail_put_attrs.lock().unwrap().clear();
+        self.fail_blob.lock().unwrap().clear();
+        self.hide_blob.lock().unwrap().clear();
+        self.corrupt_blob.lock().unwrap().clear();
+    }
+    /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
+    /// must make none).
+    pub(crate) fn blob_reads(&self) -> usize {
+        self.blob_reads.load(Ordering::SeqCst)
+    }
+    /// Arm a one-shot hook that runs right AFTER the next `deployments()` snapshot is read and
+    /// BEFORE it is returned: it models a deploy on this node committing between a reconcile's
+    /// snapshot and the reconcile's use of it.
+    pub(crate) fn after_next_deployments_snapshot(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_snapshot.lock().unwrap() = Some(f);
+    }
+    /// How many times the armed snapshot hook actually ran.
+    pub(crate) fn snapshot_hooks_run(&self) -> usize {
+        self.snapshots_hooked.load(Ordering::SeqCst)
+    }
+    /// Arm a one-shot hook that runs at the start of the next `wipe_all`.
+    pub(crate) fn before_next_wipe(&self, f: Box<dyn FnOnce() + Send>) { *self.before_wipe.lock().unwrap() = Some(f); }
+    /// Arm a one-shot hook that runs inside the query that follows `skip` others, before it reads.
+    pub(crate) fn before_query_after(&self, skip: usize, f: Box<dyn FnOnce() + Send>) { *self.before_query.lock().unwrap() = Some((skip, f)); }
+    pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) { *self.after_blob.lock().unwrap() = Some(f); }
+    /// Every `get_attrs` path in call order, faulted reads included.
+    pub(crate) fn get_attrs_log(&self) -> Vec<String> { self.get_log.lock().unwrap().clone() }
+    /// How many `list_objects`, `object_children` and `query` calls reached this store, faulted ones included.
+    pub(crate) fn list_objects_calls(&self) -> usize { self.list_calls.load(Ordering::SeqCst) }
+    pub(crate) fn object_children_calls(&self) -> usize { self.children_calls.load(Ordering::SeqCst) }
+    pub(crate) fn query_calls(&self) -> usize { self.query_calls.load(Ordering::SeqCst) }
+    /// Start (and clear) recording which thread each `get_attrs` and `query` runs on.
+    pub(crate) fn record_reads(&self) { *self.reads.lock().unwrap() = Some(Vec::new()); }
+    /// The reads recorded since [`FaultStore::record_reads`], as `(op, path, thread)`.
+    pub(crate) fn recorded_reads(&self) -> Vec<(&'static str, String, std::thread::ThreadId)> {
+        self.reads.lock().unwrap().clone().unwrap_or_default()
+    }
+    fn note_read(&self, op: &'static str, path: &str) {
+        if let Some(v) = self.reads.lock().unwrap().as_mut() {
+            v.push((op, path.to_string(), std::thread::current().id()));
+        }
+    }
+    /// How many `get_attrs` errors were actually injected.
+    pub(crate) fn injected(&self) -> usize {
+        self.injected.load(Ordering::SeqCst)
+    }
+}
+
+impl Store for FaultStore {
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
+        self.get_log.lock().unwrap().push(p.to_string());
+        self.note_read("get_attrs", p);
+        if self.panic_get.lock().unwrap().as_deref() == Some(p) {
+            *self.panic_get.lock().unwrap() = None;
+            panic!("injected get_attrs panic");
+        }
+        let parked = {
+            let mut g = self.park_get.lock().unwrap();
+            if g.as_ref().is_some_and(|(path, _)| path == p) { g.take().map(|(_, k)| k) } else { None }
+        };
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
+        if self.fail.lock().unwrap().contains(p) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected transient get_attrs failure"));
+        }
+        {
+            let mut g = self.fail_nth.lock().unwrap();
+            if let Some((path, n, seen)) = g.as_mut() {
+                if path == p {
+                    *seen += 1;
+                    if *seen == *n {
+                        drop(g.take());
+                        self.injected.fetch_add(1, Ordering::SeqCst);
+                        return Err(io::Error::other("injected one-shot get_attrs failure"));
+                    }
+                }
+            }
+        }
+        let r = self.inner.get_attrs(p);
+        let hook = {
+            let mut g = self.after_get.lock().unwrap();
+            if g.as_ref().is_some_and(|(path, _)| path == p) { g.take().map(|(_, f)| f) } else { None }
+        };
+        if let Some(f) = hook {
+            f();
+        }
+        r
+    }
+    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
+    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
+        self.blob_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_blob.lock().unwrap().contains(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected transient get_blob failure"));
+        }
+        if self.corrupt_blob.lock().unwrap().contains(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(crate::store::blob_integrity_error(format!("blob {a} failed content-address verification")));
+        }
+        if self.hide_blob.lock().unwrap().contains(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Ok(crate::store::BlobRead::Missing);
+        }
+        let r = self.inner.get_blob_bounded(a, max);
+        let hook = self.after_blob.lock().unwrap().take();
+        if let Some(f) = hook { f(); }
+        r
+    }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
+        let parked = self.park.lock().unwrap().take();
+        if let Some(p) = parked {
+            let mut g = p.state.lock().unwrap();
+            g.0 = true;
+            p.cv.notify_all();
+            let _ = p.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
+        if self.fail_put_deployment.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected put_deployment failure"));
+        }
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        let snap = self.inner.deployments()?;
+        let hook = self.after_snapshot.lock().unwrap().take();
+        if let Some(f) = hook {
+            self.snapshots_hooked.fetch_add(1, Ordering::SeqCst);
+            f();
+        }
+        Ok(snap)
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        self.deployment_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_deployment_reads.lock().unwrap().contains(route) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected deployment read failure"));
+        }
+        // Same path as the trait default (filter `deployments()`), so the snapshot hook still fires on a single-route read.
+        let r = self.deployments().map(|v| v.into_iter().find(|d| d.route == route));
+        let mut armed = self.on_deployment_read.lock().unwrap();
+        if armed.as_ref().is_some_and(|(k, _)| k == route) {
+            if let Some((_, tx)) = armed.take() {
+                let _ = tx.send(());
+            }
+        }
+        r
+    }
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        self.route_scans.fetch_add(1, Ordering::SeqCst);
+        let parked = self.park_routes.lock().unwrap().take();
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
+        if self.fail_routes.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected deployment_routes failure"));
+        }
+        self.inner.deployment_routes(prefix, verb)
+    }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
+        if self.fail_put_attrs.lock().unwrap().contains(p) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected put_attrs failure"));
+        }
+        self.inner.put_attrs(p, a)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
+        if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected put_attrs_batch failure"));
+        }
+        self.inner.put_attrs_batch(w)
+    }
+    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
+    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        if self.fail_put_attrs.lock().unwrap().contains(p) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected put_attrs failure"));
+        }
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_list.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected list_objects failure"));
+        }
+        self.inner.list_objects()
+    }
+    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.children_calls.fetch_add(1, Ordering::SeqCst);
+        let parked = self.park_children.lock().unwrap().take();
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
+        if self.fail_list.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected object_children failure"));
+        }
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> {
+        if self.force_probe_bound.load(Ordering::SeqCst) {
+            return Ok(crate::store::Probe::BoundReached);
+        }
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn note_foreign_write(&self) { self.inner.note_foreign_write() }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        self.query_calls.fetch_add(1, Ordering::SeqCst);
+        self.note_read("query", "");
+        let hook = {
+            let mut g = self.before_query.lock().unwrap();
+            match g.take() {
+                Some((0, f)) => Some(f),
+                Some((n, f)) => {
+                    *g = Some((n - 1, f));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(f) = hook { f(); }
+        if self.fail_query.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected query failure"));
+        }
+        self.inner.query(q)
+    }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
+    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
+    fn wipe_all(&self) -> io::Result<()> {
+        let hook = self.before_wipe.lock().unwrap().take();
+        if let Some(f) = hook { f(); }
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+}

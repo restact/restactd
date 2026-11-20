@@ -21,7 +21,7 @@ require_host_bin
 test_host_kill_port
 test_host_preflight
 
-WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
+WIZ_JWT=$(mint_sub wiz)
 
 run_anonymous_round() {
   say "M1 — anonymous host: object-listing, paging, data-plane read, \$-field pass-through, errors"
@@ -32,7 +32,7 @@ run_anonymous_round() {
   local n
   for n in 1 2 3; do
     req PUT "$BASE/v1/library/book/$n" "{\"title\":\"Book $n\",\"pages\":\"$((n * 100))\"}"
-    if [ "$RC" != 204 ]; then
+    if [ "$RC" != 201 ]; then
       echo "seed library/book/$n failed ($RC): $BODY"
       exit 1
     fi
@@ -169,7 +169,7 @@ run_auth_round() {
 
   # -- seed as wiz, then restrict the object's read policy to owner-only (precondition) -----------
   req PUT "$BASE/v1/vault/secret" '{"title":"classified"}' "$WIZ_JWT"
-  if [ "$RC" != 204 ]; then
+  if [ "$RC" != 201 ]; then
     echo "seed vault/secret as wiz failed ($RC): $BODY"
     exit 1
   fi

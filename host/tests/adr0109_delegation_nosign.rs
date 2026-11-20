@@ -45,7 +45,8 @@ fn b64(b: &[u8]) -> String {
 
 fn mint(sub: &str) -> String {
     let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = b64(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#).as_bytes());
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = b64(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#).as_bytes());
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", b64(&mac.finalize().into_bytes()))
@@ -184,7 +185,7 @@ fn run(process: bool) {
     let dt = json_get(&x, "access_token");
     let (s, b) = host.req(
         "POST",
-        // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+        // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
         &format!("/v1/modules?verb={sw}:act&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"),
         &[("Authorization", &format!("Bearer {dt}")), ("Content-Type", "text/javascript")],
         COUNT,

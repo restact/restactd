@@ -151,8 +151,9 @@ The `obj` object has these methods:
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.getAt(path, name)`, `obj.setAt(path, name, value)` | Read or write a property of another object, checked against the caller's permissions. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
-| `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise. |
+| `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. |
+| `obj.setSubject(name)`, `obj.setSubjectAt(path, name)` | Store the caller's real subject in a property (a `set` of it, same checks; refused for an anonymous caller, and for a caller without the `identity:disclose` scope on a pairwise host). Returns nothing. Feature `object-set-subject`. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix. See [Store and query object data](object-data.md). |
@@ -168,7 +169,7 @@ function invoke(input) {
 
 ## Read the caller
 
-`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under.
+`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under. By default `caller.subject()` is an opaque pairwise identifier (stable per user per verb owner), `caller.claim()` returns `undefined` except for operator-listed names, and `caller.subjectKind()` tells you which form you have (`"pairwise"` or `"real"`). To record the real subject, call `obj.setSubject(name)`; the caller's token needs the `identity:disclose` scope. An older runner lacks `subjectKind`, `setSubject` and `setSubjectAt`; rebuild it with `scripts/build-js-runner.sh`.
 
 ```js
 function invoke(input) {
@@ -178,19 +179,19 @@ function invoke(input) {
     roles: caller.roles(),
     scopes: caller.scopes(),
     groups: caller.groups(),
-    dept: caller.claim("dept"),
+    kind: caller.subjectKind(),
   };
 }
 ```
 
-On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]` and `dept: "eng"`:
+On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]`:
 
 ```sh
 curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```
 
 ```json
-{"subject":"alice","anonymous":false,"roles":["editor"],"scopes":[],"groups":[],"dept":"eng"}
+{"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","anonymous":false,"roles":["editor"],"scopes":[],"groups":[],"kind":"pairwise"}
 ```
 
 [Add authentication](authentication.md) shows how to configure tokens. [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
@@ -240,7 +241,7 @@ function hostCode(e) {
 }
 ```
 
-If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place turns it into a generic `script-error`.
+If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 As a worked example, here is a counter that retries when another request wins the race. It uses `setAtIf`, which writes only if the stored value is still the one you read:
 
@@ -275,11 +276,11 @@ function invoke(input) {
 | `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
 | Synchronous code | Awaiting: an `async` function returns a promise, which is serialized as `{}` |
 
-Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB.
+Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB and declares a 160 MiB linear-memory maximum, so a `mem_mb` above 160 has no further effect for a JavaScript verb.
 
 - A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
-- A script that allocates past the heap cap fails with `script-error` and `Error: out of memory`.
-- Wall-clock overruns are `408`; memory overruns at the sandbox level are `507`.
+- A script that allocates past the heap cap fails with `507` and `restact_code: memory-limit`, whether or not the heap was lowered for the call. A script that catches the failure and returns normally still succeeds. Raising `mem_mb` does not raise the 24 MiB heap.
+- Wall-clock overruns are `504`; memory overruns at the sandbox level are `507`.
 
 Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)). The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
 

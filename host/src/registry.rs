@@ -43,6 +43,8 @@ pub struct DeployedVerb {
     pub imports: Vec<String>,
     /// Verb ids this verb is permitted to invoke via `compose.invoke`.
     pub allowed_calls: HashSet<String>,
+    /// The subset of `allowed_calls` recorded as action calls when the verb was written (ADR-0043).
+    pub action_calls: HashSet<String>,
     /// Authorization policy (MOO subset; ADR-0017).
     pub policy: Policy,
     /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
@@ -55,6 +57,8 @@ pub struct DeployedVerb {
     /// declared; ADR-0095). A `function`-kind verb can never have this true in
     /// practice — deploy refuses a `function` that declares `llm` (D4).
     pub granted_llm: bool,
+    /// The HTTP-verb declaration (ADR-0161 D4); `None` for a verb that is not one.
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
     /// `application/wasm` or `text/javascript`. Surfaced in discovery.
     pub source_media_type: String,
@@ -70,6 +74,8 @@ pub struct DeployedVerb {
     /// `None` for a native (host-registered) verb (that ADR carries no
     /// native-verb description surface).
     pub description: Option<String>,
+    /// Feature tokens the verb requires (`requiresFeatures`); empty for a native verb.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137); none for a native verb.
     pub schemas: VerbSchemas,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
@@ -141,6 +147,8 @@ pub struct VerbInfo {
     pub binding: Binding,
     pub imports: Vec<String>,
     pub allowed_calls: Vec<String>,
+    /// The subset of `allowed_calls` recorded as action calls (ADR-0043).
+    pub action_calls: Vec<String>,
     pub limits: Limits,
     pub source_media_type: String,
     /// Effective (granted) capability flags. For a source-language verb these are
@@ -150,6 +158,10 @@ pub struct VerbInfo {
     pub granted_data: bool,
     pub granted_event: bool,
     pub granted_llm: bool,
+    /// The HTTP-verb declaration (ADR-0161 D4), mirrored from the deployment record; nothing reads
+    /// it until discovery lists HTTP verbs.
+    #[allow(dead_code)]
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// Output media type the invocation response carries (ADR-0023); `None` →
     /// the default `application/octet-stream`.
     pub produces: Option<String>,
@@ -157,6 +169,8 @@ pub struct VerbInfo {
     /// `description`. `None` for a verb with none declared — the key is then
     /// OMITTED from the descriptor, never emitted as `null`/`""`.
     pub description: Option<String>,
+    /// Feature tokens the verb requires, surfaced as `requiresFeatures` when non-empty.
+    pub requires: Vec<String>,
     /// Declared input/output schemas (ADR-0137), surfaced as `inputSchema`/`outputSchema`.
     pub schemas: VerbSchemas,
     pub data_properties: Vec<PropertyDef>,
@@ -168,6 +182,9 @@ pub struct VerbInfo {
     /// (registration recording); the wire shows `elevated.actor` as `boundVia`
     /// on `meta` and never the grant id.
     pub elevated: Option<crate::store::DelegatedWrite>,
+    /// The verb's execute/read/write policy (ADR-0139): discovery lists the verb only to a
+    /// principal that policy admits. Read from the same registry entry as the rest of the descriptor.
+    pub policy: crate::policy::Policy,
 }
 
 struct Entry {
@@ -206,6 +223,21 @@ thread_local! {
     static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// Remove the entries `pred` matches; whether any went, and their shas.
+fn take_where(w: &mut Vec<Entry>, pred: impl Fn(&Entry) -> bool) -> (bool, Vec<String>) {
+    let shas: Vec<String> = w.iter().filter(|e| pred(e)).map(|e| e.dv.sha256.clone()).collect();
+    w.retain(|e| !pred(e));
+    (!shas.is_empty(), shas)
+}
+
+/// Of `shas`, those no uploaded entry references (each once). A scan, not a counter: a removal already walks every entry.
+fn unreferenced(w: &[Entry], mut shas: Vec<String>) -> Vec<String> {
+    shas.sort();
+    shas.dedup();
+    shas.retain(|s| !w.iter().any(|e| !e.is_native && &e.dv.sha256 == s));
+    shas
+}
+
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
@@ -216,8 +248,9 @@ pub struct Registry {
     /// floor skips a key removed after it, so a read older than the removal cannot re-add the
     /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
     tombs: std::sync::Mutex<Vec<Tombstone>>,
-    /// Serializes reconciles (`reload_all` and `reload_route`): each takes its floor and reads
-    /// the store only while holding it, so a read is never older than an earlier reconcile's write.
+    /// Serializes reconciles (`reload_all`, `reload_route`, `refresh_route` and `refresh_definitions`): each takes its floor and reads
+    /// the RECORDS it applies only while holding it, so a read is never older than an earlier reconcile's
+    /// write. (`refresh_definitions` lists routes outside it, as candidates only, and re-reads each record under it.)
     reconcile: std::sync::Mutex<()>,
     /// Records that failed to index and were already logged (`route|sha`), so a record that stays
     /// unindexable is reported once, not at every reconcile.
@@ -296,8 +329,9 @@ impl Registry {
     /// resolves 404 until bootstrap / new deploys repopulate the index.
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
-    /// wipe, so no reconcile can read the store in between, and none runs after the wipe that
-    /// could still re-add a cleared verb.
+    /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
+    /// lock, so on PostgreSQL only it can re-add a cleared verb from a row not yet wiped; the
+    /// next resync heals that.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
     }
@@ -307,16 +341,19 @@ impl Registry {
     /// object path). Returns `(property_name, conflicting_verb)` if any. Used to
     /// reject ambiguous declarations so property resolution (hence the ACL it
     /// drives) is deterministic and order-independent (ADR-0023 / review M-sec1).
+    /// `natives_only` restricts the scan to host-registered verbs (identical on every node, never
+    /// stored): a multi-node host checks uploads against the store instead (restact#1168).
     pub fn property_conflict(
         &self,
         object_path: &str,
         verb: &str,
         names: &[String],
+        natives_only: bool,
     ) -> Option<(String, String)> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
         for e in r.iter() {
-            if e.path == pattern && e.verb != verb {
+            if e.path == pattern && e.verb != verb && (e.is_native || !natives_only) {
                 for p in &e.dv.data_properties {
                     if names.iter().any(|n| n == &p.name) {
                         return Some((p.name.clone(), e.verb.clone()));
@@ -329,8 +366,9 @@ impl Registry {
 
     /// Deploy `verb` defined on object-path `object_path` (e.g. `docs/{id}`,
     /// `demo`, or `""` for an unbound verb at the service root). Replaces an
-    /// existing identical `(path, verb)` definition.
-    pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) {
+    /// existing identical `(path, verb)` definition. Returns the shas the replacement left
+    /// without a route.
+    pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) -> Vec<String> {
         let path = parse_pattern(object_path);
         let verb = verb.to_string();
         let is_native = dv.native.is_some();
@@ -340,19 +378,24 @@ impl Registry {
         // a native default COEXIST — resolution prefers the upload (ADR-0052).
         if let Some(floor) = RECONCILE_FLOOR.with(|c| c.get()) {
             if w.iter().any(|e| e.verb == verb && e.path == path && e.is_native == is_native && e.stamp > floor) {
-                return;
+                return Vec::new();
             }
             if !is_native
                 && self.tombs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.verb == verb && t.path == path && t.stamp > floor)
             {
-                return;
+                return Vec::new();
             }
         } else if !is_native {
             self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !(t.verb == verb && t.path == path));
         }
-        w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
+        let (_, mut replaced) = take_where(&mut w, |e| e.verb == verb && e.path == path && e.is_native == is_native);
+        // A native default holds no stored component.
+        if is_native {
+            replaced.clear();
+        }
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         w.push(Entry { path, verb, dv: Arc::new(dv), is_native, stamp });
+        unreferenced(&w, replaced)
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
@@ -602,8 +645,8 @@ impl Registry {
     /// ancestors), as bare verb tails, sorted. This is
     /// the ancestor/wildcard walk `resolve` performs, so an entity instance
     /// (`things/1`) sees the verbs bound to its `things/{id}` pattern. Drives the
-    /// `verbs` axis of `object.shape` (ADR-0033). Listed regardless of execute
-    /// policy, mirroring the public discovery document.
+    /// `verbs` axis of `object.shape` (ADR-0033). Not policy-filtered: the verb
+    /// tier uses [`visible_resolvable_verbs`](Self::visible_resolvable_verbs).
     pub fn resolvable_verbs(&self, object_path: &str) -> Vec<String> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
@@ -623,6 +666,21 @@ impl Registry {
         names
     }
 
+    /// [`resolvable_verbs`](Self::resolvable_verbs), keeping a name only when the verb that
+    /// resolves for it at `object_path` (the most specific, as invocation picks) is visible to
+    /// `principal` (ADR-0139 D4).
+    pub fn visible_resolvable_verbs(
+        &self,
+        object_path: &str,
+        principal: &crate::auth::Principal,
+        readers: &dyn crate::policy::ReadersResolver,
+    ) -> Vec<String> {
+        self.resolvable_verbs(object_path)
+            .into_iter()
+            .filter(|name| self.resolve(object_path, name).is_some_and(|dv| dv.policy.visible_to(principal, readers)))
+            .collect()
+    }
+
     /// Read-only existence check with the EXACT SAME filter [`Self::remove_exact`]
     /// applies (uploaded entry only, no ancestor walk, no native default) — used
     /// to decide whether a durable-store write is even attempted BEFORE any
@@ -638,28 +696,53 @@ impl Registry {
         r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native)
     }
 
+    /// The canonical routes of every UPLOADED entry of `verb` that could resolve for a prefix of
+    /// `object_path` (restact#1167), so a caller can re-read each from the store.
+    pub fn matching_routes(&self, object_path: &str, verb: &str) -> Vec<String> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        r.iter()
+            .filter(|e| e.verb == verb && !e.is_native && pattern_could_resolve(&e.path, &concrete))
+            .map(|e| render_route(&e.path, &e.verb))
+            .collect()
+    }
+
+    /// Could any of the `failed` routes (definitions that could not be refreshed) be the one that
+    /// resolves for `object_path`'s `verb`, or does nothing resolve? A candidate ranks like
+    /// `resolve_def_route` walks: a longer pattern first, then `rank`; ties count as outranking.
+    pub(crate) fn failed_could_outrank<'a>(&self, object_path: &str, verb: &str, failed: impl Iterator<Item = &'a str>) -> bool {
+        let key = |p: &[Seg]| (p.len(), rank(p));
+        let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };
+        let resolved = key(&parse_pattern(&resolved));
+        let mut failed = failed;
+        failed.any(|r| key(&parse_pattern(crate::wasm_exec::split_route(r).0)) >= resolved)
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern). Removes only the
     /// UPLOADED entry (management/data-plane DELETE never targets a native default,
     /// ADR-0052), so un-deploying an upload re-exposes the native default beneath it.
+    #[cfg(test)]
     pub fn remove_exact(&self, object_path: &str, verb: &str) -> bool {
-        let path = parse_pattern(object_path);
-        let mut w = self.inner.write_safe();
-        let before = w.len();
-        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native));
-        let removed = w.len() != before;
-        self.tombstone(path, verb.to_string());
-        removed
+        self.remove_exact_gone(object_path, verb).0
     }
 
-    /// [`remove_exact`](Self::remove_exact), except an uploaded entry written after `floor` stays.
-    pub fn remove_exact_unless_newer(&self, object_path: &str, verb: &str, floor: u64) -> bool {
+    /// [`remove_exact`](Self::remove_exact), also returning the shas no route references any more.
+    pub fn remove_exact_gone(&self, object_path: &str, verb: &str) -> (bool, Vec<String>) {
         let path = parse_pattern(object_path);
         let mut w = self.inner.write_safe();
-        let before = w.len();
-        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor));
-        w.len() != before
+        let (removed, shas) = take_where(&mut w, |e| e.verb == verb && e.path == path && !e.is_native);
+        self.tombstone(path, verb.to_string());
+        (removed, unreferenced(&w, shas))
+    }
+
+    /// [`remove_exact_gone`](Self::remove_exact_gone), except an uploaded entry written after `floor` stays.
+    pub fn remove_exact_unless_newer_gone(&self, object_path: &str, verb: &str, floor: u64) -> (bool, Vec<String>) {
+        let path = parse_pattern(object_path);
+        let mut w = self.inner.write_safe();
+        let (removed, shas) = take_where(&mut w, |e| e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor);
+        (removed, unreferenced(&w, shas))
     }
 
     /// Build a descriptor for a single resolved verb (for the `meta` property).
@@ -678,19 +761,23 @@ impl Registry {
                     binding: binding_of(&e.path),
                     imports: e.dv.imports.clone(),
                     allowed_calls: calls,
+                    action_calls: sorted_set(&e.dv.action_calls),
                     limits: e.dv.limits,
                     source_media_type: e.dv.source_media_type.clone(),
                     granted_compose: e.dv.granted_compose,
                     granted_data: e.dv.granted_data,
                     granted_event: e.dv.granted_event,
                     granted_llm: e.dv.granted_llm,
+                    http: e.dv.http.clone(),
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    requires: e.dv.requires.clone(),
                     schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
+                    policy: e.dv.policy.clone(),
                 });
             }
         }
@@ -723,25 +810,35 @@ impl Registry {
                     binding: binding_of(&e.path),
                     imports: e.dv.imports.clone(),
                     allowed_calls: calls,
+                    action_calls: sorted_set(&e.dv.action_calls),
                     limits: e.dv.limits,
                     source_media_type: e.dv.source_media_type.clone(),
                     granted_compose: e.dv.granted_compose,
                     granted_data: e.dv.granted_data,
                     granted_event: e.dv.granted_event,
                     granted_llm: e.dv.granted_llm,
+                    http: e.dv.http.clone(),
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    requires: e.dv.requires.clone(),
                     schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
+                    policy: e.dv.policy.clone(),
                 }
             })
             .collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         v
     }
+}
+
+fn sorted_set(set: &HashSet<String>) -> Vec<String> {
+    let mut v: Vec<String> = set.iter().cloned().collect();
+    v.sort();
+    v
 }
 
 fn binding_of(path: &[Seg]) -> Binding {
@@ -808,6 +905,16 @@ fn parse_pattern(path: &str) -> Vec<Seg> {
             }
         })
         .collect()
+}
+
+/// Could the definition `route` (`pattern:verb`) resolve for some ancestor prefix of the concrete
+/// `object_path` (root included)? The verb name is not compared. Same rule `resolve` walks.
+pub(crate) fn route_could_resolve(route: &str, object_path: &str) -> bool {
+    pattern_could_resolve(&parse_pattern(crate::wasm_exec::split_route(route).0), &split_segments(object_path))
+}
+
+fn pattern_could_resolve(pattern: &[Seg], concrete: &[&str]) -> bool {
+    pattern.len() <= concrete.len() && pattern_matches(pattern, &concrete[..pattern.len()])
 }
 
 fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
@@ -888,6 +995,53 @@ pub(crate) fn canonical_route(route: &str) -> String {
     render_route(&parse_pattern(object_path), verb)
 }
 
+/// Rewrites the alias `/a/:x` to `/a:x`: joins a `:verb` segment onto a preceding name segment while the route
+/// holds no verb. A leading, post-empty, `.`, `..` or `@` position is left for its own refusal.
+pub(crate) fn join_verb_alias(route: &str) -> std::borrow::Cow<'_, str> {
+    if !route.contains("/:") {
+        return std::borrow::Cow::Borrowed(route);
+    }
+    let mut out = String::with_capacity(route.len());
+    let mut verb_seen = false;
+    let mut prev_name = false;
+    for (i, seg) in route.split('/').enumerate() {
+        let joined = i > 0 && seg.starts_with(':') && prev_name && !verb_seen;
+        if i > 0 && !joined {
+            out.push('/');
+        }
+        out.push_str(seg);
+        let has_verb = joined || seg.contains(':');
+        verb_seen |= has_verb;
+        prev_name = !seg.is_empty() && !verb_seen && seg != "." && seg != ".." && !seg.starts_with('@');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Multi-node twin of `Registry::property_conflict` (restact#1168): the first of `names` that a
+/// DIFFERENT stored verb on the same object pattern already declares, read from the shared store
+/// (the registry may lag a peer). The caller holds `props:<pattern>`.
+pub(crate) fn stored_property_conflict(
+    store: &dyn crate::store::Store,
+    route: &str,
+    names: &[String],
+) -> std::io::Result<Option<(String, String)>> {
+    let own = canonical_route(route);
+    let (object_path, _) = crate::wasm_exec::split_route(route);
+    let path = render_path(&parse_pattern(object_path));
+    for r in store.deployment_routes(&format!("{path}:"), None)? {
+        // A `:` inside the object path lists under the same prefix; compare paths as `property_conflict` does.
+        if r == own || crate::wasm_exec::split_route(&r).0 != path {
+            continue;
+        }
+        if let Some(rec) = store.deployment(&r)? {
+            if let Some(p) = rec.data_properties.iter().find(|p| names.contains(&p.name)) {
+                return Ok(Some((p.name.clone(), crate::wasm_exec::split_route(&r).1.to_string())));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Render just the object-path of a definition pattern (`{id}` for wildcards).
 // MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
 fn render_path(path: &[Seg]) -> String {
@@ -905,6 +1059,23 @@ fn render_path(path: &[Seg]) -> String {
 mod tests {
     use super::*;
     use crate::wasm_exec::Limits;
+
+    /// `failed_could_outrank`: longer pattern first, then rank; a tie (or nothing resolving) counts.
+    #[test]
+    fn failed_could_outrank_cases() {
+        let r = Registry::new();
+        r.insert("a/{id}", "go", dv(VerbKind::Function));
+        // Same length, failed ranked higher (literal) -> true; lower (the resolved is `a/{id}` itself, wildcard) .
+        assert!(r.failed_could_outrank("a/x", "go", ["a/x:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", ["{id}/{id}:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", [":go"].into_iter()), "shorter never outranks");
+        assert!(r.failed_could_outrank("a/x", "go", ["a/{id}:go"].into_iter()), "the same pattern ties");
+        assert!(r.failed_could_outrank("a/x/y", "other", ["a:other"].into_iter()), "nothing resolves");
+        let mut native = dv(VerbKind::Function);
+        native.native = Some(Arc::new(|_| Ok(Vec::new())));
+        r.insert("n/{id}", "go", native);
+        assert!(r.failed_could_outrank("n/x", "go", ["n/{id}:go"].into_iter()), "a native that resolves ties with the same pattern");
+    }
 
     /// `canonical_route` collapses exactly the spellings the registry treats as one route
     /// (a wildcard's name, empty segments) and nothing else.
@@ -931,13 +1102,50 @@ mod tests {
         }
     }
 
+    /// `join_verb_alias` joins exactly the `/a/:x` alias and nothing else.
+    #[test]
+    fn join_verb_alias_rewrites_only_the_alias() {
+        for (raw, want) in [
+            ("a/:x", "a:x"),
+            ("a/b/:x", "a/b:x"),
+            ("a/b/:x/code", "a/b:x/code"),
+            ("a/:x/meta", "a:x/meta"),
+            ("things/{id}/:x", "things/{id}:x"),
+            ("a/:x:y", "a:x:y"),
+            ("*:x", "*:x"),
+            ("*/:x", "*:x"),
+            ("a:x", "a:x"),
+            ("a/b", "a/b"),
+            ("", ""),
+            // A leading verb is the unbound root verb; an empty segment before one is left to its refusal.
+            (":x", ":x"),
+            ("/:x", "/:x"),
+            ("a//:x", "a//:x"),
+            ("a/b//:x", "a/b//:x"),
+            // A second verb stays a second verb.
+            ("a:x/:y", "a:x/:y"),
+            ("a:x/meta/:y", "a:x/meta/:y"),
+            ("a/:x/:y", "a:x/:y"),
+            ("a/:x/meta/:y", "a:x/meta/:y"),
+            ("a:x//:y", "a:x//:y"),
+            ("t/../:x/:y", "t/../:x/:y"),
+            ("t/./:x", "t/./:x"),
+            ("t/@h/:x", "t/@h/:x"),
+        ] {
+            assert_eq!(join_verb_alias(raw), want, "join_verb_alias({raw:?})");
+            assert_eq!(join_verb_alias(want), want, "idempotent on {want:?}");
+        }
+    }
+
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            http: None,
             sha256: "deadbeef".into(),
             kind,
             limits: Limits { fuel: 1, memory_bytes: 1, wall_clock_ms: 1 },
             imports: vec![],
             allowed_calls: HashSet::new(),
+            action_calls: Default::default(),
             policy: Policy::default_for("anonymous"),
             granted_compose: false,
             granted_data: false,
@@ -947,6 +1155,7 @@ mod tests {
             source_sha256: None,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
@@ -966,6 +1175,18 @@ mod tests {
         assert!(pattern_matches(&parse_pattern("counters/{id}"), &["counters", "42"]));
         assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["counters"]));
         assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["widgets", "42"]));
+    }
+
+    /// restact#1167: a definition could resolve for the path when its pattern matches a prefix of
+    /// the path at ANY level (root included), the verb name aside.
+    #[test]
+    fn route_could_resolve_covers_every_level() {
+        for r in [":go", "o:go", "o/{id}:go", "o/x/b/{id}:go", "{id}/{id}:go", "o/x/b/y:go", "{id}:go"] {
+            assert!(route_could_resolve(r, "o/x/b/y"), "{r} could resolve for o/x/b/y");
+        }
+        for r in ["ox:go", "o/y:go", "o/x/b/y/z:go", "p/{id}:go"] {
+            assert!(!route_could_resolve(r, "o/x/b/y"), "{r} cannot resolve for o/x/b/y");
+        }
     }
 
     #[test]

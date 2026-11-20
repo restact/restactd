@@ -8,9 +8,11 @@
 #   RESTACT_LANES_DRY_RUN=1   print the plan (lane, port, TMPDIR, command) and exit
 #   RESTACT_LANES_ONLY=a,b    run only the entries with these labels
 #   RESTACT_LANES_TIMEOUT=N   per-entry timeout in seconds (default 1200: a cold debug build in warmup; only where `timeout` exists)
-#   RESTACT_GATE_MCP (default: run) / RESTACT_GATE_PLUGINS_E2E (default: OFF until restact#876 folds the
-#     plugins-e2e job in; `true` runs it)   `false` skips the gated entries
+#   RESTACT_GATE_MCP / RESTACT_GATE_PLUGINS_E2E (default: run)   `false` skips the gated entries
 #   RESTACT_LANES_MANIFEST    another manifest file (tests)
+#   RESTACT_GUESTS_PREBUILT=1 (exported to every entry, restact#1234) suites build no example or runner guest and fail with exit 2 if an
+#                     artifact is missing: a lane's rebuild would expose a core module to a lane reading the .wasm. Build them first
+#                     (scripts/build-examples.sh, build-js-runner.sh, build-py-runner.sh; `make suites` does).
 #
 # Each entry runs as `bash -c COMMAND` with RESTACT_TEST_PORT = its lane's base port (a lane owns P..P+3)
 # and TMPDIR = <base>/<lane>/tmp, where <base> is $RUNNER_TEMP/lanes, else a fresh mktemp -d under $TMPDIR (printed).
@@ -18,13 +20,15 @@
 # restactd on: do not hand-run a suite on those (run-host's 9180 is in no block). RESTACT_LANES_PORTS overrides. After every
 # entry the lane's ports are cleaned port-scoped (scripts/lib/test-host.sh, never pkill -f).
 # A lane never stops at its first failure; the exit status is non-zero if any entry failed or did not run.
-# shortcut: no setsid; GNU timeout puts the entry in its own process group and kills it, which is enough on Linux CI.
+# Each entry runs in its own session (setsid, else timeout's own process group), so a restactd it leaked can be
+# reaped by process group: an isolating host is non-dumpable, which hides it from the port-scoped cleanup (ADR-0178).
 # shellcheck disable=SC2034  # LANE_PORTS is also read by scripts/ci/test-lanes.sh
 LANE_PORTS="warmup=9171 A=9181 B=9191 C=9201"
 LANE_PORTS="${RESTACT_LANES_PORTS:-$LANE_PORTS}"   # override (the runner self-tests use unused high ports)
 
 cd "$(dirname "$0")/../.." || exit 2
 ROOT="$PWD"
+export RESTACT_GUESTS_PREBUILT=1
 MANIFEST="${RESTACT_LANES_MANIFEST:-scripts/ci/lanes.txt}"
 NLANES="${RESTACT_LANES:-1}"
 case "$NLANES" in 1|3) ;; *) echo "lanes: RESTACT_LANES must be 1 or 3, got '$NLANES'" >&2; exit 2 ;; esac
@@ -48,7 +52,7 @@ LANE=(); LABEL=(); CMD=(); STATUS=()
 gate_open() { # gate -> 0 if the entry may run
   case "$1" in
     mcp) [ "${RESTACT_GATE_MCP:-true}" != false ] ;;
-    plugins_e2e) [ "${RESTACT_GATE_PLUGINS_E2E:-false}" = true ] ;;
+    plugins_e2e) [ "${RESTACT_GATE_PLUGINS_E2E:-true}" != false ] ;;
     *) return 0 ;;
   esac
 }
@@ -80,15 +84,37 @@ throttle() { # "nr_throttled throttled_usec" from the cgroup, or "0 0"
   if [ -r /sys/fs/cgroup/cpu.stat ]; then awk '/^nr_throttled/{a=$2} /^throttled_usec/{b=$2} END{print a+0, b+0}' /sys/fs/cgroup/cpu.stat; else echo "0 0"; fi
 }
 HAVE_CG=0; [ -r /sys/fs/cgroup/cpu.stat ] && HAVE_CG=1
+# shellcheck source=scripts/ci/memory-counters.sh
+. ./scripts/ci/memory-counters.sh
 
-exec_entry() { # index port dir
-  # $TO is deliberately unquoted: it is "timeout --kill-after=30 N" or empty.
+# --wait is util-linux's; a setsid without it (or none) leaves the entry in the runner's group and only the port is reaped.
+SETSID=""; if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then SETSID="setsid --wait"; fi
+
+exec_entry() { # index port dir; the entry's exit status, after reaping what it leaked
+  # $SETSID and $TO are deliberately unquoted: each is a command prefix or empty.
+  # The entry is not a process-group leader in a script, so setsid execs in place: the pid is the group id.
   # shellcheck disable=SC2086
-  ( cd "$ROOT" && RESTACT_TEST_PORT="$2" TMPDIR="$3/tmp" $TO bash -c "${CMD[$1]}" ) </dev/null
+  ( cd "$ROOT" && RESTACT_TEST_PORT="$2" TMPDIR="$3/tmp" exec $SETSID $TO bash -c "${CMD[$1]}" ) </dev/null &
+  local spid=$! rc
+  wait "$spid"; rc=$?
+  [ -z "$SETSID$TO" ] || reap_entry_group "$spid"   # without either, no new group was made: never reap the runner's own
+  return "$rc"
 }
 
-run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}
-  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q tp
+# reap_entry_group PGID : SIGKILL any restactd* left in the entry's process group. Matching on pgid and
+# command name works for a non-dumpable process, which no port lookup can see.
+reap_entry_group() {
+  local g="$1" own pid left
+  [ -n "$g" ] || return 0
+  own="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')"
+  [ "$g" != "$own" ] || return 0
+  left="$(ps -eo pid=,pgid=,stat=,comm= 2>/dev/null | awk -v g="$g" '$2 == g && $3 !~ /^Z/ && $4 ~ /^restactd/ {print $1}')"
+  [ -n "$left" ] || return 0
+  for pid in $left; do echo "lanes: reaping leaked restactd pid $pid (process group $g)"; kill -KILL "$pid" 2>/dev/null; done
+}
+
+run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}, and .mem when it failed
+  local i="$1" lane="${LANE[$1]}" lab="${LABEL[$1]}" d="$BASE/${LANE[$1]}" p rc t0 t1 a b a0 b0 q tp mem=""
   p="$(eff_port "$lane")"; mkdir -p "$d/tmp"
   read -r a0 b0 <<<"$(throttle)"; t0=$SECONDS
   if [ "$STREAM" = 1 ]; then
@@ -110,11 +136,16 @@ run_entry() { # index; writes $BASE/<lane>/<label>.{log,rc,secs,thr}
     else echo "FAIL lanes.sh: $lab was killed after ${t1}s (rc=$rc; OOM or an outside signal, not the ${TMO}s timeout)" | tee -a "$d/$lab.log"; fi
   fi
   read -r a b <<<"$(throttle)"
+  # Taken as the entry ends, before its ports are cleaned: a host the kernel killed shows here as oom_kill.
+  if [ "$rc" != 0 ]; then
+    mem="(memory: $(memory_counters))"; echo "$mem" >"$d/$lab.mem"; echo "lanes.sh: $lab failed $mem" >>"$d/$lab.log"
+    mem=" $mem"
+  fi
   echo "$rc" >"$d/$lab.rc"; echo "$t1" >"$d/$lab.secs"; echo "$((a - a0)) $(((b - b0) / 1000))" >"$d/$lab.thr"
   for q in "$p" $((p+1)) $((p+2)) $((p+3)); do
     ( RESTACT_TEST_PORT="$q"; . ./scripts/lib/test-host.sh; test_host_kill_port "$q" ) >>"$d/$lab.log" 2>&1 || true
   done
-  printf '[%s] %s %s %s\n' "$lane" "$lab" "$([ "$rc" = 0 ] && echo PASS || echo "FAIL(rc=$rc)")" "$(mins "$t1")"
+  printf '[%s] %s %s %s%s\n' "$lane" "$lab" "$([ "$rc" = 0 ] && echo PASS || echo "FAIL(rc=$rc)")" "$(mins "$t1")" "$mem"
 }
 
 run_lane() { local i; for ((i=0; i<N; i++)); do if [ "${LANE[$i]}" = "$1" ] && [ -z "${STATUS[$i]}" ]; then run_entry "$i"; fi; done; return 0; }
@@ -148,6 +179,7 @@ for ((i=0; i<N; i++)); do
   else res="FAIL(rc=$r)"; nfail=$((nfail+1)); fi
   hdr="[$lane] $lab $res $(mins "$s")"
   thr="n/a"; if [ "$HAVE_CG" = 1 ]; then thr="$nt periods / ${tu} ms"; hdr="$hdr (cpu throttled: $thr)"; fi
+  [ -s "$d/$lab.mem" ] && hdr="$hdr $(cat "$d/$lab.mem")"
   sumrows="$sumrows| $lane | $lab | $res | $(mins "$s") | $thr |"$'\n'
   if [ "$res" = SKIP ]; then echo "$hdr (gated off)"; continue; fi
   if [ "$STREAM" = 0 ]; then
@@ -159,9 +191,9 @@ for ((i=0; i<N; i++)); do
     fl="$(grep -E 'FAIL' "$d/$lab.log" 2>/dev/null | tail -30)"; [ -n "$fl" ] || fl="$(tail -30 "$d/$lab.log" 2>/dev/null)"
     if [ "$GH" = 1 ]; then printf '::error title=%s::%s\n' "$lab" "$(printf '%s\n' "$fl" | sed 's/%/%25/g; s/\r/%0D/g' | awk 'BEGIN{ORS="%0A"}{print}')"
     else echo "--- $lab $res; last FAIL lines:"; printf '%s\n' "$fl"; fi
-    # A FAIL line naming 408 is the restact#342 CPU-starvation signature (body-deadline's expected 408 PASS lines don't count).
-    if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])408([^0-9]|$)'; then
-      echo "::warning title=$lab::possible CPU-starvation 408 (restact#342): see the FAIL lines and the throttling column"
+    # A FAIL line naming 408 or 504 is the restact#342 CPU-starvation signature.
+    if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])(408|504)([^0-9]|$)'; then
+      echo "::warning title=$lab::possible CPU-starvation 408/504 (restact#342): see the FAIL lines and the throttling column"
     fi
   fi
 done

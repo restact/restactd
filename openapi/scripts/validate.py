@@ -7,11 +7,14 @@ Checks:
      only the x-restact-* keywords; the rest of the OpenAPI doc passes through).
   3. Every operation `{ $ref: '#/components/x-restact-verbs/<name>' }` resolves
      to a definition that exists in components.x-restact-verbs.
+  4. asyncAccepted accepts the operation resource in its first state and
+     refuses a body that carries members outside it.
 
 Requires: PyYAML, jsonschema. Run: python3 openapi/scripts/validate.py
 """
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -25,6 +28,7 @@ except ImportError as exc:  # pragma: no cover
 OPENAPI_DIR = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = OPENAPI_DIR / "x-restact-extension.schema.json"
 EXAMPLES_DIR = OPENAPI_DIR / "examples"
+HTTP_FIXTURE = OPENAPI_DIR / "fixtures" / "http-verbs.openapi.yaml"
 
 HTTP_METHODS = ("get", "put", "post", "patch", "delete")
 
@@ -81,16 +85,201 @@ def check_example(validator: Draft202012Validator, path: Path) -> bool:
     return False
 
 
+def _verb(doc: dict, name: str) -> dict:
+    return doc["components"]["x-restact-verbs"][name]
+
+
+def _unknown_http_member(doc: dict) -> None:
+    _verb(doc, "receive")["httpVerb"]["bogus"] = True
+
+
+def _unknown_http_verbs_member(doc: dict) -> None:
+    doc["info"]["x-restact"]["httpVerbs"]["bogus"] = True
+
+
+def _unknown_world(doc: dict) -> None:
+    _verb(doc, "page")["capabilities"]["world"] = "plugin-llm-http-handler"
+
+
+def _unlisted_combination_world(doc: dict) -> None:
+    _verb(doc, "page")["capabilities"]["world"] = "plugin-compose-http-handler"
+
+
+def _bad_redirects(doc: dict) -> None:
+    _verb(doc, "page")["httpVerb"]["redirects"] = "follow-all"
+
+
+def _verify_without_scheme(doc: dict) -> None:
+    _verb(doc, "receive")["httpVerb"]["verify"] = {}
+
+
+def _verify_unknown_member(doc: dict) -> None:
+    _verb(doc, "receive")["httpVerb"]["verify"]["secret"] = "/secrets/x"
+
+
+def _bad_feature_token(doc: dict) -> None:
+    doc["info"]["x-restact"]["features"].append("verb-http-handlers")
+
+
+def _drop_redirects(doc: dict) -> None:
+    del _verb(doc, "page")["httpVerb"]["redirects"]
+
+
+def _drop_produces(doc: dict) -> None:
+    del _verb(doc, "page")["httpVerb"]["produces"]
+
+
+def _empty_http_verbs(doc: dict) -> None:
+    doc["info"]["x-restact"]["httpVerbs"] = {}
+
+
+def _uppercase_header(doc: dict) -> None:
+    _verb(doc, "receive")["httpVerb"]["requestHeaders"] = ["X-GitHub-Event"]
+
+
+def _non_token_ceiling_header(doc: dict) -> None:
+    doc["info"]["x-restact"]["httpVerbs"]["requestHeaders"].append("bad name")
+
+
+def _duplicate_header(doc: dict) -> None:
+    _verb(doc, "receive")["httpVerb"]["requestHeaders"] = ["accept", "accept"]
+
+
+def _bad_scheme(doc: dict) -> None:
+    _verb(doc, "receive")["httpVerb"]["verify"]["scheme"] = "GitHub"
+
+
+def _webhook_without_secrets(doc: dict) -> None:
+    doc["info"]["x-restact"]["features"].remove("secrets-management")
+
+
+def _webhook_without_http_handler(doc: dict) -> None:
+    doc["info"]["x-restact"]["features"].remove("verb-http-handler")
+
+
+# (name, mutation, token the refusal message must name). Naming the mutated
+# token keeps a case from passing for an unrelated reason, such as the schema
+# not knowing `httpVerb` at all.
+HTTP_REFUSALS = (
+    ("httpVerb unknown member", _unknown_http_member, "'bogus' was unexpected"),
+    ("service.httpVerbs unknown member", _unknown_http_verbs_member, "'bogus' was unexpected"),
+    ("unknown world", _unknown_world, "'plugin-llm-http-handler' is not one of"),
+    ("world outside the curated four", _unlisted_combination_world, "'plugin-compose-http-handler' is not one of"),
+    ("redirects outside the enum", _bad_redirects, "'follow-all' is not one of"),
+    ("verify without scheme", _verify_without_scheme, "'scheme' is a required property"),
+    ("verify unknown member", _verify_unknown_member, "'secret' was unexpected"),
+    ("unknown feature token", _bad_feature_token, "'verb-http-handlers' is not one of"),
+    ("httpVerb without redirects", _drop_redirects, "'redirects' is a required property"),
+    ("httpVerb without produces", _drop_produces, "'produces' is a required property"),
+    ("service.httpVerbs without requestHeaders", _empty_http_verbs, "'requestHeaders' is a required property"),
+    ("uppercase header name", _uppercase_header, "'X-GitHub-Event' does not match"),
+    ("non-token ceiling header", _non_token_ceiling_header, "'bad name' does not match"),
+    ("duplicate header name", _duplicate_header, "has non-unique elements"),
+    ("scheme outside the registry grammar", _bad_scheme, "'GitHub' does not match"),
+    ("webhook-verification without secrets-management", _webhook_without_secrets, "does not contain items matching the given schema"),
+    ("webhook-verification without verb-http-handler", _webhook_without_http_handler, "does not contain items matching the given schema"),
+)
+
+
+def check_http_fixture(validator: Draft202012Validator) -> bool:
+    base = yaml.safe_load(HTTP_FIXTURE.read_text())
+    errs = list(validator.iter_errors(base))
+    ok = base_ok = not errs
+    if ok:
+        print(f"OK   {HTTP_FIXTURE.name}")
+    else:
+        print(f"FAIL {HTTP_FIXTURE.name}")
+        for e in errs:
+            loc = "/".join(str(p) for p in e.absolute_path) or "<root>"
+            fail(f"{loc}: {e.message[:160]}")
+    for name, mutate, token in HTTP_REFUSALS:
+        doc = copy.deepcopy(base)
+        mutate(doc)
+        msgs = [e.message[:160] for e in validator.iter_errors(doc)]
+        if not base_ok:
+            # Refused only because the baseline already is; proves nothing.
+            print(f"FAIL refused: {name}")
+            fail("unproven: the valid fixture is itself refused")
+            ok = False
+        elif any(token in m for m in msgs):
+            print(f"OK   refused: {name}")
+        else:
+            print(f"FAIL refused: {name}")
+            fail(f"no error names '{token}'; errors: {msgs[:3] or 'none (accepted)'}")
+            ok = False
+    return ok
+
+
+ASYNC_ACCEPTED_CASES = [
+    ("operation resource in its first state", {"name": "operations/op-1-abc", "done": False}, True),
+    ("callId/statusUrl body", {"callId": "op-1-abc", "statusUrl": "/operations/op-1-abc"}, False),
+    ("operation resource carrying callId", {"name": "operations/op-1-abc", "done": False, "callId": "op-1-abc"}, False),
+    ("operation resource carrying statusUrl", {"name": "operations/op-1-abc", "done": False, "statusUrl": "/operations/op-1-abc"}, False),
+    ("missing name", {"done": False}, False),
+]
+
+
+def check_async_accepted(schema: dict) -> bool:
+    """asyncAccepted describes the 202 body as the operation resource in its first state."""
+    v = Draft202012Validator({"$ref": "#/$defs/asyncAccepted", "$defs": schema["$defs"]})
+    ok = True
+    for label, doc, want in ASYNC_ACCEPTED_CASES:
+        got = v.is_valid(doc)
+        if got != want:
+            fail(f"asyncAccepted {label}: valid={got}, want {want}")
+            ok = False
+    return ok
+
+
+# Members whose value is a URI reference; behind a base URL with a path prefix it includes the prefix.
+PREFIXED_REFERENCES = ("discovery", "openapi", "asyncStatusPath")
+
+
+def check_base_url(schema: dict, validator: Draft202012Validator) -> bool:
+    """A server may sit under a path prefix: the prefixed forms validate, and the schema says
+    which `info.x-restact` members are URI references that carry the prefix."""
+    ok = True
+    doc = {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "t",
+            "version": "1",
+            "x-restact": {
+                "discovery": "/restact/.well-known/restact",
+                "openapi": "/restact/openapi.json",
+                "asyncStatusPath": "/restact/operations",
+            },
+        },
+        "servers": [{"url": "https://h.example/restact"}],
+        "paths": {},
+    }
+    for e in validator.iter_errors(doc):
+        fail(f"a prefixed base URL document does not validate: {e.message}")
+        ok = False
+    props = schema["$defs"]["serviceConfig"]["properties"]
+    for name in PREFIXED_REFERENCES:
+        text = props[name].get("description", "")
+        if "base URL" not in text:
+            fail(f"info.x-restact.{name} does not say a value behind a base URL with a path prefix includes the prefix")
+            ok = False
+    if ok:
+        print("OK   base URL with a path prefix")
+    return ok
+
+
 def main() -> int:
     schema = json.loads(SCHEMA_PATH.read_text())
     ok = check_schema(schema)
+    ok = check_async_accepted(schema) and ok
     validator = Draft202012Validator(schema)
+    ok = check_base_url(schema, validator) and ok
     examples = sorted(EXAMPLES_DIR.glob("*.openapi.yaml"))
     if not examples:
         fail("no example documents found")
         ok = False
     for ex in examples:
         ok = check_example(validator, ex) and ok
+    ok = check_http_fixture(validator) and ok
     print("\nALL CHECKS PASSED" if ok else "\nVALIDATION FAILED")
     return 0 if ok else 1
 

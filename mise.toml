@@ -9,15 +9,16 @@
 # and clippy runs with `-D warnings`, so an unpinned `stable` turned every clippy CI job red
 # the day 1.99.0 shipped. The pin makes a new Rust release a deliberate bump.
 #
-# Node is used by two things, so a checkout without it has a red `make ci`:
+# Node is used by three things, so a checkout without it has a red `make ci`:
 #   * `make js-test` / CI's "Playground JS tests" step — `node --test
 #     site/play.test.mjs` (the esc() output-encoding / XSS regression).
 #   * `scripts/oidc-test.sh` — serves a JWKS and mints RS256 tokens over a local
 #     node process; it hard-exits 2 when node is absent.
+#   * `make test-wasm-runner` — `node --test` on the wasm-runner calibration tooling.
 #
 # Pinned to the major with the patch floating. CI reads THIS line: the
 # `.github/actions/node-toolchain` composite (actions/setup-node, restact#365) parses `node =`
-# below, and the `static` and `suites` jobs run it, so CI and `mise install` cannot drift.
+# below, and the `static`, `suites` and `wasm-runner` jobs run it, so CI and `mise install` cannot drift.
 [tools]
 node = "24"
 # pnpm for docs-site/ (matches packageManager in docs-site/package.json); `make docs-site-install` needs it.
@@ -36,6 +37,9 @@ gitleaks = "8.30.1"
 # script fails if any of them differs.
 shellcheck = "0.11.0"
 cargo-deny = "0.20.2"
+# cargo-nextest (aqua backend key: the bare name is not in mise's registry) runs restactd's integration binaries in parallel (scripts/ci/host-tests.sh, #874). Pinned
+# to the version the ci.yml `suites` job installs (`tool: cargo-nextest@...`); test-bootstrap.sh fails if they differ.
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.148"
 actionlint = "1.7.12"
 zizmor = "1.31.1"
 
@@ -43,3 +47,8 @@ zizmor = "1.31.1"
 # block, zizmor audits the workflows for security issues. CI installs zizmor with taiki-e/install-action
 # (`tool: zizmor@...`) and actionlint from its release tarball (ACTIONLINT_VERSION + sha256 in ci.yml);
 # scripts/ci/test-bootstrap.sh fails if either differs from the pin here.
+
+# wasm-tools: `make sdk-abi-check` diffs its `component wit` output against sdk/rust/abi-golden/, so one
+# version for everyone. `mise install` fetches this version's release binary; scripts/bootstrap.sh installs
+# the same version with cargo (--locked) when it is not already on PATH.
+wasm-tools = "1.262.0"

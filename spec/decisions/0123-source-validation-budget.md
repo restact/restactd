@@ -33,7 +33,8 @@ verdicts on the host's budget, not on the source.
 3. **Validation holds a permit** from `RESTACT_MAX_WASM_INFLIGHT` like an invocation, on `POST
    /v1/modules`, `PUT :verb/code`, `PUT :verb/policy` (a source verb is re-validated) and rollback,
    and runs off the async reactor. The permit is taken before the per-verb lock (a bounded wait for
-   the management writes, then 503 + Retry-After).
+   the management writes, then 503 + Retry-After). *Amended by ADR-0144: validation also takes a
+   per-principal slot, refused at once with 429 before the permit wait.*
 4. **A validation timeout is 503, not 422.** The window elapsing says nothing about the source, so
    the response is problem type `unavailable` (the host's existing capacity code) with
    `Retry-After`, and nothing is stored. A parse error, fuel exhaustion, memory limit or trap
@@ -54,3 +55,7 @@ verdicts on the host's budget, not on the source.
   debits nothing", which left that validation work unmetered.
 - Running a source verb re-parses the source on every invoke under the verb's own run fuel (200M by
   default), so a large source needs an explicit `fuel=` at upload to run. That cost is out of scope here.
+
+## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. The validation window is a capacity bound on unmetered work, not the request's deadline, so a window timeout stays 503 `unavailable` (Chris Byrd, 2026-11-10), the code the draft registers for a server at capacity. Read this record's "408 stays scoped to a terminated verb" as: a verb's wall clock, and any other request the server ends at its own deadline, is 504.

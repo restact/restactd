@@ -1,0 +1,458 @@
+//! The check-to-document table (D17): every check id with the document of the REST:ACT
+//! specification that defines the behaviour it tests, and the section of that document. The
+//! printed label is derived from a row (`<slug> §<section>`), and `--profile core` runs the
+//! rows whose document is the core. Section titles are headings of the split drafts
+//! (`draft-byrd-restact-<doc>-00`) with the anchor and the `(OPTIONAL, feature ...)` marker removed.
+
+use std::collections::HashSet;
+
+/// A document of the specification. No check yet is defined by Connectors or Presentation. `HttpVerbs` is the HTTP Verbs extension
+/// (`draft-byrd-restact-http-verbs-00`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Doc {
+    Core,
+    Objects,
+    Events,
+    Delegation,
+    Connectors,
+    Presentation,
+    HttpVerbs,
+    /// Behavior of the reference host that no draft defines yet; the section is the feature token.
+    Restactd,
+}
+
+impl Doc {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Doc::Core => "core",
+            Doc::Objects => "objects",
+            Doc::Events => "events",
+            Doc::Delegation => "delegation",
+            Doc::Connectors => "connectors",
+            Doc::Presentation => "presentation",
+            Doc::HttpVerbs => "http-verbs",
+            Doc::Restactd => "restactd",
+        }
+    }
+}
+
+/// One row of the table.
+pub struct CheckDoc {
+    pub id: &'static str,
+    pub doc: Doc,
+    pub section: &'static str,
+}
+
+/// The tokens a core-conformant server advertises (the "Core tokens" table of the feature-tokens
+/// registry). Under `--profile core` each must be advertised, and a check gated on one runs even
+/// when it is not.
+pub static CORE_TOKENS: &[&str] = &["query-input"];
+
+/// Which checks a run includes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    /// Every check, each gated on discovery.
+    Full,
+    /// Only the checks whose defining document is the core.
+    Core,
+}
+
+impl Profile {
+    pub fn includes(self, id: &str) -> bool {
+        match self {
+            Profile::Full => true,
+            Profile::Core => check_doc(id).is_some_and(|r| r.doc == Doc::Core),
+        }
+    }
+}
+
+/// The core tokens `profile` requires that the server did not advertise.
+pub fn missing_core_tokens(profile: Profile, advertised: &HashSet<String>) -> Vec<&'static str> {
+    match profile {
+        Profile::Full => Vec::new(),
+        Profile::Core => CORE_TOKENS.iter().copied().filter(|t| !advertised.contains(*t)).collect(),
+    }
+}
+
+/// Whether a check gated on `token` is skipped as unadvertised. A core token never skips under
+/// the core profile: the check runs and fails.
+pub fn skips_for_token(profile: Profile, token: &str, advertised: &HashSet<String>) -> bool {
+    if profile == Profile::Core && CORE_TOKENS.contains(&token) {
+        return false;
+    }
+    !advertised.contains(token)
+}
+
+/// How the report is printed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    /// The human table and summary line.
+    Text,
+    /// One JSON object per check, one per line (`id`, `result`, `detail`).
+    Json,
+}
+
+/// Whether the table is coloured: only on a terminal, and not when `NO_COLOR` is set and non-empty
+/// (<https://no-color.org>).
+pub fn colour(stdout_is_terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+    stdout_is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
+/// Parse the command line (argv without the program name). The error names the offending text.
+pub fn parse_args(args: &[String]) -> Result<(Profile, Format), String> {
+    let (mut profile, mut format) = (Profile::Full, Format::Text);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--profile" => match it.next().map(String::as_str) {
+                Some("core") => profile = Profile::Core,
+                Some(other) => return Err(format!("unknown profile '{other}' (the only profile is 'core')")),
+                None => return Err("--profile needs a value (the only profile is 'core')".to_string()),
+            },
+            "--format" => match it.next().map(String::as_str) {
+                Some("text") => format = Format::Text,
+                Some("json") => format = Format::Json,
+                Some(other) => return Err(format!("unknown format '{other}' (the formats are 'text' and 'json')")),
+                None => return Err("--format needs a value ('text' or 'json')".to_string()),
+            },
+            other => {
+                return Err(format!("unknown argument '{other}' (usage: restact-conformance [--profile core] [--format text|json])"))
+            }
+        }
+    }
+    Ok((profile, format))
+}
+
+pub fn check_doc(id: &str) -> Option<&'static CheckDoc> {
+    CHECK_DOCS.iter().find(|r| r.id == id)
+}
+
+/// The label the report prints: `<document slug> §<section>`.
+pub fn check_label(id: &str) -> String {
+    match check_doc(id) {
+        Some(r) => format!("{} §{}", r.doc.slug(), r.section),
+        None => "unmapped".to_string(),
+    }
+}
+
+macro_rules! rows {
+    ($($id:literal $doc:ident $sec:literal;)*) => {
+        &[$(CheckDoc { id: $id, doc: Doc::$doc, section: $sec }),*]
+    };
+}
+
+pub static CHECK_DOCS: &[CheckDoc] = rows! {
+    "ACL/PROP-MATCHER" Core "Authorization policy";
+    "AUTHZ/ANCESTOR-CLAIM" Objects "Object Binding";
+    "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME" Objects "Object Binding";
+    "AUTHZ/ANON-401" Core "Authorization and Identity";
+    "AUTHZ/ASYNC-OWNER" Core "Asynchronous Operations";
+    "AUTHZ/BADTOKEN-401" Core "Authentication";
+    "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
+    "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
+    "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
+    "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
+    "AUTHZ/CREATE-ONLY" Objects "Conditional verb management";
+    "AUTHZ/DELEG-ACTOR" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-ACTOR-NAMED-NOT-BOUND" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-ACTOR-NO-MINT" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-ACTOR-PY" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-BOUND-NOT-FORGEABLE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-CEILING" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-CLIENT" Delegation "Client actors";
+    "AUTHZ/DELEG-CLIENT-SUBJECT" Delegation "Client actors";
+    "AUTHZ/DELEG-ELEVATED-DOOR" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-ELEVATED-DOOR-POLICY" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-EVENT-ACTOR-FRAMES" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-EXCHANGE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-EXCHANGE-MISMATCH" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-EXPIRE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-GRANT-ANON" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-GRANT-CRUD" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-GRANT-NOT-YOURS" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-GRANT-SELF-ACTOR" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-NO-REDELEGATION" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-PREFIXES-REFUSED" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-PROVENANCE" Delegation "The provenance facet";
+    "AUTHZ/DELEG-READONLY" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-REFUSED-SURFACES" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-REGISTRATION" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-REVOKE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-ROLLBACK-RESTAMP" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SECRET-VALUE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-TRACES" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-TTL-CLAMP" Delegation "Delegated tokens";
+    "AUTHZ/EXEC-PUBLIC" Core "Verb declaration (deployment profile)";
+    "AUTHZ/EXEC-STRICT" Core "Verb declaration (deployment profile)";
+    "AUTHZ/FRESHKEY-OTHER-403" Objects "Object Binding";
+    "AUTHZ/FRESHKEY-WILDCARD-403" Objects "Object Binding";
+    "AUTHZ/HOOK-CODE-OWNER-ONLY" Events "Events, Triggers, and Scheduling";
+    "AUTHZ/JS-COMPOSE-CALLER" Core "Execution identity";
+    "AUTHZ/JS-OTHER-403" Core "Execution identity";
+    "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
+    "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
+    "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
+    "AUTHZ/OBJPOL-ENFORCE" Core "Authorization policy";
+    "AUTHZ/OTHER-403" Core "Authorization and Identity";
+    "AUTHZ/OWNER-01" Core "Authorization and Identity";
+    "AUTHZ/OWNER-CLIENT-SUBJECT" Core "Ownership is fixed";
+    "AUTHZ/OWNER-FIXED-OBJ" Core "Ownership is fixed";
+    "AUTHZ/OWNER-FIXED-VERB" Core "Ownership is fixed";
+    "AUTHZ/OWNER-GIVER-CODE" Core "Ownership is fixed";
+    "AUTHZ/POLICY-OWNER-ONLY" Core "Authorization policy";
+    "AUTHZ/POLICY-READBACK-OWNER" Core "Authorization policy";
+    "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
+    "AUTHZ/PY-OTHER-403" Core "Execution identity";
+    "AUTHZ/READERS-COMPOSE" Core "Execution identity";
+    "AUTHZ/READERS-EXECUTE-LIVE" Core "Authorization policy";
+    "AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE" Core "Authorization policy";
+    "AUTHZ/READERS-MATCHER-VERB-POLICY" Core "Authorization policy";
+    "AUTHZ/READERS-MGMT-READ" Core "Authorization policy";
+    "AUTHZ/READERS-REGISTRATION" Events "Events, Triggers, and Scheduling";
+    "AUTHZ/REDEPLOY-GRANTEE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/REDEPLOY-MANAGE-403" Core "Verb declaration (deployment profile)";
+    "AUTHZ/REDEPLOY-NONGRANTEE-403" Core "Verb declaration (deployment profile)";
+    "AUTHZ/RUNS-AS-OWNER" Core "Execution identity";
+    "AUTHZ/SUBDELIVER-DELETE" Events "Verb subscriptions";
+    "AUTHZ/SUBDELIVER-REVOKE" Events "Verb subscriptions";
+    "AUTHZ/SUBREG-ATTENUATED" Events "Verb subscriptions";
+    "AUTHZ/SUBREG-HIDDEN" Events "Verb subscriptions";
+    "AUTHZ/SUBREG-RUNAS" Events "Verb subscriptions";
+    "AUTHZ/VND-EXEC" Core "Errors";
+    "AUTHZ/VND-EXEC-COMPOSE" Core "Errors";
+    "AUTHZ/VND-HIDDEN" Core "Errors";
+    "COMPOSE/CALLS-COMMA" Core "Verb declaration (deployment profile)";
+    "COMPOSE/EDGE-KIND" Core "Composition";
+    "COMPOSE/PATTERN-RAO" Core "Composition";
+    "CONS/ATOMIC-DISCARD" Core "Consistency";
+    "CORE/ADDR-01" Core "Addressing";
+    "CORE/ADDR-02" Core "Verb Resolution and Inheritance";
+    "CORE/ADDR-03" Core "Grammar";
+    "CORE/ADDR-04" Core "Grammar";
+    "CORE/ADDR-05" Core "Grammar";
+    "CORE/BASE-01" Core "Base URL";
+    "CORE/BASE-02" Core "Base URL";
+    "CORE/BASE-03" Core "Base URL";
+    "CORE/BASE-04" Core "Security Considerations";
+    "CORE/CONS-01" Core "Consistency";
+    "CORE/DISC-01" Core "Discovery";
+    "CORE/DISC-02" Core "Discovery";
+    "CORE/DISC-03" Core "Discovery";
+    "CORE/DISC-04" Core "Discovery";
+    "CORE/ERR-01" Core "Errors";
+    "CORE/FNCOND-01" Core "Verb invocation (the bare verb)";
+    "CORE/LIM-01" Core "Resource Limits";
+    "CORE/LIM-02" Core "Resource Limits";
+    "CORE/LIM-04" Core "Resource Limits";
+    "CORE/LIM-05" Core "Resource Limits";
+    "CORE/METH-01" Core "HTTP Method Semantics";
+    "CORE/METH-02" Core "HTTP Method Semantics";
+    "CORE/METH-03" Core "HTTP Method Semantics";
+    "CORE/METH-04" Core "HTTP Method Semantics";
+    "CORE/METH-05" Core "HTTP Method Semantics";
+    "CORE/METH-06" Core "HTTP Method Semantics";
+    "CORE/METH-08" Core "HTTP Method Semantics";
+    "CORE/QINPUT-01" Core "Verb invocation (the bare verb)";
+    "CORE/QINPUT-02" Core "Verb invocation (the bare verb)";
+    "CORE/RES-01" Core "Verb Resolution and Inheritance";
+    "CORE/RES-02" Core "Verb Resolution and Inheritance";
+    "CORE/RES-03" Core "Verb Resolution and Inheritance";
+    "CORE/RES-04" Core "Verb Resolution and Inheritance";
+    "CORE/RES-05" Core "Verb Resolution and Inheritance";
+    "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
+    "CORE/RESERVED-READSET-01" Core "Extension specifications";
+    "DISC/IDENTITY-CONSISTENCY" Core "Caller Identity";
+    "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
+    "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
+    "DISCOVERY/BADTOKEN-401" Core "Discovery";
+    "DISCOVERY/EXEC-ONLY" Core "Discovery";
+    "DISCOVERY/FILTERED" Core "Discovery";
+    "DISCOVERY/HIDDEN-INVOKE-403" Core "Discovery";
+    "DISCOVERY/READERS" Core "Discovery";
+    "DISCOVERY/SUBTOKEN-EMPTY" Delegation "Path-scoped sub-tokens";
+    "DISCOVERY/VARY" Core "Discovery";
+    "IDENT/GROUPS" Core "Caller Identity";
+    "IDENT/INVOKER" Core "Caller Identity";
+    "IDENT/INVOKER-PY" Core "Caller Identity";
+    "IDENT/CLAIM-SUB" Core "Caller Identity";
+    "IDENT/CLAIM-SUB-PY" Core "Caller Identity";
+    "IDENT/INVOKER-PAIRWISE" Core "Caller Identity";
+    "IDENT/INVOKER-PAIRWISE-PY" Core "Caller Identity";
+    "IDENT/PAIRWISE" Core "Caller Identity";
+    "IDENT/PAIRWISE-PY" Core "Caller Identity";
+    "IDENT/REAL" Core "Caller Identity";
+    "IDENT/REAL-PY" Core "Caller Identity";
+    "IDENT/REQUIRES-REAL" Core "Caller Identity";
+    "IDENT/REQUIRES-REAL-PY" Core "Caller Identity";
+    "IDENT/SUBJECT-KIND" Core "Caller Identity";
+    "IDENT/SUBJECT-KIND-PY" Core "Caller Identity";
+    "OBJ/SET-SUBJECT" Objects "Object Data Access";
+    "OBJ/SET-SUBJECT-PY" Objects "Object Data Access";
+    "OPENAPI/FILTERED" Core "Discovery";
+    "OPT/ACCESSOR-CREATE" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-FALLBACK" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-GET" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-KIND" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-LIST" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-PATCH-FALLTHROUGH" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ADMIN-CKPT-01" Events "Publishing events";
+    "OPT/ADMIN-REOWN-01" Delegation "Operator ownership recovery";
+    "OPT/ADMIN-REOWN-02" Delegation "Operator ownership recovery";
+    "OPT/ADMIN-RESET-01" Restactd "admin-reset";
+    "OPT/ASYNC-01" Core "Asynchronous Operations";
+    "OPT/ASYNC-02" Core "Asynchronous Operations";
+    "OPT/ASYNC-03" Core "Asynchronous Operations";
+    "OPT/ATOMICCOND-01" Core "Consistency";
+    "OPT/ATOMICCOND-02" Core "Consistency";
+    "OPT/ATOMICCOND-03" Core "Consistency";
+    "OPT/CAP-01" Core "Capability Model";
+    "OPT/CODE-01" Core "Verb properties (the program itself)";
+    "OPT/CODE-02" Core "Verb code: source and executable";
+    "OPT/CODE-03" Core "Verb properties (the program itself)";
+    "OPT/CODE-04" Core "Verb properties (the program itself)";
+    "OPT/COMP-01" Core "Composition";
+    "OPT/COMP-02" Core "Composition";
+    "OPT/COMP-03" Core "Composition";
+    "OPT/COMP-04" Core "Composition";
+    "OPT/COMP-05" Core "Composition";
+    "OPT/COMP-06" Core "Composition";
+    "OPT/COND-01" Core "Consistency";
+    "OPT/COND-02" Core "Consistency";
+    "OPT/COND-03" Core "Consistency";
+    "OPT/ETAG-POLICY-01" Core "Consistency";
+    "OPT/ETAG-POLICY-02" Core "Consistency";
+    "OPT/ETAG-POLICY-03" Core "Consistency";
+    "OPT/ETAG-POLICY-BIN" Core "Consistency";
+    "OPT/DATAPLANE-01" Core "Object data (the noun)";
+    "OPT/BINARY-01" Objects "Relationship to REST:ACT";
+    "OPT/BINARY-02" Objects "Relationship to REST:ACT";
+    "OPT/BINARY-03" Objects "Relationship to REST:ACT";
+    "OPT/BINARY-04" Objects "Relationship to REST:ACT";
+    "OPT/BINARY-COND-01" Objects "Relationship to REST:ACT";
+    "OPT/BINARY-COND-02" Objects "Relationship to REST:ACT";
+    "OPT/DATAPLANE-CREATE-201" Core "Object data (the noun)";
+    "OPT/DATAPLANE-CREATE-201-BLOB" Core "Object data (the noun)";
+    "OPT/DATAPLANE-02" Core "Object data (the noun)";
+    "OPT/DATAPLANE-03" Core "Object data (the noun)";
+    "OPT/DATAPLANE-04" Core "Object data (the noun)";
+    "OPT/DATAPLANE-RESERVED-01" Core "Object data (the noun)";
+    "OPT/DATAPLANE-RESERVED-02" Objects "Declared Data Properties";
+    "OPT/DATAPROP-01" Objects "Declared Data Properties";
+    "OPT/DATAPROP-02" Objects "Declared Data Properties";
+    "OPT/DATAPROP-03" Objects "Declared Data Properties";
+    "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
+    "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
+    "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
+    "OPT/EVENT-BINARY" Objects "Binary values";
+    "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-NAME-RULE" Events "Publishing events";
+    "OPT/EVENT-ONDELETE-SUBTREE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-ONDELETE-TOPIC-GATE" Restactd "event-subscriptions";
+    "OPT/EVENT-PAYLOAD-OBJECT" Events "Publishing events";
+    "OPT/EVENT-PUBLISH" Events "Publishing events";
+    "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
+    "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
+    "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
+    "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
+    "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/HOOKNAME-01" Core "Addressing";
+    "OPT/HOOK-BINARY" Objects "Binary values";
+    "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
+    "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
+    "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
+    "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
+    "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
+    "OPT/HTTPV-CACHING" HttpVerbs "Caching and validators";
+    "OPT/HTTPV-COMMIT" HttpVerbs "The commit predicate";
+    "OPT/HTTPV-COMPOSE" HttpVerbs "Other entries";
+    "OPT/HTTPV-CONTENT-TYPE" HttpVerbs "Content type and body";
+    "OPT/HTTPV-DEPLOY-PARAMS" HttpVerbs "Deployment parameters";
+    "OPT/HTTPV-DISCOVERY-SERVICE" HttpVerbs "Discovery";
+    "OPT/HTTPV-DISCOVERY-VERB" HttpVerbs "Discovery";
+    "OPT/HTTPV-GUEST-DECL" HttpVerbs "The guest contract";
+    "OPT/HTTPV-HEADERS" HttpVerbs "Response header fields";
+    "OPT/HTTPV-IDEMPOTENCY" HttpVerbs "Other entries";
+    "OPT/HTTPV-LOCATION" HttpVerbs "The Location field";
+    "OPT/HTTPV-LOCATION-GRANT" HttpVerbs "The Location field";
+    "OPT/HTTPV-MCP-BINARY" HttpVerbs "Other entries";
+    "OPT/HTTPV-MCP-RESPONSE" HttpVerbs "Other entries";
+    "OPT/HTTPV-REQUEST-ACCESS" HttpVerbs "Request access";
+    "OPT/HTTPV-REQUEST-FRAMES" HttpVerbs "Request access";
+    "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS" HttpVerbs "The guest contract";
+    "OPT/HTTPV-SETTER-STICKY" HttpVerbs "The guest contract";
+    "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
+    "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
+    "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
+    "OPT/JS-OBJECT-DENY" Core "Capability Model";
+    "OPT/LIM-03" Core "Resource Limits";
+    "OPT/OBJBIND-01" Objects "Object Binding";
+    "OPT/OBJBIND-CASCADE" Objects "Object Binding";
+    "OPT/OBJBIND-GATE" Objects "Object Binding";
+    "OPT/OBJBIND-IMPLICIT-DELETE" Objects "Object Binding";
+    "OPT/OBJBIND-LEADING-WILDCARD" Objects "Object Binding";
+    "OPT/OBJBIND-TOKEN" Objects "Object Binding";
+    "OPT/OBJLIST-01" Objects "Object collection listing";
+    "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";
+    "OPT/OBJLIST-TOKEN-01" Objects "Object collection listing";
+    "OPT/OBJPOL-READ-01" Core "Native representation";
+    "OPT/OBJPOL-READ-02" Core "Native representation";
+    "OPT/OBJPOL-READ-03" Core "Native representation";
+    "OPT/OBJQUERY-01" Objects "Object collection listing";
+    "OPT/OBJREMOVE-01" Objects "Object Data Access";
+    "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
+    "OPT/OPENAPI-01" Core "Discovery";
+    "OPT/OPS-LIST-01" Restactd "operations-listing";
+    "OPT/OPTS-01" Core "Discovery";
+    "OPT/OPTS-02" Core "Discovery";
+    "OPT/POL-01" Core "Verb properties (the program itself)";
+    "OPT/POL-02" Core "Verb properties (the program itself)";
+    "OPT/PRODUCES-01" Core "Verb declaration (deployment profile)";
+    "OPT/PROPDEF-01" Objects "Declared Data Properties";
+    "OPT/PROPDEF-02" Objects "Declared Data Properties";
+    "OPT/PROPDEF-03" Objects "Declared Data Properties";
+    "OPT/PUTNULL-01" Objects "Declared Data Properties";
+    "OPT/PUTNULL-02" Objects "Declared Data Properties";
+    "OPT/PUTNULL-03" Objects "Declared Data Properties";
+    "OPT/PUTNULL-04" Objects "Declared Data Properties";
+    "OPT/PUTNULL-05" Objects "Declared Data Properties";
+    "OPT/PUTNULL-FINAL" Objects "Declared Data Properties";
+    "OPT/PY-COMPOSE-DENY" Core "Composition";
+    "OPT/PY-OBJECT-DENY" Core "Capability Model";
+    "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/REQUIRES-01" Core "Verb declaration (deployment profile)";
+    "OPT/TYPED-01" Core "Native representation";
+    "OPT/TYPED-02" Core "Native representation";
+    "OPT/TYPED-03" Core "Native representation";
+    "OPT/VERB-DESCRIPTION" Core "Verb declaration (deployment profile)";
+    "OPT/VERB-SCHEMAS-01" Core "Verb declaration (deployment profile)";
+    "OPT/VERB-SCHEMAS-02" Core "Verb declaration (deployment profile)";
+    "OPT/VND-01" Core "Errors";
+    "OPT/VND-02" Core "Errors";
+    "OPT/VND-03" Core "Errors";
+    "OPT/VND-04" Core "Errors";
+    "OPT/VND-05" Core "Errors";
+    "OPT/VND-06" Core "Errors";
+    "OPT/VND-07" Objects "Active Properties (Accessor Verbs)";
+    "OPT/VND-08" Core "Errors";
+    "REC/IDEM-01" Core "HTTP Method Semantics";
+    "REG/OUTCOMES" Events "Firing outcomes";
+    "REG/SCHEDULE-CRUD" Events "Events, Triggers, and Scheduling";
+    "REG/SCHEDULE-STRICT" Events "Registration resources";
+    "REG/SUBSCRIPTION-FIRES" Events "Verb subscriptions";
+    "REG/SUBSCRIPTION-PUBLISHER" Events "Verb subscriptions";
+    "REG/SUBSCRIPTION-PUBLISHER-HOST" Events "Verb subscriptions";
+};
