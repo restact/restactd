@@ -977,5 +977,4 @@ Several of the draft's rules meet the engine as it stands:
   ADR-0147, ADR-0153 (`proposed`), ADR-0158.
 - ADR-0057's windowed caps and ADR-0145's per-owner verb cap apply unchanged: the window covers the
   webhook account as any other tally key, and a delivery deploys nothing.
-- The expert board's report and votes of 2026-11-10 on this ADR and its plan
-  (`spec/decisions/board-0161/`).
+- The expert board's report and votes of 2026-11-10 on this ADR and its plan.
