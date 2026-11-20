@@ -1873,9 +1873,21 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
                      &rt->arena_state.free_arena_list[block_size_idx]);
         ar->n_used_blocks--;
         if (unlikely(ar->n_used_blocks == 0)) {
-            list_del(&ar->link);
-            list_del(&ar->free_link);
-            rt->mf.js_free(rt->malloc_state.opaque, ar);
+            /* A class keeps one empty arena, the last of its free list (the last one used): a block allocated and
+               freed in a loop would otherwise build a 4 KiB arena and release it on every pass. A second empty
+               arena is released. */
+            struct list_head *head = &rt->arena_state.free_arena_list[block_size_idx];
+            JSArena *last = list_entry(head->prev, JSArena, free_link);
+            if (last == ar) {
+                /* already the last */
+            } else if (last->n_used_blocks == 0) {
+                list_del(&ar->link);
+                list_del(&ar->free_link);
+                rt->mf.js_free(rt->malloc_state.opaque, ar);
+            } else {
+                list_del(&ar->free_link);
+                list_add_tail(&ar->free_link, head);
+            }
         }
     }
 }
@@ -1966,8 +1978,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
     return arena_calloc_large(rt, n);
 }
 
-/* free any arenas still mapped at runtime teardown (normally none: empty
-   arenas are released eagerly as their last block is freed) */
+/* free any arenas still mapped at runtime teardown (normally each class's
+   empty one) */
 static void js_arena_free_all(JSRuntime *rt)
 {
     JSArenaState *s = &rt->arena_state;
@@ -8809,7 +8821,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
 #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
 #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
-#define JS_POLL_REPLACE_UNITS     12 /* global replace: one result of the loop that builds the output; 9,600 fuel, for the substitution array's arena rebuilt on every pass */
+#define JS_POLL_REPLACE_UNITS     12 /* global replace: one result of the loop that builds the output (4,000 to 11,000 fuel: a function replacer is the dearest) */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
 #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
@@ -8818,7 +8830,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_BIGINT_ROW         2 /* the fixed part of one row, quotient limb or digit group, in limb steps */
 #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
 #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
-#define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit charges 2.7 times the work) */
+#define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */
 #define JS_POLL_NORMALIZE_UNITS   24 /* the call itself: its allocations and the conversions around it, about 8k fuel */
 #define JS_POLL_UTF32_CHUNK     2048 /* characters converted to or from UTF-32 per poll; a power of 2 */
 #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
@@ -13959,8 +13971,8 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
             int start = i;
             i = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
             js_bigint_pow2_digits(r, p, n_digits, start, i, log2_radix, radix);
-            /* the last chunk is under JS_POLL_BIGINT_DIGIT_CHUNK digits, and JS_StringToBigInt charged the text */
-            if (i < n_digits && js_poll_interrupts_n(ctx, (i - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
+            /* the last chunk of under 64 digits (about 4,700 fuel) is covered by JS_StringToBigInt's charge for the text */
+            if ((i < n_digits || i - start >= 64) && js_poll_interrupts_n(ctx, (i - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
                 goto interrupted;
         }
     }
@@ -15577,7 +15589,8 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
     JS_FreeValue(ctx, val);
     if (!str)
         return JS_EXCEPTION;
-    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else */
+    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else.
+       The count fits an int (a string is under 2^30 characters), so the unclamped debit is safe. */
     if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
         JS_FreeCString(ctx, str);
         return JS_EXCEPTION;
@@ -45425,13 +45438,16 @@ exception:
     return 0;
 }
 
+/* A default sort of at least this many elements makes the strings of its ints before it compares. */
+#define JS_POLL_SORT_PRECONVERT 256
+
 static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
     struct array_sort_context asc = { ctx, 0, 0, argv[0] };
     JSValue obj = JS_UNDEFINED;
     ValueSlot *array = NULL;
-    size_t array_size = 0, pos = 0, n = 0;
+    size_t array_size = 0, pos = 0, n = 0, k;
     int64_t i, len, undefined_count = 0;
     int present;
 
@@ -45473,6 +45489,24 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         pos++;
     }
     js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + JS_POLL_TAIL(i) * JS_POLL_CHEAP_CHUNK_UNITS / JS_POLL_GENERIC_CHUNK);
+    /* An int's string, made on its first comparison, is about 760 fuel that no comparison pays for: a chunk at a time here,
+       one unit charged for each, so that the strings of a long array do not run between two polls. */
+    if (!asc.has_method && pos >= JS_POLL_SORT_PRECONVERT) {
+        int converted = 0;
+        for (k = 0; k < pos; k++) {
+            if (unlikely((k & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && k != 0) {
+                if (js_poll_interrupts_n(ctx, converted))
+                    goto exception;
+                converted = 0;
+            }
+            if (JS_VALUE_GET_TAG(array[k].val) == JS_TAG_INT) {
+                if (!js_array_cmp_tostring(&asc, &array[k]))
+                    goto exception;
+                converted++;
+            }
+        }
+        js_interrupt_debit_small(ctx, converted);
+    }
     rqsort(array, pos, sizeof(*array),
            asc.has_method ? js_array_cmp_method : js_array_cmp_default, &asc);
     if (asc.exception)

@@ -33,7 +33,7 @@ world = "plugin-object-compose-event-llm-http-handler"
 opt-level = "s"
 strip = true
 
-# The vendored rquickjs-sys (pristine crate + reviewed patch series, quickjs/README.md, ADR-0173).
+# The vendored rquickjs-sys (pristine crate + reviewed patch series, quickjs/README.md, ADR-0182).
 [patch.crates-io]
 rquickjs-sys = { path = "quickjs/rquickjs-sys" }
 

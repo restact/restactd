@@ -403,6 +403,9 @@ floor_cases! {
     bigint_multiply_two_limbs_in_a_loop => "var a = 1n << 40n; for (;;) { a * a; }";
     bigint_to_string_binary_tiny_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(2); }";
     bigint_parse_hex_tiny_in_a_loop => "for (;;) { BigInt('0xffffffffffffffffff'); }";
+    // A hex text of one chunk or a few: the parse is charged by its digits, not left to the up-front charge for the text.
+    bigint_parse_hex_one_chunk_in_a_loop => "var t = '0x' + 'f'.repeat(2047); for (;;) { BigInt(t); }";
+    bigint_parse_hex_512_in_a_loop => "var t = '0x' + 'f'.repeat(512); for (;;) { BigInt(t); }";
     bigint_parse_digits_in_a_loop => "for (;;) { BigInt('123456789012345678901234567890'); }";
     bigint_to_string_two_limbs_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(); }";
     // Tiny texts: a charge for work not done would show here as a tick that costs too little fuel.
@@ -880,6 +883,9 @@ hot_cases! {
     iterator_sum_precise_holey_fast_array => "for (;;) { var a = []; a.length = 2 ** 32 - 1; Math.sumPrecise(a.keys()); }";
     set_is_disjoint_from_holey_fast_array_keys => "var a = []; a.length = 2 ** 32 - 1; var o = { size: 1, has() { return false; }, keys() { return a.keys(); } }; for (;;) { new Set(['x', 'y']).isDisjointFrom(o); }";
     iterator_includes_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { u.values().includes(1); }";
+    // An iterator over a wide string frees the one-character string each step made; with the arenas of that size class at
+    // some fill levels every step rebuilt an arena. The strings kept grow by one a call, so the fill level sweeps.
+    set_of_wide_string_over_a_growing_heap => "var keep = new Array(512), n = 0, s = '\\u0100'.repeat(1 << 12); for (;;) { keep[n] = String.fromCharCode(256 + n); n++; new Set(s); }";
     iterator_includes_string => "var s = 'a'.repeat(1 << 22); for (;;) { s[Symbol.iterator]().includes('b'); }";
     iterator_includes_fast_array => "var a = new Array(1 << 16).fill(0); for (;;) { a.values().includes(1); }";
     iterator_sum_precise_typed_array => "var u = new Uint8Array(1 << 22); for (;;) { Math.sumPrecise(u.values()); }";
@@ -888,6 +894,10 @@ hot_cases! {
 // The loop over the collected results of a global replace, with a replacement that has no `$` token.
 hot_cases! {
     regexp_replace_global_plain_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/a/g, 'c'); }";
+    // Each call finds the heap in another layout, so the small-block arenas of the substitution array fill and empty at every
+    // phase within one run.
+    regexp_replace_global_over_a_growing_heap => "var keep = new Array(1024), n = 0, s = 'ab'.repeat(3000); for (;;) { keep[n++] = []; keep[n++] = []; s.replace(/a/g, 'c'); }";
+    regexp_replace_global_function_over_a_growing_heap => "var keep = new Array(1024), n = 0, s = 'ab'.repeat(3000); for (;;) { keep[n++] = []; keep[n++] = []; s.replace(/a/g, function () { return 'c'; }); }";
 }
 
 // A pattern of thousands of back-references to a capture of 33 to 64 bytes: each that matches is a step. (A capture of 32

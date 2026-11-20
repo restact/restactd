@@ -297,7 +297,7 @@ index 1070c93..3af9738 100644
 @@ -8809,6 +8809,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
  #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
- #define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit charges 2.7 times the work) */
+ #define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */
 +#define JS_POLL_NORMALIZE_UNITS   24 /* the call itself: its allocations and the conversions around it, about 8k fuel */
 +#define JS_POLL_UTF32_CHUNK     2048 /* characters converted to or from UTF-32 per poll; a power of 2 */
 +#define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */

@@ -177,6 +177,9 @@ Approved 2026-11-14 by Nathan Byrd, before task B:
 Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element input; 2026-11-16, a 3% budget for
 `regexp_replace_delete` alone.
 
+Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
+empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact).
+
 ## Alternatives considered
 
 - **The series only, with the tree generated into `target/` at build time.** Smallest footprint and integrity by
@@ -219,7 +222,7 @@ Approved later by Nathan Byrd: 2026-11-15, the 2.5% cost budget for a 16-element
   runner's release note is revised. A restactd host keeps running already-deployed JS verbs on their deploy-time
   runner until they are redeployed, which needs no action, since restactd does not need the fix.
 - Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only
-  code costs the same fuel, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
+  code costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll, since its loop
   polls: at most 0%, budget 1%); a
   patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
