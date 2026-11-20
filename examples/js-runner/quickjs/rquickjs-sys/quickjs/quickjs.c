@@ -8818,7 +8818,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_BIGINT_ROW         2 /* the fixed part of one row, quotient limb or digit group, in limb steps */
 #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
 #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
-#define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (about 40 fuel each) */
+#define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit charges 2.7 times the work) */
 #define JS_POLL_NORMALIZE_UNITS   24 /* the call itself: its allocations and the conversions around it, about 8k fuel */
 #define JS_POLL_UTF32_CHUNK     2048 /* characters converted to or from UTF-32 per poll; a power of 2 */
 #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
@@ -13854,6 +13854,31 @@ static const js_limb_t js_pow_dec[JS_LIMB_DIGITS + 1] = {
     1000000000U,
 };
 
+/* The digits [from, to) of a power-of-two radix text into `r`, in a function of its own so that the loop a short text
+   runs is the one QuickJS has. */
+static no_inline void js_bigint_pow2_digits(JSBigInt *r, const char *p, int n_digits, int from, int to,
+                                            int log2_radix, int radix)
+{
+    unsigned int bit_pos, shift, pos;
+    js_limb_t c;
+    int i;
+
+    (void)radix; /* read only by the assert */
+    for(i = from; i < to; i++) {
+        c = js_to_digit(p[n_digits - 1 - i]);
+        assert(c < radix);
+        bit_pos = i * log2_radix;
+        shift = bit_pos & (JS_LIMB_BITS - 1);
+        pos = bit_pos / JS_LIMB_BITS;
+        r->tab[pos] |= c << shift;
+        /* if log2_radix does not divide JS_LIMB_BITS, needed an
+           additional op */
+        if (shift + log2_radix > JS_LIMB_BITS) {
+            r->tab[pos + 1] |= c >> (JS_LIMB_BITS - shift);
+        }
+    }
+}
+
 /* syntax: [-]digits in base radix. Return NULL if memory error. radix
    = 10, 2, 8 or 16. */
 static JSBigInt *js_bigint_from_string(JSContext *ctx,
@@ -13927,27 +13952,15 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
             r->tab[len++] = 0;
         r->len = len;
     } else {
-        unsigned int bit_pos, shift, pos;
-
         /* power of two base: no multiplication is needed */
         r->len = n_limbs;
         memset(r->tab, 0, sizeof(r->tab[0]) * n_limbs);
         for(i = 0; i < n_digits; ) {
-            int start = i, end = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
-            for(; i < end; i++) {
-                c = js_to_digit(p[n_digits - 1 - i]);
-                assert(c < radix);
-                bit_pos = i * log2_radix;
-                shift = bit_pos & (JS_LIMB_BITS - 1);
-                pos = bit_pos / JS_LIMB_BITS;
-                r->tab[pos] |= c << shift;
-                /* if log2_radix does not divide JS_LIMB_BITS, needed an
-                   additional op */
-                if (shift + log2_radix > JS_LIMB_BITS) {
-                    r->tab[pos + 1] |= c >> (JS_LIMB_BITS - shift);
-                }
-            }
-            if (js_poll_interrupts_n(ctx, (end - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
+            int start = i;
+            i = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
+            js_bigint_pow2_digits(r, p, n_digits, start, i, log2_radix, radix);
+            /* the last chunk is under JS_POLL_BIGINT_DIGIT_CHUNK digits, and JS_StringToBigInt charged the text */
+            if (i < n_digits && js_poll_interrupts_n(ctx, (i - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
                 goto interrupted;
         }
     }
@@ -15565,7 +15578,7 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
     if (!str)
         return JS_EXCEPTION;
     /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else */
-    if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
+    if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
         JS_FreeCString(ctx, str);
         return JS_EXCEPTION;
     }
