@@ -3339,22 +3339,23 @@ const MAX_DECLARED_PROPS: usize = 256;
 /// #1204: a `default`'s size after normalization, measured as `store::value_size` (as toward `MAX_OBJECT_BYTES`).
 const MAX_PROP_DEFAULT_BYTES: usize = 64 * 1024;
 
-/// Parse the body of a `PUT …/props`: a JSON array of data-property
-/// declarations, or an object `{ "dataProperties": [...] }`.
+/// Parse the body of a `PUT …/props`: a JSON object whose only member is `dataProperties`, the
+/// array of declarations (the Objects draft's wire shape). A bare array is refused, not read.
 pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
     let v: serde_json::Value =
         crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     // #1206: an unknown member is refused, never silently dropped (`scop`, an `acl` action `manage`).
     // Checked on the raw JSON; the record structs stay lenient so stored records still load.
     let esc = |k: &str| k.chars().flat_map(char::escape_default).take(64).collect::<String>();
-    let arr = match v.get("dataProperties") {
-        Some(a) => {
-            if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| *k != "dataProperties")) {
-                return Err(format!("unknown member '{}'; the object form has only dataProperties", esc(k)));
-            }
-            a.clone()
-        }
-        None => v,
+    const SHAPE: &str = "the body is an object {\"dataProperties\": [declarations]}";
+    let obj = v.as_object().ok_or_else(|| format!("invalid props body: {SHAPE}"))?;
+    if let Some(k) = obj.keys().find(|k| *k != "dataProperties") {
+        return Err(format!("unknown member '{}'; {SHAPE}", esc(k)));
+    }
+    let arr = match obj.get("dataProperties") {
+        Some(a) if a.is_array() => a.clone(),
+        Some(_) => return Err(format!("dataProperties must be an array of declarations; {SHAPE}")),
+        None => return Err(format!("missing dataProperties; {SHAPE}")),
     };
     for d in arr.as_array().into_iter().flatten().filter_map(|d| d.as_object()) {
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -3537,8 +3538,8 @@ mod parse_props_tests {
     #[test]
     fn a_dollar_prefixed_name_is_refused() {
         for body in [
-            &br#"[{"name":"$owner"}]"#[..],
-            &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+            &br#"{"dataProperties":[{"name":"$owner"}]}"#[..],
+            &br#"{"dataProperties":[{"name":"ok"},{"name":"$policy","final":true}]}"#[..],
             &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
         ] {
             let err = parse_props_body(body).expect_err(&String::from_utf8_lossy(body));
@@ -3546,9 +3547,30 @@ mod parse_props_tests {
         }
     }
 
+    /// The body is a JSON object whose only member is `dataProperties`, an array of declarations;
+    /// a bare array, any other member, a missing or non-array `dataProperties` is refused.
+    #[test]
+    fn only_the_object_form_is_accepted() {
+        for body in [
+            &br#"[{"name":"x"}]"#[..],
+            &br#"[]"#[..],
+            &br#"{}"#[..],
+            &br#"{"dataProperties":[],"extra":1}"#[..],
+            &br#"{"properties":[{"name":"x"}]}"#[..],
+            &br#"{"dataProperties":{"name":"x"}}"#[..],
+            &br#"{"dataProperties":null}"#[..],
+            &br#"{"dataProperties":"x"}"#[..],
+            &br#"null"#[..],
+        ] {
+            assert!(parse_props_body(body).is_err(), "{}", String::from_utf8_lossy(body));
+        }
+        assert_eq!(parse_props_body(br#"{"dataProperties":[]}"#).expect("empty list").len(), 0);
+        assert_eq!(parse_props_body(br#"{"dataProperties":[{"name":"x"}]}"#).expect("one").len(), 1);
+    }
+
     #[test]
     fn ordinary_names_still_parse() {
-        let got = parse_props_body(br#"[{"name":"count","scope":"shared"},{"name":"a$b"}]"#).expect("parse");
+        let got = parse_props_body(br#"{"dataProperties":[{"name":"count","scope":"shared"},{"name":"a$b"}]}"#).expect("parse");
         assert_eq!(got.len(), 2);
     }
 }
