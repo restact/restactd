@@ -162,12 +162,14 @@ impl Connector<Box<dyn Transport>> for EarlyResponse {
 #[derive(Debug)]
 struct EarlyResponseTransport {
     inner: Box<dyn Transport>,
-    write_error: Option<(std::io::ErrorKind, String)>,
+    write_error: Option<String>,
 }
 
 impl EarlyResponseTransport {
+    /// The write failure as an end-of-file carrying its text: ureq's body reader takes `UnexpectedEof` as the
+    /// normal end of a body that runs to connection close, where a broken pipe would drop the body.
     fn write_failure(&self) -> Option<ureq::Error> {
-        self.write_error.as_ref().map(|(kind, why)| ureq::Error::Io(std::io::Error::new(*kind, why.clone())))
+        self.write_error.as_ref().map(|why| ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why.clone())))
     }
 }
 
@@ -187,7 +189,7 @@ impl Transport for EarlyResponseTransport {
                     std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
                 ) =>
             {
-                self.write_error = Some((e.kind(), e.to_string()));
+                self.write_error = Some(e.to_string());
                 Ok(())
             }
             other => other,
@@ -718,7 +720,7 @@ mod tests {
     }
 
     const BIG_BODY: usize = 32 * 1024 * 1024;
-    const REFUSED: &str = "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\ncontent-length: 27\r\n\r\n{\"restact_code\":\"too-large\"}";
+    const REFUSED: &str = "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\ncontent-length: 28\r\n\r\n{\"restact_code\":\"too-large\"}";
 
     #[test]
     fn an_early_final_response_is_read_when_the_body_write_fails() {
@@ -729,7 +731,23 @@ mod tests {
             let r = c.send("POST", "/v1/modules", &[("content-type", "application/octet-stream")], Some(&body));
             let r = r.unwrap_or_else(|e| panic!("round {round}: the 413 on the wire went unread: {e}"));
             assert_eq!(r.status, 413, "round {round}");
-            assert!(r.body.contains("too-large"), "round {round}: {}", r.body);
+            assert!(r.body.contains("too-large") && r.body.ends_with('}'), "round {round}: {}", r.body);
+        }
+    }
+
+    /// An early response whose body has no length and no chunking ends at connection close.
+    const REFUSED_BY_CLOSE: &str =
+        "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\n\r\n{\"restact_code\":\"too-large\"}";
+
+    #[test]
+    fn an_early_response_ended_by_close_is_read_whole() {
+        let base = early_responder(REFUSED_BY_CLOSE);
+        let body = vec![b'x'; BIG_BODY];
+        for round in 0..5 {
+            let c = Client::new(base.clone(), None);
+            let r = c.send("POST", "/v1/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert_eq!(r.status, 413, "round {round}");
+            assert_eq!(r.body, "{\"restact_code\":\"too-large\"}", "round {round}");
         }
     }
 
