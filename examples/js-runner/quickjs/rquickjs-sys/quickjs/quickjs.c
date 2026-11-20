@@ -8823,7 +8823,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
 #define JS_POLL_REPLACE_UNITS     12 /* global replace: one result of the loop that builds the output (4,000 to 11,000 fuel: a function replacer is the dearest) */
 #define JS_POLL_CAPTURE_UNITS      3 /* one capture of a regexp result: built by exec (about 1,200 fuel), then read and stored by replace or split (600 to 2,000) */
-#define JS_POLL_GROUPS_UNITS       8 /* replace: a result with a `groups` object, beside its captures (about 5,000 fuel) */
+#define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
 #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
@@ -51232,6 +51232,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                     group_name = JS_NewAtom(ctx, group_name_ptr);
                     if (group_name == JS_ATOM_NULL)
                         goto fail;
+                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS);
                 }
                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
             }
@@ -51931,8 +51932,6 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
         namedCaptures = JS_GetProperty(ctx, result, JS_ATOM_groups);
         if (JS_IsException(namedCaptures))
             goto exception;
-        if (!JS_IsUndefined(namedCaptures))
-            js_interrupt_debit_small(ctx, JS_POLL_GROUPS_UNITS);
         if (functionalReplace) {
             if (JS_DefinePropertyValueInt64(ctx, tab, n++, js_int32(position), JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                 goto exception;

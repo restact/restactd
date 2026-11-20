@@ -34,7 +34,7 @@ License: MIT
  1 file changed, 24 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8b473b6..9018a83 100644
+index 94a2ff0..eb324c3 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8841,7 +8841,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -127,7 +127,7 @@ index 8b473b6..9018a83 100644
          if (JS_DefinePropertyValueInt64(ctx, result, idx, item,
                                          JS_PROP_C_W_E | JS_PROP_THROW) < 0)
              goto exception;
-@@ -54790,6 +54808,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -54789,6 +54807,8 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
                  goto fail;
              if (done)
                  break;
@@ -136,7 +136,7 @@ index 8b473b6..9018a83 100644
              if (is_set) {
                  ret = JS_Call(ctx, adder, obj, 1, vc(&item));
                  if (JS_IsException(ret)) {
-@@ -55290,6 +55310,7 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
+@@ -55289,6 +55309,7 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
              goto exception;
          if (done)
              break; // v is JS_UNDEFINED
@@ -144,7 +144,7 @@ index 8b473b6..9018a83 100644
  
          args[0] = v;
          args[1] = js_int64(idx);
-@@ -55515,6 +55536,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
+@@ -55514,6 +55535,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
          if (it->kind == JS_ITERATOR_KIND_VALUE) {
              return js_dup(args[1]);
          } else {
@@ -152,7 +152,7 @@ index 8b473b6..9018a83 100644
              return js_create_array(ctx, 2, args);
          }
      }
-@@ -63329,6 +63351,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+@@ -63328,6 +63350,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
              goto fail;
          if (done)
              break;

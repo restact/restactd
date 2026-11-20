@@ -10,17 +10,18 @@ its output) charged nothing, and the output loop of a global replace
 polled every 32 results at 8 units each. A custom exec sets the length
 of its result, so those loops are as long as a script wants: 1.9 billion
 fuel between two clock reads at a length of one million. An ordinary
-regexp with 10 groups put 16M between reads, one with 40 groups and a
-function replacer 33M, and a function replacer alone 9.8M.
+regexp with 10 groups put 16M between reads, one with 10 named groups
+and a function replacer 13M, one with 40 groups and a function replacer
+33M, and a function replacer alone 9.8M.
 
 Exec now charges 3 units for each capture beyond the first (about 1,200
-fuel to build and release one). The capture loops of replace and split
-poll every 32 captures at 3 units each and debit the rest, and a result
-with a groups object costs replace 8 units more (about 5,000 fuel). Each
-result of the output loop is charged 12 units (4,000 to 11,000 fuel: the
-substitution array it makes and releases, the copy, and for a function
-replacer the call), and is released once it has been used, not in one
-run at the end that no poll covered.
+fuel to build and release one) and 6 more for a named capture (its atom
+and its property of groups, about 2,500). The capture loops of replace
+and split poll every 32 captures at 3 units each and debit the rest.
+Each result of the output loop is charged 12 units (4,000 to 11,000
+fuel: the substitution array it makes and releases, the copy, and for a
+function replacer the call), and is released once it has been used, not
+in one run at the end that no poll covered.
 
 The longest stretch of the cases measured, from a plain replace to 40
 groups with a function replacer and 30,000 captures from a custom exec,
@@ -29,11 +30,11 @@ is 8.4M fuel. Results are unchanged.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 22 ++++++++++++++++++++--
- 1 file changed, 20 insertions(+), 2 deletions(-)
+ quickjs.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b5b901b..838fd32 100644
+index b5b901b..3bd37b0 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8809,6 +8809,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -42,7 +43,7 @@ index b5b901b..838fd32 100644
  #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
 +#define JS_POLL_REPLACE_UNITS     12 /* global replace: one result of the loop that builds the output (4,000 to 11,000 fuel: a function replacer is the dearest) */
 +#define JS_POLL_CAPTURE_UNITS      3 /* one capture of a regexp result: built by exec (about 1,200 fuel), then read and stored by replace or split (600 to 2,000) */
-+#define JS_POLL_GROUPS_UNITS       8 /* replace: a result with a `groups` object, beside its captures (about 5,000 fuel) */
++#define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
  #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
  #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
  #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
@@ -55,7 +56,15 @@ index b5b901b..838fd32 100644
              goto fail;
      }
      if (rc != 1) {
-@@ -51851,7 +51854,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -51199,6 +51202,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                     group_name = JS_NewAtom(ctx, group_name_ptr);
+                     if (group_name == JS_ATOM_NULL)
+                         goto fail;
++                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS);
+                 }
+                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
+             }
+@@ -51851,7 +51855,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
          JSValue result;
          /* the results are as many as the matches; a replacement with no token charges nothing of its own */
          if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
@@ -64,7 +73,7 @@ index b5b901b..838fd32 100644
              goto exception;
          result = results->arr[j];
          if (js_get_length32(ctx, &nCaptures, result) < 0)
-@@ -51877,6 +51880,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -51877,6 +51881,10 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              goto exception;
          for(n = 1; n < nCaptures; n++) {
              JSValue capN;
@@ -75,7 +84,7 @@ index b5b901b..838fd32 100644
              capN = JS_GetPropertyInt64(ctx, result, n);
              if (JS_IsException(capN))
                  goto exception;
-@@ -51889,10 +51896,13 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -51889,6 +51897,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
                                              JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                  goto exception;
          }
@@ -83,13 +92,7 @@ index b5b901b..838fd32 100644
          JS_FreeValue(ctx, namedCaptures);
          namedCaptures = JS_GetProperty(ctx, result, JS_ATOM_groups);
          if (JS_IsException(namedCaptures))
-             goto exception;
-+        if (!JS_IsUndefined(namedCaptures))
-+            js_interrupt_debit_small(ctx, JS_POLL_GROUPS_UNITS);
-         if (functionalReplace) {
-             if (JS_DefinePropertyValueInt64(ctx, tab, n++, js_int32(position), JS_PROP_C_W_E | JS_PROP_THROW) < 0)
-                 goto exception;
-@@ -51932,6 +51942,9 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -51932,6 +51941,9 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              string_buffer_concat_value(b, rep_str);
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
@@ -99,7 +102,7 @@ index b5b901b..838fd32 100644
      }
      string_buffer_concat(b, sp, nextSourcePosition, sp->len);
      res = string_buffer_end(b);
-@@ -52105,6 +52118,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -52105,6 +52117,10 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                  if (js_get_length64(ctx, &numberOfCaptures, z))
                      goto exception;
                  for(i = 1; i < numberOfCaptures; i++) {
@@ -110,7 +113,7 @@ index b5b901b..838fd32 100644
                      sub = JS_GetPropertyInt64(ctx, z, i);
                      if (JS_IsException(sub))
                          goto exception;
-@@ -52118,6 +52135,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
+@@ -52118,6 +52134,7 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
                      if (lengthA == lim)
                          goto done;
                  }

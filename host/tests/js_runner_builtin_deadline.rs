@@ -937,7 +937,8 @@ hot_cases! {
     regexp_replace_global_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/g, '$1c'); }";
     regexp_replace_global_named_group_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.replace(/(?<n>a)/g, '$<n>c'); }";
     regexp_replace_global_forty_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = new RegExp('(a)' + '(x)?'.repeat(39), 'g'); for (;;) { s.replace(re, function () { return 'c'; }); }";
-    regexp_split_ten_groups_in_a_loop => "var s = 'ab'.repeat(3000); for (;;) { s.split(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/); }";
+    regexp_replace_global_ten_named_groups_function_in_a_loop => "var s = 'ab'.repeat(3000), re = /(?<a>a)(?<b>x)?(?<c>x)?(?<d>x)?(?<e>x)?(?<f>x)?(?<g>x)?(?<h>x)?(?<i>x)?(?<j>x)?/g; for (;;) { s.replace(re, function () { return 'c'; }); }";
+    regexp_split_ten_groups_in_a_loop =>"var s = 'ab'.repeat(3000); for (;;) { s.split(/(a)(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?(x)?/); }";
 }
 
 // A pattern of thousands of back-references to a capture of 33 to 64 bytes: each that matches is a step. (A capture of 32
