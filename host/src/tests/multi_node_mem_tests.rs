@@ -309,7 +309,7 @@ fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
 
 // ---- restact#1168: property declarations are checked against the store under a per-pattern lock ----
 
-const COUNT: &str = r#"[{"name":"count"}]"#;
+const COUNT: &str = r#"{"dataProperties":[{"name":"count"}]}"#;
 
 fn props_uri(route: &str) -> String {
     format!("/v1/{route}/props")
@@ -351,7 +351,7 @@ fn mn_props_no_false_conflict_after_peer_removed_it() {
     assert_eq!(put_props(&a, "mpr:a", COUNT).0, StatusCode::NO_CONTENT);
     b.exec.reload_route("mpr:a");
     assert_eq!(b.exec.verb_props("mpr:a").map(|p| p.len()), Some(1), "control: B's registry holds the declaration");
-    assert_eq!(put_props(&a, "mpr:a", "[]").0, StatusCode::NO_CONTENT, "A drops it");
+    assert_eq!(put_props(&a, "mpr:a", r#"{"dataProperties":[]}"#).0, StatusCode::NO_CONTENT, "A drops it");
     let (s, body) = put_props(&b, "mpr:b", COUNT);
     assert_eq!(s, StatusCode::NO_CONTENT, "B refused on a declaration the store no longer holds: {body}");
     assert_eq!(stored_props(&a, "mpr:b"), 1);
@@ -756,7 +756,7 @@ fn alice_deploys_b_learns(a: &Node, b: &Node, route: &str, query: &str) {
     b.exec.reload_route(route);
 }
 
-const PROPS_BODY: &str = r#"[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]"#;
+const PROPS_BODY: &str = r#"{"dataProperties":[{"name":"note","acl":{"read":["public"],"write":["owner"]}}]}"#;
 
 /// Create-only on a stale peer: the owner gets 412, a non-writer 403 (authorization comes first),
 /// and neither touches the stored row.

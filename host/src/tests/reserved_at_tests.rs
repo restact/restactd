@@ -248,11 +248,11 @@ async fn props_declaration_named_at_is_refused_like_dollar() {
         fx.deploy(&route, "action", r#"function invoke(i){ return "ok"; }"#).await;
         let uri = format!("/v1/{route}/props");
         for body in [
-            r#"[{"name":"$x"}]"#,
-            r#"[{"name":"@x"}]"#,
-            r#"[{"name":"ok"},{"name":"@y","final":true}]"#,
+            r#"{"dataProperties":[{"name":"$x"}]}"#,
             r#"{"dataProperties":[{"name":"@x"}]}"#,
-            r#"[{"name":"@x","scope":"shared"}]"#,
+            r#"{"dataProperties":[{"name":"ok"},{"name":"@y","final":true}]}"#,
+            r#"{"dataProperties":[{"name":"@x"}]}"#,
+            r#"{"dataProperties":[{"name":"@x","scope":"shared"}]}"#,
         ] {
             let r = fx.call("PUT", &uri, Some(&fx.alice), Some("application/json"), body).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {body}: {}", be.name, r.body);
@@ -260,7 +260,7 @@ async fn props_declaration_named_at_is_refused_like_dollar() {
         let listed = fx.get(&uri).await.body;
         assert!(!listed.contains('@') && !listed.contains("\"ok\""), "[{}] a refused document left declarations: {listed}", be.name);
         // Control: an ordinary declaration (and a non-leading `@`) is accepted.
-        let r = fx.call("PUT", &uri, Some(&fx.alice), Some("application/json"), r#"[{"name":"ok"},{"name":"a@b"}]"#).await;
+        let r = fx.call("PUT", &uri, Some(&fx.alice), Some("application/json"), r#"{"dataProperties":[{"name":"ok"},{"name":"a@b"}]}"#).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.body);
     }
 }

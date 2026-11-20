@@ -853,7 +853,7 @@ async fn schemas_lifecycle_post_code_rollback_and_policy() {
     );
     assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "policy rewrite");
     assert_eq!(
-        put_json_as(&st, "/v1/vs:lc/props", &alice, br#"[{"name":"ok"}]"#).await,
+        put_json_as(&st, "/v1/vs:lc/props", &alice, br#"{"dataProperties":[{"name":"ok"}]}"#).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(both(&vs_meta_verb(&st, "vs:lc", Some(&alice)).await), set, "props rewrite");
@@ -2122,8 +2122,8 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     let st = fresh_state();
     deploy_demo(&st, "verb=propz:dollar&kind=function", &demo).await;
     for body in [
-        &br#"[{"name":"$owner"}]"#[..],
-        &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+        &br#"{"dataProperties":[{"name":"$owner"}]}"#[..],
+        &br#"{"dataProperties":[{"name":"ok"},{"name":"$policy","final":true}]}"#[..],
         &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
     ] {
         let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", body)).await;
@@ -2131,7 +2131,7 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     }
     let (_, b) = get(&st, "/v1/propz:dollar/props").await;
     assert!(!b.contains("$owner") && !b.contains("$policy") && !b.contains("\"ok\""), "{b}");
-    let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"[{"name":"ok"}]"#)).await;
+    let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"{"dataProperties":[{"name":"ok"}]}"#)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
@@ -2145,7 +2145,7 @@ async fn management_props_bounds_name_type_and_count() {
     let uri = "/v1/propz:bound/props";
     let put = |body: String| {
         let st = st.clone();
-        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+        async move { let body = format!(r#"{{"dataProperties":{body}}}"#); let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
     };
     let a = |n: usize| "a".repeat(n);
 
@@ -2201,7 +2201,7 @@ async fn management_props_bounds_scope_acl_and_default() {
     let uri = "/v1/propz:bound2/props";
     let put = |body: String| {
         let st = st.clone();
-        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+        async move { let body = format!(r#"{{"dataProperties":{body}}}"#); let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
     };
     // Assert a refusal naming `needle` that leaves the stored declarations equal to `stored`.
     async fn refused(st: &Arc<AppState>, uri: &str, stored: &str, r: (StatusCode, String), needle: &str) {
@@ -2263,7 +2263,7 @@ async fn management_props_refuses_unknown_members() {
         async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
     };
     // Every known member together, then a GET -> PUT round trip of the exact served body.
-    let all = r#"[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]"#;
+    let all = r#"{"dataProperties":[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]}"#;
     let (s, b) = put(all).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
     let (_, stored) = get(&st, uri).await;
@@ -2272,13 +2272,13 @@ async fn management_props_refuses_unknown_members() {
     let (_, stored) = get(&st, uri).await;
 
     let cases: [(&str, &str); 7] = [
-        (r#"[{"name":"x","scop":"shared"}]"#, "unknown member 'scop'"),
-        (r#"[{"name":"x","Final":true}]"#, "unknown member 'Final'"),
-        (r#"[{"name":"x","acl":{"manage":["owner"]}}]"#, "unknown acl member 'manage'"),
-        (r#"[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]"#, "unknown acl member 'Write'"),
+        (r#"{"dataProperties":[{"name":"x","scop":"shared"}]}"#, "unknown member 'scop'"),
+        (r#"{"dataProperties":[{"name":"x","Final":true}]}"#, "unknown member 'Final'"),
+        (r#"{"dataProperties":[{"name":"x","acl":{"manage":["owner"]}}]}"#, "unknown acl member 'manage'"),
+        (r#"{"dataProperties":[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]}"#, "unknown acl member 'Write'"),
         (r#"{"dataProperties":[{"name":"x"}],"extra":1}"#, "unknown member 'extra'"),
-        (r#"[{"name":"x","bad\u0001":1}]"#, "unknown member 'bad\\\\u{1}'"),
-        (r#"[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]"#, "unknown acl member 'delete'"),
+        (r#"{"dataProperties":[{"name":"x","bad\u0001":1}]}"#, "unknown member 'bad\\\\u{1}'"),
+        (r#"{"dataProperties":[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]}"#, "unknown acl member 'delete'"),
     ];
     for (body, needle) in cases {
         let (s, b) = put(body).await;
@@ -2289,9 +2289,65 @@ async fn management_props_refuses_unknown_members() {
         assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
     }
     // Non-object declaration / acl stay 400.
-    for body in [r#"["x"]"#, r#"[{"name":"x","acl":["public"]}]"#] {
+    for body in [r#"{"dataProperties":["x"]}"#, r#"{"dataProperties":[{"name":"x","acl":["public"]}]}"#] {
         assert_eq!(put(body).await.0, StatusCode::BAD_REQUEST, "{body}");
     }
+}
+
+/// The `props` wire shape: GET serves `{"dataProperties":[...]}`, PUT accepts only that object (a
+/// bare array, a missing or non-array `dataProperties` and any other member are `400 invalid-input`
+/// that change nothing), and a PUT replaces every declaration.
+#[tokio::test]
+async fn management_props_wire_shape_is_the_dataproperties_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:shape&kind=function", &demo).await;
+    let uri = "/v1/propz:shape/props";
+    let put = |body: &str| {
+        let st = st.clone();
+        let body = body.to_string();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    let names = |b: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(b).expect("json");
+        assert_eq!(v.as_object().map(|o| o.len()), Some(1), "only dataProperties: {b}");
+        v["dataProperties"].as_array().expect("array").iter().map(|d| d["name"].as_str().unwrap_or("").to_string()).collect()
+    };
+    let (s, b) = get(&st, uri).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(names(&b).is_empty(), "{b}");
+
+    let (s, b) = put(r#"{"dataProperties":[{"name":"a"},{"name":"b","scope":"shared"}]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, stored) = get(&st, uri).await;
+    assert_eq!(names(&stored), ["a", "b"]);
+    // The served body is a valid PUT body.
+    assert_eq!(put(&stored).await.0, StatusCode::NO_CONTENT);
+
+    for body in [
+        r#"[{"name":"z"}]"#,
+        r#"[]"#,
+        r#"{}"#,
+        r#"{"dataProperties":[{"name":"z"}],"extra":1}"#,
+        r#"{"properties":[{"name":"z"}]}"#,
+        r#"{"dataProperties":{"name":"z"}}"#,
+        r#"{"dataProperties":null}"#,
+        r#"{"dataProperties":[{"name":"z","extra":1}]}"#,
+        r#"{"dataProperties":[{"name":"z","acl":{"extra":[]}}]}"#,
+    ] {
+        let (s, b) = put(body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {b}");
+        assert!(b.contains("invalid-input"), "{body}: {b}");
+        let (_, after) = get(&st, uri).await;
+        assert_eq!(stored, after, "{body}: a refused PUT changes nothing");
+    }
+
+    // A PUT replaces every declaration, including with none.
+    let (s, _) = put(r#"{"dataProperties":[{"name":"c"}]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(names(&get(&st, uri).await.1), ["c"]);
+    assert_eq!(put(r#"{"dataProperties":[]}"#).await.0, StatusCode::NO_CONTENT);
+    assert!(names(&get(&st, uri).await.1).is_empty());
 }
 
 /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
@@ -2301,7 +2357,7 @@ async fn management_props_refuses_a_default_nested_past_the_bound() {
     let st = fresh_state();
     deploy_demo(&st, "verb=propz:deep&kind=function", &demo).await;
     let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
-    let body = |n: usize| format!(r#"[{{"name":"d","default":{}}}]"#, nest(n));
+    let body = |n: usize| format!(r#"{{"dataProperties":[{{"name":"d","default":{}}}]}}"#, nest(n));
     let (s, _, _) = send(&st, put_json("/v1/propz:deep/props", body(65).as_bytes())).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (_, b) = get(&st, "/v1/propz:deep/props").await;
@@ -2344,7 +2400,7 @@ async fn management_props_get_put_and_errors() {
             .method("PUT")
             .uri("/v1/propz:op/props")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(&br#"[{"name":"count","scope":"shared"}]"#[..]))
+            .body(Body::from(&br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#[..]))
             .unwrap(),
     )
     .await;
@@ -4502,7 +4558,7 @@ async fn discovery_redacts_property_defaults_and_acls() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=conf:probe&kind=action", &obj).await;
-    let props = br#"[{"name":"apikey","default":"SECRET-XYZ","acl":{"read":["sub:alice"],"write":["owner"]}}]"#;
+    let props = br#"{"dataProperties":[{"name":"apikey","default":"SECRET-XYZ","acl":{"read":["sub:alice"],"write":["owner"]}}]}"#;
     assert_eq!(
         send(&st, put_json("/v1/conf:probe/props", props)).await.0,
         StatusCode::NO_CONTENT
@@ -5699,7 +5755,7 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
         &st,
         "/v1/vault/{id}:probe/props",
         &alice,
-        br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#,
+        br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -5766,7 +5822,7 @@ async fn prop_matcher_per_instance_acl() {
         &st,
         "/v1/mail/{id}:probe/props",
         &alice,
-        br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for","owner"],"write":["public"]}}]"#,
+        br#"{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for","owner"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -9010,7 +9066,7 @@ async fn object_property_acl_and_final() {
         &st,
         put_json(
             "/v1/acl/{id}:probe/props",
-            br#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]"#,
+            br#"{"dataProperties":[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]}"#,
         ),
     )
     .await;
@@ -9038,10 +9094,10 @@ async fn property_conflict_across_verbs_is_409() {
     let st = fresh_state();
     deploy_demo(&st, "verb=cfl:a&kind=action", &obj).await;
     deploy_demo(&st, "verb=cfl:b&kind=action", &obj).await;
-    let (s, _, _) = send(&st, put_json("/v1/cfl:a/props", br#"[{"name":"tag"}]"#)).await;
+    let (s, _, _) = send(&st, put_json("/v1/cfl:a/props", br#"{"dataProperties":[{"name":"tag"}]}"#)).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     // A different verb on the same object cannot re-declare the same property.
-    let (s, _, _) = send(&st, put_json("/v1/cfl:b/props", br#"[{"name":"tag"}]"#)).await;
+    let (s, _, _) = send(&st, put_json("/v1/cfl:b/props", br#"{"dataProperties":[{"name":"tag"}]}"#)).await;
     assert_eq!(s, StatusCode::CONFLICT);
 }
 
@@ -9161,7 +9217,7 @@ async fn object_capability_shape_read_filters_properties_and_children() {
     // public so bob can still invoke, and the property ACLs use explicit matchers.
     deploy_demo_as(&st, "verb=vault:probe&kind=action&exec=public", &alice, &obj).await;
     deploy_demo_as(&st, "verb=vault/{id}:probe&kind=action&exec=public", &alice, &obj).await;
-    let acl = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#;
+    let acl = br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]}"#;
     assert_eq!(
         put_json_as(&st, "/v1/vault:probe/props", &alice, acl).await,
         StatusCode::NO_CONTENT
@@ -9953,7 +10009,7 @@ async fn verb_descriptor_renders_world_produces_and_props() {
         &st,
         put_json(
             "/v1/desc/{id}:probe/props",
-            br#"[{"name":"tag","scope":"shared"}]"#,
+            br#"{"dataProperties":[{"name":"tag","scope":"shared"}]}"#,
         ),
     )
     .await;
@@ -11006,7 +11062,7 @@ async fn js_data_properties_shared_instance_final() {
         &st,
         put_json(
             "/v1/dp/{id}:bump/props",
-            br#"[{"name":"count","scope":"shared"}]"#,
+            br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#,
         ),
     )
     .await;
@@ -11043,7 +11099,7 @@ async fn js_data_properties_shared_instance_final() {
         &st,
         put_json(
             "/v1/dpf/{id}:bump/props",
-            br#"[{"name":"count","final":true}]"#,
+            br#"{"dataProperties":[{"name":"count","final":true}]}"#,
         ),
     )
     .await;
@@ -13641,7 +13697,7 @@ async fn wildcard_compose_and_runs_as_owner() {
         &st,
         "/v1/box:accept/props",
         &alice,
-        br#"[{"name":"lastAccepted","acl":{"read":["public"],"write":["owner"]}}]"#,
+        br#"{"dataProperties":[{"name":"lastAccepted","acl":{"read":["public"],"write":["owner"]}}]}"#,
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -15149,7 +15205,7 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
     let mutating: &[(&str, &str, &[u8], &str)] = &[
         ("PUT", "code", b"\0asm\x01\0\0\0", "application/wasm"),
         ("PUT", "policy", br#"{"read":"public"}"#, "application/json"),
-        ("PUT", "props", b"[]", "application/json"),
+        ("PUT", "props", br#"{"dataProperties":[]}"#, "application/json"),
         ("DELETE", "code", b"", "application/json"),
     ];
     for (method, prop, body, ct) in mutating {
@@ -18922,7 +18978,7 @@ async fn policy_and_props_validators_follow_their_own_facet() {
     assert_eq!(c0, facet_etag(&st, "vc:facet", "code", &alice).await, "policy edit leaves code tag");
 
     // PUT props: likewise.
-    let (s, h, b) = vreq(&st, "PUT", "/v1/vc:facet/props", &alice, &[], br#"[{"name":"count","scope":"shared"}]"#).await;
+    let (s, h, b) = vreq(&st, "PUT", "/v1/vc:facet/props", &alice, &[], br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
     let r1 = etag_of(&h);
     assert_ne!(r1, r0, "a props change changes the props tag");
@@ -18950,9 +19006,9 @@ async fn if_match_on_policy_and_props_puts() {
         ("policy", &br#"{"execute":"public"}"#[..], &br#"{"execute":"owner"}"#[..], &br#"{"execute":"public"}"#[..]),
         (
             "props",
-            &br#"[{"name":"a","scope":"shared"}]"#[..],
-            &br#"[{"name":"b","scope":"shared"}]"#[..],
-            &br#"[{"name":"c","scope":"shared"}]"#[..],
+            &br#"{"dataProperties":[{"name":"a","scope":"shared"}]}"#[..],
+            &br#"{"dataProperties":[{"name":"b","scope":"shared"}]}"#[..],
+            &br#"{"dataProperties":[{"name":"c","scope":"shared"}]}"#[..],
         ),
     ] {
         let uri = format!("/v1/vc:im/{facet}");
@@ -19097,7 +19153,7 @@ async fn unauthorized_caller_with_stale_tag_gets_403_not_412() {
     let stale = [("if-match", "\"deadbeef\"")];
     for (m, uri, body) in [
         ("PUT", "/v1/vc:authz/policy", &br#"{"execute":"public"}"#[..]),
-        ("PUT", "/v1/vc:authz/props", &br#"[]"#[..]),
+        ("PUT", "/v1/vc:authz/props", &br#"{"dataProperties":[]}"#[..]),
         ("DELETE", "/v1/vc:authz/code", &b""[..]),
         ("POST", "/v1/vc:authz/rollback", &br#"{"sha256":"00"}"#[..]),
     ] {
@@ -19310,7 +19366,7 @@ async fn undecodable_precondition_headers_are_400_and_change_nothing() {
     let bad: &[u8] = b"\"\xff\"";
     for (m, uri, ctype, body) in [
         ("PUT", "/v1/vc:obs/policy", "application/json", &br#"{"execute":"public"}"#[..]),
-        ("PUT", "/v1/vc:obs/props", "application/json", &br#"[]"#[..]),
+        ("PUT", "/v1/vc:obs/props", "application/json", &br#"{"dataProperties":[]}"#[..]),
         ("DELETE", "/v1/vc:obs/code", "application/json", &b""[..]),
         ("POST", "/v1/vc:obs/rollback", "application/json", &br#"{"sha256":"00"}"#[..]),
         ("PUT", "/v1/vc:obs/code", "application/wasm", &comp[..]),
@@ -19353,7 +19409,7 @@ async fn undecodable_precondition_from_non_owner_is_403_not_400() {
     let bad: &[u8] = b"\"\xff\"";
     for (m, uri, ctype, body) in [
         ("PUT", "/v1/vc:obs403/policy", "application/json", &br#"{"execute":"public"}"#[..]),
-        ("PUT", "/v1/vc:obs403/props", "application/json", &br#"[]"#[..]),
+        ("PUT", "/v1/vc:obs403/props", "application/json", &br#"{"dataProperties":[]}"#[..]),
         ("DELETE", "/v1/vc:obs403/code", "application/json", &b""[..]),
         ("POST", "/v1/vc:obs403/rollback", "application/json", &br#"{"sha256":"00"}"#[..]),
         ("PUT", "/v1/vc:obs403/code", "application/wasm", &comp[..]),
@@ -19373,7 +19429,7 @@ async fn policy_and_props_put_204_have_no_content_type() {
     let st = auth_state();
     let (alice, _) = alice_bob();
     deploy_demo_as(&st, "verb=vc:ct", &alice, &comp).await;
-    for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"[]"#[..])] {
+    for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"{"dataProperties":[]}"#[..])] {
         let (s, h, b) = vreq(&st, "PUT", &format!("/v1/vc:ct/{facet}"), &alice, &[], body).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
         assert!(h.get(header::ETAG).is_some(), "{facet}: ETag");
@@ -20505,7 +20561,7 @@ async fn readers_matcher_refused_in_object_policy() {
 async fn readers_matcher_refused_in_property_acl() {
     let (st, alice, _) = readers_fixture("rd:acl").await;
     // Control: the same declaration with a supported matcher is accepted.
-    let ok = br#"[{"name":"body","acl":{"read":["owner"],"write":["owner"]}}]"#;
+    let ok = br#"{"dataProperties":[{"name":"body","acl":{"read":["owner"],"write":["owner"]}}]}"#;
     assert_eq!(put_json_as(&st, "/v1/rd:acl/props", &alice, ok).await, StatusCode::NO_CONTENT);
     let (_, before) = get_as(&st, "/v1/rd:acl/props", &alice).await;
     for action in ["read", "write"] {
@@ -22012,7 +22068,7 @@ async fn non_canonical_object_path_on_property_routes_is_refused_400() {
                     let calls: [(&str, &str, &str, &str); 5] = [
                         ("PUT", "code", "text/javascript", r#"function invoke(i){ return "REPLACED"; }"#),
                         ("PUT", "policy", "application/json", r#"{"write":["public"],"execute":["public"]}"#),
-                        ("PUT", "props", "application/json", r#"[{"name":"p","default":"x"}]"#),
+                        ("PUT", "props", "application/json", r#"{"dataProperties":[{"name":"p","default":"x"}]}"#),
                         ("DELETE", "code", "text/plain", ""),
                         ("POST", "rollback", "application/json", r#"{"sha256":"00"}"#),
                     ];
@@ -22265,7 +22321,7 @@ async fn anonymous_open_host_root_verb_delete_is_unchanged_pin() {
 
 // ---- (c) N1: PUT :verb/props at root scope ---------------------------------
 
-const N1_WIDEN_PROPS: &str = r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#;
+const N1_WIDEN_PROPS: &str = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]}"#;
 
 /// The operator lets `carol` write the verb, so a later refusal is the root-scope rule
 /// and not the verb's own owner-only write policy.
@@ -22380,13 +22436,13 @@ async fn operator_still_declares_at_root_and_non_root_declarations_are_unchanged
             let ctx = format!("{backend:?}/{bname}");
             let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
             assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
-            let (ps, pb) = n1_put_props(&st, &ops, ":rootprops", r#"[{"name":"note","default":"x"}]"#).await;
+            let (ps, pb) = n1_put_props(&st, &ops, ":rootprops", r#"{"dataProperties":[{"name":"note","default":"x"}]}"#).await;
             assert!(ps.is_success(), "{ctx}: operator PUT :rootprops/props at root: {ps} {pb}");
 
             assert_eq!(put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await, StatusCode::CREATED, "{ctx}");
             let (ds, db) = c1_deploy(&st, &carol, "carolobj:thing", "function", r#"function invoke(i){ return "x"; }"#).await;
             assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
-            let (ps, pb) = n1_put_props(&st, &carol, "carolobj:thing", r#"[{"name":"note","default":"x"}]"#).await;
+            let (ps, pb) = n1_put_props(&st, &carol, "carolobj:thing", r#"{"dataProperties":[{"name":"note","default":"x"}]}"#).await;
             assert!(ps.is_success(), "{ctx}: non-root declaration by the object's owner: {ps} {pb}");
         }
     }
@@ -22632,7 +22688,7 @@ fn r279_routes(store: &Arc<dyn crate::store::Store>) -> Vec<String> {
 }
 
 const R279_ACL: &[u8] =
-    br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]"#;
+    br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]}"#;
 
 /// RV3-B. A deployer who keeps using ITS `{x}` spelling across restarts keeps
 /// props, the declared property ACL, and the newest code.
@@ -23034,7 +23090,7 @@ async fn hb_cnar_fixture(st: &Arc<AppState>, obj: &[u8]) -> (String, String, Str
             st,
             "/v1/cnar/{id}:probe/props",
             &carol,
-            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#
+            br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT
@@ -23140,7 +23196,7 @@ async fn narrow_http_operator_root_declaration_cannot_widen() {
             &st,
             "/v1/{id}:probe/props",
             &ops,
-            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#
+            br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT,
@@ -23253,7 +23309,7 @@ async fn hb_query_fixture(writer: &str) -> Option<Arc<AppState>> {
             &st,
             "/v1/ordq/{id}:decl/props",
             &alice,
-            br#"[{"name":"secret","acl":{"read":["sub:alice"],"write":["public"]}}]"#
+            br#"{"dataProperties":[{"name":"secret","acl":{"read":["sub:alice"],"write":["public"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT
@@ -23581,7 +23637,7 @@ async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key
     hb_seed_capped(&store, 4, 1024);
     s450_seed_shared(&store, keys, bytes);
     deploy_demo_as(&st, "verb=capobj:probe&kind=action&exec=public", &alice, &obj).await;
-    let declared = br#"[{"name":"newkey","scope":"shared"},{"name":"k0001","scope":"shared"},{"name":"k","scope":"shared"}]"#;
+    let declared = br#"{"dataProperties":[{"name":"newkey","scope":"shared"},{"name":"k0001","scope":"shared"},{"name":"k","scope":"shared"}]}"#;
     assert_eq!(put_json_as(&st, "/v1/capobj:probe/props", &alice, declared).await, StatusCode::NO_CONTENT);
     let (s, b) = post_as(&st, "/v1/capobj:probe", &alice, cmd.as_bytes()).await;
     use crate::store::Store as _;
@@ -23716,7 +23772,7 @@ async fn hb_c1_two_sets(atomic: bool) {
         &alice,
         "pnew/{id}:two",
         r#"function invoke(i){ obj.set("a","1"); obj.set("b","2"); obj.set("a","3"); return obj.get("a")+","+obj.get("b"); }"#,
-        r#"[{"name":"a"},{"name":"b"}]"#,
+        r#"{"dataProperties":[{"name":"a"},{"name":"b"}]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/pnew/1:two", &alice, b"").await;
@@ -23746,7 +23802,7 @@ async fn hb_c1_readback(atomic: bool) {
         &alice,
         "prb/{id}:rw",
         r#"function invoke(i){ obj.set("c","secret"); return "got=" + obj.get("c"); }"#,
-        r#"[{"name":"c","acl":{"read":["owner"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"c","acl":{"read":["owner"],"write":["owner"]}}]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/prb/1:rw", &alice, b"").await;
@@ -23774,7 +23830,7 @@ async fn hb_c1_inherit_default(atomic: bool) {
         &alice,
         "pinh/{id}:one",
         r#"function invoke(i){ obj.set("a","1"); return obj.get("a")+","+obj.get("c"); }"#,
-        r#"[{"name":"a"},{"name":"c","inherit":true,"default":"d"}]"#,
+        r#"{"dataProperties":[{"name":"a"},{"name":"c","inherit":true,"default":"d"}]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/pinh/1:one", &alice, b"").await;
@@ -23803,7 +23859,7 @@ async fn c1_foreign_set_at_two_declared_members_atomic_invocation() {
         &alice,
         "pfor/{id}:decl",
         r#"function invoke(i){ return "decl"; }"#,
-        r#"[{"name":"a"},{"name":"b"}]"#,
+        r#"{"dataProperties":[{"name":"a"},{"name":"b"}]}"#,
     )
     .await;
     let (s, b) = upload_src_as(
@@ -24453,7 +24509,7 @@ async fn birth_327(atomic: bool, foreign: bool) {
         r#"function invoke(i){ obj.set("k","v"); return "ok"; }"#
     };
     let route = if foreign { "bdrv:go".to_string() } else { "ws/{w}/connectors/{id}:go".to_string() };
-    hb_c1_deploy(&st, &alice, &route, src, r#"[{"name":"k"}]"#).await;
+    hb_c1_deploy(&st, &alice, &route, src, r#"{"dataProperties":[{"name":"k"}]}"#).await;
     let uri = if foreign { "/v1/bdrv:go" } else { "/v1/ws/1/connectors/c1:go" };
     let (s, b) = post_as(&st, uri, &alice, b"").await;
     assert!(!s.is_success(), "atomic={atomic} foreign={foreign}: the birth must be refused at the call, got {s} {b}");
@@ -24693,7 +24749,7 @@ fn native_publish_of_a_malformed_name_leaves_nothing_on_the_bus() {
 // never at the inheriting child. RED tests say so in their doc comment.
 // ======================================================================
 
-const HB407_PROPS: &str = r#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+const HB407_PROPS: &str = r#"{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
 const HB407_NOOP: &str = r#"function invoke(i){ return "decl"; }"#;
 
 /// Alice owns holder `ih` (`sec` owner-only, `pub` public) and the probe `ih/{id}:rd`.
@@ -24767,7 +24823,7 @@ async fn hb_407_foreign_get_at_new_child(atomic: bool) {
         &alice,
         "ihx:go",
         r#"function invoke(i){ obj.setAt("ih/9","x","1"); return String(obj.getAt("ih/9","sec")); }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ihx:go", &bob, b"ih/9").await;
@@ -24799,7 +24855,7 @@ async fn s407_js_set_at_if_is_no_oracle() {
         &bob,
         "ih/8:guess",
         r#"function invoke(i){ try { obj.setAtIf("ih/8","sec","v","S3CRET"); return "matched"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ih/8:guess", &bob, b"").await;
@@ -24811,7 +24867,7 @@ async fn s407_js_set_at_if_is_no_oracle() {
         &bob,
         "ih/8:absent",
         r#"function invoke(i){ try { obj.setAtIf("ih/8","sec","v",undefined); return "matched"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ih/8:absent", &bob, b"").await;
@@ -24826,7 +24882,7 @@ async fn hb_407_m1a(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let alice = tok("alice");
     let blob = r#"{"name":"blob","inherit":true,"acl":{"read":["public"],"write":["owner"]}}"#;
-    hb_c1_deploy(&st, &alice, "big:decl", HB407_NOOP, &format!("[{blob}]")).await;
+    hb_c1_deploy(&st, &alice, "big:decl", HB407_NOOP, &format!(r#"{{"dataProperties":[{blob}]}}"#)).await;
     let body = format!(r#"{{"blob":"{}"}}"#, "z".repeat(700_000));
     assert_eq!(put_json_as(&st, "/v1/big", &alice, body.as_bytes()).await, StatusCode::CREATED);
     hb_c1_deploy(
@@ -24834,7 +24890,7 @@ async fn hb_407_m1a(atomic: bool) {
         &alice,
         "big/{id}:fill",
         r#"function invoke(i){ obj.set("mine","y".repeat(400000)); return "ok"; }"#,
-        &format!(r#"[{blob},{{"name":"mine"}}]"#),
+        &format!(r#"{{"dataProperties":[{blob},{{"name":"mine"}}]}}"#),
     )
     .await;
     let (s, b) = post_as(&st, "/v1/big/1:fill", &alice, b"").await;
@@ -24862,7 +24918,7 @@ async fn hb_407_m1b(atomic: bool) {
         &alice,
         "cap/{id}:fill",
         r#"function invoke(i){ var n=0; try { for(;n<1024;n++){ obj.set("k"+n,"v"); } } catch(e){ return "failed at "+n; } return "all"; }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/cap/1:fill", &alice, b"").await;
@@ -24897,7 +24953,7 @@ async fn hb_407_m1b_foreign(atomic: bool) {
         &alice,
         "fcap/{id}:fill",
         r#"function invoke(i){ var n=0; try { for(;n<1024;n++){ obj.setAt("fcapt/1","k"+n,"v"); } } catch(e){ return "failed at "+n; } return "all"; }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/fcap/1:fill", &alice, b"").await;
@@ -24929,7 +24985,7 @@ async fn hb_407_m3b(atomic: bool) {
         &carol,
         "f1b/{id}:rd",
         r#"function invoke(i){ return String(obj.get("pub")); }"#,
-        r#"[{"name":"pub","acl":{"read":["owner"],"write":["public"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","acl":{"read":["owner"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(put_json_as(&st, "/v1/f1b/1", &alice, br#"{"pub":"hidden"}"#).await, StatusCode::CREATED);
@@ -24962,7 +25018,7 @@ async fn c1_atomic_foreign_get_at_reads_back_a_pending_create() {
         &alice,
         "pg/{id}:decl",
         HB407_NOOP,
-        r#"[{"name":"s","acl":{"read":["owner"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"s","acl":{"read":["owner"],"write":["owner"]}}]}"#,
     )
     .await;
     hb_c1_deploy(
@@ -24970,7 +25026,7 @@ async fn c1_atomic_foreign_get_at_reads_back_a_pending_create() {
         &alice,
         "pgo:go",
         r#"function invoke(i){ obj.setAt("pg/1","s","mine"); return String(obj.getAt("pg/1","s")); }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/pgo:go", &bob, b"").await;
@@ -24990,7 +25046,7 @@ async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String)
         &alice,
         "po:decl",
         HB407_NOOP,
-        r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"blocked","acl":{"read":["owner"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"blocked","acl":{"read":["owner"],"write":["owner"]}}]}"#,
     )
     .await;
     let body = format!(r#"{{"pub":"OPEN","blocked":"{blocked}"}}"#);
@@ -25004,7 +25060,7 @@ async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String)
         &bob,
         "po/c:steal",
         r#"function invoke(i){ return String(obj.get("pub")); }"#,
-        r#"[{"name":"pub","inherit":true,"acl":{"read":["prop:blocked"],"write":["owner"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["prop:blocked"],"write":["owner"]}}]}"#,
     )
     .await;
     let (s, data) = get_as(&st, "/v1/po/c", &bob).await;
@@ -25050,7 +25106,7 @@ async fn hb_m295_m3c_js_set_at_if_does_not_widen() {
         &alice,
         "nw/{id}:cas",
         r#"function invoke(i){ try { obj.setAtIf("nw/1","pub","x",obj.getAt("nw/1","pub")); return "wrote"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        r#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#,
+        r#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]}"#,
     )
     .await;
     assert_eq!(put_json_as(&st, "/v1/nw/1", &alice, br#"{"pub":"orig"}"#).await, StatusCode::CREATED);
@@ -25085,7 +25141,7 @@ async fn n2_get_headers_as(st: &Arc<AppState>, uri: &str, token: &str) -> (Statu
 /// `editor` is publicly writable; `doc` is writable only by the subject its `editor`
 /// member names, as stored before the write. `dd/1` is open for write at the object
 /// level and `editor` is alice's, so bob may set `editor` but not `doc`.
-const N2_448_PROPS: &str = r#"[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]"#;
+const N2_448_PROPS: &str = r#"{"dataProperties":[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]}"#;
 
 async fn n2_448_setup(st: &Arc<AppState>, alice: &str, obj: &str) {
     // Two PUTs: `doc` is gated by the STORED `editor`, so it cannot ride the creating write.
@@ -25155,7 +25211,7 @@ async fn n2_448_bound(atomic: bool) {
              try { obj.set("doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
              return out.join(",");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     n2_448_setup(&st, &alice, "dd/4").await;
@@ -25171,7 +25227,7 @@ async fn n2_448_bound(atomic: bool) {
         &alice,
         "dd/{id}:solo",
         r#"function invoke(i){ try { obj.set("doc","by-alice"); return "doc:ok"; } catch(e){ return "doc:refused"; } }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     assert_eq!(
@@ -25215,7 +25271,7 @@ async fn n2_448_atomic_foreign_set_at_call_time_prop_check_ignores_the_invocatio
              try { obj.setAt("dd/5","doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
              return out.join(",");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/ddx:go", &bob, b"").await;
@@ -25254,7 +25310,7 @@ async fn n2_418(atomic: bool) {
         &alice,
         "ws/{w}/connectors/{id}:go",
         r#"function invoke(i){ try { obj.set("k","v"); return "ok"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
-        r#"[{"name":"k","acl":{"read":["public"],"write":["public"]}}]"#,
+        r#"{"dataProperties":[{"name":"k","acl":{"read":["public"],"write":["public"]}}]}"#,
     )
     .await;
     // The rule: a birth is an ABSENT object. The data plane admits this write ...
@@ -25294,7 +25350,7 @@ async fn n2_418_existing_ownerless_object_is_not_a_connector_birth_atomic() {
 
 // ---- #451: a bound get inherits a member only ANOTHER verb declares ----------
 
-const N2_451_PROPS: &str = r#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+const N2_451_PROPS: &str = r#"{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
 
 async fn n2_451(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
@@ -25311,7 +25367,7 @@ async fn n2_451(atomic: bool) {
         &alice,
         "ih/{id}:rd",
         r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
-        r#"[{"name":"unrelated"}]"#,
+        r#"{"dataProperties":[{"name":"unrelated"}]}"#,
     )
     .await;
     // An existing child with data of its own.
@@ -25352,7 +25408,7 @@ async fn n2_451_bound_get_inherits_a_member_only_another_verb_declares_atomic() 
 async fn n2_449(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let alice = tok("alice");
-    let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+    let props = r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
     hb_c1_deploy(&st, &alice, "rs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
     // `rs` holds FAR; the nearer `rs/m` holds NEAR; `rs/m/c` stores no `pub`.
     assert_eq!(put_json_as(&st, "/v1/rs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::CREATED);
@@ -25405,7 +25461,7 @@ async fn n2_449_read_set_records_the_holder_of_an_inherited_value_atomic() {
 
 // ---- `final` stays write-once within one invocation --------------------------
 
-const N2_FINAL_PROPS: &str = r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+const N2_FINAL_PROPS: &str = r#"{"dataProperties":[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]}"#;
 
 async fn n2_final(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
@@ -25423,7 +25479,7 @@ async fn n2_final(atomic: bool) {
              try { obj.set("once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
              return out.join("|");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/fz/1:twice", &alice, b"").await;
@@ -25441,7 +25497,7 @@ async fn n2_final(atomic: bool) {
              try { obj.setAt("fz/9","once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
              return out.join("|");
            }"#,
-        "[]",
+        r#"{"dataProperties":[]}"#,
     )
     .await;
     let (s, b) = post_as(&st, "/v1/fzx:go", &alice, b"").await;
@@ -25466,7 +25522,7 @@ async fn n2_final_member_is_write_once_within_an_invocation_atomic() {
 async fn n2_449_surfaces(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let alice = tok("alice");
-    let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+    let props = r#"{"dataProperties":[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#;
     hb_c1_deploy(&st, &alice, "qs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
     // `qs` holds FAR; the nearer `qs/m` holds NEAR; `qs/m/c` stores no `pub`.
     assert_eq!(put_json_as(&st, "/v1/qs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::CREATED);
@@ -25489,7 +25545,7 @@ async fn n2_449_surfaces(atomic: bool) {
         .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         assert_eq!(
-            put_json_as(&st, &format!("/v1/vw{name}/1:view/props"), &alice, b"[]").await,
+            put_json_as(&st, &format!("/v1/vw{name}/1:view/props"), &alice, br#"{"dataProperties":[]}"#).await,
             StatusCode::NO_CONTENT
         );
         let (s, h, b) = n2_get_headers_as(&st, &format!("/v1/vw{name}/1:view"), &alice).await;
@@ -27507,7 +27563,7 @@ async fn r3_secret_mount_put_stateless_refusals_are_403_for_existing_and_absent(
             "/v1/ws/{ws}/secrets/{name}:m/props",
             Some(&alice),
             "application/json",
-            br#"[{"name":"tagx","scope":"shared"}]"#,
+            br#"{"dataProperties":[{"name":"tagx","scope":"shared"}]}"#,
             &[],
         ),
     )
@@ -27783,7 +27839,7 @@ async fn prop_write(fx: &AnchorFx, w: PropWrite) -> StatusCode {
         }
         PropWrite::Code => put_code_as(&fx.st, &format!("{base}/code"), &fx.alice, &fx.demo).await,
         PropWrite::Props => {
-            put_json_as(&fx.st, &format!("{base}/props"), &fx.alice, br#"[{"name":"ok"}]"#).await
+            put_json_as(&fx.st, &format!("{base}/props"), &fx.alice, br#"{"dataProperties":[{"name":"ok"}]}"#).await
         }
         PropWrite::Rollback => {
             rollback_as(&fx.st, &format!("{base}/rollback"), &fx.alice, &fx.demo_sha, None, None).await.0
@@ -29877,7 +29933,7 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
             &st,
             "/v1/ws/{ws}/secrets/{name}/{c}:rd/props",
             &alice,
-            br#"[{"name":"value","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#
+            br#"{"dataProperties":[{"name":"value","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}"#
         )
         .await,
         StatusCode::NO_CONTENT
@@ -30385,7 +30441,7 @@ async fn issue_816_typed_default_is_admitted() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (s, b) = put_json_body(&st, "/v1/pt816/{id}:one/props", &alice, br#"[{"name":"c","inherit":true,"default":0}]"#).await;
+    let (s, b) = put_json_body(&st, "/v1/pt816/{id}:one/props", &alice, br#"{"dataProperties":[{"name":"c","inherit":true,"default":0}]}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "a non-string default is admitted: {b}");
     let (s, b) = post_as(&st, "/v1/pt816/1:one", &alice, b"").await;
     assert_eq!(s, StatusCode::OK, "{b}");

@@ -316,7 +316,7 @@ async fn pg_vcr_instance_write_sees_peer_specific_definition() {
 // ---- restact#1168: property declarations are checked against the store, under a per-pattern lock ----
 
 async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
-    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"[{"name":"count"}]"#.to_vec()).await;
+    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"{"dataProperties":[{"name":"count"}]}"#.to_vec()).await;
     (s, b)
 }
 
