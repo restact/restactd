@@ -899,7 +899,9 @@ hot_cases! {
     iterator_from_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { Array.from(s); }";
     iterator_spread_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { [...s]; }";
     iterator_to_array_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { s[Symbol.iterator]().toArray(); }";
-    iterator_from_map_entries_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Array.from(m.entries()); }";
+    aggregate_error_of_wide_string_in_a_loop => "var s = '\\u0100'.repeat(102); for (;;) { new AggregateError(s); }";
+    typed_array_of_wide_string_iterable_in_a_loop => "var o = { [Symbol.iterator]: function () { return '\\u0100'.repeat(102)[Symbol.iterator](); } }; for (;;) { new Uint16Array(o); }";
+    iterator_from_map_entries_in_a_loop =>"var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { Array.from(m.entries()); }";
     iterator_spread_map_in_a_loop => "var p = []; for (var j = 0; j < 102; j++) p.push([j, j]); var m = new Map(p); for (;;) { [...m]; }";
     iterator_spread_array_entries_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { [...a.entries()]; }";
     set_of_array_in_a_loop => "var a = []; for (var j = 0; j < 102; j++) a.push(j); for (;;) { new Set(a); }";

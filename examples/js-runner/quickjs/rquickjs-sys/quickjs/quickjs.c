@@ -8843,7 +8843,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
 #define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
 #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
-#define JS_POLL_ADDER_UNITS        3 /* a native consumer's call for one item: Set add, Map set, Object.fromEntries, groupBy (1,000 to 3,000 fuel), beside the step's */
+#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
 #define JS_POLL_VIRTUAL_STEP_UNITS 2/* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
 #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
@@ -43290,7 +43290,7 @@ static JSValue iterator_to_array(JSContext *ctx, JSValueConst items)
             goto exception_close;
         if (done)
             break;
-        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
+        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
         if (JS_DefinePropertyValueInt64(ctx, r, k, v,
                                         JS_PROP_C_W_E | JS_PROP_THROW) < 0)
             goto exception_close;
@@ -63352,7 +63352,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
             goto fail;
         if (done)
             break;
-        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
+        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
         if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
             goto fail;
         k++;

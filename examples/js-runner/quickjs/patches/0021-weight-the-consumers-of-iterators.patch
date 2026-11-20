@@ -12,13 +12,13 @@ wide string ran 12M fuel between two clock reads, Array.from of a map's
 entries 21M, new Set of an array 31M and new Map of a map 38M, at 102
 items a call.
 
-A consumer that stores each value (Array.from, spread, toArray and the
-iterator-to-array loops) is charged one unit more an item; a native
-adder (the Map, Set, WeakMap and WeakSet constructors,
-Object.fromEntries, Object.groupBy and Map.groupBy) 3 more; and an
-entries step 3 for the [key, value] array it builds, in the array,
-typed-array, Map and Set iterators. A step now charges 2 to 7 units for
-1,200 to 3,100 fuel.
+A consumer that stores each value (Array.from, spread and toArray) is
+charged one unit more an item; one that adds or converts it (the Map,
+Set, WeakMap and WeakSet constructors, Object.fromEntries,
+Object.groupBy, Map.groupBy, the typed-array constructors on an iterable
+and AggregateError) 3 more; and an entries step 3 for the [key, value]
+array it builds, in the array, typed-array, Map and Set iterators. A
+step now charges 2 to 7 units for 1,200 to 4,500 fuel.
 
 Two loops had no step to poll. The fast-array path of a spread copied
 every element with no poll (1.2 billion fuel for a million elements),
@@ -34,7 +34,7 @@ License: MIT
  1 file changed, 24 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 94a2ff0..eb324c3 100644
+index 94a2ff0..e9d40eb 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8841,7 +8841,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -44,7 +44,7 @@ index 94a2ff0..eb324c3 100644
 -#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
 +#define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
 +#define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
-+#define JS_POLL_ADDER_UNITS        3 /* a native consumer's call for one item: Set add, Map set, Object.fromEntries, groupBy (1,000 to 3,000 fuel), beside the step's */
++#define JS_POLL_ADDER_UNITS        3 /* what a native consumer does with an item beyond storing it: a native adder (Set add, Map set, Object.fromEntries, groupBy), or the typed-array and AggregateError constructors' conversion (1,000 to 4,500 fuel), beside the step's */
 +#define JS_POLL_VIRTUAL_STEP_UNITS 2/* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
  #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
  #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
@@ -88,7 +88,7 @@ index 94a2ff0..eb324c3 100644
              goto exception_close;
          if (done)
              break;
-+        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
++        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
          if (JS_DefinePropertyValueInt64(ctx, r, k, v,
                                          JS_PROP_C_W_E | JS_PROP_THROW) < 0)
              goto exception_close;
@@ -156,7 +156,7 @@ index 94a2ff0..eb324c3 100644
              goto fail;
          if (done)
              break;
-+        js_interrupt_debit_small(ctx, JS_POLL_COLLECT_UNITS);
++        js_interrupt_debit_small(ctx, JS_POLL_ADDER_UNITS);
          if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
              goto fail;
          k++;
