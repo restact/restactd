@@ -23,6 +23,10 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "mcp_bearer_per_host"
+required-features = ["mcp"]
+
+[[test]]
 name = "mcp_debug_log_leak"
 required-features = ["mcp"]
 
@@ -61,6 +65,7 @@ mcp = [
     "dep:serde-saphyr",
     "dep:futures-util",
     "dep:libc",
+    "dep:ring",
     "reqwest/stream",
     "tokio/rt-multi-thread",
 ]
@@ -96,7 +101,7 @@ toml = { version = "1", optional = true }
 # `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP request's
 # extensions, which is how `bearer::bearer_override` sees the caller's own `Authorization` header
 # per request with no extra middleware.
-rmcp = { version = "=3.8.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
+rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
 # Hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when `RESTACT_MCP_LISTEN` is set
 # (transport.rs). `default-features = false`: just `http1` and `tokio` to nest a tower service
 # behind a TCP listener; all request handling stays inside rmcp.
@@ -109,11 +114,13 @@ http = { version = "1", optional = true }
 # `serde_yaml` (archived, RUSTSEC-2024-0320): `serde-saphyr` is pure Rust with no `unsafe-libyaml`.
 # A discovery-advertised document comes from a possibly hostile host, hence `fetch_and_parse`'s size
 # cap and client timeouts.
-serde-saphyr = { version = "~2.0", default-features = false, features = ["deserialize"], optional = true }
+serde-saphyr = { version = "~2.1", default-features = false, features = ["deserialize"], optional = true }
 # `openapi::fetch_and_parse`'s capped streaming read of `reqwest::Response::bytes_stream()`.
 futures-util = { version = "0.3", optional = true }
 # `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
 libc = { version = "0.2", optional = true }
+# SHA-256 for tool-name suffixes (tools.rs); already in the tree through rustls, adds no crate.
+ring = { version = "0.17", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # geteuid, for the credentials file's owner check. Already in the tree through wasmtime.

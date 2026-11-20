@@ -142,6 +142,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli.rs", r#"eprintln!("restactd checkpoint: {msg}")"#, "checkpoint failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd restore: {msg}")"#, "restore failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli/audit.rs", r#"eprintln!("restactd audit: warning: RESTACT_ADMIN_REOWN refused: {reason}; no owner is marked exempt")"#, "audit ancestry warning line (restact#392), a one-shot subcommand with no subscriber"),
+    ("src/cli.rs", r#"eprintln!("restactd identity-key: {msg}")"#, "identity-key create and mode result and refusal line (ADR-0173 D3), never key bytes, a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd audit: {msg}")"#, "audit ancestry failure line (restact#392), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprintln!("restactd reown: {msg}")"#, "reown failure, declined-prompt, secrets-mount and nothing-matched lines (restact#392, ADR-0131 D7), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprint!("Move {}"#, "reown confirmation prompt on a terminal (restact#392, ADR-0131 D1)"),
@@ -166,6 +167,21 @@ const STDERR_ALLOWLIST: &[Entry] = &[
         r#"eprintln!("{line}")"#,
         "ADR-0100 D3: the one unconditional `telemetry:` boot line, raw by design (never RESTACT_LOG-filtered or JSON-wrapped)",
     ),
+    ("src/compile_child.rs", r#"eprintln!("compile child panicked: {info}")"#, "the compile child is a re-exec entry with no subscriber; stderr is its only diagnostic channel (ADR-0164 D1)"),
+    ("src/compile_child.rs", r#"eprintln!("compile used an uncounted mapping: {line}")"#, "the compile child's diagnostic for a mapping the memory ceiling did not count (ADR-0164 D2)"),
+    ("src/compile_child.rs", r#"eprintln!("{e}")"#, "the compile child's refusal when its required Landlock domain cannot apply; it has no subscriber (ADR-0177)"),
+    ("src/compile_child.rs", r#"eprintln!("compile child could not read its memory map: {e}")"#, "the compile child's refusal when its memory map is unreadable before the ceiling can be counted (ADR-0164 D2)"),
+    ("src/confine.rs", r#"eprintln!("{e}")"#, "the confinement boot probe child is a re-exec entry with no subscriber; stderr is its only diagnostic channel (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("restactd worker: the artifact channel failed; exiting")"#, "a worker whose query exchange broke ends before the guest can see an error and write; stderr is its diagnostic channel and stdout stays frames (ADR-0180 D4)"),
+    ("src/worker.rs", r#"eprintln!("{msg}")"#, "a worker refusing to run unconfined or orphaned must say so on stderr whatever RESTACT_LOG filters, and stdout stays the response's (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} threads="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} fds="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} read {path}: "#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{who} confinement probe: fds={}", open_fds())"#, "debug-builds-only descriptor line a compile or probe child prints first, for the inherited-descriptor tests (ADR-0177)"),
+    ("src/confine.rs", r#"eprintln!("{l}")"#, "debug-builds-only: the server passes on the boot probe child's descriptor line from the stderr it drains (ADR-0177)"),
+    ("src/main.rs", r#"eprintln!("fatal: {e}")"#, "rule P: the binary cannot mark inherited descriptors close-on-exec, before the CLI or any subscriber exists (ADR-0119 D7)"),
     (
         "src/telemetry.rs",
         ".with_writer(std::io::stderr)",
@@ -179,14 +195,16 @@ const STDERR_ALLOWLIST: &[Entry] = &[
 /// none is reachable on the `RESTACT_WORKER` path except the response
 /// writer itself (rule 6: that path's stdout carries ONLY the response).
 const STDOUT_RESIDUAL_D3: &[Entry] = &[
+    // -- confine.rs (1): the boot probe child's own pipe, not the worker's response path --
+    ("src/confine.rs", "let mut out = std::io::stdout();", "the confinement boot probe child's one report line, on its own pipe (ADR-0177)"),
     // -- bootstrap.rs (7): bootstrap success summaries, serve() only --
     ("src/bootstrap.rs", r#"println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other")"#, "D3 residual: demo bootstrap success summary"),
     // Install layout and runner lookup (restact#485, release design 5.5). The `registered … runtime`
     // sites are gone; one site per boot-line shape replaces them. The fragments below are the
     // T1 expectation: T2 may adapt the exact call text to its code (keeping one site per shape and
     // the line formats the black-box test `install_layout_boot.rs` pins), but not add sites.
-    ("src/lib.rs", r#"println!("layout: installed (share {})", share.display())"#, "D3 residual: install layout posture (installed)"),
-    ("src/lib.rs", r#"println!("layout: checkout (cwd {})", cwd.display())"#, "D3 residual: install layout posture (checkout)"),
+    ("src/server/serve.rs", r#"println!("layout: installed (share {})", share.display())"#, "D3 residual: install layout posture (installed)"),
+    ("src/server/serve.rs", r#"println!("layout: checkout (cwd {})", cwd.display())"#, "D3 residual: install layout posture (checkout)"),
     ("src/bootstrap.rs", r#"println!("{}: {} sha256 {}… (pin: {})", tier.label(), path, &actual[..12], source)"#, "D3 residual: script runner registered, pinned"),
     ("src/bootstrap.rs", r#"println!("{}: {} sha256 {}…", tier.label(), path, &actual[..12])"#, "D3 residual: script runner registered, no pin"),
     ("src/bootstrap.rs", r#"println!("{}: off ({})", tier.label(), reason)"#, "D3 residual: script runner off, with the reason"),
@@ -215,11 +233,11 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/secrets.rs", r#"println!("secrets: file backend at {path}")"#, "D3 residual: secrets backend posture (file)"),
     ("src/secrets.rs", r#"println!("secrets: openbao backend at {url}")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 D10/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL the review R2-n4 flagged)"),
     // -- lib.rs (20 println! + the worker response writer) --
-    ("src/lib.rs", r#"println!("store: postgresql (durable, active-active capable)")"#, "D3 residual: store posture (pg)"),
-    ("src/lib.rs", r#"println!("store: filesystem (durable) at {dir}")"#, "D3 residual: store posture (fs)"),
-    ("src/lib.rs", r#"println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist")"#, "D3 residual: store posture (mem)"),
+    ("src/boot.rs", r#"println!("store: postgresql (durable, active-active capable)")"#, "D3 residual: store posture (pg)"),
+    ("src/boot.rs", r#"println!("store: filesystem (durable) at {dir}")"#, "D3 residual: store posture (fs)"),
+    ("src/boot.rs", r#"println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist")"#, "D3 residual: store posture (mem)"),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
             "ancestor-creation guard: on ({} binding, policy inheritance {}); operator exemption: {exemption}",
             object_binding.as_str(),
@@ -227,9 +245,9 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         )"#,
         "D3 residual: ancestor-creation guard posture (on)",
     ),
-    ("src/lib.rs", r#"println!("ancestor-creation guard: off (no authentication configured)")"#, "D3 residual: ancestor-creation guard posture (no auth)"),
+    ("src/server/serve.rs", r#"println!("ancestor-creation guard: off (no authentication configured)")"#, "D3 residual: ancestor-creation guard posture (no auth)"),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
             "ancestor-creation guard: off ({} binding, policy inheritance off)",
             object_binding.as_str()
@@ -237,7 +255,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: ancestor-creation guard posture (inheritance off)",
     ),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
             "isolation: per-request worker process{}",
             if pg_active { ", postgresql-backed" } else { "" }
@@ -245,7 +263,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: isolation posture",
     ),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
         "auth: {}",
         if jwt_secret.is_some() {
@@ -257,7 +275,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: auth posture",
     ),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
             "auth: trusted identity header '{h}' enabled (Phase 1, no signature — \
              only safe behind a trusted proxy that sets/strips it)"
@@ -265,7 +283,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: trusted-header auth notice",
     ),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
             "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')",
             crate::telemetry::redact_url(&cfg.issuer),
@@ -276,16 +294,16 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: OIDC auth posture (ADR-0100 D10/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, the review B-1)",
     ),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
         "mcp facet: {}",
         if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
     )"#,
         "D3 residual: MCP facet posture",
     ),
-    ("src/lib.rs", r#"println!("object binding: {}", object_binding.as_str())"#, "D3 residual: object-binding posture"),
+    ("src/server/serve.rs", r#"println!("object binding: {}", object_binding.as_str())"#, "D3 residual: object-binding posture"),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
         "accessor dispatch: {}",
         if accessor_dispatch { "on" } else { "off" }
@@ -293,7 +311,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: accessor-dispatch posture",
     ),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
         "lifecycle hooks: {}",
         if lifecycle_hooks { "on" } else { "off" }
@@ -301,25 +319,25 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: lifecycle-hooks posture",
     ),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
             "admin reset: on for [{}] (POST /admin/reset)",
             policy::render_subjects(subs).join(", ")
         )"#,
         "D3 residual: admin-reset posture (on)",
     ),
-    ("src/lib.rs", r#"println!("admin reset: off (RESTACT_ADMIN_RESET unset)")"#, "D3 residual: admin-reset posture (off)"),
+    ("src/server/serve.rs", r#"println!("admin reset: off (RESTACT_ADMIN_RESET unset)")"#, "D3 residual: admin-reset posture (off)"),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
                     "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates)",
                     policy::render_subjects(&subs).join(", ")
                 )"#,
         "D3 residual: admin-reown posture (on)",
     ),
-    ("src/lib.rs", r#"println!("admin reown: off (RESTACT_ADMIN_REOWN unset or refused)")"#, "D3 residual: admin-reown posture (off)"),
+    ("src/server/serve.rs", r#"println!("admin reown: off (RESTACT_ADMIN_REOWN unset or refused)")"#, "D3 residual: admin-reown posture (off)"),
     (
-        "src/lib.rs",
+        "src/server/serve.rs",
         r#"println!(
             "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint)",
             policy::render_subjects(subs).join(", "),
@@ -327,11 +345,11 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         )"#,
         "D3 residual: admin-checkpoint posture (on)",
     ),
-    ("src/lib.rs", r#"println!("admin checkpoint: off (RESTACT_ADMIN_CHECKPOINT unset)")"#, "D3 residual: admin-checkpoint posture (off)"),
-    ("src/lib.rs", r#"println!("openapi: merging operator base spec from {path}")"#, "D3 residual: openapi base-spec merge notice"),
-    ("src/lib.rs", r#"println!("schedules: on (RESTACT_DISABLE_SCHEDULES=1 to disable)")"#, "D3 residual: schedules posture (on)"),
-    ("src/lib.rs", r#"println!("schedules: off (RESTACT_DISABLE_SCHEDULES)")"#, "D3 residual: schedules posture (off)"),
-    ("src/lib.rs", r#"println!("REST:ACT host on http://{bound_addr}")"#, "D3 residual: the bind banner"),
+    ("src/server/serve.rs", r#"println!("admin checkpoint: off (RESTACT_ADMIN_CHECKPOINT unset)")"#, "D3 residual: admin-checkpoint posture (off)"),
+    ("src/server/serve.rs", r#"println!("openapi: merging operator base spec from {path}")"#, "D3 residual: openapi base-spec merge notice"),
+    ("src/server/serve.rs", r#"println!("schedules: on (RESTACT_DISABLE_SCHEDULES=1 to disable)")"#, "D3 residual: schedules posture (on)"),
+    ("src/server/serve.rs", r#"println!("schedules: off (RESTACT_DISABLE_SCHEDULES)")"#, "D3 residual: schedules posture (off)"),
+    ("src/server/serve.rs", r#"println!("REST:ACT host on http://{bound_addr}")"#, "D3 residual: the bind banner"),
     ("src/lib.rs", r#"println!("{}", crate::cli::VERSION_LINE)"#, "D3 residual: the build line, first stdout line of a serving host"),
     ("src/cli.rs", r#"print!("{}", e.render())"#, "clap help and version output"),
     ("src/cli.rs", r#"println!("{token}")"#, "token mint output: the token alone on stdout (restact#505)"),
@@ -342,8 +360,12 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/cli.rs", r#"println!("{previous}")"#, "restore output: the previous state's path alone on stdout (restact#522)"),
     ("src/cli.rs", r#"println!("{restore_json}")"#, "restore --json output (restact#522)"),
     ("src/cli/reown.rs", "let mut o = std::io::stdout().lock();", "reown item, done and --json lines through one writer that reports a write error instead of panicking (restact#392, ADR-0131 D7)"),
-    ("src/lib.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
-    ("src/lib.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
+    ("src/server/serve.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
+    ("src/compile_child.rs", "let mut out = std::io::stdout().lock();", "rule 6 for the compile child: the panic hook's memory refusal frame, the one reply it may write"),
+    ("src/compile_child.rs", "let mut out = std::io::stdout();", "rule 6 for the compile child: the compile reply writer, stdout carries the frame and nothing else (ADR-0164 D1)"),
+    ("src/compile_child.rs", "let mut reply = std::io::stdout().lock();", "rule 6 for the compile child: the probe reply writer (ADR-0164 D2)"),
+    ("src/frames.rs", "STDIO_CHANNEL.get_or_init(|| AskChannel::new(io::stdin(), io::stdout(), answer_cap))", "rule 6: the worker's framed channel owns stdout, and every frame it writes (a query or the reply) goes through one lock (ADR-0180 D4)"),
+    ("src/frames.rs", "None => write_frame(&mut io::stdout(), FrameType::Reply, payload),", "rule 6: the worker's reply when no query channel is open -- the ONLY other stdout the RESTACT_WORKER path may ever write (ADR-0180 D4)"),
 ];
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -904,34 +926,39 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 50, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 55, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker's two frame writers + the three compile child reply writers + the confinement probe child's report line");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────
 
-/// The scanner excludes the test-only files by name AND by declaration, and
-/// still scans `lib.rs`'s production code BELOW its first inline test
-/// module (never stopping at the first marker).
+/// The scanner excludes the test-only files by declaration, and still scans
+/// production code BELOW an inline test module (never stopping at the first
+/// marker). `sse.rs` keeps `event_to_sse_frame_tests` above `sse_subscribe`.
 #[test]
 fn b6c7b_scanner_real_tree_excludes_test_files_and_scans_past_inline_test_modules() {
     let (_, excluded) = production_print_sites();
     let src = host_dir().join("src");
-    for f in ["http_tests.rs", "spans_tests.rs", "telemetry/test_capture.rs"] {
+    for f in ["tests/http_tests.rs", "tests/spans_tests.rs", "telemetry/test_capture.rs"] {
         assert!(excluded.contains(&src.join(f)), "{f} must be excluded as test-only; excluded = {excluded:#?}");
     }
     assert!(!excluded.contains(&src.join("lib.rs")), "lib.rs is production");
+    assert!(!excluded.contains(&src.join("sse.rs")), "sse.rs is production");
 
-    let lib = std::fs::read_to_string(src.join("lib.rs")).expect("read lib.rs");
-    let code = blank_comments_and_literals(&lib);
+    let sse = std::fs::read_to_string(src.join("sse.rs")).expect("read sse.rs");
+    let code = blank_comments_and_literals(&sse);
     let items = find_test_items(&code);
-    let first_test_mod = lib.find("mod event_to_sse_frame_tests {").expect("lib.rs's first inline test mod");
-    let prod_fn = lib.find("async fn handle_v1_inner(").expect("a lib.rs production fn");
-    assert!(prod_fn > first_test_mod, "fixture premise: handle_v1_inner sits BELOW the first inline test mod");
+    let first_test_mod = sse.find("mod event_to_sse_frame_tests {").expect("sse.rs's first inline test mod");
+    let prod_fn = sse.find("fn sse_subscribe(").expect("an sse.rs production fn");
+    assert!(prod_fn > first_test_mod, "fixture premise: sse_subscribe sits BELOW the first inline test mod");
     let in_test = |pos: usize| items.regions.iter().any(|&(s, e)| s <= pos && pos < e);
     assert!(in_test(first_test_mod), "event_to_sse_frame_tests must be recognized as a test region");
-    assert!(!in_test(prod_fn), "handle_v1_inner (production, below a test mod) must NOT be skipped");
-    let cors = lib.find("mod cors_tests {").expect("lib.rs's cors_tests");
-    assert!(in_test(cors), "cors_tests (the SECOND inline test mod) must be recognized too");
+    assert!(!in_test(prod_fn), "sse_subscribe (production, below a test mod) must NOT be skipped");
+    let second = sse.find("mod sse_exemption_tests {").expect("sse.rs's second inline test mod");
+    assert!(in_test(second), "sse_exemption_tests (the SECOND inline test mod) must be recognized too");
+    let mw = std::fs::read_to_string(src.join("server/middleware.rs")).expect("read server/middleware.rs");
+    let mw_items = find_test_items(&blank_comments_and_literals(&mw));
+    let cors = mw.find("mod cors_tests {").expect("server/middleware.rs's cors_tests");
+    assert!(mw_items.regions.iter().any(|&(s, e)| s <= cors && cors < e), "cors_tests must be recognized as a test region");
 
     // secrets.rs's `#[cfg(test)] pub(crate) mod conformance {` (the review
     // n-7: the column-0 convention missed it).

@@ -11,6 +11,10 @@ HOOKS=$(cd "$(dirname "$0")" && pwd)
 PASS=0 FAIL=0
 SID=abcdef12-3456-7890-abcd-ef1234567890
 OTHER=99998888-0000-0000-0000-000000000000
+# Every case dir lives under one root, removed on exit: mkproj runs in a $(...) subshell, so a
+# trap set there would fire too early.
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/hooks-selftest.XXXXXX") || exit 2
+trap 'rm -rf "$TMPROOT"' EXIT
 
 ok() {
   PASS=$((PASS + 1))
@@ -26,7 +30,7 @@ hasnt() { if printf '%s' "$2" | grep -qF -- "$3"; then bad "$1 (unexpected: $3)"
 
 # fresh project: shared pointer index (stale), and a program handoff owned by $SID.
 mkproj() {
-  D=$(mktemp -d "${TMPDIR:-/tmp}/hooks-selftest.XXXXXX")
+  D=$(mktemp -d "$TMPROOT/proj.XXXXXX")
   mkdir -p "$D/.claude" "$D/.superpowers/sdd/prog"
   printf '# HANDOFF pointer index\nsee per-program files\n' >"$D/.claude/HANDOFF.md"
   touch -d '3 hours ago' "$D/.claude/HANDOFF.md"
@@ -46,8 +50,8 @@ mktranscript() {
 }
 run() { # hook project json -> sets RC OUT ERR
   local out err
-  out=$(mktemp "${TMPDIR:-/tmp}/hooks-out.XXXXXX")
-  err=$(mktemp "${TMPDIR:-/tmp}/hooks-err.XXXXXX")
+  out=$(mktemp "$TMPROOT/out.XXXXXX")
+  err=$(mktemp "$TMPROOT/err.XXXXXX")
   printf '%s' "$3" | CLAUDE_PROJECT_DIR="$2" "$HOOKS/$1" >"$out" 2>"$err"
   RC=$?
   OUT=$(cat "$out")
@@ -297,6 +301,26 @@ run session-start.sh "$P" "$SS"
 has "1000-char Next line is marked as cut" "$OUT" "[…line cut]"
 hasnt "1000-char Next line: its end is gone, not silently kept" "$OUT" "END1000"
 check "1000-char Next: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+
+# The same cut under a sed that refuses a repeat count over 255, as the BSD, macOS and musl regex
+# libraries do (RE_DUP_MAX). GNU sed accepts larger counts, so without this shim the selftest passes on
+# Linux while the hook prints an empty handoff on a Mac. Expressions given inline are checked, not -f files.
+SHIM="$TMPROOT/bsd-sed"
+mkdir -p "$SHIM"
+cat >"$SHIM/sed" <<EOF
+#!/bin/bash
+for a in "\$@"; do
+  for n in \$(printf '%s' "\$a" | grep -oE '\\{[0-9]+(,[0-9]*)?\\}' | tr -c '0-9\\n' ' '); do
+    [ "\$n" -le 255 ] || { echo "sed: RE error: invalid repetition count(s)" >&2; exit 1; }
+  done
+done
+exec $(command -v sed) "\$@"
+EOF
+chmod +x "$SHIM/sed"
+PATH="$SHIM:$PATH" run session-start.sh "$P" "$SS"
+has "capped sed: the handoff is printed" "$OUT" "history 1:"
+has "capped sed: a 1000-char Next line is marked as cut" "$OUT" "[…line cut]"
+hasnt "capped sed: its end is gone" "$OUT" "END1000"
 
 echo "# $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

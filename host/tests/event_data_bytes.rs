@@ -1,6 +1,6 @@
 //! restact#645: event data the host keeps in memory is bounded in bytes. `event.publish` refuses an
-//! event whose data, after the host adds `$publisher`, exceeds a per-event cap, with the code an
-//! over-cap object write gets (`object-too-large`, 413). Both bounds are environment variables that
+//! event whose data, after the host adds `$publisher`, exceeds a per-event cap, with `payload-too-large` (413), not
+//! the object capability's `object-too-large`. Both bounds are environment variables that
 //! refuse a zero or non-numeric value at boot.
 //!
 //! Black-box over the real binary and the JS tier on BOTH executor backends. The in-crate halves are
@@ -37,7 +37,7 @@ fn start(isolation: bool, extra: &[(&str, &str)]) -> Option<HostProc> {
 }
 
 fn setup(host: &HostProc) {
-    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 204);
+    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 201);
     let r = http()
         .post(&format!("{}/v1/modules", host.base))
         .header("Content-Type", "text/javascript")
@@ -109,11 +109,11 @@ fn default_cap(isolation: bool) {
     setup(&host);
     // Just under the default cap (about 64 KiB) is accepted: the stamp is a few dozen bytes.
     assert_eq!(publish(&host, "under", &blob(60 * 1024)), (200, String::new()), "isolation={isolation}");
-    // Over it is refused with the object capability's code.
+    // Over it is refused with payload-too-large.
     assert_eq!(
         publish(&host, "over", &blob(70 * 1024)),
-        (413, "object-too-large".to_string()),
-        "an over-cap event is refused like an over-cap object (isolation={isolation})"
+        (413, "payload-too-large".to_string()),
+        "an over-cap event is refused as payload-too-large (isolation={isolation})"
     );
     assert_eq!(publish(&host, "done", "{}"), (200, String::new()));
     let names = replay_names(&host);
@@ -135,7 +135,7 @@ fn cap_counts_the_stamp(isolation: bool) {
     // The payload alone is under 1024 bytes, the stamped event is over.
     let tipped = blob(1024 - stamp_room + 1);
     assert!(tipped.len() < 1024);
-    assert_eq!(publish(&host, "tipped", &tipped), (413, "object-too-large".to_string()), "isolation={isolation}");
+    assert_eq!(publish(&host, "tipped", &tipped), (413, "payload-too-large".to_string()), "isolation={isolation}");
     let names = replay_names(&host);
     assert!(names.contains(&"fits".to_string()), "{names:?}");
     assert!(!names.contains(&"tipped".to_string()), "{names:?}");
@@ -147,7 +147,7 @@ fn raised_cap(isolation: bool) {
     let Some(host) = start(isolation, &[("RESTACT_EVENT_MAX_DATA_BYTES", "262144")]) else { return };
     setup(&host);
     assert_eq!(publish(&host, "big", &blob(200 * 1024)), (200, String::new()), "isolation={isolation}");
-    assert_eq!(publish(&host, "huge", &blob(300 * 1024)).1, "object-too-large");
+    assert_eq!(publish(&host, "huge", &blob(300 * 1024)).1, "payload-too-large");
 }
 both_backends!(raised_cap_is_honoured, raised_cap);
 
@@ -211,7 +211,7 @@ fn gap_on_resume(isolation: bool) {
     let data = resumed.lines().find_map(|l| l.strip_prefix("data:")).unwrap();
     let v: Value = serde_json::from_str(data.trim()).unwrap();
     assert_eq!(v["$publisher"]["kind"], "host");
-    assert!(v["missed"].as_u64().unwrap() > 0, "{v}");
+    assert!(v.get("missed").is_none(), "no gap carries a count: {v}");
 }
 both_backends!(resume_behind_the_ring_gets_a_gap_frame, gap_on_resume);
 
@@ -251,7 +251,7 @@ fn invocation_total(isolation: bool) {
     setup_loop(&host);
     assert_eq!(run_loop(&host, TOPIC, 3, 60 * 1024), (200, String::new()), "within the total (isolation={isolation})");
     let (code, rc) = run_loop(&host, TOPIC, 3000, 60 * 1024);
-    assert_eq!((code, rc.as_str()), (413, "object-too-large"), "isolation={isolation}");
+    assert_eq!((code, rc.as_str()), (413, "payload-too-large"), "isolation={isolation}");
     let names = replay_names(&host);
     assert!(names.len() <= 4, "the topic retains at most its ring budget: {} events (isolation={isolation})", names.len());
 }
@@ -299,7 +299,7 @@ fn deploy(host: &HostProc, verb: &str, code: &str) {
 fn hook_shares_the_total(isolation: bool) {
     let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "262144")]) else { return };
     setup(&host);
-    assert_eq!(host.put("/v1/evt645hk", r#"{"a":"0"}"#), 204);
+    assert_eq!(host.put("/v1/evt645hk", r#"{"a":"0"}"#), 201);
     deploy(&host, "evt645:chain", CHAIN);
     deploy(&host, "evt645hk:onChange", HOOK);
     let body = serde_json::json!({ "t": TOPIC, "k": 3, "n": 61440, "v": 1 }).to_string();

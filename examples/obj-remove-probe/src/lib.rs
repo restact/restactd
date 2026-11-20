@@ -12,13 +12,15 @@
 //!   setatif <path> <name> <value> <expected|->  -> ok  (`-` is expected = none)
 //!   shape                             -> props=[..]
 //!   fail                              -> the invocation returns an error
+//!   call <route> <input...>           -> the callee's output | ERR:<code>:<message>  (compose.invoke)
+//!   raise <code> <message...>         -> the invocation returns that error (code and message verbatim)
 //!
 //! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
 //! and does not build against a `wit/object.wit` that lacks `remove` and `remove-at`.
 #[allow(warnings)]
 mod bindings;
 
-use bindings::rest_act::plugin::object;
+use bindings::rest_act::plugin::{compose, object};
 use bindings::{Guest, InvocationError, Payload};
 
 /// The text of a property value of either kind (a string raw, other JSON in canonical form).
@@ -65,6 +67,17 @@ impl Guest for Component {
                     unit(object::set_at_if(arg(1), arg(2), &tx(arg(3)), expected.as_ref()))
                 }
                 "shape" => format!("props=[{}]", object::shape().properties.join(",")),
+                "call" => {
+                    let input = w.get(2..).map(|r| r.join(" ")).unwrap_or_default();
+                    match compose::invoke(arg(1), input.as_bytes()) {
+                        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                        Err(e) => line_err(e),
+                    }
+                }
+                "raise" => {
+                    let message = w.get(2..).map(|r| r.join(" ")).unwrap_or_default();
+                    return Err(InvocationError { code: arg(1).into(), message });
+                }
                 "fail" => {
                     return Err(InvocationError { code: "probe-failed".into(), message: "asked to fail".into() })
                 }

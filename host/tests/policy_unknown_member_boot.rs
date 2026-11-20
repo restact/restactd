@@ -124,7 +124,9 @@ const UNKNOWN: &[(&str, &str)] = &[
     ("typo beside a valid member", r#"{"read":["owner"],"wirte":["owner"]}"#),
     ("rules form", r#"{"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#),
     ("deny-only", r#"{"deny":["public"]}"#),
-    ("hostile member name", "{\"read\":[\"owner\"],\"x\\n<script>\\u0000\":1}"),
+    ("hostile member name", "{\"read\":[\"owner\"],\"x\\n<script>\":1}"),
+    // restactd#863: U+0000 is refused by the body parser (its own rule), not by the unknown-member rule.
+    ("U+0000 member name", "{\"read\":[\"owner\"],\"x\\u0000\":1}"),
 ];
 
 #[test]
@@ -219,7 +221,9 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
                 ("array body", r#"["owner"]"#),
                 ("string body", r#""owner""#),
                 ("rules form", r#"{"rules":[{"effect":"allow","subject":"owner","action":"execute"}]}"#),
-                ("hostile member name", "{\"execute\":\"owner\",\"x\\n<script>\\u0000\":1}"),
+                ("hostile member name", "{\"execute\":\"owner\",\"x\\n<script>\":1}"),
+                // restactd#863: refused by the body parser (its own rule), not by the unknown-member rule.
+                ("U+0000 member name", "{\"execute\":\"owner\",\"x\\u0000\":1}"),
             ];
             for (what, body) in bad {
                 let (s, resp) = http(port, "PUT", "/v1/polv:op/policy", body);

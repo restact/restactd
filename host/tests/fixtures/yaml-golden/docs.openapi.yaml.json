@@ -56,21 +56,19 @@
       },
       "RestactAsyncAccepted": {
         "properties": {
-          "callId": {
-            "type": "string"
+          "done": {
+            "const": false
           },
-          "estimatedDurationSeconds": {
-            "minimum": 0,
-            "type": "number"
+          "metadata": {
+            "type": "object"
           },
-          "statusUrl": {
-            "format": "uri-reference",
+          "name": {
             "type": "string"
           }
         },
         "required": [
-          "callId",
-          "statusUrl"
+          "name",
+          "done"
         ],
         "type": "object"
       },
@@ -460,8 +458,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored."
+            "description": "Replaced."
           },
           "400": {
             "$ref": "#/components/responses/Problem"
@@ -576,7 +577,7 @@
             "description": "Accepted for asynchronous execution.",
             "headers": {
               "Location": {
-                "description": "URL of the operation resource (mirrors statusUrl).",
+                "description": "URL of the operation resource (the operation named in the body).",
                 "schema": {
                   "format": "uri-reference",
                   "type": "string"
@@ -584,10 +585,10 @@
               }
             }
           },
-          "408": {
+          "429": {
             "$ref": "#/components/responses/Problem"
           },
-          "429": {
+          "504": {
             "$ref": "#/components/responses/Problem"
           }
         },

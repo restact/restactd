@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Verb-tier object query (ADR-0071) — the `object.query` capability method and its
 # `obj.query(opts)` JavaScript binding.
 #
@@ -62,8 +63,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-query.log"
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init query; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 # Must match `MAX_VERB_QUERY_LIMIT` in host/src/wasm_exec/data.rs (itself the HTTP
 # plane's `object_list::MAX_PAGE_SIZE`) — the cap this suite proves is enforced.
@@ -77,7 +78,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -169,7 +170,7 @@ matrix() {
   qnbody "[$p] no \$owner in a row's properties" '$owner'              q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$policy in a row's properties" '$policy'            q:one '{"prefix":"t/rows/","limit":50}'
   # The prefix really scopes: a sibling tree is not swept in.
-  code "[$p] seed a sibling tree" 204 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
+  code "[$p] seed a sibling tree" 201 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
   qnbody "[$p] prefix excludes siblings" 'other/1' q:one '{"prefix":"t/rows/","limit":50}'
 
   say "[$p] ordering + equality predicate push down to the host"
@@ -245,7 +246,7 @@ sealed_cursor_leg() {
   say "[$p] GET /v1?prefix= narrows the listing (restact#456)"
   local lp
   for lp in lp/a/1 lp/a/2 lp/ab/1 lp/b/1; do
-    code "[$p] seed $lp" 204 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/v1/$lp"
+    code "[$p] seed $lp" 201 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/v1/$lp"
   done
   body  "[$p] prefix=lp/a/ lists lp/a/1"               '"path":"lp/a/1"'  "$B/v1?prefix=lp/a/"
   nbody "[$p] prefix=lp/a/ does not list lp/ab/1"      '"path":"lp/ab/1"' "$B/v1?prefix=lp/a/"
@@ -307,15 +308,18 @@ Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.ma
 typed_query_matrix() {
   local p="$1" g want J=(-H 'Content-Type: application/json')
   say "[$p] (13) typed rows and the D4 rank order"
-  ( cd examples/obj-probe && cargo component build --release >"${TMPDIR:-/tmp}/restact-probe-build.log" 2>&1 ) \
-    && ok "[$p] obj-probe builds against the typed WIT" \
-    || bad "[$p] obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+  if guests_prebuilt; then require_guest "$PROBE" || exit 2; ok "[$p] obj-probe prebuilt"
+  else
+    GUEST_BUILD_LOG="$RUN_DIR/restact-probe-build.log" build_guest component obj-probe \
+      && ok "[$p] obj-probe builds against the typed WIT" \
+      || bad "[$p] obj-probe does not build (see $RUN_DIR/restact-probe-build.log)"
+  fi
   code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tq:probe&kind=action&$WALL"
   code "[$p] deploy tq:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_TYPED" "$B/v1/modules?verb=tq:js&kind=function&lang=text/javascript&$WALL"
   # r9 has no `v` at all (absent sorts as "" in rank 1); r10 holds the STRING "10".
   local r
   for r in 'r1 {"v":"b"}' 'r2 {"v":10}' 'r3 {"v":9}' 'r4 {"v":true}' 'r5 {"v":false}' 'r6 {"v":[1]}' 'r7 {"v":{"a":1}}' 'r8 {"v":"a"}' 'r9 {"x":"only"}' 'r10 {"v":"10"}'; do
-    code "[$p] seed tq/${r%% *}" 204 -X PUT "${J[@]}" --data "${r#* }" "$B/v1/tq/${r%% *}"
+    code "[$p] seed tq/${r%% *}" 201 -X PUT "${J[@]}" --data "${r#* }" "$B/v1/tq/${r%% *}"
   done
   # ascending: strings/absent (bytewise: "" "10" "a" "b"), numbers (9 < 10), booleans, array, object.
   # r9 carries the unrelated member x; its order value is the absent-as-"" text.
@@ -344,6 +348,46 @@ typed_query_matrix() {
   [ "$g" = "$want" ] && ok "[$p] probe: rows arrive in the D4 rank order" || bad "[$p] probe order — wanted $want, got $g"
 }
 
+# A query's ordering column never discloses a value the caller cannot read. Needs the
+# HS256 helpers (mint) and a host started with RESTACT_JWT_SECRET. $1 = backend label.
+order_scope_leg() {
+  local p="$1" A BOB g
+  A=(-H "Authorization: Bearer $(mint alice)"); BOB=(-H "Authorization: Bearer $(mint bob)")
+  local JSON=(-X PUT -H 'Content-Type: application/json')
+  local SEC="0-stale-secret-4b2e"
+  # `body` stays readable so a row survives when m is hidden (a row with an empty readable map is dropped)
+  local PUB='"$policy":{"read":["public"]}'
+  say "[$p] An ordering column never discloses a value the caller cannot read"
+  code "[$p] deploy q:ord as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:ord&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "[$p] declare ordo:decl (the verb that carries the declarations)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "d"; }' "$B/v1/modules?verb=ordo:decl&exec=public&kind=action&lang=text/javascript&$WALL"
+
+  # (a) the declared owner-only ACL: orderValue is the path, rows in path order (restact#261).
+  code "[$p] P declared instance, read owner" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  code "[$p] alice seeds ordo/1 (m=b)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"b\",\"body\":\"x\",$PUB}" "$B/v1/ordo/1"
+  code "[$p] alice seeds ordo/2 (m=secret)" 201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"$SEC\",\"body\":\"x\",$PUB}" "$B/v1/ordo/2"
+  code "[$p] alice seeds ordo/3 (m=z)"  201 "${A[@]}" "${JSON[@]}" --data "{\"m\":\"z\",\"body\":\"x\",$PUB}" "$B/v1/ordo/3"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
+  case "$g" in *"$SEC"*) bad "[$p] owner-only P: bob's verb query leaks the value: '$g'";; *) ok "[$p] owner-only P: no value in bob's verb page";; esac
+  case "$g" in *'"orderValue":"ordo/1"'*'"orderValue":"ordo/2"'*'"orderValue":"ordo/3"'*) ok "[$p] owner-only P: orderValue is the path, in path order";; *) bad "[$p] owner-only P: wanted path-valued orderValue in path order, got '$g'";; esac
+
+  # (b) the stale instance value: the same instance values, then P is redeployed shared + public.
+  code "[$p] P redeployed scope=shared, read public" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","scope":"shared","acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
+  case "$g" in *'"m"'*) bad "[$p] shared P: precondition, a row shows m: '$g'";; *) ok "[$p] shared P: precondition, no row shows m";; esac
+  case "$g" in *"$SEC"*) bad "[$p] shared P: bob's verb query discloses the stale instance value: '$g'";; *) ok "[$p] shared P: no stale value in bob's verb page";; esac
+  case "$g" in *'"path":"ordo/1"'*'"path":"ordo/2"'*'"path":"ordo/3"'*) ok "[$p] shared P: verb rows in path order";; *) bad "[$p] shared P: verb rows must be in path order, got '$g'";; esac
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","descending":true,"limit":10}' "${BOB[@]}")"
+  case "$g" in *"$SEC"*) bad "[$p] shared P desc: verb page discloses the stale value: '$g'";; *) ok "[$p] shared P desc: no stale value";; esac
+  case "$g" in *'"path":"ordo/3"'*'"path":"ordo/2"'*'"path":"ordo/1"'*) ok "[$p] shared P desc: path order reversed";; *) bad "[$p] shared P desc: wanted ordo/3,2,1, got '$g'";; esac
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":1}' "${BOB[@]}")"
+  case "$g" in *"$SEC"*) bad "[$p] shared P: the one-row page discloses the stale value: '$g'";; *) ok "[$p] shared P: the one-row page carries no stale value";; esac
+  case "$g" in *'"path":"ordo/1"'*) ok "[$p] shared P: the one-row page is ordo/1";; *) bad "[$p] shared P: the one-row page must be ordo/1, got '$g'";; esac
+  # Guard: an instance-scope public P still orders (the column is not dropped needlessly).
+  code "[$p] P redeployed instance, read public" 204 "${A[@]}" "${JSON[@]}" -d '[{"name":"m","acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ordo:decl/props"
+  g="$(q q:ord '{"prefix":"ordo/","orderBy":"m","limit":10}' "${BOB[@]}")"
+  case "$g" in *'"path":"ordo/2"'*'"path":"ordo/1"'*'"path":"ordo/3"'*) ok "[$p] public instance P: rows ordered by m";; *) bad "[$p] public instance P: wanted ordo/2,1,3 (m order), got '$g'";; esac
+}
+
 matrix "inproc"
 typed_query_matrix "inproc"
 cap_leg
@@ -364,9 +408,9 @@ if command -v openssl >/dev/null 2>&1; then
 
   code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:one&exec=public&kind=function&lang=text/javascript&$WALL"
   # Two owner-only objects and one public one, all under the same prefix.
-  code "alice seeds vault/1"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
-  code "alice seeds vault/2"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/v1/vault/2"
-  code "alice seeds vault/3"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
+  code "alice seeds vault/1"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
+  code "alice seeds vault/2"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/v1/vault/2"
+  code "alice seeds vault/3"   201 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
 
   qbody "owner's query sees s1"          '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
   qbody "owner's query sees s2"          '"body":"s2"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
@@ -415,6 +459,8 @@ if command -v openssl >/dev/null 2>&1; then
   nbody "bob's prefix=vault/ listing omits vault/1"             '"path":"vault/1"' "${BOB[@]}" "$B/v1?prefix=vault/"
   nbody "bob's prefix=vault/ listing omits vault/2"             '"path":"vault/2"' "${BOB[@]}" "$B/v1?prefix=vault/"
   body  "alice's prefix=vault/ listing shows vault/1"           '"path":"vault/1"' "${A[@]}" "$B/v1?prefix=vault/"
+
+  order_scope_leg "inproc"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"
@@ -423,7 +469,7 @@ matrix "isolation"
 typed_query_matrix "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
-KEYFILE="$DATA/page-token.key"
+KEYFILE="$DATA/store/page-token.key"
 ITOK="$(curl -gs "$B/v1?pageSize=1" | pagetok_of)"
 urlsafe "[worker] a listing token to carry across the key removal" "$ITOK"
 rm -f "$KEYFILE"   # -f: the file does not exist before the fix
@@ -434,12 +480,17 @@ code "[worker] the server still lists (it holds the key in memory)" 200 "$B/v1?p
 code "[worker] and still accepts its own earlier token"             200 "$B/v1?pageSize=1&pageToken=$ITOK"
 KEEP_DATA=1 start_host RESTACT_ISOLATION=process || exit 1
 if [ -f "$KEYFILE" ]; then
-  [ "$(stat -c %s "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"
-  [ "$(stat -c %a "$KEYFILE")" = 600 ] && ok "[worker] with mode 600" || bad "[worker] key file mode is $(stat -c %a "$KEYFILE"), want 600"
+  [ "$(file_size "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"
+  [ "$(file_mode "$KEYFILE")" = 600 ] && ok "[worker] with mode 600" || bad "[worker] key file mode is $(file_mode "$KEYFILE"), want 600"
 else
   bad "[worker] a restart must re-create $KEYFILE"
 fi
 qbody "[worker] after the restart q:one answers again" '"objects"' q:one '{"prefix":"t/rows/","limit":2}'
+
+if command -v openssl >/dev/null 2>&1; then
+  start_host RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" || exit 1
+  order_scope_leg "isolation"
+fi
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

@@ -1,5 +1,5 @@
 // Tests for sync-content.mjs (see CONTRACT.md).
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,7 +17,9 @@ const PAGES = [
   { src: 'docs/http-api.md', slug: 'reference/http-api' },
   { src: 'docs/start/quickstart.md', slug: 'start/quickstart' },
 ];
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+const tmpDirs = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-')); tmpDirs.push(d); return d; };
+after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 const rw = (md, over = {}) =>
   rewriteLinks(md, { srcPath: 'docs/start/quickstart.md', pages: PAGES, repoUrl: REPO, base: '/restactd', root: FIX, ...over });
 

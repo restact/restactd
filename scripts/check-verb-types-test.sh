@@ -56,6 +56,7 @@ declare namespace caller {
   function isAnonymous(): boolean;
 }
 declare function invoke(input: string): string;
+declare function handle(input: string): object | undefined;
 D
   cat > "$t/sdk/python/restact.pyi" <<'P'
 from typing import Optional
@@ -162,6 +163,8 @@ bad "an extra namespace member in the d.ts" "restact.d.ts declares caller.actor"
 mkfix js-global-extra; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare function fetch(u: string): string;
 declare function invoke"
 bad "an extra global in the d.ts" "restact.d.ts declares fetch"
+mkfix js-nohandle; edit "$t/sdk/js/restact.d.ts" "declare function handle(input: string): object | undefined;" ""
+bad "a d.ts that does not document handle" "restact.d.ts does not document handle"
 mkfix js-nofile; rm "$t/sdk/js/restact.d.ts"
 bad "a missing d.ts" "sdk/js/restact.d.ts is missing"
 mkfix js-params; edit "$t/sdk/js/restact.d.ts" "log(message: string): void };" "log(message: string, extra: number): void };"

@@ -184,6 +184,10 @@ impl HostProc {
                 break;
             }
             if Instant::now() > deadline {
+                // Kill and reap this child by its own pid before panicking, so a boot that
+                // never turns healthy leaves no orphan behind (restact#544).
+                let _ = child.kill();
+                let _ = child.wait();
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
                 panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
@@ -225,7 +229,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }
@@ -780,7 +784,7 @@ fn adr0100_m6_get_sse_access_line_is_logged() {
     let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
     assert_eq!(
         host.put_url("/v1/m6sse/1", r#"{"v":"1"}"#),
-        204,
+        201,
         "seed object PUT should succeed"
     );
     assert_eq!(
@@ -815,7 +819,7 @@ fn read_src(rel: &str) -> String {
 /// nonexistent file can't be read at all). Once the implementer creates the
 /// file, the rest of this test starts exercising the actual pin: exactly one
 /// `"RESTACT_WORKER"` literal inside it, and the four PRE-EXISTING reads
-/// (`lib.rs` x2, `wasm_exec.rs` x1, `egress.rs` x1 — today's counts, verified
+/// (`lib.rs` x1, `boot.rs` x1, `wasm_exec.rs` x1, `egress.rs` x1 — today's counts, verified
 /// live in this worktree; the ADR's own line numbers have drifted since it
 /// was written, so this pins occurrence COUNTS per file, not line numbers)
 /// unchanged.
@@ -836,14 +840,17 @@ fn adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read() {
     );
 
     // The four pre-existing reads, unchanged (counts verified live in this
-    // worktree before this file was written: lib.rs=2, wasm_exec.rs=1,
+    // worktree before this file was written: lib.rs=1, boot.rs=1, wasm_exec.rs=1,
     // egress.rs=1 — NOT counting process_exec.rs's unrelated
     // `cmd.env("RESTACT_WORKER", "1")` WRITE, which the brief's D1 citation
     // does not include in "reads").
+    // `run` (lib.rs) and `env_wants_cross_process_locks` (boot.rs) each read it once.
     let lib_count = read_src("src/lib.rs").matches("\"RESTACT_WORKER\"").count();
+    let boot_count = read_src("src/boot.rs").matches("\"RESTACT_WORKER\"").count();
     let wasm_exec_count = read_src("src/wasm_exec.rs").matches("\"RESTACT_WORKER\"").count();
     let egress_count = read_src("src/egress.rs").matches("\"RESTACT_WORKER\"").count();
-    assert_eq!(lib_count, 2, "lib.rs's pre-existing RESTACT_WORKER reads must stay at 2");
+    assert_eq!(lib_count, 1, "lib.rs's `run` keeps one RESTACT_WORKER read");
+    assert_eq!(boot_count, 1, "boot.rs's `env_wants_cross_process_locks` carries the other RESTACT_WORKER read");
     assert_eq!(
         wasm_exec_count, 1,
         "wasm_exec.rs's pre-existing RESTACT_WORKER read must stay at 1"
@@ -851,34 +858,26 @@ fn adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read() {
     assert_eq!(egress_count, 1, "egress.rs's pre-existing RESTACT_WORKER read must stay at 1");
 }
 
-/// The worker-spawn `env_remove` chain's byte window in `process_exec.rs` —
-/// the SAME window T6(ii)'s narrowed exemption (R-B4-4 / review I5) and
-/// T6(iii)'s spelling pin both read, so the exemption enforces exactly the
-/// rule `telemetry.rs`'s own doc comment states ("except process_exec.rs's
-/// worker-spawn env_remove block") rather than the whole file.
-fn process_exec_env_remove_window(text: &str) -> (usize, usize) {
-    let start = text.find(".env_remove(\"RESTACT_ISOLATION\")").unwrap_or_else(|| {
-        panic!("could not locate the worker-spawn env_remove chain in process_exec.rs")
-    });
-    // The chain is a handful of `.env_remove(...)` calls in a row; a
-    // generous fixed window covers it comfortably without depending on an
-    // exact end marker (which the implementer's edit will move anyway).
-    let end = (start + 4000).min(text.len());
-    (start, end)
+/// Byte windows of `process_exec.rs` that exist only in test builds: the `WORKER_NEVER` list the allowlist
+/// tests pin, and the `mod tests` block. Each must sit directly under `#[cfg(test)]`, so no production code
+/// hides in an exempt window.
+fn process_exec_test_only_windows(text: &str) -> Vec<(usize, usize)> {
+    let mut windows = Vec::new();
+    let never = text
+        .find("#[cfg(test)]\nconst WORKER_NEVER")
+        .expect("process_exec.rs must keep a #[cfg(test)] WORKER_NEVER list");
+    let never_end = never + text[never..].find("\n];").expect("WORKER_NEVER has no end") + 3;
+    windows.push((never, never_end));
+    let tests = text
+        .find("#[cfg(test)]\nmod tests {")
+        .expect("process_exec.rs must keep its #[cfg(test)] mod tests");
+    let tests_end = tests + text[tests..].find("\n}\n").expect("mod tests has no closing brace") + 3;
+    windows.push((tests, tests_end));
+    windows
 }
 
-/// T6(ii) — no `OTEL_`-prefixed literal outside `telemetry.rs`, and outside
-/// `process_exec.rs` ONLY inside its worker-spawn `env_remove` window (R-B4-4
-/// / review I5: the exemption used to cover the WHOLE of `process_exec.rs`,
-/// so an `env::var("OTEL_EXPORTER_OTLP_ENDPOINT")` read anywhere else in that
-/// file would have passed this pin — narrowed to the same window T6(iii)
-/// computes, so an offender outside the window reddens this test even
-/// though it's in the "allowed" file).
-/// green by design: baseline (vacuously true today — zero `OTEL_` literals
-/// exist anywhere in `host/src/` yet — but this is a REAL regression pin: it
-/// reddens the moment an OTEL_ name is spelled in a fourth file, e.g. if the
-/// implementer inlines a per-signal endpoint check directly in `lib.rs`
-/// instead of confining it to the facade).
+/// T6(ii) — no `OTEL_`-prefixed literal outside `telemetry.rs`; in `process_exec.rs` only the test-only
+/// windows may name one (the worker's environment is an allowlist, so production code there names none).
 #[test]
 fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
     let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -891,14 +890,14 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
         }
         let text = std::fs::read_to_string(path).unwrap_or_default();
         if rel_str == "process_exec.rs" {
-            let (win_start, win_end) = process_exec_env_remove_window(&text);
+            let windows = process_exec_test_only_windows(&text);
             for (byte_idx, _) in text.match_indices("OTEL_") {
-                if byte_idx >= win_start && byte_idx < win_end {
+                if windows.iter().any(|&(s, e)| byte_idx >= s && byte_idx < e) {
                     continue;
                 }
                 let line_no = text[..byte_idx].matches('\n').count() + 1;
                 let line = text.lines().nth(line_no - 1).unwrap_or("").trim();
-                offenders.push(format!("{rel_str}:{line_no}: {line} (outside the env_remove window)"));
+                offenders.push(format!("{rel_str}:{line_no}: {line} (outside the test-only windows)"));
             }
             return;
         }
@@ -910,42 +909,34 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
     });
     assert!(
         offenders.is_empty(),
-        "an `OTEL_`-prefixed literal appeared outside telemetry.rs, or outside \
-         process_exec.rs's env_remove window (ADR-0100 D1 pin (ii), narrowed by I5): {offenders:?}"
+        "an `OTEL_`-prefixed literal appeared outside telemetry.rs, or in process_exec.rs outside its \
+         test-only code (ADR-0100 D1 pin (ii)): {offenders:?}"
     );
 }
 
-/// T6(iii) — `process_exec.rs`'s `env_remove` chain gains all NINE OTEL
-/// spellings (the union of ADR-0100 D9's
-/// text and the B.4 brief): the base endpoint and its three per-signal
-/// spellings, `OTEL_EXPORTER_OTLP_HEADERS` and ITS three per-signal
-/// spellings (headers may carry credentials, so they matter most), and
-/// `OTEL_SDK_DISABLED`. The worker never exports through the single
-/// accessor anyway; this is defence in depth and credential hygiene.
-/// RED today: process_exec.rs's env_remove chain names none of these.
+/// T6(iii) — no `OTEL_*` spelling the parent holds reaches a worker. The behaviour is proved by the unit test
+/// `no_otel_spelling_the_parent_holds_reaches_a_worker` (it runs the real command builder against
+/// `/usr/bin/env` with all nine spellings set); this pin keeps that test in place and the builder on an
+/// empty environment, so a switch back to inheritance cannot pass quietly.
 #[test]
-fn adr0100_t6iii_process_exec_env_removes_nine_otel_spellings() {
+fn adr0100_t6iii_worker_spawn_allowlist_keeps_otel_out() {
     let text = read_src("src/process_exec.rs");
-    let (block_start, window_end) = process_exec_env_remove_window(&text);
-    let block = &text[block_start..window_end];
-
-    let required = [
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_HEADERS",
-        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-        "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-        "OTEL_SDK_DISABLED",
-    ];
-    let missing: Vec<&str> =
-        required.iter().copied().filter(|name| !block.contains(name)).collect();
     assert!(
-        missing.is_empty(),
-        "process_exec.rs's worker-spawn env_remove chain is missing these OTEL spellings: \
-         {missing:?} (ADR-0100 D9 \"env_remove extension\")"
+        text.contains("#[test]\n    fn no_otel_spelling_the_parent_holds_reaches_a_worker()"),
+        "the process_exec.rs unit test that proves no OTEL spelling reaches a worker is gone"
+    );
+    let start = text
+        .find("fn worker_command_from(")
+        .expect("process_exec.rs must keep `worker_command_from`");
+    let body: String = text[start..(start + 3000).min(text.len())]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        body.contains("env_clear()"),
+        "the worker command must start from `env_clear()`; an inherited environment would carry OTEL \
+         endpoints and credential headers into the worker (ADR-0100 D9)"
     );
 }
 

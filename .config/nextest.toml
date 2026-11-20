@@ -1,0 +1,36 @@
+# cargo-nextest config for restactd's integration binaries (scripts/ci/host-tests.sh, #874).
+# nextest runs each test in its own process and overlaps binaries, so the cargo `--test-threads`
+# pins in scripts/ci/thread-pins.sh become test groups here. host-tests.sh fails (exit 2) when the
+# `binary(=...)` filters below (profile.default, which every profile inherits) differ from SERIAL / FOUR / FIXED_PORT in that file: edit both.
+
+[profile.ci]
+fail-fast = false
+# One per CPU, as cargo test ran each binary. The first ready run's 3 left the
+# 804 integration tests at 303 s, slower than the old sequential run's ~250 s.
+test-threads = "num-cpus"
+# Warn at 120 s; kill after 600 s. The slowest whole binary is audit_ancestry_392 at ~68 s, so no
+# single test comes near it; the cap only stops a hung test from eating the job's 6 h.
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[profile.ci.junit]
+path = "junit.xml"
+
+[test-groups]
+# Cargo's --test-threads=1: tests that read process-level stderr or re-exec the binary never overlap.
+serial = { max-threads = 1 }
+# Cargo's --test-threads=4: the ADR-0100 B.6 binaries (each test boots its own host on port 0).
+four = { max-threads = 4 }
+# Tests that bind fixed ports (boot_refusals_568_555 uses 9300-9303) and relied on an in-process mutex.
+fixed-port = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(=adr0109_delegation_nosign) | binary(=adr0100_guestlog_accesslog) | binary(=adr0109_delegation_frames_worker) | binary(=adr0109_actor_native) | binary(=native_identity_real_accessors)"
+test-group = "serial"
+
+[[profile.default.overrides]]
+filter = "binary(=adr0100_b6_c7b_final_sites) | binary(=adr0100_b6_c7a_secrets_bootstrap) | binary(=adr0100_b6_sec_log_hygiene) | binary(=adr0100_b6_c1_registrations_events) | binary(=adr0100_b6_c2_store_pg) | binary(=adr0100_b6_c5_wasm_guest) | binary(=adr0100_b6_c6_lib_boot) | binary(=adr0100_b6_c34_mgmt_invoke_egress_llm) | binary(=adr0100_span_stderr_unchanged) | binary(=adr0100_telemetry_boot)"
+test-group = "four"
+
+[[profile.default.overrides]]
+filter = "binary(=boot_refusals_568_555)"
+test-group = "fixed-port"

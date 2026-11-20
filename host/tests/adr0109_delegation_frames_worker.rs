@@ -61,7 +61,8 @@ fn b64(b: &[u8]) -> String {
 
 fn mint(sub: &str) -> String {
     let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let p = b64(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#).as_bytes());
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    let p = b64(format!(r#"{{"sub":"{sub}","exp":{exp}}}"#).as_bytes());
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{h}.{p}").as_bytes());
     format!("{h}.{p}.{}", b64(&mac.finalize().into_bytes()))
@@ -161,11 +162,11 @@ fn run(process: bool) {
         let (s, b) = call("PUT", &format!("/v1/{o}"), &jh(&at), r#"{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
         assert!(s == 201 || s == 204 || s == 200, "create {o}: {s} {b}");
     }
-    // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+    // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call("POST", &format!("/v1/modules?verb={act}:run&lang=text/javascript&wall_ms=30000&kind=action&exec=public"), &js(&at), &writer(&tgt));
     assert!(s == 200 || s == 201, "deploy act: {s} {b}");
     let hook = format!(r#"function invoke(i){{ obj.setAt("{mark}","ev",String(i)); return "ok"; }}"#);
-    // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+    // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call("POST", &format!("/v1/modules?verb={tgt}:onChange&lang=text/javascript&wall_ms=30000&kind=action"), &js(&at), &hook);
     assert!(s == 200 || s == 201, "deploy hook: {s} {b}");
     let prov = |obj: &str| -> serde_json::Value {
@@ -206,7 +207,7 @@ fn run(process: bool) {
     assert!(ev.contains("actor") && ev.contains(&bob), "[{tag}] the hook's event payload carries the actor: {ev}");
 
     // 4. the stamp: bob deploys an elevated writer under delegation; bob's OWN bearer runs it.
-    // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+    // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call("POST", &format!("/v1/modules?verb={st}:run&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"), &js(&dt), &writer(&tgt));
     assert!(s == 200 || s == 201, "[{tag}] delegated elevated deploy: {s} {b}");
     let (s, b) = call("POST", &format!("/v1/{st}:run"), &jh(&bt), "{}");

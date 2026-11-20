@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::coordinator::Coordinator;
 use crate::executors::ReownVerbOutcome;
+use crate::replay_floor::MarkSource;
 use crate::store::{DeploymentRecord, Store};
 use crate::wasm_exec::DeployError;
 
@@ -48,7 +49,7 @@ pub(crate) fn check_pair(from: &str, to: &str) -> Result<(), String> {
 /// verb segment), an `@` reserved topic, a `.` or `..` or an empty segment, or anything at or under the
 /// reserved delegation paths.
 pub(crate) fn is_object_path(p: &str) -> bool {
-    if p.is_empty() || p.contains(':') {
+    if p.is_empty() || p.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES || p.contains(':') {
         return false;
     }
     if crate::grants::is_reserved_object_path(p) {
@@ -129,7 +130,7 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     }
     // Fetch the code blob BEFORE the write: once the record says `to`, a failure here would
     // leave the store and a registry disagreeing.
-    let blob = match store.get_blob(&rec.sha256) {
+    let blob = match crate::store::read_blob(store, &rec.sha256, crate::store::BlobClass::Component) {
         Ok(Some(b)) => b,
         Ok(None) => return RecordMove::Refused(DeployError::Io("code blob missing".into())),
         Err(e) => return RecordMove::Refused(DeployError::Io(format!("could not read the code blob: {e}"))),
@@ -143,6 +144,7 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     // and the hook is paused); keeping it would leave a `boundVia` naming `from`'s actor on
     // `to`'s verb.
     rec.delegation.stamp = None;
+    crate::http_verb::stamp_record(&mut rec);
     // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
     // commit and then error, e.g. a lost COMMIT ack).
     if let Err(e) = store.put_deployment(&rec) {
@@ -154,7 +156,8 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
 /// The ONLY object owner write in the host. Takes the object's lock, reloads, re-checks
 /// `$owner == from`, sets `$owner := to`, stamps the provenance with `updated_by` (no actor) and
 /// writes. `Ok(true)` when it moved the object, `Ok(false)` when the owner changed under the lock,
-/// `Err` with the failure text otherwise.
+/// `Err` with the failure text otherwise. The write also records the replay floor from `mark` (ADR-0158
+/// D1(b)): the owner matcher now means someone else, so no earlier event is replayed.
 pub(crate) fn move_object_owner(
     store: &dyn Store,
     coordinator: &dyn Coordinator,
@@ -162,6 +165,7 @@ pub(crate) fn move_object_owner(
     from: &str,
     to: &str,
     updated_by: &str,
+    mark: &MarkSource<'_>,
 ) -> Result<bool, String> {
     let mut moved = false;
     let mut failure: Option<String> = None;
@@ -177,6 +181,15 @@ pub(crate) fn move_object_owner(
         // ADR-0111 D8 item 7 / ADR-0109 D10: an object reown is a committed `$owner` mutation,
         // so `updated.subject` is the operator and there is no `actor`.
         crate::provenance::stamp(&mut fresh, Some(updated_by), None, false);
+        // Read inside the lock, just before the write, so no event published before the move sits above it.
+        match mark.current() {
+            Ok(Some(m)) => crate::replay_floor::stamp(&mut fresh, &m),
+            Ok(None) => {}
+            Err(e) => {
+                failure = Some(e.clone());
+                return Err(crate::wasm_exec::InvokeError::Trap(e));
+            }
+        }
         match store.put_attrs_owner_move(path, &fresh) {
             Ok(()) => {
                 moved = true;
@@ -216,6 +229,10 @@ pub(crate) struct Env<'a> {
     pub(crate) secrets_mount: Option<&'a str>,
     /// Who the object provenance names: the HTTP operator, or `restactd:reown` (ADR-0131 D6).
     pub(crate) updated_by: &'a str,
+    /// Take the coupled anchor object's lock around each verb move (coupled binding; #1169).
+    pub(crate) lock_anchors: bool,
+    /// Where an object move's replay-floor mark comes from (ADR-0158 D3).
+    pub(crate) mark: MarkSource<'a>,
 }
 
 /// One committed item (on a dry run, one selected item).
@@ -294,8 +311,10 @@ pub(crate) fn run(
             ReownVerbOutcome::for_record(&rec)
         } else {
             // The same per-verb critical section as `POST /v1/modules` and every verb-management
-            // write (ADR-0108 D11).
-            let moved = crate::management::with_verb_key(&rec.route, || env.verbs.move_verb(&rec.route, &req.from, &req.to));
+            // write (ADR-0108 D11): the coupled anchor object's lock first (as deploy does), then the verb key (#1169).
+            let anchor = crate::registry::concrete_ancestor(&rec.route).filter(|_| env.lock_anchors);
+            let moved = crate::management::verb_section(env.coordinator, None, anchor.as_deref().as_slice(), &rec.route, || env.verbs.move_verb(&rec.route, &req.from, &req.to))
+                .map_err(|e| format!("verb '{}' lock unavailable: {e:?}", escape_field(&rec.route)))?;
             match moved {
                 None => continue,
                 Some(Ok(o)) => o,
@@ -330,7 +349,7 @@ pub(crate) fn run(
             on_item(Item::Object { path: &p })?;
             continue;
         }
-        let moved = move_object_owner(env.store, env.coordinator, &p, &req.from, &req.to, env.updated_by)
+        let moved = move_object_owner(env.store, env.coordinator, &p, &req.from, &req.to, env.updated_by, &env.mark)
             .map_err(|why| format!("object '{}' was not moved: {}", escape_field(&p), escape_field(&why)))?;
         if moved {
             prog.objects += 1;

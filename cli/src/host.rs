@@ -95,6 +95,24 @@ pub fn http_client_for(
             RedirectDecision::Error(e) => attempt.error(e),
         }
     });
+    client_with_policy(target, timeout, policy)
+}
+
+/// [`http_client_for`] that follows no redirect. A verb can choose a 3xx and its `Location`, so
+/// a request carrying the caller's bearer or a body must not be replayed there; the 3xx reaches
+/// the caller as the answer.
+pub fn http_client_no_redirect(
+    target: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Client> {
+    client_with_policy(target, timeout, reqwest::redirect::Policy::none())
+}
+
+fn client_with_policy(
+    target: Option<&str>,
+    timeout: Duration,
+    policy: reqwest::redirect::Policy,
+) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
@@ -126,6 +144,10 @@ fn client_tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
     Ok(cfg)
 }
 
+/// Below the host's 75 s keep-alive idle close and an AWS ALB's 60 s client idle timeout, so a
+/// pooled connection is dropped before the other side can close it under a reused request.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+
 /// Builds a client from `b`, with its own preconfigured rustls config (see [`client_tls_config`]).
 /// TLS options already set on `b` (`min_tls_version`, `tls_sni`, `add_root_certificate`, `danger_*`)
 /// are ignored: the client always uses that preconfigured config.
@@ -142,16 +164,19 @@ pub fn build_client(b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<re
         }
     };
     let tls = client_tls_config(https).map_err(fail)?;
-    b.tls_backend_preconfigured(tls).build().map_err(|e| {
-        let mut chain = e.to_string();
-        let mut src = std::error::Error::source(&e);
-        while let Some(s) = src {
-            chain.push_str(": ");
-            chain.push_str(&s.to_string());
-            src = s.source();
-        }
-        fail(chain)
-    })
+    b.pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
+        .tls_backend_preconfigured(tls)
+        .build()
+        .map_err(|e| {
+            let mut chain = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain.push_str(": ");
+                chain.push_str(&s.to_string());
+                src = s.source();
+            }
+            fail(chain)
+        })
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error
@@ -174,11 +199,119 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
+/// The most body bytes read from any non-success answer: enough for any real problem
+/// document, small enough that a proxy's error page cannot balloon an error.
+pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
+
+/// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
+/// the demo verbs, the site and both runners served when measured.
+pub const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
+
+/// The most bytes `HostClient::execute` buffers from a 2xx body unless the caller sets its own
+/// bound with `HostCall::with_max_body`; the bridge's data paths pass `RESTACT_MCP_MAX_BLOB_BYTES`.
+pub const DEFAULT_SUCCESS_BODY_CAP: usize = 25 * 1024 * 1024;
+
+/// A 2xx body longer than the cap the caller set; the body was not buffered past it.
+#[derive(Debug)]
+pub struct BodyTooLarge {
+    pub cap: usize,
+}
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the response body is larger than {} bytes", self.cap)
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
+/// Read a response body, stopping once `cap` bytes are held; the rest of the stream is never
+/// read, so a host that streams forever (or never closes) cannot make the client buffer or
+/// wait without bound. Returns at most `cap` bytes (exactly `cap` when the body is longer);
+/// callers that must tell "fits" from "over" ask for `cap + 1`.
+async fn read_capped(
+    response: &mut reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, reqwest::Error> {
+    let mut body: Vec<u8> = Vec::new();
+    while body.len() < cap {
+        let Some(chunk) = response.chunk().await? else { break };
+        let room = cap - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok(body);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// A discovery document longer than `DISCOVERY_BODY_CAP`.
+#[derive(Debug)]
+pub struct DiscoveryTooLarge {
+    pub cap: usize,
+}
+
+impl std::fmt::Display for DiscoveryTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "discovery document exceeds {} bytes", self.cap)
+    }
+}
+
+impl std::error::Error for DiscoveryTooLarge {}
+
+/// Discovery answered with a non-success HTTP status. A typed error (not message text) so a
+/// caller can tell "the host answered" from "no answer at all" and render the answer, e.g. as
+/// a problem tool error. `body` is the raw response, capped at `PROBLEM_BODY_CAP`
+/// bytes so a problem document can be parsed whole; only the display text is cut to
+/// `SYNTHESIZED_DETAIL_LIMIT` characters.
+#[derive(Debug)]
+pub struct DiscoveryHttpFailure {
+    pub status: reqwest::StatusCode,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl DiscoveryHttpFailure {
+    /// The body as text, cut to `SYNTHESIZED_DETAIL_LIMIT` characters for a message.
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect()
+    }
+}
+
+impl std::fmt::Display for DiscoveryHttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "discovery failed: HTTP {} body={}", self.status, self.body_text())
+    }
+}
+
+impl std::error::Error for DiscoveryHttpFailure {}
+
+/// The `calls` query value: each entry percent-encoded on its own (an inner `,` becomes `%2C`)
+/// and the entries joined by a raw `,`, which is how the host splits the list (ADR-0043).
+pub fn encode_calls<I, S>(entries: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = String::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&crate::cmdargs::query_component(entry.as_ref()));
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct HostClient {
     base_url: String,
     bearer: Option<String>,
+    /// Follows no redirect: every request that can carry the bearer or a body.
     client: reqwest::Client,
+    /// Follows [`redirect_decision`]: only a discovery request that carries no bearer.
+    redirecting: reqwest::Client,
     timeout: Duration,
 }
 
@@ -193,15 +326,59 @@ pub enum Invocation {
         status: u16,
         body: Value,
         // True iff the raw response bytes actually parsed as JSON; false when `body`
-        // is the synthesized `$raw` fallback below. Callers of `invoke` can ignore this
+        // is the synthesized `$raw` fallback below (or `null` for a non-UTF-8 body). Callers of `invoke` can ignore this
         // via `..`; it exists for callers of `read_object`, which need to know whether
         // the object read genuinely produced JSON before deciding how to present it.
         is_json: bool,
         /// The response's `ETag` header, verbatim (quotes included), when the host sent one.
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
+        /// The `Restact-Warning` members this client knows.
+        warnings: Vec<crate::warning::AccessorReadBoundary>,
+        /// The response body exactly as received; `body` is `null` for a non-JSON, non-UTF-8 body.
+        bytes: Vec<u8>,
+        /// The response's `Content-Type` header, verbatim, when the host sent one.
+        content_type: Option<String>,
+        /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
+        location: Option<String>,
     },
     Problem(Problem),
+}
+
+/// What an unauthenticated `OPTIONS /v1/<route>` says about a verb route. Discovery lists a
+/// verb only to a caller who may read or invoke it, so a route missing from a caller's
+/// listing may still be deployed; `OPTIONS` is the one probe that confirms a route by name
+/// without a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteProbe {
+    /// `200`/`204`: a verb is deployed there. `kind` comes from `Allow` (`GET` is a
+    /// function, `POST` an action) and is `None` when `Allow` is absent or names neither
+    /// (or both), so the caller must not guess a method.
+    Deployed { kind: Option<VerbKind> },
+    /// `404`: nothing is deployed at the route.
+    NotDeployed,
+    /// Any other answer (`405`, `501`, a transport failure's absence of a status): the host
+    /// does not offer this probe, so nothing is known.
+    Unknown,
+}
+
+/// The meaning of an `OPTIONS /v1/<route>` answer: `status` and the joined `Allow` header
+/// values. A 404 is the only "not deployed"; a 200 or 204 with exactly one of GET or POST names
+/// the kind; anything else is unknown. Shared by the bridge's client and the command line's.
+pub fn classify_route_probe(status: u16, allow: &str) -> RouteProbe {
+    if status == 404 {
+        return RouteProbe::NotDeployed;
+    }
+    if status != 200 && status != 204 {
+        return RouteProbe::Unknown;
+    }
+    let has = |m: &str| allow.split(',').any(|t| t.trim().eq_ignore_ascii_case(m));
+    let kind = match (has("GET"), has("POST")) {
+        (true, false) => Some(VerbKind::Function),
+        (false, true) => Some(VerbKind::Action),
+        _ => None,
+    };
+    RouteProbe::Deployed { kind }
 }
 
 /// The outcome of a bounded source read (`HostClient::verb_get_code`).
@@ -230,7 +407,8 @@ impl HostClient {
         bearer: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<HostClient> {
-        let client = http_client_for(Some(url), timeout)?;
+        let client = http_client_no_redirect(Some(url), timeout)?;
+        let redirecting = http_client_for(Some(url), timeout)?;
         // The base is the parsed (canonical) spelling when the text parses, so the URL requests
         // go to is the one the proxy decision was made on.
         let base = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
@@ -238,8 +416,14 @@ impl HostClient {
             base_url: base.trim_end_matches('/').to_string(),
             bearer,
             client,
+            redirecting,
             timeout,
         })
+    }
+
+    /// The whole-request deadline this client was built with.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// `GET {base}/.well-known/restact` — the discovery manifest this client builds
@@ -251,26 +435,66 @@ impl HostClient {
     /// directly rather than reading `self.bearer`.
     async fn discover(&self, bearer: Option<&str>) -> anyhow::Result<DiscoveryDoc> {
         let url = format!("{}/.well-known/restact", self.base_url);
-        let mut request = self.client.get(&url);
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.map_err(|err| self.classify(err))?;
+        // Only a request without the bearer may follow a redirect.
+        let request = match bearer {
+            Some(token) => self.client.get(&url).bearer_auth(token),
+            None => self.redirecting.get(&url),
+        };
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if status.is_redirection() {
+            let body = self.redirect_note(location.as_deref()).into_bytes();
+            return Err(DiscoveryHttpFailure { status, content_type: None, body }.into());
+        }
         if !status.is_success() {
-            // Truncated to the same limit `problem::Problem::synthesize` uses for a
-            // non-problem+json error body — a misbehaving/non-conformant host
-            // returning a huge error page (some proxy's default 500 HTML, say)
-            // shouldn't get relayed whole into this `anyhow::Error`'s message.
-            let body: String = String::from_utf8_lossy(&bytes)
-                .chars()
-                .take(SYNTHESIZED_DETAIL_LIMIT)
-                .collect();
-            anyhow::bail!("discovery failed: HTTP {status} body={body}");
+            // The raw body, size-capped: a problem document must parse whole (a long
+            // `detail` must not cost it its `restact_code`); only the message text is cut.
+            let body = read_capped(&mut response, PROBLEM_BODY_CAP)
+                .await
+                .map_err(|err| self.classify(err))?;
+            return Err(DiscoveryHttpFailure { status, content_type, body }.into());
+        }
+        let bytes = read_capped(&mut response, DISCOVERY_BODY_CAP + 1)
+            .await
+            .map_err(|err| self.classify(err))?;
+        if bytes.len() > DISCOVERY_BODY_CAP {
+            return Err(DiscoveryTooLarge { cap: DISCOVERY_BODY_CAP }.into());
         }
         let doc: DiscoveryDoc = serde_json::from_slice(&bytes)?;
         Ok(doc)
+    }
+
+    /// The text for a redirect that was not followed. An `https` target from an `http` base keeps
+    /// the "configure the https URL" advice, since an `http` client trusts no certificates.
+    fn redirect_note(&self, location: Option<&str>) -> String {
+        let Some(location) = location else {
+            return "the host sent a redirect without a Location; it was not followed".into();
+        };
+        let to_https = reqwest::Url::parse(&self.base_url)
+            .ok()
+            .zip(reqwest::Url::parse(location).ok())
+            .filter(|(from, to)| from.scheme() == "http" && to.scheme() == "https");
+        match to_https {
+            Some((_, to)) => format!(
+                "the host redirects to {}; configure the https URL (an http target trusts no \
+                 certificates)",
+                to.origin().ascii_serialization()
+            ),
+            None => {
+                let l: String = location.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
+                format!("the host redirected to Location: {l}; the redirect was not followed")
+            }
+        }
     }
 
     /// Invoke one verb, following the normative REST:ACT method mapping (draft
@@ -433,9 +657,9 @@ impl HostClient {
     /// [&produces=<media>]` — deploy a NEW route (management surface bridging
     /// `deploy_verb`; draft §Addressing). `verb` is REST:ACT's own query parameter name
     /// for the target route (distinct from `VerbDescriptor.name`). Query values can
-    /// contain `:`/`/` (the route) or `/` (media types), so these go through reqwest's
-    /// `.query()` — which percent-encodes via `serde_urlencoded` — rather than raw
-    /// string interpolation, same posture as `list_objects`'s `pageToken`. The
+    /// contain `:`/`/` (the route) or `/` (media types), so they are percent-encoded rather
+    /// than interpolated, same posture as `list_objects`'s `pageToken`; `calls` is appended
+    /// with each entry encoded on its own and the entries joined by a raw `,` (ADR-0043). The
     /// `Content-Type` header carries `language` too (matching `put_code` and
     /// `scripts/lib.sh deploy_js`'s existing convention) even though the host reads the
     /// media type from `lang=`, so the request stays truthful about its own body.
@@ -451,22 +675,37 @@ impl HostClient {
         produces: Option<&str>,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/modules", self.base_url);
-        let mut params: Vec<(&str, &str)> =
-            vec![("verb", route), ("kind", kind), ("lang", language)];
+        let mut params: Vec<(String, String)> = vec![
+            ("verb".into(), route.into()),
+            ("kind".into(), kind.into()),
+            ("lang".into(), language.into()),
+        ];
         if let Some(calls) = calls {
-            params.push(("calls", calls));
+            params.push(("calls".into(), encode_calls(calls.split(','))));
         }
         if let Some(produces) = produces {
-            params.push(("produces", produces));
+            params.push(("produces".into(), produces.into()));
         }
         let request = self
             .client
-            .post(&url)
-            .query(&params)
+            .post(self.module_url(&params)?)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
+    }
+
+    /// The `POST /v1/modules` URL with `params` as its query, built once so the length check
+    /// and the request use the same bytes. A `calls` value is already `encode_calls` output and is
+    /// appended as is: the host splits it on a raw comma before it decodes (ADR-0043).
+    fn module_url(&self, params: &[(String, String)]) -> anyhow::Result<reqwest::Url> {
+        let (calls, rest): (Vec<_>, Vec<_>) = params.iter().partition(|(k, _)| k == "calls");
+        let mut url =
+            reqwest::Url::parse_with_params(&format!("{}/v1/modules", self.base_url), rest)?;
+        if let Some((_, calls)) = calls.last() {
+            let q = url.query().map_or(String::new(), |q| format!("{q}&"));
+            url.set_query(Some(&format!("{q}calls={calls}")));
+        }
+        Ok(url)
     }
 
     /// `POST {base}/v1/modules?<params>` with an explicit query (the deploy), which
@@ -479,11 +718,10 @@ impl HostClient {
         source: &str,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/modules", self.base_url);
+        let url = self.module_url(params)?;
         let request = self
             .client
-            .post(&url)
-            .query(params)
+            .post(url)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
@@ -509,6 +747,26 @@ impl HostClient {
             Some(facet) => format!("{}/v1/{route}/{facet}", self.base_url),
             None => format!("{}/v1/{route}", self.base_url),
         })
+    }
+
+    /// `OPTIONS {base}/v1/<route>` sent WITHOUT a credential (a credential is never needed to
+    /// confirm a route, and a refused one would turn a probe into an authentication test).
+    pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
+        let url = self.verb_url(route, None)?;
+        let response = self
+            .client
+            .request(reqwest::Method::OPTIONS, &url)
+            .send()
+            .await
+            .map_err(|err| self.classify(err))?;
+        let allow = response
+            .headers()
+            .get_all(reqwest::header::ALLOW)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(classify_route_probe(response.status().as_u16(), &allow))
     }
 
     /// `GET {base}/v1/<route>/<facet>` for a readable verb facet (`meta`, `history`,
@@ -550,12 +808,24 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
-            bytes.extend_from_slice(&chunk);
-            if status.is_success() && bytes.len() > max_bytes {
-                return Ok(CodeReply::TooLarge { etag });
-            }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let bytes = read_capped(&mut response, cap)
+            .await
+            .map_err(|err| self.classify(err))?;
+        if status.is_success() && bytes.len() > max_bytes {
+            return Ok(CodeReply::TooLarge { etag });
+        }
+        if status.is_redirection() {
+            return Ok(CodeReply::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )));
         }
         if !status.is_success() {
             return Ok(CodeReply::Problem(Problem::from_http(
@@ -597,6 +867,7 @@ impl HostClient {
             host: self,
             bearer: bearer.or(self.bearer.as_deref()),
             options: RequestOptions::default(),
+            max_body: DEFAULT_SUCCESS_BODY_CAP,
         }
     }
 
@@ -635,7 +906,7 @@ impl HostClient {
             request = request.header("Idempotency-Key", key);
         }
 
-        let response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
             .headers()
@@ -647,7 +918,41 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
+        let warnings = crate::warning::parse_restact_warnings(
+            response
+                .headers()
+                .get_all("restact-warning")
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        // Both reads are bounded: a success body at the caller's cap (one byte more proves it
+        // is over), a problem body at PROBLEM_BODY_CAP.
+        let mut truncated = false;
+        let bytes = if status.is_success() {
+            if response.content_length().is_some_and(|len| len > ctx.max_body as u64) {
+                return Err(anyhow::Error::new(BodyTooLarge { cap: ctx.max_body }));
+            }
+            let bytes = read_capped(&mut response, ctx.max_body.saturating_add(1))
+                .await
+                .map_err(|err| self.classify(err))?;
+            if bytes.len() > ctx.max_body {
+                return Err(anyhow::Error::new(BodyTooLarge { cap: ctx.max_body }));
+            }
+            bytes
+        } else {
+            // One byte more than the cap proves a cut, so the answer can say so.
+            let mut b = read_capped(&mut response, PROBLEM_BODY_CAP + 1)
+                .await
+                .map_err(|err| self.classify(err))?;
+            truncated = b.len() > PROBLEM_BODY_CAP;
+            b.truncate(PROBLEM_BODY_CAP);
+            b
+        };
 
         if status.is_success() {
             // A 2xx body that isn't JSON is tolerated, not an error (draft doesn't
@@ -655,22 +960,34 @@ impl HostClient {
             // any media type). Wrap it under `$raw` rather than failing so the caller
             // still gets *something* structured back; `$raw` is namespaced with `$`
             // because REST:ACT reserves that prefix for system fields (ADR-0020), so it
-            // can never collide with a real verb output field.
+            // can never collide with a real verb output field. Only UTF-8 text is copied
+            // into it: a binary body is read from `bytes`, never from a lossy string.
             let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
             let is_json = parsed.is_ok();
-            let body = parsed.unwrap_or_else(|_| json!({"$raw": String::from_utf8_lossy(&bytes)}));
+            let body = parsed.unwrap_or_else(|_| match std::str::from_utf8(&bytes) {
+                Ok(text) => json!({"$raw": text}),
+                Err(_) => Value::Null,
+            });
             Ok(Invocation::Ok {
                 status: status.as_u16(),
                 body,
                 is_json,
                 etag,
+                warnings,
+                bytes,
+                content_type,
+                location,
             })
-        } else {
-            Ok(Invocation::Problem(Problem::from_http(
+        } else if status.is_redirection() {
+            Ok(Invocation::Problem(Problem::redirect(
                 status.as_u16(),
+                location.as_deref(),
                 content_type.as_deref(),
-                &bytes,
             )))
+        } else {
+            let mut p = Problem::from_http(status.as_u16(), content_type.as_deref(), &bytes);
+            p.body_truncated = truncated;
+            Ok(Invocation::Problem(p))
         }
     }
 }
@@ -750,6 +1067,7 @@ pub struct HostCall<'a> {
     host: &'a HostClient,
     bearer: Option<&'a str>,
     options: RequestOptions,
+    max_body: usize,
 }
 
 /// What a private `HostClient` method needs per request: the resolved bearer plus the
@@ -757,12 +1075,20 @@ pub struct HostCall<'a> {
 struct CallCtx<'a> {
     bearer: Option<&'a str>,
     options: &'a RequestOptions,
+    /// The most bytes of a 2xx body to buffer.
+    max_body: usize,
 }
 
 impl<'a> HostCall<'a> {
     /// Attach request options to every request this view sends (except discovery).
     pub fn with_options(mut self, options: RequestOptions) -> HostCall<'a> {
         self.options = options;
+        self
+    }
+
+    /// Bound the 2xx body this view buffers; a longer one fails with `BodyTooLarge`.
+    pub fn with_max_body(mut self, max_body: usize) -> HostCall<'a> {
+        self.max_body = max_body;
         self
     }
 
@@ -780,11 +1106,21 @@ impl<'a> HostCall<'a> {
         CallCtx {
             bearer: self.bearer,
             options: &self.options,
+            max_body: self.max_body,
         }
     }
 }
 
 impl HostCall<'_> {
+    pub fn base_url(&self) -> &str {
+        self.host.base_url()
+    }
+
+    /// The bearer this call sends: the per-request override, else the host's own.
+    pub fn bearer(&self) -> Option<&str> {
+        self.bearer
+    }
+
     pub async fn discover(&self) -> anyhow::Result<DiscoveryDoc> {
         self.host.discover(self.bearer).await
     }
@@ -796,6 +1132,11 @@ impl HostCall<'_> {
         input: Option<&Value>,
     ) -> anyhow::Result<Invocation> {
         self.host.invoke(route, kind, input, &self.ctx()).await
+    }
+
+    /// See [`RouteProbe`]: an unauthenticated `OPTIONS` on the route.
+    pub async fn route_probe(&self, route: &str) -> anyhow::Result<RouteProbe> {
+        self.host.route_probe(route).await
     }
 
     pub async fn read_object(&self, path_and_query: &str) -> anyhow::Result<Invocation> {
@@ -859,6 +1200,20 @@ impl HostCall<'_> {
             .await
     }
 
+    /// The refusal for a deploy whose `POST /v1/modules` request would exceed the request-target
+    /// limit; it measures the same URL `post_module_params` sends.
+    pub fn check_module_target(
+        &self,
+        params: &[(String, String)],
+    ) -> Result<(), crate::cmdargs::TargetTooLong> {
+        let Ok(url) = self.host.module_url(params) else {
+            return Ok(());
+        };
+        let full = url.as_str();
+        let target = &full[url.origin().ascii_serialization().len().min(full.len())..];
+        crate::cmdargs::check_request_url(&full[..full.len() - target.len()], target)
+    }
+
     pub async fn post_module_params(
         &self,
         params: &[(String, String)],
@@ -884,6 +1239,7 @@ impl HostCall<'_> {
         let ctx = CallCtx {
             bearer: self.bearer,
             options: &options,
+            max_body: self.max_body,
         };
         self.host
             .post_module_params(params, language, source, &ctx)
@@ -930,6 +1286,37 @@ impl HostCall<'_> {
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
         self.host.delete_object(path, &self.ctx()).await
+    }
+
+    /// Follow the operation a 202 started: `location` (a URI reference, resolved against
+    /// `request_url`) wins, else the `name` member joined to the base as text so a path prefix
+    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to the base's origin.
+    pub async fn follow_operation(
+        &self,
+        request_url: &str,
+        location: Option<&str>,
+        started: &Value,
+    ) -> anyhow::Result<Invocation> {
+        let url = match location {
+            Some(loc) => reqwest::Url::parse(request_url)?.join(loc)?,
+            None => {
+                let name = started
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| n.starts_with("operations/") && !n.contains(['?', '#', '\\']))
+                    .filter(|n| n.split('/').all(|s| s != ".." && s != "."))
+                    .ok_or_else(|| anyhow::anyhow!("the reply names no operation (no Location, no `name`)"))?;
+                let url = reqwest::Url::parse(&format!("{}/{name}", self.host.base_url))?;
+                // The parser folds `%2e%2e` and tab-split dots into dot segments; the result must still sit under the base.
+                let prefix = format!("{}/operations/", reqwest::Url::parse(&self.host.base_url)?.path().trim_end_matches('/'));
+                anyhow::ensure!(url.path().starts_with(&prefix), "operation name {name:?} leaves {prefix}");
+                url
+            }
+        };
+        let home = reqwest::Url::parse(&self.host.base_url)?;
+        let bearer = if url.origin() == home.origin() { self.bearer } else { None };
+        let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body };
+        self.host.execute(self.host.client.get(url), &ctx).await
     }
 
     /// A request to a registrations/operations path; see
@@ -1002,6 +1389,7 @@ impl HostCall<'_> {
         };
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let etag = header(reqwest::header::ETAG);
+        let location = header(reqwest::header::LOCATION);
         if status.is_success()
             && response
                 .content_length()
@@ -1009,17 +1397,19 @@ impl HostCall<'_> {
         {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let bytes = read_capped(&mut response, cap)
             .await
-            .map_err(|err| self.host.classify(err))?
-        {
-            // A problem body is small by contract; the cap guards the success body.
-            if status.is_success() && bytes.len() + chunk.len() > max_bytes {
-                return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
-            }
-            bytes.extend_from_slice(&chunk);
+            .map_err(|err| self.host.classify(err))?;
+        if status.is_success() && bytes.len() > max_bytes {
+            return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
+        }
+        if status.is_redirection() {
+            return Ok(BlobFetch::Problem(Problem::redirect(
+                status.as_u16(),
+                location.as_deref(),
+                content_type.as_deref(),
+            )));
         }
         if !status.is_success() {
             return Ok(BlobFetch::Problem(Problem::from_http(
@@ -1176,6 +1566,71 @@ mod tests {
             }
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
         }
+    }
+
+    #[tokio::test]
+    async fn two_xx_binary_body_keeps_its_exact_bytes_and_content_type() {
+        let body: &'static [u8] = b"\x89PNG\r\n\x1a\n\xff\xfe\x00";
+        let (url, _handle) = mock_once(200, "content-type: image/png\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = host
+            .with_bearer(None)
+            .invoke("docs:thumbnail", VerbKind::Function, None)
+            .await
+            .unwrap();
+        match result {
+            Invocation::Ok {
+                body: parsed,
+                bytes,
+                content_type,
+                is_json,
+                ..
+            } => {
+                assert!(parsed.is_null());
+                assert_eq!(bytes, body);
+                assert_eq!(content_type.as_deref(), Some("image/png"));
+                assert!(!is_json);
+            }
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_body_is_capped_and_a_problem_under_the_cap_keeps_its_code() {
+        // Over the cap: the kept bytes stop at the cap and the message stays short.
+        let huge = "x".repeat(PROBLEM_BODY_CAP + 6 * 1024);
+        let (url, _handle) = mock_once(
+            500,
+            "content-type: text/plain\r\n",
+            Box::leak(huge.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
+        assert_eq!(failure.body_text().chars().count(), SYNTHESIZED_DETAIL_LIMIT);
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
+
+        // Past the display limit but under the cap: parsed whole, code kept.
+        let problem = format!(
+            r#"{{"status":401,"restact_code":"unauthenticated","detail":"{}"}}"#,
+            "y".repeat(10 * 1024)
+        );
+        let (url, _handle) = mock_once(
+            401,
+            "content-type: application/problem+json\r\n",
+            Box::leak(problem.into_bytes().into_boxed_slice()),
+        )
+        .await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().unwrap();
+        let parsed = crate::problem::Problem::from_http(
+            failure.status.as_u16(),
+            failure.content_type.as_deref(),
+            &failure.body,
+        );
+        assert_eq!(parsed.restact_code.as_deref(), Some("unauthenticated"));
+        assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
     }
 
     #[tokio::test]
@@ -1395,7 +1850,8 @@ mod tests {
             .await
             .unwrap();
         let captured = handle.await.unwrap();
-        assert!(captured.path.contains("calls=demo%3Agreet%2Cdemo%3Awave"));
+        // Each entry is encoded and the entries join on a raw comma: the host splits before it decodes.
+        assert!(captured.path.contains("calls=demo%3Agreet,demo%3Awave"), "{}", captured.path);
         assert!(captured.path.contains("produces=text%2Fplain"));
     }
 
@@ -1869,5 +2325,300 @@ mod tests {
             BlobFetch::Problem(p) => assert_eq!(p.status, Some(404)),
             BlobFetch::Ok(_) => panic!("a 404 must be a problem"),
         }
+    }
+
+    // ---- bounded body reads (restact#1062) ------------------------------------------------
+
+    /// The client's own request timeout in these tests; far above `PROMPT`, so a client that
+    /// keeps reading fails the test at `PROMPT` instead of at its own deadline.
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    /// A raw TCP host: answers one request with `status` and `content_type`, no Content-Length,
+    /// streams `body`, then holds the connection open without closing. A client that reads to
+    /// end-of-body never returns; one that stops at its cap does. Returns the base URL and the
+    /// server task (abort it when done), and an `Arc` flag set once the first request was read,
+    /// so a test can assert the server was reached rather than pass vacuously.
+    async fn hold_open_host(
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = hit.clone();
+        let task = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let head = format!("HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n\r\n");
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            for piece in body.chunks(8 * 1024) {
+                if sock.write_all(piece).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sock.flush().await;
+            // Hold the connection open: no more bytes, no close.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        (url, task, hit)
+    }
+
+    /// A syntactically complete problem+json object a little longer than the cap, with the
+    /// code last so only an uncapped read can see it.
+    fn oversize_problem_json() -> Vec<u8> {
+        format!(
+            r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#,
+            "y".repeat(PROBLEM_BODY_CAP + 4 * 1024)
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let body = vec![b'x'; PROBLEM_BODY_CAP + 32 * 1024];
+        let (url, server, hit) = hold_open_host(500, "text/plain", body).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        let err = outcome
+            .expect("discover() kept reading past the problem-body cap instead of returning")
+            .unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!(failure.status.as_u16(), 500);
+        assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
+    }
+
+    #[tokio::test]
+    async fn discovery_success_body_over_the_cap_is_a_too_large_error_not_an_unbounded_read() {
+        let mut body = br#"{"x":""#.to_vec();
+        body.resize(DISCOVERY_BODY_CAP + 64 * 1024, b'a');
+        let (url, server, hit) = hold_open_host(200, "application/json", body).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        let err = outcome
+            .expect("discover() kept reading past the discovery-body cap instead of returning")
+            .unwrap_err();
+        assert!(err.downcast_ref::<RequestTimedOut>().is_none(), "not a timeout: {err}");
+        let too_large = err.downcast_ref::<DiscoveryTooLarge>().expect("typed DiscoveryTooLarge");
+        assert_eq!(too_large.cap, DISCOVERY_BODY_CAP);
+    }
+
+    #[tokio::test]
+    async fn code_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).verb_get_code("demo:fn", 1024 * 1024),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("verb_get_code kept reading a problem body past the cap").unwrap() {
+            CodeReply::Problem(p) => {
+                assert_eq!(p.status, Some(403));
+                // The capped prefix is not whole JSON, so the late code is never seen.
+                assert_eq!(p.restact_code, None);
+            }
+            _ => panic!("expected a problem reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).get_blob_bounded("art/logo", 1024 * 1024),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("get_blob_bounded kept reading a problem body past the cap").unwrap() {
+            BlobFetch::Problem(p) => {
+                assert_eq!(p.status, Some(403));
+                assert_eq!(p.restact_code, None);
+            }
+            BlobFetch::Ok(_) => panic!("a 403 must be a problem"),
+        }
+    }
+
+    /// `with_max_body(cap)` against a chunked body (no `Content-Length`) of `len` bytes that
+    /// ends cleanly, so the boundary is decided by the byte count alone.
+    async fn invoke_with_cap(len: usize, cap: usize) -> anyhow::Result<Invocation> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+                        transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            for piece in vec![7u8; len].chunks(300) {
+                let _ = sock.write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await;
+                let _ = sock.write_all(piece).await;
+                let _ = sock.write_all(b"\r\n").await;
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None)
+                .with_max_body(cap)
+                .invoke("docs:thumbnail", VerbKind::Function, None),
+        )
+        .await;
+        server.abort();
+        outcome.expect("a success body was read past the cap")
+    }
+
+    #[tokio::test]
+    async fn a_success_body_of_exactly_the_cap_is_returned_whole() {
+        match invoke_with_cap(1000, 1000).await.unwrap() {
+            Invocation::Ok { bytes, .. } => assert_eq!(bytes.len(), 1000),
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_body_one_byte_over_the_cap_is_refused() {
+        let err = match invoke_with_cap(1001, 1000).await {
+            Err(err) => err,
+            Ok(_) => panic!("an over-cap body must be refused"),
+        };
+        assert_eq!(err.downcast_ref::<BodyTooLarge>().map(|e| e.cap), Some(1000));
+    }
+
+    #[tokio::test]
+    async fn invoke_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(500, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("invoke kept reading a problem body past the cap").unwrap() {
+            Invocation::Problem(p) => {
+                assert_eq!(p.status, Some(500));
+                assert_eq!(p.restact_code, None);
+            }
+            _ => panic!("expected a problem reply"),
+        }
+    }
+
+    async fn raw_response(url: &str) -> reqwest::Response {
+        let host = HostClient::with_timeout(url, None, CLIENT_TIMEOUT).unwrap();
+        host.client.get(url).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_capped_keeps_exactly_the_cap_at_every_boundary() {
+        let cap = 5000;
+        for len in [cap, cap + 1, 3 * cap] {
+            let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; len]).await;
+            let mut response = raw_response(&url).await;
+            let got = tokio::time::timeout(PROMPT, read_capped(&mut response, cap)).await;
+            server.abort();
+            assert_eq!(got.expect("read_capped did not stop").unwrap().len(), cap, "len {len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_capped_waits_for_the_rest_of_a_body_shorter_than_the_cap() {
+        let cap = 5000;
+        let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; cap - 1]).await;
+        let mut response = raw_response(&url).await;
+        let got = tokio::time::timeout(Duration::from_secs(1), read_capped(&mut response, cap)).await;
+        server.abort();
+        assert!(got.is_err(), "one byte short of the cap must keep reading");
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_a_body_one_short_of_the_cap_whole_when_the_stream_ends() {
+        let cap = 5000;
+        let host = crate::testing::mock_router(move |_| text_reply(cap - 1)).await;
+        let mut response = raw_response(&host.url).await;
+        assert_eq!(read_capped(&mut response, cap).await.unwrap().len(), cap - 1);
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_a_short_body_whole_when_the_stream_ends() {
+        let host = crate::testing::mock_router(|_| crate::testing::json_reply(200, &json!("ok")))
+            .await;
+        let mut response = raw_response(&host.url).await;
+        assert_eq!(read_capped(&mut response, 100).await.unwrap(), b"\"ok\"");
+    }
+
+    fn text_reply(len: usize) -> crate::testing::Reply {
+        (200, "content-type: text/plain\r\n".to_string(), vec![b'a'; len])
+    }
+
+    #[tokio::test]
+    async fn code_fetch_succeeds_at_exactly_max_bytes_and_is_too_large_one_over() {
+        for (len, fits) in [(1000, true), (1001, false)] {
+            let host = crate::testing::mock_router(move |_| text_reply(len)).await;
+            let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
+            let reply = client.with_bearer(None).verb_get_code("demo:fn", 1000).await.unwrap();
+            match (fits, reply) {
+                (true, CodeReply::Text { text, .. }) => assert_eq!(text.len(), 1000),
+                (false, CodeReply::TooLarge { .. }) => {}
+                _ => panic!("len {len}: unexpected reply"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_succeeds_at_exactly_max_bytes() {
+        let host = crate::testing::mock_router(|_| text_reply(1000)).await;
+        let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
+        match client.with_bearer(None).get_blob_bounded("art/logo", 1000).await {
+            Ok(BlobFetch::Ok(blob)) => assert_eq!(blob.bytes.len(), 1000),
+            _ => panic!("a body of exactly max_bytes must succeed"),
+        }
+    }
+
+    /// No Content-Length (as a streaming host sends it), so the declared-length precheck cannot
+    /// refuse it: only the `max_bytes + 1` read does.
+    #[tokio::test]
+    async fn blob_fetch_one_byte_over_max_bytes_with_no_content_length_is_too_large() {
+        let (url, server, _) =
+            hold_open_host(200, "application/octet-stream", vec![b'a'; 1001]).await;
+        let client = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome =
+            tokio::time::timeout(PROMPT, client.with_bearer(None).get_blob_bounded("art/logo", 1000))
+                .await;
+        server.abort();
+        let err = outcome.expect("blob fetch kept reading past max_bytes").unwrap_err();
+        assert!(err.downcast_ref::<BlobTooLarge>().is_some(), "{err}");
     }
 }

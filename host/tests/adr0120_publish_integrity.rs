@@ -127,7 +127,7 @@ fn deploy(host: &HostProc, route: &str, kind: &str, src: &str, extra: &[(&str, &
 
 /// Create the topic object and deploy the shared publisher at `evt311:pub`.
 fn setup(host: &HostProc) {
-    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 204);
+    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 201);
     assert_eq!(deploy(host, "evt311:pub", "action", PUB, &[]), 201);
 }
 
@@ -365,7 +365,7 @@ fn host_publishers(isolation: bool) {
     // A lifecycle hook records its input, so the bus copy and the hook copy can be compared (D6).
     let rec = r#"function invoke(i){ obj.setAt("evt311rec/last", "in", i); return "ran"; }"#;
     assert_eq!(deploy(&host, "evt311h/{id}:onChange", "action", rec, &[("object", "allow")]), 201);
-    assert_eq!(host.put("/v1/evt311h/1", r#"{"k":"1"}"#), 204);
+    assert_eq!(host.put("/v1/evt311h/1", r#"{"k":"1"}"#), 201);
     let mut sse = Sse::open(&host, "evt311h/1");
     assert_eq!(host.put("/v1/evt311h/1", r#"{"k":"2"}"#), 204);
     let frames = sse.until("onChange");

@@ -315,6 +315,16 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
         },
         Refusal { name: "non-loopback bind without an allowlist", env: vec![s("RESTACT_BIND", "0.0.0.0:0")], expect: "RESTACT_ALLOWED_HOSTS" },
         Refusal {
+            name: "non-loopback bind with no authentication",
+            env: vec![s("RESTACT_BIND", "0.0.0.0:0"), s("RESTACT_ALLOWED_HOSTS", "localhost")],
+            expect: "RESTACT_ALLOW_UNAUTHENTICATED_BIND",
+        },
+        Refusal {
+            name: "unauthenticated-bind switch that is not a boolean",
+            env: vec![s("RESTACT_ALLOW_UNAUTHENTICATED_BIND", "please")],
+            expect: "RESTACT_ALLOW_UNAUTHENTICATED_BIND",
+        },
+        Refusal {
             name: "egress allow without a secrets mount",
             env: vec![s("RESTACT_EGRESS_ALLOW", "example.com:443"), s("RESTACT_EGRESS_CONNECTOR_PREFIX", PREFIX)],
             expect: "RESTACT_SECRETS_MOUNT",

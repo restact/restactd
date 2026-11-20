@@ -19,9 +19,7 @@ features = ["postgres", "otel", "openbao"]
 [lints]
 workspace = true
 
-# The host is BOTH a library (the embedding surface — ADR-0052 Phase 3, so a
-# downstream crate can `restactd::run(builder)` with its own native verbs +
-# custom routes) and the stock `restactd` binary (a thin entry over it).
+# Both a library (ADR-0052: embedders call `restactd::run(builder)`) and the stock `restactd` binary.
 [lib]
 name = "restactd"
 path = "src/lib.rs"
@@ -32,26 +30,11 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Optional PostgreSQL backend for active-active horizontal scaling (ADR-0050).
-# Off by default: a plain `cargo build` gains zero new dependencies. Enable with
-# `cargo build --features postgres`; select it at runtime via `RESTACT_DATABASE_URL`.
+# PostgreSQL backend for active-active scaling (ADR-0050); selected by `RESTACT_DATABASE_URL`.
 postgres = ["dep:sqlx"]
-# Optional OpenBao secrets backend (ADR-0087 D2, tranche b: the `postgres`
-# precedent above — off by default, zero new dependencies in a plain build).
-# `ureq` + rustls are ALREADY unconditional host dependencies (they back OIDC
-# JWKS fetch, `host/src/oidc.rs`), so this feature adds no new crate at all —
-# it gates only `host/src/secrets_openbao.rs`'s adapter code and
-# `host/src/secrets.rs`'s selection logic that constructs it. Without this
-# feature, `RESTACT_SECRETS_URL=https://…` is a FATAL boot check
-# (`host/src/secrets.rs`) rather than silently falling back to storing values in
-# the object store.
+# OpenBao adapter (ADR-0087 D2); an https secrets URL without it is fatal, never a fallback to the object store.
 openbao = []
-# ADR-0100 stage C (C.7a): the OTLP exporter. Off by default (`default = []`
-# above is preserved), so a plain build compiles NO OpenTelemetry crate
-# (`host/tests/adr0100_c7a_supply_chain.rs` pins that, and pins that this
-# feature adds no C TLS stack, no second rustls and no `tracing-log`). Every crate it
-# enables is optional below; `host/src/telemetry.rs` is the only module that
-# may name them (D1).
+# OTLP exporter (ADR-0100); a plain build compiles none of it (pinned by adr0100_c7a_supply_chain.rs).
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
@@ -63,71 +46,37 @@ otel = [
 ]
 
 [dependencies]
-# Command line (restact#478): trimmed to parsing, help, usage and suggestions; no color or
-# terminal-size crates. Kept in step with the restact client CLI.
+# SO_SNDBUF on every accepted socket (ADR-0169); already in the tree, adds no crate.
+socket2 = "0.6"
+# Command line (restact#478): parsing, help, usage and suggestions only, in step with the restact client.
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # HTTP surface.
 axum = "0.8"
+# The owned accept loop (`server/listen.rs`): HTTP/1 only, so enabling axum's `http2` feature cannot turn h2 on by accident. Both are in the tree through axum; adds no crate.
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "service", "server-graceful", "http1"] }
+# `Frame` and the `Body` trait for the request-body byte budget; already in the tree, adds no crate.
+http-body = "1"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["full"] }
-# Middleware: an outer request timeout + a global in-flight concurrency cap so a
-# flood of slow verbs can't saturate the blocking pool (BP-M1).
+# `CancellationToken`, the type of an MCP call's `RequestContext::ct`; already in the tree through rmcp, adds no crate.
+tokio-util = { version = "0.7", default-features = false }
+# Outer request timeout and a global in-flight cap so slow verbs can't saturate the blocking pool.
 tower = { version = "0.5", features = ["limit"] }
-# 0.7 (2026-09 dependency audit): effectively a no-op for this host. The only
-# tower-http item it constructs is `cors::CorsLayer` (`lib.rs`'s `cors_layer`),
-# whose API is unchanged; 0.7's breaking changes are all in `compression` /
-# `trace` / `follow-redirect` / `fs`, none of which are enabled. It still requires
-# tower 0.5 / http 1 / http-body 1, so axum 0.8 stays compatible, and its MSRV
-# (1.65) is far below the workspace floor. One OBSERVABLE change: `CorsLayer` now
-# derives the `Vary` response header from the configuration instead of always
-# sending the three preflight names, so this host — which varies on `origin` but
-# pins a fixed method + header list — now emits `Vary: origin` alone. That is a
-# correct narrowing (a name is dropped only when the response provably does not
-# depend on it) and is unrelated to the `Vary: Authorization` the data and
-# invocation planes insert themselves.
+# Only `cors::CorsLayer` is used; it derives `Vary` from the config, so this host emits `Vary: origin` alone.
 tower-http = { version = "0.7", features = ["timeout", "cors"] }
-# Server-Sent Events (ADR-0030): wrap the per-topic broadcast receiver as a
-# Stream for axum's SSE response, and chain the ring-buffer replay before it.
+# SSE (ADR-0030): wraps the per-topic broadcast receiver as a stream.
 tokio-stream = { version = "0.1", features = ["sync"] }
-# `StreamExt::take_until` to bound an SSE stream's lifetime (M5). Already in the
-# tree transitively (via tokio-stream / axum).
+# `take_until` bounds an SSE stream's lifetime; already in the tree, adds no crate.
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
-# RFC 8785 number formatting (shortest round-trip digits, ties to even as ES6 requires); already in the tree via serde_json.
+# RFC 8785 number formatting; already in the tree, adds no crate.
 ryu = "1"
 serde_json = "1"
-# Parses an operator-supplied `RESTACT_OPENAPI_SPEC` base document when it is
-# `.yaml`/`.yml` (ADR-0055). NOT `serde_yaml` / `serde_yaml_ng` (both sit on the unmaintained
-# C-port `unsafe-libyaml`, RUSTSEC-2024-0449; see the `serde-saphyr` entry in `cli/Cargo.toml`) —
-# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `cli/` (`restact mcp`). Pinned to 2.0.x.
-serde-saphyr = { version = "~2.0", default-features = false, features = ["deserialize"] }
+# YAML `RESTACT_OPENAPI_SPEC` (ADR-0055); pure Rust, unlike serde_yaml (`unsafe-libyaml`, RUSTSEC-2024-0449).
+serde-saphyr = { version = "~2.1", default-features = false, features = ["deserialize"] }
 
-# ADR-0100 D1: the instrumentation API, UNCONDITIONAL (unlike `otel`, stage
-# C's exporter feature, which stays off `default`). `tracing-subscriber`'s
-# `env-filter` feature backs `RESTACT_LOG`. `host/src/telemetry.rs` hand-writes
-# its own JSON line (D3, RA6 — the same hand-written-formatter finding that
-# rules out a built-in formatter for the text layer too), so the crate's
-# `json` feature is never referenced anywhere in this tree (B.4 fix round 1,
-# M3) — dropped rather than carried as dead weight; its only unique addition,
-# `tracing-serde`, no longer compiles into any build.
-#
-# `default-features = false` (ADR-0100 amendment, 2026-09-22, the logbridge
-# credential-leak fix): the crate's `default` feature set includes
-# `tracing-log`, whose `LogTracer` (installed by `try_init()`) bridges every
-# `log::` record into this host's `tracing` subscriber — and therefore into
-# D3's stderr formatter, filtered only by `RESTACT_LOG`. `ureq` logs the full
-# outbound request prelude (method, path, every header) at `debug`, redacting
-# only `Authorization`/`Cookie` — so `RESTACT_LOG=debug` on any host reaching
-# a mediated-egress connector (ADR-0094) printed a resolved secret (e.g. an
-# `llm` connector's `x-api-key`, ADR-0095) to stderr. The feature list below
-# is `default`'s own set minus `tracing-log` — `ansi`, `fmt`, `smallvec`,
-# `std`, plus `env-filter` (never a default) — so `log` records are dropped
-# exactly as they were before ADR-0100 B.4 introduced a `log` backend at all,
-# and every other stage-B behavior (the stderr grammar, `RESTACT_LOG_FORMAT`)
-# is unchanged. Verified via `cargo tree -e features -p tracing-subscriber`:
-# no other crate in this host's dependency tree re-enables `tracing-log`
-# (Cargo features are additive, so a single re-enabler anywhere would defeat
-# this).
+# ADR-0100: no `tracing-log`, or `ureq`'s debug request logs (secret headers) would reach stderr; keep it off.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "env-filter",
@@ -137,24 +86,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "std",
 ] }
 
-# ADR-0100 stage C (C.7a), all OPTIONAL under the `otel` feature. The
-# `opentelemetry-otlp` line is D12's, exactly: `http-json` (the canonical,
-# greppable codec the stub receiver reads), `reqwest-blocking-client` (without
-# it a `default-features = false` build fails at boot with "no HTTP client is
-# configured"; it runs on an SDK-owned std::thread, no tokio), `logs` (the
-# C.7b signal) and `internal-logs` (export failures surface as `tracing`
-# events rather than failing silently). No TLS feature HERE: TLS (optional, via
-# an `https://` endpoint) is enabled by the `reqwest`/`rustls` lines below
-# (D12 "Mechanism — TLS", amended 2026-09-30). `tracing-opentelemetry`
-# carries `default-features = false` because its default set includes
-# `tracing-log`, which would restore the log-bridge precondition the
-# 2026-09-22 D1 amendment removed (plan F2).
+# Exporter crates (ADR-0100 D12), optional; `tracing-opentelemetry` drops its defaults to keep `tracing-log` out.
 opentelemetry = { version = "0.33", optional = true }
-# `spec_unstable_metrics_views` (ADR-0100 D5, C.9): gates the SDK's own
-# `Stream::with_allowed_attribute_keys` — D5's route-label view needs it. A
-# pure Cargo-feature flag on an already-optional crate: it adds no new crate
-# to the dependency tree (`adr0100_c7a_supply_chain.rs` pin 9 asserts on
-# crate NAMES, not on feature flags, and is unaffected).
+# `spec_unstable_metrics_views` gates the route-label view (ADR-0100 D5); adds no crate.
 opentelemetry_sdk = { version = "0.33", optional = true, features = [
     "spec_unstable_metrics_views",
 ] }
@@ -165,90 +99,47 @@ opentelemetry-otlp = { version = "0.33", optional = true, default-features = fal
     "internal-logs",
 ] }
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
-# ADR-0100 D12 amendment (2026-09-30, Chris: "add the ability to have it be
-# encrypted as an option"): optional TLS for the exporter, so an `https://`
-# endpoint is accepted. `opentelemetry-otlp`'s own `reqwest-rustls` feature
-# would pull reqwest's `rustls` = aws-lc-rs (a C build needing cmake), so the
-# TLS is enabled here instead: reqwest `rustls-no-provider` (rustls, hyper-rustls,
-# the system-store platform verifier) plus a `rustls` on the SAME `ring`
-# provider ureq already links. Each exporter client carries its own rustls
-# `ClientConfig` on that provider (restact#799, ADR-0133), so nothing installs a
-# process-wide default. Cargo unifies these features onto the
-# `reqwest` opentelemetry-otlp already depends on (0.13); one rustls in the
-# tree, no aws-lc, no OpenSSL (`adr0100_c7a_supply_chain.rs` pin 9). There is
-# NO skip-verify knob; `SSL_CERT_FILE`/`SSL_CERT_DIR` REPLACE the trust roots.
-# `http://` signals get their own zero-root client (`blocking`), so they need no
-# CA store at all.
+# Exporter TLS (ADR-0100 D12, ADR-0133): per-client ClientConfig, no skip-verify, `SSL_CERT_FILE` replaces roots.
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "blocking"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
-# WebAssembly execution + capability-scoped host + resource limits.
-# ADR-0119 D1: wasmtime's default features minus `cache`, so wasmtime's own on-disk compile
-# cache (wasmtime-internal-cache) is not in the build at all; `cargo tree -i
-# wasmtime-internal-cache` finds nothing. Keep this list equal to wasmtime's `default` features
-# without `cache` when bumping wasmtime.
-wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
-# ADR-0119 D7: sealed compile-cache entries; holds the one reviewed `unsafe` call so this
-# crate keeps `unsafe_code = "forbid"`.
+# WebAssembly execution. Default features minus `cache` (ADR-0119 D1); keep equal to wasmtime's defaults minus `cache`.
+wasmtime = { version = "50.0.2", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+# Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
-wasmtime-wasi = "50.0.1"
+wasmtime-wasi = "50.0.2"
+# The census decodes Wasmtime's artifact metadata (ADR-0168); same version as wasmtime, so one copy is in the lock.
+wasmtime-environ = { version = "50.0.2", default-features = false, features = ["component-model"] }
+# The census decodes that metadata with the same format crate Wasmtime uses.
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
+# Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
+wasmparser = { version = "0.261", default-features = false, features = ["std", "component-model"] }
 anyhow = "1"
 
-# Upload pipeline: content addressing. (Import allow-listing uses Wasmtime's
-# own component-type introspection, so no separate parser dependency.)
+# Upload content addressing.
 sha2 = "0.11"
-# Strict (non-lossy) percent-decoding of the `description` upload query param
-# (ADR-0102 D1/S1): axum's typed `Query<UploadParams>` extractor goes through
-# `serde_urlencoded`, which decodes every string field with `form_urlencoded`'s
-# LOSSY UTF-8 fallback (invalid bytes become U+FFFD rather than refusing) —
-# fine for the other upload params (host-authored tokens like `kind`/`runs_as`),
-# wrong for a deployer-authored free-text field the ADR requires to refuse
-# invalid UTF-8 outright. `management.rs` reads `description` from the raw
-# query string instead and decodes it itself via this crate's non-lossy
-# `decode_utf8()`. Already in the tree transitively (via `serde_urlencoded`),
-# added here directly for that one call site; no version change (2.3.2
-# resolves either way).
+# Strict UTF-8 decoding of the upload `description` (ADR-0102 D1); already in the tree, adds no crate.
 percent-encoding = "2"
 
-# Authentication: HS256 bearer-JWT verification (pure-Rust; ADR-0017). RS256/ES256
-# + JWKS / OIDC verification (ADR-0026 Phase 2) is layered on top via
-# `jsonwebtoken` (signature + JWK decode) and `ureq` (blocking HTTPS JWKS fetch,
-# behind an injectable seam + spawn_blocking so it never stalls the reactor).
-# v10 made the crypto backend pluggable: pick the pure-Rust `rust_crypto` provider
-# (RustCrypto p256/p384/rsa/sha2/hmac — no vendored C, unlike v9's `ring` or the
-# `aws_lc_rs` alternative) and drop the default `use_pem` (we decode keys from JWK
-# components, never PEM). Keeps the auth TCB C-free.
+# HS256 (ADR-0017), JWKS (ADR-0026): `rust_crypto` keeps the auth TCB C-free, no `use_pem` (keys come from JWK parts).
 hmac = "0.13"
 base64 = "0.23"
-# Unguessable async-operation ids (M3): a CSPRNG so a sequential id is not a handle
-# onto another (anonymous) caller's work. Already in the tree transitively.
+# CSPRNG so async-operation ids are unguessable; already in the tree, adds no crate.
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
-# ADR-0071 A2: ChaCha20-Poly1305 for the sealed page tokens. Already compiled into every build
-# through ureq/rustls (same locked 0.17.x), so it adds zero crates; safe APIs only.
+# ChaCha20-Poly1305 for sealed page tokens (ADR-0071); already in the tree, adds no crate.
 ring = "0.17"
-# ADR-0100 D10: already in the
-# dependency tree transitively (via wasmtime-wasi and others), pinned at the SAME locked version and added here directly
-# so `telemetry.rs::redact_url` can parse a configured URL with the
-# spec-correct implementation instead of a hand-rolled scanner. Adds zero new
-# crates (`cargo tree -d url` is unchanged by this).
+# Spec-correct URL parsing for `redact_url` (ADR-0100 D10); already in the tree, adds no crate.
 url = "2.5.8"
+# General categories for the Content-Disposition file name rule.
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
-# Zeroize-on-drop buffers for secret VALUES in memory (ADR-0087 D1/D2): already in
-# the dependency tree transitively (RustCrypto's jsonwebtoken/hmac chain), added
-# here directly so `host/src/secrets.rs` can name `Zeroizing<Vec<u8>>` in its own
-# public trait signature rather than reaching through another crate's re-export.
+# Zeroize-on-drop secret values (ADR-0087); already in the tree, adds no crate.
 zeroize = { version = "1", features = ["serde"] }
 
-# Optional PostgreSQL backend (ADR-0050, `postgres` feature) — the async driver +
-# embedded migrations + connection pool. `tls-rustls` keeps the deployment free of
-# openssl/native-tls C (matching the auth TCB posture above); `migrate` + `macros`
-# provide the `sqlx::migrate!` macro that EMBEDS the schema in the binary at build
-# time (reads the .sql files; no DB needed). `json` maps `jsonb` columns to
-# `serde_json::Value`. We use the runtime `query()`/`query_scalar()` functions, NOT
-# the compile-time-checked `query!` macros, so a build never needs a live database.
+# PostgreSQL driver (ADR-0050); `tls-rustls` avoids openssl, runtime queries need no DB at build.
 sqlx = { version = "0.9", optional = true, default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
@@ -258,68 +149,38 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
     "json",
 ] }
 
-# Optional remote MCP facet (ADR-0093): a REST:ACT server can itself answer MCP
-# over its existing HTTP listener at `/mcp`, env-gated OFF by default
-# (`RESTACT_MCP=1` to enable — `host/src/mcp_facet.rs`). Unconditional (not a
-# Cargo feature) — mirrors the `RESTACT_DISABLE_EVENTS` precedent in mechanism
-# (always compiled, a runtime env var gates the behavior), inverted in default
-# since this ships new rather than mature (ADR-0093 D1). `default-features =
-# false` + an explicit feature list because we hand-roll `ServerHandler` (no
-# `#[tool]` macros — the tool catalog is a fixed, hand-authored set per D4, not
-# generated) and only need the server + Streamable HTTP server transport, not
-# the client-side transports the `restact mcp` bridge (`cli/`) also pulls in. This
-# requirement is a caret range; the lockfile resolves it to the SAME version as `cli/Cargo.toml`'s
-# exact `rmcp = "=3.7.0"`. Keep them equal: they are separate targets and Cargo
-# would happily resolve two majors side by side, which is what the workspace
-# carried until that pin was bumped — two rmcp majors and two copies of the
-# protocol model. `http` (carrying `http::request::Parts`, which
-# `StreamableHttpService` threads into every MCP request's extensions — see
-# `mcp_facet::extract_headers`) unifies to ONE version across the workspace
-# (axum 0.8's `^1` requirement and rmcp 3.x's both resolve to the same `http`
-# crate instance), so no separate `http` dependency is declared here — the
-# module reaches the type via `axum::http::request::Parts` (`axum::http` is
-# `pub use http;`).
+# MCP facet at `/mcp` (ADR-0093), off unless `RESTACT_MCP=1`; keep the major equal to `cli/Cargo.toml`'s.
 rmcp = { version = "3.7", default-features = false, features = [
     "server",
     "transport-streamable-http-server",
 ] }
 
-# Cross-process object-write locks under `RESTACT_ISOLATION=process` (ADR-0072):
-# `flock(2)` through a SAFE wrapper. `unsafe_code = "forbid"` is a workspace lint so a
-# raw `libc` call is not an option, and `std::fs::File::lock()` stabilized in Rust
-# 1.89 while the workspace floor was `rust-version = "1.85"` when this was written — so neither was
-# available. The floor is now the pinned toolchain (1.99), so `File::lock` exists; moving off
-# `rustix` is a separate change and is not made here.
-# `rustix` is already in the dependency tree (wasmtime / tempfile), so this adds no new
-# vendored crate and no new supply-chain surface. Unix-only: `rustix::fs` has no
-# Windows backend, and this host's release targets are Linux + macOS (see
-# `.github/workflows/release.yml`); on any other platform the cross-process
-# coordinator refuses to open, which its caller treats as FATAL rather than
-# downgrading silently to process-local locks.
+# `flock` for cross-process write locks (ADR-0072) through a safe wrapper; unix only, else the coordinator fails closed.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+# Landlock confinement of the isolation worker (ADR-0177); Linux only, safe wrapper over the raw syscalls.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.7"
+# The worker's socket() filter, built as data and installed with seccomp(2); no serde, no JSON policy parsing.
+seccompiler = { version = "=0.5.0", default-features = false }
+# Syscall numbers and socket constants for that filter; already in the tree through seccompiler.
+libc = "0.2"
+
+# Type-walk tests time thread CPU (load can't inflate it); the heap-measuring child turns off THP so heap isn't 2 MiB-rounded.
+[target.'cfg(unix)'.dev-dependencies]
+# `net` builds the socket cells of the confinement probe (ADR-0177); test-only.
+rustix = { version = "1", features = ["time", "net", "thread"] }
+
 [dev-dependencies]
-# In-crate HTTP integration tests drive the axum router via `tower`'s
-# `ServiceExt::oneshot` (the `util` feature), so handlers are exercised end to
-# end without binding a socket. `tempfile` backs the durable-store (FsStore)
-# tests with throwaway directories.
+# `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
-# Hand-written WAT fixtures for the proposal-surface pin tests (ADR-0082): tiny
-# components exercising wasm features the engine must REFUSE (gc, exceptions,
-# typed function references). Already in the dependency tree via wasmtime.
+# WAT fixtures for components the engine must refuse (ADR-0082); already in the tree, adds no crate.
 wat = "1"
-# ADR-0094 D7/D5.3: the adversarial fixture needs a TLS origin it
-# controls, so the certificate + hostname verification arguments become tests
-# rather than claims. Test-only, `ring` to match the rustls backend already in
-# the tree via ureq, and no default features (no second crypto provider).
+# TLS origin for the egress adversarial fixture (ADR-0094 D7); `ring`, no second crypto provider.
 rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
-# The TLS listener that fixture serves from: the SAME rustls major already in
-# the tree (ureq's), so the test origin and the host speak one implementation.
+# The listener for that fixture, on the same rustls as ureq.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# ADR-0100 C.9 review round 1 (B2): `std::net::TcpStream::set_linger` is
-# unstable (rust-lang/rust#88494) on this toolchain. `socket2` gives a stable
-# `set_linger` over a raw fd/socket and is already in the tree (via tokio), so
-# this adds no new supply-chain surface.
-socket2 = "0.6"
+# Paused time (`start_paused`) for the connection-deadline tests; dev-only, so a release build never links it.
+tokio = { version = "1", features = ["test-util"] }

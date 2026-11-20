@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0061 — Atomic conditional writes (`If-Match`) + a verb-tier per-property compare-and-swap
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `set-at-if` is refused in, or beneath, an HTTP verb's frame.
+
 ## Context
 
 Every collection in an application built on the string-only attribute model
@@ -237,6 +239,17 @@ follow committed side effects). A guard on such a write is a version field in th
 
 The synchronous commit is outside the invocation's atomic write set (except where refused at
 `atomic-invocation`); a verb must treat it as an external effect.
+
+## Amendment (2026-11-11)
+
+A principal who may write a property but not read it (`get-at` would withhold it) gets
+`precondition-failed` from `set-at-if`, and `expected` is never compared, so the call is neither an
+oracle for the stored value nor a way to overwrite it by guessing. This holds for `none` too and
+for a `final` property (`property-final` would reveal the member is set). Write authority is still
+decided first. An unstored `inherit` member counts as readable when a holder gives a readable value
+or its ACL admits the default. The same rule applies to the data plane: a caller who may not read
+the object holds no `ETag`, so `If-Match` (a tag list or `*`) is `412` and an `If-None-Match` tag
+list never matches.
 
 ## References
 

@@ -45,9 +45,9 @@ and the images.
 
 ### Build from source
 
-restactd is built and tested on x86-64 Linux. Each release builds the `restact` client (with
-`restact mcp`) for x86-64 and arm64 Linux and for Apple-silicon macOS. Other platforms, Intel Macs
-included, build from source untested. Windows is not supported.
+The full test suite runs on x86-64 Linux. Each release builds `restactd`, `restact` and the other
+archives for x86-64 and arm64 Linux and for Apple-silicon macOS, and smoke-tests the host archives on their
+own platform. Other platforms, Intel Macs included, build from source untested. Windows is not supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
 first build. The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
@@ -58,7 +58,7 @@ takes a few minutes.
 git clone https://github.com/stackumi/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
-cargo install cargo-component --locked
+cargo install cargo-component --locked --version 0.21.1
 make build-js-runner                     # the JavaScript verb tier
 cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
@@ -89,8 +89,8 @@ make docker-build                        # ghcr.io/stackumi/restactd:dev, with J
 make docker-run                          # data persists in the restact-data volume
 ```
 
-The image defaults to `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to loopback names. `make docker-run` publishes the port on 127.0.0.1 only. `PORT=0.0.0.0:8080` publishes an
-unauthenticated server on every interface.
+The image defaults to `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to loopback names (that is not access control). `make docker-run` publishes the port on 127.0.0.1 only. With no authentication the host refuses
+to start on any other `PORT`, such as `0.0.0.0:8080`: set `RESTACT_JWT_SECRET` and run `docker run` yourself to expose it.
 
 With no authentication configured every caller is anonymous and may deploy, replace or delete any
 verb. The default bind address keeps that to your machine. Read
@@ -194,7 +194,7 @@ Verbs, objects, capabilities and the shared budget are explained in
 Three things are specific to this host:
 
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
-  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
+  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `504` or `507`
   respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
 - A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
   and `RESTACT_MAX_VERB_WALL_MS` ceilings.
@@ -302,8 +302,8 @@ server advertises. `make conformance` runs it against restactd on both executor 
 
 ## Contributing
 
-`make bootstrap` installs the toolchain, `cargo-component`, `wasm-tools`, `wac`, `wkg` and the git
-hooks. `make help` lists the targets, `make ci` runs the full gate set, `make smoke` runs the fast
+`make bootstrap` installs the toolchain, `cargo-component`, `wasm-tools` and the git hooks. `make help`
+lists the targets, `make ci` runs most of the CI gates, `make smoke` runs the fast
 black-box suite and `make suites` runs the rest.
 
 A behavior change extends `scripts/spike-smoke.sh` and the conformance suite, and both must pass

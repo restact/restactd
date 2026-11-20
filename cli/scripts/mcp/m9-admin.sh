@@ -230,7 +230,7 @@ run_options_round() {
 run_timeout_round() {
   say "M9 — RESTACT_MCP_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
   start_host "$HOSTENV" || exit 1
-  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 408,
+  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 504,
   # and fuel=100000000000 (the default RESTACT_MAX_VERB_FUEL ceiling) does the same for the 429
   # cpu-budget, whose default 200M a fast CPU burns in under 1 s. The only deadline that can
   # fire inside the 1 s window is then the bridge's.
@@ -382,6 +382,37 @@ run_deploy_round() {
     bad "calls:[] should clear the edges: $BODY / $(meta_of demo:pol | jq -c .callGraph)"
   fi
 
+  # --- `requires`: feature tokens the verb needs, forwarded to the host's `requires` parameter ---
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:6}; }","requires":["object-data-access"]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e '.requiresFeatures == ["object-data-access"]' >/dev/null 2>&1; then
+    ok "requires:[object-data-access] on an options redeploy: the host's meta shows requiresFeatures"
+  else
+    bad "requires should reach the host and show as requiresFeatures: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:7}; }","wall_ms":1700}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e '.requiresFeatures == ["object-data-access"]' >/dev/null 2>&1; then
+    ok "another option's redeploy carries requiresFeatures over (a POST that omits it would clear it)"
+  else
+    bad "requiresFeatures should survive an unrelated options redeploy: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:8}; }","requires":[]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e 'has("requiresFeatures") | not' >/dev/null 2>&1; then
+    ok "requires:[] on a redeploy clears requiresFeatures"
+  else
+    bad "requires:[] should clear the list: $BODY / $(meta_of demo:pol | jq -c .requiresFeatures)"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:9}; }","requires":["no-such-feature"]}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and (.result.structuredContent.status? == 501) and (tostring | contains("no-such-feature"))' >/dev/null 2>&1 \
+     && meta_of demo:pol | jq -e 'has("requiresFeatures") | not' >/dev/null 2>&1 \
+     && [ "$(code_of demo:pol)" = 'function invoke(i){ return {ok:true,v:8}; }' ]; then
+    ok "an unadvertised token: 501 naming it, and the verb is untouched"
+  else
+    bad "an unadvertised token should be 501 naming it with nothing deployed: $BODY / $(code_of demo:pol)"
+  fi
+
   # --- an ALIAS spelling of the existing route ("demo/") is the existing route (review R1) ---
   PBEFORE=$(policy_of demo:pol)
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo/","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:5}; }","wall_ms":1600}}'
@@ -452,9 +483,69 @@ run_deploy_round() {
   stop_host
 }
 
+run_noconnector_round() {
+  say "restactd#932 — on a connector-less host a script action holds no llm; a bridge options redeploy leaves that unchanged"
+  start_host "$HOSTENV" || exit 1
+  if curl -gs "$BASE/.well-known/restact" | jq -e '.service.features | index("llm-connector") | not' >/dev/null 2>&1; then
+    ok "default host does not advertise llm-connector"
+  else
+    bad "default host unexpectedly advertises llm-connector; this round is vacuous"
+  fi
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' \
+    "$BASE/v1/modules?verb=demo:nc&kind=action&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of demo:nc failed (RC=$RC)"
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' \
+    "$BASE/v1/modules?verb=demo:nc2&kind=action&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of the control demo:nc2 failed (RC=$RC)"
+  nc_ok() { meta_of demo:nc | jq -e '([.capabilities.interfaces[]] | index("rest-act:plugin/llm")) == null and .capabilities.networkAccess == "none"' >/dev/null 2>&1; }
+  if nc_ok; then ok "a default script action shows no llm and networkAccess none"; else bad "demo:nc should show no llm: $(meta_of demo:nc | jq -c '.capabilities')"; fi
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"nc","kind":"action","source":"function invoke(i){ return 2; }","wall_ms":1500}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 && nc_ok \
+     && meta_of demo:nc | jq -e '.capabilities.maxDurationSeconds == 1.5' >/dev/null 2>&1; then
+    ok "an options redeploy (wall_ms only) leaves llm absent and networkAccess none, and applies the option"
+  else
+    bad "options redeploy on a connector-less host changed the llm picture: $BODY / $(meta_of demo:nc | jq -c '.capabilities')"
+  fi
+  mcp_stop
+  # Restart on the SAME data dir with the connector: the bridge-redeployed verb and the control
+  # (never redeployed) must agree, and neither is granted llm retroactively.
+  KEEP_DIR=$DATA_DIR
+  kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null
+  for _ in $(seq 1 50); do curl -fsS "$BASE/healthz" >/dev/null 2>&1 || break; sleep 0.1; done
+  HOST_PID=""; DATA_DIR=""
+  EG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m9-egress.XXXXXX"); chmod 700 "$EG_DIR"
+  printf '{}' > "$EG_DIR/secrets.json"; chmod 600 "$EG_DIR/secrets.json"
+  start_host "$HOSTENV" RESTACT_DATA_DIR="$KEEP_DIR" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || { rm -rf "$EG_DIR" "$KEEP_DIR"; exit 1; }
+  A=$(meta_of demo:nc | jq -c '.capabilities | [.interfaces, .networkAccess]')
+  B=$(meta_of demo:nc2 | jq -c '.capabilities | [.interfaces, .networkAccess]')
+  if [ -n "$A" ] && [ "$A" = "$B" ] && printf '%s' "$A" | jq -e '(.[0] | index("rest-act:plugin/llm")) == null and .[1] == "none"' >/dev/null 2>&1; then
+    ok "after a restart with the connector, the bridge-redeployed verb and the untouched control agree (no llm, none)"
+  else
+    bad "redeployed vs control diverge after the connector returns: $A vs $B"
+  fi
+  stop_host
+  rm -rf "$EG_DIR" "$KEEP_DIR"
+}
+
 run_withhold_round() {
   say "ADR-0108 task 8b — a withhold carries across an options redeploy; a function turned action gains llm only"
-  start_host "$HOSTENV" || exit 1
+  # restactd#932: a script verb lists llm only when granted AND the host has a connector, so this
+  # round runs with mediated egress configured (ADR-0094 D8 interlock: allowlist + secrets mount +
+  # connector prefix). Nothing is ever sent: no verb calls out, the host only has to advertise
+  # llm-connector. Without it "grant held" and "grant withheld" would both show no llm.
+  EG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m9-egress.XXXXXX"); chmod 700 "$EG_DIR"
+  printf '{}' > "$EG_DIR/secrets.json"; chmod 600 "$EG_DIR/secrets.json"
+  start_host "$HOSTENV" RESTACT_SECRETS_URL="file:$EG_DIR/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_EGRESS_ALLOW=api.example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' || { rm -rf "$EG_DIR"; exit 1; }
+  if curl -gs "$BASE/.well-known/restact" | jq -e '.service.features | index("llm-connector")' >/dev/null 2>&1; then
+    ok "withhold round host advertises llm-connector (the cells below can tell held from withheld)"
+  else
+    bad "withhold round host does not advertise llm-connector; its llm cells are vacuous"
+  fi
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){ return 1; }' \
     "$BASE/v1/modules?verb=demo:wh&kind=action&lang=text/javascript&compose=deny&llm=deny")
@@ -487,6 +578,7 @@ run_withhold_round() {
   fi
   mcp_stop
   stop_host
+  rm -rf "$EG_DIR"
 }
 
 run_etag_round() {
@@ -555,8 +647,8 @@ run_etag_round() {
 run_deploy_auth_round() {
   say "M9 task 2 — a non-owner write-grantee passing exec on an existing verb is refused"
   local WIZ BOB
-  WIZ=$(mint '{"sub":"wiz","exp":9999999999}')
-  BOB=$(mint '{"sub":"bob","exp":9999999999}')
+  WIZ=$(mint_sub wiz)
+  BOB=$(mint_sub bob)
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
   req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ"
@@ -610,6 +702,9 @@ run_verb_admin_round() {
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.type] == ["array"])
+      and ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.items
+            | (.additionalProperties == false) and (.properties | keys == ["acl","default","final","inherit","name","scope","type"])
+              and (.properties.default | has("type") | not) and (.properties.acl.additionalProperties == false)] == [true])
       and ([.result.tools[] | select(.name=="rollback_verb") | .inputSchema.properties | has("sourceSha256") and has("sourceMediaType")] == [true])
       and ([.result.tools[] | select(.name=="set_verb_policy" or .name=="set_verb_props" or .name=="rollback_verb") | .inputSchema.properties | has("if_match")] | all)
     ' >/dev/null 2>&1; then
@@ -735,10 +830,17 @@ run_verb_admin_round() {
   else
     bad "an object dataProperties should be refused: $BODY"
   fi
+  # #1220: the schema's acl and non-string default reach the host as declared
+  call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"},{"name":"hp","default":{"max":10},"acl":{"read":["role:editor"],"write":["owner"]}}]}'
+  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '.dataProperties[] | select(.name=="hp") | .default == {"max":10} and .acl.read == ["role:editor"] and .acl.write == ["owner"]' >/dev/null 2>&1; then
+    ok "set_verb_props sets a declaration with an acl and an object default"
+  else
+    bad "set_verb_props should store hp's acl and object default: $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
+  fi
 
   # --- get_policy reads ?meta=policy, raw adds raw=1 ---
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"title":"Dune"}' "$BASE/v1/library/book/1")
-  [ "$RC" = "204" ] || bad "seed object library/book/1 failed (RC=$RC)"
+  [ "$RC" = "201" ] || bad "seed object library/book/1 failed (RC=$RC)"
   call get_policy '{"path":"library/book/1"}'
   if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/v1/library/book/1?meta=policy" | jq -cS '.')" ]; then
     ok "get_policy returns the host's ?meta=policy body"
@@ -957,6 +1059,7 @@ run_ifmatch_scope_round
 run_options_round
 run_timeout_round
 run_deploy_round
+run_noconnector_round
 run_withhold_round
 run_etag_round
 run_deploy_auth_round

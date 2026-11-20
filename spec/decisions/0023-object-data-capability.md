@@ -55,7 +55,7 @@ Later additive growth: `set-at`/`shape`/`shape-at` ([ADR-0033](0033-object-capab
 
 ### Sub-decisions
 
-1. **Packaging: same package, and `0.1.0` is frozen** ([ADR-0116](0116-wit-freeze-scope.md) scopes the freeze: it starts at outside adoption; before then each change needs Chris's approval, and after it the package only grows and `world.wit` is not edited). `world.wit` (`rest-act:plugin@0.1.0`) is
+1. **Packaging: same package, and `0.1.0` is frozen** ([ADR-0116](0116-wit-freeze-scope.md) scopes the freeze: it starts at outside adoption; before then each change needs the maintainer's approval, and after it the package only grows and `world.wit` is not edited). `world.wit` (`rest-act:plugin@0.1.0`) is
    unchanged; `object` and the new worlds live in `wit/object.wit` **within the same package**. A
    sibling package (`rest-act:object@0.1.0`) validated under `wasm-tools`, but `cargo-component` 0.21
    would not resolve the local cross-package dependency for target-world merging. Bumping `plugin` to
@@ -106,6 +106,20 @@ cover verbs that render or transform their object's data and read inherited or s
 - **Rendered HTML.** `render-html` allow-lists link/image URL schemes (dangerous schemes → `#`);
   `produces:text/html` responses carry `X-Content-Type-Options: nosniff` and a strict
   `Content-Security-Policy`.
+  Amended 2026-11-04 (#977): every verb response carries `nosniff` and the strict CSP, whatever its
+  type. A script-capable type other than `text/html` (SVG, XHTML, XML, `+xml`, `text/xsl`), and any
+  value that is not a single media type, is served as `Content-Disposition: attachment`. A verb's
+  `text/html` stays inline under the CSP; a blob's `text/html` is an attachment. Deploy refuses a
+  `produces` that is not a single ASCII media type (`400 invalid-input`).
+  Amended 2026-11-04 (#1034): the CSP ends in `frame-ancestors 'self'`, which does not fall back to
+  `default-src`. Only a page on the host's own origin (such as the built-in docs page) may frame a verb
+  response or a blob; every other origin is refused. A cross-origin client shows rendered HTML
+  through a `srcdoc` or `blob:` frame (ADR-0091), which response headers do not reach.
+  Amended 2026-11-09 (#1016): the CSP ends in a bare `sandbox`. The response gets an opaque origin (no
+  same-origin storage or cookies) and a `<meta http-equiv="refresh">` can no longer navigate the reader.
+  The sandbox also blocks popups (`target="_blank"`), page-started downloads and media autoplay.
+  Remote `img-src` and CSS `url()` stay open, so a separate origin for verb HTML remains the full answer
+  to exfiltration. Same-context links, and the docs page's sandboxed frame, are unaffected.
 
 ### Object ownership + reserved fields
 
@@ -132,13 +146,13 @@ exist via `get-bytes`, ADR-0053).
 
 ## Amendment (2026-10-22, restact#583): a non-reader is answered as for an absent object
 
-Driven by restact#583. Chris approved the direction on 2026-10-22 (a caller who may not read an
-object is answered as if the object were absent, at HTTP and inside verbs) and ruled on the wording
-the same day: a non-reader gets whatever an absent object at that same path would get. The standard
-text is the draft's §Representations subsection "Refusing a caller who may not read"
-(`{#non-reader}`) in [stackumi/restact-specs#23](https://github.com/stackumi/restact-specs/pull/23),
-a standard change that merges only with Chris's approval. It amends this ADR's write-ACL denial
-answer (`forbidden`, Decision above), the data-plane `DELETE` answer that rests on it, and the
+Driven by restact#583. The direction: a caller who may not read an object is answered as if the
+object were absent, at HTTP and inside verbs. The wording: a non-reader gets whatever an absent
+object at that same path would get. The standard text is the draft's §Representations subsection
+"Refusing a caller who may not read" (`{#non-reader}`) in
+[stackumi/restact-specs#23](https://github.com/stackumi/restact-specs/pull/23), a standard change
+that merges only with the maintainer's approval. It amends this ADR's write-ACL denial answer
+(`forbidden`, Decision above), the data-plane `DELETE` answer that rests on it, and the
 ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under a coupled binding mode.
 
 - **A1: the rule.** A request on an existing object, refused because the caller lacks the authority,
@@ -186,7 +200,7 @@ ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under a couple
 
 **Alternatives considered.** (1) Not-found for every non-reader refusal, this amendment's first
 draft: simplest, but under an anchor that lets the caller read the location, a free path answers
-`403` and a hidden object `404`. Chris's ruling replaced it. (2) Answering every refused creation
+`403` and a hidden object `404`. The ruling replaced it. (2) Answering every refused creation
 under an anchor not-found, an ADR-0062 change: it closes the same gap from the other side but takes
 an honest `403` away from callers who may read the tree. The ruling rejected it. (3) `403`, or a new
 `409` "path taken", for the A3 case: each discloses exactly what `404` does. `404` was kept because
@@ -212,6 +226,6 @@ compatible with).
 **Residual.** A caller that may create at a path learns whether it is taken (A3). Under a coupled
 mode discovery lists every verb route, so an object with a verb bound to it is known to exist. The
 authorization decision's cost varies with the governing policy. `wit/object.wit`'s doc comments on
-`set`/`set-at` still name only `forbidden`, a comment-only edit that waits for Chris's OK. How
-`auto-create` answers a deploy whose object the creation rules refuse to create is a separate
+`set`/`set-at` still name only `forbidden`, a comment-only edit that waits for maintainer approval.
+How `auto-create` answers a deploy whose object the creation rules refuse to create is a separate
 question, proposed as its own issue; A1 mirrors whatever answer it settles.

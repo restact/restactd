@@ -24,7 +24,7 @@ IMAGE="$1"
 command -v docker >/dev/null 2>&1 || { echo "docker not found" >&2; exit 2; }
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "no such image: $IMAGE" >&2; exit 2; }
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/image-structure.XXXXXX")"
 CID=""
 cleanup() { [ -n "$CID" ] && docker rm -f "$CID" >/dev/null 2>&1; rm -rf "$tmp"; }
 trap cleanup EXIT

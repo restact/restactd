@@ -2,32 +2,38 @@
 # Run by scripts/ci/lanes.sh (CI's `suites` job and `make suites`); checked by scripts/ci/test-lanes.sh.
 # Lanes: warmup runs serially first (a failure there stops the run); A, B, C run concurrently when
 # RESTACT_LANES=3, and everything runs serially in THIS order when RESTACT_LANES=1 (the default).
-# Within a lane the order is longest first. Gates: ?mcp (skipped when RESTACT_GATE_MCP is `false`), ?plugins_e2e
-# (runs only when RESTACT_GATE_PLUGINS_E2E is `true`; default off until restact#876). Each entry gets RESTACT_TEST_PORT = its lane's port block and a
+# The step lasts as long as its slowest lane, so lanes are balanced by measured wall time (the job log's
+# `[lane] label PASS N.Nm` lines): move whole entries when one lane outruns the others.
+# Within a lane the order is longest first. Gates: ?mcp and ?plugins_e2e (each skipped when RESTACT_GATE_MCP or
+# RESTACT_GATE_PLUGINS_E2E is `false`; CI passes classify's outputs). Each entry gets RESTACT_TEST_PORT = its lane's port block and a
 # per-lane TMPDIR, so no suite may hard-code a port or a /tmp name.
 # Lane C only: the fixed 18xxx mcp ports and anything that runs the shared target/debug/restact.
 # Cargo rule: warmup makes every build the lanes need. `cargo build -p restactd -p restact` unifies features
 # (rmcp transport-io) and yields a DIFFERENT target/debug/restactd than `cargo build -p restactd`, so the
 # warmup ends with the plain restactd build ("settle"); after that a lane's cargo call must be a no-op of a
-# build warmup already made. plugins-e2e builds `-p restactd -p restact` (swapping the restactd binary
-# under any host still starting), so it stays LAST in lane C. Under 3 lanes it would also swap restactd for
-# lanes A and B, which is why it stays gated off (restact#876).
+# build warmup already made, so cli-test and plugins-e2e run with their NO_BUILD switch: a
+# `-p restactd -p restact` build would swap the restactd binary under every lane still running a host.
+# plugins-e2e also stays LAST in lane C, so even a build there could swap nothing for lane C.
 
-# --- warmup: builds + the cheap fixed-port smoke (spike-smoke binds 8087) -----------------------
+# --- warmup: builds + the cheap smoke (spike-smoke also binds the lane port + 1) ----------------
 warmup|build|cargo build -p restactd -p restact -p restact-conformance
 warmup|spike-smoke|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh
 warmup|settle|cargo build -p restactd
 
 # --- lane A: timing-sensitive, CPU-light --------------------------------------------------------
-A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=iso,objbind ./scripts/conformance-test.sh
-A|schedule|./scripts/schedule-test.sh
+A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=iso,objbind,httpoff,identreal ./scripts/conformance-test.sh
 A|accessor|RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 A|body-deadline|./scripts/body-deadline-test.sh
+A|connection-limit|./scripts/connection-limit-test.sh
 A|source-validate|./scripts/source-validate-test.sh
+A|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
 A|remove|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
+A|path-cap|./scripts/path-cap-test.sh
+A|attested-codes|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/attested-codes-test.sh
 A|reset|./scripts/reset-test.sh
 A|checkpoint|./scripts/checkpoint-test.sh
+A|pairwise-identity|RESTACT_REQUIRE_JS=1 ./scripts/pairwise-identity-test.sh
 A|transport|./scripts/transport-test.sh
 A|lifecycle|./scripts/lifecycle-test.sh
 A|native|./scripts/native-test.sh
@@ -35,24 +41,41 @@ A|self-path|./scripts/self-path-test.sh
 A|persistence|./scripts/persistence-test.sh
 A|governed-creation|./scripts/governed-creation-test.sh
 A|policy-inheritance|./scripts/policy-inheritance-test.sh
+A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
+A|sdk-http-world|./scripts/sdk-http-world-test.sh
+A|http-verb-edge|./scripts/http-verb-edge-test.sh
+A|identity-scrub|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/identity-scrub-test.sh
+C|parent-dumpable|./scripts/parent-dumpable-test.sh
 
-# --- lane B: spinners and many host boots -------------------------------------------------------
-B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh
-B|object-binding|./scripts/object-binding-test.sh
-B|quota|./scripts/quota-test.sh
+# --- lane B: spinners and host boots ------------------------------------------------------------
+# compile-ceiling runs as one entry per backend, so each stays well inside lanes.sh's per-entry timeout.
+B|compile-ceiling-inproc|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compile-ceiling-test.sh
+B|compile-ceiling-process|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh
+B|body-budget|./scripts/body-budget-test.sh
+B|read-limit|./scripts/read-limit-test.sh
+B|response-budget|./scripts/response-budget-test.sh
+B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook ./scripts/conformance-test.sh
 B|isolation|./scripts/isolation-test.sh
+B|worker-env|./scripts/worker-env-test.sh
 B|cas|./scripts/cas-test.sh
 B|quota-deploy|./scripts/quota-deploy-test.sh
-B|auth|./scripts/auth-test.sh
+B|component-limits|./scripts/component-limits-test.sh
 B|egress|./scripts/egress-test.sh
 B|oidc|./scripts/oidc-test.sh
+B|http-sdk|./scripts/http-sdk-test.sh
+B|http-verbs|./scripts/http-verbs-test.sh
+B|webhook|RESTACT_REQUIRE_JS=1 ./scripts/webhook-test.sh
 
-# --- lane C: the restact CLI, the mcp bridge, Python --------------------------------------------
+# --- lane C: the restact CLI, the mcp bridge, Python, and host-boot suites for balance -----------
 C|cli-test|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh
 C|py-parity|./scripts/py-parity-test.sh
 C|binary|./scripts/binary-test.sh
+C|auth|./scripts/auth-test.sh
+C|quota|./scripts/quota-test.sh
+C|object-binding|./scripts/object-binding-test.sh
+C|schedule|./scripts/schedule-test.sh
 C|mcp?mcp|make mcp-black-box-run
 C|object-parity|./scripts/object-parity-test.sh
 C|query|./scripts/query-test.sh
 C|atomic|./scripts/atomic-test.sh
-C|plugins-e2e?plugins_e2e|./scripts/plugins-e2e.sh
+C|plugins-e2e?plugins_e2e|RESTACT_PLUGINS_E2E_NO_BUILD=1 ./scripts/plugins-e2e.sh

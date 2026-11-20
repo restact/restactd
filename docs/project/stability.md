@@ -15,7 +15,7 @@ An optional behaviour is advertised as a token in `service.features`, and a new 
 ## What can change before 1.0
 
 - The HTTP management and admin routes.
-- The shape of verb descriptors, except the fields the draft requires: `name`, `kind`, and `runsAs` when a verb runs as its owner. Other descriptor fields can change.
+- The shape of verb descriptors, except the fields the draft requires: `route`, the verb's `name` and `kind`, `binding`, `callGraph` and `capabilities` where the verb declares them, and `runsAs` when a verb runs as its owner. Other descriptor fields can change.
 - The Rust embedding API that [Embed restactd in a Rust app](../building-applications.md) describes.
 - Environment variable names and defaults in [Configuration](../configuration.md).
 
@@ -25,7 +25,7 @@ The core (the addressing grammar, the function and action methods, the data plan
 
 ### Filesystem store
 
-The data directory holds a `format.json` file naming the layout, currently `restact-fsstore/1`. A host refuses to open a directory whose stamp names another format or cannot be parsed. A directory with data but no stamp is adopted and stamped on first open.
+The store directory, `<data-dir>/store/`, holds a `format.json` file naming the layout, currently `restact-fsstore/2`. A host refuses to open a store whose stamp names another format or cannot be parsed, and refuses a data directory that holds the older layout's files at its top level. Nothing migrates a data directory between layouts. A store directory with data but no stamp is adopted and stamped on first open.
 
 ### PostgreSQL
 

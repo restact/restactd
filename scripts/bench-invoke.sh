@@ -17,8 +17,8 @@
 # Usage:  ./scripts/bench-invoke.sh [requests] [concurrency] [runs]   (defaults 20000 8 3)
 # Env:    BENCH_OUT=<file>   raw tab-separated results (default: a temp file, path printed)
 #         BENCH_WORKDIR=<dir> data dir, compile cache and scratch files; <dir>/data is DELETED and
-#                            recreated for every fresh host (default: mktemp -d, which is
-#                            tmpfs on many systems; point it at a real disk to measure disk effects)
+#                            recreated for every fresh host (default: a bench-invoke.XXXXXX dir under $TMPDIR, often
+#                            tmpfs; point it at a real disk to measure disk effects)
 #         BENCH_ONLY=lat|cold|mem   run one section only
 #         BENCH_SKIP_BUILD=1 use the existing target/release/restactd
 set -u
@@ -35,7 +35,7 @@ done
 N="${1:-20000}"
 C="${2:-8}"
 RUNS="${3:-3}"
-if [ -n "${BENCH_WORKDIR:-}" ]; then WORK="$BENCH_WORKDIR"; mkdir -p "$WORK"; OWN_WORK=''; else WORK="$(mktemp -d)"; OWN_WORK=1; fi
+if [ -n "${BENCH_WORKDIR:-}" ]; then WORK="$BENCH_WORKDIR"; mkdir -p "$WORK"; OWN_WORK=''; else WORK="$(mktemp -d "${TMPDIR:-/tmp}/bench-invoke.XXXXXX")"; OWN_WORK=1; fi
 case "${BENCH_ONLY:-}" in ''|lat|cold|mem) ;; *) echo "BENCH_ONLY must be lat, cold or mem"; exit 2 ;; esac
 want() { [ -z "${BENCH_ONLY:-}" ] || [ "$BENCH_ONLY" = "$1" ]; }
 OUT="${BENCH_OUT:-$WORK/results.tsv}"
@@ -79,7 +79,8 @@ rec() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(l
 launch() {
   local mode="$1" cache="$2"
   local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_EXAMPLES=0)
-  [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process)
+  # Dumpable, so the ownership check below can see the listener (lsof cannot see a non-dumpable parent).
+  [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1)
   local t0 t1 up='' _ l n=0
   t0="$(now_us)"
   env "${env[@]}" "$HOST_BIN" >"$WORK/host.log" 2>&1 &

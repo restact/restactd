@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Native verbs (ADR-0052) end-to-end over HTTP, on BOTH executor backends.
 #
 # Starts the host with RESTACT_DEMO_NATIVE=1, which registers the demo native verb
@@ -17,7 +18,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 SECRET="native-secret-$$-padding-to-32-bytes"
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-native.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init native; LOG="$RUN_DIR/host.log"
 
 # HS256 JWT minting (same secret the host validates), for the run-as-caller scoping run.
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -39,7 +40,7 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {  # start_host [extra KEY=VAL env...]
@@ -59,14 +60,19 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # The native verb is advertised in the discovery document like any verb.
   body "[$label] discovery advertises sys:objects" '"route":"sys:objects"' -X GET "$B/.well-known/restact"
   # Seed two objects via the data plane (anonymous-open: no auth configured). A
-  # successful bare-object PUT returns 204 No Content.
-  code "[$label] PUT rooms/1" 204 -X PUT -H "$JA" -d '{"name":"Hall"}' "$B/v1/rooms/1"
-  code "[$label] PUT rooms/2" 204 -X PUT -H "$JA" -d '{"name":"Den"}' "$B/v1/rooms/2"
+  # bare-object PUT that creates returns 201 Created.
+  code "[$label] PUT rooms/1" 201 -X PUT -H "$JA" -d '{"name":"Hall"}' "$B/v1/rooms/1"
+  code "[$label] PUT rooms/2" 201 -X PUT -H "$JA" -d '{"name":"Den"}' "$B/v1/rooms/2"
   # The native verb dispatches over GET and returns the stored object paths — proving
   # native dispatch + the native `query` capability (ACL-filtered as the caller).
   code "[$label] GET sys:objects" 200 -X GET "$B/v1/sys:objects"
   body "[$label] sys:objects lists rooms/1" '"rooms/1"' -X GET "$B/v1/sys:objects"
   body "[$label] sys:objects lists rooms/2" '"rooms/2"' -X GET "$B/v1/sys:objects"
+  # restactd#737 (ADR-0138): an undeployed route answers verb-not-deployed on a host with native verbs,
+  # in both backends, while the registered native route never does (the control proves the cell can run).
+  body "[$label] undeployed route: restact_code verb-not-deployed (GET)" '"restact_code":"verb-not-deployed"' -X GET "$B/v1/sys:nosuchnative"
+  body "[$label] undeployed route: restact_code verb-not-deployed (POST)" '"restact_code":"verb-not-deployed"' -X POST -d x "$B/v1/rooms/1:nosuchnative"
+  miss "[$label] a registered native verb never answers verb-not-deployed" 'verb-not-deployed' -X GET "$B/v1/sys:objects"
   # Native ACCESSOR dispatch: a bare GET /v1/notes/<id> resolves to the native
   # `notes/{id}:get` accessor, which echoes its bound object_path().
   body "[$label] native accessor dispatch (notes/{id}:get)" '"path":"notes/5"' -X GET "$B/v1/notes/5"
@@ -139,13 +145,17 @@ run_auth_scoping() {
   start_host RESTACT_JWT_SECRET="$SECRET" || return
   local ALICE BOB; ALICE="$(mint alice)"; BOB="$(mint bob)"
   # alice (authenticated) creates a read-restricted object (only `sub:alice` may read).
-  code "[auth] alice PUTs a read-restricted object" 204 \
+  code "[auth] alice PUTs a read-restricted object" 201 \
        -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
        -d '{"$policy":{"read":["sub:alice"]},"name":"secret"}' "$B/v1/items/alice"
   # alice's query (run as alice) sees her object; bob's + anonymous's do NOT — the
   # native verb scopes to the authenticated caller, end-to-end through the auth chain.
   body "[auth] alice's native query sees her object" '"items/alice"' \
        -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
+  # The native reads what a guest reads (ADR-0173 D9): the response names alice by an identifier, never as `alice`.
+  body "[auth] the native's subject field is present for alice" '"subject":"' \
+       -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
+  miss "[auth] sys:objects does not name alice" '"subject":"alice"' -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
   if curl -gs -H "Authorization: Bearer $BOB" "$B/v1/sys:objects" | grep -q '"items/alice"'; then
     bad "[auth] bob's native query must NOT see alice's restricted object"
   else

@@ -17,7 +17,7 @@ The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. 
 
 ## Checks
 
-`make docs-site-check` is the gate. It runs, in order: the C4 drift check (`make check-c4`), Structurizr validation and export, the sync and build, `pnpm test` (unit tests and the selftests of the checks below), the image, raw-HTML and anchor guards against the sources, then the leak scan and structure check against `dist/`, and `pnpm contrast --check` (the theme's colour pairs against their floors). On Linux, if Chromium fails to start, run `pnpm exec playwright install-deps chromium` once.
+`make docs-site-check` is the gate. It runs, in order: the C4 drift check (`make check-c4`), Structurizr validation and export, the sync and build, `pnpm test` (unit tests and the selftests of the checks below), the image, raw-HTML and anchor guards against the sources, then the leak scan and structure check against `dist/`, and `pnpm contrast --check` (the theme's colour pairs against their floors). On Linux, if Chromium fails to start, run `pnpm exec playwright install-deps chromium` once, or set `DOCS_SITE_IN_IMAGE=1` to run the build in the pinned Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile; needs Docker), which is what CI does.
 
 | Check | What it guards |
 | --- | --- |

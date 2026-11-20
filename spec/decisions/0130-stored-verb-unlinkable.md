@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0130 — A stored verb that no longer links answers 500 `verb-unlinkable` (restact#626)
 
-Accepted 2026-10-27 (Chris approved the 500 and the rule). Driven by restact#626, the second
+Accepted 2026-10-27, with the 500 and the rule approved. Driven by restact#626, the second
 follow-up of [ADR-0116](0116-wit-freeze-scope.md) D4; the first, #625, refuses a component that
 does not link at deploy and runner registration. Sits beside
 [ADR-0127](0127-object-property-removal.md), which adds interface functions that older hosts lack.
@@ -109,4 +109,4 @@ is unchanged. The operator line is on stderr only.
 ## References
 
 restact#626, #625, #517; ADR-0116 (D4), ADR-0127; `host/src/wasm_exec.rs`,
-`host/src/wasm_exec/manage.rs`, `host/src/process_exec.rs`, `host/src/verb_unlinkable_tests.rs`.
+`host/src/wasm_exec/manage.rs`, `host/src/process_exec.rs`, `host/src/tests/verb_unlinkable_tests.rs`.

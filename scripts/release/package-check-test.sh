@@ -11,7 +11,7 @@
 #     - a crate whose list is missing fails
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; chk="$here/package-check.sh"
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/package-check-test.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 fail=0; ok() { echo "ok   - $1"; }; bad() { echo "FAIL - $1"; fail=1; }
 good() { D="$tmp/$1"; mkdir -p "$D"
   printf 'Cargo.toml\nREADME.md\nsrc/lib.rs\n' | tee "$D/restact-cwasm.list" "$D/restact-conformance.list" "$D/restact.list" >/dev/null
@@ -31,6 +31,9 @@ good e; printf 'Cargo.toml\nsrc/lib.rs\n' > "$D/restact-cwasm.list"; run; bad_ca
 good f; sed -i '/world.wit/d' "$D/restactd.list"; run; bad_case "restactd package without wit/world.wit" "wit"
 good g; sed -i '/migrations/d' "$D/restactd.list"; run; bad_case "restactd package without sqlx migrations" migrations
 good h; echo 'tests/big_fixture.rs' >> "$D/restactd.list"; run; bad_case "restactd package carries tests/" "tests/"
+good h2; echo 'src/tests/http_tests.rs' >> "$D/restactd.list"; run; [ "$RC" -eq 0 ] && ok "restactd unit-test sources under src/tests/: accepted" || bad "src/tests/ refused: $OUT"
+good h3; echo 'src/tests/fixtures/x.json' >> "$D/restactd.list"; run; bad_case "a fixtures path under src/tests/" "tests/"
+good h4; echo 'src/tests/data.bin' >> "$D/restactd.list"; run; bad_case "a non-.rs file under src/tests/" "tests/"
 good i; rm "$D/restact.list"; run; bad_case "missing listing" restact
 good j; sed -i '/Cargo.toml/d' "$D/restact-conformance.list"; run; bad_case "no Cargo.toml in the package" restact-conformance
 
@@ -92,4 +95,22 @@ for c in restact-cwasm restactd restact-conformance restact; do
   if [ -n "$L" ] && [ -z "$extra" ]; then ok "$c package lists no docs/ or nested README.md"
   else bad "$c package lists doc files beyond its own README.md: ${extra:-<no listing>} (anchor the include as \"/README.md\")"; fi
 done
+
+# --verify drops --no-verify and --offline, and only those; the default keeps both. Shims stand in for git and cargo,
+# so no package is built: cargo records its arguments and fails.
+sh="$tmp/shims"; mkdir -p "$sh" "$tmp/fsrc"; printf '[workspace]\n' > "$tmp/fsrc/Cargo.toml"
+# shellcheck disable=SC2016  # the shim expands $1 itself
+printf '#!/bin/sh\ncase "$1" in archive) tar -C "%s" -cf - . ;; *) exit 0 ;; esac\n' "$tmp/fsrc" > "$sh/git"
+printf '#!/bin/sh\necho "$*" > "%s"\nexit 1\n' "$tmp/cargo.args" > "$sh/cargo"; chmod +x "$sh/git" "$sh/cargo"
+args_of() { rm -f "$tmp/cargo.args"; PATH="$sh:$PATH" bash "$chk" "$@" >/dev/null 2>&1; cat "$tmp/cargo.args" 2>/dev/null; }
+has() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
+a="$(args_of)"
+if has "$a" --no-verify && has "$a" --offline && has "$a" --locked; then ok "default packaging: --no-verify --offline --locked"
+else bad "default packaging args: '$a'"; fi
+a="$(args_of --verify)"
+if [ -n "$a" ] && ! has "$a" --no-verify && ! has "$a" --offline && has "$a" --locked && has "$a" --allow-dirty; then
+  ok "--verify: no --no-verify, no --offline, still --locked --allow-dirty"
+else bad "--verify must drop --no-verify and --offline only: '$a'"; fi
+OUT="$(bash "$chk" --bogus 2>&1)"; RC=$?
+if [ "$RC" -eq 2 ] && printf '%s' "$OUT" | grep -q -- '--verify'; then ok "an unknown flag: exit 2, usage names --verify"; else bad "unknown flag: rc=$RC out: $OUT"; fi
 exit "$fail"

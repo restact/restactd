@@ -12,7 +12,7 @@ report="${1:?usage: update-pins-issue.sh REPORT-FILE [PRODUCER-EXIT]}"
 rc="${2:-0}"
 title="Pins behind the cooldown rule"
 repo="${GITHUB_REPOSITORY:-stackumi/restactd}"
-body="$(mktemp)"
+body="$(mktemp "${TMPDIR:-/tmp}/update-pins-issue.XXXXXX")"
 trap 'rm -f "$body"' EXIT
 incomplete=0
 if [ "$rc" != 0 ] || grep -q '^SKIPPED ' "$report"; then incomplete=1; fi

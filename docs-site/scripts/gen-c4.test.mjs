@@ -1,5 +1,5 @@
 // Tests for gen-c4.mjs (see CONTRACT.md). Run: node --test docs-site/scripts/*.test.mjs
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,8 +15,20 @@ const REPO_ROOT = path.resolve(HERE, '../..');
 
 const { generate, scrubInternal, readPalette } = await import(pathToFileURL(GEN).href);
 
+// Every temp dir a test makes is removed after the file's tests, passing or failing: a variant is a
+// full copy of the fixture tree, and they used to pile up in the temp dir.
+const tmpDirs = [];
+const mkTmp = (prefix) => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+};
+after(() => {
+  for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
 function variant(mutate, src = FULL) {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'genc4-'));
+  const d = mkTmp('genc4-');
   fs.cpSync(src, d, { recursive: true });
   const tp = path.join(d, 'docs-site/src/styles');
   fs.mkdirSync(tp, { recursive: true });
@@ -550,7 +562,7 @@ test('palette: the focus colour marks only the restactd system and host, and no 
 });
 
 test('palette: a missing token is an error naming it; so is a missing theme file', () => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-'));
+  const d = mkTmp('theme-');
   const css = fs.readFileSync(THEME, 'utf8').replace(/\s*--c4-edge-label:[^;]*;/, '');
   const f = path.join(d, 'theme.css');
   fs.writeFileSync(f, css);

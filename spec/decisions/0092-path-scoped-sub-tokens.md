@@ -177,7 +177,7 @@ registry's one-token-one-behavior policy.
 - Mint is rate-limited; an unbounded mint would be a signature-DoS.
 - The `Origin: null` reachability is a real, documented host obligation (D6) — the sub-token is
   only as useful as the opaque-origin frame's ability to present it.
-- The normative text is draft §path-scoped-tokens; the token row and schema enum entry are in
+- The normative text is Delegation draft §path-scoped-tokens; the token row and schema enum entry are in
   the registry and `openapi/x-restact-extension.schema.json`.
 - **Not in v1, deliberately:** write-capable sub-tokens (restact#184); multi-prefix tokens; a
   dedicated signing key; an operator env-gate disabling the mint endpoint host-side (a

@@ -22,12 +22,12 @@ POST /v1/pages/home:visit           # an action: may change state
 GET  /v1/pages/home                 # no verb: the data stored on the object
 ```
 
-- Object path. `pages/home` names an object. Its data is a set of string properties you read and write with `GET` and `PUT`.
+- Object path. `pages/home` names an object. Its data is a set of named properties, each holding a JSON value, which you read and write with `GET` and `PUT`.
 - Verb. `:visit` after the path names a verb attached to that object, or to a pattern such as `pages/{id}` that covers many objects.
 - Function or action. A function is called with `GET`, may be cached, and the host refuses any write it attempts. An action is called with `POST` and may write.
 - Sandbox. Each call runs under a fuel (compute) limit, a time limit and a memory limit. A verb that loops forever is stopped with `429`, not left running.
 - Capabilities. A verb sees only the host interfaces it was granted: logging by default, and object data, composition and similar interfaces when the deployment asks for them.
-- Run as the caller. A verb acts with the authority of whoever called it. It cannot read or write anything the caller could not.
+- Run as the caller. By default a verb acts with the authority of whoever called it, so it cannot read or write anything the caller could not. A verb deployed with `runs_as=owner` runs with its owner's authority instead.
 
 [The model in one page](../concepts/overview.md) expands each of these.
 
