@@ -341,7 +341,7 @@ fn compile_child_request_watchdog_is_the_backstop_plus_five_seconds() {
     };
     let derived = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7);
     assert_eq!(derived.backstop(), Duration::from_secs(15), "twice the CPU limit plus a second");
-    assert_eq!(u64::from(wall_ms(&derived)), (derived.backstop() + Duration::from_secs(5)).as_millis());
+    assert_eq!(u128::from(wall_ms(&derived)), (derived.backstop() + Duration::from_secs(5)).as_millis());
     let overridden = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7).wall_backstop(Duration::from_millis(1500));
     assert_eq!(u64::from(wall_ms(&overridden)), 6500, "the override moves the watchdog with it");
 }
