@@ -990,6 +990,37 @@ fn a_gated_http_verb_check_skips_when_the_token_is_not_advertised() {
     assert!(!skips_for_token(Profile::Full, "verb-http-handler", &feats(&["verb-http-handler"])));
 }
 
+/// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
+const HTTPV_GATED_OPS: [(&str, &str); 5] = [
+    ("publish", "event-subscriptions"),
+    ("set-bytes-at", "object-binary-write"),
+    ("set-at-if", "object-cas"),
+    ("remove", "object-remove"),
+    ("remove-at", "object-remove"),
+];
+
+/// A check that sends an op behind a token of its own gates on that token, so a server without it reports the
+/// check unavailable instead of refusing the upload and failing. The ops are the probe's (examples/http-probe), and
+/// the check's run site is the nearest `r.run(` above the line that builds the op.
+#[test]
+fn an_http_verb_check_that_sends_a_gated_op_gates_on_the_ops_token() {
+    let src = runner_source();
+    let from = src.find("const HTTPV_TOKEN").expect("the HTTP verbs section moved");
+    let section = &src[from..];
+    let body = section.find("fn http_verb_checks").expect("http_verb_checks moved");
+    let end = section[body..].find("\n}\n").map_or(section.len(), |i| body + i);
+    let section = &section[..end];
+    for (op, token) in HTTPV_GATED_OPS {
+        for needle in [format!("\"op\": \"{op}\""), format!("\\\"op\\\":\\\"{op}\\\"")] {
+            for (at, _) in section.match_indices(&needle) {
+                let site = section[..at].rfind("r.run(").map(|i| &section[i..at]).unwrap_or_else(|| panic!("`{op}` is built outside a check's run site"));
+                let gate = &site[..site.find("|c|").unwrap_or(site.len())];
+                assert!(gate.contains(&format!("\"{token}\"")), "a check sends the `{op}` op without gating on `{token}`: {gate}");
+            }
+        }
+    }
+}
+
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
 const WEBHOOK_ROWS: [(&str, &str); 4] = [
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),

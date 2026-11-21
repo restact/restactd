@@ -3,8 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::http_probe::probe_bytes;
-use std::collections::{BTreeSet, HashSet};
+use super::http_probe::{gated_probe_bytes, probe_bytes};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::http_verb::{HttpDecl, TOKEN_HANDLERS};
@@ -72,4 +72,65 @@ fn a_component_importing_the_http_interfaces_needs_the_declaration() {
         Err(other) => panic!("wanted invalid-input, got {other:?}"),
         Ok(_) => panic!("an undeclared HTTP verb deployed"),
     }
+}
+
+/// The `rest-act:plugin` interfaces a component imports, each with the functions it imports from it
+/// (the component type carries only the functions the guest uses, so a gated function shows here).
+fn plugin_imports(bytes: &[u8]) -> BTreeMap<String, BTreeSet<String>> {
+    use wasmtime::component::types::ComponentItem;
+    let e = exec(&[TOKEN_HANDLERS]);
+    let (component, _, _) = e.compile_code(bytes).expect("the fixture compiles");
+    let engine = component.engine();
+    let mut out = BTreeMap::new();
+    for (name, item) in component.component_type().imports(engine) {
+        let Some(iface) = name.strip_prefix("rest-act:plugin/") else { continue };
+        let iface = iface.split('@').next().unwrap_or(iface).to_string();
+        let funcs = match item.ty {
+            ComponentItem::ComponentInstance(i) => i
+                .exports(engine)
+                .filter(|(_, it)| matches!(it.ty, ComponentItem::ComponentFunc(_)))
+                .map(|(n, _)| n.to_string())
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        out.insert(iface, funcs);
+    }
+    out
+}
+
+fn want(spec: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
+    spec.iter().map(|(i, fs)| (i.to_string(), fs.iter().map(|f| f.to_string()).collect())).collect()
+}
+
+/// The conformance fixture imports only what `verb-http-handler` brings with it: the `request` and `response`
+/// interfaces, and the `compose` and base `object` (`set`, `set-at`) the HTTP Verbs checks drive. A function
+/// behind its own token (`event.publish`; `object.set-at-if`, `remove`, `remove-at`, `set-bytes-at`) makes a server
+/// without that token refuse the upload, so every HTTPV check fails there.
+#[test]
+fn the_conformance_probe_imports_only_what_the_http_handler_token_implies() {
+    let got = plugin_imports(&probe_bytes());
+    let allowed = want(&[
+        ("types", &[]),
+        ("request", &["method", "header"]),
+        ("response", &["set-status", "set-header", "set-content-type"]),
+        ("object", &["set", "set-at"]),
+        ("compose", &["invoke"]),
+    ]);
+    assert_eq!(got, allowed, "examples/http-probe imports something verb-http-handler does not imply");
+}
+
+/// The second fixture carries every op that needs a token of its own, so a host test that exercises
+/// `publish`, `set-at-if`, `remove` or `set-bytes-at` deploys it.
+#[test]
+fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
+    let got = plugin_imports(&gated_probe_bytes());
+    let all = want(&[
+        ("types", &[]),
+        ("request", &["method", "header"]),
+        ("response", &["set-status", "set-header", "set-content-type"]),
+        ("event", &["publish"]),
+        ("object", &["set", "set-at", "set-at-if", "remove", "remove-at", "set-bytes-at"]),
+        ("compose", &["invoke"]),
+    ]);
+    assert_eq!(got, all, "examples/http-probe-gated lost or gained an import");
 }
