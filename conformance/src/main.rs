@@ -2169,6 +2169,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let ct = [("content-type", "application/wasm")];
         stored(&c.send("PUT", "/v1/confhook", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
         let deploy = |verb: &str, kind: &str, wasm: &[u8]| c.send("POST", &format!("/v1/modules?verb=confhook:{verb}&kind={kind}"), &ct, Some(wasm));
+        // The second kind of each name replaces the first, and the core-profile pass meets the routes the full pass left,
+        // so every accepted deploy here may be a replacement (core draft, deployment profile).
         for hook in ["onFoo", "onCreate"] {
             let r = deploy(hook, "function", &wc)?;
             status(&r, 400).map_err(|e| format!("{hook} as a function must be refused: {e}"))?;
@@ -2176,13 +2178,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if has_hooks {
             for name in ["onCreate", "onChange", "onDelete"] {
                 let r = deploy(name, "action", &demo)?;
-                status(&r, 201).map_err(|e| format!("{name} as an action must be accepted under lifecycle-hooks: {e}"))?;
+                deploy_replaced(&r).map_err(|e| format!("{name} as an action must be accepted under lifecycle-hooks: {e}"))?;
             }
         }
         for name in ["on", "online", "onboardUser"] {
             for (kind, wasm) in [("function", &wc), ("action", &demo)] {
                 let r = deploy(name, kind, wasm)?;
-                status(&r, 201).map_err(|e| format!("{name} is not a hook name; as a {kind} it must be accepted: {e}"))?;
+                deploy_replaced(&r).map_err(|e| format!("{name} is not a hook name; as a {kind} it must be accepted: {e}"))?;
             }
         }
         Ok(())
@@ -2703,6 +2705,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // may not read is absent from the representation (ADR-0023).
             r.run("OPT/DATAPLANE-04", Optional("data-properties"), |c| {
                 dp_deploy(c, "dp-read/%7Bid%7D:bump", &counter)?;
+                props_exposed(c, "dp-read/%7Bid%7D:bump")?;
                 dp_props(
                     c,
                     "dp-read/%7Bid%7D:bump",
@@ -7109,7 +7112,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         r.run("COMPOSE/EDGE-KIND", Level::Optional("composition"), |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
             let go = [("authorization", ah.as_str())];
-            let deploy = |q: &str, src: &str| status(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?, 201);
+            // Every deploy may replace a verb: the check redeploys `ek:t` and `ek:a`, and the core-profile pass meets the routes the full pass left.
+            let deploy = |q: &str, src: &str| deploy_replaced(&c.send("POST", &format!("/v1/modules?{q}&exec=public&lang=text/javascript&wall_ms=30000"), &ha, Some(src.as_bytes()))?);
             let t_fn = r#"function invoke(i){ return "t-fn-ran"; }"#;
             let t_act = r#"function invoke(i){ return "t-act-ran"; }"#;
             let caller = r#"function invoke(i){ return compose("ek:t", "{}"); }"#;
