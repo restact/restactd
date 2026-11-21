@@ -1,0 +1,77 @@
+# Inputs and outputs of the third-party notices generator (scripts/release/notices.sh).
+# Regenerate with `make notices`; never edit by hand.
+
+# deny.toml [licenses]
+d4a26a9e11a68fc716bac802d85f9f4dc6778cc662dc4125cda533c74718c313
+
+# release/notices/about.base.toml
+a94ab29d68fd39a26ba62b8c206ba8332bca6353e771ae63cd21c48f0a4edf73
+
+# release/notices/fingerprint.txt
+9a0347768b6175eb584e27f84134d605282d323948f28a85d61b2b62805d9154
+
+# release/notices/restact-aarch64-apple-darwin.txt
+15557e39df26a7e6773de904c079146d51bb9210975b16f348c5a029188b2f75
+
+# release/notices/restact-aarch64-unknown-linux-gnu.txt
+dd9c2fa93077535902087be534ee3358072d1ffb8f0eb10b9fd62e9b277e42c8
+
+# release/notices/restact-conformance-aarch64-apple-darwin.txt
+5e244210ff8d2d8a09054054cc20e3d1b25738b06a79b46e86b7d980976f415d
+
+# release/notices/restact-conformance-aarch64-unknown-linux-gnu.txt
+0b83b028a5aebc43a8a1537277c08257922d7f7b581ecbfd64bb02fe2496cf44
+
+# release/notices/restact-conformance-x86_64-unknown-linux-gnu.txt
+97f347202570b86fc205a3d706806d9fb291a895cbf0b96dcbfd59d68f099cc2
+
+# release/notices/restact-x86_64-unknown-linux-gnu.txt
+612b91b62aa5ac4ced83da0f4b5da38739a0e7f47ba22d8afd2131d2c97b219c
+
+# release/notices/restactd-aarch64-apple-darwin.txt
+c9d2fc71c4d81fe7f676815e63d8adc8cf1a583bfcfc36e411f4efa8809e7703
+
+# release/notices/restactd-aarch64-unknown-linux-gnu.txt
+3e03a7169633f6e9af7c8f16d50be876d1b574e1973067877162084da1f0d3d1
+
+# release/notices/restactd-full-aarch64-apple-darwin.txt
+444c8e65134275adcc4ebb0b4b53399ec819a87ae8793c145fc6444b5ead7281
+
+# release/notices/restactd-full-aarch64-unknown-linux-gnu.txt
+dc4d0d96ffe6e33f61527a0de4b9ab00b5a2a8ef6e7ababfae0686142e875cd6
+
+# release/notices/restactd-full-x86_64-unknown-linux-gnu.txt
+3f65a6c4cddf675234e7c6b975594b824a54a8e191aab2da8b13de931812202d
+
+# release/notices/restactd-runners.txt
+3de1895c22953497fe97edf8c3e735177e27a46266d5b7f6205596375cf56be9
+
+# release/notices/restactd-x86_64-unknown-linux-gnu.txt
+36433094792388d0eda64374ef3082479007623541a40f58b6f4beb36bcaf855
+
+# release/notices/texts.toml
+4f9fd7416eef5ac5dd9cbeb6596020093fa693206051a1e0ebd91e4dabd6f977
+
+# release/notices/texts/compiler-rt.txt
+ee614ec3f6ef6444edc8a10de625e64d18d3fb025800c6a72919430be04f816a
+
+# release/notices/texts/llvm-exception.txt
+ddabf2be4dbf3d983bce354836ed5b72221aba21e807e308948f182423c79306
+
+# release/notices/texts/monty-LICENSE.txt
+5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd
+
+# release/notices/texts/ruff-LICENSE.txt
+2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18
+
+# release/notices/texts/rust-std.txt
+f0b4419aad1fe19c69686178214fe44da42206a52d18153e68b4ae3df860126c
+
+# release/notices/texts/wasi-libc.txt
+c5ddad0671841fd65f41434e619ddc11c1f22785f539c41c52cef9ccb24a6f96
+
+# scripts/release/notices.py
+3a86466eb554b3d93a6fff206a42911f71609fc3fc88903f4b6bf741337b7ec7
+
+# scripts/release/notices.sh
+e9b4f9c4bc008c3ce5643aecb37439ba71236940e26237ccb1827dc342a21528
