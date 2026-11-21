@@ -2344,6 +2344,14 @@ mod builtin_abort_tests {
         };
     }
 
+    /// A dense array of 2**bits `undefined`s. Nothing charges `push.apply`, while `concat`, `fill` and `Array.from` over a
+    /// long array are charged, so only this builds one under the cap.
+    macro_rules! dense {
+        ($bits:literal) => {
+            concat!("(function () { var c = new Array(60000), a = []; while (a.length < (1 << ", $bits, ")) a.push.apply(a, c); a.length = 1 << ", $bits, "; return a; })()")
+        };
+    }
+
     /// Both forms: bare, and inside `try/catch`, which an uncatchable abort must skip.
     macro_rules! abort_cases {
         ($($name:ident => $body:expr;)*) => {$(
@@ -2422,17 +2430,17 @@ mod builtin_abort_tests {
         arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
         arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
         arraylike_sort => "Array.prototype.sort.call({ length: 1 << 18 })";
-        fast_copywithin => "Array.from({ length: 1 << 19 }).copyWithin(0, 1)";
-        fast_reverse => "Array.from({ length: 1 << 19 }).reverse()";
-        fast_splice => "Array.from({ length: 1 << 18 }).splice(0, 1)";
-        fast_indexof => "Array.from({ length: 1 << 19 }).indexOf(2)";
-        fast_lastindexof => "Array.from({ length: 1 << 19 }).lastIndexOf(2)";
-        fast_includes => "Array.from({ length: 1 << 19 }).includes(2)";
+        fast_copywithin => concat!(dense!("19"), ".copyWithin(0, 1)");
+        fast_reverse => concat!(dense!("19"), ".reverse()");
+        fast_splice => concat!(dense!("18"), ".splice(0, 1)");
+        fast_indexof => concat!(dense!("19"), ".indexOf(2)");
+        fast_lastindexof => concat!(dense!("19"), ".lastIndexOf(2)");
+        fast_includes => concat!(dense!("19"), ".includes(2)");
         // The comparison's own bound: 6000 elements gather and write back in 12k units, under the 30k a 3-tick cap
         // allows, and their ~75k comparisons trip it. (Removing the comparison poll turns these red.)
         sort_short_strings => "Array(6000).fill('ab').sort()";
         sort_numbers => "Array(6000).fill(7).sort()";
-        fast_slice => "Array.from({ length: 1 << 19 }).slice()";
+        fast_slice => concat!(dense!("19"), ".slice()");
         arraylike_slice => "Array.prototype.slice.call({ length: 2 ** 32 - 1 })";
         arraylike_splice_all => "Array.prototype.splice.call({ length: 2 ** 32 - 1 }, 0)";
         // About 160 KiB of text: its conversion is charged 20k units, so only the values and bytes consumed by the
@@ -2649,17 +2657,14 @@ mod builtin_abort_tests {
     }
 
     /// The victim builders must themselves finish under the cap, or a cell would end in its builder and pass without
-    /// reaching the builtin it is about. `concat` and `fill` over a long array are charged, so the long arrays are built
-    /// by `Array.from({ length })`, whose elements are `undefined`: reverse, copyWithin, slice and splice cost the same
+    /// reaching the builtin it is about. `concat`, `fill` and `Array.from` over a long array are charged, so the long arrays are built
+    /// by `push.apply`, whose elements are `undefined`: reverse, copyWithin, slice and splice cost the same
     /// fuel per element over them as over numbers, indexOf, lastIndexOf and includes 15 to 35 percent less. The join and
     /// sort cells need values, so they use a shorter filled array that their builtin still runs past the cap on.
     #[test]
     fn the_victim_builders_finish_under_the_cap() {
-        for bits in [13, 16, 18, 19] {
-            expect_ok(
-                "victim builder",
-                &format!("function invoke(i){{ var a = Array.from({{ length: 1 << {bits} }}); return 'done'; }}"),
-            );
+        for build in [dense!("13"), dense!("16"), dense!("18"), dense!("19")] {
+            expect_ok("victim builder", &format!("function invoke(i){{ var a = {build}; return 'done'; }}"));
         }
         expect_ok("filled victim", "function invoke(i){ var a = Array(1 << 13).fill(1); return 'done'; }");
         // The sort victims are filled.
@@ -2713,11 +2718,11 @@ mod builtin_abort_tests {
     }
 
     reentrancy_cases! {
-        copywithin => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.copyWithin(0, 1)";
-        reverse => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.reverse()";
+        copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)";
+        reverse => dense!("19"), "v.length = 0", "v.reverse()";
         sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()";
-        indexof => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.indexOf(2)";
-        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array.from({ length: 1 << 19 }))";
+        indexof => dense!("19"), "v.length = 0", "v.indexOf(2)";
+        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")");
     }
 }
 
@@ -3014,7 +3019,7 @@ mod value_crossing_tests {
     #[test]
     fn a_tripped_interrupt_inside_stringify_is_not_turned_into_invalid_input() {
         // The array is built by doubling, which a 3-tick cap does not trip in; stringifying it does.
-        let m = pending_message("Array.from({ length: 1 << 19 })");
+        let m = pending_message("(function () { var c = new Array(60000), a = []; while (a.length < (1 << 19)) a.push.apply(a, c); a.length = 1 << 19; return a; })()");
         assert_eq!(m, "interrupted", "the interrupt was replaced (a catchable invalid-input, or another error)");
     }
 
@@ -3032,7 +3037,7 @@ mod value_crossing_tests {
         let ctx = rquickjs::Context::full(&rt).unwrap();
         ctx.with(|c| {
             let n: usize = c
-                .eval("Array.from({ length: 1 << 19 }).length")
+                .eval("(function () { var c = new Array(60000), a = []; while (a.length < (1 << 19)) a.push.apply(a, c); a.length = 1 << 19; return a; })().length")
                 .unwrap();
             assert_eq!(n, 1 << 19);
         });

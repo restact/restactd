@@ -644,6 +644,14 @@ fn reentrancy(name: &str, victim: &str, shrink: &str, call: &str) {
     }
 }
 
+/// A dense array of 2**bits `undefined`s. Nothing charges `push.apply`, while `concat`, `fill` and `Array.from` over a
+/// long array are charged, so only this builds one under the cap.
+macro_rules! dense {
+    ($bits:literal) => {
+        concat!("(function () { var c = new Array(60000), a = []; while (a.length < (1 << ", $bits, ")) a.push.apply(a, c); a.length = 1 << ", $bits, "; return a; })()")
+    };
+}
+
 macro_rules! reentrancy_cases {
     ($($name:ident => $victim:expr, $shrink:expr, $call:expr;)*) => {$(
         #[test]
@@ -652,16 +660,16 @@ macro_rules! reentrancy_cases {
 }
 
 reentrancy_cases! {
-    reentrancy_copywithin => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.copyWithin(0, 1)";
-    reentrancy_reverse => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.reverse()";
+    reentrancy_copywithin => dense!("19"), "v.length = 0", "v.copyWithin(0, 1)";
+    reentrancy_reverse => dense!("19"), "v.length = 0", "v.reverse()";
     reentrancy_sort => "Array(1 << 13).fill(1)", "v.length = 0", "v.sort()";
-    reentrancy_indexof => "Array.from({ length: 1 << 19 })", "v.length = 0", "v.indexOf(2)";
-    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array.from({ length: 1 << 19 }))";
+    reentrancy_indexof => dense!("19"), "v.length = 0", "v.indexOf(2)";
+    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", concat!("v.set(", dense!("19"), ")");
 }
 
 /// The victim builders of the abort and reentrancy cells must themselves finish under the same 3-tick cap, or a cell
-/// would end in its builder and pass without reaching the builtin it is about. `Array.from({ length })` is the one
-/// builder of a long array that nothing charges (`concat` and `fill` are), and its elements are `undefined`: reverse,
+/// would end in its builder and pass without reaching the builtin it is about. `push.apply` is the one
+/// builder of a long array that nothing charges (`concat`, `fill` and `Array.from` are), and its elements are `undefined`: reverse,
 /// copyWithin, slice and splice cost the same fuel per element over them as over numbers, indexOf, lastIndexOf and
 /// includes 15 to 35 percent less. The join and sort cells need values, so they use a shorter filled array that
 /// their builtin still runs past the cap on.
@@ -673,8 +681,7 @@ fn builder_ok(r: &Run) -> bool {
 #[test]
 fn the_victim_builders_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
-    for bits in [16, 18, 19] {
-        let build = format!("Array.from({{ length: 1 << {bits} }})");
+    for (bits, build) in [(16, dense!("16")), (18, dense!("18")), (19, dense!("19"))] {
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the 3-tick cap: {}", r.answer);
     }
