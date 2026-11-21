@@ -1161,8 +1161,9 @@ hot_cases! {
 }
 
 /// The largest N the two-slot ping-pong builds under the 24 MiB QuickJS heap: the slots are each N bytes and both are live while
-/// the second is made, so 12 MiB less 64 KiB fits and 12 MiB less 8 KiB runs out of memory in the setup.
-const PING_PONG_BYTES: u64 = (12 << 20) - 65536;
+/// the second is made, so 12 MiB less 128 KiB fits and 12 MiB less 64 KiB runs out of memory in the setup (the counting
+/// allocator charges every block its rounded size and 8 bytes more).
+const PING_PONG_BYTES: u64 = (12 << 20) - 131072;
 
 /// The statements of a loop that makes a realloc move the block on every iteration (dlmalloc best-fits a small request
 /// into the smallest free chunk that holds it):

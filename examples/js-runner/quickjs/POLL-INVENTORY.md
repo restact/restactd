@@ -103,7 +103,7 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 - **The allocator's realloc copy** cannot be split from the series (follow-up [#1578](https://github.com/stackumi/restactd/issues/1578)): `realloc_func` in
   `resize` and `transfer`, and the realloc of a string buffer, run inside the allocator, and it copies at 1 fuel a byte when the block moves. A block
   moves whenever something is allocated after it, so it almost always does. 0027 charges the copy of `resize` and `transfer` after the move, at the
-  exit that already charges the zeroing, so a loop of moves is charged and a gap is one copy at most (about 13.7M to 15.8M in the cells, a ping-pong of 12 MiB
+  exit that already charges the zeroing, so a loop of moves is charged and a gap is one copy at most (about 13.6M to 15.7M in the cells, a ping-pong of 12 MiB
   blocks); the single copy remains. Measured in the wasm runner before 0027:
   `new ArrayBuffer(8 MiB, { maxByteLength: 16 MiB }).resize(16 MiB)` costs 16.8M fuel, the 8.39M zeroing plus an 8.39M copy, in a gap of 19.1M
   (the same with 32 blockers of 64 KiB); `transfer` of an 11 MiB buffer to 11 MiB + 4 KiB on a filled heap 21.3M against 6.1M unmoved;
