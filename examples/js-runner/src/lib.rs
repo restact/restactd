@@ -2543,8 +2543,9 @@ mod builtin_abort_tests {
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
     }
 
-    // A replace's results are released and its replacements copied into the output. The cap of 3 ticks is 30k units, so a
-    // victim sized to finish its own setup and the earlier loops under it is cut off only by the charge the case is about.
+    // A replace's results are released, its replacements are copied into the output, and the stretches after a loop's last
+    // poll are debited. The cap of 3 ticks is 30k units, so a victim sized to finish its own setup and the earlier loops
+    // under it is cut off only by the charge the case is about.
     abort_cases! {
         // 19 matches of 254 captures: the collection and the output are charged 1,524 units a match, under the cap, and the
         // release (257 units a match) takes the call over it.
@@ -2561,6 +2562,12 @@ mod builtin_abort_tests {
         string_replace_function_result_wide => "var big = '\\u0100'; while (big.length < (1 << 21)) big = big + big; 'a'.replace('a', function () { return big; })";
         string_replace_function_result_rope => "var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r; 'a'.replace('a', function () { return r; })";
         string_replaceall_function_result_many => "var r = 'a'; while (r.length < (1 << 16)) r = r + r; 'a'.repeat(200).replaceAll('a', function () { return r; })";
+        // 31 and 32 elements: one short of a chunk and a whole chunk, so the debit is the whole of the loop's charge or none of it.
+        spread_of_a_31_element_array => "var a = Array(31).fill(0); for (var j = 0; j < 1500; j++) { [...a]; }";
+        spread_of_a_32_element_array => "var a = Array(32).fill(0); for (var j = 0; j < 1500; j++) { [...a]; }";
+        array_from_31_element_arraylike => "var o = { length: 31 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
+        array_from_33_element_arraylike => "var o = { length: 33 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
+        regexp_replace_global_31_results => "var re = /a/g, s = 'a'.repeat(31); for (var j = 0; j < 400; j++) { s.replace(re, 'x'); }";
     }
 
     /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build

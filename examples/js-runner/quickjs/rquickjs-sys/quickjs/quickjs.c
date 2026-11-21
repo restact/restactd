@@ -18079,6 +18079,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                                              js_dup(arrp[i]), JS_PROP_C_W_E) < 0)
                 goto exception;
         }
+        js_interrupt_debit_small(ctx, JS_POLL_TAIL(count32) * JS_POLL_COLLECT_UNITS); /* since the last poll */
     } else {
     general_case:
         for (;;) {
@@ -43899,6 +43900,7 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
                                             JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                 goto exception;
         }
+        js_interrupt_debit_small(ctx, JS_POLL_TAIL(k) * JS_POLL_VIRTUAL_STEP_UNITS); /* since the last poll */
     }
     if (JS_SetProperty(ctx, r, JS_ATOM_length, js_uint32(k)) < 0)
         goto exception;
@@ -52161,6 +52163,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
         }
     }
+    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_REPLACE_UNITS); /* since the last poll */
     /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at what it frees:
        its array, and a string for every capture that only it holds, counted from its length with no script run */
     for(release = 0; results->len > 0; ) {
