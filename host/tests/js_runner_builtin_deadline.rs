@@ -1350,3 +1350,16 @@ hot_cases! {
     regexp_replace_global_254_captures_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 1000); for (;;) { s.replace(re, 'x'); }";
     regexp_replace_global_254_captures_function_in_a_loop => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 1000); for (;;) { s.replace(re, function () { return 'x'; }); }";
 }
+
+// The string a replacer returns is copied into the output as long as it is, and the heap alone bounds its length. A short replace
+// in a loop never reaches the output loop's poll, so the copy is the stretch. Narrow and wide (two-byte) results, 64 KiB and 1 MiB.
+hot_cases! {
+    regexp_replace_function_result_64k_in_a_loop => "var big = 'x'.repeat(1 << 16); for (;;) { 'a'.replace(/a/g, function () { return big; }); }";
+    regexp_replace_function_result_1m_in_a_loop => "var big = 'x'.repeat(1 << 20); for (;;) { 'a'.replace(/a/g, function () { return big; }); }";
+    regexp_replace_function_result_wide_64k_in_a_loop => "var big = '\\u0100'.repeat(1 << 16); for (;;) { 'a'.replace(/a/g, function () { return big; }); }";
+    regexp_replace_function_result_wide_1m_in_a_loop => "var big = '\\u0100'.repeat(1 << 20); for (;;) { 'a'.replace(/a/g, function () { return big; }); }";
+    // The same append for a wide haystack, a non-global regexp and a string pattern.
+    regexp_replace_function_result_into_wide_output_in_a_loop => "var big = 'x'.repeat(1 << 16); for (;;) { '\\u0100'.replace(/\\u0100/g, function () { return big; }); }";
+    regexp_replace_function_result_non_global_in_a_loop => "var big = 'x'.repeat(1 << 16); for (;;) { 'a'.replace(/a/, function () { return big; }); }";
+    string_replace_function_result_in_a_loop => "var big = 'x'.repeat(1 << 16); for (;;) { 'a'.replace('a', function () { return big; }); }";
+}
