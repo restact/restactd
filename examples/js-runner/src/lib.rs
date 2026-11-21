@@ -2615,7 +2615,8 @@ mod builtin_abort_tests {
         spread_of_a_32_element_array => "var a = Array(32).fill(0); for (var j = 0; j < 1500; j++) { [...a]; }";
         array_from_31_element_arraylike => "var o = { length: 31 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
         array_from_33_element_arraylike => "var o = { length: 33 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
-        // 56 calls are about 37,000 units with the output loop's debit and about 24,000 without it, around the cap of 30,000.
+        // 56 calls are about 36,500 units (652 a call) with the output loop's debit and about 22,600 (404 a call) without it, against
+        // the cap of 30,000.
         regexp_replace_global_31_results => "var re = /a/g, s = 'a'.repeat(31); for (var j = 0; j < 56; j++) { s.replace(re, 'x'); }";
         // A regexp of 254 named groups: each exec is about 12,100 units (4,100 at the flat 16 units a group, without the weight), so the third of them is past the cap, in or after its poll.
         regexp_exec_indices_254_named_groups => "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254); for (var j = 0; j < 5; j++) { re.exec(s); }";
@@ -2709,6 +2710,17 @@ mod builtin_abort_tests {
         rt.run_gc();
         let after = rt.memory_usage().malloc_size;
         assert!(after < before + (1 << 14), "the aborted {what} left {} bytes behind", after.saturating_sub(before));
+    }
+
+    /// A custom `exec` that returns one array of 200 elements for each of 44 matches: the output holds a reference to it
+    /// per result, so the release frees no capture and weighs each result at its 4 units. Charged per capture, the same
+    /// run is about 34,700 units, over the cap of 30,000 (the run is about 26,400 with the condition).
+    #[test]
+    fn a_result_array_the_script_holds_is_not_released_per_capture() {
+        expect_ok(
+            "held result array",
+            "function invoke(i){ var big = new Array(200).fill('a'), n = 0, re = /a/g; re.exec = function () { return n++ < 44 ? big : null; }; 'x'.replace(re, 'y'); return 'done'; }",
+        );
     }
 
     /// A replace cut off in its release loop, its append or its exec frees the results it still holds, the replacement and
