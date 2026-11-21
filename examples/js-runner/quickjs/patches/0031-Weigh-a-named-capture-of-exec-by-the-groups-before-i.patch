@@ -25,11 +25,11 @@ No result changes.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 14 ++++++++++++--
- 1 file changed, 12 insertions(+), 2 deletions(-)
+ quickjs.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index a6f0281..a93b850 100644
+index 3fae641..b285034 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8959,6 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -66,11 +66,12 @@ index a6f0281..a93b850 100644
                  }
                  group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
              }
-@@ -51510,6 +51519,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -51510,6 +51519,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
              }
          }
      }
-+    js_interrupt_debit_small(ctx, named_units); /* since the last poll */
++    if (named_units)
++        js_interrupt_debit_small(ctx, named_units); /* since the last poll */
      ret = obj;
      obj = JS_UNDEFINED;
  fail:

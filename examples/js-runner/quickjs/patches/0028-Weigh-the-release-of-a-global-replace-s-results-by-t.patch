@@ -28,11 +28,11 @@ that this does not charge (#1473). No result changes.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 28 +++++++++++++++++++---------
- 1 file changed, 19 insertions(+), 9 deletions(-)
+ quickjs.c | 30 +++++++++++++++++++++---------
+ 1 file changed, 21 insertions(+), 9 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 1a9d4e5..f81e9af 100644
+index 1a9d4e5..cb9f26e 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8959,7 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -54,7 +54,7 @@ index 1a9d4e5..f81e9af 100644
  
      if (!JS_IsObject(rx))
          return JS_ThrowTypeErrorNotAnObject(ctx);
-@@ -52123,14 +52124,23 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52123,14 +52124,25 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }
@@ -67,8 +67,7 @@ index 1a9d4e5..f81e9af 100644
 +    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at what it frees:
 +       its array, and a string for every capture that only it holds, counted from its length with no script run */
 +    for(release = 0; results->len > 0; ) {
-+        JSValue last, *captures;
-+        uint32_t count;
++        JSValue last;
 +        if (release >= JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS) {
 +            if (js_poll_interrupts_n(ctx, release))
 +                goto exception;
@@ -76,8 +75,11 @@ index 1a9d4e5..f81e9af 100644
 +        }
 +        last = results->arr[--results->len]; /* from the end, as value_buffer_free does */
 +        release += JS_POLL_RELEASE_UNITS;
-+        if (js_get_fast_array(ctx, last, &captures, &count) && count > 1)
-+            release += (int64_t)(count - 1) * JS_POLL_RELEASE_CAPTURE_UNITS;
++        if (JS_VALUE_GET_TAG(last) == JS_TAG_OBJECT) {
++            JSObject *po = JS_VALUE_GET_OBJ(last);
++            if (po->class_id == JS_CLASS_ARRAY && po->fast_array && po->u.array.count > 1)
++                release += (int64_t)(po->u.array.count - 1) * JS_POLL_RELEASE_CAPTURE_UNITS;
++        }
 +        JS_FreeValue(ctx, last);
      }
 -    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);

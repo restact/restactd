@@ -30,7 +30,7 @@ License: MIT
  1 file changed, 39 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f81e9af..d6a723c 100644
+index cb9f26e..ff98338 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -48766,6 +48766,20 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
@@ -41,7 +41,7 @@ index f81e9af..d6a723c 100644
 +
 +/* Append v to b as string_buffer_concat_value does, with the charge of a copy: fewer than 8 characters are under a
 +   unit in either width and are appended as they were. */
-+static inline int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSValueConst v)
++static inline __attribute__((always_inline)) int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSValueConst v)
 +{
 +    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING)) {
 +        JSString *p = JS_VALUE_GET_STRING(v);

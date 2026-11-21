@@ -48774,7 +48774,7 @@ static int string_buffer_concat_value_poll_long(JSContext *ctx, StringBuffer *b,
 
 /* Append v to b as string_buffer_concat_value does, with the charge of a copy: fewer than 8 characters are under a
    unit in either width and are appended as they were. */
-static inline int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSValueConst v)
+static inline __attribute__((always_inline)) int string_buffer_concat_value_poll(JSContext *ctx, StringBuffer *b, JSValueConst v)
 {
     if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_STRING)) {
         JSString *p = JS_VALUE_GET_STRING(v);
@@ -51519,7 +51519,8 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
             }
         }
     }
-    js_interrupt_debit_small(ctx, named_units); /* since the last poll */
+    if (named_units)
+        js_interrupt_debit_small(ctx, named_units); /* since the last poll */
     ret = obj;
     obj = JS_UNDEFINED;
 fail:
@@ -52177,8 +52178,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
     /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at what it frees:
        its array, and a string for every capture that only it holds, counted from its length with no script run */
     for(release = 0; results->len > 0; ) {
-        JSValue last, *captures;
-        uint32_t count;
+        JSValue last;
         if (release >= JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS) {
             if (js_poll_interrupts_n(ctx, release))
                 goto exception;
@@ -52186,8 +52186,11 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
         }
         last = results->arr[--results->len]; /* from the end, as value_buffer_free does */
         release += JS_POLL_RELEASE_UNITS;
-        if (js_get_fast_array(ctx, last, &captures, &count) && count > 1)
-            release += (int64_t)(count - 1) * JS_POLL_RELEASE_CAPTURE_UNITS;
+        if (JS_VALUE_GET_TAG(last) == JS_TAG_OBJECT) {
+            JSObject *po = JS_VALUE_GET_OBJ(last);
+            if (po->class_id == JS_CLASS_ARRAY && po->fast_array && po->u.array.count > 1)
+                release += (int64_t)(po->u.array.count - 1) * JS_POLL_RELEASE_CAPTURE_UNITS;
+        }
         JS_FreeValue(ctx, last);
     }
     js_interrupt_debit(ctx, release);
