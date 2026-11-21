@@ -1,0 +1,3 @@
+[package]
+name = "wasmtime-internal-core"
+version = "40.0.0"

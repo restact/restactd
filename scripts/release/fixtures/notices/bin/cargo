@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Test stub for cargo (scripts/release/notices-test.sh): serves recorded metadata/tree output, never touches a network.
+set -u
+: "${NOTICES_FIXTURES:?}" "${NOTICES_STUB_OUT:?}" "${NOTICES_STUB_ROOT:?}" "${NOTICES_STUB_REG:?}"
+printf 'cargo %s\n' "$*" >> "$NOTICES_STUB_OUT/calls.log"
+cmd="${1:-}"; shift || true
+mp="" feat="" nodef=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --manifest-path) mp="$2"; shift ;;
+    --features) feat="$2"; shift ;;
+    --no-default-features) nodef=1 ;;
+  esac
+  shift
+done
+case "$cmd" in
+  fetch) exit 0 ;;
+  metadata|tree) ;;
+  *) echo "cargo stub: unsupported command $cmd" >&2; exit 2 ;;
+esac
+key="$(basename "$(dirname "$mp")")"
+[ -n "$feat" ] && key="$key.features"
+[ -n "$nodef" ] && key="$key.nodefault"
+if [ "$cmd" = metadata ]; then dir=metadata ext=json; else dir=tree ext=txt; fi
+f="$NOTICES_FIXTURES/$dir/$key.$ext"
+[ -f "$f" ] || f="$NOTICES_FIXTURES/$dir/default.$ext"
+sed -e "s#@ROOT@#$NOTICES_STUB_ROOT#g" -e "s#@REG@#$NOTICES_STUB_REG#g" "$f"
+if [ "$cmd" = tree ] && [ -n "${NOTICES_STUB_TREE_EXTRA:-}" ]; then printf '%s\n' "$NOTICES_STUB_TREE_EXTRA"; fi

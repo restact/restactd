@@ -1,0 +1,3 @@
+[package]
+name = "openbao-fixture"
+version = "0.1.0"

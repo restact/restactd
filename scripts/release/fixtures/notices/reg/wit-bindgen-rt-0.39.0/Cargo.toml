@@ -1,0 +1,3 @@
+[package]
+name = "wit-bindgen-rt"
+version = "0.39.0"
