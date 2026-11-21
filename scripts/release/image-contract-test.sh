@@ -65,6 +65,8 @@ done
 has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/stackumi/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
 has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "label licenses is Apache-2.0" || bad "label licenses is Apache-2.0"
 has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
+has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/THIRD-PARTY-LICENSES\.txt /usr/local/share/doc/restactd/(THIRD-PARTY-LICENSES\.txt)?$' "$TMP/final" \
+  && ok "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" || bad "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" "want COPY dist/\${FLAVOUR}/linux-\${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/local/share/doc/restactd/"
 if [ -f "$DF" ] && ! grep -qE '(^|[ /"])(app|site|docs|spec|examples)(/|[ "]|$)' <(grep -E '^(COPY|ADD)' "$TMP/df"); then ok "no /app, site, docs, spec or examples"; else bad "no /app, site, docs, spec or examples"; fi
 if [ -f "$DF" ] && ! has '^RUN ' "$TMP/final"; then ok "no RUN in the final stage (distroless has no shell)"; else bad "no RUN in the final stage (distroless has no shell)"; fi
 
@@ -118,7 +120,7 @@ setup() { # setup DIR : a scratch repo with every tarball, stub smoke scripts th
   printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/dist/runners/SHA256SUMS"
   for product in restactd restactd-full; do for triple in x86_64 aarch64; do
     n="$product-v$V-$triple-unknown-linux-gnu"
-    mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"
+    mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"; printf "notices\n" > "$TMP/mk/$n/THIRD-PARTY-LICENSES.txt"
     tar -czf "$d/dist/tarballs/$n.tar.gz" -C "$TMP/mk" "$n"
   done; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)

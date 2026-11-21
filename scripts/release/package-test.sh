@@ -13,6 +13,10 @@
 #       carries those four under share/restactd/runners/wasm-runner/ and the server flavours do not. Its SHA256SUMS must be exactly
 #       three bare-name lines in that order that match the files, else the run fails closed with nothing left in --out.
 #   --docs DIR holds README.md CHANGELOG.md [LICENSE*] -> top dir (README+CHANGELOG required, LICENSE* copied if present)
+#   --notices DIR holds the generated third-party notices (release/notices): restactd-<T>.txt, restactd-full-<T>.txt,
+#       restact-<T>.txt, restact-conformance-<T>.txt, restactd-runners.txt. The product's file is packed byte-equal as
+#       THIRD-PARTY-LICENSES.txt (0644) at the top level beside LICENSE; the flag is required, and a missing or empty
+#       per-product file fails closed with nothing left in --out.
 #   Must run on macOS: do not rely on GNU tar flags or sha256sum (pack e.g. with python3 tarfile); this test inspects CONTENTS only.
 #   Missing input => non-zero exit and nothing (no partial/temp file) left in --out.
 set -euo pipefail
@@ -42,11 +46,18 @@ mkwasm() { # DIR: a valid wasm-runner directory
   ( cd "$1" && sha wasm-runner.json wasm_compiler.wasm wasm_runner.wasm >SHA256SUMS )
 }
 mkwasm "$in/runners/wasm-runner"
+# Stub notices: a distinct body per product so a swapped file is caught.
+mkdir -p "$in/notices"
+for n in "restactd-$T" "restactd-full-$T" "restact-$T" "restact-conformance-$T" restactd-runners; do
+  printf 'THIRD-PARTY NOTICES STUB for %s\nmit text\n' "$n" >"$in/notices/$n.txt"
+done
+chmod 0600 "$in/notices/"*.txt
+nfile() { case "$1" in restactd-runners) echo "$in/notices/restactd-runners.txt" ;; *) echo "$in/notices/$1-$T.txt" ;; esac; }
 chmod 0700 "$in/restactd" "$in/restactd-full" "$in/restact" "$in/restact-conformance"; chmod 0600 "$in/runners/"*.wasm "$in/runners/SHA256SUMS" "$in/fix/"* "$in/docs/"* "$in/runners/wasm-runner/"*
 
 run() { # product out [umask] [extra args...]
   local p="$1" o="$2" um="${3:-022}"; shift 3 || shift 2
-  local args=(--product "$p" --version "$V" --out "$o" --docs "$in/docs" --mtime "$MT")
+  local args=(--product "$p" --version "$V" --out "$o" --docs "$in/docs" --mtime "$MT" --notices "$in/notices")
   case "$p" in
     restactd-runners) args+=(--runners "$in/runners") ;;
     restactd|restactd-full) args+=(--target "$T" --bin "$in/$p" --runners "$in/runners") ;;
@@ -109,7 +120,23 @@ PY
   if [ "$p" != restactd-runners ]; then
     for d in README.md CHANGELOG.md LICENSE; do has "$d" && ok "$p: $d" || bad "$p: $d missing"; done
   fi
+  # Third-party notices: the product's own generated file, byte for byte, 0644, beside LICENSE.
+  has THIRD-PARTY-LICENSES.txt && ok "$p: THIRD-PARTY-LICENSES.txt at the top level" || bad "$p: THIRD-PARTY-LICENSES.txt missing"
+  mkdir -p "$tmp/xn-$p"; tar -xzf "$tb" -C "$tmp/xn-$p" 2>/dev/null || true
+  chk "$p: THIRD-PARTY-LICENSES.txt is the product's notices file, byte for byte" cmp "$(nfile "$p")" "$tmp/xn-$p/$name/THIRD-PARTY-LICENSES.txt"
+  printf '%s\n' "$L" | awk -v n="$name/THIRD-PARTY-LICENSES.txt" '$1==n && $2=="0o644"{f=1} END{exit !f}' && ok "$p: THIRD-PARTY-LICENSES.txt is mode 0644" || bad "$p: THIRD-PARTY-LICENSES.txt is not mode 0644"
 done
+
+# The runners tarball carries LICENSE too (decided).
+o="$tmp/o-restactd-runners"
+if [ -f "$o/restactd-runners-$V.tar.gz" ] && tar -tzf "$o/restactd-runners-$V.tar.gz" | grep -qx "restactd-runners-$V/LICENSE"; then
+  ok "runners tarball carries LICENSE"
+else bad "runners tarball carries LICENSE"; fi
+
+# a notices file belongs to ITS product: the slim and full flavours and each target differ
+if [ -f "$tmp/xn-restactd/restactd-$V-$T/THIRD-PARTY-LICENSES.txt" ] && [ -f "$tmp/xn-restactd-full/restactd-full-$V-$T/THIRD-PARTY-LICENSES.txt" ]; then
+  if cmp -s "$tmp/xn-restactd/restactd-$V-$T/THIRD-PARTY-LICENSES.txt" "$tmp/xn-restactd-full/restactd-full-$V-$T/THIRD-PARTY-LICENSES.txt"; then bad "restactd and restactd-full carry the same notices (each must carry its own)"; else ok "restactd and restactd-full carry different notices files"; fi
+else bad "restactd and restactd-full carry different notices files (no archive carries one yet)"; fi
 
 # runner bytes are carried verbatim and identical across the two flavours
 if [ -f "$tmp/o-restactd/restactd-$V-$T.tar.gz" ] && [ -f "$tmp/o-restactd-full/restactd-full-$V-$T.tar.gz" ]; then
@@ -123,14 +150,14 @@ fi
 rm -rf "$tmp/d1" "$tmp/d2"
 run restactd "$tmp/d1" 022 >/dev/null 2>&1 || true
 run restactd "$tmp/d2" 077 >/dev/null 2>&1 || true
-a="$(sha "$tmp/d1/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"; b="$(sha "$tmp/d2/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"
+a="$(sha "$tmp/d1/"*.tar.gz 2>/dev/null | cut -d' ' -f1 || true)"; b="$(sha "$tmp/d2/"*.tar.gz 2>/dev/null | cut -d' ' -f1 || true)"
 [ -n "$a" ] && [ "$a" = "$b" ] && ok "tarball sha256 identical under umask 022 and 077" || bad "tarball sha256 differs/absent across umasks ($a vs $b)"
 
 # the runners tarball is deterministic too, and carries the wasm bytes verbatim
 rm -rf "$tmp/r1" "$tmp/r2"
 run restactd-runners "$tmp/r1" 022 >/dev/null 2>&1 || true
 run restactd-runners "$tmp/r2" 077 >/dev/null 2>&1 || true
-a="$(sha "$tmp/r1/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"; b="$(sha "$tmp/r2/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"
+a="$(sha "$tmp/r1/"*.tar.gz 2>/dev/null | cut -d' ' -f1 || true)"; b="$(sha "$tmp/r2/"*.tar.gz 2>/dev/null | cut -d' ' -f1 || true)"
 [ -n "$a" ] && [ "$a" = "$b" ] && ok "runners tarball sha256 identical under umask 022 and 077" || bad "runners tarball sha256 differs/absent across umasks ($a vs $b)"
 if [ -f "$tmp/o-restactd-runners/restactd-runners-$V.tar.gz" ]; then
   mkdir -p "$tmp/xr"; tar -xzf "$tmp/o-restactd-runners/restactd-runners-$V.tar.gz" -C "$tmp/xr"
@@ -210,5 +237,35 @@ nf "restactd with an empty --runners" restactd --target "$T" --bin "$in/restactd
 nf "restactd-runners without --runners" restactd-runners
 nf "restact-conformance without --fixtures" restact-conformance --target "$T" --bin "$in/restact-conformance" --docs "$in/docs"
 nf "restact without --docs" restact --target "$T" --bin "$in/restact"
+
+# notices: the flag and each per-product file are required; refusal is clear and leaves nothing behind
+nn() { # label product notices-dir-or-"" extra-args...
+  local l="$1" p="$2" nd="$3"; shift 3; local o="$tmp/nn"; rm -rf "$o"; mkdir -p "$o"
+  local a=(--product "$p" --version "$V" --out "$o" --mtime "$MT" --docs "$in/docs" "$@")
+  [ -z "$nd" ] || a+=(--notices "$nd")
+  if bash "$PKG" "${a[@]}" >"$tmp/nn.log" 2>&1; then bad "$l must exit non-zero"
+  else grep -qiE 'notices|THIRD-PARTY' "$tmp/nn.log" && ok "$l: refused, naming the notices" || bad "$l: refused without naming the notices: $(tail -2 "$tmp/nn.log")"; fi
+  [ -z "$(ls -A "$o")" ] && ok "$l: nothing left in --out" || bad "$l: left output behind"
+}
+nn "restactd without --notices" restactd "" --target "$T" --bin "$in/restactd" --runners "$in/runners"
+nn "restact without --notices" restact "" --target "$T" --bin "$in/restact"
+nn "restactd-runners without --notices" restactd-runners "" --runners "$in/runners"
+for miss in "restactd:restactd-$T" "restactd-full:restactd-full-$T" "restact:restact-$T" "restact-conformance:restact-conformance-$T" "restactd-runners:restactd-runners"; do
+  mp="${miss%%:*}"; mf="${miss#*:}"
+  mv "$in/notices/$mf.txt" "$tmp/nsave"
+  case "$mp" in
+    restactd-runners) nn "$mp with its notices file missing" "$mp" "$in/notices" --runners "$in/runners" ;;
+    restactd|restactd-full) nn "$mp with its notices file missing" "$mp" "$in/notices" --target "$T" --bin "$in/$mp" --runners "$in/runners" ;;
+    restact-conformance) nn "$mp with its notices file missing" "$mp" "$in/notices" --target "$T" --bin "$in/$mp" --fixtures "$in/fix" ;;
+    *) nn "$mp with its notices file missing" "$mp" "$in/notices" --target "$T" --bin "$in/$mp" ;;
+  esac
+  mv "$tmp/nsave" "$in/notices/$mf.txt"
+done
+: >"$tmp/nsave"; mv "$in/notices/restact-$T.txt" "$tmp/nreal"; cp "$tmp/nsave" "$in/notices/restact-$T.txt"
+nn "restact with an empty notices file" restact "$in/notices" --target "$T" --bin "$in/restact"
+mv "$tmp/nreal" "$in/notices/restact-$T.txt"
+# another product's file in the directory never stands in
+rm -rf "$tmp/nonly"; mkdir -p "$tmp/nonly"; cp "$in/notices/restactd-$T.txt" "$tmp/nonly/"
+nn "restact given only restactd's notices" restact "$tmp/nonly" --target "$T" --bin "$in/restact"
 
 [ "$fail" = 0 ] && echo "package-test: PASS" || { echo "package-test: FAIL"; exit 1; }

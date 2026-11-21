@@ -1698,6 +1698,49 @@ MUTANTS = [
     ('action', 'a script that does not exist', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\" && scripts/release/no-such-script.sh", 'A05-SCRIPTS'),
 ]
 
+def _notices_runs(job):
+    return '\n'.join(runs(job))
+
+
+def check_notices_wiring(d):
+    """Third-party notices: verify packs with --notices release/notices, the runners job regenerates and diffs,
+    each build leg checks its graph, and the PR gate (ci.yml supply-chain) checks the licence fingerprint."""
+    out = []
+    jobs = d['jobs']
+    pk = [r for r in runs(jobs['verify']) if '--product restactd-runners' in r]
+    if not pk or not all('--notices release/notices' in r for r in pk):
+        out.append('N30-VERIFY-NOTICES verify must pass --notices release/notices to package.sh --product restactd-runners')
+    if 'make notices-verify' not in _notices_runs(jobs['runners']):
+        out.append('N31-RUNNERS-VERIFY the runners job must run make notices-verify')
+    action = os.path.join(ROOT, REAL['action'])
+    arun = ''
+    if os.path.isfile(action):
+        arun = '\n'.join(s.get('run', '') for s in yaml.safe_load(open(action))['runs']['steps'])
+    for leg in ('build-linux-x86_64', 'build-hosted'):
+        txt = _notices_runs(jobs[leg]) + (arun if './.github/actions/release-build' in uses(jobs[leg]) else '')
+        if 'make notices-graph-check' not in txt:
+            out.append(f'N32-LEG-GRAPH {leg} must run make notices-graph-check')
+    return out
+
+
+def check_notices_ci():
+    out = []
+    p = os.path.join(ROOT, '.github/workflows/ci.yml')
+    j = yaml.safe_load(open(p))['jobs'].get('supply-chain')
+    if not j or 'make notices-fingerprint-check' not in _notices_runs(j):
+        out.append('N33-CI-FINGERPRINT ci.yml supply-chain job must run make notices-fingerprint-check')
+    return out
+
+
+NOTICES_MUTANTS = [
+    ('verify: --notices dropped', lambda d: _sub_runs(d['jobs']['verify'], ' --notices release/notices', ''), 'N30-VERIFY-NOTICES'),
+    ('verify: a different notices dir', lambda d: _sub_runs(d['jobs']['verify'], '--notices release/notices', '--notices nowhere'), 'N30-VERIFY-NOTICES'),
+    ('runners: notices-verify dropped', lambda d: _sub_runs(d['jobs']['runners'], 'make notices-verify', 'true'), 'N31-RUNNERS-VERIFY'),
+    ('build-linux-x86_64: graph check dropped', lambda d: _sub_runs(d['jobs']['build-linux-x86_64'], 'make notices-graph-check', 'true'), 'N32-LEG-GRAPH'),
+    ('build-hosted: graph check dropped', lambda d: _sub_runs(d['jobs']['build-hosted'], 'make notices-graph-check', 'true'), 'N32-LEG-GRAPH'),
+]
+
+
 GOOD = {'release': 'release.good.yml', 'docker': 'docker.good.yml', 'action': 'action.good.yml'}
 REAL = {'release': '.github/workflows/release.yml', 'docker': '.github/workflows/docker.yml',
         'action': '.github/actions/release-build/action.yml'}
@@ -1793,6 +1836,17 @@ def main():
         clean = not [x for x in r50 if x.split()[0] == rule]
         row(bool(hit) and clean, f'docs: [{name}] is rejected as {rule}',
             ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    nw = check_notices_wiring(rd)
+    row(not nw, 'the real release.yml wires the third-party notices (verify flag, runners verify, build-leg graph check)', '\n'.join(nw))
+    for name, mut, rule in NOTICES_MUTANTS:
+        md = copy.deepcopy(rd)
+        if not apply_if_present(md, mut):
+            row(False, f'notices mutant [{name}] applies', 'the mutation target is absent from the real file (the wiring is not there yet)')
+            continue
+        mv = check_notices_wiring(md)
+        row(bool([x for x in mv if x.split()[0] == rule]) and not [x for x in nw if x.split()[0] == rule], f'notices: [{name}] is rejected as {rule}', 'reported: ' + (' | '.join(mv) or 'nothing'))
+    nc = check_notices_ci()
+    row(not nc, 'ci.yml supply-chain runs make notices-fingerprint-check', '\n'.join(nc))
     ft, fd = load(os.path.join(here, GOOD['release']))
     base = check_release_nightly(ft, fd)
     row(not base, 'the good release fixture satisfies every nightly rule (the rules are sound)', '\n'.join(base))
