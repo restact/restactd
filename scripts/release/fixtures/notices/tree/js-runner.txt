@@ -1,0 +1,5 @@
+js-runner v0.1.0 (@ROOT@/examples/js-runner)
+rquickjs-sys v0.14.0 (@ROOT@/examples/js-runner/quickjs/rquickjs-sys) (proc-macro)
+rquickjs v0.14.0
+rquickjs-core v0.14.0
+rquickjs-sys v0.14.0 (proc-macro) (*)

@@ -137,7 +137,10 @@ RUN --mount=type=bind,from=js,target=/tiers/js --mount=type=bind,from=py,target=
     cp -a /tiers/py/. /out/examples/py-runner/target/wasm32-wasip2/release/
 RUN chmod -R a+rX /out /src/site /src/docs /src/openapi /src/wit /src/conformance && \
     chmod 0755 /restactd && \
-    mkdir -p /prep/data
+    mkdir -p /prep/data /prep/doc && \
+    cp LICENSE /prep/doc/LICENSE && \
+    cp "release/notices/restactd-full-$(uname -m)-unknown-linux-gnu.txt" /prep/doc/THIRD-PARTY-LICENSES.txt && \
+    chmod 0644 /prep/doc/LICENSE /prep/doc/THIRD-PARTY-LICENSES.txt
 
 # ---- Runtime: distroless cc (Debian 13), non-root 65532 -----------------------
 # Same glibc as the builder. CA roots are in the base; the HEALTHCHECK below is restactd itself.
@@ -166,6 +169,8 @@ COPY --from=prep /src/conformance     /app/conformance
 # The durable store, owned by the runtime user; the process-isolation worker re-exec inherits
 # the same uid.
 COPY --from=prep --chown=65532:65532 /prep/data /data
+# The licence and the third-party notices; the full notices cover any WITH_PG / WITH_OPENBAO choice.
+COPY --from=prep /prep/doc/ /usr/local/share/doc/restactd/
 VOLUME ["/data"]
 
 USER 65532:65532
