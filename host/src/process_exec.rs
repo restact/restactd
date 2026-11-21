@@ -426,6 +426,40 @@ pub struct WireResponse {
     /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_outcome: bool,
+    /// The worker refused the request because stored code or the deployment list could not be read (ADR-0016).
+    /// Set only by the worker host's own restore and fence checks, never from a verb's reply or an error text;
+    /// the parent answers with its own detail and `Retry-After`, as it does for `superseded`. The verb never
+    /// ran, so nothing was committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_fault: Option<StoreFaultKind>,
+}
+
+/// Why a worker refused a request over the store (see [`WireResponse::store_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreFaultKind {
+    /// A read failed: retryable.
+    ReadError,
+    /// The code blob is absent: needs an operator.
+    Missing,
+}
+
+impl From<crate::registry::CodeFault> for StoreFaultKind {
+    fn from(f: crate::registry::CodeFault) -> Self {
+        match f {
+            crate::registry::CodeFault::ReadError => Self::ReadError,
+            crate::registry::CodeFault::Missing => Self::Missing,
+        }
+    }
+}
+
+impl From<StoreFaultKind> for crate::registry::CodeFault {
+    fn from(k: StoreFaultKind) -> Self {
+        match k {
+            StoreFaultKind::ReadError => Self::ReadError,
+            StoreFaultKind::Missing => Self::Missing,
+        }
+    }
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -1380,6 +1414,11 @@ impl ProcessExecutor {
         };
         if resp.unknown_outcome {
             crate::request::mark_unknown_outcome();
+        }
+        // The worker could not read the store and ran nothing. The answer, detail and `Retry-After` are the
+        // parent's own, the ones the in-process executor gives a fenced verb.
+        if let Some(kind) = resp.store_fault {
+            return (Err(crate::wasm_exec::code_fault_error(kind.into())), 0, WorkerExit::Ok, None);
         }
         // The worker ran nothing: its record differed from the pin. The detail is the parent's own.
         if resp.superseded && http.is_some() {
@@ -5816,6 +5855,7 @@ mod tests {
             http: None,
             superseded: false,
             unknown_outcome: false,
+            store_fault: None,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");

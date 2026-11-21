@@ -5573,6 +5573,9 @@ fn invoke_core_resolved(
     // execute check, so a caller who may not run the verb learns nothing of the store, and on the one path
     // every invocation takes: a root, a composed call, a lifecycle hook and a schedule or subscription firing.
     if let Some(fault) = dv.code_fault {
+        if is_root {
+            crate::request::mark_store_fault(route, fault);
+        }
         return Err(code_fault_error(fault));
     }
 
@@ -6272,6 +6275,9 @@ fn invoke_native(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
+    /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
+    /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
+    restore_fault: std::sync::atomic::AtomicBool,
 }
 
 impl ExecCtx {
@@ -6792,6 +6798,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
+        if let Some(e) = self.restore_refusal() {
+            return Err(e);
+        }
         let tenant = entry.map_or_else(|| CostAccount::principal(principal.label()), |e| e.cost_account(principal.label()));
         let (object_path, verb) = split_route(route);
         // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
@@ -6955,8 +6964,13 @@ impl WasmtimeExecutor {
             crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
         // with_request clears rather than restores, so the mark the commit set here is carried to the context
         // the worker reports from (ADR-0161 D21).
-        if let (Some(o), true) = (outer, ctx.unknown_outcome()) {
-            o.mark_unknown_outcome();
+        if let Some(o) = outer {
+            if ctx.unknown_outcome() {
+                o.mark_unknown_outcome();
+            }
+            if let Some((route, fault)) = ctx.store_fault() {
+                o.mark_store_fault(&route, fault);
+            }
         }
         let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
             status,
@@ -6974,6 +6988,9 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
+        if let Some(e) = self.restore_refusal() {
+            return (Err(e), 0, None);
+        }
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,

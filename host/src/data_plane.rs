@@ -126,6 +126,9 @@ pub(crate) fn data_plane_op(
     // (create/rotate + the reserved-member refusals) and DELETE (purge-before-
     // reference) branch on it.
     let mount_match = crate::secrets::is_mount_path(state, object_path);
+    if let Some(e) = state.exec.restore_refusal() {
+        return invoke_error_to_problem(object_path, e);
+    }
     match *method {
         Method::GET => {
             // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.

@@ -292,6 +292,23 @@ async fn fenced_verb_answers_unavailable_and_indexed_routes_still_run() {
     });
 }
 
+// ---- a property write on a fenced verb is refused whole ---------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing() {
+    each!(b, w, fault, role, st, label, {
+        let route = format!("{}/{{id}}:open", w.root);
+        let before = serde_json::to_value(w.store.deployment(&route).unwrap().expect("record")).unwrap();
+        let props = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]}"#;
+        let r = call(&st, "PUT", &format!("/v1/{route}/props"), Some(&w.alice), Some("application/json"), props.as_bytes().to_vec()).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} the owner learns the code is unreadable: {} {}", r.status, r.text);
+        let after = serde_json::to_value(w.store.deployment(&route).unwrap().expect("record")).unwrap();
+        assert_eq!(before, after, "{label} a refused property write changed the stored record");
+        let g = call(&st, "GET", &w.obj(), Some(&w.bob), None, Vec::new()).await;
+        assert!(!names_secret(&g.text), "{label} the refused write loosened the declaration: {}", g.text);
+    });
+}
+
 // ---- 8: shadowing ----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

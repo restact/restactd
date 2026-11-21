@@ -367,9 +367,17 @@ impl WasmtimeExecutor {
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self { ctx, store };
+        let exec = Self { ctx, store, restore_fault: std::sync::atomic::AtomicBool::new(false) };
         exec.load_from_store(role)?;
         Ok(exec)
+    }
+
+    /// The refusal every request gets when the restore could not list the deployments (a worker only); the
+    /// failure is transient, so the client's retry starts a fresh worker.
+    pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
+        self.restore_fault
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| code_fault_error(CodeFault::ReadError))
     }
 
     /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
@@ -392,11 +400,17 @@ impl WasmtimeExecutor {
     fn load_from_store(&self, role: StoreRole) -> Result<()> {
         let recs = match self.store.deployments() {
             Ok(r) => r,
+            // An empty registry would apply no declaration, so no role serves from it (ADR-0016). A server
+            // refuses to boot; a worker must still reply, so it records the fault and refuses each request.
+            Err(e) if role == StoreRole::Server => {
+                anyhow::bail!("refusing to boot: could not read the deployments from the store: {e}")
+            }
             Err(e) => {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: could not read deployments from store: {e}"
                 );
+                self.restore_fault.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Ok(());
             }
         };

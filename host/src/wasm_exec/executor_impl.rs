@@ -110,6 +110,9 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
         WasmtimeExecutor::invoke_http(self, route, required, principal, input, entry)
     }
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        WasmtimeExecutor::restore_refusal(self)
+    }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
     }

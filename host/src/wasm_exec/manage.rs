@@ -623,13 +623,19 @@ impl WasmtimeExecutor {
             &crate::store::StampCtx { via, rollback_of: None },
         );
         crate::http_verb::stamp_record(&mut rec);
+        // The code is read before anything is persisted, so a verb whose code cannot be read (a fenced
+        // record) refuses the write whole instead of storing declarations this node cannot index (ADR-0016).
+        let bytes = match crate::store::read_blob(&*self.store, &rec.sha256, crate::store::BlobClass::Component) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into()))),
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb's code could not be read: {e}");
+                return Some(Err(DeployError::Unavailable(STORE_FAULT_DETAIL.into())));
+            }
+        };
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
-        let bytes = match crate::store::read_blob(&*self.store, &rec.sha256, crate::store::BlobClass::Component) {
-            Ok(Some(b)) => b,
-            _ => return Some(Err(DeployError::Io("code blob missing".into()))),
-        };
         let indexed = self.index_record(&rec, &bytes);
         if indexed.is_ok() {
             // Tell peer nodes to reload this route's (changed) properties (ADR-0050).
