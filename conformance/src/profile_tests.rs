@@ -1002,11 +1002,10 @@ const HTTPV_GATED_OPS: [(&str, &str); 5] = [
 /// The sites in `section` (the HTTP verbs checks) that send a gated op without keeping the `verb-http-handler` gate
 /// or sitting in an `if` whose whole condition is the op's token (inline, or a `has_x` last bound to exactly that).
 fn http_gated_op_violations(section: &str) -> Vec<String> {
-    let text: String = section.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    let text: String = text.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
-    let blank = blank_literals(&text);
-    let keep = |s: &str| -> String { s.chars().zip(text.chars()).filter(|(_, o)| !o.is_whitespace()).map(|(c, _)| c).collect() };
-    let (src, scan) = (keep(&text), keep(&blank));
+    let ascii: String = section.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
+    let (code, blank) = blank_source(&ascii);
+    let keep = |s: &str| -> String { s.chars().zip(code.chars()).filter(|(_, o)| !o.is_whitespace()).map(|(c, _)| c).collect() };
+    let (src, scan) = (keep(&code), keep(&blank));
     let mut out = Vec::new();
     for (op, token) in HTTPV_GATED_OPS {
         for needle in [format!("\"op\":\"{op}\""), format!("\\\"op\\\":\\\"{op}\\\"")] {
@@ -1029,31 +1028,64 @@ fn http_gated_op_violations(section: &str) -> Vec<String> {
     out
 }
 
-/// `src` with the contents of string and char literals replaced by `_`, so a brace inside one is not counted.
-/// `src` is ASCII, so the result has the same length and offsets.
-fn blank_literals(src: &str) -> String {
+/// Two same-length copies of the ASCII source `src`: `code` with comments blanked to spaces, and `scan` that also has
+/// the contents of string and char literals replaced by `_`, so a brace in a comment or literal is not counted.
+/// A `//` or `/*` inside a literal is not a comment.
+fn blank_source(src: &str) -> (String, String) {
     let b = src.as_bytes();
-    let mut out = b.to_vec();
+    let (mut code, mut scan) = (b.to_vec(), b.to_vec());
     let mut i = 0;
     while i < b.len() {
         let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-        let (open, close) = match b[i] {
-            b'r' if !prev_ident => {
-                let hashes = b[i + 1..].iter().take_while(|c| **c == b'#').count();
-                if b.get(i + 1 + hashes) != Some(&b'"') {
-                    i += 1;
-                    continue;
+        if b[i..].starts_with(b"//") {
+            let end = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |n| i + n);
+            code[i..end].fill(b' ');
+            scan[i..end].fill(b' ');
+            i = end;
+            continue;
+        }
+        if b[i..].starts_with(b"/*") {
+            let (mut depth, mut j) = (0, i);
+            while j < b.len() {
+                if b[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if b[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
                 }
-                (i + 2 + hashes, format!("\"{}", "#".repeat(hashes)))
             }
-            b'"' => (i + 1, "\"".to_string()),
-            b'\'' if b.get(i + 1) == Some(&b'\\') || b.get(i + 2) == Some(&b'\'') => (i + 1, "'".to_string()),
-            _ => {
+            let end = j.min(b.len());
+            code[i..end].fill(b' ');
+            scan[i..end].fill(b' ');
+            i = end;
+            continue;
+        }
+        let raw_at = match b[i] {
+            b'r' if !prev_ident => Some(i),
+            b'b' if !prev_ident && b.get(i + 1) == Some(&b'r') => Some(i + 1),
+            _ => None,
+        };
+        let (open, close, raw) = if let Some(r) = raw_at {
+            let hashes = b[r + 1..].iter().take_while(|c| **c == b'#').count();
+            if b.get(r + 1 + hashes) != Some(&b'"') {
                 i += 1;
                 continue;
             }
+            (r + 2 + hashes, format!("\"{}", "#".repeat(hashes)), true)
+        } else if b[i] == b'"' {
+            (i + 1, "\"".to_string(), false)
+        } else if b[i] == b'\'' && (b.get(i + 1) == Some(&b'\\') || b.get(i + 2) == Some(&b'\'')) {
+            (i + 1, "'".to_string(), false)
+        } else {
+            i += 1;
+            continue;
         };
-        let raw = close.len() > 1 || b[i] == b'r';
         let mut j = open;
         while j < b.len() {
             if !raw && b[j] == b'\\' {
@@ -1066,10 +1098,10 @@ fn blank_literals(src: &str) -> String {
             j += 1;
         }
         let end = j.min(b.len());
-        out[open.min(end)..end].fill(b'_');
+        scan[open.min(end)..end].fill(b'_');
         i = end + close.len();
     }
-    String::from_utf8(out).unwrap_or_default()
+    (String::from_utf8(code).unwrap_or_default(), String::from_utf8(scan).unwrap_or_default())
 }
 
 /// The `if .. {` blocks still open at the end of `scan` (the literal-blanked twin of `src`, both whitespace-free):
@@ -1095,8 +1127,7 @@ fn enclosing_ifs(src: &str, scan: &str) -> Vec<(String, usize)> {
 }
 
 /// Whether the `if` condition `cond` is exactly a test for `token`: `r.features.contains("<token>")`, or a `has_x`
-/// whose last binding before the `if` (`before` is the source up to it) is exactly that. A negation or a compound
-/// condition is not a gate.
+/// whose last binding before the `if` (`before` is the source up to it) is exactly that.
 fn cond_names(before: &str, cond: &str, token: &str) -> bool {
     let test = format!("r.features.contains(\"{token}\")");
     cond == test || (cond.starts_with("has_") && before.rfind(&format!("let{cond}=")).is_some_and(|at| before[at + 4 + cond.len()..].starts_with(&format!("{test};"))))
@@ -1104,7 +1135,7 @@ fn cond_names(before: &str, cond: &str, token: &str) -> bool {
 
 /// A check that sends an op behind a token of its own gates on that token, so a server without it reports the
 /// check unavailable instead of refusing the upload and failing. The ops are the probe's (examples/http-probe), and
-/// the check's run site is the nearest `r.run(` above the line that builds the op.
+/// the check's run site is the nearest `r.run(` or `r.run_cond(` above the line that builds the op.
 #[test]
 fn an_http_verb_check_that_sends_a_gated_op_gates_on_the_ops_token() {
     let src = runner_source();
@@ -1153,8 +1184,28 @@ fn the_gated_op_guard_judges_the_cases_it_is_for() {
     assert!(!http_gated_op_violations(&rebound).is_empty(), "only the last binding before the `if` counts");
     let char_brace = format!("{bind}if has_events {{ let _z = \"a\".starts_with('{{'); }}\n{}", run("tok", spaced));
     assert!(!http_gated_op_violations(&char_brace).is_empty(), "a `{{` char literal leaves no block open");
-    let str_brace = format!("{bind}if has_events {{ let _z = \"}}\"; let _y = r#\"{{\"#; }}\n{}", run("tok", spaced));
-    assert!(!http_gated_op_violations(&str_brace).is_empty(), "braces in strings do not move the block edges");
+    let one_sided: Vec<(String, &str)> = vec![
+        (format!(r###"{bind}if has_events {{ let _z = "{{"; }}"###), "a `{` in a string"),
+        (format!(r###"{bind}if has_events {{ let _z = "a\"{{"; }}"###), "a `{` after an escaped quote"),
+        (format!(r###"{bind}if has_events {{ let _y = r#"a"b{{"#; }}"###), "a `{` after a quote in a raw string"),
+        (format!(r###"{bind}if has_events {{ let _y = r##"x"#{{"##; }}"###), "a `{` after `\"#` in a `##` raw string"),
+        (format!(r###"{bind}if has_events {{ let _y = br#"a"b{{"#; }}"###), "a `{` in a raw byte string"),
+        (format!("{bind}if has_events {{ // opens {{\n}}"), "a `{` in a line comment"),
+        (format!("{bind}if has_events {{ /* {{ */ }}"), "a `{` in a block comment"),
+        (format!("{bind}if has_events {{ }}"), "a plain closed block"),
+    ];
+    for (head, what) in one_sided {
+        let src = format!("{head}\n{}", run("tok", spaced));
+        assert!(!http_gated_op_violations(&src).is_empty(), "{what} moved a block edge");
+    }
+    let slashes = format!("{bind}if has_events {{ }} let _u = \"http://x\"; {}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&slashes).is_empty(), "a `//` in a string is not a comment");
+    let bound_after = format!("if has_events {{ {} }}\n{bind}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&bound_after).is_empty(), "a binding after the `if` is not a gate");
+    let trailing = format!("{bind}let a = 1; // note\nif has_events {{ {} }}", run("tok", spaced));
+    assert!(http_gated_op_violations(&trailing).is_empty(), "a trailing comment before the `if` does not change the verdict");
+    let in_comment = format!("{bind}// {}\n/* {} */", run("tok", spaced), run("tok", spaced));
+    assert!(http_gated_op_violations(&in_comment).is_empty(), "an op in a comment is not sent");
     let cond_site = format!("{bind}if has_events {{ r.run(\"OPT/HTTPV-OK\", tok, |c| Ok(())); }}\nr.run_cond(\"OPT/HTTPV-X\", |c| {{ let _x = {spaced}; Ok(None) }});");
     assert!(!http_gated_op_violations(&cond_site).is_empty(), "a `run_cond` site is a run site");
 }
