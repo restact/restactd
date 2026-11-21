@@ -59,7 +59,7 @@ tokens `401`).
 | `RESTACT_COMPILE_CACHE_MAX_BYTES` | `2147483648` | Runtime size cap; least recently used entries go first, the runners stay. |
 | `RESTACT_LOADED_COMPONENTS_MAX_BYTES` | `536870912` | Bound on compiled components kept loaded in memory; dropped by fair share, oldest first, and reload from the compile cache, the script runners are pinned. Whole bytes, at least `134217728`, else boot refuses. |
 | `RESTACT_COMPILE_MAX_MEMORY_MB` | `1024` | Memory ceiling (not enforced on macOS) for one component compile (a child process; over it = `400 invalid-component`). Integer 128-65536; bad value = fatal boot. |
-| `RESTACT_COMPILE_CPU_SECONDS` | `30` | CPU limit for one compile (over it = `400 invalid-component`). Integer 1-600; bad value = fatal boot. |
+| `RESTACT_COMPILE_CPU_SECONDS` | `30` | CPU limit for one compile (over it = `400 invalid-component`); the JS and Python runners compile under it at boot, and one over it (or its wall stop, `2n+1` s) leaves its tier off with a boot line naming this variable. Integer 1-600; bad value = fatal boot. |
 | `RESTACT_COMPILE_CONCURRENCY` | `1` | Compile children at once. Deploys queue per principal: over eight waiting = `429`, no slot in time = `503` + `Retry-After`. The boot logs a `compile ceiling:` line. Integer 1-64; bad value = fatal boot. Under `RESTACT_ISOLATION=process` the pool is the host's alone; workers never compile. |
 | `RESTACT_COMPILE_ALLOW_UNENFORCED` | off | Boot though the boot probe finds the compile memory ceiling unenforced (loud warning). Never covers a fingerprint mismatch or no probe answer. 1/true/on/yes or 0/false/off/no. |
 
