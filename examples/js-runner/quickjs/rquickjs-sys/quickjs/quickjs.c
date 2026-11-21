@@ -3399,7 +3399,7 @@ static no_inline int hash_string_rope_work(JSContext *ctx, JSValueConst val, uin
     }
 }
 
-/* hash_string_rope, counting the leaves it visits. */
+/* The hash of a rope, counting the leaves it visits. */
 static uint32_t hash_string_rope_leaves(JSValueConst val, uint32_t h, int64_t *pleaves)
 {
     if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
@@ -55036,18 +55036,6 @@ static JSValue map_normalize_key(JSContext *ctx, JSValue key)
 static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
 {
     return safe_const(map_normalize_key(ctx, unsafe_unconst(key)));
-}
-
-/* XXX: better hash ? */
-static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
-{
-    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
-        return hash_string(JS_VALUE_GET_STRING(val), h);
-    } else {
-        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
-        h = hash_string_rope(r->left, h);
-        return hash_string_rope(r->right, h);
-    }
 }
 
 /* The hash of a key that earns no charge. A key that does (a string of more than JS_POLL_HASH_FREE characters, a rope or

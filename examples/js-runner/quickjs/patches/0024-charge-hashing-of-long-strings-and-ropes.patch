@@ -49,11 +49,11 @@ Callers:
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 382 ++++++++++++++++++++++++++++++++++++++++++++++++------
- 1 file changed, 339 insertions(+), 43 deletions(-)
+ quickjs.c | 372 +++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 328 insertions(+), 44 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 70bf606..8816333 100644
+index 70bf606..3883481 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -645,6 +645,7 @@ typedef struct JSWeakRefRecord {
@@ -144,7 +144,7 @@ index 70bf606..8816333 100644
 +    }
 +}
 +
-+/* hash_string_rope, counting the leaves it visits. */
++/* The hash of a rope, counting the leaves it visits. */
 +static uint32_t hash_string_rope_leaves(JSValueConst val, uint32_t h, int64_t *pleaves)
 +{
 +    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
@@ -287,22 +287,12 @@ index 70bf606..8816333 100644
  }
  
  static JSValue js_symbol_keyFor(JSContext *ctx, JSValueConst this_val,
-@@ -54902,24 +55039,38 @@ static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
+@@ -54901,25 +55038,27 @@ static JSValueConst map_normalize_key_const(JSContext *ctx, JSValueConst key)
+     return safe_const(map_normalize_key(ctx, unsafe_unconst(key)));
  }
  
- /* XXX: better hash ? */
+-/* XXX: better hash ? */
 -static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
-+static uint32_t hash_string_rope(JSValueConst val, uint32_t h)
-+{
-+    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
-+        return hash_string(JS_VALUE_GET_STRING(val), h);
-+    } else {
-+        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
-+        h = hash_string_rope(r->left, h);
-+        return hash_string_rope(r->right, h);
-+    }
-+}
-+
 +/* The hash of a key that earns no charge. A key that does (a string of more than JS_POLL_HASH_FREE characters, a rope or
 +   a BigInt) sets *costly and is hashed by map_hash_key_charged: one dispatch on the tag serves both. */
 +static inline uint32_t map_hash_key(JSContext *ctx, JSValueConst key, bool *costly)
@@ -330,7 +320,7 @@ index 70bf606..8816333 100644
      case JS_TAG_OBJECT:
      case JS_TAG_SYMBOL:
          h = (uintptr_t)JS_VALUE_GET_PTR(key) * 3163;
-@@ -54930,10 +55081,6 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+@@ -54930,10 +55069,6 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
      case JS_TAG_SHORT_BIG_INT:
          d = JS_VALUE_GET_SHORT_BIG_INT(key);
          goto hash_float64;
@@ -341,7 +331,7 @@ index 70bf606..8816333 100644
      case JS_TAG_FLOAT64:
          d = JS_VALUE_GET_FLOAT64(key);
          /* normalize the NaN */
-@@ -54951,15 +55098,85 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
+@@ -54951,15 +55086,85 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
          break;
      }
      return h ^ ctx->hash_seed ^ hash32(tag);
@@ -428,7 +418,7 @@ index 70bf606..8816333 100644
      list_for_each(el, &s->hash_table[h]) {
          mr = list_entry(el, JSMapRecord, hash_link);
          if (js_same_value_zero(ctx, mr->key, key))
-@@ -54968,6 +55185,37 @@ static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
+@@ -54968,6 +55173,37 @@ static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
      return NULL;
  }
  
@@ -466,7 +456,7 @@ index 70bf606..8816333 100644
  static void map_hash_resize(JSContext *ctx, JSMapState *s)
  {
      uint32_t new_hash_size, i, h;
-@@ -54990,7 +55238,7 @@ static void map_hash_resize(JSContext *ctx, JSMapState *s)
+@@ -54990,7 +55226,7 @@ static void map_hash_resize(JSContext *ctx, JSMapState *s)
      list_for_each(el, &s->records) {
          mr = list_entry(el, JSMapRecord, link);
          if (!mr->empty) {
@@ -475,7 +465,7 @@ index 70bf606..8816333 100644
              list_add_tail(&mr->hash_link, &new_hash_table[h]);
          }
      }
-@@ -55020,8 +55268,9 @@ static JSWeakRefRecord **get_first_weak_ref(JSValueConst key)
+@@ -55020,8 +55256,9 @@ static JSWeakRefRecord **get_first_weak_ref(JSValueConst key)
          return NULL; // pacify compiler
  }
  
@@ -486,7 +476,7 @@ index 70bf606..8816333 100644
  {
      uint32_t h;
      JSMapRecord *mr;
-@@ -55030,6 +55279,7 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
+@@ -55030,6 +55267,7 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
      if (!mr)
          return NULL;
      mr->ref_count = 1;
@@ -494,7 +484,7 @@ index 70bf606..8816333 100644
      mr->map = s;
      mr->empty = false;
      if (s->is_weak) {
-@@ -55045,7 +55295,7 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
+@@ -55045,7 +55283,7 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
      } else {
          mr->key = js_dup(key);
      }
@@ -503,7 +493,7 @@ index 70bf606..8816333 100644
      list_add_tail(&mr->hash_link, &s->hash_table[h]);
      list_add_tail(&mr->link, &s->records);
      s->record_count++;
-@@ -55055,6 +55305,14 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
+@@ -55055,6 +55293,14 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
      return mr;
  }
  
@@ -518,7 +508,7 @@ index 70bf606..8816333 100644
  /* Remove the weak reference from the object weak
     reference list. we don't use a doubly linked list to
     save space, assuming a given object has few weak
-@@ -55114,6 +55372,7 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
+@@ -55114,6 +55360,7 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
      JSMapState *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
      JSMapRecord *mr;
      JSValueConst key, value;
@@ -526,7 +516,7 @@ index 70bf606..8816333 100644
      int is_set;
  
      if (!s)
-@@ -55126,11 +55385,13 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
+@@ -55126,11 +55373,13 @@ static JSValue js_map_set(JSContext *ctx, JSValueConst this_val,
          value = JS_UNDEFINED;
      else
          value = argv[1];
@@ -542,7 +532,7 @@ index 70bf606..8816333 100644
          if (!mr)
              return JS_EXCEPTION;
      }
-@@ -55149,6 +55410,8 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
+@@ -55149,6 +55398,8 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
          return JS_EXCEPTION;
      key = map_normalize_key_const(ctx, argv[0]);
      mr = map_find_record(ctx, s, key);
@@ -551,7 +541,7 @@ index 70bf606..8816333 100644
      if (!mr)
          return JS_UNDEFINED;
      else
-@@ -55164,6 +55427,7 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
+@@ -55164,6 +55415,7 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
      JSMapRecord *mr;
      JSValueConst key;
      JSValue value;
@@ -559,7 +549,7 @@ index 70bf606..8816333 100644
  
      if (!s)
          return JS_EXCEPTION;
-@@ -55172,19 +55436,21 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
+@@ -55172,19 +55424,21 @@ static JSValue js_map_getOrInsert(JSContext *ctx, JSValueConst this_val,
      key = map_normalize_key_const(ctx, argv[0]);
      if (s->is_weak && !is_valid_weakref_target(key))
          return JS_ThrowTypeError(ctx, "invalid value used as WeakMap key");
@@ -584,7 +574,7 @@ index 70bf606..8816333 100644
          if (!mr) {
              JS_FreeValue(ctx, value);
              return JS_EXCEPTION;
-@@ -55205,6 +55471,8 @@ static JSValue js_map_has(JSContext *ctx, JSValueConst this_val,
+@@ -55205,6 +55459,8 @@ static JSValue js_map_has(JSContext *ctx, JSValueConst this_val,
          return JS_EXCEPTION;
      key = map_normalize_key_const(ctx, argv[0]);
      mr = map_find_record(ctx, s, key);
@@ -593,7 +583,7 @@ index 70bf606..8816333 100644
      return js_bool(mr != NULL);
  }
  
-@@ -55219,6 +55487,8 @@ static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
+@@ -55219,6 +55475,8 @@ static JSValue js_map_delete(JSContext *ctx, JSValueConst this_val,
          return JS_EXCEPTION;
      key = map_normalize_key_const(ctx, argv[0]);
      mr = map_find_record(ctx, s, key);
@@ -602,7 +592,7 @@ index 70bf606..8816333 100644
      if (!mr)
          return JS_FALSE;
      map_delete_record(ctx->rt, s, mr);
-@@ -55744,8 +56014,10 @@ static JSValue js_set_isDisjointFrom(JSContext *ctx, JSValueConst this_val,
+@@ -55744,8 +56002,10 @@ static JSValue js_set_isDisjointFrom(JSContext *ctx, JSValueConst this_val,
              if (done) // item is JS_UNDEFINED
                  break;
              item = map_normalize_key(ctx, item);
@@ -615,7 +605,7 @@ index 70bf606..8816333 100644
              if (!found)
                  continue;
              if (JS_IteratorClose(ctx, iter, /*is_exception_pending*/false) < 0)
-@@ -55834,7 +56106,7 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
+@@ -55834,7 +56094,7 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
  {
      JSValue has, item, iter, keys, next, rval;
      JSValueConst setlike;
@@ -624,7 +614,7 @@ index 70bf606..8816333 100644
      bool found;
      JSMapState *s;
      uint64_t size;
-@@ -55865,8 +56137,10 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
+@@ -55865,8 +56125,10 @@ static JSValue js_set_isSupersetOf(JSContext *ctx, JSValueConst this_val,
          if (done) // item is JS_UNDEFINED
              break;
          item = map_normalize_key(ctx, item);
@@ -637,7 +627,7 @@ index 70bf606..8816333 100644
          if (found)
              continue;
          if (JS_IteratorClose(ctx, iter, /*is_exception_pending*/false) < 0)
-@@ -55892,6 +56166,7 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
+@@ -55892,6 +56154,7 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
      JSMapRecord *mr;
      uint64_t size;
      int done, ok;
@@ -645,7 +635,7 @@ index 70bf606..8816333 100644
  
      s = JS_GetOpaque2(ctx, this_val, JS_CLASS_SET);
      if (!s)
-@@ -55920,11 +56195,15 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
+@@ -55920,11 +56183,15 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
              if (done) // item is JS_UNDEFINED
                  break;
              item = map_normalize_key(ctx, item);
@@ -664,7 +654,7 @@ index 70bf606..8816333 100644
                  JS_FreeValue(ctx, item);
                  mr->value = JS_UNDEFINED;
              } else {
-@@ -55950,9 +56229,13 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
+@@ -55950,9 +56217,13 @@ static JSValue js_set_intersection(JSContext *ctx, JSValueConst this_val,
              ok = JS_ToBoolFree(ctx, rv); // returns -1 if rv is JS_EXCEPTION
              if (ok > 0) {
                  item = map_normalize_key(ctx, item);
@@ -680,7 +670,7 @@ index 70bf606..8816333 100644
                      JS_FreeValue(ctx, item);
                      mr->value = JS_UNDEFINED;
                  } else {
-@@ -55988,6 +56271,7 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
+@@ -55988,6 +56259,7 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
      uint64_t size;
      int done;
      int ok;
@@ -688,7 +678,7 @@ index 70bf606..8816333 100644
  
      s = JS_GetOpaque2(ctx, this_val, JS_CLASS_SET);
      if (!s)
-@@ -56017,9 +56301,12 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
+@@ -56017,9 +56289,12 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
                  break;
              item = map_normalize_key(ctx, item);
              mr = map_find_record(ctx, t, item);
@@ -702,7 +692,7 @@ index 70bf606..8816333 100644
          }
      } else {
          iter = js_create_map_iterator(ctx, this_val, 0, NULL, MAGIC_SET);
-@@ -56039,9 +56326,13 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
+@@ -56039,9 +56314,13 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
              ok = JS_ToBoolFree(ctx, rv); // returns -1 if rv is JS_EXCEPTION
              if (ok == 0) {
                  item = map_normalize_key(ctx, item);
@@ -718,7 +708,7 @@ index 70bf606..8816333 100644
                      JS_FreeValue(ctx, item);
                      mr->value = JS_UNDEFINED;
                  } else {
-@@ -56078,6 +56369,7 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
+@@ -56078,6 +56357,7 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
      uint64_t size;
      int done;
      bool present;
@@ -726,7 +716,7 @@ index 70bf606..8816333 100644
  
      s = JS_GetOpaque2(ctx, this_val, JS_CLASS_SET);
      if (!s)
-@@ -56098,7 +56390,7 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
+@@ -56098,7 +56378,7 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
          mr = list_entry(el, JSMapRecord, link);
          if (mr->empty)
              continue;
@@ -735,7 +725,7 @@ index 70bf606..8816333 100644
          if (!mr)
              goto exception;
          mr->value = JS_UNDEFINED;
-@@ -56124,8 +56416,12 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
+@@ -56124,8 +56404,12 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
          // - if item exists in |new| but misses in |this|, *don't* add it,
          //   mutating iterator erased it
          item = map_normalize_key(ctx, item);
@@ -750,7 +740,7 @@ index 70bf606..8816333 100644
          if (present) {
              if (mr)
                  map_delete_record(ctx->rt, t, mr);
-@@ -56133,7 +56429,7 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
+@@ -56133,7 +56417,7 @@ static JSValue js_set_symmetricDifference(JSContext *ctx, JSValueConst this_val,
          } else if (mr) {
              JS_FreeValue(ctx, item);
          } else {
@@ -759,7 +749,7 @@ index 70bf606..8816333 100644
              JS_FreeValue(ctx, item);
              if (!mr)
                  goto exception;
-@@ -56180,7 +56476,7 @@ static JSValue js_set_union(JSContext *ctx, JSValueConst this_val,
+@@ -56180,7 +56464,7 @@ static JSValue js_set_union(JSContext *ctx, JSValueConst this_val,
          mr = list_entry(el, JSMapRecord, link);
          if (mr->empty)
              continue;
