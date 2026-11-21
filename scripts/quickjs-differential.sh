@@ -12,9 +12,9 @@
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
 # the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
-# Nine rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
-# Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), which cancels the
-# two builds' different data layouts.
+# Six rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
+# Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels;
+# the baseline below holds the layout equal.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
@@ -27,7 +27,7 @@ patched="$ROOT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
 cp "$patched" "$W/patched.wasm"
 
 # The baseline is built the way the runner is: the same layout (scripts/build-js-runner.sh, the manifest and lock, the
-# vendored crate path) with the series emptied, so the vendored tree is the pinned crate as published, and the same
+# vendored crate path) with the series emptied, so the vendored tree is the pinned crate as published, less the excluded files, and the same
 # path maps, run from the same relative directories. Fuel on a layout-sensitive row moves by over 1% with the length of
 # a build path that reaches the data segment, so a baseline built any other way would depend on where it is built.
 echo "== pristine runner (the vendored layout with an empty series)"
@@ -64,14 +64,13 @@ done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
 # Named exceptions, each the measured figure rounded up:
 # - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
-# - map_has_short_keys/100000 (+2.50%), /2047 and /2049 (+5.19%): every key pays the hash charge's length check and the
-#   stop test after it.
-# - map_has_string/16 (+4.18%): the same check on a 16-character key, which earns no charge.
-# - map_has_rope/16 (+5.21%): a rope key is hashed leaf by leaf with each leaf charged, so a deep rope polls within one call.
-# - string_trim_both_run/16 (+3.05%): the base series alone, without 0023 to 0025, costs the same.
-# - ab_resize/2047 and /2049 (+2.17%): 0027 tests whether the realloc moved the block and folds the copy into the one charge
-#   (1,400 fuel on the row, on top of 0017's +1.6%).
-EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/100000=2.5 map_has_short_keys/2047=5.2 map_has_short_keys/2049=5.2 map_has_string/16=4.2 map_has_rope/16=5.3 string_trim_both_run/16=3.1 ab_resize/2047=2.2 ab_resize/2049=2.2"
+# - map_has_short_keys/2047 and /2049 (+3.32%): 0024's check, about 7 fuel a call as at /16, plus a step of 1,831 that arrives with
+#   0018 and that 0018's code does not explain (it touches no Map, hash or string comparison: data layout).
+# - map_has_string/16 (+2.89%): 0024's check, about 7 fuel a call, plus 0018's layout step of 2,248 (the row is +0.35% without it).
+# - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
+# - string_trim_both_run/16 (+3.05%): work in the base series, 0018's 94 fuel a call (the per-character count in the trim
+#   scan and one combined charge for 32 spaces); 0023 to 0025 add nothing.
+EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=3.4 map_has_short_keys/2049=3.4 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }

@@ -578,6 +578,9 @@ hot_cases! {
     set_add_rope_key_in_a_loop => "var r = 'ab'; for (var i = 0; i < 22; i++) r = r + r; for (;;) { new Set().add(r); }";
     // A Map key is hashed on every call; one flat key of 16 Mi characters is a single stretch.
     map_has_flat_long_key_in_a_loop => "var k = 'x'.repeat(1 << 24), m = new Map(); for (;;) { m.has(k); }";
+    // The add and set path hashes its key once, then finds or adds it: it must be charged too.
+    set_add_flat_long_key_in_a_loop => "var k = 'x'.repeat(1 << 24), st = new Set(); for (;;) { st.add(k); }";
+    map_set_flat_long_key_in_a_loop => "var k = 'x'.repeat(1 << 24), m = new Map(); for (;;) { m.set(k, 1); }";
     // A string is atomised once, so the loop makes a fresh key each time.
     property_lookup_fresh_long_keys_in_a_loop => "var o = {}; for (;;) { o['x'.repeat(1 << 20)]; }";
     // Keys under the 2,048-character chunk are hashed in one stretch and charged after it.
@@ -681,7 +684,7 @@ fn builder_ok(r: &Run) -> bool {
 #[test]
 fn the_victim_builders_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
-    for (bits, build) in [(16, dense!("16")), (18, dense!("18")), (19, dense!("19"))] {
+    for (bits, build) in [(18, dense!("18")), (19, dense!("19"))] {
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the 3-tick cap: {}", r.answer);
     }

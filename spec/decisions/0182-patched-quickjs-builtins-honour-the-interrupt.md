@@ -181,6 +181,13 @@ each at its measured figure (`scripts/quickjs-differential.sh` holds the limits)
 `proxy_own_keys_non_extensible/16` +2.63% (fixed per-call charges a 16-element input cannot spread),
 `map_has_short_keys/16` and `/100000` +2.66% (the length check every hashed key pays), and `map_has_rope/16` +5.35%
 (a rope key is charged leaf by leaf).
+Against the baseline built the way the runner is (the vendored layout with an empty series, so build paths do not move
+the fuel), `bigint_parse_hex/16` needs no exception, and after the cheaper key check `map_has_short_keys/16` and
+`/100000` are within budget. Approved by Chris Byrd, 2026-11-21: the rows that stay over budget, each at its measured
+figure, with the list and limits held in `scripts/quickjs-differential.sh`: `map_has_short_keys/2047` and `/2049`
++3.32% and `map_has_string/16` +2.89% (0024's check, about 7 fuel a call, and a step that arrives with 0018 and that its
+code does not explain, a data-layout step), `map_has_rope/16` +3.74% (a rope key is charged leaf by leaf), and
+`string_trim_both_run/16` +3.05% (0018's per-character count in the trim scan).
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
@@ -233,8 +240,8 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   polls: at most 0%, budget 1%); a
   patched builtin costs at most 2% more (3% for string comparison and short-needle search, and for a global regexp
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
-  where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except five named rows up to
-  5.35% (Approval, 2026-11-18).
+  where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except the named rows in
+  `scripts/quickjs-differential.sh`, up to 3.74% (Approval).
 - A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves and rounded timestamps no
   longer share a few chains, nor do consecutive IPv4 addresses (0022, 0026); hash values change, results do not, and the seed stays out of the mix so fuel is
   the same on every run.
