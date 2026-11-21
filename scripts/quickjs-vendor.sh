@@ -45,6 +45,9 @@ W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-vendor.XXXXXX")" || die2 "cannot make a 
 # Absolute and physical, so it can serve as the git ceiling below whatever form TMPDIR takes.
 W="$(cd "$W" && pwd -P)" || die2 "cannot resolve the temp dir"
 trap 'rm -rf "$W"' EXIT
+# git reads GIT_CEILING_DIRECTORIES as a colon-separated list, so a work directory with a colon in its path would
+# leave git apply free to skip every patch with exit 0, and --write would then write the pristine tree.
+case "$W" in *:*) die2 "the work directory $W contains a colon: point TMPDIR at a path without one" ;; esac
 
 # The pristine crate: a given file, else the cargo cache, else a download. Every source is verified.
 crate="${QUICKJS_VENDOR_CRATE:-}"
@@ -85,7 +88,7 @@ for p in "$VDIR"/patches/*.patch; do
   grep -Eq '^(GIT binary patch|Binary files |(old|new|new file|deleted file) mode )' "$p" \
     && bad "patch $(basename "$p") has a binary hunk or a mode change: only text edits to existing files are allowed"
   # The ceiling stops git apply from finding a repository that encloses TMPDIR, which would resolve the patch
-  # paths against that repository and skip the patch. A TMPDIR with a colon defeats it and fails closed.
+  # paths against that repository and skip the patch. It cannot hold a colon, which is refused above.
   ( cd "$EXP" && GIT_CEILING_DIRECTORIES="$W" git apply --directory=quickjs "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "patch $(basename "$p") does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
 done
 ( cd "$W/pristine" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p0"

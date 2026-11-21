@@ -90,5 +90,25 @@ function invoke(i) {
     s.forEach(function (k) { h = (h * 31 + Math.floor(k * 4)) | 0; });
     return [s.size, h];
   });
+  t('IPv4 addresses across resizes', function () {
+    var s = new Set(), m = new Map(), base = 3232235520;
+    for (var j = 0; j < 700; j++) { s.add(base + j); m.set(base + j, j); }
+    for (var j = 0; j < 700; j += 5) { s.delete(base + j); m.delete(base + j); }
+    s.add(base); m.set(base + 5, 'back');
+    return [s.size, m.size, s.has(base + 1), s.has(base + 5), s.has(base + 700), m.get(base + 5), m.get(base + 699), m.get(base - 1), [...s].slice(0, 3), [...s].slice(-3), [...m.keys()].slice(-3)];
+  });
+  t('2**30 plus j across resizes', function () {
+    var m = new Map(), s = new Set();
+    for (var j = 0; j < 700; j++) { m.set(2 ** 30 + j, j); s.add(2 ** 30 - j); }
+    for (var j = 0; j < 700; j += 2) m.delete(2 ** 30 + j);
+    for (var j = 0; j < 100; j++) m.set(2 ** 30 + j, 'again');
+    return [m.size, s.size, m.get(2 ** 30 + 1), m.get(2 ** 30 + 2), m.get(2 ** 30 + 150), m.has(2 ** 30 + 700), s.has(2 ** 30 - 699), s.has(2 ** 30 + 1), [...m.keys()].slice(0, 4), [...m.keys()].slice(-3), [...s].slice(-2)];
+  });
+  t('two integers packed into one number across resizes', function () {
+    var s = new Set(), m = new Map();
+    for (var x = 0; x < 24; x++) for (var y = 0; y < 25; y++) { s.add(x * 2 ** 32 + y); m.set(x * 2 ** 16 + y, x + ':' + y); }
+    for (var x = 0; x < 24; x += 3) for (var y = 0; y < 25; y++) s.delete(x * 2 ** 32 + y);
+    return [s.size, m.size, s.has(1 * 2 ** 32 + 7), s.has(3 * 2 ** 32 + 7), s.has(24 * 2 ** 32), s.has(1 * 2 ** 32 + 25), m.get(5 * 2 ** 16 + 9), m.get(5 * 2 ** 16 + 25), [...s].slice(0, 3), [...s].slice(-2), [...m.keys()].slice(0, 3)];
+  });
   return LOG.join('\n');
 }

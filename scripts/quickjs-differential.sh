@@ -71,8 +71,9 @@ CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020
 # - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
 # - string_trim_both_run/16 (+3.05%): work in the base series, 0018's 94 fuel a call (the per-character count in the trim
 #   scan and one combined charge for 32 spaces); 0023 to 0025 add nothing.
-# - ab_resize/2047 and /2049 (+2.17%): 0027 tests whether the realloc moved the block and folds the copy into the one charge
-#   (1,400 fuel on the row, on top of 0017's +1.6%).
+# - ab_resize/2047 and /2049 (+2.17%): on top of 0017's +1.6%, 0027 adds no units here (8 bytes move, and ceil(2047/800) is 3
+#   units with or without it) but 14 fuel a resize call, 1,400 over the row's 100 calls: the instructions of the moved test and
+#   of the fold.
 EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=3.4 map_has_short_keys/2049=3.4 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.2 ab_resize/2049=2.2"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }

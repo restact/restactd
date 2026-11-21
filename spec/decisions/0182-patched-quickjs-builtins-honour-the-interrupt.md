@@ -243,9 +243,10 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   replace with an empty replacement, whose matches unpatched QuickJS never charged; 2.5% on a 16-element input,
   where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except the named rows in
   `scripts/quickjs-differential.sh`, up to 3.74% (Approval).
-- A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves and rounded timestamps no
-  longer share a few chains, nor do consecutive IPv4 addresses (0022, 0026); hash values change, results do not, and the seed stays out of the mix so fuel is
-  the same on every run.
+- A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves, rounded timestamps,
+  consecutive IPv4 addresses and two small integers packed into one number spread over the buckets (0022, 0026); hash
+  values change, results do not, and the seed stays out of the mix so fuel is the same on every run. Keys crafted
+  against the mix still share a chain (#1674).
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
@@ -270,7 +271,7 @@ README.
   FinalizationRegistry, GC internals and libunicode case conversion were not swept. The inventory and the bump
   audit bound the list; they do not prove it complete.
 - **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
-  decomposition, or the copy of a moved ArrayBuffer or string-buffer realloc, for example) can run one
+  decomposition, or the copy of a moved ArrayBuffer realloc, for example) can run one
   heap-bounded pass, under about half a second, without a clock read.
 - **One moved ArrayBuffer copy (accepted, Chris, 2026-11-18).** 0027 charges the copy of a moved `resize` or
   `transfer` realloc at the exit, so a loop of moves is charged, but the one copy in flight runs inside the

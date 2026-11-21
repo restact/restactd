@@ -30,10 +30,10 @@ License: MIT
  1 file changed, 12 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 3d34e8a..e1b24e6 100644
+index 37c7b57..b952554 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -61450,7 +61450,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+@@ -61454,7 +61454,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                          int argc, JSValueConst *argv, int magic)
  {
      JSArrayBuffer *abuf;
@@ -42,7 +42,7 @@ index 3d34e8a..e1b24e6 100644
      uint8_t *bs, *new_bs;
      JSReallocArrayBufferDataFunc *realloc_func;
      void *opaque;
-@@ -61494,6 +61494,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+@@ -61498,6 +61498,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
      opaque = abuf->opaque;
      /* if length mismatch, realloc. Otherwise, use the same backing buffer. */
      if (new_len != old_len) {
@@ -50,7 +50,7 @@ index 3d34e8a..e1b24e6 100644
          if (!realloc_func)
              return JS_ThrowTypeError(ctx, "array buffer is not resizable");
          /* XXX: we are currently limited to 2 GB; check before reallocating,
-@@ -61504,6 +61505,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+@@ -61508,6 +61509,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
          if (!new_bs)
              return JS_ThrowOutOfMemory(ctx);
          bs = new_bs;
@@ -59,7 +59,7 @@ index 3d34e8a..e1b24e6 100644
          if (new_len - old_len > JS_POLL_BULK_CHUNK && new_len > old_len) {
              /* the source keeps the moved memory and what is zeroed of it, so an unwind frees a consistent buffer */
              abuf->data = bs;
-@@ -61534,8 +61537,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+@@ -61538,8 +61541,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                         JS_CLASS_ARRAY_BUFFER, bs,
                                         realloc_func, opaque,
                                         /*alloc_flag*/false);
@@ -70,7 +70,7 @@ index 3d34e8a..e1b24e6 100644
          JS_FreeValue(ctx, ret);
          return JS_EXCEPTION;
      }
-@@ -61591,10 +61594,14 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
+@@ -61595,10 +61598,14 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
          // the ArrayBuffer cannot be resizable without a way to resize it,
          // js_array_buffer_constructor3 rejects that combination
          assert(abuf->realloc_func);
@@ -85,7 +85,7 @@ index 3d34e8a..e1b24e6 100644
          abuf->data = data;
          if (len - abuf->byte_length > JS_POLL_BULK_CHUNK && len > abuf->byte_length) {
              /* zeroed a chunk at a time, the buffer growing by what is zeroed so that every poll sees a consistent one */
-@@ -61610,12 +61617,12 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
+@@ -61614,12 +61621,12 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
              }
          } else if (len > abuf->byte_length) {
              memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
