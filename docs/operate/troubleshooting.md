@@ -361,11 +361,19 @@ A `503 unavailable` with `Retry-After` means the compile needed more CPU time th
 {"detail":"the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it","restact_code":"unavailable",…}
 ```
 
-At startup, on a reload and on every worker's restore, the host reads each deployed verb's code from the store. When that read fails or the code is gone, the host writes `warning: blob read failed for '<route>': <error>` or `warning: blob <sha256> missing for '<route>'` to stderr, once per route, and keeps the verb's place instead of dropping it. The verb's property declarations, policy and route resolution still apply, so a property it declares `read: owner` stays hidden and a more specific route is not replaced by a less specific one. Only the code is unavailable: invoking the verb answers `503`, and changing its properties is refused with the same `503`.
+At startup, on a reload and on every worker's restore, the host reads each deployed verb's code from the store. When that read fails or the code is gone, the host writes `warning: blob read failed for '<route>': <error>` or `warning: blob <sha256> missing for '<route>'` to stderr, once per route, and keeps the verb's place. The verb's property declarations, policy and route resolution still apply, so a property it declares `read: owner` stays hidden and a more specific route is not replaced by a less specific one. Only the code is unavailable: invoking the verb answers `503`, and changing its properties is refused with the same `503`.
 
-The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and a retry succeeds once the store answers. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts the refusal. The filesystem store has no tick: only a restart lifts it, or the owner redeploying the verb.
+The first form carries `Retry-After: 1`. The read failed, usually a store under load or a failover, and the same call can succeed once the store answers. What lifts the refusal depends on the store. On PostgreSQL the reconcile tick (`RESTACT_PG_RESYNC_INTERVAL_SECS`) re-reads the code and lifts it. The filesystem store has no tick, so a retry does not heal it: only a restart lifts the refusal, or the owner redeploying the verb.
 
 The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb or by deleting it, on every store. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
+
+### `503` on every request after a failed reset
+
+```json
+{"detail":"the verb's stored code could not be read; retry","restact_code":"unavailable",…}
+```
+
+`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with the same `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 
