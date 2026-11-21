@@ -4291,10 +4291,8 @@ fn httpv_deploy(c: &Client, route: &str, kind: &str, params: &str) -> Result<(),
     status(&r, 201).map_err(|e| format!("deploying {route}: {e}"))
 }
 
-/// The world a descriptor names for the probe (object and compose, no event). The HTTP Verbs draft gives only
-/// five worlds a `-http-handler` counterpart and has a descriptor name "that world itself when none of the five is
-/// named for it", so the probe reports its own base world or an HTTP world that includes it; an absent `world`
-/// passes because descriptor members are optional. `interfaces` must list `request` and `response` exactly.
+/// The probe (object and compose, no event) has no `-http-handler` counterpart in the draft's five, so its
+/// descriptor names its own base world or an HTTP world containing it; an absent `world` passes.
 fn httpv_descriptor_world(caps: &serde_json::Value) -> Result<(), String> {
     const WORLDS: [&str; 4] = [
         "plugin-object-compose",

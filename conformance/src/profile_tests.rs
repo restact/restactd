@@ -999,25 +999,28 @@ const HTTPV_GATED_OPS: [(&str, &str); 5] = [
     ("remove-at", "object-remove"),
 ];
 
-/// The sites in `section` (the HTTP verbs checks' source) where a check sends one of `HTTPV_GATED_OPS` without a run
-/// head that keeps the `verb-http-handler` gate inside an enclosing `if has_x { .. }` (with
-/// `let has_x = r.features.contains("<token>")`) or `if r.features.contains("<token>") { .. }` for the op's own token.
-/// Whitespace is dropped first, so spacing and raw strings do not hide an op.
+/// The sites in `section` (the HTTP verbs checks) that send a gated op without keeping the `verb-http-handler` gate
+/// or sitting in an `if` whose whole condition is the op's token (inline, or a `has_x` last bound to exactly that).
 fn http_gated_op_violations(section: &str) -> Vec<String> {
-    let src: String = section.chars().filter(|c| !c.is_whitespace()).collect();
+    let text: String = section.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let text: String = text.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
+    let blank = blank_literals(&text);
+    let keep = |s: &str| -> String { s.chars().zip(text.chars()).filter(|(_, o)| !o.is_whitespace()).map(|(c, _)| c).collect() };
+    let (src, scan) = (keep(&text), keep(&blank));
     let mut out = Vec::new();
     for (op, token) in HTTPV_GATED_OPS {
         for needle in [format!("\"op\":\"{op}\""), format!("\\\"op\\\":\\\"{op}\\\"")] {
             for (at, _) in src.match_indices(&needle) {
-                let Some(run) = src[..at].rfind("r.run(") else {
+                let (run, cond_run) = (src[..at].rfind("r.run("), src[..at].rfind("r.run_cond("));
+                let Some(site) = run.max(cond_run) else {
                     out.push(format!("`{op}` is built outside a check's run site"));
                     continue;
                 };
-                let head = &src[run..src[run..at].find(",|").map_or(at, |i| run + i)];
-                if !head.ends_with(",tok") && !head.ends_with("Optional(\"verb-http-handler\")") && !head.ends_with("Optional(HTTPV_TOKEN)") {
+                let head = &src[site..src[site..at].find(",|").map_or(at, |i| site + i)];
+                if Some(site) == run && !head.ends_with(",tok") && !head.ends_with("Optional(\"verb-http-handler\")") && !head.ends_with("Optional(HTTPV_TOKEN)") {
                     out.push(format!("a check sends `{op}` and its run head drops the verb-http-handler gate: {head}"));
                 }
-                if !enclosing_ifs(&src[..run]).iter().any(|c| cond_names(&src, c, token)) {
+                if !enclosing_ifs(&src[..site], &scan[..site]).iter().any(|(c, pos)| cond_names(&src[..*pos], c, token)) {
                     out.push(format!("a check sends the `{op}` op without gating on `{token}`: {head}"));
                 }
             }
@@ -1026,15 +1029,58 @@ fn http_gated_op_violations(section: &str) -> Vec<String> {
     out
 }
 
-/// The conditions of the `if .. {` blocks still open at the end of `src` (whitespace already dropped).
-fn enclosing_ifs(src: &str) -> Vec<String> {
-    let mut stack: Vec<Option<String>> = Vec::new();
+/// `src` with the contents of string and char literals replaced by `_`, so a brace inside one is not counted.
+/// `src` is ASCII, so the result has the same length and offsets.
+fn blank_literals(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        let (open, close) = match b[i] {
+            b'r' if !prev_ident => {
+                let hashes = b[i + 1..].iter().take_while(|c| **c == b'#').count();
+                if b.get(i + 1 + hashes) != Some(&b'"') {
+                    i += 1;
+                    continue;
+                }
+                (i + 2 + hashes, format!("\"{}", "#".repeat(hashes)))
+            }
+            b'"' => (i + 1, "\"".to_string()),
+            b'\'' if b.get(i + 1) == Some(&b'\\') || b.get(i + 2) == Some(&b'\'') => (i + 1, "'".to_string()),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let raw = close.len() > 1 || b[i] == b'r';
+        let mut j = open;
+        while j < b.len() {
+            if !raw && b[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if b[j..].starts_with(close.as_bytes()) {
+                break;
+            }
+            j += 1;
+        }
+        let end = j.min(b.len());
+        out[open.min(end)..end].fill(b'_');
+        i = end + close.len();
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The `if .. {` blocks still open at the end of `scan` (the literal-blanked twin of `src`, both whitespace-free):
+/// each one's condition and the offset where its `if` starts.
+fn enclosing_ifs(src: &str, scan: &str) -> Vec<(String, usize)> {
+    let mut stack: Vec<Option<(String, usize)>> = Vec::new();
     let mut start = 0;
-    for (i, ch) in src.char_indices() {
+    for (i, ch) in scan.char_indices() {
         match ch {
             '{' => {
-                let head = &src[start..i];
-                stack.push(head.strip_prefix("if").map(str::to_string));
+                stack.push(scan[start..i].strip_prefix("if").map(|_| (src[start + 2..i].to_string(), start)));
                 start = i + 1;
             }
             '}' => {
@@ -1048,9 +1094,12 @@ fn enclosing_ifs(src: &str) -> Vec<String> {
     stack.into_iter().flatten().collect()
 }
 
-/// Whether the `if` condition `cond` tests for `token`: it names the token, or is a `has_x` bound to it.
-fn cond_names(src: &str, cond: &str, token: &str) -> bool {
-    cond.contains(&format!("features.contains(\"{token}\")")) || (cond.starts_with("has_") && src.contains(&format!("let{cond}=r.features.contains(\"{token}\")")))
+/// Whether the `if` condition `cond` is exactly a test for `token`: `r.features.contains("<token>")`, or a `has_x`
+/// whose last binding before the `if` (`before` is the source up to it) is exactly that. A negation or a compound
+/// condition is not a gate.
+fn cond_names(before: &str, cond: &str, token: &str) -> bool {
+    let test = format!("r.features.contains(\"{token}\")");
+    cond == test || (cond.starts_with("has_") && before.rfind(&format!("let{cond}=")).is_some_and(|at| before[at + 4 + cond.len()..].starts_with(&format!("{test};"))))
 }
 
 /// A check that sends an op behind a token of its own gates on that token, so a server without it reports the
@@ -1091,6 +1140,23 @@ fn the_gated_op_guard_judges_the_cases_it_is_for() {
     assert!(!http_gated_op_violations(&unbound).is_empty(), "a has_x that is not bound to the token is not a gate");
     let closed = format!("let has_events = r.features.contains(\"event-subscriptions\");\nif has_events {{ }}\n{}", run("tok", spaced));
     assert!(!http_gated_op_violations(&closed).is_empty(), "a closed block does not gate what follows it");
+    let bind = "let has_events = r.features.contains(\"event-subscriptions\");\n";
+    let commented = format!("{bind}// Events: publish.\nif has_events {{ {} }}", run("tok", spaced));
+    assert!(http_gated_op_violations(&commented).is_empty(), "a comment above the `if` does not change the verdict");
+    for cond in ["!has_events", "!r.features.contains(\"event-subscriptions\")", "has_events || has_other", "has_events && has_other", "r.features.contains(\"object-cas\") || r.features.contains(\"event-subscriptions\")", "r.features.contains(\"event-subscriptions\") && other"] {
+        let src = format!("{bind}if {cond} {{ {} }}", run("tok", spaced));
+        assert!(!http_gated_op_violations(&src).is_empty(), "a negated or compound condition is not a gate: {cond}");
+    }
+    let compound_bind = format!("let has_events = r.features.contains(\"event-subscriptions\") || other;\nif has_events {{ {} }}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&compound_bind).is_empty(), "a has_x bound to a compound test is not a gate");
+    let rebound = format!("{bind}let has_events = r.features.contains(\"mcp-facet\");\nif has_events {{ {} }}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&rebound).is_empty(), "only the last binding before the `if` counts");
+    let char_brace = format!("{bind}if has_events {{ let _z = \"a\".starts_with('{{'); }}\n{}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&char_brace).is_empty(), "a `{{` char literal leaves no block open");
+    let str_brace = format!("{bind}if has_events {{ let _z = \"}}\"; let _y = r#\"{{\"#; }}\n{}", run("tok", spaced));
+    assert!(!http_gated_op_violations(&str_brace).is_empty(), "braces in strings do not move the block edges");
+    let cond_site = format!("{bind}if has_events {{ r.run(\"OPT/HTTPV-OK\", tok, |c| Ok(())); }}\nr.run_cond(\"OPT/HTTPV-X\", |c| {{ let _x = {spaced}; Ok(None) }});");
+    assert!(!http_gated_op_violations(&cond_site).is_empty(), "a `run_cond` site is a run site");
 }
 
 /// What the probe's descriptor may name as its world and interfaces (the draft's rule for an HTTP verb).
@@ -1103,6 +1169,8 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
         assert!(ok(&json!({"world": w, "interfaces": ifaces})).is_ok(), "{w} was refused");
     }
     assert!(ok(&json!({"interfaces": ifaces})).is_ok(), "an absent world passes");
+    assert!(ok(&json!({"world": null, "interfaces": ifaces})).is_ok(), "a null world passes");
+    assert!(ok(&json!({"world": "plugin-object-compose"})).is_err(), "absent interfaces fail");
     for w in [json!("plugin-object-http-handler"), json!("plugin-object-compose-event"), json!("plugin"), json!("plugin-bogus-http-handler"), json!("garbage"), json!(7), json!(["plugin-object-compose"])] {
         assert!(ok(&json!({"world": w, "interfaces": ifaces})).is_err(), "{w} was accepted");
     }
