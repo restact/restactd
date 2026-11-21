@@ -27,7 +27,7 @@ License: MIT
  1 file changed, 3 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index dd829a6..97f132b 100644
+index 49298aa..d005436 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -18079,6 +18079,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
@@ -46,14 +46,14 @@ index dd829a6..97f132b 100644
      }
      if (JS_SetProperty(ctx, r, JS_ATOM_length, js_uint32(k)) < 0)
          goto exception;
-@@ -52153,6 +52155,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52151,6 +52153,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }
 +    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_REPLACE_UNITS); /* since the last poll */
-     /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at 4 units plus 1 for
-        every capture its array holds beyond the match, counted from the array's count with no script run. Only a result nothing
-        else references frees its captures here (a custom exec may return one array many times), and an undefined capture is
+     /* the results live until the output is built, as unpatched; each is released at 4 units plus 1 per capture beyond the match,
+        read from the array's count, for a result only the output holds (a custom exec may return one array many times) */
+     for(release = 0; results->len > 0; ) {
 -- 
 2.56.0
 
