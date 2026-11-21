@@ -381,7 +381,7 @@ impl Scheduler {
 impl Scheduler {
     /// The longest the priority class waits for a slot: one compile's wall backstop (`2 x CPU limit + 1 s`).
     pub fn backstop(&self) -> Duration {
-        Duration::from_secs(2 * u64::from(self.cpu_seconds) + 1)
+        crate::compile_child::wall_backstop(self.cpu_seconds)
     }
 
     /// A slot in the priority class: ahead of every deploy queue, behind nobody but earlier priority waiters,

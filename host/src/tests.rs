@@ -90,6 +90,8 @@ pub(crate) mod compile_child_domain_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_lazy_tests;
+#[cfg(test)]
+mod runner_compile_limit_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;

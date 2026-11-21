@@ -1208,7 +1208,7 @@ impl WasmtimeExecutor {
         &self,
         media_type: &str,
         wasm: &[u8],
-    ) -> std::result::Result<String, DeployError> {
+    ) -> std::result::Result<String, RunnerRegisterError> {
         let sha256 = sha256_hex(wasm);
         // Pinned before any compile, so the bound never evicts what this call writes (ADR-0172 D5).
         self.ctx.pin_runner(&sha256);
@@ -1229,7 +1229,7 @@ impl WasmtimeExecutor {
             }
             None => {
                 // A non-component upload fails in compile_code as InvalidComponent.
-                let (component, imports, charge) = self.compile_code(wasm)?;
+                let (component, imports, charge) = self.compile_runner_code(wasm)?;
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
                 // Refuse a runner that does not link before anything is stored; then warm the
                 // lazy pre-cache so the first script invocation doesn't compile.

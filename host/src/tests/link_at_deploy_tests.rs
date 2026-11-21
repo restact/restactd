@@ -279,7 +279,7 @@ fn runner_registration_refuses_a_component_that_does_not_link() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         for (backend, exec, _keep) in executors(store.clone()) {
             let ctx = format!("{backend}/{case}");
-            assert_import_refusal(&exec.register_script_runtime("text/javascript", &bytes), names, &ctx);
+            assert_import_refusal(&exec.register_script_runtime("text/javascript", &bytes).map_err(|e| e.error), names, &ctx);
             assert!(
                 !exec.script_languages().iter().any(|l| l == "text/javascript"),
                 "{ctx}: the language must not be advertised"
@@ -296,7 +296,7 @@ fn runner_registration_refuses_a_component_without_the_world_export() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         for (backend, exec, _keep) in executors(store.clone()) {
             let ctx = format!("{backend}/{case}");
-            assert_export_refusal(&exec.register_script_runtime("text/javascript", &bytes), names, &ctx);
+            assert_export_refusal(&exec.register_script_runtime("text/javascript", &bytes).map_err(|e| e.error), names, &ctx);
             assert!(!exec.script_languages().iter().any(|l| l == "text/javascript"), "{ctx}: not advertised");
         }
     }
