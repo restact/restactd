@@ -236,7 +236,7 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   where fixed per-call work dominates; approved by Nathan Byrd 2026-11-15 and 2026-11-16), except five named rows up to
   5.35% (Approval, 2026-11-18).
 - A numeric Map or Set key is mixed before its bucket is taken, so small integers, halves and rounded timestamps no
-  longer share a few chains (0022); hash values change, results do not, and the seed stays out of the mix so fuel is
+  longer share a few chains, nor do consecutive IPv4 addresses (0022, 0026); hash values change, results do not, and the seed stays out of the mix so fuel is
   the same on every run.
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
@@ -264,7 +264,7 @@ README.
 - **Linear leaves.** A single linear pass in leaf code that only charges after it returns (libunicode's
   decomposition, or the copy of a moved ArrayBuffer or string-buffer realloc, for example) can run one
   heap-bounded pass, under about half a second, without a clock read.
-- **One moved ArrayBuffer copy (accepted, Chris, 2026-11-18).** 0023 charges the copy of a moved `resize` or
+- **One moved ArrayBuffer copy (accepted, Chris, 2026-11-18).** 0027 charges the copy of a moved `resize` or
   `transfer` realloc at the exit, so a loop of moves is charged, but the one copy in flight runs inside the
   allocator first. Measured in the wasm cells, that leaves a gap of about 13.7M fuel for a ping-pong of 12 MiB
   blocks, and about 15.8M when the grow is zeroed in 1 MiB pieces, against `MAX_GAP_FUEL` of 10M. The gap is one

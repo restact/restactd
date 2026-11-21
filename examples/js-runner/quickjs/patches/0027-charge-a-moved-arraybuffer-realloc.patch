@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 18 Nov 2026 15:10:00 -0600
+Subject: [PATCH] Charge the bytes a moved ArrayBuffer realloc copies
+
+When realloc cannot grow a block where it stands, wasi-libc's dlmalloc
+allocates, copies and frees, at about one fuel a byte and with no poll. 0017
+charged the zeroing of the grown part of resize and transfer but not that
+copy, and the copy is the old contents, so a buffer that is shrunk by a few
+bytes and grown back into a different hole moved 12.5 MiB for about 7
+units of charge: a loop of it ran 1.38G fuel between two reads of the
+handler.
+
+resize and transfer now take the old data pointer as a number before
+realloc_func and, when the result differs, add the smaller of the old and
+the new length to the charge they already make once the buffers are
+consistent. That charge is the one place the zeroing was already charged, in
+the chunked paths too, where the zeroing is charged a piece at a time and
+nothing was left for the end. The copy is not split: that is a decision
+about how much memory a moved block may hold twice, and it stays open.
+What remains is one copy between two reads, at most the heap's size, and it
+cannot be chained because every moved copy is now charged. A block that
+stays put charges nothing more, and a copy under 450 bytes earns no charge
+as before. No result changes.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 9f08a01..1a9d4e5 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -61461,7 +61461,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+                                         int argc, JSValueConst *argv, int magic)
+ {
+     JSArrayBuffer *abuf;
+-    uint64_t new_len, old_len, max_len, *pmax_len;
++    uint64_t new_len, old_len, max_len, *pmax_len, moved = 0;
+     uint8_t *bs, *new_bs;
+     JSReallocArrayBufferDataFunc *realloc_func;
+     void *opaque;
+@@ -61505,6 +61505,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+     opaque = abuf->opaque;
+     /* if length mismatch, realloc. Otherwise, use the same backing buffer. */
+     if (new_len != old_len) {
++        uintptr_t old_bs = (uintptr_t)bs; /* an address as a number: the freed pointer is not comparable */
+         if (!realloc_func)
+             return JS_ThrowTypeError(ctx, "array buffer is not resizable");
+         /* XXX: we are currently limited to 2 GB; check before reallocating,
+@@ -61515,6 +61516,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+         if (!new_bs)
+             return JS_ThrowOutOfMemory(ctx);
+         bs = new_bs;
++        if ((uintptr_t)new_bs != old_bs)
++            moved = old_len < new_len ? old_len : new_len;
+         if (new_len - old_len > JS_POLL_BULK_CHUNK && new_len > old_len) {
+             /* the source keeps the moved memory and what is zeroed of it, so an unwind frees a consistent buffer */
+             abuf->data = bs;
+@@ -61545,8 +61548,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
+                                        JS_CLASS_ARRAY_BUFFER, bs,
+                                        realloc_func, opaque,
+                                        /*alloc_flag*/false);
+-    /* the bytes zeroed above, charged once the buffers are consistent */
+-    if (new_len > old_len && js_poll_work(ctx, (new_len - old_len) * JS_POLL_FUEL_COPY)) {
++    /* the bytes zeroed above and the bytes a moved realloc copied, charged once the buffers are consistent */
++    if (js_poll_work(ctx, ((new_len > old_len ? new_len - old_len : 0) + moved) * JS_POLL_FUEL_COPY)) {
+         JS_FreeValue(ctx, ret);
+         return JS_EXCEPTION;
+     }
+@@ -61602,10 +61605,14 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
+         // the ArrayBuffer cannot be resizable without a way to resize it,
+         // js_array_buffer_constructor3 rejects that combination
+         assert(abuf->realloc_func);
++        uintptr_t old_data = (uintptr_t)abuf->data; /* an address as a number: the freed pointer is not comparable */
+         data = abuf->realloc_func(ctx->rt, abuf->opaque, abuf->data,
+                                   max_int(len, 1));
+         if (!data)
+             return JS_ThrowOutOfMemory(ctx);
++        /* the bytes a moved realloc copied join the zeroed ones in the one charge below */
++        if ((uintptr_t)data != old_data)
++            grown = min_int64(abuf->byte_length, len);
+         abuf->data = data;
+         if (len - abuf->byte_length > JS_POLL_BULK_CHUNK && len > abuf->byte_length) {
+             /* zeroed a chunk at a time, the buffer growing by what is zeroed so that every poll sees a consistent one */
+@@ -61621,12 +61628,12 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
+             }
+         } else if (len > abuf->byte_length) {
+             memset(&data[abuf->byte_length], 0, len - abuf->byte_length);
+-            grown = len - abuf->byte_length;
++            grown += len - abuf->byte_length;
+         }
+         abuf->byte_length = len;
+     }
+     js_array_buffer_update_typed_arrays(abuf);
+-    /* the bytes zeroed above, charged once the buffer is consistent */
++    /* the bytes zeroed above and the bytes a moved realloc copied, charged once the buffer is consistent */
+     if (js_poll_work(ctx, grown * JS_POLL_FUEL_COPY))
+         return JS_EXCEPTION;
+     return JS_UNDEFINED;
+-- 
+2.56.0
+
