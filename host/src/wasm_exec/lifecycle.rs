@@ -372,8 +372,9 @@ impl WasmtimeExecutor {
         Ok(exec)
     }
 
-    /// The refusal every request gets when the restore could not list the deployments (a worker only); the
-    /// failure is transient, so the client's retry starts a fresh worker.
+    /// The refusal every request gets while the registry may not describe the store: a worker whose restore could
+    /// not list the deployments (the client's retry starts a fresh worker), or a node whose failed reset could not
+    /// list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
         self.restore_fault
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -428,6 +429,27 @@ impl WasmtimeExecutor {
             );
         }
         Ok(())
+    }
+
+    /// Rebuild the registry from whatever a failed wipe left in the store, fencing records whose code is gone. When
+    /// the list cannot be read either, nothing is known about what the store holds, so the node refuses requests
+    /// ([`restore_refusal`](Self::restore_refusal)) until a reconcile reads it. The caller holds the reconcile guard.
+    pub(crate) fn reindex_after_failed_wipe(&self) {
+        match self.store.deployments() {
+            Ok(recs) => {
+                let mut blobs = BlobMemo::new();
+                for rec in &recs {
+                    self.index_one(rec, &mut blobs, true);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: could not read deployments after a failed store wipe: {e}"
+                );
+                self.restore_fault.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 
     /// The server's boot check on the stored key layout: every deployment row must already
@@ -520,7 +542,11 @@ impl WasmtimeExecutor {
         match self.store.deployment(&crate::registry::canonical_route(route))? {
             Some(rec) => {
                 let mut blobs = BlobMemo::new();
-                if !self.index_one(&rec, &mut blobs, false) {
+                // A fenced entry for this very record already carries its owner, policy and declarations, so a
+                // management write decides against it: the owner's redeploy or delete heals it, anyone else is
+                // refused (ADR-0016). Any other unloadable record fails the write closed.
+                let (object_path, verb) = split_route(&rec.route);
+                if !self.index_one(&rec, &mut blobs, false) && !self.ctx.registry.is_fenced_at(object_path, verb, &rec.sha256) {
                     return Err(Self::unloadable(&rec, &blobs));
                 }
             }
@@ -590,7 +616,7 @@ impl WasmtimeExecutor {
     /// that fails to index is [`UnloadableRecord`], permanent until an operator repairs it.
     fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
         match blobs.0.get(&rec.sha256) {
-            Some(Err(e)) => std::io::Error::other(format!("blob read failed: {e}")),
+            Some(Err(e)) if !e.permanent => std::io::Error::other(format!("blob read failed: {}", e.text)),
             _ => std::io::Error::other(UnloadableRecord("the stored deployment could not be loaded on this node".to_string())),
         }
     }
@@ -684,6 +710,8 @@ impl WasmtimeExecutor {
         for rec in &recs {
             self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs, true));
         }
+        // Every stored record is indexed again, so this also answers a refusal raised by an unreadable list.
+        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Record, for a component verb, a stored import naming an interface the host no longer
@@ -768,11 +796,11 @@ impl WasmtimeExecutor {
                     if self.ctx.registry.warn_first(warn_key.clone()) {
                         tracing::warn!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "warning: blob read failed for '{}': {e}", route_esc
+                            "warning: blob read failed for '{}': {}", route_esc, e.text
                         );
                     }
                     if fence {
-                        self.fence(rec, CodeFault::ReadError);
+                        self.fence(rec, e.code_fault());
                     }
                     false
                 }
@@ -802,10 +830,11 @@ impl WasmtimeExecutor {
 
     /// A record whose code cannot be read keeps its place in the registry, so its property declarations,
     /// policy, rank and paused flag still apply and it still shadows what it shadowed; invoking it answers
-    /// 503 (ADR-0016). A runnable entry already held at the key is left alone.
+    /// 503 (ADR-0016). A runnable entry that already runs this record's code is left alone; one that runs
+    /// older code is replaced, so the record's current declarations apply and the superseded code stops running.
     fn fence(&self, rec: &DeploymentRecord, fault: CodeFault) {
         let (object_path, verb) = split_route(&rec.route);
-        if !self.ctx.registry.holds_runnable(object_path, verb) {
+        if self.ctx.registry.uploaded_sha(object_path, verb).as_deref() != Some(rec.sha256.as_str()) {
             self.insert_record(rec, Some(fault));
         }
     }
@@ -1088,8 +1117,26 @@ pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
 /// stale.
 struct BlobMemo(std::collections::HashMap<String, BlobVerdict>);
 
-/// A blob read's outcome: whether it is a component, absent, or the read error text.
-type BlobVerdict = std::result::Result<Option<bool>, String>;
+/// A blob read's outcome: whether it is a component, absent, or why the read failed.
+type BlobVerdict = std::result::Result<Option<bool>, BlobFault>;
+
+/// A failed blob read. A permanent one (bytes that fail verification, or sit over the size ceiling) is repeated by
+/// every retry, so it is answered like an absent blob rather than as a transient fault.
+#[derive(Clone)]
+struct BlobFault {
+    text: String,
+    permanent: bool,
+}
+
+impl BlobFault {
+    fn code_fault(&self) -> CodeFault {
+        if self.permanent {
+            CodeFault::Missing
+        } else {
+            CodeFault::ReadError
+        }
+    }
+}
 
 impl BlobMemo {
     fn new() -> Self {
@@ -1104,7 +1151,7 @@ impl BlobMemo {
         let fresh = match crate::store::read_blob(store, sha, crate::store::BlobClass::Component) {
             Ok(Some(b)) => Ok(Some(looks_like_component(&b))),
             Ok(None) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(BlobFault { permanent: crate::store::is_blob_integrity_fault(&e), text: e.to_string() }),
         };
         self.0.insert(sha.to_string(), fresh.clone());
         fresh

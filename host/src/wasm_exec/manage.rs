@@ -628,6 +628,7 @@ impl WasmtimeExecutor {
         let bytes = match crate::store::read_blob(&*self.store, &rec.sha256, crate::store::BlobClass::Component) {
             Ok(Some(b)) => b,
             Ok(None) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into()))),
+            Err(e) if crate::store::is_blob_integrity_fault(&e) => return Some(Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into()))),
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb's code could not be read: {e}");
                 return Some(Err(DeployError::Unavailable(STORE_FAULT_DETAIL.into())));

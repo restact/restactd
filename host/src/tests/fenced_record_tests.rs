@@ -8,8 +8,8 @@
 //! The rig seeds one store through a healthy server executor, arms a [`FaultStore`] over it, and builds a
 //! fresh executor (`Worker` role, as an isolation worker restores, and `Server` role, as a restart does).
 //! Every reader of the declarations is one test, on each store backend, for a missing blob and for a read
-//! error. Process isolation is driven by `scripts/object-parity-test.sh` (`fenced_*` cells) and the PostgreSQL
-//! worker cells in `pg/fenced_record_tests.rs`.
+//! error. Process isolation is driven by `scripts/fenced-record-test.sh` and the PostgreSQL worker cells in
+//! `pg/fenced_record_tests.rs`.
 //!
 //! Not testable here: an event payload carries no declared property value (only the writer's subject), so
 //! there is no declaration-dependent event field to pin.
@@ -74,6 +74,14 @@ fn state(exec: Arc<WasmtimeExecutor>, store: Arc<dyn Store>) -> Arc<AppState> {
     let st = crate::tests::http_tests::mk_state(exec, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
+    Arc::new(st)
+}
+
+fn state_spanning(exec: Arc<WasmtimeExecutor>, store: Arc<dyn Store>, coord: Arc<dyn crate::coordinator::Coordinator>) -> Arc<AppState> {
+    let st = crate::tests::http_tests::mk_state(exec, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    st.coordinator = coord;
     Arc::new(st)
 }
 
@@ -156,6 +164,19 @@ impl World {
         let fs: Arc<dyn Store> = self.fault.clone();
         let exec = executor(fs.clone(), role).unwrap_or_else(|e| panic!("{role:?} executor over the faulted store: {e}"));
         let st = state(exec.clone(), fs);
+        (exec, st)
+    }
+
+    /// [`fresh`](Self::fresh) on a store that spans nodes, as PostgreSQL does: the management writes take the
+    /// cluster-lock path and re-read the stored record first.
+    fn fresh_spanning(&self, role: StoreRole) -> (Arc<WasmtimeExecutor>, Arc<AppState>) {
+        let fs: Arc<dyn Store> = self.fault.clone();
+        let coord: Arc<dyn crate::coordinator::Coordinator> =
+            Arc::new(crate::tests::multi_node_mem_tests::SpanningCoord(crate::coordinator::InProcessCoordinator::new(fs.clone()).expect("coordinator")));
+        let exec = Arc::new(
+            WasmtimeExecutor::with_backends(fs.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), role).unwrap_or_else(|e| panic!("{role:?} executor: {e}")),
+        );
+        let st = state_spanning(exec.clone(), fs, coord);
         (exec, st)
     }
 
@@ -363,26 +384,67 @@ fn enc_route(r: &str) -> String {
     r.replace('{', "%7B").replace('}', "%7D")
 }
 
+/// A non-owner is refused a redeploy and a delete over a fenced verb; its owner redeploys it (the fence lifts and
+/// the declarations stand) and then deletes it.
+async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
+    let route = format!("{}/{{id}}:open", w.root);
+    let q = format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow");
+    let nope = call(st, "POST", &q, Some(&w.bob), Some("application/wasm"), w.probe.clone()).await;
+    assert!(nope.status == StatusCode::FORBIDDEN || nope.status == StatusCode::UNAUTHORIZED, "{label} a non-owner redeployed over a fenced verb: {} {}", nope.status, nope.text);
+    let del_path = format!("/v1/{}/code", enc_route(&route));
+    let no_del = call(st, "DELETE", &del_path, Some(&w.bob), None, Vec::new()).await;
+    assert!(!no_del.status.is_success(), "{label} a non-owner deleted a fenced verb: {} {}", no_del.status, no_del.text);
+    let up = call(st, "POST", &q, Some(&w.alice), Some("application/wasm"), w.probe.clone()).await;
+    assert_eq!(up.status, StatusCode::CREATED, "{label} the owner could not redeploy over a fenced verb: {}", up.text);
+    let r = call(st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, format!("getat {}/1 secret", w.root).into_bytes()).await;
+    assert_eq!(r.status, StatusCode::OK, "{label} the redeployed verb runs: {}", r.text);
+    assert_eq!(r.text, "<none>", "{label} the declarations survive the redeploy");
+    let del = call(st, "DELETE", &del_path, Some(&w.alice), None, Vec::new()).await;
+    assert!(del.status.is_success(), "{label} the owner could not delete the verb: {} {}", del.status, del.text);
+    let gone = call(st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"x".to_vec()).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{label} a deleted verb is gone: {}", gone.text);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner() {
     each!(b, w, fault, role, st, label, {
-        let route = format!("{}/{{id}}:open", w.root);
-        let q = format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow");
-        let nope = call(&st, "POST", &q, Some(&w.bob), Some("application/wasm"), w.probe.clone()).await;
-        assert!(nope.status == StatusCode::FORBIDDEN || nope.status == StatusCode::UNAUTHORIZED, "{label} a non-owner redeployed over a fenced verb: {} {}", nope.status, nope.text);
-        let del_path = format!("/v1/{}/code", enc_route(&route));
-        let no_del = call(&st, "DELETE", &del_path, Some(&w.bob), None, Vec::new()).await;
-        assert!(!no_del.status.is_success(), "{label} a non-owner deleted a fenced verb: {} {}", no_del.status, no_del.text);
-        let up = call(&st, "POST", &q, Some(&w.alice), Some("application/wasm"), w.probe.clone()).await;
-        assert_eq!(up.status, StatusCode::CREATED, "{label} the owner could not redeploy over a fenced verb: {}", up.text);
-        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, format!("getat {}/1 secret", w.root).into_bytes()).await;
-        assert_eq!(r.status, StatusCode::OK, "{label} the redeployed verb runs: {}", r.text);
-        assert_eq!(r.text, "<none>", "{label} the declarations survive the redeploy");
-        let del = call(&st, "DELETE", &del_path, Some(&w.alice), None, Vec::new()).await;
-        assert!(del.status.is_success(), "{label} the owner could not delete the verb: {} {}", del.status, del.text);
-        let gone = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"x".to_vec()).await;
-        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{label} a deleted verb is gone: {}", gone.text);
+        owner_heals(&w, &st, &label).await;
     });
+}
+
+/// The same on a store that spans nodes, where a management write re-reads the stored record under the cluster
+/// lock before it decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        for fault in FAULTS {
+            for role in ROLES {
+                let w = World::seed(backend.store.clone(), &b).await;
+                w.arm(&format!("{}/{{id}}:open", w.root), fault);
+                let (_e, st) = w.fresh_spanning(role);
+                owner_heals(&w, &st, &format!("[{} {:?} {:?} spanning]", backend.name, fault, role)).await;
+            }
+        }
+    }
+}
+
+/// A deleted fenced verb leaves no record behind on a store that spans nodes either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        for fault in FAULTS {
+            let w = World::seed(backend.store.clone(), &b).await;
+            let route = format!("{}/{{id}}:open", w.root);
+            w.arm(&route, fault);
+            let (_e, st) = w.fresh_spanning(StoreRole::Server);
+            let label = format!("[{} {fault:?} spanning]", backend.name);
+            let del = call(&st, "DELETE", &format!("/v1/{}/code", enc_route(&route)), Some(&w.alice), None, Vec::new()).await;
+            assert!(del.status.is_success(), "{label} the owner could not delete a fenced verb: {} {}", del.status, del.text);
+            assert!(w.store.deployment(&route).unwrap().is_none(), "{label} the record is still stored after the delete");
+        }
+    }
 }
 
 // ---- 10: the fence lifts ---------------------------------------------------------------------
@@ -566,6 +628,139 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
                 assert!(attrs.contains_key(&format!("{}h_b_1", w.root)), "{label} control: the ancestor hook runs where no more specific hook exists: {attrs:?}");
                 assert!(!attrs.contains_key(&format!("{}h_a_1", w.root)), "{label} the ancestor hook ran in place of the fenced one: {attrs:?}");
             }
+        }
+    }
+}
+
+// ---- a failed admin reset ----------------------------------------------------------------------
+
+/// A reset whose wipe fails leaves the store as it was, so the registry must still describe it: an
+/// anonymous GET keeps hiding the owner-only property and the verbs still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reset_keeps_every_declaration() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        let w = World::seed(backend.store.clone(), &b).await;
+        let (exec, st) = w.fresh(StoreRole::Server);
+        let label = backend.name;
+        let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
+        assert!(!names_secret(&g.text), "[{label}] control: hidden before the reset: {}", g.text);
+        w.fault.fail_wipe();
+        assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
+        assert!(w.fault.injected() >= 1, "[{label}] the wipe fault fired");
+        for who in [None, Some(w.bob.as_str())] {
+            let g = call(&st, "GET", &w.obj(), who, None, Vec::new()).await;
+            assert_eq!(g.status, StatusCode::OK, "[{label}] the object is still stored and readable: {}", g.text);
+            assert!(!names_secret(&g.text), "[{label}] a failed reset left the registry empty and served an owner-only property: {}", g.text);
+        }
+        let g = call(&st, "GET", &w.obj(), Some(&w.alice), None, Vec::new()).await;
+        assert!(names_secret(&g.text), "[{label}] control: the owner still reads it: {}", g.text);
+        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
+        assert_eq!(r.status, StatusCode::OK, "[{label}] the verb still runs after a failed reset: {} {}", r.status, r.text);
+    }
+}
+
+/// The wipe got as far as the code blobs (the filesystem store removes them first) and then failed: the record
+/// comes back fenced, so its declarations still apply and the verb answers 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reset_that_lost_the_code_blob_fences_the_verb() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        let w = World::seed(backend.store.clone(), &b).await;
+        let (exec, st) = w.fresh(StoreRole::Server);
+        let label = backend.name;
+        w.arm(&format!("{}/{{id}}:open", w.root), Fault::Missing);
+        w.fault.fail_wipe();
+        assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
+        let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
+        assert!(!names_secret(&g.text), "[{label}] a failed reset served an owner-only property: {}", g.text);
+        let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] the verb with no code answers 503: {}", r.text);
+    }
+}
+
+/// A failed wipe and a failed list read together: the node cannot say what it holds, so every request is
+/// refused until a reconcile reads the store again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        let w = World::seed(backend.store.clone(), &b).await;
+        let (exec, st) = w.fresh(StoreRole::Server);
+        let label = backend.name;
+        w.fault.fail_wipe();
+        w.fault.fail_deployments();
+        assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
+        for (what, r) in [
+            ("the data plane", call(&st, "GET", &w.obj(), None, None, Vec::new()).await),
+            ("a verb", call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await),
+        ] {
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] {what} answered from an empty registry: {} {}", r.status, r.text);
+            assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
+        }
+        w.fault.heal();
+        crate::executors::Executor::reload_all(exec.as_ref());
+        let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
+        assert_eq!(g.status, StatusCode::OK, "[{label}] a reconcile that read the store lifts the refusal: {} {}", g.status, g.text);
+        assert!(!names_secret(&g.text), "[{label}] the declarations apply again: {}", g.text);
+    }
+}
+
+// ---- a held entry superseded by code that cannot be read ---------------------------------------
+
+/// A peer redeploys the verb with new code and narrows a property to owner-only. This node holds the old
+/// runnable entry and cannot read the new blob: the narrowed declaration must apply at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_read() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        for fault in FAULTS {
+            let w = World::seed(backend.store.clone(), &b).await;
+            let route = format!("{}/{{id}}:open", w.root);
+            let label = format!("[{} {fault:?}]", backend.name);
+            // Start from a loose declaration: `secret` readable by anyone.
+            let seed = state(executor(backend.store.clone(), StoreRole::Server).unwrap(), backend.store.clone());
+            let loose = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["owner"]}}]}"#;
+            let r = call(&seed, "PUT", &format!("/v1/{route}/props"), Some(&w.alice), Some("application/json"), loose.as_bytes().to_vec()).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{label} loosen: {}", r.text);
+            let (node, st) = w.fresh(StoreRole::Server);
+            let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
+            assert!(names_secret(&g.text), "{label} control: the loose declaration lets anyone read it: {}", g.text);
+            // A peer redeploys with different code and narrows the property again.
+            let up = call(&seed, "POST", &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"), Some(&w.alice), Some("application/wasm"), w.probe.clone()).await;
+            assert_eq!(up.status, StatusCode::CREATED, "{label} peer redeploy: {}", up.text);
+            w.declare(&seed, &route).await;
+            let new_sha = w.sha_of(&route);
+            match fault {
+                Fault::Missing => w.fault.hide_blob(&new_sha),
+                Fault::ReadError => w.fault.fail_get_blob(&new_sha),
+            }
+            crate::executors::Executor::reload_all(node.as_ref());
+            let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
+            assert!(!names_secret(&g.text), "{label} this node kept the old, looser declaration after the peer narrowed it: {}", g.text);
+            let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} the superseded code must not run: {} {}", r.status, r.text);
+        }
+    }
+}
+
+// ---- a damaged blob is a permanent fault -------------------------------------------------------
+
+/// Bytes that fail content-address verification do not heal on a retry: 503 with no `Retry-After`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_code_blob_answers_unavailable_without_a_retry_hint() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        for role in ROLES {
+            let w = World::seed(backend.store.clone(), &b).await;
+            w.fault.corrupt_get_blob(&w.sha_of(&format!("{}/{{id}}:open", w.root)));
+            let (_e, st) = w.fresh(role);
+            let label = format!("[{} {role:?}]", backend.name);
+            let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b".to_vec()).await;
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{label} a damaged blob answers 503: {}", r.text);
+            assert_eq!(r.retry_after, None, "{label} a retry cannot clear damaged bytes");
+            let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
+            assert!(!names_secret(&g.text), "{label} the declarations still apply: {}", g.text);
         }
     }
 }

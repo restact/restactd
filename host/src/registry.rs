@@ -314,11 +314,11 @@ impl Registry {
         r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native && e.dv.code_fault.is_none()).map(|e| e.dv.sha256.clone())
     }
 
-    /// Whether a runnable uploaded entry (not a fenced one) sits at exactly `(object_path, verb)`.
-    pub fn holds_runnable(&self, object_path: &str, verb: &str) -> bool {
+    /// Whether a fenced entry (its code could not be read) for exactly `(object_path, verb)` carries `sha256`.
+    pub fn is_fenced_at(&self, object_path: &str, verb: &str, sha256: &str) -> bool {
         let path = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native && e.dv.code_fault.is_none())
+        r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native && e.dv.code_fault.is_some() && e.dv.sha256 == sha256)
     }
 
     /// Record a local removal, only while a reconcile that could undo it may be running.

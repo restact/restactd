@@ -228,8 +228,9 @@ pub(crate) trait Executor: Send + Sync {
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
 
-    /// The refusal every request gets when this executor's restore could not list the deployments: it holds
-    /// an empty registry, so it serves nothing (ADR-0016). Only an isolation worker can be in that state.
+    /// The refusal every request gets while this executor cannot say what the store holds, so it serves nothing
+    /// (ADR-0016): an isolation worker whose restore could not list the deployments, or a node whose failed reset
+    /// could not list what the wipe left.
     fn restore_refusal(&self) -> Option<InvokeError> {
         None
     }

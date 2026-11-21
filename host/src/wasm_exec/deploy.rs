@@ -793,6 +793,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        drop_unstored_history(&*self.store, &mut rec);
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         if let Some(wasm) = wasm {
             self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -1133,6 +1134,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        drop_unstored_history(&*self.store, &mut rec);
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -1257,6 +1259,15 @@ fn validation_failure(e: InvokeError) -> DeployError {
         InvokeError::Internal(m) => DeployError::Internal(m),
         e => DeployError::InvalidSource(format!("source rejected during validation: {e}")),
     }
+}
+
+/// Drops history entries whose code is no longer stored: a rollback to one could not run, and a record that names
+/// an absent blob is refused on a multi-node store, so keeping the entry would stop the owner redeploying over a
+/// verb whose code was lost (ADR-0016). A probe that errors keeps the entry.
+fn drop_unstored_history(store: &dyn crate::store::Store, rec: &mut crate::store::DeploymentRecord) {
+    use crate::store::BlobRead;
+    let gone = |sha: &str| matches!(store.get_blob_bounded(sha, 0), Ok(BlobRead::Missing));
+    rec.history.retain(|e| !gone(&e.sha256) && !e.source_sha256.as_deref().is_some_and(gone));
 }
 
 #[cfg(test)]

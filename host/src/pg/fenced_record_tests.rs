@@ -3,7 +3,8 @@
 //! The worker is a real subprocess (`Be::Proc`). The answers are a retryable 503, never `Superseded`, and a
 //! record whose code cannot be read keeps applying its declared property ACLs. They need `RESTACT_DATABASE_URL`
 //! (a skip without one unless `RESTACT_TEST_REQUIRE_PG` is set). The in-process cells are in
-//! `tests/fenced_record_tests.rs`.
+//! `tests/fenced_record_tests.rs`; the multi-node cells (an owner healing a fenced verb, a reconcile lifting the
+//! fence, a restarted server) are `pg_vcr_fenced_*` and `pg_vcr_restarted_*` in `tests/verb_section_pg_tests.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io;
@@ -73,8 +74,8 @@ fn pg_fr_a_worker_with_an_undecodable_deployments_row_answers_busy_not_supersede
     });
 }
 
-/// The blob's bytes overwritten: the worker's read fails verification. The verb answers 503 with a retry hint,
-/// and another verb whose blob reads fine still runs.
+/// The blob's bytes overwritten: the worker's read fails verification, which no retry clears. The verb answers 503
+/// with no retry hint, and another verb whose blob reads fine still runs.
 #[test]
 fn pg_fr_a_worker_with_an_overwritten_blob_answers_busy_and_other_routes_run() {
     on_scratch("pg_fr_overwritten_blob", |scratch| {
@@ -88,7 +89,7 @@ fn pg_fr_a_worker_with_an_overwritten_blob_answers_busy_and_other_routes_run() {
         assert!(!matches!(e, InvokeError::Superseded(_)), "failed: a blob that cannot be read answered as a redeploy: {e:?}");
         let (status, _d, retry) = served(e);
         assert_eq!(status, 503, "failed: an unreadable blob answers 503");
-        assert_eq!(retry.as_deref(), Some("1"), "failed: a read error is retryable");
+        assert_eq!(retry, None, "failed: damaged bytes are not retryable");
         let ok = rig.exec.invoke(&other, None, &who("bob"), Vec::new());
         assert!(ok.is_ok(), "failed: a verb whose blob reads fine must still run: {ok:?}");
     });
@@ -109,8 +110,7 @@ fn pg_fr_a_worker_with_a_missing_blob_answers_unavailable_without_a_retry_hint()
 }
 
 /// The ACL case: alice declares `secret` owner-only on a verb whose blob then disappears. Under process
-/// isolation another principal's verb must still not read it (get-at), and a restarted server executor over
-/// the same database must hide it from the data plane.
+/// isolation another principal's verb must still not read it (get-at).
 #[test]
 fn pg_fr_a_declared_owner_only_property_stays_hidden_when_the_declaring_blob_is_gone() {
     use crate::tests::grants_tests::uniq;

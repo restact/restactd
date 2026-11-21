@@ -6738,9 +6738,12 @@ impl WasmtimeExecutor {
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();
-        self.store
-            .wipe_all()
-            .map_err(|e| InvokeError::Trap(format!("store wipe failed: {e}")))?;
+        if let Err(e) = self.store.wipe_all() {
+            // The store may still hold records, and an empty registry applies none of their declarations
+            // (ADR-0016): rebuild what is left while the reconcile guard is held.
+            self.reindex_after_failed_wipe();
+            return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
+        }
         self.ctx.event_bus.reset();
         Ok(())
     }
