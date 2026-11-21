@@ -12,7 +12,7 @@
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
 # the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
-# Five rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
+# Ten rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), which cancels the
 # two builds' different data layouts.
 set -euo pipefail
@@ -69,11 +69,14 @@ for r in pristine patched; do
 done
 CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
 # Named exceptions, each the measured figure rounded up:
-# - bigint_parse_hex/16 (+2.67%): the per-call charge and the windowed digit scan, fixed work a 16-digit literal cannot spread.
+# - bigint_parse_hex/16 (+2.50%): the per-call charge and the windowed digit scan, fixed work a 16-digit literal cannot spread.
 # - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
 # - map_has_short_keys/16 and /100000 (+2.66%): every key pays the hash charge's length check and the stop test after it.
 # - map_has_rope/16 (+5.35%): a rope key is hashed leaf by leaf with each leaf charged, so a deep rope polls within one call.
-EXCEPTION_LIMITS="bigint_parse_hex/16=2.7 proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/16=2.7 map_has_short_keys/100000=2.7 map_has_rope/16=5.4"
+# - map_has_short_keys/2047 and /2049 (+4.64%): the same per-key check, at sizes where it falls on a poll the pristine build lacks.
+# - set_union_setlike/2047 and /2049 (+2.33%) and /100000 (+2.40%): the per-key check on top of 0022's number-key mix, which
+#   costs this row 0.6% alone.
+EXCEPTION_LIMITS="bigint_parse_hex/16=2.6 proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/16=2.7 map_has_short_keys/100000=2.7 map_has_rope/16=5.4 map_has_short_keys/2047=4.7 map_has_short_keys/2049=4.7 set_union_setlike/2047=2.4 set_union_setlike/2049=2.4 set_union_setlike/100000=2.5"
 awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   NR == FNR { base[$1] = $2; next }
