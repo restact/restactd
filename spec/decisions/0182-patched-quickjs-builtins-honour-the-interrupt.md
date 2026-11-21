@@ -184,11 +184,11 @@ each at its measured figure (`scripts/quickjs-differential.sh` holds the limits)
 Against the baseline built the way the runner is (the vendored layout with an empty series, so build paths do not move
 the fuel), `bigint_parse_hex/16` needs no exception, and after the cheaper key check `map_has_short_keys/16` and
 `/100000` are within budget; `proxy_own_keys_non_extensible/16` (+2.63%) and `map_has_rope/16` (now +3.74%) stay
-exceptions under this approval. Approved by Chris Byrd, 2026-11-21: three further rows over budget, each at its measured
+exceptions under this approval. Approved by Chris Byrd, 2026-11-21: six further rows over budget, each at its measured
 figure, with the list and limits held in `scripts/quickjs-differential.sh`: `map_has_short_keys/2047` and `/2049`
 +3.32% and `map_has_string/16` +2.89% (0024's check, 3 fuel a call, and a step that arrives with 0018 and that its code
-does not explain, a data-layout step), and `string_trim_both_run/16` +3.05% (0018's per-character count in the trim
-scan).
+does not explain, a data-layout step), `string_trim_both_run/16` +3.05% (0018's per-character count in the trim
+scan), and `ab_resize/2047` and `/2049` +2.17% (0027's test for a moved block, 14 fuel on each resize call).
 
 Nathan Byrd approved on 2026-11-19: patch 0020, which makes each size class of QuickJS's small-block allocator keep one
 empty arena, and, with it, a 0.001% tolerance on the cost run's interpreter-only controls (they were exact). A retained
