@@ -304,6 +304,13 @@ def cargo_about(ctx, g, cfgpath, threshold, tmp):
     return json.loads(read_text(out))
 
 
+def tree_packages(ctx, g):
+    """(name, version) of every crate cargo tree prints for the graph over normal and build edges."""
+    tree = run(["cargo", "tree", "--manifest-path", ctx.p(g.manifest), "-e", "normal,build", "--locked", "--target", g.target,
+                "--prefix", "none", "--format", "{p}"] + feature_args(g), cwd=ctx.root).decode()
+    return {m.groups() for m in (re.match(r"^(\S+) v(\S+)", ln) for ln in tree.splitlines()) if m}
+
+
 def graph_packages(meta):
     """The packages reachable from the graph's root over normal and build edges, and the workspace member ids."""
     pk = {p["id"]: p for p in meta["packages"]}
@@ -661,8 +668,11 @@ def generate(ctx, outdir):
             gd = GraphData(g, meta, about)
             member_ids = gd.members
             about_pkgs = {c["package"]["id"]: c["package"] for c in about.get("crates", []) if c["package"]["id"] not in member_ids}
+            # cargo metadata unifies features across every target and workspace member, so its graph holds crates this
+            # build never compiles; cargo tree is the exact set, and cargo-about must cover all of it.
+            built = tree_packages(ctx, g)
             for p in gd.pkgs:
-                if p["id"] not in about_pkgs:
+                if p["id"] not in about_pkgs and (p["name"], p["version"]) in built:
                     err("graph %s: crate %s is in the cargo dependency graph but not in the cargo-about output" % (gid, p["name"]))
             gd.pkgs = [about_pkgs[i] for i in sorted(about_pkgs)]
             gdatas[gid] = gd
@@ -862,13 +872,7 @@ def graph_check(ctx, target):
             g = GRAPHS[gid]
             if gid not in cache:
                 cargo_fetch(ctx, [g.manifest], fetched)
-                tree = run(["cargo", "tree", "--manifest-path", ctx.p(g.manifest), "-e", "normal,build", "--locked", "--target", g.target,
-                            "--prefix", "none", "--format", "{p}"] + feature_args(g), cwd=ctx.root).decode()
-                names = set()
-                for ln in tree.splitlines():
-                    m = re.match(r"^(\S+) v\S+", ln)
-                    if m:
-                        names.add(m.group(1))
+                names = {n for n, _ in tree_packages(ctx, g)}
                 if g.manifest not in members_cache:
                     meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked", "--manifest-path",
                                            ctx.p(g.manifest)], cwd=ctx.root))
