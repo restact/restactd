@@ -5266,8 +5266,8 @@ mod tests {
         }
     }
 
-    /// The host's props body is an ARRAY of declarations (`parse_props_body`); a schema
-    /// that says `object` makes the tool unusable.
+    /// The tool's `dataProperties` argument is the ARRAY of declarations (the bridge wraps it into
+    /// the host's `{"dataProperties": [...]}` body); a schema that says `object` makes the tool unusable.
     #[test]
     fn set_verb_props_schema_declares_an_array() {
         let (keys, required, props) = schema_of("set_verb_props");

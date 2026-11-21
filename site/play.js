@@ -387,7 +387,7 @@ const EXAMPLES = {
   global: {
     files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "pages/{id}:hit", kind: "action",
     invokeRoute: "pages/home:hit", method: "POST", body: "",
-    props: '[{"name":"count","scope":"shared"}]',
+    props: '{"dataProperties":[{"name":"count","scope":"shared"}]}',
   },
 };
 
