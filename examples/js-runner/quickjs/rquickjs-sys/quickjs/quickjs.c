@@ -8959,6 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
 #define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
 #define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
+#define JS_POLL_NAMED_SCAN_SHIFT   3 /* and one unit per 8 groups before it (the compare against each earlier name) */
+#define JS_POLL_NAMED_CHUNK      512 /* named-group units gathered before a poll */
 #define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
 #define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match: its string freed (100 to 300 fuel, measured 150) */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
@@ -51300,6 +51302,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     const char *group_name_ptr;
     JSAtom group_name;
     JSProperty props[4]; // length, index, input, groups, in that order
+    int named_units = 0;
 
     if (!re)
         return JS_EXCEPTION;
@@ -51421,8 +51424,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                     group_name = JS_NewAtom(ctx, group_name_ptr);
                     if (group_name == JS_ATOM_NULL)
                         goto fail;
-                    js_interrupt_debit_small(ctx, JS_POLL_NAMED_UNITS +
-                                             ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS : 0));
+                    /* defining the property compares its name against the earlier ones, and does so twice with `d` */
+                    named_units += JS_POLL_NAMED_UNITS + (i >> JS_POLL_NAMED_SCAN_SHIFT) +
+                                   ((re_flags & LRE_FLAG_INDICES) ? JS_POLL_NAMED_INDICES_UNITS + (i >> JS_POLL_NAMED_SCAN_SHIFT) : 0);
+                    if (named_units >= JS_POLL_NAMED_CHUNK) {
+                        if (js_poll_interrupts_n(ctx, named_units))
+                            goto fail;
+                        named_units = 0;
+                    }
                 }
                 group_name_ptr += strlen(group_name_ptr) + LRE_GROUP_NAME_TRAILER_LEN;
             }
@@ -51510,6 +51519,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
             }
         }
     }
+    js_interrupt_debit_small(ctx, named_units); /* since the last poll */
     ret = obj;
     obj = JS_UNDEFINED;
 fail:

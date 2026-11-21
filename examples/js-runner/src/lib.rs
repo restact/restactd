@@ -2545,7 +2545,7 @@ mod builtin_abort_tests {
 
     // A replace's results are released, its replacements are copied into the output, and the stretches after a loop's last
     // poll are debited. The cap of 3 ticks is 30k units, so a victim sized to finish its own setup and the earlier loops
-    // under it is cut off only by the charge the case is about.
+    // under it is cut off only by the charge that case is about.
     abort_cases! {
         // 19 matches of 254 captures: the collection and the output are charged 1,524 units a match, under the cap, and the
         // release (257 units a match) takes the call over it.
@@ -2568,6 +2568,10 @@ mod builtin_abort_tests {
         array_from_31_element_arraylike => "var o = { length: 31 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
         array_from_33_element_arraylike => "var o = { length: 33 }; for (var j = 0; j < 1500; j++) { Array.from(o); }";
         regexp_replace_global_31_results => "var re = /a/g, s = 'a'.repeat(31); for (var j = 0; j < 400; j++) { s.replace(re, 'x'); }";
+        // A regexp of 254 named groups: each exec is about 12,100 units (4,100 without the weight), so the third of them is past the cap, in or after its poll.
+        regexp_exec_indices_254_named_groups => "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254); for (var j = 0; j < 5; j++) { re.exec(s); }";
+        regexp_exec_254_named_groups => "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join('')), s = 'a'.repeat(254); for (var j = 0; j < 12; j++) { re.exec(s); }";
+        regexp_replace_global_named_groups => "var re = new RegExp(Array.from({ length: 128 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'dg'), s = 'a'.repeat(128 * 8); s.replace(re, 'x')";
     }
 
     /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build
@@ -2597,6 +2601,7 @@ mod builtin_abort_tests {
             ("case-ignorable strings", "var t = \"'\"; while (t.length < (1 << 21)) t = t + t; var m = '\\u0301'; while (m.length < (1 << 20)) m = m + m;"),
             ("function result strings", "var big = 'a'; while (big.length < (1 << 22)) big = big + big; var w = '\\u0100'; while (w.length < (1 << 21)) w = w + w; var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r;"),
             ("254-capture subjects", "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19);"),
+            ("254 named groups", "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254);"),
             ("latin1 and wide space strings", "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; var w = '\\u3000'; while (w.length < (1 << 21)) w = w + w; var x = '\\u2125'; while (x.length < (1 << 19)) x = x + x;"),
         ] {
             expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));
@@ -2638,8 +2643,8 @@ mod builtin_abort_tests {
         assert!(after < before + (1 << 14), "the aborted {what} left {} bytes behind", after.saturating_sub(before));
     }
 
-    /// A replace cut off in its release loop or its append frees the results it still holds and the replacement: the memory
-    /// in use after the abort is what it was before.
+    /// A replace cut off in its release loop, its append or its exec frees the results it still holds, the replacement and
+    /// the half-built result: the memory in use after the abort is what it was before.
     #[test]
     fn an_aborted_replace_frees_what_it_holds() {
         // The release loop: 3 ticks end it after the results are built, with results still held.
@@ -2663,6 +2668,12 @@ mod builtin_abort_tests {
             "var r = 'ab'; for (var i = 0; i < 21; i++) r = r + r; var f = function () { return r; }; r.charCodeAt(0);",
             "'a'.replace('a', f)",
             "rope replacement copy",
+        );
+        // exec's result, its groups and its indices.
+        an_aborted_script_leaves_nothing_behind(
+            "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254);",
+            "for (var j = 0; j < 8; j++) { re.exec(s); }",
+            "named exec",
         );
     }
 
