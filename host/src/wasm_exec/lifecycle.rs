@@ -381,6 +381,11 @@ impl WasmtimeExecutor {
             .then(|| code_fault_error(CodeFault::ReadError))
     }
 
+    /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
+    pub(crate) fn refuse_unknown_registry(&self) -> std::result::Result<(), InvokeError> {
+        self.restore_refusal().map_or(Ok(()), Err)
+    }
+
     /// The two resolved values a worker cannot derive: the connector prefix the creating-write rule checks
     /// and the secrets mount pattern. A worker's environment holds neither setting, so its own reads at
     /// construction find nothing and the parent hands these over in the request.
@@ -433,13 +438,14 @@ impl WasmtimeExecutor {
 
     /// Rebuild the registry from whatever a failed wipe left in the store, fencing records whose code is gone. When
     /// the list cannot be read either, nothing is known about what the store holds, so the node refuses requests
-    /// ([`restore_refusal`](Self::restore_refusal)) until a reconcile reads it. The caller holds the reconcile guard.
-    pub(crate) fn reindex_after_failed_wipe(&self) {
+    /// ([`restore_refusal`](Self::restore_refusal)) until a reconcile reads it. The caller holds the reconcile guard and
+    /// passes its floor, so a deploy that lands during the read is not overwritten by an older record.
+    pub(crate) fn reindex_after_failed_wipe(&self, floor: u64) {
         match self.store.deployments() {
             Ok(recs) => {
                 let mut blobs = BlobMemo::new();
                 for rec in &recs {
-                    self.index_one(rec, &mut blobs, true);
+                    self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs, true));
                 }
             }
             Err(e) => {
@@ -830,13 +836,11 @@ impl WasmtimeExecutor {
 
     /// A record whose code cannot be read keeps its place in the registry, so its property declarations,
     /// policy, rank and paused flag still apply and it still shadows what it shadowed; invoking it answers
-    /// 503 (ADR-0016). A runnable entry that already runs this record's code is left alone; one that runs
-    /// older code is replaced, so the record's current declarations apply and the superseded code stops running.
+    /// 503 (ADR-0016). It replaces any held entry, so the record's current declarations apply and superseded
+    /// code stops running; an entry already running this record's code never reaches here (`index_one` skips the
+    /// blob read for it).
     fn fence(&self, rec: &DeploymentRecord, fault: CodeFault) {
-        let (object_path, verb) = split_route(&rec.route);
-        if self.ctx.registry.uploaded_sha(object_path, verb).as_deref() != Some(rec.sha256.as_str()) {
-            self.insert_record(rec, Some(fault));
-        }
+        self.insert_record(rec, Some(fault));
     }
 
     /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from

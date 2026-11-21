@@ -6731,7 +6731,7 @@ impl WasmtimeExecutor {
         // No reconcile may read the store between the registry clear and the wipe: it would
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
-        let (_reconcile, _) = self.ctx.registry.begin_reconcile();
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         let released = self.ctx.pre_cache.lock_safe().reset();
         drop(released);
@@ -6741,9 +6741,11 @@ impl WasmtimeExecutor {
         if let Err(e) = self.store.wipe_all() {
             // The store may still hold records, and an empty registry applies none of their declarations
             // (ADR-0016): rebuild what is left while the reconcile guard is held.
-            self.reindex_after_failed_wipe();
+            self.reindex_after_failed_wipe(floor);
             return Err(InvokeError::Trap(format!("store wipe failed: {e}")));
         }
+        // The store and the registry are both empty now, so they agree again.
+        self.restore_fault.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctx.event_bus.reset();
         Ok(())
     }

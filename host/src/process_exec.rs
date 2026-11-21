@@ -1698,6 +1698,10 @@ impl Executor for ProcessExecutor {
     fn identity_disclosed(&self) -> bool {
         self.inner.identity_disclosed()
     }
+    // The parent's own registry and data plane are the inner executor's, so its refusal is the parent's.
+    fn restore_refusal(&self) -> Option<InvokeError> {
+        self.inner.restore_refusal()
+    }
     // State + management plane stay in the parent process.
     fn deploy(
         &self,

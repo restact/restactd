@@ -706,6 +706,185 @@ async fn a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile()
     }
 }
 
+/// One request with an `Accept` header, answering only the status: an SSE subscribe that is admitted never ends.
+async fn status_of(st: &Arc<AppState>, method: &str, path: &str, who: Option<&str>, accept: Option<&str>) -> StatusCode {
+    let mut b = Request::builder().method(method).uri(path);
+    if let Some(t) = who {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if let Some(a) = accept {
+        b = b.header(header::ACCEPT, a);
+    }
+    crate::grants::test_router(st).oneshot(b.body(Body::empty()).expect("request")).await.expect("response").status()
+}
+
+/// A request the refusal cell sends: what it is, the state, method, path, caller, content type and body.
+type Case<'a> = (&'a str, &'a Arc<AppState>, &'a str, String, Option<&'a str>, Option<&'a str>, Vec<u8>);
+
+/// `st` with the MCP facet mounted.
+fn with_mcp(exec: Arc<WasmtimeExecutor>, store: Arc<dyn Store>) -> Arc<AppState> {
+    let mut s = Arc::try_unwrap(state(exec, store)).unwrap_or_else(|_| panic!("state already shared"));
+    s.mcp_enabled = true;
+    Arc::new(s)
+}
+
+/// While the registry may not describe the store, every request that reads or writes object data or a
+/// deployment is refused with one `503`, whatever door it comes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        let w = World::seed(backend.store.clone(), &b).await;
+        let (exec, st) = w.fresh(StoreRole::Server);
+        let label = backend.name;
+        let route = format!("{}/{{id}}:open", w.root);
+        w.fault.fail_wipe();
+        w.fault.fail_deployments();
+        assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
+        let mcp = with_mcp(exec.clone(), st.store.clone());
+        let list = format!("/v1?prefix={}/&read_mask=secret&pageSize=100", w.root);
+        let props = r#"{"dataProperties":[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]}"#;
+        let mcp_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let probe_body = w.probe.clone();
+        let anon: Option<&str> = None;
+        let (alice, bob) = (Some(w.alice.as_str()), Some(w.bob.as_str()));
+        let cases: Vec<Case> = vec![
+            ("the listing, anonymous", &st, "GET", list.clone(), anon, None, Vec::new()),
+            ("the listing, another principal", &st, "GET", list.clone(), bob, None, Vec::new()),
+            ("the unfiltered listing", &st, "GET", "/v1".into(), bob, None, Vec::new()),
+            ("an object subscribe", &st, "GET", w.obj(), bob, None, Vec::new()),
+            ("a host-topic subscribe", &st, "GET", "/v1/@host/checkpoint".into(), bob, None, Vec::new()),
+            ("a data-plane write", &st, "PUT", w.obj(), bob, Some("application/json"), br#"{"secret":"x"}"#.to_vec()),
+            ("a data-plane delete", &st, "DELETE", w.obj(), alice, None, Vec::new()),
+            ("the policy meta read", &st, "GET", format!("{}?meta=policy", w.obj()), alice, None, Vec::new()),
+            ("a verb meta read", &st, "GET", format!("/v1/{route}/meta"), bob, None, Vec::new()),
+            ("a verb code read", &st, "GET", format!("/v1/{route}/code"), alice, None, Vec::new()),
+            ("a verb properties write", &st, "PUT", format!("/v1/{route}/props"), alice, Some("application/json"), props.as_bytes().to_vec()),
+            ("a verb delete", &st, "DELETE", format!("/v1/{route}"), alice, None, Vec::new()),
+            ("a deploy over the verb", &st, "POST", format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&object=allow"), bob, Some("application/wasm"), probe_body),
+            ("an operations listing", &st, "GET", "/operations".into(), bob, None, Vec::new()),
+            ("a schedule listing", &st, "GET", "/v1/schedules".into(), bob, None, Vec::new()),
+            ("a schedule read", &st, "GET", "/v1/schedules/none".into(), bob, None, Vec::new()),
+            ("a subscription listing", &st, "GET", "/v1/subscriptions".into(), bob, None, Vec::new()),
+            ("a subscription read", &st, "GET", "/v1/subscriptions/none".into(), bob, None, Vec::new()),
+            ("an MCP tool listing", &mcp, "POST", "/mcp".into(), bob, Some("application/json"), mcp_list.as_bytes().to_vec()),
+        ];
+        for (what, state, method, path, who, ctype, body) in cases {
+            let sse = what.contains("subscribe");
+            let r = if sse {
+                let code = status_of(state, method, &path, who, Some("text/event-stream")).await;
+                R { status: code, retry_after: None, text: String::new() }
+            } else if what.contains("MCP") {
+                let mut req = Request::builder().method(method).uri(&path).header(header::HOST, "localhost").header(header::ACCEPT, "application/json, text/event-stream").header("mcp-protocol-version", "2025-11-25");
+                if let Some(t) = who {
+                    req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+                }
+                if let Some(c) = ctype {
+                    req = req.header(header::CONTENT_TYPE, c);
+                }
+                let resp = crate::grants::test_router(state).oneshot(req.body(Body::from(body)).expect("request")).await.expect("response");
+                let (status, retry_after) = (resp.status(), resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(String::from));
+                let text = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body")).to_string();
+                R { status, retry_after, text }
+            } else {
+                call(state, method, &path, who, ctype, body).await
+            };
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] {what} answered while the registry is unknown: {} {}", r.status, r.text);
+            assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
+            if !sse {
+                assert_eq!(r.retry_after.as_deref(), Some("1"), "[{label}] {what}: the refusal says to retry");
+            }
+        }
+        for (what, path) in [("the liveness probe", "/healthz"), ("the readiness probe", "/readyz"), ("discovery", "/.well-known/restact")] {
+            let code = status_of(&st, "GET", path, None, None).await;
+            assert_eq!(code, StatusCode::OK, "[{label}] {what} stays open while the registry is unknown");
+        }
+        let stored = w.store.get_attrs(&format!("{}/1", w.root)).unwrap_or_default();
+        assert_eq!(stored.get("secret").and_then(|v| v.as_str()), Some(SECRET_VALUE), "[{label}] a refused write changed the stored object");
+        assert!(w.store.deployment(&route).unwrap().is_some(), "[{label}] a refused delete removed the verb record");
+        w.fault.heal();
+        crate::executors::Executor::reload_all(exec.as_ref());
+        let l = call(&st, "GET", &list, Some(&w.bob), None, Vec::new()).await;
+        assert_eq!(l.status, StatusCode::OK, "[{label}] a reconcile lifts the refusal: {} {}", l.status, l.text);
+        assert!(!names_secret(&l.text), "[{label}] the declarations apply again: {}", l.text);
+    }
+}
+
+/// The operator's retry is a way out: a reset whose wipe succeeds leaves store and registry both empty, so
+/// the refusal lifts without waiting for a reconcile (a filesystem store has none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_that_succeeds_lifts_the_refusal() {
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        let w = World::seed(backend.store.clone(), &b).await;
+        let (exec, st) = w.fresh(StoreRole::Server);
+        let label = backend.name;
+        w.fault.fail_wipe();
+        w.fault.fail_deployments();
+        assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
+        assert_eq!(call(&st, "GET", &w.obj(), None, None, Vec::new()).await.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] control: refused");
+        w.fault.heal();
+        exec.reset().unwrap_or_else(|e| panic!("[{label}] the retried reset: {e:?}"));
+        let g = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
+        assert_eq!(g.status, StatusCode::NOT_FOUND, "[{label}] the store is empty and the node answers again: {} {}", g.status, g.text);
+    }
+}
+
+/// The executor's own object primitives refuse too, for a caller that is not an HTTP request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
+    use crate::executors::{Executor, ObjectRepr};
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        let w = World::seed(backend.store.clone(), &b).await;
+        let (exec, _st) = w.fresh(StoreRole::Server);
+        let label = backend.name;
+        let who = crate::auth::Principal { subject: Some("bob-direct".into()), ..Default::default() };
+        let path = format!("{}/1", w.root);
+        w.fault.fail_wipe();
+        w.fault.fail_deployments();
+        assert!(exec.reset().is_err(), "[{label}] the reset must report the failed wipe");
+        let mut incoming = crate::store::Attrs::new();
+        incoming.insert("secret".into(), serde_json::json!("x"));
+        assert!(matches!(Executor::object_get_repr(exec.as_ref(), &path, &who), ObjectRepr::Fault), "[{label}] a read answered from an empty registry");
+        assert!(Executor::object_put(exec.as_ref(), &path, &who, incoming, None).is_err(), "[{label}] a write decided against an empty registry");
+        assert!(Executor::object_delete(exec.as_ref(), &path, &who, false, None).is_err(), "[{label}] a delete decided against an empty registry");
+        assert!(Executor::object_get_blob_checked(exec.as_ref(), &path, &who).is_err(), "[{label}] a blob read answered from an empty registry");
+    }
+}
+
+/// Under `RESTACT_ISOLATION=process` the parent answers the data plane itself, so it must refuse too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_isolating_parent_refuses_while_the_registry_is_unknown() {
+    use crate::executors::Executor;
+    let Some(b) = bytes() else { return };
+    for backend in backends() {
+        let w = World::seed(backend.store.clone(), &b).await;
+        let fs: Arc<dyn Store> = w.fault.clone();
+        let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(fs.clone()).expect("coordinator"));
+        let inner = WasmtimeExecutor::with_backends(fs.clone(), coord, Arc::new(crate::quota::Quotas::from_env()), StoreRole::Server).expect("inner executor");
+        let pe = Arc::new(crate::process_exec::ProcessExecutor::new(inner, None).expect("process executor"));
+        let label = backend.name;
+        let mut s = Arc::try_unwrap(crate::tests::http_tests::mk_state(pe.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default())).unwrap_or_else(|_| panic!("state already shared"));
+        s.store = fs;
+        let st = Arc::new(s);
+        w.fault.fail_wipe();
+        w.fault.fail_deployments();
+        assert!(Executor::reset(pe.as_ref()).is_err(), "[{label}] the reset must report the failed wipe");
+        assert!(pe.restore_refusal().is_some(), "[{label}] the wrapper reports what the inner executor knows");
+        let list = format!("/v1?prefix={}/&read_mask=secret", w.root);
+        for (what, method, path, who, ctype, body) in [
+            ("the data plane", "GET", w.obj(), None, None, Vec::new()),
+            ("a write", "PUT", w.obj(), Some(w.bob.as_str()), Some("application/json"), br#"{"secret":"x"}"#.to_vec()),
+            ("the listing", "GET", list, Some(w.bob.as_str()), None, Vec::new()),
+        ] {
+            let r = call(&st, method, &path, who, ctype, body).await;
+            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{label}] {what} answered from an empty registry: {} {}", r.status, r.text);
+            assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
+        }
+    }
+}
+
 // ---- a held entry superseded by code that cannot be read ---------------------------------------
 
 /// A peer redeploys the verb with new code and narrows a property to owner-only. This node holds the old
