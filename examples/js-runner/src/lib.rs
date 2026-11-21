@@ -2543,6 +2543,15 @@ mod builtin_abort_tests {
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
     }
 
+    // A global replace's results are released after its output is built. The cap of 3 ticks is 30k units, so a victim sized
+    // to finish its own setup and the earlier loops under it is cut off only by the charge the case is about.
+    abort_cases! {
+        // 19 matches of 254 captures: the collection and the output are charged 1,524 units a match, under the cap, and the
+        // release (257 units a match) takes the call over it.
+        regexp_replace_release_many_captures => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19); s.replace(re, 'x')";
+        regexp_replace_release_many_captures_function => "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19); s.replace(re, function () { return 'x'; })";
+    }
+
     /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build
     /// the keys and the typed arrays, trip no cap of 3 ticks.
     #[test]
@@ -2568,6 +2577,7 @@ mod builtin_abort_tests {
             ("short back-reference pattern", "var re = new RegExp('(a{64})' + '\\\\1'.repeat(12000), 'i'); var s = 'a'; while (s.length < (1 << 20)) s = s + s;"),
             ("array-like iterator", "var it = Array.prototype.keys.call({ length: 2 ** 53 - 1 }), o = { size: 0, has() {}, keys: () => it };"),
             ("case-ignorable strings", "var t = \"'\"; while (t.length < (1 << 21)) t = t + t; var m = '\\u0301'; while (m.length < (1 << 20)) m = m + m;"),
+            ("254-capture subjects", "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19);"),
             ("latin1 and wide space strings", "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; var w = '\\u3000'; while (w.length < (1 << 21)) w = w + w; var x = '\\u2125'; while (x.length < (1 << 19)) x = x + x;"),
         ] {
             expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));
@@ -2607,6 +2617,18 @@ mod builtin_abort_tests {
         rt.run_gc();
         let after = rt.memory_usage().malloc_size;
         assert!(after < before + (1 << 14), "the aborted {what} left {} bytes behind", after.saturating_sub(before));
+    }
+
+    /// A global replace cut off in its release loop frees the results it still holds: the memory in use after the abort is
+    /// what it was before.
+    #[test]
+    fn an_aborted_replace_frees_what_it_holds() {
+        // The release loop: 3 ticks end it after the results are built, with results still held.
+        an_aborted_script_leaves_nothing_behind(
+            "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19); s.length;",
+            "s.replace(re, 'x')",
+            "release",
+        );
     }
 
     /// The running result of `**` is freed when one of its multiplications is cut off.

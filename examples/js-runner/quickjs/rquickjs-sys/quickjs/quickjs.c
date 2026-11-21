@@ -8959,7 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
 #define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
 #define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
-#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built */
+#define JS_POLL_RELEASE_UNITS      4 /* global replace: releasing one result once the output is built, its array and its match */
+#define JS_POLL_RELEASE_CAPTURE_UNITS 1 /* and each capture beyond the match: its string freed (100 to 300 fuel, measured 150) */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
 #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
@@ -51954,7 +51955,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
     ValueBuffer v_b, *results = &v_b;
     int nextSourcePosition, n, j, functionalReplace, is_global, fullUnicode;
     uint32_t nCaptures;
-    int64_t position;
+    int64_t position, release;
 
     if (!JS_IsObject(rx))
         return JS_ThrowTypeErrorNotAnObject(ctx);
@@ -52123,14 +52124,23 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
             nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
         }
     }
-    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); released at a weight per result, not per capture */
-    for(j = 0; results->len > 0; j++) {
-        if ((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && j != 0 &&
-            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS))
-            goto exception;
-        JS_FreeValue(ctx, results->arr[--results->len]); /* from the end, as value_buffer_free does */
+    /* the results live until the output is built, as unpatched (a WeakRef to one can tell); each is released at what it frees:
+       its array, and a string for every capture that only it holds, counted from its length with no script run */
+    for(release = 0; results->len > 0; ) {
+        JSValue last, *captures;
+        uint32_t count;
+        if (release >= JS_POLL_GENERIC_CHUNK * JS_POLL_RELEASE_UNITS) {
+            if (js_poll_interrupts_n(ctx, release))
+                goto exception;
+            release = 0;
+        }
+        last = results->arr[--results->len]; /* from the end, as value_buffer_free does */
+        release += JS_POLL_RELEASE_UNITS;
+        if (js_get_fast_array(ctx, last, &captures, &count) && count > 1)
+            release += (int64_t)(count - 1) * JS_POLL_RELEASE_CAPTURE_UNITS;
+        JS_FreeValue(ctx, last);
     }
-    js_interrupt_debit_small(ctx, JS_POLL_TAIL(j) * JS_POLL_RELEASE_UNITS);
+    js_interrupt_debit(ctx, release);
     string_buffer_concat(b, sp, nextSourcePosition, sp->len);
     res = string_buffer_end(b);
     goto done1;
