@@ -866,6 +866,9 @@ hot_cases! {
     // Numeric keys with few significant bits: the bucket function must spread them, or a chain walk (which polls nothing) grows with the map.
     map_set_small_int_keys_in_a_loop => "var m = new Map(); for (var i = 0; i < 4095; i++) m.set(i, i); for (;;) { for (var j = 0; j < 4095; j++) m.set(j, j); }";
     set_add_1024_multiple_keys_in_a_loop => "var s = new Set(); for (var i = 0; i < 4095; i++) s.add(i * 1024); for (;;) { for (var j = 0; j < 4095; j++) s.add(j * 1024); }";
+    // Keys that differ only in bits 21 to 31 of the double (consecutive IPv4 addresses, 2**30 + j) share a few buckets under a fold of the high half alone.
+    set_add_consecutive_ipv4_keys_in_a_loop => "var s = new Set(); for (var i = 0; i < 1000; i++) s.add(3232235520 + i); for (;;) { for (var j = 0; j < 1000; j++) s.add(3232235520 + j); }";
+    set_add_2_pow_30_plus_keys_in_a_loop => "var s = new Set(); for (var i = 0; i < 1000; i++) s.add(2 ** 30 + i); for (;;) { for (var j = 0; j < 1000; j++) s.add(2 ** 30 + j); }";
     // An absent key walks its whole bucket.
     map_has_absent_int_in_a_loop => "var m = new Map(); for (var i = 0; i < 2047; i++) m.set(i, i); for (;;) { m.has(-1); }";
     map_set_round_doubles_in_a_loop => "var m = new Map(); for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j); for (;;) { for (var j = 1; j <= 6000; j++) m.set(j * 2 ** 40, j); }";
