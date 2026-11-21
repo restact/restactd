@@ -90,6 +90,8 @@ sys.exit(0 if h[:2] == b"\x1f\x8b" and (h[3] & 8) == 0 and h[4:8] == bytes(4) el
 PY
   then ok "$p: gzip header has no FNAME and mtime 0"; else bad "$p: gzip header carries a name or a time"; fi
   L="$(lst "$tb")"
+  # grep -q reads from a here-string, never a pipe: under pipefail an early-exiting grep would SIGPIPE the producer.
+  NAMES="$(printf '%s\n' "$L" | cut -d' ' -f1)"
   tops="$(printf '%s\n' "$L" | cut -d' ' -f1 | cut -d/ -f1 | sort -u)"
   [ "$tops" = "$name" ] && ok "$p: a single top dir $name" || bad "$p: top dir is '$tops'"
   printf '%s\n' "$L" | cut -d' ' -f1 | sort -c 2>/dev/null && ok "$p: entries are sorted" || bad "$p: entries not sorted"
@@ -97,42 +99,38 @@ PY
   [ -z "$bad_own" ] && ok "$p: owner 0/0 and fixed mtime on all entries" || bad "$p: owner/mtime wrong for: $bad_own"
   bad_mode="$(printf '%s\n' "$L" | awk '$8=="d"&&$2!="0o755"{print $1} $8=="f"&&$1~/\/bin\//&&$2!="0o755"{print $1} $8=="f"&&$1!~/\/bin\//&&$2!="0o644"{print $1}')"
   [ -z "$bad_mode" ] && ok "$p: modes 0755 bin/dirs, 0644 data" || bad "$p: modes wrong for: $bad_mode"
-  has() { printf '%s\n' "$L" | cut -d' ' -f1 | grep -qx "$name/$1"; }
+  has() { grep -qx "$name/$1" <<<"$NAMES"; }
   case "$p" in
     restactd|restactd-full)
       has bin/restactd && ok "$p: bin/restactd" || bad "$p: bin/restactd missing"
       for r in js_runner.wasm py_runner.wasm SHA256SUMS; do has "share/restactd/runners/$r" && ok "$p: runners/$r" || bad "$p: runners/$r missing"; done ;;
     restact)
       has "bin/$p" && ok "$p: bin/$p" || bad "$p: bin/$p missing"
-      printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/share/' && bad "$p: has a share/ tree" || ok "$p: nothing under share/" ;;
+      grep -q '/share/' <<<"$NAMES" && bad "$p: has a share/ tree" || ok "$p: nothing under share/" ;;
     restact-conformance)
       has bin/restact-conformance && ok "$p: bin/restact-conformance" || bad "$p: binary missing"
       for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done ;;
     restactd-runners)
-      printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/bin/' && bad "$p: has bin/" || ok "$p: no bin/"
+      grep -q '/bin/' <<<"$NAMES" && bad "$p: has bin/" || ok "$p: no bin/"
       has share/restactd/runners/js_runner.wasm && ok "$p: runners/js_runner.wasm" || bad "$p: runner missing"
       for r in wasm-runner.json wasm_compiler.wasm wasm_runner.wasm SHA256SUMS; do has "share/restactd/runners/wasm-runner/$r" && ok "$p: runners/wasm-runner/$r" || bad "$p: runners/wasm-runner/$r missing"; done
       n_wr="$(printf '%s\n' "$L" | cut -d' ' -f1 | grep -c "^$name/share/restactd/runners/wasm-runner/[^/]" || true)"
       [ "$n_wr" = 4 ] && ok "$p: exactly four files under wasm-runner/" || bad "$p: $n_wr files under wasm-runner/, want 4" ;;
   esac
   case "$p" in restactd|restactd-full|restact|restact-conformance)
-    if printf '%s\n' "$L" | cut -d' ' -f1 | grep -qE 'wasm[-_]'; then bad "$p: carries wasm-runner files"; else ok "$p: no wasm-runner files"; fi ;;
+    if grep -qE 'wasm[-_]' <<<"$NAMES"; then bad "$p: carries wasm-runner files"; else ok "$p: no wasm-runner files"; fi ;;
   esac
+  # Every product carries LICENSE; the runners tarball carries no README or CHANGELOG.
   if [ "$p" != restactd-runners ]; then
-    for d in README.md CHANGELOG.md LICENSE; do has "$d" && ok "$p: $d" || bad "$p: $d missing"; done
+    for d in README.md CHANGELOG.md; do has "$d" && ok "$p: $d" || bad "$p: $d missing"; done
   fi
+  has LICENSE && ok "$p: LICENSE" || bad "$p: LICENSE missing"
   # Third-party notices: the product's own generated file, byte for byte, 0644, beside LICENSE.
   has THIRD-PARTY-LICENSES.txt && ok "$p: THIRD-PARTY-LICENSES.txt at the top level" || bad "$p: THIRD-PARTY-LICENSES.txt missing"
   mkdir -p "$tmp/xn-$p"; tar -xzf "$tb" -C "$tmp/xn-$p" 2>/dev/null || true
   chk "$p: THIRD-PARTY-LICENSES.txt is the product's notices file, byte for byte" cmp "$(nfile "$p")" "$tmp/xn-$p/$name/THIRD-PARTY-LICENSES.txt"
   printf '%s\n' "$L" | awk -v n="$name/THIRD-PARTY-LICENSES.txt" '$1==n && $2=="0o644"{f=1} END{exit !f}' && ok "$p: THIRD-PARTY-LICENSES.txt is mode 0644" || bad "$p: THIRD-PARTY-LICENSES.txt is not mode 0644"
 done
-
-# The runners tarball carries LICENSE too.
-o="$tmp/o-restactd-runners"
-if [ -f "$o/restactd-runners-$V.tar.gz" ] && tar -tzf "$o/restactd-runners-$V.tar.gz" | grep -qx "restactd-runners-$V/LICENSE"; then
-  ok "runners tarball carries LICENSE"
-else bad "runners tarball carries LICENSE"; fi
 
 # a notices file belongs to ITS product: the slim and full flavours and each target differ
 if [ -f "$tmp/xn-restactd/restactd-$V-$T/THIRD-PARTY-LICENSES.txt" ] && [ -f "$tmp/xn-restactd-full/restactd-full-$V-$T/THIRD-PARTY-LICENSES.txt" ]; then
@@ -209,7 +207,8 @@ wr_closed "an empty wasm-runner SHA256SUMS" m_empty_sums
 printf 'stray\n' >"$in/runners/wasm-runner/notes.txt"
 o="$tmp/stray"; rm -rf "$o"
 if run restactd-runners "$o" 022 >/dev/null 2>&1; then
-  tar -tzf "$o"/*.tar.gz | grep -q 'notes.txt' && bad "a stray file beside the wasm-runner four was packed" || ok "a stray file beside the wasm-runner four is not packed"
+  stray_list="$(tar -tzf "$o"/*.tar.gz)"
+  grep -q 'notes.txt' <<<"$stray_list" && bad "a stray file beside the wasm-runner four was packed" || ok "a stray file beside the wasm-runner four is not packed"
 else ok "a stray file beside the wasm-runner four is refused"; fi
 rm -f "$in/runners/wasm-runner/notes.txt"
 

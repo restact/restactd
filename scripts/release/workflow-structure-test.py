@@ -257,6 +257,22 @@ def unresolved_scripts(text):
     return out
 
 
+def check_release_local_notices(text):
+    """release-local.sh checks the notices before anything builds and again after packing, on code lines only
+    (the header comment names these commands too)."""
+    out = []
+    code = [re.sub(r'\s#.*$', '', l) for l in text.split('\n') if not l.lstrip().startswith('#')]
+    for need in ('make check-notices', 'make notices-verify', 'make notices-graph-check', '--notices release/notices'):
+        if not any(need in l for l in code):
+            out.append(f'S06-LOCAL release-local.sh must run {need} (a code line, not a comment)')
+    first = lambda pred: next((i for i, l in enumerate(code) if pred(l)), None)
+    ck = first(lambda l: 'make check-notices' in l)
+    bd = first(lambda l: 'build-runners.sh' in l or 'build-fixtures.sh' in l or ('build-target.sh' in l and '--check' not in l))
+    if ck is not None and bd is not None and ck > bd:
+        out.append('S06-LOCAL release-local.sh must run make check-notices before the first build step')
+    return out
+
+
 def check_build_target(text):
     """build-target.sh builds, packs the four per-target products, then smokes the tarballs it packed."""
     out = []
@@ -754,9 +770,7 @@ def check_scripts_and_make():
     for need in ('scripts/release/build-target.sh', 'scripts/release/checksums.sh', 'scripts/release/notes.sh', 'plugins/tools/update-restact-pins.sh'):
         if need not in rl:
             out.append(f'S06-LOCAL release-local.sh must run {need}')
-    for need in ('make check-notices', 'make notices-verify', 'make notices-graph-check', '--notices release/notices'):
-        if need not in rl:
-            out.append(f'S06-LOCAL release-local.sh must run {need}')
+    out += check_release_local_notices(rl)
     if 'hashlib' in rl or re.search(r'>\s*"?\$OUT/SHA256SUMS', rl):
         out.append('S06-LOCAL release-local.sh must not hash the tarballs itself (checksums.sh writes checksums.txt)')
     bt = os.path.join(ROOT, 'scripts/release/build-target.sh')
@@ -1948,6 +1962,18 @@ def main():
             ('no docker build', lambda x: x.replace('build-linux.sh', 'nothing.sh'), 'A06-BUILD')):
         mv = check_build_target(f(btx)) if btx else []
         row(any(m.split()[0] == rule for m in mv), f'build-target.sh: [{name}] is rejected as {rule}', 'reported: ' + (' | '.join(mv) or 'nothing'))
+    rl_path = os.path.join(ROOT, 'scripts/release/release-local.sh')
+    rlx = open(rl_path).read() if os.path.isfile(rl_path) else ''
+    for name, f in (
+            ('the check-notices command line deleted', lambda x: '\n'.join(l for l in x.split('\n') if not l.startswith('make check-notices'))),
+            ('check-notices moved after the build', lambda x: x.replace('\nmake check-notices', '\ntrue', 1) + '\nmake check-notices\n'),
+            ('notices-verify replaced by true', lambda x: x.replace('make notices-verify', 'true')),
+            ('notices-graph-check replaced by true', lambda x: x.replace('make notices-graph-check', 'true')),
+            ('--notices dropped', lambda x: x.replace('--notices release/notices', ''))):
+        mut = f(rlx)
+        mv = check_release_local_notices(mut) if rlx else []
+        row(bool(mv) and mut != rlx, f'release-local.sh: [{name}] is rejected as S06-LOCAL', 'reported: ' + (' | '.join(mv) or 'nothing'))
+    row(not check_release_local_notices(rlx), 'release-local.sh runs the notices commands on code lines, check-notices first')
     print(f'\n{ok} passed, {bad} failed')
     sys.exit(1 if bad else 0)
 
