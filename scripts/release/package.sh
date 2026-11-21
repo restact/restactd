@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
 # Pack one release product into a deterministic .tar.gz (release.md 4.1, 4.2, 16.9).
 #   package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE] [--runners DIR]
-#              [--fixtures DIR] [--docs DIR] [--mtime EPOCH]
+#              [--fixtures DIR] [--docs DIR] --notices DIR [--mtime EPOCH]
 # P: restactd | restactd-full | restact | restact-conformance | restactd-runners
 # Asset: DIR/<P>-<version>-<T>.tar.gz (restactd-runners: DIR/restactd-runners-<version>.tar.gz, no target).
 # Layout under one top dir named like the asset: bin/<binary> (0755), share/... and the docs (0644).
+# --notices DIR is release/notices: the product's generated file (restactd-<T>.txt, restactd-full-<T>.txt,
+# restact-<T>.txt, restact-conformance-<T>.txt, restactd-runners.txt) is packed as THIRD-PARTY-LICENSES.txt
+# beside LICENSE. A missing flag, file or an empty file fails the run. The runners tarball takes only
+# LICENSE from --docs.
 # The archive is byte-identical for identical inputs: sorted entries, owner 0/0, one mtime, fixed
 # modes, a gzip header with no name or time. It is packed with Python's tarfile (run as `python3 -I`),
 # so it needs neither GNU tar nor sha256sum and runs on macOS. A missing input fails the run and
 # leaves nothing in --out. --mtime defaults to SOURCE_DATE_EPOCH, else the HEAD commit time.
 set -euo pipefail
-usage() { echo "usage: package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE] [--runners DIR] [--fixtures DIR] [--docs DIR] [--mtime EPOCH]" >&2; exit 2; }
-product=""; version=""; target=""; out=""; bin=""; runners=""; fixtures=""; docs=""; mtime=""
+usage() { echo "usage: package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE] [--runners DIR] [--fixtures DIR] [--docs DIR] --notices DIR [--mtime EPOCH]" >&2; exit 2; }
+product=""; version=""; target=""; out=""; bin=""; runners=""; fixtures=""; docs=""; notices=""; mtime=""
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || usage
   case "$1" in
     --product) product="$2" ;; --version) version="$2" ;; --target) target="$2" ;; --out) out="$2" ;;
-    --bin) bin="$2" ;; --runners) runners="$2" ;; --fixtures) fixtures="$2" ;; --docs) docs="$2" ;; --mtime) mtime="$2" ;;
+    --bin) bin="$2" ;; --runners) runners="$2" ;; --fixtures) fixtures="$2" ;; --docs) docs="$2" ;; --notices) notices="$2" ;; --mtime) mtime="$2" ;;
     *) usage ;;
   esac
   shift 2
@@ -29,9 +33,9 @@ case "$mtime" in ''|*[!0-9]*) echo "package.sh: no usable --mtime (set --mtime o
 mkdir -p "$out"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/restact-package.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-python3 -I - "$product" "$version" "$target" "$out" "$tmp" "$bin" "$runners" "$fixtures" "$docs" "$mtime" <<'PY'
+python3 -I - "$product" "$version" "$target" "$out" "$tmp" "$bin" "$runners" "$fixtures" "$docs" "$notices" "$mtime" <<'PY'
 import gzip, hashlib, io, os, re, shutil, sys, tarfile
-product, version, target, out, tmp, binf, runners, fixtures, docs, mtime = sys.argv[1:11]
+product, version, target, out, tmp, binf, runners, fixtures, docs, notices, mtime = sys.argv[1:12]
 mtime = int(mtime)
 def die(msg):
     sys.stderr.write("package.sh: " + msg + "\n")
@@ -52,8 +56,10 @@ if product in ("restactd", "restactd-full", "restactd-runners") and not runners:
     die("--runners DIR is required for " + product)
 if product == "restact-conformance" and not fixtures:
     die("--fixtures DIR is required for " + product)
-if product != "restactd-runners" and not docs:
+if not docs:
     die("--docs DIR is required for " + product)
+if not notices:
+    die("--notices DIR is required for " + product + " (the generated THIRD-PARTY-LICENSES source, release/notices)")
 if product in BIN:
     files["bin/" + BIN[product]] = (need(binf, "--bin binary"), 0o755)
 if product in ("restactd", "restactd-full", "restactd-runners"):
@@ -87,12 +93,16 @@ if product == "restactd-runners":
 if product == "restact-conformance":
     for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "http_probe.wasm", "counter.js"):
         files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures, f), "fixture " + f), 0o644)
-if docs:
+if product == "restactd-runners":
+    files["LICENSE"] = (need(os.path.join(docs, "LICENSE"), "doc LICENSE"), 0o644)
+else:
     for f in ("README.md", "CHANGELOG.md"):
         files[f] = (need(os.path.join(docs, f), "doc " + f), 0o644)
     for f in sorted(os.listdir(docs)):
         if f.startswith("LICENSE") and os.path.isfile(os.path.join(docs, f)):
             files[f] = (os.path.join(docs, f), 0o644)
+nname = "restactd-runners.txt" if product == "restactd-runners" else f"{product}-{target}.txt"
+files["THIRD-PARTY-LICENSES.txt"] = (need(os.path.join(notices, nname), "THIRD-PARTY-LICENSES source (--notices) " + nname), 0o644)
 dirs = {name}
 for rel in files:
     parts = rel.split("/")[:-1]

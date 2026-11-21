@@ -15,7 +15,7 @@
 #   OUT           where the tarballs go; binaries are built into OUT/bin   (default dist)
 #   SKIP_SMOKE=1  skip the smoke;  RESTACT_TEST_PORT  the smoke's port (default 9351)
 # Steps: the binaries (Linux: build-linux.sh in the pinned manylinux_2_28 container, which also checks the glibc
-# floor; macOS: build-binaries.sh natively), then package.sh for restactd, restactd-full, restact and
+# floor; macOS: build-binaries.sh natively), then package.sh (with the committed release/notices) for restactd, restactd-full, restact and
 # restact-conformance, then smoke.sh on the slim tarball (with the conformance tarball) and on the full one.
 # The runners tarball is not per target: it is packed once, by the verify stage.
 # Failure: non-zero, `build-target: <reason>` on stderr. Usage: exit 2. Bash 3.2 clean (macOS).
@@ -72,7 +72,7 @@ fi
 
 step "tarballs"
 rm -f "$OUT"/restactd-v"$V"-"$T".tar.gz "$OUT"/restactd-full-v"$V"-"$T".tar.gz "$OUT"/restact-v"$V"-"$T".tar.gz "$OUT"/restact-conformance-v"$V"-"$T".tar.gz
-pk() { bash scripts/release/package.sh --version "v$V" --target "$T" --out "$OUT" --docs "$ROOT" "$@" >/dev/null; }
+pk() { bash scripts/release/package.sh --version "v$V" --target "$T" --out "$OUT" --docs "$ROOT" --notices release/notices "$@" >/dev/null; }
 pk --product restactd --bin "$BIN/restactd" --runners "$RUNNERS_DIR"
 pk --product restactd-full --bin "$BIN/restactd-full" --runners "$RUNNERS_DIR"
 pk --product restact --bin "$BIN/restact"

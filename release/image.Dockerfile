@@ -31,6 +31,7 @@ COPY dist/runners/js_runner.wasm dist/runners/py_runner.wasm dist/runners/SHA256
 # The durable store, owned by the runtime user; the process-isolation worker re-exec inherits the uid.
 COPY --chown=65532:65532 release/data/ /data/
 COPY LICENSE /usr/local/share/doc/restactd/LICENSE
+COPY dist/${FLAVOUR}/linux-${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/local/share/doc/restactd/
 VOLUME ["/data"]
 
 WORKDIR /

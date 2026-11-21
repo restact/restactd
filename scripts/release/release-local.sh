@@ -61,7 +61,10 @@ export RUNNERS_DIR FIXTURES_DIR OUT
 bash scripts/release/build-target.sh "$T" "$V"
 # ---- the runners tarball (packed once, whatever the targets) ----------------------------------------
 step "runners tarball"
-bash scripts/release/package.sh --product restactd-runners --version "v$V" --out "$OUT" --runners "$RUNNERS_DIR" >/dev/null
+bash scripts/release/package.sh --product restactd-runners --version "v$V" --out "$OUT" --runners "$RUNNERS_DIR" --docs "$ROOT" --notices release/notices >/dev/null
+# The committed notices must be what the generator writes now (Linux has the toolchain; the Mac checks its graph).
+if [ "$os" = Linux ]; then step "third-party notices (regenerate and compare)"; make notices-verify
+else step "third-party notices (graph)"; make notices-graph-check TARGET="$T"; fi
 # ---- verify: the workflow's verify job, through the same scripts --------------------------------------
 step "verify"
 mkdir -p "$OUT/assets"

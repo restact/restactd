@@ -55,6 +55,8 @@ S
   printf 'readme\n' > "$d/README.md"; printf '# Changelog\n' > "$d/CHANGELOG.md"; printf 'licence\n' > "$d/LICENSE"
   printf 'js\n' > "$d/runners/js_runner.wasm"; printf 'py\n' > "$d/runners/py_runner.wasm"; printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/runners/SHA256SUMS"
   for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
+  mkdir -p "$d/release/notices"
+  for n in restactd restactd-full restact restact-conformance; do printf 'notices %s\n' "$n" > "$d/release/notices/$n-$HOST.txt"; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)
 }
 bt() { # bt DIR ARGS... : runs the scratch build-target.sh; sets OUT ERR RC and the stub log
