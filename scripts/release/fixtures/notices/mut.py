@@ -2,7 +2,9 @@
 """Test helper for notices-test.sh: edits a private copy of the recorded fixtures.
 
   mut.py FXD REG bump NAME OLD NEW      version-only bump in every graph (licence files copied along)
-  mut.py FXD REG add NAME VER EXPR [--fallback] [--notice] [--text T]   a crate in the host graph
+  mut.py FXD REG add NAME VER EXPR [--fallback] [--notice] [--text T] [--srcpath REL] [--about-only]
+                                         a crate in the host graph; --srcpath: its only licence text is the file REL inside the
+                                         crate (not a root licence file), --about-only: cargo-about reports it, cargo does not
   mut.py FXD REG remove NAME            drop a crate from the host graph
   mut.py FXD REG setlic NAME EXPR       change a crate's declared expression in every graph
   mut.py FXD REG retext NAME TEXT       change the licence text cargo-about reports for a crate
@@ -59,34 +61,41 @@ elif op == "add":
     fallback = "--fallback" in args
     notice = "--notice" in args
     text = args[args.index("--text") + 1] if "--text" in args else "ADDED-TEXT-FIXTURE\n"
+    srcpath = args[args.index("--srcpath") + 1] if "--srcpath" in args else None
+    about_only = "--about-only" in args
     pkgid = "%s#%s@%s" % (REGB, name, ver)
     mp = "@REG@/%s-%s/Cargo.toml" % (name, ver)
     pk = dict(name=name, version=ver, id=pkgid, source=REGB, license=expr, manifest_path=mp)
     d = reg and os.path.join(reg, "%s-%s" % (name, ver))
     os.makedirs(d, exist_ok=True)
+    lic_rel = srcpath or "LICENSE"
     if not fallback:
-        open(os.path.join(d, "LICENSE"), "w").write(text)
+        lp = os.path.normpath(os.path.join(d, lic_rel))
+        os.makedirs(os.path.dirname(lp), exist_ok=True)
+        open(lp, "w").write(text)
     if notice:
         open(os.path.join(d, "NOTICE"), "w").write("NOTICE-FIXTURE-TEXT of %s\n" % name)
     for key in ("host",):
         p = os.path.join(fxd, "metadata", key + ".json")
-        m = jload(p)
-        m["packages"].append(pk)
-        for n in m["resolve"]["nodes"]:
-            if n["id"] in m["workspace_members"]:
-                n["dependencies"].append(pkgid)
-                n["deps"].append(dict(name=name, pkg=pkgid, dep_kinds=[dict(kind=None, target=None)]))
-        m["resolve"]["nodes"].append(dict(id=pkgid, dependencies=[], deps=[], features=[]))
-        jdump(m, p)
+        if not about_only:
+            m = jload(p)
+            m["packages"].append(pk)
+            for n in m["resolve"]["nodes"]:
+                if n["id"] in m["workspace_members"]:
+                    n["dependencies"].append(pkgid)
+                    n["deps"].append(dict(name=name, pkg=pkgid, dep_kinds=[dict(kind=None, target=None)]))
+            m["resolve"]["nodes"].append(dict(id=pkgid, dependencies=[], deps=[], features=[]))
+            jdump(m, p)
         p = os.path.join(fxd, "about", key + ".json")
         a = jload(p)
         lid = "Apache-2.0" if "Apache" in expr else expr
         a["licenses"].append(dict(name=lid, id=lid, first_of_kind=True, text=("CANONICAL-" + lid + "-FIXTURE\n") if fallback else text,
-                                  source_path=None if fallback else "@REG@/%s-%s/LICENSE" % (name, ver), used_by=[dict(crate=pk, path=None)]))
+                                  source_path=None if fallback else "@REG@/%s-%s/%s" % (name, ver, lic_rel), used_by=[dict(crate=pk, path=None)]))
         a["crates"].append(dict(package=pk, license=lid))
         jdump(a, p)
         p = os.path.join(fxd, "tree", key + ".txt")
-        open(p, "a").write("%s v%s\n" % (name, ver))
+        if not about_only:
+            open(p, "a").write("%s v%s\n" % (name, ver))
 elif op == "remove":
     (name,) = args
     p = os.path.join(fxd, "metadata", "host.json")

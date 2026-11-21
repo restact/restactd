@@ -177,7 +177,8 @@ deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner 
 
 # Third-party licence notices: one generated file per shipped artifact under release/notices (scripts/release/notices.sh).
 NOTICE_TARGETS := x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
-TARGET ?= $(shell rustc -vV | sed -n 's/^host: //p')
+# Only a TARGET given on the make command line counts: an exported TARGET (cross-compile setups set one) must not narrow the checks.
+TARGET := $(if $(filter command line,$(origin TARGET)),$(TARGET),$(shell rustc -vV | sed -n 's/^host: //p'))
 
 .PHONY: notices check-notices notices-fingerprint-check notices-graph-check notices-verify
 notices: ## Regenerate release/notices from the locked dependency graphs (needs cargo-about 0.9.3 and a registry); run it after a Cargo.lock, deny.toml or release-feature change
@@ -185,7 +186,7 @@ notices: ## Regenerate release/notices from the locked dependency graphs (needs 
 check-notices: ## Guard (offline, no cargo): release/notices holds the expected files, matches notices.lock, and agrees with the release scripts, Cargo.lock and the toolchain pins
 	./scripts/release/notices.sh --check
 notices-fingerprint-check: ## The pull request gate: each graph's licence expressions and licence files still match release/notices/fingerprint.txt (cargo fetch + metadata, no cargo-about); TARGET=<triple> for one target
-	@set -e; for t in $(if $(filter command line environment,$(origin TARGET)),$(TARGET),$(NOTICE_TARGETS)); do ./scripts/release/notices.sh --fingerprint-check --target "$$t"; done
+	@set -e; for t in $(if $(filter command line,$(origin TARGET)),$(TARGET),$(NOTICE_TARGETS)); do ./scripts/release/notices.sh --fingerprint-check --target "$$t"; done
 notices-graph-check: ## Every crate the TARGET graphs build (default: this host's triple) is in the committed notices index (cargo tree only)
 	./scripts/release/notices.sh --graph-check --target $(TARGET)
 notices-verify: ## Regenerate the notices into a temp directory and byte-compare with release/notices (needs cargo-about 0.9.3)

@@ -58,15 +58,17 @@ ci_nx=$(ci_pin cargo-nextest)
 ci_deny=$(ci_pin cargo-deny)
 [ -n "$ci_deny" ] && [ "$(mise_ver cargo-deny)" = "$ci_deny" ] \
   && ok "cargo-deny: mise.toml matches CI ($ci_deny)" || bad "cargo-deny: mise.toml '$(mise_ver cargo-deny)' vs CI '$ci_deny'"
-# cargo-about (third-party notices, release/notices): the mise.toml key is `"github:EmbarkStudios/cargo-about"`, CI installs it
-# with the same pin, and every ci.yml install of it carries one version.
-ci_ab=$(ci_pin cargo-about)
+# cargo-about (third-party notices, release/notices): the mise.toml key is `"github:EmbarkStudios/cargo-about"`. The release
+# workflow's runners job is the one that runs it (`make notices-verify`), so that is where the install pin is tied.
+REL=${CI%/*}/release.yml
+rel_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$REL" | head -n 1; }
+ci_ab=$(rel_pin cargo-about)
 [ -n "$ci_ab" ] && [ "$(mise_ver cargo-about)" = "$ci_ab" ] \
-  && ok "cargo-about: mise.toml matches CI ($ci_ab)" || bad "cargo-about: mise.toml '$(mise_ver cargo-about)' vs CI '$ci_ab'"
-ab_all=$(grep -cE '^ *tool: cargo-about' "$CI")
-ab_d=$(sed -n 's/^ *tool: cargo-about@\([0-9.]*\) *$/\1/p' "$CI" | sort -u | wc -l | tr -d ' ')
-[ "$ab_all" -ge 1 ] && [ "$ab_d" -eq 1 ] && ok "every ci.yml cargo-about install carries one exact pin" \
-  || bad "ci.yml: want every 'tool: cargo-about' line pinned to one X.Y.Z ($ab_all installs, $ab_d distinct pins)"
+  && ok "cargo-about: mise.toml matches release.yml ($ci_ab)" || bad "cargo-about: mise.toml '$(mise_ver cargo-about)' vs release.yml '$ci_ab'"
+ab_all=$(grep -cE '^ *tool: cargo-about' "$REL")
+ab_d=$(sed -n 's/^ *tool: cargo-about@\([0-9.]*\) *$/\1/p' "$REL" | sort -u | wc -l | tr -d ' ')
+[ "$ab_all" -ge 1 ] && [ "$ab_d" -eq 1 ] && ok "every release.yml cargo-about install carries one exact pin" \
+  || bad "release.yml: want every 'tool: cargo-about' line pinned to one X.Y.Z ($ab_all installs, $ab_d distinct pins)"
 grep -qE '^"github:EmbarkStudios/cargo-about" = "[0-9]+\.[0-9]+\.[0-9]+"' "$M" \
   && ok "mise.toml pins cargo-about under its github backend key" || bad "mise.toml has no \"github:EmbarkStudios/cargo-about\" = \"X.Y.Z\" line"
 # The shellcheck pin is installed in more than one job (static for actionlint, plugins-static for the skill lint):

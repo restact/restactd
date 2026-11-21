@@ -86,9 +86,10 @@ fresh() { # fresh NAME : a private fixture root with no generated files; sets R 
   cp -R "$FX/rootfiles/rquickjs-sys" "$R/examples/js-runner/quickjs/"
   printf '[package]\nname = "rquickjs-sys"\n' > "$R/examples/js-runner/quickjs/rquickjs-sys/Cargo.toml"
 }
-clone() { # clone NAME : a copy of the generated base; sets R REG FXD O
-  cp -R "$TMP/base" "$TMP/$1"
-  local b="$TMP/$1"
+clone() { cloneof base "$1"; }
+cloneof() { # cloneof SRC NAME : a copy of the generated tree SRC; sets R REG FXD O
+  cp -R "$TMP/$1" "$TMP/$2"
+  local b="$TMP/$2"
   R="$b/root" REG="$b/home/.cargo/registry/src/index.crates.io-fix" FXD="$b/fx" O="$b/out"
   : > "$O/calls.log"
 }
@@ -112,10 +113,7 @@ has() { grep -qF -- "$2" "$1"; }
 tq() { # tq FILE PYEXPR : evaluate PYEXPR over the parsed TOML `d`
   python3 - "$1" "$2" <<'PY'
 import sys
-try:
-    import tomllib
-except ImportError:
-    import tomli as tomllib
+import tomllib
 d = tomllib.load(open(sys.argv[1], "rb"))
 print(eval(sys.argv[2]))
 PY
@@ -130,7 +128,6 @@ NO="$R/release/notices"
 if [ "$RC" -ne 0 ]; then
   printf '\n%d passed, %d failed (the base generate failed, nothing below can run)\n' "$pass" "$fail"; exit 1
 fi
-LOG="$O/calls.log"
 want_calls() { # DESC REGEX : against the current run's log ($O changes with every clone)
   if grep -qE -- "$2" "$O/calls.log"; then ok "$1"; else bad "$1" "no logged call matches /$2/"; fi
 }
@@ -151,7 +148,7 @@ want="$(expected_files | sort)"
 [ -f "$NO/notices.lock" ] && ok "notices.lock is written" || bad "notices.lock is written"
 
 G="$FX/golden"
-cmp -s "$NO/restactd-x86_64-unknown-linux-gnu.txt" "$G/restactd-x86_64-unknown-linux-gnu.txt" && ok "golden render: restactd x86_64 (runners merged, Q4 election line, toolchain section)" \
+cmp -s "$NO/restactd-x86_64-unknown-linux-gnu.txt" "$G/restactd-x86_64-unknown-linux-gnu.txt" && ok "golden render: restactd x86_64 (runners merged, licence election line, toolchain section)" \
   || bad "golden render: restactd x86_64" "diff -u $G/restactd-x86_64-unknown-linux-gnu.txt $NO/restactd-x86_64-unknown-linux-gnu.txt"
 cmp -s "$NO/restact-x86_64-unknown-linux-gnu.txt" "$G/restact-x86_64-unknown-linux-gnu.txt" && ok "golden render: restact x86_64 (Rust std only, no runner toolchain)" \
   || bad "golden render: restact x86_64"
@@ -263,17 +260,17 @@ wantfail "drift: build-binaries.sh --features changed fails" 'build-binaries|fea
 clone c11; edit "$R/scripts/release/package.sh" 's/"restact-conformance": "restact-conformance"}/"restact-conformance": "restact-conformance", "restact-extra": "restact-extra"}/'; nt --check
 wantfail "drift: a product added to package.sh fails" 'package\.sh|restact-extra|product'
 clone c12; lock monty@1.5.0 > "$R/examples/py-runner/Cargo.lock"; nt --check
-wantfail "Q3 tie: a vendored-text crate whose Cargo.lock version moved fails, naming it" 'monty'
+wantfail "vendored-text tie: a vendored-text crate whose Cargo.lock version moved fails, naming it" 'monty'
 clone c13; lock rquickjs@0.15.0 rquickjs-core@0.14.0 rquickjs-sys@0.14.0 > "$R/examples/js-runner/Cargo.lock"; nt --check
-wantfail "Q3 tie: an alias source crate whose version moved fails" 'rquickjs'
+wantfail "vendored-text tie: an alias source crate whose version moved fails" 'rquickjs'
 clone c14; printf '[toolchain]\nchannel = "1.100.0"\n' > "$R/rust-toolchain.toml"; nt --check
-wantfail "Q7 tie: a Rust toolchain bump fails until the section is renewed" 'rust|1\.99\.1|1\.100\.0'
+wantfail "toolchain tie: a Rust toolchain bump fails until the section is renewed" 'rust|1\.99\.1|1\.100\.0'
 clone c15; printf 'WASI_SDK_VERSION=25.0\n' > "$R/release/versions.env"; nt --check
-wantfail "Q7 tie: a WASI SDK bump fails until the section is renewed" 'wasi|24\.0|25\.0'
+wantfail "toolchain tie: a WASI SDK bump fails until the section is renewed" 'wasi|24\.0|25\.0'
 clone c16; edit "$R/scripts/build-js-runner.sh" 's/--target wasm32-wasip2/--target wasm32-unknown-unknown/'; nt --check
-wantfail "Q6: the js-runner building for a target that links wasi-libc's libc.a fails" 'js-runner|wasm32|wasi-libc|NOTICE'
+wantfail "js-runner target: the js-runner building for a target that links wasi-libc's libc.a fails" 'js-runner|wasm32|wasi-libc|NOTICE'
 clone c17; edit "$R/scripts/release/runners-inner.sh" 's/cd examples\/js-runner \&\& CFLAGS_wasm32_wasip2="\([^"]*\)" RUSTFLAGS="\([^"]*\)" cargo component build --locked --release --target wasm32-wasip2/cd examples\/js-runner \&\& cargo component build --locked --release --target wasm32-unknown-unknown/'; nt --check
-wantfail "Q6: the release build script's js-runner target is checked too" 'js-runner|wasm32|wasi-libc|NOTICE'
+wantfail "js-runner target: the release build script's js-runner target is checked too" 'js-runner|wasm32|wasi-libc|NOTICE'
 clone c18; printf 'accepted = ["MIT"]\n' >> "$R/release/notices/about.base.toml"; nt --check
 wantfail "--check refuses a base config that sets accepted" 'accepted'
 clone c19; edit "$R/release/notices/about.base.toml" '/^evidence = /d'; nt --check
@@ -313,6 +310,47 @@ wantok "graph-check passes when every crate is in the index"
 want_calls "graph-check asks cargo tree for normal+build edges, locked, for the target" "^cargo tree .*-e normal,build.*--locked.*--target $T|^cargo tree .*--target $T.*-e normal,build"
 clone g1; TREE_EXTRA="newcrate v0.1.0" nt --graph-check --target $T
 wantfail "a crate absent from the file's index fails, naming it" 'newcrate'
+
+# ---- licence texts taken from in-crate files that are not root licence files ------------------------------------------------
+# ring, schemars, encoding_rs and tracing-core ship licence text in src/**: cargo-about reads those files, so the fingerprint
+# records and hashes each one, and a refusal names the crate and the path.
+SP=src/lic/HEADER.txt
+fresh sp; python3 "$MUT" "$FXD" "$REG" add srccrate 0.1.0 MIT --srcpath "$SP" --text 'HEADER-FIXTURE permission is hereby granted'
+nt --generate
+wantok "generate succeeds for a crate whose licence text is an in-crate non-root file"
+has "$R/release/notices/fingerprint.txt" "$SP=" && ok "the fingerprint records the in-crate path with its hash" || bad "the fingerprint records $SP="
+grep -E "^host@$T	srccrate	" "$R/release/notices/fingerprint.txt" | grep -qE "	$SP=[0-9a-f]{64}$" \
+  && ok "the recorded path is a fifth column on the crate's own row" || bad "the recorded path is a fifth column of the srccrate row"
+grep -qE '^host@[^	]*	tokio	[^	]*	[^	]*	-$' "$R/release/notices/fingerprint.txt" && ok "a crate with only root licence files records no path" || bad "tokio's row records no path"
+cloneof sp s0; nt --fingerprint-check --target $T
+wantok "fingerprint-check passes on unchanged recorded paths"
+cloneof sp s1; python3 "$MUT" "$FXD" "$REG" bump srccrate 0.1.0 0.1.1; nt --fingerprint-check --target $T
+wantok "a version-only bump that leaves every recorded in-crate file unchanged passes"
+cloneof sp s2; python3 "$MUT" "$FXD" "$REG" bump srccrate 0.1.0 0.1.1; printf 'HEADER-FIXTURE changed in 0.1.1\n' > "$REG/srccrate-0.1.1/$SP"; nt --fingerprint-check --target $T
+wantfail "a bump that changes a recorded in-crate file fails, naming the crate and the path" "srccrate.*$SP|$SP.*srccrate"
+cloneof sp s3; python3 "$MUT" "$FXD" "$REG" bump srccrate 0.1.0 0.1.1; rm "$REG/srccrate-0.1.1/$SP"; nt --fingerprint-check --target $T
+wantfail "a bump that drops a recorded in-crate file fails, naming the crate and the path" "srccrate.*(lost|gone).*$SP|$SP.*srccrate"
+cloneof sp s4; python3 "$MUT" "$FXD" "$REG" bump srccrate 0.1.0 0.1.1; mkdir -p "$REG/srccrate-0.1.1/src/other"; printf 'unrelated source\n' > "$REG/srccrate-0.1.1/src/other/x.rs"; nt --fingerprint-check --target $T
+wantok "an unrelated new source file does not trip the fingerprint (only --verify sees a newly added licence-bearing file)"
+fresh so; python3 "$MUT" "$FXD" "$REG" add outcrate 0.1.0 MIT --srcpath ../outside/LICENSE --text 'OUTSIDE-FIXTURE'
+nt --generate
+wantfail "generate refuses a crate whose licence text cannot be traced to one of its own files" 'outcrate.*cannot tell'
+fresh ao; python3 "$MUT" "$FXD" "$REG" add ghostcrate 0.1.0 MIT --about-only
+nt --generate
+wantfail "generate refuses a crate the notices would ship but the fingerprint graph lacks" 'ghostcrate.*fingerprint'
+
+# ---- the LLVM exception is appended once -------------------------------------------------------------------------------------
+M='LLVM Exceptions to the Apache 2.0 License'
+X='LLVM-EXCEPTION-FIXTURE-TEXT'
+base_n="$(grep -c "$X" "$NO/restactd-x86_64-unknown-linux-gnu.txt")"
+fresh lv; python3 "$MUT" "$FXD" "$REG" add llvmcrate 0.1.0 "Apache-2.0 WITH LLVM-exception" --text "Apache licence body
+---- $M ----
+the crate's own copy of the exception"
+nt --generate
+wantok "generate succeeds for an LLVM-exception crate that ships its own copy of the exception"
+lv_n="$(grep -c "$X" "$R/release/notices/restactd-x86_64-unknown-linux-gnu.txt")"
+[ "$lv_n" -eq "$base_n" ] && ok "a crate's own copy of the LLVM exception is not appended a second time" \
+  || bad "a crate's own copy of the LLVM exception is not appended a second time" "the exception text appears $lv_n times, the baseline has $base_n"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

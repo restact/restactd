@@ -559,6 +559,8 @@ Used by:
   rustc-demangle
   rustc-hash
   rustc_version
+  rustix
+  rustix-linux-procfs
   rustls
   rustls-platform-verifier
   rustversion
@@ -617,7 +619,20 @@ Used by:
   utf8_iter
   uuid
   version_check
+  wasi
+  wasip2
+  wasm-compose
+  wasm-encoder
+  wasm-metadata
+  wasmparser
+  wasmprinter
+  wast
+  wat
   whoami
+  wit-bindgen
+  wit-bindgen-rt
+  wit-component
+  wit-parser
   witx
   zeroize
   zeroize_derive
@@ -1739,22 +1754,6 @@ prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
 
----- LLVM Exceptions to the Apache 2.0 License ----
-
-As an exception, if, as a result of your compiling your source code, portions
-of this Software are embedded into an Object form of such source code, you
-may redistribute such embedded portions in such Object form without complying
-with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
-
-In addition, if you combine or link compiled forms of this Software with
-software that is licensed under the GPLv2 ("Combined Software") and if a
-court of competent jurisdiction determines that the patent provision (Section
-3), the indemnity provision (Section 9) or other Section of the License
-conflicts with the conditions of the GPLv2, you may retroactively and
-prospectively choose to deem waived or otherwise exclude such Section(s) of
-the License, but only in their entirety and only with respect to the Combined
-Software.
-
 --------------------------------------------------------------------------------
 Used by:
   atoi
@@ -2496,15 +2495,6 @@ Used by:
   cranelift-srcgen
   pulley-interpreter
   pulley-macros
-  rustix
-  rustix-linux-procfs
-  wasi
-  wasip2
-  wasm-compose
-  wasm-encoder
-  wasm-metadata
-  wasmparser
-  wasmprinter
   wasmtime-internal-component-macro
   wasmtime-internal-component-util
   wasmtime-internal-core
@@ -2514,11 +2504,6 @@ Used by:
   wasmtime-internal-wit-bindgen
   wasmtime-wasi-io
   wast
-  wat
-  wit-bindgen
-  wit-bindgen-rt
-  wit-component
-  wit-parser
 --------------------------------------------------------------------------------
 Apache License
 Version 2.0, January 2004

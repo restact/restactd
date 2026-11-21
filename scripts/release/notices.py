@@ -17,8 +17,8 @@ import tempfile
 
 try:
     import tomllib
-except ImportError:  # Python < 3.11
-    import tomli as tomllib
+except ImportError:
+    sys.exit("notices: tomllib (Python 3.11 or newer) is required")
 
 ABOUT_VERSION = "0.9.3"
 TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
@@ -27,6 +27,7 @@ HEADER = "scripts/release/notices.sh (cargo-about %s)" % ABOUT_VERSION
 RULE = "-" * 80
 ELECTION_PRODUCTS = ("restactd", "restactd-full", "restact", "restact-conformance")
 LICENSEISH = ("license", "licence", "copying", "notice", "unlicense", "copyright")
+LLVM_MARK = "LLVM Exceptions to the Apache 2.0 License"
 JS_TARGET = "wasm32-wasip2"
 
 
@@ -338,15 +339,16 @@ def crate_dir(pkg):
     return os.path.dirname(pkg["manifest_path"])
 
 
-def licenseish_hashes(d, extra):
-    shas = set()
+def file_sha(path):
+    try:
+        return sha256_bytes(norm_key(read_text(path)).encode())
+    except OSError:
+        return None
 
-    def add(path):
-        try:
-            shas.add(sha256_bytes(norm_key(read_text(path)).encode()))
-        except OSError:
-            pass
 
+def licenseish_files(d, extra):
+    """Paths of the crate's root licence-ish entries (a directory of them recursively) and the extra relative paths."""
+    out = []
     try:
         names = sorted(os.listdir(d))
     except OSError:
@@ -357,15 +359,15 @@ def licenseish_hashes(d, extra):
             if os.path.isdir(p):
                 for r, ds, fs in os.walk(p):
                     ds.sort()
-                    for f in sorted(fs):
-                        add(os.path.join(r, f))
+                    out += [os.path.join(r, f) for f in sorted(fs)]
             elif os.path.isfile(p):
-                add(p)
-    for rel in extra:
-        p = os.path.join(d, rel)
-        if os.path.isfile(p):
-            add(p)
-    return sorted(shas)
+                out.append(p)
+    out += [os.path.join(d, rel) for rel in extra if os.path.isfile(os.path.join(d, rel))]
+    return out
+
+
+def licenseish_hashes(d, extra):
+    return sorted({h for h in (file_sha(f) for f in licenseish_files(d, extra)) if h})
 
 
 def find_notices(d):
@@ -411,23 +413,81 @@ def declared_license(p):
     return p.get("license") or ("(see " + p["license_file"] + ")" if p.get("license_file") else "(none declared)")
 
 
-def graph_fingerprint(pkgs, base):
+def graph_fingerprint(pkgs, base, recorded):
+    """One row per crate: name, declared expression, root licence-file hashes, and the hash of each in-crate path cargo-about
+    took a text from (`recorded`: name -> paths), "-" for one the crate no longer has."""
     rev = reviewed_notices(base)
     lines = set()
     for p in pkgs:
         extra = clarify_paths(base, p["name"]) + sorted(rev.get(p["name"], {}))
-        shas = licenseish_hashes(crate_dir(p), extra)
-        lines.add((p["name"], declared_license(p), ",".join(shas) if shas else "-"))
+        d = crate_dir(p)
+        shas = licenseish_hashes(d, extra)
+        paths = ",".join("%s=%s" % (r, file_sha(os.path.join(d, r)) or "-") for r in sorted(recorded.get(p["name"], ())))
+        lines.add((p["name"], declared_license(p), ",".join(shas) if shas else "-", paths or "-"))
     return lines
 
 
+def covered_by_root_hashes(rel, base, name):
+    """True when the fingerprint already hashes this crate-relative path (root licence-ish entry, clarify file, reviewed NOTICE)."""
+    return (rel.split("/")[0].lower().startswith(LICENSEISH) or rel in clarify_paths(base, name)
+            or rel in reviewed_notices(base).get(name, {}))
+
+
+def used_source_paths(p, aidx, base):
+    """In-crate paths cargo-about took this crate's texts from that the root hashes do not cover. cargo-about reports one
+    source file per distinct text, which may sit in another crate; then the crate's own file with the same text stands in."""
+    out = set()
+    d = crate_dir(p)
+    name = p["name"]
+    extra = clarify_paths(base, name) + sorted(reviewed_notices(base).get(name, {}))
+    for _, sp, text in aidx.get(p["id"], []):
+        if sp is None:
+            continue
+        rel = os.path.relpath(sp if os.path.isabs(sp) else os.path.join(d, sp), d).replace(os.sep, "/")
+        if not (rel == ".." or rel.startswith("../")):
+            if not covered_by_root_hashes(rel, base, name):
+                out.add(rel)
+            continue
+        key = norm_key(text)
+        if any(norm_key(read_text(f)) == key for f in licenseish_files(d, extra)):
+            continue
+        found = set()
+        for r, ds, fs in os.walk(d):
+            ds[:] = sorted(x for x in ds if x not in (".git", "target"))
+            for f in sorted(fs):
+                fp = os.path.join(r, f)
+                frel = os.path.relpath(fp, d).replace(os.sep, "/")
+                if covered_by_root_hashes(frel, base, name) or os.path.getsize(fp) > 1 << 20:
+                    continue
+                if norm_key(read_text(fp)) == key:
+                    found.add(frel)
+        if not found:
+            err("crate %s: cannot tell which of its files cargo-about took a licence text from (its report points at %s)" % (name, sp))
+        out |= found
+    for rel in sorted(out):
+        if re.search(r"[,=\t\n]", rel):
+            err("crate %s: licence source path %r has a character the fingerprint cannot record" % (name, rel))
+    return out
+
+
+def recorded_paths(rows):
+    """name -> in-crate paths a fingerprint's rows record."""
+    out = {}
+    for name, _, _, pc in rows:
+        if pc != "-":
+            for item in pc.split(","):
+                out.setdefault(name, set()).add(item.rsplit("=", 1)[0])
+    return out
+
+
 def fingerprint_text(per_graph):
-    out = ["# Licence fingerprint: per graph and crate, the declared licence expression and the sha256 of each licence-ish",
-           "# file (whitespace-normalised). Generated by scripts/release/notices.sh --generate; do not edit."]
+    out = ["# Licence fingerprint: per graph and crate, the declared licence expression, the sha256 of each licence-ish file",
+           "# (whitespace-normalised), and path=sha256 of each other in-crate file cargo-about took a licence text from.",
+           "# Generated by scripts/release/notices.sh --generate; do not edit."]
     rows = []
     for gid, lines in per_graph.items():
-        for name, lic, shas in lines:
-            rows.append("%s\t%s\t%s\t%s" % (gid, name, lic, shas))
+        for name, lic, shas, paths in lines:
+            rows.append("%s\t%s\t%s\t%s\t%s" % (gid, name, lic, shas, paths))
     return "\n".join(out + sorted(rows)) + "\n"
 
 
@@ -437,9 +497,9 @@ def parse_fingerprint(text):
         if not ln or ln.startswith("#"):
             continue
         parts = ln.split("\t")
-        if len(parts) != 4:
+        if len(parts) != 5:
             die("fingerprint.txt has a malformed line: %r" % ln)
-        d.setdefault(parts[0], set()).add((parts[1], parts[2], parts[3]))
+        d.setdefault(parts[0], set()).add(tuple(parts[1:]))
     return d
 
 
@@ -448,18 +508,34 @@ def diff_fingerprint(want, got, gid):
     msgs = []
     wn = {}
     gn = {}
-    for n, l, s in want:
-        wn.setdefault(n, set()).add((l, s))
-    for n, l, s in got:
-        gn.setdefault(n, set()).add((l, s))
+    for n, l, s, pc in want:
+        wn.setdefault(n, set()).add((l, s, pc))
+    for n, l, s, pc in got:
+        gn.setdefault(n, set()).add((l, s, pc))
+
+    def by_path(rows):
+        out = {}
+        for _, _, pc in rows:
+            for item in ([] if pc == "-" else pc.split(",")):
+                path, _, h = item.rpartition("=")
+                out.setdefault(path, set()).add(h)
+        return out
+
     for n in sorted(set(wn) | set(gn)):
         if n not in wn:
             msgs.append("crate %s was added to graph %s" % (n, gid))
         elif n not in gn:
             msgs.append("crate %s was removed from graph %s" % (n, gid))
         elif wn[n] != gn[n]:
-            what = "licence expression" if {l for l, _ in wn[n]} != {l for l, _ in gn[n]} else "licence file text"
-            msgs.append("crate %s changed its %s in graph %s" % (n, what, gid))
+            if {l for l, _, _ in wn[n]} != {l for l, _, _ in gn[n]}:
+                msgs.append("crate %s changed its licence expression in graph %s" % (n, gid))
+            elif {s for _, s, _ in wn[n]} != {s for _, s, _ in gn[n]}:
+                msgs.append("crate %s changed its licence file text in graph %s" % (n, gid))
+            wp, gp = by_path(wn[n]), by_path(gn[n])
+            for path in sorted(wp):
+                if gp.get(path) != wp[path]:
+                    gone = gp.get(path) == {"-"}
+                    msgs.append("crate %s %s its licence source %s in graph %s" % (n, "lost" if gone else "changed", path, gid))
     return msgs
 
 
@@ -546,7 +622,7 @@ def render(art, gdatas, texts, base, ctx, tcache, llvm_text):
     blocks = {}
     for p in plist:
         items = list(tcache[p["id"]])
-        if "LLVM-exception" in (p.get("license") or ""):
+        if "LLVM-exception" in (p.get("license") or "") and not any(LLVM_MARK in t for _, t in items):
             done = False
             for i, (lid, t) in enumerate(items):
                 if lid == "Apache-2.0":
@@ -681,7 +757,17 @@ def generate(ctx, outdir):
             for p in gd.pkgs:
                 if p["id"] not in tcache:
                     tcache[p["id"]] = resolve_crate_texts(p, gd, aidx, tbn, base, ctx)
-            fp[gid] = graph_fingerprint(graph_packages(meta)[0], base)
+            rec = {}
+            for p in gd.pkgs:
+                if p["name"] not in tbn:
+                    for rel in used_source_paths(p, aidx, base):
+                        rec.setdefault(p["name"], set()).add(rel)
+            fp[gid] = graph_fingerprint(graph_packages(meta)[0], base, rec)
+            fnames = {row[0] for row in fp[gid]}
+            for p in gd.pkgs:
+                if p["name"] not in fnames:
+                    err("graph %s: crate %s would ship in the notices but is not in the fingerprint's graph: the PR gate would not watch it"
+                        % (gid, p["name"]))
         if ERRS:
             return None
         outputs = {}
@@ -835,10 +921,10 @@ def fingerprint_check(ctx, target):
         cargo_fetch(ctx, [g.manifest], fetched)
         pkgs, _ = graph_packages(cargo_metadata(ctx, g))
         check_notices(pkgs, base, g.gid)
-        got = graph_fingerprint(pkgs, base)
         if g.gid not in want:
             err("fingerprint.txt has no entry for graph %s: run make notices" % g.gid)
             continue
+        got = graph_fingerprint(pkgs, base, recorded_paths(want[g.gid]))
         for m in diff_fingerprint(want[g.gid], got, g.gid):
             err(m + " (run make notices, review the diff and commit it)")
 
