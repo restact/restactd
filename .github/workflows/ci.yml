@@ -470,9 +470,9 @@ jobs:
     runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # ~29 min of black-box suites (serial; ~13 at 3 lanes; plugins-e2e adds about ten seconds when it runs) + ~11 min of
-    # restactd tests, plus headroom.
-    timeout-minutes: 75
+    # About 45 min of black-box suites at 3 lanes and 26 min of restactd tests on a warm cache; a lockfile change
+    # makes the builds cold and adds about 7 min. The rest is headroom.
+    timeout-minutes: 100
     steps:
       # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
       # repository), not against an attacker: a pull request's workflow file is the PR's own, so nothing
